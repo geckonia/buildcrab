@@ -5,6 +5,7 @@
 //! root, and return artifacts. No VM or chroot options exist; see
 //! `docs/design.md` for what is to be implemented and what is left behind.
 
+pub mod artifacts;
 pub mod backend;
 pub mod metrics;
 

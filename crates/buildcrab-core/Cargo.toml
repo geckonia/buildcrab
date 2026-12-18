@@ -10,8 +10,18 @@ description = "Core types for the buildcrab build engine"
 [lints]
 workspace = true
 
+[dependencies]
+globset = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 criterion = "0.8.2"
+tempfile = "3"
 
 [[bench]]
 name = "registry_detect"

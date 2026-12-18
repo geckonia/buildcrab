@@ -1,0 +1,1594 @@
+//! Artifact collection from a finished build root.
+//!
+//! A backend declares output globs relative to the root; collection
+//! walks only directories a glob can match under, hashes every matched
+//! regular file, and returns a manifest sorted by path. Collection
+//! assumes a quiescent root: the build has finished and nothing
+//! mutates the tree while it is collected.
+
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use globset::{GlobBuilder, GlobMatcher};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::metrics::Metrics;
+
+/// Manifest format version emitted by [`Manifest::to_json`].
+pub const MANIFEST_VERSION: u32 = 1;
+
+#[derive(Debug, Clone)]
+enum PatternComponent {
+    Recursive,
+    Matcher(GlobMatcher),
+}
+
+/// One backend-declared output glob, relative to the build root.
+///
+/// Pattern syntax is globset's with literal separators: `*` and `?`
+/// do not cross `/`, a `**` segment matches zero or more path
+/// segments, `**` inside an alternate or beside other characters
+/// stays within one segment, `[...]` is a character class, and
+/// `{a,b}` alternates within one segment. Delimiters inside a
+/// character class (`{`, `}`, `,`, `/`) are class members.
+/// Absolute patterns, `.`/`..` segments (including through
+/// alternates), empty segments, backslashes, and alternates spanning
+/// segments are rejected at construction.
+#[derive(Clone)]
+pub struct ArtifactSpec {
+    kind: String,
+    pattern: String,
+    matcher: GlobMatcher,
+    alternatives: Vec<Vec<PatternComponent>>,
+    required: bool,
+}
+
+impl std::fmt::Debug for ArtifactSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArtifactSpec")
+            .field("kind", &self.kind)
+            .field("pattern", &self.pattern)
+            .field("required", &self.required)
+            .finish()
+    }
+}
+
+impl ArtifactSpec {
+    /// Declare outputs of `kind` (opaque to the core, e.g. `rpm`)
+    /// matching `pattern` under the build root. A required spec that
+    /// matches nothing fails collection; see [`ArtifactSpec::optional`].
+    pub fn new(kind: impl Into<String>, pattern: impl Into<String>) -> Result<Self, ArtifactError> {
+        let kind = kind.into();
+        let pattern = pattern.into();
+        validate_token(&kind).map_err(|reason| ArtifactError::InvalidSpec {
+            pattern: pattern.clone(),
+            reason: format!("kind {kind:?}: {reason}"),
+        })?;
+        let matcher = compile_pattern(&pattern)?;
+        let alternatives = pattern_alternatives(&pattern)?;
+        Ok(Self {
+            kind,
+            pattern,
+            matcher,
+            alternatives,
+            required: true,
+        })
+    }
+
+    /// Mark the spec optional: matching nothing is not an error.
+    pub fn optional(mut self) -> Self {
+        self.required = false;
+        self
+    }
+
+    /// Backend-defined output kind.
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    /// Declared glob, as given.
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    /// Whether matching nothing fails collection.
+    pub fn required(&self) -> bool {
+        self.required
+    }
+
+    fn matches(&self, relative: &Path) -> bool {
+        self.matcher.is_match(relative)
+    }
+
+    fn can_contain(&self, dir: &[&OsStr]) -> bool {
+        self.alternatives.iter().any(|components| {
+            let mut memo = vec![vec![None; dir.len() + 1]; components.len() + 1];
+            can_contain_at(components, dir, 0, 0, &mut memo)
+        })
+    }
+}
+
+fn validate_token(token: &str) -> Result<(), &'static str> {
+    if token.is_empty() {
+        return Err("must not be empty");
+    }
+    if token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("must not contain whitespace or control characters");
+    }
+    Ok(())
+}
+
+fn invalid(pattern: &str, reason: impl Into<String>) -> ArtifactError {
+    ArtifactError::InvalidSpec {
+        pattern: pattern.to_owned(),
+        reason: reason.into(),
+    }
+}
+
+fn compile_pattern(pattern: &str) -> Result<GlobMatcher, ArtifactError> {
+    if pattern.is_empty() {
+        return Err(invalid(pattern, "pattern must not be empty"));
+    }
+    if pattern.contains('\\') {
+        return Err(invalid(pattern, "backslash is not a path separator"));
+    }
+    if pattern.contains('\0') {
+        return Err(invalid(pattern, "pattern must not contain NUL"));
+    }
+    if pattern.starts_with('/') {
+        return Err(invalid(pattern, "pattern must be relative to the root"));
+    }
+    let bytes = pattern.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(invalid(pattern, "pattern must be relative to the root"));
+    }
+    for segment in split_segments(pattern) {
+        match segment {
+            "" => return Err(invalid(pattern, "pattern has an empty segment")),
+            "." | ".." => {
+                return Err(invalid(
+                    pattern,
+                    "pattern must not contain `.` or `..` segments",
+                ));
+            }
+            _ => {}
+        }
+    }
+    GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .backslash_escape(false)
+        .build()
+        .map(|glob| glob.compile_matcher())
+        .map_err(|err| invalid(pattern, err.to_string()))
+}
+
+/// Expand a validated pattern into per-segment matcher sequences,
+/// one per alternate combination, for directory pruning. Alternates
+/// must stay within one segment; anything else is rejected so
+/// pruning and symlink relevance stay exact. Only a literal `**`
+/// segment is recursive: `**` produced by expanding an alternate
+/// (for example `{**}` or `*{*}`) matches one segment in globset.
+fn pattern_alternatives(pattern: &str) -> Result<Vec<Vec<PatternComponent>>, ArtifactError> {
+    let mut alternatives: Vec<Vec<PatternComponent>> = vec![Vec::new()];
+    for segment in split_segments(pattern) {
+        let choices = if segment == "**" {
+            vec![PatternComponent::Recursive]
+        } else {
+            expand_segment(pattern, segment)?
+                .iter()
+                .map(|choice| {
+                    if matches!(choice.as_str(), "" | "." | "..") {
+                        return Err(invalid(
+                            pattern,
+                            "pattern must not contain `.` or `..` segments",
+                        ));
+                    }
+                    GlobBuilder::new(choice)
+                        .literal_separator(true)
+                        .backslash_escape(false)
+                        .build()
+                        .map(|glob| PatternComponent::Matcher(glob.compile_matcher()))
+                        .map_err(|err| invalid(pattern, err.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut next = Vec::new();
+        for prefix in &alternatives {
+            for choice in &choices {
+                let mut combined = prefix.clone();
+                combined.push(choice.clone());
+                next.push(combined);
+            }
+        }
+        if next.len() > 128 {
+            return Err(invalid(pattern, "pattern has too many alternates"));
+        }
+        alternatives = next;
+    }
+    Ok(alternatives)
+}
+
+/// Split on `/` outside character classes. A `/` inside a class is a
+/// class member and never matches a separator under literal
+/// separators, so it does not split segments.
+fn split_segments(pattern: &str) -> Vec<&str> {
+    let bytes = pattern.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => i = class_end(pattern, i),
+            b'/' => {
+                segments.push(&pattern[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    segments.push(&pattern[start..]);
+    segments
+}
+
+/// Index just past the character class starting at `start`,
+/// following globset's class parser: optional `!`/`^` negation, a
+/// `]` in first position is a member, `-` after a member starts a
+/// range and the next character ends it, and a `[:name:]` sequence
+/// is tried only when `[` is not a range end. An unclosed class
+/// runs to the end; globset rejects it when the whole pattern
+/// compiles.
+fn class_end(text: &str, start: usize) -> usize {
+    let mut chars = text[start + 1..].char_indices().peekable();
+    if matches!(chars.peek(), Some((_, '!' | '^'))) {
+        chars.next();
+    }
+    let mut first = true;
+    let mut in_range = false;
+    while let Some((offset, c)) = chars.next() {
+        let index = start + 1 + offset;
+        match c {
+            ']' if !first => return index + 1,
+            '-' if first => {}
+            '-' if in_range => in_range = false,
+            '-' => in_range = true,
+            '[' if !in_range && matches!(chars.peek(), Some((_, ':'))) => {
+                if let Some(end) = posix_class_consumed_end(text, index) {
+                    while matches!(chars.peek(), Some((offset, _)) if start + 1 + offset < end) {
+                        chars.next();
+                    }
+                }
+                in_range = false;
+            }
+            _ => in_range = false,
+        }
+        first = false;
+    }
+    text.len()
+}
+
+/// Index just past a `[:name:]` sequence at `start` when globset
+/// consumes it: `name` is at most eight lowercase ASCII letters,
+/// possibly empty, whether or not globset supports the name. An
+/// unsupported name adds only `[` to the class. Otherwise the `[`
+/// is a class member and the following characters are parsed as
+/// class members.
+fn posix_class_consumed_end(text: &str, start: usize) -> Option<usize> {
+    let rest = &text[start + 2..];
+    let mut name_len = 0;
+    for (offset, c) in rest.char_indices() {
+        match c {
+            ':' if rest[offset + 1..].starts_with(']') => {
+                return Some(start + 2 + offset + 2);
+            }
+            c if c.is_ascii_lowercase() && name_len < 8 => name_len += 1,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Expand `{a,b}` groups in one segment. Delimiters inside character
+/// classes are class members. Nested groups and unmatched braces are
+/// rejected; a group spanning segments never reaches here whole, so
+/// its braces are unmatched within each segment.
+fn expand_segment(pattern: &str, segment: &str) -> Result<Vec<String>, ArtifactError> {
+    let bytes = segment.as_bytes();
+    let mut open = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => i = class_end(segment, i),
+            b'{' => {
+                open = Some(i);
+                break;
+            }
+            b'}' => return Err(invalid(pattern, "unmatched `}` in pattern")),
+            _ => i += 1,
+        }
+    }
+    let Some(open) = open else {
+        return Ok(vec![segment.to_owned()]);
+    };
+    let mut choices = Vec::new();
+    let mut choice_start = open + 1;
+    let mut close = None;
+    i = open + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => i = class_end(segment, i),
+            b'{' => return Err(invalid(pattern, "nested alternates are not supported")),
+            b',' => {
+                choices.push(&segment[choice_start..i]);
+                i += 1;
+                choice_start = i;
+            }
+            b'}' => {
+                choices.push(&segment[choice_start..i]);
+                close = Some(i);
+                break;
+            }
+            _ => i += 1,
+        }
+    }
+    let Some(close) = close else {
+        return Err(invalid(pattern, "unmatched `{` in pattern"));
+    };
+    let suffixes = expand_segment(pattern, &segment[close + 1..])?;
+    let mut expanded = Vec::new();
+    for choice in choices {
+        if choice.is_empty() {
+            return Err(invalid(pattern, "alternate must not be empty"));
+        }
+        for suffix in &suffixes {
+            expanded.push(format!("{}{choice}{suffix}", &segment[..open]));
+        }
+    }
+    if expanded.len() > 128 {
+        return Err(invalid(pattern, "pattern has too many alternates"));
+    }
+    Ok(expanded)
+}
+
+fn can_contain_at(
+    pattern: &[PatternComponent],
+    dir: &[&OsStr],
+    pi: usize,
+    di: usize,
+    memo: &mut [Vec<Option<bool>>],
+) -> bool {
+    if let Some(cached) = memo[pi][di] {
+        return cached;
+    }
+    let result = if di == dir.len() {
+        pi < pattern.len()
+    } else {
+        match pattern.get(pi) {
+            None => false,
+            Some(PatternComponent::Recursive) => {
+                can_contain_at(pattern, dir, pi, di + 1, memo)
+                    || can_contain_at(pattern, dir, pi + 1, di, memo)
+            }
+            Some(PatternComponent::Matcher(matcher)) => {
+                matcher.is_match(Path::new(dir[di]))
+                    && can_contain_at(pattern, dir, pi + 1, di + 1, memo)
+            }
+        }
+    };
+    memo[pi][di] = Some(result);
+    result
+}
+
+/// One collected artifact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Artifact {
+    /// Path relative to the build root, `/`-separated.
+    pub path: String,
+    /// Kind from the first declared spec that matched.
+    pub kind: String,
+    /// Size in bytes, counted while hashing.
+    pub size: u64,
+    /// Lowercase hex SHA-256 of the file contents.
+    pub sha256: String,
+}
+
+/// Collected artifacts for one build, sorted by path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Manifest {
+    pub version: u32,
+    /// Backend id the artifacts were collected for.
+    pub backend: String,
+    pub artifacts: Vec<Artifact>,
+}
+
+impl Manifest {
+    /// Sum of artifact sizes.
+    pub fn total_size(&self) -> u64 {
+        self.artifacts.iter().map(|artifact| artifact.size).sum()
+    }
+
+    /// Deterministic JSON: fixed field order, artifacts sorted by
+    /// path, trailing newline.
+    pub fn to_json(&self) -> String {
+        let mut json =
+            serde_json::to_string_pretty(self).expect("manifest fields always serialize");
+        json.push('\n');
+        json
+    }
+}
+
+#[derive(Debug)]
+pub enum ArtifactError {
+    /// A declared spec or the declaration itself is invalid.
+    InvalidSpec { pattern: String, reason: String },
+    /// No specs were declared.
+    EmptyDeclaration,
+    /// The backend id is invalid.
+    InvalidBackend { backend: String, reason: String },
+    /// The root does not exist as a directory.
+    RootNotDirectory { root: PathBuf },
+    /// A required spec matched no file.
+    NoMatch { pattern: String },
+    /// A matched file resolves outside the root.
+    PathEscape { path: PathBuf },
+    /// A relevant symlink resolves outside the root.
+    SymlinkEscape { path: PathBuf, target: PathBuf },
+    /// A relevant symlink points at a directory; declared outputs
+    /// are files, and symlinked directories are never traversed.
+    SymlinkDirectory { path: PathBuf },
+    /// A matched path is not a regular file.
+    UnsupportedFileType { path: PathBuf },
+    /// A matched path is not valid UTF-8 and cannot enter the manifest.
+    NonUtf8Path { path: PathBuf },
+    /// Filesystem access failed.
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl std::fmt::Display for ArtifactError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ArtifactError::InvalidSpec { pattern, reason } => {
+                write!(f, "invalid artifact spec {pattern:?}: {reason}")
+            }
+            ArtifactError::EmptyDeclaration => write!(f, "no artifact specs declared"),
+            ArtifactError::InvalidBackend { backend, reason } => {
+                write!(f, "invalid backend id {backend:?}: {reason}")
+            }
+            ArtifactError::RootNotDirectory { root } => {
+                write!(f, "artifact root is not a directory: {}", root.display())
+            }
+            ArtifactError::NoMatch { pattern } => {
+                write!(f, "declared artifact glob matched nothing: {pattern:?}")
+            }
+            ArtifactError::PathEscape { path } => {
+                write!(f, "artifact path escapes the root: {}", path.display())
+            }
+            ArtifactError::SymlinkEscape { path, target } => write!(
+                f,
+                "artifact symlink escapes the root: {} -> {}",
+                path.display(),
+                target.display()
+            ),
+            ArtifactError::SymlinkDirectory { path } => {
+                write!(
+                    f,
+                    "artifact symlink points at a directory: {}",
+                    path.display()
+                )
+            }
+            ArtifactError::UnsupportedFileType { path } => {
+                write!(f, "artifact is not a regular file: {}", path.display())
+            }
+            ArtifactError::NonUtf8Path { path } => {
+                write!(f, "artifact path is not valid UTF-8: {}", path.display())
+            }
+            ArtifactError::Io { path, source } => {
+                write!(
+                    f,
+                    "artifact collection failed at {}: {source}",
+                    path.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ArtifactError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ArtifactError::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+fn io(path: &Path, source: std::io::Error) -> ArtifactError {
+    ArtifactError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+/// Collect the artifacts `specs` declare under `root` for `backend`.
+///
+/// Records `stage.artifacts` timing, one `artifacts.collected` per
+/// artifact, and `artifacts.<backend>.ok` or
+/// `artifacts.<backend>.error` per call. An invalid backend id
+/// records `artifacts.error.invalid_backend` instead.
+pub fn collect(
+    root: &Path,
+    backend: &str,
+    specs: &[ArtifactSpec],
+    metrics: &Arc<Metrics>,
+) -> Result<Manifest, ArtifactError> {
+    let _timer = metrics.timer("stage.artifacts");
+    if let Err(err) = validate_backend(backend) {
+        metrics.increment("artifacts.error.invalid_backend");
+        return Err(err);
+    }
+    match collect_inner(root, backend, specs) {
+        Ok(manifest) => {
+            for _ in &manifest.artifacts {
+                metrics.increment("artifacts.collected");
+            }
+            metrics.increment(&format!("artifacts.{backend}.ok"));
+            Ok(manifest)
+        }
+        Err(err) => {
+            metrics.increment(&format!("artifacts.{backend}.error"));
+            Err(err)
+        }
+    }
+}
+
+fn validate_backend(backend: &str) -> Result<(), ArtifactError> {
+    if backend.is_empty()
+        || !backend
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(ArtifactError::InvalidBackend {
+            backend: backend.to_owned(),
+            reason: "must be ASCII alphanumeric, `-`, or `_`".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn collect_inner(
+    root: &Path,
+    backend: &str,
+    specs: &[ArtifactSpec],
+) -> Result<Manifest, ArtifactError> {
+    if specs.is_empty() {
+        return Err(ArtifactError::EmptyDeclaration);
+    }
+    let canonical_root = root.canonicalize().map_err(|err| io(root, err))?;
+    if !canonical_root.is_dir() {
+        return Err(ArtifactError::RootNotDirectory {
+            root: root.to_owned(),
+        });
+    }
+
+    let mut match_counts = vec![0usize; specs.len()];
+    let mut artifacts = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
+    while let Some(dir) = stack.pop() {
+        let entries = read_sorted(&canonical_root, &dir)?;
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            let relative = dir.join(entry.file_name());
+            let file_type = entry.file_type().map_err(|err| io(&relative, err))?;
+            let matched: Vec<usize> = specs
+                .iter()
+                .enumerate()
+                .filter(|(_, spec)| spec.matches(&relative))
+                .map(|(index, _)| index)
+                .collect();
+            if file_type.is_symlink() {
+                collect_symlink(
+                    &canonical_root,
+                    &relative,
+                    specs,
+                    &matched,
+                    &mut match_counts,
+                    &mut artifacts,
+                )?;
+            } else if file_type.is_dir() {
+                let components: Vec<&OsStr> = relative.iter().collect();
+                if specs.iter().any(|spec| spec.can_contain(&components)) {
+                    subdirs.push(relative);
+                }
+            } else if file_type.is_file() {
+                if let Some(&first) = matched.first() {
+                    for &index in &matched {
+                        match_counts[index] += 1;
+                    }
+                    artifacts.push(hash_file(&canonical_root, &relative, specs[first].kind())?);
+                }
+            } else if !matched.is_empty() {
+                return Err(ArtifactError::UnsupportedFileType { path: relative });
+            }
+        }
+        subdirs.reverse();
+        stack.extend(subdirs);
+    }
+
+    for (spec, &count) in specs.iter().zip(&match_counts) {
+        if spec.required() && count == 0 {
+            return Err(ArtifactError::NoMatch {
+                pattern: spec.pattern().to_owned(),
+            });
+        }
+    }
+    artifacts.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Manifest {
+        version: MANIFEST_VERSION,
+        backend: backend.to_owned(),
+        artifacts,
+    })
+}
+
+fn read_sorted(canonical_root: &Path, dir: &Path) -> Result<Vec<std::fs::DirEntry>, ArtifactError> {
+    let absolute = canonical_root.join(dir);
+    let reader = std::fs::read_dir(&absolute).map_err(|err| {
+        io(
+            if dir.as_os_str().is_empty() {
+                canonical_root
+            } else {
+                dir
+            },
+            err,
+        )
+    })?;
+    let mut entries = Vec::new();
+    for entry in reader {
+        entries.push(entry.map_err(|err| io(dir, err))?);
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+    Ok(entries)
+}
+
+fn collect_symlink(
+    canonical_root: &Path,
+    relative: &Path,
+    specs: &[ArtifactSpec],
+    matched: &[usize],
+    match_counts: &mut [usize],
+    artifacts: &mut Vec<Artifact>,
+) -> Result<(), ArtifactError> {
+    let components: Vec<&OsStr> = relative.iter().collect();
+    let relevant = !matched.is_empty() || specs.iter().any(|spec| spec.can_contain(&components));
+    if !relevant {
+        return Ok(());
+    }
+    let absolute = canonical_root.join(relative);
+    let target = absolute.canonicalize().map_err(|err| io(relative, err))?;
+    if !target.starts_with(canonical_root) {
+        return Err(ArtifactError::SymlinkEscape {
+            path: relative.to_owned(),
+            target,
+        });
+    }
+    if target.is_dir() {
+        return Err(ArtifactError::SymlinkDirectory {
+            path: relative.to_owned(),
+        });
+    }
+    if matched.is_empty() {
+        return Ok(());
+    }
+    if !target.is_file() {
+        return Err(ArtifactError::UnsupportedFileType {
+            path: relative.to_owned(),
+        });
+    }
+    for &index in matched {
+        match_counts[index] += 1;
+    }
+    artifacts.push(hash_file(
+        canonical_root,
+        relative,
+        specs[matched[0]].kind(),
+    )?);
+    Ok(())
+}
+
+fn hash_file(
+    canonical_root: &Path,
+    relative: &Path,
+    kind: &str,
+) -> Result<Artifact, ArtifactError> {
+    let mut segments = Vec::new();
+    for segment in relative.iter() {
+        segments.push(segment.to_str().ok_or_else(|| ArtifactError::NonUtf8Path {
+            path: relative.to_owned(),
+        })?);
+    }
+    let path = segments.join("/");
+    let absolute = canonical_root.join(relative);
+    let canonical = absolute.canonicalize().map_err(|err| io(relative, err))?;
+    if !canonical.starts_with(canonical_root) {
+        return Err(ArtifactError::PathEscape {
+            path: relative.to_owned(),
+        });
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file: File = options.open(&absolute).map_err(|err| io(relative, err))?;
+    if !file.metadata().map_err(|err| io(relative, err))?.is_file() {
+        return Err(ArtifactError::UnsupportedFileType {
+            path: relative.to_owned(),
+        });
+    }
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|err| io(relative, err))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
+    let sha256 = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(Artifact {
+        path,
+        kind: kind.to_owned(),
+        size,
+        sha256,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(kind: &str, pattern: &str) -> ArtifactSpec {
+        ArtifactSpec::new(kind, pattern).unwrap()
+    }
+
+    fn write(root: &Path, relative: &str, contents: &[u8]) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    fn collect_ok(root: &Path, specs: &[ArtifactSpec]) -> Manifest {
+        collect(root, "demo", specs, &Metrics::new()).unwrap()
+    }
+
+    fn paths(manifest: &Manifest) -> Vec<&str> {
+        manifest
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.path.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn collects_sorted_with_checksums_and_manifest_json() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "RPMS/z.rpm", b"abc");
+        write(dir.path(), "RPMS/a.rpm", b"");
+        write(dir.path(), "OTHER/b.flatpak", b"abc");
+        write(dir.path(), "OTHER/notes.txt", b"ignored");
+        let manifest = collect_ok(
+            dir.path(),
+            &[
+                spec("rpm", "RPMS/*.rpm"),
+                spec("flatpak-bundle", "OTHER/*.flatpak"),
+            ],
+        );
+        assert_eq!(
+            paths(&manifest),
+            ["OTHER/b.flatpak", "RPMS/a.rpm", "RPMS/z.rpm"]
+        );
+        assert_eq!(manifest.total_size(), 6);
+        assert_eq!(
+            manifest.to_json(),
+            "{\n  \"version\": 1,\n  \"backend\": \"demo\",\n  \"artifacts\": [\n    {\n      \"path\": \"OTHER/b.flatpak\",\n      \"kind\": \"flatpak-bundle\",\n      \"size\": 3,\n      \"sha256\": \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"\n    },\n    {\n      \"path\": \"RPMS/a.rpm\",\n      \"kind\": \"rpm\",\n      \"size\": 0,\n      \"sha256\": \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"\n    },\n    {\n      \"path\": \"RPMS/z.rpm\",\n      \"kind\": \"rpm\",\n      \"size\": 3,\n      \"sha256\": \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"\n    }\n  ]\n}\n"
+        );
+    }
+
+    #[test]
+    fn ordering_is_deterministic_across_creation_order() {
+        let specs = [spec("pkg", "**/*.pkg")];
+        let first = tempfile::tempdir().unwrap();
+        for name in ["b/x.pkg", "a.pkg", "b/a.pkg", "a/z.pkg"] {
+            write(first.path(), name, name.as_bytes());
+        }
+        let second = tempfile::tempdir().unwrap();
+        for name in ["a/z.pkg", "b/a.pkg", "a.pkg", "b/x.pkg"] {
+            write(second.path(), name, name.as_bytes());
+        }
+        let a = collect_ok(first.path(), &specs);
+        let b = collect_ok(second.path(), &specs);
+        assert_eq!(a, b);
+        assert_eq!(a.to_json(), b.to_json());
+        assert_eq!(paths(&a), ["a.pkg", "a/z.pkg", "b/a.pkg", "b/x.pkg"]);
+    }
+
+    #[test]
+    fn star_stays_in_segment_and_recursive_crosses() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "RPMS/top.rpm", b"1");
+        write(dir.path(), "RPMS/x86_64/deep.rpm", b"2");
+        write(dir.path(), "RPMS/x86_64/nested/deeper.rpm", b"3");
+        write(dir.path(), "OTHER/top.rpm", b"4");
+        let shallow = collect_ok(dir.path(), &[spec("rpm", "RPMS/*.rpm")]);
+        assert_eq!(paths(&shallow), ["RPMS/top.rpm"]);
+        let deep = collect_ok(dir.path(), &[spec("rpm", "RPMS/**/*.rpm")]);
+        assert_eq!(
+            paths(&deep),
+            [
+                "RPMS/top.rpm",
+                "RPMS/x86_64/deep.rpm",
+                "RPMS/x86_64/nested/deeper.rpm"
+            ]
+        );
+        let exact = collect_ok(dir.path(), &[spec("rpm", "RPMS/x86_64/deep.rpm")]);
+        assert_eq!(paths(&exact), ["RPMS/x86_64/deep.rpm"]);
+    }
+
+    #[test]
+    fn overlapping_specs_collect_once_with_first_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "RPMS/a.rpm", b"abc");
+        let manifest = collect_ok(
+            dir.path(),
+            &[spec("rpm", "RPMS/*.rpm"), spec("any", "**/*.rpm")],
+        );
+        assert_eq!(manifest.artifacts.len(), 1);
+        assert_eq!(manifest.artifacts[0].kind, "rpm");
+    }
+
+    #[test]
+    fn required_no_match_fails_and_optional_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "RPMS/a.rpm", b"abc");
+        let err = collect(
+            dir.path(),
+            "demo",
+            &[spec("rpm", "RPMS/*.rpm"), spec("srpm", "SRPMS/*.rpm")],
+            &Metrics::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ArtifactError::NoMatch { .. }), "{err}");
+        let manifest = collect_ok(
+            dir.path(),
+            &[
+                spec("rpm", "RPMS/*.rpm"),
+                spec("srpm", "SRPMS/*.rpm").optional(),
+            ],
+        );
+        assert_eq!(paths(&manifest), ["RPMS/a.rpm"]);
+    }
+
+    #[test]
+    fn empty_declaration_and_bad_root_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            collect(dir.path(), "demo", &[], &Metrics::new()).unwrap_err(),
+            ArtifactError::EmptyDeclaration
+        ));
+        write(dir.path(), "file", b"x");
+        assert!(matches!(
+            collect(
+                &dir.path().join("file"),
+                "demo",
+                &[spec("pkg", "*")],
+                &Metrics::new()
+            )
+            .unwrap_err(),
+            ArtifactError::RootNotDirectory { .. }
+        ));
+        assert!(matches!(
+            collect(
+                &dir.path().join("missing"),
+                "demo",
+                &[spec("pkg", "*")],
+                &Metrics::new()
+            )
+            .unwrap_err(),
+            ArtifactError::Io { .. }
+        ));
+        assert!(matches!(
+            collect(dir.path(), "", &[spec("pkg", "*")], &Metrics::new()).unwrap_err(),
+            ArtifactError::InvalidBackend { .. }
+        ));
+        assert!(matches!(
+            collect(dir.path(), "a.b", &[spec("pkg", "*")], &Metrics::new()).unwrap_err(),
+            ArtifactError::InvalidBackend { .. }
+        ));
+    }
+
+    #[test]
+    fn escaping_and_malformed_patterns_are_rejected() {
+        for pattern in [
+            "",
+            "/etc/*",
+            "../*.rpm",
+            "RPMS/../../etc/*",
+            "RPMS/../OTHER/*",
+            "./RPMS/*.rpm",
+            "RPMS//*.rpm",
+            "RPMS/",
+            "RPMS\\*.rpm",
+            "..\\*.rpm",
+            "C:/RPMS/*.rpm",
+            "RPMS/[.rpm",
+        ] {
+            assert!(
+                matches!(
+                    ArtifactSpec::new("rpm", pattern),
+                    Err(ArtifactError::InvalidSpec { .. })
+                ),
+                "pattern {pattern:?} must be rejected"
+            );
+        }
+        for kind in ["", "a b", "a\nb"] {
+            assert!(ArtifactSpec::new(kind, "*.rpm").is_err(), "kind {kind:?}");
+        }
+    }
+
+    #[test]
+    fn segment_alternates_collect_each_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "RPMS/a.rpm", b"a");
+        write(dir.path(), "SRPMS/b.rpm", b"b");
+        write(dir.path(), "OTHER/c.rpm", b"c");
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "{RPMS,SRPMS}/*.rpm")]);
+        assert_eq!(paths(&manifest), ["RPMS/a.rpm", "SRPMS/b.rpm"]);
+    }
+
+    #[test]
+    fn literal_brace_directories_collect_through_classes() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "{/a.rpm", b"a");
+        write(dir.path(), "}/b.rpm", b"b");
+        write(dir.path(), "x/c.rpm", b"c");
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "[{]/*.rpm")]);
+        assert_eq!(paths(&manifest), ["{/a.rpm"]);
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "[{}]/*.rpm")]);
+        assert_eq!(paths(&manifest), ["{/a.rpm", "}/b.rpm"]);
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "[}]/*.rpm")]);
+        assert_eq!(paths(&manifest), ["}/b.rpm"]);
+    }
+
+    #[test]
+    fn class_delimiters_do_not_split_alternates_or_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            ",/a.rpm", "x/b.rpm", "{/c.rpm", "}/d.rpm", "a/e.rpm", "1/f.rpm",
+        ] {
+            write(dir.path(), name, b"x");
+        }
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "{[,],x}/*.rpm")]);
+        assert_eq!(paths(&manifest), [",/a.rpm", "x/b.rpm"]);
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "{[{],[}]}/*.rpm")]);
+        assert_eq!(paths(&manifest), ["{/c.rpm", "}/d.rpm"]);
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "[a/]/*.rpm")]);
+        assert_eq!(paths(&manifest), ["a/e.rpm"]);
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "[[:alpha:]{]/*.rpm")]);
+        assert_eq!(paths(&manifest), ["a/e.rpm", "x/b.rpm", "{/c.rpm"]);
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "[]{}]/*.rpm")]);
+        assert_eq!(paths(&manifest), ["{/c.rpm", "}/d.rpm"]);
+    }
+
+    #[test]
+    fn unsupported_posix_names_are_consumed_like_globset() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "{/a.rpm", "}/b.rpm", ",/c.rpm", "x/d.rpm", "a/e.rpm", "[/g.rpm", "]/h.rpm",
+        ] {
+            write(dir.path(), name, b"x");
+        }
+        for pattern in [
+            "[[:bogus:]{]/*.rpm",
+            "[[:word:]{]/*.rpm",
+            "[[:ascii:]{]/*.rpm",
+            "[[::]{]/*.rpm",
+            "[[:abcdefgh:]{]/*.rpm",
+        ] {
+            let manifest = collect_ok(dir.path(), &[spec("rpm", pattern)]);
+            assert_eq!(
+                paths(&manifest),
+                ["[/g.rpm", "{/a.rpm"],
+                "pattern {pattern:?}"
+            );
+        }
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "[[:bogus:]}]/*.rpm")]);
+        assert_eq!(paths(&manifest), ["[/g.rpm", "}/b.rpm"]);
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "[[:bogus:]/]/*.rpm")]);
+        assert_eq!(paths(&manifest), ["[/g.rpm"]);
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "[![:bogus:]{]/*.rpm")]);
+        assert_eq!(
+            paths(&manifest),
+            [",/c.rpm", "]/h.rpm", "a/e.rpm", "x/d.rpm", "}/b.rpm"]
+        );
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "[][:bogus:]{]/*.rpm")]);
+        assert_eq!(paths(&manifest), ["[/g.rpm", "]/h.rpm", "{/a.rpm"]);
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "{[[:bogus:],],x}/*.rpm")]);
+        assert_eq!(paths(&manifest), [",/c.rpm", "[/g.rpm", "x/d.rpm"]);
+        for pattern in [
+            "[[:abcdefghi:]{]/*.rpm",
+            "[[:Alpha:]{]/*.rpm",
+            "[[:bogus9:]{]/*.rpm",
+        ] {
+            assert!(
+                matches!(
+                    ArtifactSpec::new("rpm", pattern),
+                    Err(ArtifactError::InvalidSpec { .. })
+                ),
+                "pattern {pattern:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn posix_syntax_at_range_end_is_class_members() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "9/x]/a.rpm",
+            "a/x]/b.rpm",
+            "[/x]/c.rpm",
+            "x/x]/d.rpm",
+            "-/x]/e.rpm",
+            "b/x]/f.rpm",
+            "9/]/g.rpm",
+            "a/]/h.rpm",
+            "[/]/n.rpm",
+            "[/i.rpm",
+            "a/j.rpm",
+            "x/k.rpm",
+            "]/l.rpm",
+            "9/m.rpm",
+        ] {
+            write(dir.path(), name, b"x");
+        }
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "[9-[:alpha:]/x]/*.rpm")]);
+        assert_eq!(paths(&manifest), ["9/x]/a.rpm", "[/x]/c.rpm", "a/x]/b.rpm"]);
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "[9-[:alpha:]/]/*.rpm")]);
+        assert_eq!(paths(&manifest), ["9/]/g.rpm", "[/]/n.rpm", "a/]/h.rpm"]);
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "[--[:alpha:]/x]/*.rpm")]);
+        assert_eq!(
+            paths(&manifest),
+            ["-/x]/e.rpm", "9/x]/a.rpm", "[/x]/c.rpm", "a/x]/b.rpm"]
+        );
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "{[9-[:alpha:],],x}/*.rpm")]);
+        assert_eq!(
+            paths(&manifest),
+            ["9/m.rpm", "[/i.rpm", "]/l.rpm", "a/j.rpm", "x/k.rpm"]
+        );
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "[9-[:bogus:]/x]/*.rpm")]);
+        assert_eq!(paths(&manifest), ["9/x]/a.rpm", "[/x]/c.rpm", "b/x]/f.rpm"]);
+    }
+
+    fn assert_collect_matches_raw(root: &Path, candidates: &[String], pattern: &str) {
+        let raw = GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .backslash_escape(false)
+            .build();
+        let declared = ArtifactSpec::new("rpm", pattern);
+        match (raw, declared) {
+            (Err(_), Err(_)) => {}
+            (Err(err), Ok(_)) => {
+                panic!("pattern {pattern:?} rejected by globset ({err}) but accepted as a spec")
+            }
+            (Ok(_), Err(err)) => {
+                panic!("pattern {pattern:?} accepted by globset but rejected as a spec: {err}")
+            }
+            (Ok(glob), Ok(declared)) => {
+                let matcher = glob.compile_matcher();
+                let mut expected: Vec<&str> = candidates
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|candidate| matcher.is_match(candidate))
+                    .collect();
+                expected.sort_unstable();
+                let manifest = collect_ok(root, &[declared.optional()]);
+                assert_eq!(paths(&manifest), expected, "pattern {pattern:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn generated_class_forms_match_raw_globset() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut candidates = Vec::new();
+        // Uppercase candidates use letters with no lowercase candidate:
+        // a/A and z/Z would collide on case-insensitive filesystems.
+        for name in [
+            "a", "b", "f", "h", "l", "p", "x", "z", "C", "Y", "0", "9", "[", "]", "{", "}", ",",
+            "-", "!", "^", "é",
+        ] {
+            let candidate = format!("{name}/m.rpm");
+            write(dir.path(), &candidate, b"x");
+            candidates.push(candidate);
+        }
+        write(dir.path(), "m.rpm", b"x");
+        candidates.push("m.rpm".to_owned());
+        let prefixes = ["", "!", "^", "]"];
+        let cores = [
+            "a",
+            "a-f",
+            "z-a",
+            "a-",
+            "-",
+            "--",
+            "---",
+            "[{",
+            "[,",
+            "a-{",
+            ",-/",
+            "a-é",
+            "é-[:alpha:",
+            "[:alpha:]",
+            "[:bogus:]",
+            "[::]",
+            "[:word:]",
+            "[:abcdefgh:]",
+            "[:abcdefghi:",
+            "[:Alpha:",
+            "[:bogus9:",
+            "[:alpha",
+            "[:alpha:",
+            "[:bogus:",
+            "9-[:alpha:",
+            "9-[:bogus:",
+            "--[:alpha:",
+            "a-[:digit:]",
+            "[:alpha:]-z",
+            "[:bogus:]-z",
+            "-[:digit:]",
+            "a-f[:digit:]",
+        ];
+        let suffixes = ["", "{", "}", ",", "/"];
+        for prefix in prefixes {
+            for core in cores {
+                for suffix in suffixes {
+                    let class = format!("[{prefix}{core}{suffix}]");
+                    for pattern in [format!("{class}/*.rpm"), format!("{{{class},x}}/*.rpm")] {
+                        assert_collect_matches_raw(dir.path(), &candidates, &pattern);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn star_forms_match_raw_globset() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidates: Vec<String> = [
+            "x.rpm",
+            "a/x.rpm",
+            "a/b/x.rpm",
+            "x/a.rpm",
+            "deep/deeper/x.rpm",
+            "a/b/c.rpm",
+        ]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+        for candidate in &candidates {
+            write(dir.path(), candidate, b"x");
+        }
+        for pattern in [
+            "**",
+            "{**}",
+            "{**,x}",
+            "{x,**}",
+            "*{*}",
+            "{*}*",
+            "{*,x}*",
+            "*{*,x}",
+            "***",
+            "****",
+            "{***,x}",
+            "**{**}",
+            "{**}{**}",
+            "**/*.rpm",
+            "{**}/*.rpm",
+            "{**,x}/*.rpm",
+            "a/**",
+            "a/{**}",
+            "a/{**,x}",
+            "a/**/*.rpm",
+            "a/{**}/*.rpm",
+        ] {
+            assert_collect_matches_raw(dir.path(), &candidates, pattern);
+        }
+    }
+
+    #[test]
+    fn escaping_alternates_are_rejected() {
+        for pattern in [
+            "{../outside,inside}/*.txt",
+            "{..,inside}/*.txt",
+            "{.,inside}/*.txt",
+            "{a/b,c}/*.txt",
+            "{{a,b},c}/*.txt",
+            "{a,,b}/*.txt",
+            "{a,b/*.txt",
+            "a,b}/*.txt",
+        ] {
+            assert!(
+                matches!(
+                    ArtifactSpec::new("text", pattern),
+                    Err(ArtifactError::InvalidSpec { .. })
+                ),
+                "pattern {pattern:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn directories_matching_a_glob_are_not_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "RPMS/sub.rpm/inner.txt", b"x");
+        write(dir.path(), "RPMS/a.rpm", b"abc");
+        let manifest = collect_ok(dir.path(), &[spec("rpm", "RPMS/*.rpm")]);
+        assert_eq!(paths(&manifest), ["RPMS/a.rpm"]);
+    }
+
+    #[test]
+    fn metrics_record_timing_collected_and_result() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.pkg", b"abc");
+        write(dir.path(), "b.pkg", b"abc");
+        let metrics = Metrics::new();
+        collect(dir.path(), "demo", &[spec("pkg", "*.pkg")], &metrics).unwrap();
+        assert!(collect(dir.path(), "demo", &[spec("pkg", "*.missing")], &metrics).is_err());
+        let snapshot = metrics.snapshot();
+        let count = |name: &str| {
+            snapshot
+                .iter()
+                .find(|entry| entry.name == name)
+                .map(|entry| entry.counter.count)
+        };
+        assert_eq!(count("stage.artifacts"), Some(2));
+        assert_eq!(count("artifacts.collected"), Some(2));
+        assert_eq!(count("artifacts.demo.ok"), Some(1));
+        assert_eq!(count("artifacts.demo.error"), Some(1));
+    }
+
+    #[test]
+    fn invalid_backend_id_records_fixed_metric() {
+        let dir = tempfile::tempdir().unwrap();
+        let metrics = Metrics::new();
+        for backend in ["bad\nid", ""] {
+            assert!(matches!(
+                collect(dir.path(), backend, &[], &metrics).unwrap_err(),
+                ArtifactError::InvalidBackend { .. }
+            ));
+        }
+        for backend in ["bad_id", "invalid_backend", "error"] {
+            assert!(matches!(
+                collect(dir.path(), backend, &[], &metrics).unwrap_err(),
+                ArtifactError::EmptyDeclaration
+            ));
+        }
+        let snapshot = metrics.snapshot();
+        let count = |name: &str| {
+            snapshot
+                .iter()
+                .find(|entry| entry.name == name)
+                .map(|entry| entry.counter.count)
+        };
+        assert_eq!(count("artifacts.error.invalid_backend"), Some(2));
+        assert_eq!(count("artifacts.bad_id.error"), Some(1));
+        assert_eq!(count("artifacts.invalid_backend.error"), Some(1));
+        assert_eq!(count("artifacts.error.error"), Some(1));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn manifest_json_escapes_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a\"b.pkg", b"abc");
+        let manifest = collect_ok(dir.path(), &[spec("pkg", "*.pkg")]);
+        let parsed: serde_json::Value = serde_json::from_str(&manifest.to_json()).unwrap();
+        assert_eq!(parsed["artifacts"][0]["path"], "a\"b.pkg");
+    }
+
+    #[test]
+    fn hidden_files_match_star() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), ".hidden.pkg", b"abc");
+        write(dir.path(), "visible.pkg", b"abc");
+        let manifest = collect_ok(dir.path(), &[spec("pkg", "*.pkg")]);
+        assert_eq!(paths(&manifest), [".hidden.pkg", "visible.pkg"]);
+    }
+
+    #[test]
+    fn large_file_is_hashed_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents: Vec<u8> = (0..=255u8).cycle().take(1024 * 1024).collect();
+        write(dir.path(), "big.pkg", &contents);
+        let manifest = collect_ok(dir.path(), &[spec("pkg", "*.pkg")]);
+        assert_eq!(manifest.artifacts[0].size, 1024 * 1024);
+        assert_eq!(
+            manifest.artifacts[0].sha256,
+            "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83"
+        );
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
+        use std::os::unix::fs::symlink;
+
+        #[test]
+        fn symlink_file_escaping_the_root_is_rejected() {
+            let parent = tempfile::tempdir().unwrap();
+            write(parent.path(), "outside/secret.rpm", b"secret");
+            write(parent.path(), "root/RPMS/a.rpm", b"abc");
+            symlink(
+                parent.path().join("outside/secret.rpm"),
+                parent.path().join("root/RPMS/evil.rpm"),
+            )
+            .unwrap();
+            let err = collect(
+                &parent.path().join("root"),
+                "demo",
+                &[spec("rpm", "RPMS/*.rpm")],
+                &Metrics::new(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, ArtifactError::SymlinkEscape { .. }), "{err}");
+        }
+
+        #[test]
+        fn symlink_file_inside_the_root_is_collected() {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "RPMS/real.rpm", b"abc");
+            symlink("real.rpm", dir.path().join("RPMS/link.rpm")).unwrap();
+            let manifest = collect_ok(dir.path(), &[spec("rpm", "RPMS/*.rpm")]);
+            assert_eq!(paths(&manifest), ["RPMS/link.rpm", "RPMS/real.rpm"]);
+            assert_eq!(manifest.artifacts[0].sha256, manifest.artifacts[1].sha256);
+        }
+
+        #[test]
+        fn symlinked_directory_is_never_traversed() {
+            let parent = tempfile::tempdir().unwrap();
+            write(parent.path(), "outside/secret.rpm", b"secret");
+            write(parent.path(), "root/RPMS/a.rpm", b"abc");
+            symlink(
+                parent.path().join("outside"),
+                parent.path().join("root/RPMS/link"),
+            )
+            .unwrap();
+            // A glob that can match under the link fails loudly.
+            let err = collect(
+                &parent.path().join("root"),
+                "demo",
+                &[spec("rpm", "RPMS/**/*.rpm")],
+                &Metrics::new(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, ArtifactError::SymlinkEscape { .. }), "{err}");
+            // A glob confined to RPMS itself never reaches the link.
+            let manifest = collect_ok(&parent.path().join("root"), &[spec("rpm", "RPMS/*.rpm")]);
+            assert_eq!(paths(&manifest), ["RPMS/a.rpm"]);
+        }
+
+        #[test]
+        fn internal_symlinked_directory_fails_when_relevant() {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "real/a.rpm", b"abc");
+            symlink("real", dir.path().join("link")).unwrap();
+            let err = collect(
+                dir.path(),
+                "demo",
+                &[spec("rpm", "link/*.rpm")],
+                &Metrics::new(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ArtifactError::SymlinkDirectory { .. }),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn broken_symlink_matching_a_glob_fails() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("RPMS")).unwrap();
+            symlink("missing.rpm", dir.path().join("RPMS/broken.rpm")).unwrap();
+            let err = collect(
+                dir.path(),
+                "demo",
+                &[spec("rpm", "RPMS/*.rpm")],
+                &Metrics::new(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, ArtifactError::Io { .. }), "{err}");
+        }
+
+        #[test]
+        fn unrelated_symlinks_are_ignored() {
+            let parent = tempfile::tempdir().unwrap();
+            write(parent.path(), "outside/secret.txt", b"secret");
+            write(parent.path(), "root/RPMS/a.rpm", b"abc");
+            symlink(
+                parent.path().join("outside"),
+                parent.path().join("root/evil"),
+            )
+            .unwrap();
+            symlink(
+                parent.path().join("outside/secret.txt"),
+                parent.path().join("root/evil.txt"),
+            )
+            .unwrap();
+            let manifest = collect_ok(&parent.path().join("root"), &[spec("rpm", "RPMS/*.rpm")]);
+            assert_eq!(paths(&manifest), ["RPMS/a.rpm"]);
+        }
+
+        #[test]
+        fn fifo_matching_a_glob_is_rejected() {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo = dir.path().join("pipe.pkg");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let err =
+                collect(dir.path(), "demo", &[spec("pkg", "*.pkg")], &Metrics::new()).unwrap_err();
+            assert!(
+                matches!(err, ArtifactError::UnsupportedFileType { .. }),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn root_may_be_a_symlink_to_the_build_root() {
+            let parent = tempfile::tempdir().unwrap();
+            write(parent.path(), "root/RPMS/a.rpm", b"abc");
+            symlink(parent.path().join("root"), parent.path().join("link")).unwrap();
+            let manifest = collect_ok(&parent.path().join("link"), &[spec("rpm", "RPMS/*.rpm")]);
+            assert_eq!(paths(&manifest), ["RPMS/a.rpm"]);
+        }
+
+        #[test]
+        fn alternate_spec_ignores_unrelated_escaping_symlink() {
+            let parent = tempfile::tempdir().unwrap();
+            write(parent.path(), "outside/secret.txt", b"secret");
+            write(parent.path(), "root/RPMS/a.rpm", b"a");
+            write(parent.path(), "root/SRPMS/b.rpm", b"b");
+            symlink(
+                parent.path().join("outside"),
+                parent.path().join("root/evil"),
+            )
+            .unwrap();
+            symlink("missing", parent.path().join("root/broken")).unwrap();
+            let manifest = collect_ok(
+                &parent.path().join("root"),
+                &[spec("rpm", "{RPMS,SRPMS}/*.rpm")],
+            );
+            assert_eq!(paths(&manifest), ["RPMS/a.rpm", "SRPMS/b.rpm"]);
+        }
+
+        #[test]
+        fn alternate_double_star_ignores_unrelated_escaping_symlink() {
+            let parent = tempfile::tempdir().unwrap();
+            write(parent.path(), "outside/secret.txt", b"secret");
+            write(parent.path(), "root/x.rpm", b"x");
+            write(parent.path(), "root/a/x.rpm", b"x");
+            write(parent.path(), "root/x/b.rpm", b"x");
+            std::fs::create_dir_all(parent.path().join("root/deep/deeper")).unwrap();
+            symlink(
+                parent.path().join("outside"),
+                parent.path().join("root/deep/deeper/evil"),
+            )
+            .unwrap();
+            for (pattern, expected) in [
+                ("{**}", vec!["x.rpm"]),
+                ("{**,x}/*.rpm", vec!["a/x.rpm", "x/b.rpm"]),
+                ("*{*}/*.rpm", vec!["a/x.rpm", "x/b.rpm"]),
+            ] {
+                let manifest = collect_ok(&parent.path().join("root"), &[spec("rpm", pattern)]);
+                assert_eq!(paths(&manifest), expected, "pattern {pattern:?}");
+            }
+            let err = collect(
+                &parent.path().join("root"),
+                "demo",
+                &[spec("rpm", "**/*.rpm")],
+                &Metrics::new(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, ArtifactError::SymlinkEscape { .. }), "{err}");
+
+            let parent = tempfile::tempdir().unwrap();
+            write(parent.path(), "outside/secret.txt", b"secret");
+            write(parent.path(), "root/x.rpm", b"x");
+            symlink(
+                parent.path().join("outside/secret.txt"),
+                parent.path().join("root/evil.rpm"),
+            )
+            .unwrap();
+            let err = collect(
+                &parent.path().join("root"),
+                "demo",
+                &[spec("rpm", "{**}")],
+                &Metrics::new(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, ArtifactError::SymlinkEscape { .. }), "{err}");
+        }
+
+        #[test]
+        fn alternate_double_star_ignores_unreadable_deep_directory() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "a/x.rpm", b"x");
+            write(dir.path(), "deep/deeper/b.txt", b"b");
+            let deeper = dir.path().join("deep/deeper");
+            std::fs::set_permissions(&deeper, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let result = collect(
+                dir.path(),
+                "demo",
+                &[spec("rpm", "{**,x}/*.rpm")],
+                &Metrics::new(),
+            );
+            std::fs::set_permissions(&deeper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(paths(&result.unwrap()), ["a/x.rpm"]);
+        }
+
+        #[test]
+        fn unreadable_pruned_directory_is_ignored_relevant_one_fails() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), "RPMS/a.rpm", b"abc");
+            write(dir.path(), "OTHER/b.txt", b"b");
+            let other = dir.path().join("OTHER");
+            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let manifest = collect_ok(dir.path(), &[spec("rpm", "RPMS/*.rpm")]);
+            assert_eq!(paths(&manifest), ["RPMS/a.rpm"]);
+            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let rpms = dir.path().join("RPMS");
+            std::fs::set_permissions(&rpms, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = collect(
+                dir.path(),
+                "demo",
+                &[spec("rpm", "RPMS/*.rpm")],
+                &Metrics::new(),
+            )
+            .unwrap_err();
+            std::fs::set_permissions(&rpms, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(err, ArtifactError::Io { .. }), "{err}");
+        }
+
+        // APFS rejects non-UTF-8 names at creation, so this case
+        // only exists on Linux filesystems.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn non_utf8_matched_path_is_rejected() {
+            use std::os::unix::ffi::OsStrExt;
+            let dir = tempfile::tempdir().unwrap();
+            let name = OsStr::from_bytes(b"bad-\xff.pkg");
+            std::fs::write(dir.path().join(name), b"abc").unwrap();
+            let err =
+                collect(dir.path(), "demo", &[spec("pkg", "*.pkg")], &Metrics::new()).unwrap_err();
+            assert!(matches!(err, ArtifactError::NonUtf8Path { .. }), "{err}");
+        }
+    }
+}

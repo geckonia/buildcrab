@@ -20,7 +20,7 @@ buildcrab is the Rust build engine replacing obs-build: prepare a minimal contai
 - The core carries no distro assumptions: version constraints, architecture names, distro identifiers, and output kinds are opaque strings the backend owns. Distro-specific environment preparation belongs to the backend, not the core.
 - A format is claimed only when its backend's dual-run corpus is clean; unsupported fails loudly, never silently.
 - Detection returns a backend only for a unique match; ambiguity is surfaced for explicit selection, never resolved by registration or id order.
-- Observability from the start: stages time themselves through `buildcrab-core::metrics`, events count by backend/result; a new stage or backend records counters in the same change, not as a follow-up.
+- Observability: stages time themselves through `buildcrab-core::metrics`, events count by backend/result; a new stage or backend records counters in the same change.
 
 ## Follow-ups
 
@@ -34,4 +34,4 @@ buildcrab is the Rust build engine replacing obs-build: prepare a minimal contai
 ## Docs
 
 - Code comments state current fact/why, short; no narration. Docs describe the current state only: facts, no prose, no history, no dates, no who decided it. Samples use generic words. Gaps live in issues, not in the doc.
-- `docs/design.md` is the scope: what gets implemented and what is left behind as crust.
+- `docs/design.md` defines the scope: what gets implemented and what stays out.

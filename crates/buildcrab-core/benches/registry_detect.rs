@@ -1,11 +1,8 @@
 //! Micro-benchmarks for the registry and metrics hot paths.
 //!
 //! Detection runs once per build request and recording once per
-//! stage/event, so neither is throughput-critical today; the benches
-//! exist from the start so a regression in either is measurable
-//! against a baseline instead of argued about. Informational: CI
-//! compiles them (`cargo bench --no-run`), it does not gate on
-//! absolute time.
+//! stage/event. CI compiles the benches (`cargo bench --no-run`);
+//! absolute timings on shared runners are informational.
 
 use buildcrab_core::backend::{BackendError, BuildRequest, Declaration, RecipeBackend, Registry};
 use buildcrab_core::metrics::Metrics;

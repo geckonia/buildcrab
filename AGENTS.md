@@ -11,8 +11,8 @@ buildcrab is the Rust build engine replacing obs-build: prepare a minimal contai
 ## Before pushing
 
 - Run the adversarial review (OCR) over the exact final diff. Fix what it finds, then one verification re-OCR, then push.
-- Full local gate on the final tree: `scripts/check-narration-comments.py origin/main`, `cargo fmt --check`, `cargo clippy --all-targets --features gen -- -D warnings`, `cargo test --locked`, `cargo test --locked --features gen --bin buildcrab-gen` (plain workspace test silently skips the feature-gated generator), `cargo bench --locked --workspace --no-run`. All green before pushing; CI on the pushed head is the arbiter.
-- Regenerate `man/` and `completions/` with the generator and commit the result; CI fails on drift.
+- Full local gate on the final tree: `cargo fmt --check`, `cargo clippy --all-targets --features gen -- -D warnings`, `cargo test --locked`, `cargo test --locked --features gen --bin buildcrab-gen` (plain workspace test silently skips the feature-gated generator), `cargo bench --locked --workspace --no-run`. All green before pushing; CI on the pushed head is the arbiter.
+- Regenerate `man/` and `completions/` with the generator and commit the result; CI fails on drift. Generated files are listed in `.narration-allowlist`; a new generated file gets an entry there.
 - New behaviour gets a test. Tests live at the proper level; don't duplicate coverage buildcrab already has.
 
 ## Rules that bind this repo
@@ -33,5 +33,5 @@ buildcrab is the Rust build engine replacing obs-build: prepare a minimal contai
 
 ## Docs
 
-- Code comments state current fact/why, short; no narration. Docs describe the current state only: facts, no prose, no history, no dates, no who decided it. Samples use generic words. Gaps live in issues, not in the doc.
+- Code comments state current fact/why, short; no narration. CI scans added comments with `geckonia/narration-check-action`; the checker lives in that repository, not in this tree. Docs describe the current state only: facts, no prose, no history, no dates, no who decided it. Samples use generic words. Gaps live in issues, not in the doc.
 - `docs/design.md` defines the scope: what gets implemented and what stays out.

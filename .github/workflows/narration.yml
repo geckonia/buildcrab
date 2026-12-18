@@ -20,13 +20,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Flag narration in comments added by the diff
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          scripts/check-narration-comments.py --self-test
-          base="$BASE_SHA"
-          case "$base" in
-            ""|0000000000000000000000000000000000000000) base="HEAD~1" ;;
-          esac
-          scripts/check-narration-comments.py "$base"
+      - uses: geckonia/narration-check-action@387ece2f9d7350853886f4648496182912bd582a # v1.0.0
+        with:
+          scan: diff
+          base: ${{ github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || 'HEAD^' }}
+          allowlist-file: .narration-allowlist

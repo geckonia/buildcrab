@@ -101,9 +101,8 @@ jobs:
       - run: cargo audit
 
   rust-bench:
-    # Benchmarks compile in CI from the start; absolute timings are
-    # informational (shared runners), so this gates on building, not
-    # on running them.
+    # Benchmarks compile in CI; absolute timings on shared runners
+    # are informational, so this gates on building, not running.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

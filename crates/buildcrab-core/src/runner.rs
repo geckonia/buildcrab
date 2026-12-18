@@ -1,0 +1,3897 @@
+//! Container runner: root preparation and podman/docker invocation.
+//!
+//! The prepared root is a host directory bind-mounted into the
+//! container at a fixed mount point. `proc`, `sys`, `dev/pts` and
+//! shared memory are bind mounts from the container-engine host, so
+//! root preparation itself creates only directories, engine-owned
+//! files, and the build user/group entries inside the root; it never
+//! mounts anything, never follows a symlink inside the root, and
+//! never writes a hardlinked file inside the root.
+//! Commands are typed argv throughout: no shell is involved in
+//! constructing or executing an invocation.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::Stage;
+use crate::backend::BuildCommand;
+use crate::install::{ExecutorError, InstallStep, StepExecutor, StepOutcome};
+use crate::metrics::{Metrics, stage_metric};
+
+/// Absolute POSIX path inside the container or the prepared root.
+/// Kept as a string so construction is identical on every host OS.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PosixPath(String);
+
+impl PosixPath {
+    pub fn new(path: impl Into<String>) -> Result<Self, RunnerError> {
+        let path = path.into();
+        let invalid = |reason: &str| RunnerError::InvalidPosixPath {
+            path: path.clone(),
+            reason: reason.to_owned(),
+        };
+        if !path.starts_with('/') {
+            return Err(invalid("path must be absolute"));
+        }
+        if path.chars().any(|c| c == ':' || c.is_control()) {
+            return Err(invalid("path must not contain ':' or control characters"));
+        }
+        if path.len() > 1 && path.ends_with('/') {
+            return Err(invalid("path must not end with '/'"));
+        }
+        for component in path[1..].split('/') {
+            if path.len() > 1 && component.is_empty() {
+                return Err(invalid("path must not contain empty components"));
+            }
+            if component == "." || component == ".." {
+                return Err(invalid("path must not contain '.' or '..' components"));
+            }
+        }
+        Ok(Self(path))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Path relative to the root, without the leading `/`.
+    pub fn relative(&self) -> &str {
+        self.0.strip_prefix('/').unwrap_or(&self.0)
+    }
+
+    /// Append one path component.
+    pub fn join(&self, component: &str) -> Result<Self, RunnerError> {
+        if component.is_empty()
+            || component.contains('/')
+            || component == "."
+            || component == ".."
+            || component.chars().any(|c| c == ':' || c.is_control())
+        {
+            return Err(RunnerError::InvalidPosixPath {
+                path: component.to_owned(),
+                reason: "join component must be a single name".to_owned(),
+            });
+        }
+        if self.0 == "/" {
+            Self::new(format!("/{component}"))
+        } else {
+            Self::new(format!("{}/{component}", self.0))
+        }
+    }
+
+    /// Append another absolute path below this one.
+    pub fn join_path(&self, other: &PosixPath) -> Self {
+        if other.0 == "/" {
+            self.clone()
+        } else if self.0 == "/" {
+            other.clone()
+        } else {
+            Self(format!("{}{}", self.0, other.0))
+        }
+    }
+}
+
+impl std::fmt::Display for PosixPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The unprivileged user builds run as inside the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildUser {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: PosixPath,
+    pub shell: PosixPath,
+}
+
+impl BuildUser {
+    pub fn new(
+        name: impl Into<String>,
+        uid: u32,
+        gid: u32,
+        home: PosixPath,
+        shell: PosixPath,
+    ) -> Result<Self, RunnerError> {
+        let name = name.into();
+        if !valid_user_name(&name) {
+            return Err(RunnerError::InvalidUserName(name));
+        }
+        if uid == 0 || gid == 0 || uid == u32::MAX || gid == u32::MAX {
+            return Err(RunnerError::InvalidUserId { uid, gid });
+        }
+        for (path, what) in [(&home, "home"), (&shell, "shell")] {
+            if collides_engine_file(path) {
+                return Err(RunnerError::InvalidPosixPath {
+                    path: path.to_string(),
+                    reason: format!(
+                        "build user {what} must not be at or under an engine-owned file"
+                    ),
+                });
+            }
+        }
+        let home_first = home.relative().split('/').next().unwrap_or("");
+        if home.as_str() == "/" || matches!(home_first, "proc" | "sys" | "dev") {
+            return Err(RunnerError::InvalidPosixPath {
+                path: home.to_string(),
+                reason: "build user home must be a directory inside the root".to_owned(),
+            });
+        }
+        let shell_first = shell.relative().split('/').next().unwrap_or("");
+        if shell.as_str() == "/" || matches!(shell_first, "proc" | "sys" | "dev") {
+            return Err(RunnerError::InvalidPosixPath {
+                path: shell.to_string(),
+                reason: "build user shell must name a file inside the root".to_owned(),
+            });
+        }
+        if path_at_or_under(&home, shell.as_str()) {
+            return Err(RunnerError::InvalidPosixPath {
+                path: home.to_string(),
+                reason: "build user home must not be at or under the shell".to_owned(),
+            });
+        }
+        for (path, what) in [(&home, "home"), (&shell, "shell")] {
+            if path
+                .as_str()
+                .chars()
+                .any(|c| c == ':' || c == '\\' || c.is_control())
+            {
+                return Err(RunnerError::InvalidPosixPath {
+                    path: path.to_string(),
+                    reason: format!(
+                        "build user {what} must not contain ':', '\\' or control characters"
+                    ),
+                });
+            }
+        }
+        Ok(Self {
+            name,
+            uid,
+            gid,
+            home,
+            shell,
+        })
+    }
+
+    /// The `abuild` user with a caller-chosen fixed uid/gid mapping.
+    pub fn abuild(uid: u32, gid: u32) -> Result<Self, RunnerError> {
+        Self::new(
+            "abuild",
+            uid,
+            gid,
+            PosixPath::new("/home/abuild")?,
+            PosixPath::new("/bin/sh")?,
+        )
+    }
+}
+
+/// Engine-owned files inside the root; a home at or under one
+/// would create a directory where the file belongs, and a shell
+/// at or under one can never name a program.
+const ENGINE_FILES: &[&str] = &["/etc/passwd", "/etc/group", "/etc/hostname", "/etc/hosts"];
+
+fn path_at_or_under(path: &PosixPath, ancestor: &str) -> bool {
+    path.as_str() == ancestor
+        || path
+            .as_str()
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn collides_engine_file(path: &PosixPath) -> bool {
+    ENGINE_FILES.iter().any(|file| path_at_or_under(path, file))
+}
+
+fn valid_user_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+}
+
+/// Directory layout of the prepared root. Legacy roots differ from
+/// current ones in merged-`/usr`, the runtime directory, and where
+/// shared memory lives; all three are data here, not assumptions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootLayout {
+    pub merged_usr: bool,
+    pub runtime_dir: Option<PosixPath>,
+    pub shm_dir: PosixPath,
+}
+
+impl RootLayout {
+    pub fn modern() -> Self {
+        Self {
+            merged_usr: true,
+            runtime_dir: Some(PosixPath("/run".to_owned())),
+            shm_dir: PosixPath("/dev/shm".to_owned()),
+        }
+    }
+
+    /// Pre-merged-`/usr` root with no runtime directory.
+    pub fn legacy() -> Self {
+        Self {
+            merged_usr: false,
+            runtime_dir: None,
+            shm_dir: PosixPath("/dev/shm".to_owned()),
+        }
+    }
+}
+
+impl Default for RootLayout {
+    fn default() -> Self {
+        Self::modern()
+    }
+}
+
+/// A prepared root: host directory, container mount point, hostname,
+/// build user, and layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootSpec {
+    pub host_root: PathBuf,
+    pub mount_point: PosixPath,
+    pub hostname: String,
+    pub user: BuildUser,
+    pub layout: RootLayout,
+}
+
+impl RootSpec {
+    pub fn new(
+        host_root: PathBuf,
+        hostname: impl Into<String>,
+        user: BuildUser,
+    ) -> Result<Self, RunnerError> {
+        let hostname = hostname.into();
+        if host_root.as_os_str().is_empty() {
+            return Err(RunnerError::InvalidRootPath(
+                "host root must not be empty".to_owned(),
+            ));
+        }
+        if !valid_hostname(&hostname) {
+            return Err(RunnerError::InvalidHostname(hostname));
+        }
+        Ok(Self {
+            host_root,
+            mount_point: PosixPath("/buildroot".to_owned()),
+            hostname,
+            user,
+            layout: RootLayout::default(),
+        })
+    }
+
+    pub fn with_mount_point(mut self, mount_point: PosixPath) -> Result<Self, RunnerError> {
+        let first = mount_point.relative().split('/').next().unwrap_or("");
+        if mount_point.as_str() == "/" || matches!(first, "proc" | "sys" | "dev") {
+            return Err(RunnerError::InvalidMountPoint(mount_point.to_string()));
+        }
+        self.mount_point = mount_point;
+        Ok(self)
+    }
+
+    pub fn with_layout(mut self, layout: RootLayout) -> Self {
+        self.layout = layout;
+        self
+    }
+}
+
+fn valid_hostname(hostname: &str) -> bool {
+    !hostname.is_empty()
+        && hostname.len() <= 253
+        && hostname.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// One bind mount. `source` is a path on the container-engine host;
+/// `target` is inside the container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindMount {
+    pub source: String,
+    pub target: PosixPath,
+    pub read_only: bool,
+}
+
+impl BindMount {
+    pub fn new(
+        source: impl Into<String>,
+        target: PosixPath,
+        read_only: bool,
+    ) -> Result<Self, RunnerError> {
+        let mount = Self {
+            source: source.into(),
+            target,
+            read_only,
+        };
+        mount.validate()?;
+        Ok(mount)
+    }
+}
+
+impl BindMount {
+    fn validate(&self) -> Result<(), RunnerError> {
+        // `--mount` values are comma-separated; a comma or control
+        // character in either side cannot be represented. A `//`
+        // source prefix is the rendered Windows UNC form, not a
+        // POSIX engine path.
+        let unrepresentable = |value: &str| {
+            value
+                .chars()
+                .any(|c| c == ',' || c == '\0' || c.is_control())
+        };
+        if !self.source.starts_with('/')
+            || self.source.starts_with("//")
+            || unrepresentable(&self.source)
+        {
+            return Err(RunnerError::InvalidBindSource(self.source.clone()));
+        }
+        if unrepresentable(self.target.as_str()) {
+            return Err(RunnerError::InvalidBindTarget(self.target.to_string()));
+        }
+        Ok(())
+    }
+}
+
+/// Directory to create inside the root, relative to the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirSpec {
+    pub relative: String,
+    pub mode: u32,
+}
+
+/// Engine-owned file to write inside the root, relative to the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSpec {
+    pub relative: String,
+    pub contents: String,
+    pub mode: u32,
+}
+
+/// Local layout of the prepared root: directories and engine-owned
+/// files, derived from a [`RootSpec`] without touching the
+/// filesystem. Holds no bind mounts, so planning local preparation
+/// never applies runtime bind-source rules to the host root path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootLayoutPlan {
+    pub dirs: Vec<DirSpec>,
+    pub files: Vec<FileSpec>,
+}
+
+/// Everything container invocation needs, derived from a
+/// [`RootSpec`] without touching the filesystem: the local layout
+/// plus the runtime bind mounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootPrepPlan {
+    pub dirs: Vec<DirSpec>,
+    pub files: Vec<FileSpec>,
+    /// Root, `proc`, `sys`, `dev/pts`, and shared-memory binds.
+    pub binds: Vec<BindMount>,
+    /// Device-node binds (`null`, `zero`, …) under the root's `dev`.
+    pub devices: Vec<BindMount>,
+}
+
+const DEVICE_NAMES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
+
+fn push_dir(dirs: &mut Vec<DirSpec>, relative: &str, mode: u32) {
+    if !dirs.iter().any(|d| d.relative == relative) {
+        dirs.push(DirSpec {
+            relative: relative.to_owned(),
+            mode,
+        });
+    }
+}
+
+fn push_dir_with_parents(dirs: &mut Vec<DirSpec>, relative: &str, mode: u32) {
+    let mut prefix = String::new();
+    for component in relative.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(component);
+        push_dir(dirs, &prefix, if prefix == relative { mode } else { 0o755 });
+    }
+}
+
+impl RootLayoutPlan {
+    pub fn new(root: &RootSpec) -> Result<Self, RunnerError> {
+        if root.host_root.as_os_str().is_empty() {
+            return Err(RunnerError::InvalidRootPath(
+                "host root must not be empty".to_owned(),
+            ));
+        }
+        if !valid_hostname(&root.hostname) {
+            return Err(RunnerError::InvalidHostname(root.hostname.clone()));
+        }
+        let mount_first = root.mount_point.relative().split('/').next().unwrap_or("");
+        if root.mount_point.as_str() == "/" || matches!(mount_first, "proc" | "sys" | "dev") {
+            return Err(RunnerError::InvalidMountPoint(root.mount_point.to_string()));
+        }
+        // Re-run user validation: fields are public.
+        BuildUser::new(
+            root.user.name.clone(),
+            root.user.uid,
+            root.user.gid,
+            root.user.home.clone(),
+            root.user.shell.clone(),
+        )?;
+        let shm = &root.layout.shm_dir;
+        if !(shm.as_str().starts_with("/dev/") || shm.as_str().starts_with("/run/")) {
+            return Err(RunnerError::InvalidLayout(format!(
+                "shared-memory directory {shm} is not under /dev or /run"
+            )));
+        }
+        let shm_component = shm.relative().split('/').nth(1).unwrap_or("");
+        if shm.as_str().starts_with("/dev/")
+            && (shm_component == "pts" || DEVICE_NAMES.contains(&shm_component))
+        {
+            return Err(RunnerError::InvalidLayout(format!(
+                "shared-memory directory {shm} collides with a reserved device bind"
+            )));
+        }
+        if let Some(runtime) = &root.layout.runtime_dir
+            && runtime.relative().split('/').next() != Some("run")
+        {
+            return Err(RunnerError::InvalidLayout(format!(
+                "runtime directory {runtime} is not under /run"
+            )));
+        }
+        for (path, what) in [(&root.user.home, "home"), (&root.user.shell, "shell")] {
+            if path_at_or_under(path, shm.as_str()) {
+                return Err(RunnerError::InvalidLayout(format!(
+                    "build user {what} {path} is under the shared-memory bind {shm}"
+                )));
+            }
+        }
+        if let Some(runtime) = &root.layout.runtime_dir
+            && path_at_or_under(runtime, shm.as_str())
+        {
+            return Err(RunnerError::InvalidLayout(format!(
+                "runtime directory {runtime} is under the shared-memory bind {shm}"
+            )));
+        }
+        if shm.as_str().contains('\\')
+            || root
+                .layout
+                .runtime_dir
+                .as_ref()
+                .is_some_and(|runtime| runtime.as_str().contains('\\'))
+        {
+            return Err(RunnerError::InvalidLayout(
+                "shared-memory and runtime directories must not contain '\\'".to_owned(),
+            ));
+        }
+
+        let mut dirs: Vec<DirSpec> = Vec::new();
+        push_dir(&mut dirs, "etc", 0o755);
+        push_dir(&mut dirs, "proc", 0o555);
+        push_dir(&mut dirs, "sys", 0o555);
+        push_dir(&mut dirs, "dev", 0o755);
+        push_dir(&mut dirs, "dev/pts", 0o755);
+        push_dir(&mut dirs, "tmp", 0o1777);
+        push_dir_with_parents(&mut dirs, shm.relative(), 0o1777);
+        if let Some(runtime) = &root.layout.runtime_dir {
+            push_dir_with_parents(&mut dirs, runtime.relative(), 0o755);
+        }
+        if root.layout.merged_usr {
+            push_dir(&mut dirs, "usr", 0o755);
+            push_dir(&mut dirs, "usr/bin", 0o755);
+            push_dir(&mut dirs, "usr/lib", 0o755);
+        } else {
+            push_dir(&mut dirs, "bin", 0o755);
+            push_dir(&mut dirs, "lib", 0o755);
+            push_dir(&mut dirs, "sbin", 0o755);
+            push_dir(&mut dirs, "usr", 0o755);
+            push_dir(&mut dirs, "usr/bin", 0o755);
+            push_dir(&mut dirs, "usr/lib", 0o755);
+        }
+        push_dir_with_parents(&mut dirs, root.user.home.relative(), 0o755);
+
+        // A shell naming a planned directory can never be
+        // executed: preparation creates it as a directory. The
+        // mount point is the root itself inside the container,
+        // likewise a directory there.
+        let shell = &root.user.shell;
+        if shell == &root.mount_point || dirs.iter().any(|dir| dir.relative == shell.relative()) {
+            return Err(RunnerError::InvalidLayout(format!(
+                "build user shell {shell} coincides with a planned directory"
+            )));
+        }
+
+        let files = vec![
+            FileSpec {
+                relative: "etc/hostname".to_owned(),
+                contents: format!("{}\n", root.hostname),
+                mode: 0o644,
+            },
+            FileSpec {
+                relative: "etc/hosts".to_owned(),
+                contents: format!(
+                    "127.0.0.1 localhost {}\n::1 localhost ip6-localhost\n",
+                    root.hostname
+                ),
+                mode: 0o644,
+            },
+        ];
+
+        Ok(Self { dirs, files })
+    }
+}
+
+impl RootPrepPlan {
+    pub fn new(root: &RootSpec) -> Result<Self, RunnerError> {
+        let layout = RootLayoutPlan::new(root)?;
+        let mount = &root.mount_point;
+        let shm = &root.layout.shm_dir;
+        let host_root = host_path_string(&root.host_root)?;
+        let binds = vec![
+            BindMount::new(host_root, mount.clone(), false)?,
+            BindMount::new("/proc", mount.join("proc")?, false)?,
+            BindMount::new("/sys", mount.join("sys")?, true)?,
+            BindMount::new(
+                "/dev/pts",
+                mount.join_path(&PosixPath::new("/dev/pts")?),
+                false,
+            )?,
+            BindMount::new("/dev/shm", mount.join_path(shm), false)?,
+        ];
+        let mut devices = Vec::new();
+        for name in DEVICE_NAMES {
+            devices.push(BindMount::new(
+                format!("/dev/{name}"),
+                mount.join_path(&PosixPath::new(format!("/dev/{name}"))?),
+                false,
+            )?);
+        }
+
+        let mut targets = std::collections::BTreeSet::new();
+        for mount in binds.iter().chain(devices.iter()) {
+            if !targets.insert(mount.target.as_str()) {
+                return Err(RunnerError::DuplicateMountTarget(mount.target.to_string()));
+            }
+        }
+
+        Ok(Self {
+            dirs: layout.dirs,
+            files: layout.files,
+            binds,
+            devices,
+        })
+    }
+
+    /// All mounts in nesting order: root first, then its children.
+    pub fn mounts(&self) -> impl Iterator<Item = &BindMount> {
+        self.binds.iter().chain(self.devices.iter())
+    }
+}
+
+/// Host path as the container engine sees it. Invocation requires an
+/// absolute POSIX path; local preparation does not use this.
+/// Separator normalization applies on Windows only: on Unix a
+/// backslash is a literal name character and is preserved.
+fn host_path_string(path: &Path) -> Result<String, RunnerError> {
+    let rendered = path
+        .to_str()
+        .ok_or_else(|| RunnerError::NonUtf8Path(path.to_path_buf()))?;
+    // A leading backslash is a Windows UNC, rooted, or verbatim
+    // prefix form; separator replacement would render it as a
+    // POSIX-looking path naming a different source.
+    if rendered.starts_with('\\') {
+        return Err(RunnerError::InvalidBindSource(rendered.to_owned()));
+    }
+    #[cfg(windows)]
+    let rendered = rendered.replace('\\', "/");
+    #[cfg(not(windows))]
+    let rendered = rendered.to_owned();
+    if rendered.is_empty() {
+        return Err(RunnerError::InvalidRootPath(
+            "host root must not be empty".to_owned(),
+        ));
+    }
+    Ok(rendered)
+}
+
+/// Validate one environment entry for typed argv passing.
+pub fn validate_env(key: &str, value: &str) -> Result<(), RunnerError> {
+    let mut chars = key.chars();
+    let valid_key = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_key {
+        return Err(RunnerError::InvalidEnvKey(key.to_owned()));
+    }
+    if value.contains('\0') {
+        return Err(RunnerError::InvalidEnvValue {
+            key: key.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunnerError {
+    InvalidPosixPath { path: String, reason: String },
+    InvalidUserName(String),
+    InvalidUserId { uid: u32, gid: u32 },
+    InvalidHostname(String),
+    InvalidImage(String),
+    InvalidRootPath(String),
+    InvalidMountPoint(String),
+    InvalidLayout(String),
+    InvalidBindSource(String),
+    InvalidBindTarget(String),
+    DuplicateMountTarget(String),
+    InvalidEnvKey(String),
+    InvalidEnvValue { key: String },
+    InvalidLimit(&'static str),
+    NonUtf8Path(PathBuf),
+}
+
+impl std::fmt::Display for RunnerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunnerError::InvalidPosixPath { path, reason } => {
+                write!(f, "invalid path {path:?}: {reason}")
+            }
+            RunnerError::InvalidUserName(name) => write!(f, "invalid user name {name:?}"),
+            RunnerError::InvalidUserId { uid, gid } => {
+                write!(f, "build user uid/gid must not be root: {uid}:{gid}")
+            }
+            RunnerError::InvalidHostname(hostname) => {
+                write!(f, "invalid hostname {hostname:?}")
+            }
+            RunnerError::InvalidImage(image) => write!(f, "invalid image reference {image:?}"),
+            RunnerError::InvalidRootPath(reason) => write!(f, "invalid host root: {reason}"),
+            RunnerError::InvalidMountPoint(path) => {
+                write!(f, "invalid root mount point {path:?}")
+            }
+            RunnerError::InvalidLayout(reason) => write!(f, "invalid root layout: {reason}"),
+            RunnerError::InvalidBindSource(source) => {
+                write!(f, "invalid bind source {source:?}")
+            }
+            RunnerError::InvalidBindTarget(target) => {
+                write!(f, "invalid bind target {target:?}")
+            }
+            RunnerError::DuplicateMountTarget(target) => {
+                write!(f, "duplicate mount target {target:?}")
+            }
+            RunnerError::InvalidEnvKey(key) => write!(f, "invalid environment key {key:?}"),
+            RunnerError::InvalidEnvValue { key } => {
+                write!(f, "invalid environment value for {key}")
+            }
+            RunnerError::InvalidLimit(what) => write!(f, "invalid resource limit: {what}"),
+            RunnerError::NonUtf8Path(path) => write!(f, "path is not UTF-8: {}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for RunnerError {}
+
+/// Outcome of ensuring the build user/group entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountOutcome {
+    Created,
+    Existing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepReport {
+    pub created_dirs: usize,
+    pub existing_dirs: usize,
+    /// Directories left untouched because a symlink already occupies
+    /// the path; the link target is never followed.
+    pub symlinked_dirs: usize,
+    pub written_files: usize,
+    pub user: AccountOutcome,
+    pub group: AccountOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrepError {
+    Plan(RunnerError),
+    NotDirectory {
+        path: PathBuf,
+    },
+    NotRegularFile {
+        path: PathBuf,
+    },
+    UnsafeSymlink {
+        path: PathBuf,
+    },
+    HardlinkedFile {
+        path: PathBuf,
+    },
+    AccountConflict {
+        file: &'static str,
+        detail: String,
+    },
+    MalformedAccountFile {
+        file: &'static str,
+        line: String,
+    },
+    Io {
+        path: PathBuf,
+        kind: std::io::ErrorKind,
+        message: String,
+    },
+}
+
+impl PrepError {
+    /// Preparation failures are always the init stage.
+    pub fn stage(&self) -> Stage {
+        Stage::Init
+    }
+
+    fn io(path: &Path, error: &std::io::Error) -> Self {
+        PrepError::Io {
+            path: path.to_path_buf(),
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for PrepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PrepError::Plan(error) => write!(f, "root prep plan: {error}"),
+            PrepError::NotDirectory { path } => {
+                write!(f, "not a directory: {}", path.display())
+            }
+            PrepError::NotRegularFile { path } => {
+                write!(f, "not a regular file: {}", path.display())
+            }
+            PrepError::UnsafeSymlink { path } => {
+                write!(f, "refusing to follow symlink: {}", path.display())
+            }
+            PrepError::HardlinkedFile { path } => {
+                write!(f, "refusing hardlinked file: {}", path.display())
+            }
+            PrepError::AccountConflict { file, detail } => {
+                write!(f, "account conflict in {file}: {detail}")
+            }
+            PrepError::MalformedAccountFile { file, line } => {
+                write!(f, "malformed line in {file}: {line:?}")
+            }
+            PrepError::Io {
+                path,
+                kind,
+                message,
+            } => write!(f, "I/O error ({kind:?}) at {}: {message}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for PrepError {}
+
+/// Prepare the host root directory: directories, engine-owned files,
+/// and the build user/group entries. Bind mounts from the plan are
+/// created by the container runtime at invocation time, not here.
+/// Idempotent: a second run over a prepared root changes nothing.
+pub fn prepare_root(root: &RootSpec, metrics: &Arc<Metrics>) -> Result<PrepReport, PrepError> {
+    let _timer = metrics.timer(&stage_metric(Stage::Init));
+    match prepare_root_inner(root) {
+        Ok(report) => {
+            metrics.increment("runner.prep.ok");
+            for _ in 0..report.created_dirs {
+                metrics.increment("runner.prep.dirs_created");
+            }
+            Ok(report)
+        }
+        Err(error) => {
+            metrics.increment("runner.prep.failed");
+            Err(error)
+        }
+    }
+}
+
+fn prepare_root_inner(root: &RootSpec) -> Result<PrepReport, PrepError> {
+    let plan = RootLayoutPlan::new(root).map_err(PrepError::Plan)?;
+    let host_root = &root.host_root;
+    match std::fs::symlink_metadata(host_root) {
+        Ok(metadata) if metadata.is_dir() || metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(PrepError::NotDirectory {
+                path: host_root.clone(),
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(host_root).map_err(|e| PrepError::io(host_root, &e))?;
+        }
+        Err(error) => return Err(PrepError::io(host_root, &error)),
+    }
+
+    let mut report = PrepReport {
+        created_dirs: 0,
+        existing_dirs: 0,
+        symlinked_dirs: 0,
+        written_files: 0,
+        user: AccountOutcome::Existing,
+        group: AccountOutcome::Existing,
+    };
+    for dir in &plan.dirs {
+        prepare_dir(host_root, dir, &mut report)?;
+    }
+    for file in &plan.files {
+        if write_engine_file(host_root, file)? {
+            report.written_files += 1;
+        }
+    }
+    (report.user, report.group) = ensure_accounts(host_root, &root.user)?;
+    Ok(report)
+}
+
+fn prepare_dir(host_root: &Path, dir: &DirSpec, report: &mut PrepReport) -> Result<(), PrepError> {
+    let mut current = host_root.to_path_buf();
+    let components: Vec<&str> = dir.relative.split('/').collect();
+    for (index, component) in components.iter().enumerate() {
+        current.push(component);
+        let last = index + 1 == components.len();
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                report.symlinked_dirs += 1;
+                return Ok(());
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                if last {
+                    report.existing_dirs += 1;
+                    set_mode(&current, dir.mode)?;
+                }
+            }
+            Ok(_) => {
+                return Err(PrepError::NotDirectory { path: current });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current).map_err(|e| PrepError::io(&current, &e))?;
+                if last {
+                    report.created_dirs += 1;
+                    set_mode(&current, dir.mode)?;
+                }
+            }
+            Err(error) => return Err(PrepError::io(&current, &error)),
+        }
+    }
+    Ok(())
+}
+
+/// Join a root-relative path, refusing a symlinked parent component
+/// so writes cannot escape the root through a planted link.
+fn checked_join(host_root: &Path, relative: &str) -> Result<PathBuf, PrepError> {
+    let mut current = host_root.to_path_buf();
+    let components: Vec<&str> = relative.split('/').collect();
+    for component in &components[..components.len().saturating_sub(1)] {
+        current.push(component);
+        if let Ok(metadata) = std::fs::symlink_metadata(&current)
+            && metadata.file_type().is_symlink()
+        {
+            return Err(PrepError::UnsafeSymlink { path: current });
+        }
+    }
+    Ok(host_root.join(relative))
+}
+
+/// Refuse an existing root file that is a symlink, is not a regular
+/// file, or has more than one hard link. Writing a hardlinked file
+/// would modify the file outside the root sharing its inode.
+fn check_existing_file(path: &Path, metadata: &std::fs::Metadata) -> Result<(), PrepError> {
+    if metadata.file_type().is_symlink() {
+        return Err(PrepError::UnsafeSymlink {
+            path: path.to_path_buf(),
+        });
+    }
+    if !metadata.is_file() {
+        return Err(PrepError::NotRegularFile {
+            path: path.to_path_buf(),
+        });
+    }
+    refuse_hardlink(path, metadata)
+}
+
+#[cfg(unix)]
+fn refuse_hardlink(path: &Path, metadata: &std::fs::Metadata) -> Result<(), PrepError> {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.nlink() > 1 {
+        return Err(PrepError::HardlinkedFile {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn refuse_hardlink(_path: &Path, _metadata: &std::fs::Metadata) -> Result<(), PrepError> {
+    Ok(())
+}
+
+fn write_engine_file(host_root: &Path, file: &FileSpec) -> Result<bool, PrepError> {
+    let path = checked_join(host_root, &file.relative)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            check_existing_file(&path, &metadata)?;
+            // Normalize the mode before reading, so an unreadable
+            // or read-only engine file is readable and writable.
+            set_mode(&path, file.mode)?;
+            let existing = std::fs::read(&path).map_err(|e| PrepError::io(&path, &e))?;
+            if existing == file.contents.as_bytes() {
+                return Ok(false);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(PrepError::io(&path, &error)),
+    }
+    std::fs::write(&path, &file.contents).map_err(|e| PrepError::io(&path, &e))?;
+    set_mode(&path, file.mode)?;
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> Result<(), PrepError> {
+    use std::os::unix::fs::PermissionsExt;
+    let current = std::fs::metadata(path)
+        .map_err(|e| PrepError::io(path, &e))?
+        .permissions()
+        .mode()
+        & 0o7777;
+    if current == mode {
+        return Ok(());
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| PrepError::io(path, &e))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> Result<(), PrepError> {
+    Ok(())
+}
+
+/// Read an account file, normalizing its mode first so an
+/// unreadable file can be read. Returns the contents and the
+/// prior mode; a failed read restores that mode, and callers
+/// restore it when a later validation or apply step fails.
+fn read_account_file(
+    host_root: &Path,
+    file: &'static str,
+) -> Result<(String, Option<u32>), PrepError> {
+    let path = checked_join(host_root, file)?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            check_existing_file(&path, &metadata)?;
+            let original_mode = file_mode(&metadata);
+            set_mode(&path, 0o644)?;
+            match std::fs::read_to_string(&path) {
+                Ok(contents) => Ok((contents, original_mode)),
+                Err(error) => {
+                    if let Some(mode) = original_mode {
+                        let _ = set_mode(&path, mode);
+                    }
+                    Err(if error.kind() == std::io::ErrorKind::InvalidData {
+                        PrepError::MalformedAccountFile {
+                            file,
+                            line: "<non-UTF-8>".to_owned(),
+                        }
+                    } else {
+                        PrepError::io(&path, &error)
+                    })
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), None)),
+        Err(error) => Err(PrepError::io(&path, &error)),
+    }
+}
+
+fn restore_account_mode(host_root: &Path, file: &'static str, original_mode: Option<u32>) {
+    if let Some(mode) = original_mode
+        && let Ok(path) = checked_join(host_root, file)
+    {
+        let _ = set_mode(&path, mode);
+    }
+}
+
+/// Account-file entry lines: non-empty, non-comment, LF-terminated,
+/// free of control characters and leading whitespace. A carriage
+/// return is malformed; `str::lines` would strip it and accept a
+/// shell field that still carries the CR byte on disk. Other
+/// controls are malformed too: a NUL in a name truncates it for C
+/// parsers, shadowing the real entry with the ids on that line.
+/// Leading whitespace is malformed because glibc strips spaces
+/// before the name, so ` abuild` and ` +abuild` parse as the plain
+/// and NIS names the conflict checks compare against.
+fn account_lines<'a>(file: &'static str, existing: &'a str) -> Result<Vec<&'a str>, PrepError> {
+    let mut lines = Vec::new();
+    for line in existing.split('\n') {
+        if line.starts_with(char::is_whitespace)
+            || line.contains('\r')
+            || (!line.starts_with('#') && line.chars().any(char::is_control))
+        {
+            return Err(PrepError::MalformedAccountFile {
+                file,
+                line: line.to_owned(),
+            });
+        }
+        if !line.is_empty() && !line.starts_with('#') {
+            lines.push(line);
+        }
+    }
+    Ok(lines)
+}
+
+/// Split one account-file line into exactly `expected` fields with a
+/// non-empty name. `passwd` lines have 7 fields, `group` lines 4.
+fn account_fields<'a>(
+    file: &'static str,
+    line: &'a str,
+    expected: usize,
+) -> Result<Vec<&'a str>, PrepError> {
+    let fields: Vec<&str> = line.split(':').collect();
+    // A `+`/`-`-prefixed name is an NIS compat entry: under a
+    // compat nsswitch it overrides the entries around it.
+    if fields.len() != expected || fields[0].is_empty() || fields[0].starts_with(['+', '-']) {
+        return Err(PrepError::MalformedAccountFile {
+            file,
+            line: line.to_owned(),
+        });
+    }
+    Ok(fields)
+}
+
+/// Parse a numeric uid/gid field in canonical decimal form: digits
+/// only, no sign, no leading zeros except `0` itself.
+fn account_id(file: &'static str, line: &str, value: &str) -> Result<u32, PrepError> {
+    let canonical = !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && (value.len() == 1 || !value.starts_with('0'));
+    if !canonical {
+        return Err(PrepError::MalformedAccountFile {
+            file,
+            line: line.to_owned(),
+        });
+    }
+    let id: u32 = value.parse().map_err(|_| PrepError::MalformedAccountFile {
+        file,
+        line: line.to_owned(),
+    })?;
+    // The all-ones id is the C sentinel for "no id", not an entry.
+    if id == u32::MAX {
+        return Err(PrepError::MalformedAccountFile {
+            file,
+            line: line.to_owned(),
+        });
+    }
+    Ok(id)
+}
+
+/// A validated account-file addition: the current contents and the
+/// line to append, or `None` when the entry already exists. Both
+/// files are planned before either is appended, so a rejected group
+/// cannot leave a new passwd entry (or the reverse) behind.
+struct AccountPlan {
+    file: &'static str,
+    existing: String,
+    addition: Option<String>,
+    original_mode: Option<u32>,
+}
+
+impl AccountPlan {
+    fn outcome(&self) -> AccountOutcome {
+        if self.addition.is_some() {
+            AccountOutcome::Created
+        } else {
+            AccountOutcome::Existing
+        }
+    }
+}
+
+fn ensure_accounts(
+    host_root: &Path,
+    user: &BuildUser,
+) -> Result<(AccountOutcome, AccountOutcome), PrepError> {
+    let user_plan = plan_user(host_root, user)?;
+    let group_plan = match plan_group(host_root, user) {
+        Ok(plan) => plan,
+        Err(error) => {
+            restore_account_mode(host_root, user_plan.file, user_plan.original_mode);
+            return Err(error);
+        }
+    };
+    let plans = [user_plan, group_plan];
+    let outcomes = (plans[0].outcome(), plans[1].outcome());
+    // Open every append handle before writing either file, then
+    // write and normalize modes; any failure rolls both files back
+    // to their prior contents and modes, so a rejected or failed
+    // attempt leaves no partial entry for a corrected retry.
+    let mut applies: Vec<AccountApply<'_>> = Vec::new();
+    for plan in &plans {
+        match AccountApply::open(host_root, plan) {
+            Ok(apply) => applies.push(apply),
+            Err(error) => {
+                rollback_accounts(&mut applies);
+                // Plans not yet opened still had their modes
+                // normalized while planning; restore those too.
+                for unopened in &plans[applies.len()..] {
+                    restore_account_mode(host_root, unopened.file, unopened.original_mode);
+                }
+                return Err(error);
+            }
+        }
+    }
+    for apply in &mut applies {
+        if let Err(error) = apply.write_addition() {
+            rollback_accounts(&mut applies);
+            return Err(error);
+        }
+    }
+    for apply in &applies {
+        if let Err(error) = set_mode(&apply.path, 0o644) {
+            rollback_accounts(&mut applies);
+            return Err(error);
+        }
+    }
+    Ok(outcomes)
+}
+
+/// One account file opened for its planned addition, carrying the
+/// state rollback needs: prior existence, length, and mode.
+struct AccountApply<'a> {
+    plan: &'a AccountPlan,
+    path: PathBuf,
+    handle: Option<std::fs::File>,
+    existed: bool,
+    original_len: u64,
+    original_mode: Option<u32>,
+}
+
+impl<'a> AccountApply<'a> {
+    fn open(host_root: &Path, plan: &'a AccountPlan) -> Result<Self, PrepError> {
+        let path = checked_join(host_root, plan.file)?;
+        let (existed, original_len, original_mode) = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                check_existing_file(&path, &metadata)?;
+                (true, metadata.len(), plan.original_mode)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, 0, None),
+            Err(error) => return Err(PrepError::io(&path, &error)),
+        };
+        let handle = if plan.addition.is_some() {
+            if existed {
+                set_mode(&path, 0o644)?;
+            }
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    if let Some(mode) = original_mode {
+                        let _ = set_mode(&path, mode);
+                    }
+                    return Err(PrepError::io(&path, &error));
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            plan,
+            path,
+            handle,
+            existed,
+            original_len,
+            original_mode,
+        })
+    }
+
+    fn write_addition(&mut self) -> Result<(), PrepError> {
+        let Some(line) = &self.plan.addition else {
+            return Ok(());
+        };
+        use std::io::Write;
+        let mut payload = String::new();
+        if !self.plan.existing.is_empty() && !self.plan.existing.ends_with('\n') {
+            payload.push('\n');
+        }
+        payload.push_str(line);
+        payload.push('\n');
+        self.handle
+            .as_mut()
+            .expect("addition implies an open handle")
+            .write_all(payload.as_bytes())
+            .map_err(|e| PrepError::io(&self.path, &e))
+    }
+}
+
+/// Best-effort undo of opened account applies: truncate additions
+/// back to the prior length, remove files the attempt created, and
+/// restore prior modes. The original error is what the caller sees.
+fn rollback_accounts(applies: &mut [AccountApply<'_>]) {
+    for apply in applies.iter_mut().rev() {
+        if apply.plan.addition.is_some() {
+            if apply.existed {
+                if let Some(handle) = &apply.handle {
+                    let _ = handle.set_len(apply.original_len);
+                }
+            } else {
+                apply.handle = None;
+                let _ = std::fs::remove_file(&apply.path);
+            }
+        }
+        if apply.existed
+            && let Some(mode) = apply.original_mode
+        {
+            let _ = set_mode(&apply.path, mode);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn file_mode(metadata: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(metadata.permissions().mode() & 0o7777)
+}
+
+#[cfg(not(unix))]
+fn file_mode(_metadata: &std::fs::Metadata) -> Option<u32> {
+    None
+}
+
+fn plan_user(host_root: &Path, user: &BuildUser) -> Result<AccountPlan, PrepError> {
+    let file = "etc/passwd";
+    let (existing, original_mode) = read_account_file(host_root, file)?;
+    match plan_user_inner(file, &existing, user) {
+        Ok(addition) => Ok(AccountPlan {
+            file,
+            existing,
+            addition,
+            original_mode,
+        }),
+        Err(error) => {
+            restore_account_mode(host_root, file, original_mode);
+            Err(error)
+        }
+    }
+}
+
+fn plan_user_inner(
+    file: &'static str,
+    existing: &str,
+    user: &BuildUser,
+) -> Result<Option<String>, PrepError> {
+    let mut seen_names = std::collections::BTreeSet::new();
+    let mut existing_entry = false;
+    for line in account_lines(file, existing)? {
+        let fields = account_fields(file, line, 7)?;
+        if fields[1].is_empty() {
+            return Err(PrepError::MalformedAccountFile {
+                file,
+                line: line.to_owned(),
+            });
+        }
+        let uid = account_id(file, line, fields[2])?;
+        let gid = account_id(file, line, fields[3])?;
+        if !seen_names.insert(fields[0]) {
+            return Err(PrepError::AccountConflict {
+                file,
+                detail: format!("duplicate entry for {}", fields[0]),
+            });
+        }
+        if fields[0] == user.name {
+            if uid != user.uid || gid != user.gid {
+                return Err(PrepError::AccountConflict {
+                    file,
+                    detail: format!(
+                        "user {} has uid:gid {uid}:{gid}, expected {}:{}",
+                        user.name, user.uid, user.gid
+                    ),
+                });
+            }
+            if fields[5] != user.home.as_str() || fields[6] != user.shell.as_str() {
+                return Err(PrepError::AccountConflict {
+                    file,
+                    detail: format!(
+                        "user {} has home {} shell {}, expected {} {}",
+                        user.name, fields[5], fields[6], user.home, user.shell
+                    ),
+                });
+            }
+            existing_entry = true;
+        } else if uid == user.uid {
+            return Err(PrepError::AccountConflict {
+                file,
+                detail: format!("uid {} is taken by {}", user.uid, fields[0]),
+            });
+        }
+    }
+    let addition = if existing_entry {
+        None
+    } else {
+        Some(format!(
+            "{}:x:{}:{}::{}:{}",
+            user.name, user.uid, user.gid, user.home, user.shell
+        ))
+    };
+    Ok(addition)
+}
+
+fn plan_group(host_root: &Path, user: &BuildUser) -> Result<AccountPlan, PrepError> {
+    let file = "etc/group";
+    let (existing, original_mode) = read_account_file(host_root, file)?;
+    match plan_group_inner(file, &existing, user) {
+        Ok(addition) => Ok(AccountPlan {
+            file,
+            existing,
+            addition,
+            original_mode,
+        }),
+        Err(error) => {
+            restore_account_mode(host_root, file, original_mode);
+            Err(error)
+        }
+    }
+}
+
+fn plan_group_inner(
+    file: &'static str,
+    existing: &str,
+    user: &BuildUser,
+) -> Result<Option<String>, PrepError> {
+    let mut seen_names = std::collections::BTreeSet::new();
+    let mut existing_entry = false;
+    for line in account_lines(file, existing)? {
+        let fields = account_fields(file, line, 4)?;
+        if fields[3]
+            .split(',')
+            .any(|member| member.starts_with(char::is_whitespace) || member.starts_with(['+', '-']))
+        {
+            return Err(PrepError::MalformedAccountFile {
+                file,
+                line: line.to_owned(),
+            });
+        }
+        if fields[1].is_empty() {
+            return Err(PrepError::MalformedAccountFile {
+                file,
+                line: line.to_owned(),
+            });
+        }
+        let gid = account_id(file, line, fields[2])?;
+        if !seen_names.insert(fields[0]) {
+            return Err(PrepError::AccountConflict {
+                file,
+                detail: format!("duplicate entry for {}", fields[0]),
+            });
+        }
+        if fields[0] == user.name {
+            if gid != user.gid {
+                return Err(PrepError::AccountConflict {
+                    file,
+                    detail: format!("group {} has gid {gid}, expected {}", user.name, user.gid),
+                });
+            }
+            existing_entry = true;
+        } else if gid == user.gid {
+            return Err(PrepError::AccountConflict {
+                file,
+                detail: format!("gid {} is taken by {}", user.gid, fields[0]),
+            });
+        }
+    }
+    let addition = if existing_entry {
+        None
+    } else {
+        Some(format!("{}:x:{}:", user.name, user.gid))
+    };
+    Ok(addition)
+}
+
+/// Container engine used for local invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerEngine {
+    Podman,
+    Docker,
+}
+
+impl ContainerEngine {
+    pub fn program(self) -> &'static str {
+        match self {
+            ContainerEngine::Podman => "podman",
+            ContainerEngine::Docker => "docker",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        self.program()
+    }
+}
+
+/// Network access for the container. Builds run with none; declared
+/// inputs are materialized on the host before invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetworkMode {
+    #[default]
+    None,
+    Host,
+}
+
+/// Who the container command runs as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunAs {
+    #[default]
+    Root,
+    BuildUser,
+}
+
+impl RunAs {
+    fn uid_gid(self, user: &BuildUser) -> (u32, u32) {
+        match self {
+            RunAs::Root => (0, 0),
+            RunAs::BuildUser => (user.uid, user.gid),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResourceLimits {
+    /// CPU limit in thousandths of a core.
+    pub cpus_milli: Option<u32>,
+    pub memory_bytes: Option<u64>,
+    pub pids: Option<u32>,
+}
+
+impl ResourceLimits {
+    fn validate(&self) -> Result<(), RunnerError> {
+        if self.cpus_milli == Some(0) {
+            return Err(RunnerError::InvalidLimit("cpus must be positive"));
+        }
+        if self.memory_bytes == Some(0) {
+            return Err(RunnerError::InvalidLimit("memory must be positive"));
+        }
+        if self.pids == Some(0) {
+            return Err(RunnerError::InvalidLimit("pids must be positive"));
+        }
+        Ok(())
+    }
+}
+
+/// One container invocation over a prepared root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerSpec {
+    pub engine: ContainerEngine,
+    pub image: String,
+    pub root: RootSpec,
+    pub command: BuildCommand,
+    pub run_as: RunAs,
+    pub env: BTreeMap<String, String>,
+    /// Working directory inside the root; defaults to the build
+    /// user's home.
+    pub workdir: Option<PosixPath>,
+    pub network: NetworkMode,
+    pub limits: ResourceLimits,
+    pub extra_binds: Vec<BindMount>,
+    pub read_only_rootfs: bool,
+}
+
+impl ContainerSpec {
+    pub fn new(
+        engine: ContainerEngine,
+        image: impl Into<String>,
+        root: RootSpec,
+        command: BuildCommand,
+    ) -> Result<Self, RunnerError> {
+        let image = image.into();
+        validate_image(&image)?;
+        Ok(Self {
+            engine,
+            image,
+            root,
+            command,
+            run_as: RunAs::Root,
+            env: BTreeMap::new(),
+            workdir: None,
+            network: NetworkMode::None,
+            limits: ResourceLimits::default(),
+            extra_binds: Vec::new(),
+            read_only_rootfs: false,
+        })
+    }
+
+    pub fn with_run_as(mut self, run_as: RunAs) -> Self {
+        self.run_as = run_as;
+        self
+    }
+
+    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
+    pub fn with_workdir(mut self, workdir: PosixPath) -> Self {
+        self.workdir = Some(workdir);
+        self
+    }
+
+    pub fn with_network(mut self, network: NetworkMode) -> Self {
+        self.network = network;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: ResourceLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn with_extra_binds(mut self, extra_binds: Vec<BindMount>) -> Self {
+        self.extra_binds = extra_binds;
+        self
+    }
+
+    pub fn with_read_only_rootfs(mut self, read_only: bool) -> Self {
+        self.read_only_rootfs = read_only;
+        self
+    }
+}
+
+fn validate_image(image: &str) -> Result<(), RunnerError> {
+    if image.is_empty()
+        || image.starts_with('-')
+        || image.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(RunnerError::InvalidImage(image.to_owned()));
+    }
+    Ok(())
+}
+
+/// A fully constructed engine invocation: program plus typed argv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invocation {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl Invocation {
+    pub fn to_command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args);
+        command
+    }
+}
+
+/// Construct the podman/docker argv for a spec. Pure: no filesystem
+/// or engine access, so argv is unit-testable without a container.
+pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError> {
+    validate_image(&spec.image)?;
+    spec.limits.validate()?;
+    for (key, value) in &spec.env {
+        validate_env(key, value)?;
+    }
+    let host_root = host_path_string(&spec.root.host_root)?;
+    if !host_root.starts_with('/') {
+        return Err(RunnerError::InvalidRootPath(
+            "host root must be absolute for a bind mount".to_owned(),
+        ));
+    }
+    let plan = RootPrepPlan::new(&spec.root)?;
+
+    let mut args: Vec<String> = vec![
+        "run".to_owned(),
+        "--rm".to_owned(),
+        match spec.network {
+            NetworkMode::None => "--network=none".to_owned(),
+            NetworkMode::Host => "--network=host".to_owned(),
+        },
+        format!("--hostname={}", spec.root.hostname),
+        "--cap-drop=ALL".to_owned(),
+        "--security-opt=no-new-privileges".to_owned(),
+    ];
+    if let Some(cpus_milli) = spec.limits.cpus_milli {
+        args.push(format!(
+            "--cpus={}.{:03}",
+            cpus_milli / 1000,
+            cpus_milli % 1000
+        ));
+    }
+    if let Some(memory_bytes) = spec.limits.memory_bytes {
+        args.push(format!("--memory={memory_bytes}"));
+    }
+    if let Some(pids) = spec.limits.pids {
+        args.push(format!("--pids-limit={pids}"));
+    }
+    let (uid, gid) = spec.run_as.uid_gid(&spec.root.user);
+    if spec.engine == ContainerEngine::Podman && spec.run_as == RunAs::BuildUser {
+        args.push(format!("--userns=keep-id:uid={uid},gid={gid}"));
+    }
+    args.push(format!("--user={uid}:{gid}"));
+
+    let workdir = spec
+        .workdir
+        .clone()
+        .unwrap_or_else(|| spec.root.user.home.clone());
+    args.push(format!(
+        "--workdir={}",
+        spec.root.mount_point.join_path(&workdir)
+    ));
+    for (key, value) in &spec.env {
+        args.push(format!("--env={key}={value}"));
+    }
+
+    // An extra bind nested with a plan mount (proc, sys, dev/pts,
+    // shared memory, devices) or with another extra bind shadows
+    // part of it; nesting under the root bind itself is the point
+    // of an extra bind and stays allowed. Exact duplicates keep
+    // the DuplicateMountTarget error below.
+    let nests = |outer: &str, inner: &str| {
+        inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    for mount in &spec.extra_binds {
+        let target = mount.target.as_str();
+        let mount_point = spec.root.mount_point.as_str();
+        if target == "/" || nests(target, mount_point) {
+            return Err(RunnerError::InvalidBindTarget(target.to_owned()));
+        }
+        if target == mount_point {
+            continue;
+        }
+        let shadowed = plan
+            .mounts()
+            .skip(1)
+            .map(|plan_mount| plan_mount.target.as_str())
+            .filter(|other| *other != target)
+            .chain(
+                spec.extra_binds
+                    .iter()
+                    .map(|other| other.target.as_str())
+                    .filter(|other| *other != target),
+            )
+            .any(|other| nests(target, other) || nests(other, target));
+        if shadowed {
+            return Err(RunnerError::InvalidBindTarget(target.to_owned()));
+        }
+    }
+    let mut targets = std::collections::BTreeSet::new();
+    for mount in plan.mounts().chain(spec.extra_binds.iter()) {
+        mount.validate()?;
+        if !targets.insert(mount.target.as_str().to_owned()) {
+            return Err(RunnerError::DuplicateMountTarget(mount.target.to_string()));
+        }
+        let mut rendered = format!(
+            "--mount=type=bind,source={},target={}",
+            mount.source, mount.target
+        );
+        if mount.read_only {
+            rendered.push_str(",readonly");
+        }
+        args.push(rendered);
+    }
+    if spec.read_only_rootfs {
+        args.push("--read-only".to_owned());
+    }
+    args.push(spec.image.clone());
+    args.push(spec.command.program().to_owned());
+    args.extend(spec.command.args().iter().cloned());
+
+    Ok(Invocation {
+        program: spec.engine.program().to_owned(),
+        args,
+    })
+}
+
+/// Result of one executed process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessOutcome {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+impl ProcessOutcome {
+    pub fn exited(exit_code: i32) -> Self {
+        Self {
+            exit_code: Some(exit_code),
+            signal: None,
+        }
+    }
+
+    pub fn success(&self) -> bool {
+        self.exit_code == Some(0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessError {
+    pub kind: std::io::ErrorKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for ProcessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "process error ({:?}): {}", self.kind, self.message)
+    }
+}
+
+impl std::error::Error for ProcessError {}
+
+/// Executes a constructed invocation. The system implementation
+/// inherits stdio so build logs stream to the caller.
+pub trait ProcessExecutor {
+    fn execute(&mut self, invocation: &Invocation) -> Result<ProcessOutcome, ProcessError>;
+}
+
+#[derive(Debug, Default)]
+pub struct SystemExecutor;
+
+impl ProcessExecutor for SystemExecutor {
+    fn execute(&mut self, invocation: &Invocation) -> Result<ProcessOutcome, ProcessError> {
+        let status = invocation
+            .to_command()
+            .status()
+            .map_err(|error| ProcessError {
+                kind: error.kind(),
+                message: error.to_string(),
+            })?;
+        #[cfg(unix)]
+        let signal = {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal()
+        };
+        #[cfg(not(unix))]
+        let signal = None;
+        Ok(ProcessOutcome {
+            exit_code: status.code(),
+            signal,
+        })
+    }
+}
+
+/// Build and execute one container invocation, recording the stage
+/// timer and the engine result counter. A non-zero exit is an
+/// outcome, not an error; spawn and construction failures are.
+pub fn run_container(
+    spec: &ContainerSpec,
+    stage: Stage,
+    executor: &mut dyn ProcessExecutor,
+    metrics: &Arc<Metrics>,
+) -> Result<ProcessOutcome, ContainerError> {
+    let _timer = metrics.timer(&stage_metric(stage));
+    let result = build_invocation(spec)
+        .map_err(ContainerError::Invocation)
+        .and_then(|invocation| {
+            executor
+                .execute(&invocation)
+                .map_err(ContainerError::Process)
+        });
+    match &result {
+        Ok(outcome) if outcome.success() => {
+            metrics.increment(&format!("runner.{}.ok", spec.engine.name()));
+        }
+        _ => {
+            metrics.increment(&format!("runner.{}.failed", spec.engine.name()));
+        }
+    }
+    result
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContainerError {
+    Invocation(RunnerError),
+    Process(ProcessError),
+}
+
+impl std::fmt::Display for ContainerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ContainerError::Invocation(error) => write!(f, "container invocation: {error}"),
+            ContainerError::Process(error) => write!(f, "container process: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ContainerError {}
+
+/// Install-step executor backed by container invocations: each step
+/// runs as its own `podman run`/`docker run` over the same prepared
+/// root, so binds and user mapping are identical for every step.
+pub struct ContainerExecutor {
+    engine: ContainerEngine,
+    image: String,
+    root: RootSpec,
+    network: NetworkMode,
+    limits: ResourceLimits,
+    extra_binds: Vec<BindMount>,
+    base_env: BTreeMap<String, String>,
+    executor: Box<dyn ProcessExecutor>,
+}
+
+impl ContainerExecutor {
+    pub fn new(
+        engine: ContainerEngine,
+        image: impl Into<String>,
+        root: RootSpec,
+        executor: Box<dyn ProcessExecutor>,
+    ) -> Result<Self, RunnerError> {
+        let image = image.into();
+        validate_image(&image)?;
+        Ok(Self {
+            engine,
+            image,
+            root,
+            network: NetworkMode::None,
+            limits: ResourceLimits::default(),
+            extra_binds: Vec::new(),
+            base_env: BTreeMap::new(),
+            executor,
+        })
+    }
+
+    pub fn with_network(mut self, network: NetworkMode) -> Self {
+        self.network = network;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: ResourceLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn with_extra_binds(mut self, extra_binds: Vec<BindMount>) -> Self {
+        self.extra_binds = extra_binds;
+        self
+    }
+
+    pub fn with_base_env(mut self, base_env: BTreeMap<String, String>) -> Self {
+        self.base_env = base_env;
+        self
+    }
+}
+
+impl StepExecutor for ContainerExecutor {
+    fn run_step(&mut self, step: &InstallStep) -> Result<StepOutcome, ExecutorError> {
+        let mut env = self.base_env.clone();
+        env.extend(step.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let mut spec = ContainerSpec::new(
+            self.engine,
+            self.image.clone(),
+            self.root.clone(),
+            step.command.clone(),
+        )
+        .map_err(|error| ExecutorError::invocation(error.to_string()))?
+        .with_run_as(step.run_as)
+        .with_env(env)
+        .with_network(self.network)
+        .with_limits(self.limits)
+        .with_extra_binds(self.extra_binds.clone());
+        if let Some(workdir) = &step.workdir {
+            spec = spec.with_workdir(workdir.clone());
+        }
+        let invocation = build_invocation(&spec)
+            .map_err(|error| ExecutorError::invocation(error.to_string()))?;
+        let outcome = self
+            .executor
+            .execute(&invocation)
+            .map_err(|error| ExecutorError::spawn(error.to_string()))?;
+        Ok(StepOutcome {
+            exit_code: outcome.exit_code,
+            signal: outcome.signal,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::install::{InstallPhase, InstallPlan, execute_plan};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn root_spec(host_root: &str) -> RootSpec {
+        RootSpec::new(
+            PathBuf::from(host_root),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn command() -> BuildCommand {
+        BuildCommand::new("build-tool", vec!["--flag".to_owned(), "value".to_owned()]).unwrap()
+    }
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(name: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "buildcrab-runner-{name}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn podman_argv_is_typed_and_complete() {
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_run_as(RunAs::BuildUser)
+        .with_env(BTreeMap::from([(
+            "HOME".to_owned(),
+            "/home/abuild".to_owned(),
+        )]))
+        .with_limits(ResourceLimits {
+            cpus_milli: Some(2500),
+            memory_bytes: Some(1 << 30),
+            pids: Some(512),
+        })
+        .with_read_only_rootfs(true);
+        let invocation = build_invocation(&spec).unwrap();
+        assert_eq!(invocation.program, "podman");
+        assert_eq!(
+            invocation.args,
+            vec![
+                "run",
+                "--rm",
+                "--network=none",
+                "--hostname=buildhost",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--cpus=2.500",
+                "--memory=1073741824",
+                "--pids-limit=512",
+                "--userns=keep-id:uid=1000,gid=1000",
+                "--user=1000:1000",
+                "--workdir=/buildroot/home/abuild",
+                "--env=HOME=/home/abuild",
+                "--mount=type=bind,source=/srv/root,target=/buildroot",
+                "--mount=type=bind,source=/proc,target=/buildroot/proc",
+                "--mount=type=bind,source=/sys,target=/buildroot/sys,readonly",
+                "--mount=type=bind,source=/dev/pts,target=/buildroot/dev/pts",
+                "--mount=type=bind,source=/dev/shm,target=/buildroot/dev/shm",
+                "--mount=type=bind,source=/dev/null,target=/buildroot/dev/null",
+                "--mount=type=bind,source=/dev/zero,target=/buildroot/dev/zero",
+                "--mount=type=bind,source=/dev/full,target=/buildroot/dev/full",
+                "--mount=type=bind,source=/dev/random,target=/buildroot/dev/random",
+                "--mount=type=bind,source=/dev/urandom,target=/buildroot/dev/urandom",
+                "--mount=type=bind,source=/dev/tty,target=/buildroot/dev/tty",
+                "--read-only",
+                "example.invalid/build:latest",
+                "build-tool",
+                "--flag",
+                "value",
+            ]
+        );
+    }
+
+    #[test]
+    fn docker_argv_maps_user_without_userns() {
+        let spec = ContainerSpec::new(
+            ContainerEngine::Docker,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_run_as(RunAs::BuildUser)
+        .with_workdir(PosixPath::new("/").unwrap());
+        let invocation = build_invocation(&spec).unwrap();
+        assert_eq!(invocation.program, "docker");
+        assert!(invocation.args.contains(&"--user=1000:1000".to_owned()));
+        assert!(
+            !invocation
+                .args
+                .iter()
+                .any(|arg| arg.starts_with("--userns"))
+        );
+        assert!(invocation.args.contains(&"--workdir=/buildroot".to_owned()));
+    }
+
+    #[test]
+    fn root_invocation_has_no_keep_id_mapping() {
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap();
+        let invocation = build_invocation(&spec).unwrap();
+        assert!(invocation.args.contains(&"--user=0:0".to_owned()));
+        assert!(
+            !invocation
+                .args
+                .iter()
+                .any(|arg| arg.starts_with("--userns"))
+        );
+    }
+
+    #[test]
+    fn legacy_layout_is_representable_in_the_plan() {
+        let root = root_spec("/srv/root").with_layout(RootLayout::legacy());
+        let plan = RootPrepPlan::new(&root).unwrap();
+        let dirs: Vec<&str> = plan.dirs.iter().map(|dir| dir.relative.as_str()).collect();
+        assert!(dirs.contains(&"bin"));
+        assert!(dirs.contains(&"lib"));
+        assert!(dirs.contains(&"sbin"));
+        assert!(dirs.contains(&"dev/shm"));
+        assert!(!dirs.contains(&"run"));
+
+        let modern = RootPrepPlan::new(&root_spec("/srv/root")).unwrap();
+        let dirs: Vec<&str> = modern
+            .dirs
+            .iter()
+            .map(|dir| dir.relative.as_str())
+            .collect();
+        assert!(dirs.contains(&"run"));
+        assert!(!dirs.contains(&"bin"));
+        assert!(dirs.contains(&"usr/bin"));
+    }
+
+    #[test]
+    fn alternate_shm_location_binds_to_that_target() {
+        let layout = RootLayout {
+            merged_usr: false,
+            runtime_dir: None,
+            shm_dir: PosixPath::new("/run/shm").unwrap(),
+        };
+        let root = root_spec("/srv/root").with_layout(layout);
+        let plan = RootPrepPlan::new(&root).unwrap();
+        assert!(
+            plan.binds
+                .iter()
+                .any(|bind| bind.target.as_str() == "/buildroot/run/shm")
+        );
+        assert!(plan.dirs.iter().any(|dir| dir.relative == "run/shm"));
+    }
+
+    #[test]
+    fn invocation_rejects_unrepresentable_input() {
+        // Image that would parse as an engine option.
+        assert!(matches!(
+            ContainerSpec::new(
+                ContainerEngine::Podman,
+                "--privileged",
+                root_spec("/srv/root"),
+                command(),
+            ),
+            Err(RunnerError::InvalidImage(_))
+        ));
+        // Relative host root cannot be a bind source.
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("relative/root"),
+            command(),
+        )
+        .unwrap();
+        assert!(matches!(
+            build_invocation(&spec),
+            Err(RunnerError::InvalidRootPath(_))
+        ));
+        // Extra bind shadowing the proc bind.
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_extra_binds(vec![
+            BindMount::new(
+                "/srv/other",
+                PosixPath::new("/buildroot/proc").unwrap(),
+                false,
+            )
+            .unwrap(),
+        ]);
+        assert!(matches!(
+            build_invocation(&spec),
+            Err(RunnerError::DuplicateMountTarget(_))
+        ));
+        // Comma in a bind source cannot be represented in --mount.
+        assert!(matches!(
+            BindMount::new("/srv/a,b", PosixPath::new("/sources").unwrap(), false,),
+            Err(RunnerError::InvalidBindSource(_))
+        ));
+        // Zero limits and bad env keys fail before any engine runs.
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_limits(ResourceLimits {
+            cpus_milli: Some(0),
+            ..Default::default()
+        });
+        assert!(matches!(
+            build_invocation(&spec),
+            Err(RunnerError::InvalidLimit(_))
+        ));
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_env(BTreeMap::from([("1BAD".to_owned(), "x".to_owned())]));
+        assert!(matches!(
+            build_invocation(&spec),
+            Err(RunnerError::InvalidEnvKey(_))
+        ));
+    }
+
+    #[test]
+    fn spec_validation_rejects_bad_hostname_user_and_mount_point() {
+        assert!(matches!(
+            RootSpec::new(
+                PathBuf::from("/srv/root"),
+                "-bad-",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            ),
+            Err(RunnerError::InvalidHostname(_))
+        ));
+        assert!(matches!(
+            BuildUser::abuild(0, 1000),
+            Err(RunnerError::InvalidUserId { .. })
+        ));
+        assert!(matches!(
+            root_spec("/srv/root").with_mount_point(PosixPath::new("/proc/root").unwrap()),
+            Err(RunnerError::InvalidMountPoint(_))
+        ));
+        assert!(PosixPath::new("relative").is_err());
+        assert!(PosixPath::new("/a/../b").is_err());
+        assert!(PosixPath::new("/a//b").is_err());
+        assert!(PosixPath::new("/bin/demo:foo").is_err());
+        assert!(PosixPath::new("/home/a\nb").is_err());
+        assert!(PosixPath::new("/home").unwrap().join("a:b").is_err());
+    }
+
+    #[test]
+    fn prepare_root_creates_layout_and_accounts_idempotently() {
+        let temp = TempRoot::new("prep");
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap()
+        .with_layout(RootLayout::legacy());
+        let metrics = Metrics::new();
+        let report = prepare_root(&root, &metrics).unwrap();
+        assert_eq!(report.user, AccountOutcome::Created);
+        assert_eq!(report.group, AccountOutcome::Created);
+        assert!(report.created_dirs > 0);
+        for relative in [
+            "proc",
+            "sys",
+            "dev/pts",
+            "dev/shm",
+            "tmp",
+            "bin",
+            "home/abuild",
+        ] {
+            assert!(temp.0.join(relative).is_dir(), "missing {relative}");
+        }
+        assert!(!temp.0.join("run").exists());
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("etc/hostname")).unwrap(),
+            "buildhost\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("etc/passwd")).unwrap(),
+            "abuild:x:1000:1000::/home/abuild:/bin/sh\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("etc/group")).unwrap(),
+            "abuild:x:1000:\n"
+        );
+
+        let report = prepare_root(&root, &metrics).unwrap();
+        assert_eq!(report.user, AccountOutcome::Existing);
+        assert_eq!(report.group, AccountOutcome::Existing);
+        assert_eq!(report.created_dirs, 0);
+        assert_eq!(report.written_files, 0);
+        let snapshot = metrics.snapshot();
+        assert!(
+            snapshot
+                .iter()
+                .any(|metric| metric.name == "runner.prep.ok" && metric.counter.count == 2)
+        );
+        assert!(snapshot.iter().any(|metric| metric.name == "stage.init"));
+    }
+
+    #[test]
+    fn prepare_root_preserves_existing_accounts_and_rejects_conflicts() {
+        let temp = TempRoot::new("accounts");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        // No trailing newline: the appended entry starts a new line.
+        std::fs::write(temp.0.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh").unwrap();
+        std::fs::write(temp.0.join("etc/group"), "root:x:0:\n").unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        prepare_root(&root, &Metrics::new()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("etc/passwd")).unwrap(),
+            "root:x:0:0:root:/root:/bin/sh\nabuild:x:1000:1000::/home/abuild:/bin/sh\n"
+        );
+
+        // Same name, different uid: conflict, file unchanged.
+        let other = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1001, 1000).unwrap(),
+        )
+        .unwrap();
+        let error = prepare_root(&other, &Metrics::new()).unwrap_err();
+        assert!(matches!(error, PrepError::AccountConflict { .. }));
+        assert_eq!(error.stage(), Stage::Init);
+
+        // Uid taken by another name.
+        let temp = TempRoot::new("uid-taken");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        std::fs::write(
+            temp.0.join("etc/passwd"),
+            "other:x:1000:1000::/home/other:/bin/sh\n",
+        )
+        .unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::AccountConflict { .. })
+        ));
+
+        // Malformed account file fails loudly.
+        let temp = TempRoot::new("malformed");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        std::fs::write(temp.0.join("etc/passwd"), "not-an-entry\n").unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::MalformedAccountFile { .. })
+        ));
+    }
+
+    #[test]
+    fn prepare_root_rejected_account_leaves_no_partial_entry() {
+        // Group gid taken, no passwd file: the rejection must not
+        // leave a passwd entry behind, and a corrected retry works.
+        let temp = TempRoot::new("group-conflict-retry");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        std::fs::write(temp.0.join("etc/group"), "other:x:1000:\n").unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::AccountConflict { .. })
+        ));
+        assert!(!temp.0.join("etc/passwd").exists());
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("etc/group")).unwrap(),
+            "other:x:1000:\n"
+        );
+
+        let retry = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1001).unwrap(),
+        )
+        .unwrap();
+        let report = prepare_root(&retry, &Metrics::new()).unwrap();
+        assert_eq!(report.user, AccountOutcome::Created);
+        assert_eq!(report.group, AccountOutcome::Created);
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("etc/passwd")).unwrap(),
+            "abuild:x:1000:1001::/home/abuild:/bin/sh\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("etc/group")).unwrap(),
+            "other:x:1000:\nabuild:x:1001:\n"
+        );
+
+        // Malformed group, no passwd file: same no-partial rule.
+        let temp = TempRoot::new("group-malformed");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        std::fs::write(temp.0.join("etc/group"), "not-an-entry\n").unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::MalformedAccountFile { .. })
+        ));
+        assert!(!temp.0.join("etc/passwd").exists());
+
+        // Passwd uid taken, no group file: no group entry either.
+        let temp = TempRoot::new("passwd-conflict");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        std::fs::write(
+            temp.0.join("etc/passwd"),
+            "other:x:1000:1000::/home/other:/bin/sh\n",
+        )
+        .unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::AccountConflict { .. })
+        ));
+        assert!(!temp.0.join("etc/group").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_root_readonly_group_is_normalized_and_completed() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempRoot::new("group-readonly");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        std::fs::write(temp.0.join("etc/group"), "other:x:1001:\n").unwrap();
+        std::fs::set_permissions(
+            temp.0.join("etc/group"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        let report = prepare_root(&root, &Metrics::new()).unwrap();
+        assert_eq!(report.user, AccountOutcome::Created);
+        assert_eq!(report.group, AccountOutcome::Created);
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("etc/passwd")).unwrap(),
+            "abuild:x:1000:1000::/home/abuild:/bin/sh\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("etc/group")).unwrap(),
+            "other:x:1001:\nabuild:x:1000:\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_root_normalizes_existing_account_file_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempRoot::new("account-modes");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        std::fs::write(
+            temp.0.join("etc/passwd"),
+            "abuild:x:1000:1000::/home/abuild:/bin/sh\n",
+        )
+        .unwrap();
+        std::fs::write(temp.0.join("etc/group"), "abuild:x:1000:\n").unwrap();
+        for (file, mode) in [("etc/passwd", 0o600), ("etc/group", 0o640)] {
+            std::fs::set_permissions(temp.0.join(file), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        let report = prepare_root(&root, &Metrics::new()).unwrap();
+        assert_eq!(report.user, AccountOutcome::Existing);
+        assert_eq!(report.group, AccountOutcome::Existing);
+        for file in ["etc/passwd", "etc/group"] {
+            let mode = std::fs::metadata(temp.0.join(file))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, 0o644, "{file}");
+        }
+    }
+
+    #[test]
+    fn prepare_root_rejects_crlf_account_lines() {
+        for (name, passwd, group) in [
+            (
+                "passwd-crlf",
+                Some("abuild:x:1000:1000::/home/abuild:/bin/sh\r\n"),
+                None,
+            ),
+            ("group-crlf", None, Some("abuild:x:1000:\r\n")),
+        ] {
+            let temp = TempRoot::new(name);
+            std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+            if let Some(passwd) = passwd {
+                std::fs::write(temp.0.join("etc/passwd"), passwd).unwrap();
+            }
+            if let Some(group) = group {
+                std::fs::write(temp.0.join("etc/group"), group).unwrap();
+            }
+            let root = RootSpec::new(
+                temp.0.clone(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    prepare_root(&root, &Metrics::new()),
+                    Err(PrepError::MalformedAccountFile { .. })
+                ),
+                "{name}"
+            );
+            if passwd.is_none() {
+                assert!(!temp.0.join("etc/passwd").exists(), "{name}");
+            }
+            if group.is_none() {
+                assert!(!temp.0.join("etc/group").exists(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_root_rejects_control_characters_in_account_lines() {
+        for (name, passwd, group) in [
+            (
+                "passwd-nul-shadow",
+                Some("abuild\0x:x:0:0::/root:/bin/sh\n"),
+                None,
+            ),
+            ("group-nul-shadow", None, Some("abuild\0x:x:0:\n")),
+            (
+                "passwd-esc-gecos",
+                Some("other:x:1001:1001:\x1b[31m:/home/other:/bin/sh\n"),
+                None,
+            ),
+            (
+                "passwd-tab-name",
+                Some("oth\ter:x:1001:1001::/home/other:/bin/sh\n"),
+                None,
+            ),
+            (
+                "passwd-del-shell",
+                Some("other:x:1001:1001::/home/other:/bin/sh\x7f\n"),
+                None,
+            ),
+            ("group-control-members", None, Some("other:x:1001:\x01\n")),
+        ] {
+            let temp = TempRoot::new(name);
+            std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+            if let Some(passwd) = passwd {
+                std::fs::write(temp.0.join("etc/passwd"), passwd).unwrap();
+            }
+            if let Some(group) = group {
+                std::fs::write(temp.0.join("etc/group"), group).unwrap();
+            }
+            let root = RootSpec::new(
+                temp.0.clone(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    prepare_root(&root, &Metrics::new()),
+                    Err(PrepError::MalformedAccountFile { .. })
+                ),
+                "{name}"
+            );
+            if passwd.is_none() {
+                assert!(!temp.0.join("etc/passwd").exists(), "{name}");
+            }
+            if group.is_none() {
+                assert!(!temp.0.join("etc/group").exists(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_root_rejects_nis_compat_account_entries() {
+        for (name, passwd, group) in [
+            (
+                "passwd-plus-user",
+                Some("+abuild:x:0:0::/root:/bin/sh\n"),
+                None,
+            ),
+            ("passwd-plus", Some("+:x:0:0::/root:/bin/sh\n"), None),
+            (
+                "passwd-minus-user",
+                Some("-abuild:x:0:0::/root:/bin/sh\n"),
+                None,
+            ),
+            ("group-plus-name", None, Some("+abuild:x:0:\n")),
+            ("group-plus-member", None, Some("other:x:1001:+root\n")),
+            (
+                "group-minus-member",
+                None,
+                Some("other:x:1001:root,-abuild\n"),
+            ),
+        ] {
+            let temp = TempRoot::new(name);
+            std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+            if let Some(passwd) = passwd {
+                std::fs::write(temp.0.join("etc/passwd"), passwd).unwrap();
+            }
+            if let Some(group) = group {
+                std::fs::write(temp.0.join("etc/group"), group).unwrap();
+            }
+            let root = RootSpec::new(
+                temp.0.clone(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    prepare_root(&root, &Metrics::new()),
+                    Err(PrepError::MalformedAccountFile { .. })
+                ),
+                "{name}"
+            );
+            if passwd.is_none() {
+                assert!(!temp.0.join("etc/passwd").exists(), "{name}");
+            }
+            if group.is_none() {
+                assert!(!temp.0.join("etc/group").exists(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_root_rejects_leading_whitespace_account_entries() {
+        for (name, passwd, group) in [
+            (
+                "passwd-space-duplicate",
+                Some(" abuild:x:2000:2000::/home/other:/bin/sh\n"),
+                None,
+            ),
+            ("group-space-duplicate", None, Some(" abuild:x:2000:\n")),
+            (
+                "passwd-space-nis",
+                Some(" +abuild:x:0:0::/root:/bin/sh\n"),
+                None,
+            ),
+            ("group-space-nis", None, Some(" +abuild:x:0:\n")),
+            (
+                "group-space-member-nis",
+                None,
+                Some("other:x:1001: +root\n"),
+            ),
+            (
+                "group-space-member-minus",
+                None,
+                Some("other:x:1001:root, -abuild\n"),
+            ),
+        ] {
+            let temp = TempRoot::new(name);
+            std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+            if let Some(passwd) = passwd {
+                std::fs::write(temp.0.join("etc/passwd"), passwd).unwrap();
+            }
+            if let Some(group) = group {
+                std::fs::write(temp.0.join("etc/group"), group).unwrap();
+            }
+            let root = RootSpec::new(
+                temp.0.clone(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    prepare_root(&root, &Metrics::new()),
+                    Err(PrepError::MalformedAccountFile { .. })
+                ),
+                "{name}"
+            );
+            if passwd.is_none() {
+                assert!(!temp.0.join("etc/passwd").exists(), "{name}");
+            }
+            if group.is_none() {
+                assert!(!temp.0.join("etc/group").exists(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn shell_cannot_be_impossible() {
+        // At or under an engine-owned file, or under a bind-mounted
+        // pseudo-filesystem, the shell can never name a program.
+        for shell in [
+            "/etc/passwd",
+            "/etc/passwd/bash",
+            "/etc/group",
+            "/etc/hostname",
+            "/etc/hosts/bash",
+            "/proc/sh",
+            "/sys/sh",
+            "/dev/sh",
+            "/dev/null",
+            "/home",
+        ] {
+            assert!(
+                BuildUser::new(
+                    "abuild",
+                    1000,
+                    1000,
+                    PosixPath::new("/home/abuild").unwrap(),
+                    PosixPath::new(shell).unwrap(),
+                )
+                .is_err(),
+                "{shell}"
+            );
+        }
+        // Coinciding with a planned directory: preparation would
+        // create the shell path as a directory.
+        for (shell, layout) in [
+            ("/usr/bin", RootLayout::modern()),
+            ("/etc", RootLayout::modern()),
+            ("/tmp", RootLayout::modern()),
+            ("/usr", RootLayout::modern()),
+            ("/run", RootLayout::modern()),
+            ("/buildroot", RootLayout::modern()),
+            ("/bin", RootLayout::legacy()),
+            ("/lib", RootLayout::legacy()),
+            ("/sbin", RootLayout::legacy()),
+        ] {
+            let temp = TempRoot::new("shell-planned-dir");
+            let user = BuildUser::new(
+                "abuild",
+                1000,
+                1000,
+                PosixPath::new("/home/abuild").unwrap(),
+                PosixPath::new(shell).unwrap(),
+            )
+            .unwrap();
+            let root = RootSpec::new(temp.0.clone(), "buildhost", user)
+                .unwrap()
+                .with_layout(layout);
+            assert!(prepare_root(&root, &Metrics::new()).is_err(), "{shell}");
+            assert!(!temp.0.join("usr").exists(), "{shell}");
+            assert!(!temp.0.join("etc/passwd").exists(), "{shell}");
+        }
+        // Public fields cannot bypass the plan either.
+        let temp = TempRoot::new("shell-bypass");
+        let mut root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        root.user.shell = PosixPath::new("/usr/bin").unwrap();
+        assert!(prepare_root(&root, &Metrics::new()).is_err());
+        assert!(!temp.0.join("usr").exists());
+        // A shell below a planned directory stays valid.
+        let temp = TempRoot::new("shell-valid");
+        let user = BuildUser::new(
+            "abuild",
+            1000,
+            1000,
+            PosixPath::new("/home/abuild").unwrap(),
+            PosixPath::new("/usr/bin/bash").unwrap(),
+        )
+        .unwrap();
+        let root = RootSpec::new(temp.0.clone(), "buildhost", user).unwrap();
+        prepare_root(&root, &Metrics::new()).unwrap();
+        assert!(temp.0.join("usr/bin").is_dir());
+        assert!(!temp.0.join("usr/bin/bash").exists());
+    }
+
+    #[test]
+    fn home_cannot_collide_with_engine_files() {
+        for home in [
+            "/etc/passwd",
+            "/etc/passwd/sub",
+            "/etc/group",
+            "/etc/hostname",
+            "/etc/hosts/sub",
+        ] {
+            let user = BuildUser::new(
+                "abuild",
+                1000,
+                1000,
+                PosixPath::new(home).unwrap(),
+                PosixPath::new("/bin/sh").unwrap(),
+            );
+            assert!(user.is_err(), "{home}");
+            // Public fields cannot bypass the layout plan either.
+            let temp = TempRoot::new("home-collision");
+            let mut root = RootSpec::new(
+                temp.0.clone(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap();
+            root.user.home = PosixPath::new(home).unwrap();
+            assert!(prepare_root(&root, &Metrics::new()).is_err(), "{home}");
+            assert!(!temp.0.join("etc/passwd").is_dir(), "{home}");
+        }
+        assert!(
+            BuildUser::new(
+                "abuild",
+                1000,
+                1000,
+                PosixPath::new("/etc/passwd2").unwrap(),
+                PosixPath::new("/bin/sh").unwrap(),
+            )
+            .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_root_writes_readonly_engine_and_account_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempRoot::new("readonly-files");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        for (file, contents) in [
+            ("etc/passwd", "root:x:0:0:root:/root:/bin/sh\n"),
+            ("etc/group", "root:x:0:\n"),
+            ("etc/hostname", "old\n"),
+            ("etc/hosts", "old\n"),
+        ] {
+            std::fs::write(temp.0.join(file), contents).unwrap();
+            std::fs::set_permissions(temp.0.join(file), std::fs::Permissions::from_mode(0o400))
+                .unwrap();
+        }
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        let report = prepare_root(&root, &Metrics::new()).unwrap();
+        assert_eq!(report.user, AccountOutcome::Created);
+        assert_eq!(report.group, AccountOutcome::Created);
+        assert!(
+            std::fs::read_to_string(temp.0.join("etc/passwd"))
+                .unwrap()
+                .contains("abuild:x:1000:1000")
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("etc/hostname")).unwrap(),
+            "buildhost\n"
+        );
+        for file in ["etc/passwd", "etc/group", "etc/hostname", "etc/hosts"] {
+            let mode = std::fs::metadata(temp.0.join(file))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, 0o644, "{file}");
+        }
+    }
+
+    #[test]
+    fn build_user_rejects_sentinel_ids() {
+        assert!(BuildUser::abuild(u32::MAX, 1000).is_err());
+        assert!(BuildUser::abuild(1000, u32::MAX).is_err());
+        assert!(BuildUser::abuild(u32::MAX - 1, u32::MAX - 1).is_ok());
+    }
+
+    #[test]
+    fn extra_bind_duplicating_root_is_duplicate_target() {
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_extra_binds(vec![
+            BindMount::new("/srv/other", PosixPath::new("/buildroot").unwrap(), false).unwrap(),
+        ]);
+        assert!(matches!(
+            build_invocation(&spec),
+            Err(RunnerError::DuplicateMountTarget(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_root_reads_unreadable_engine_and_account_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempRoot::new("unreadable-files");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        for (file, contents) in [
+            ("etc/passwd", "root:x:0:0:root:/root:/bin/sh\n"),
+            ("etc/group", "root:x:0:\n"),
+            ("etc/hostname", "old\n"),
+            ("etc/hosts", "old\n"),
+        ] {
+            std::fs::write(temp.0.join(file), contents).unwrap();
+            std::fs::set_permissions(temp.0.join(file), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+        }
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        prepare_root(&root, &Metrics::new()).unwrap();
+        assert!(
+            std::fs::read_to_string(temp.0.join("etc/passwd"))
+                .unwrap()
+                .contains("abuild:x:1000:1000")
+        );
+        for file in ["etc/passwd", "etc/group", "etc/hostname", "etc/hosts"] {
+            let mode = std::fs::metadata(temp.0.join(file))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, 0o644, "{file}");
+        }
+
+        // A rejected attempt restores the mode it normalized to read.
+        let temp = TempRoot::new("unreadable-conflict");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        std::fs::write(temp.0.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\n").unwrap();
+        std::fs::write(temp.0.join("etc/group"), "other:x:1000:\n").unwrap();
+        for file in ["etc/passwd", "etc/group"] {
+            std::fs::set_permissions(temp.0.join(file), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+        }
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::AccountConflict { .. })
+        ));
+        for file in ["etc/passwd", "etc/group"] {
+            let mode = std::fs::metadata(temp.0.join(file))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, 0o000, "{file}");
+        }
+    }
+
+    #[test]
+    fn prepare_root_rejects_sentinel_ids_in_existing_entries() {
+        for (name, passwd, group) in [
+            (
+                "passwd-max-uid",
+                Some("other:x:4294967295:1001::/home/other:/bin/sh\n"),
+                None,
+            ),
+            (
+                "passwd-max-gid",
+                Some("other:x:1001:4294967295::/home/other:/bin/sh\n"),
+                None,
+            ),
+            ("group-max-gid", None, Some("other:x:4294967295:\n")),
+        ] {
+            let temp = TempRoot::new(name);
+            std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+            if let Some(passwd) = passwd {
+                std::fs::write(temp.0.join("etc/passwd"), passwd).unwrap();
+            }
+            if let Some(group) = group {
+                std::fs::write(temp.0.join("etc/group"), group).unwrap();
+            }
+            let root = RootSpec::new(
+                temp.0.clone(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    prepare_root(&root, &Metrics::new()),
+                    Err(PrepError::MalformedAccountFile { .. })
+                ),
+                "{name}"
+            );
+            if passwd.is_none() {
+                assert!(!temp.0.join("etc/passwd").exists(), "{name}");
+            }
+            if group.is_none() {
+                assert!(!temp.0.join("etc/group").exists(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn home_cannot_be_at_or_under_the_shell() {
+        for home in ["/bin/sh", "/bin/sh/sub"] {
+            assert!(
+                BuildUser::new(
+                    "abuild",
+                    1000,
+                    1000,
+                    PosixPath::new(home).unwrap(),
+                    PosixPath::new("/bin/sh").unwrap(),
+                )
+                .is_err(),
+                "{home}"
+            );
+        }
+        // Shell under home stays allowed.
+        assert!(
+            BuildUser::new(
+                "abuild",
+                1000,
+                1000,
+                PosixPath::new("/home/abuild").unwrap(),
+                PosixPath::new("/home/abuild/bin/sh").unwrap(),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn home_and_shell_cannot_be_under_the_shm_bind() {
+        let layout = RootLayout {
+            merged_usr: true,
+            runtime_dir: Some(PosixPath::new("/run").unwrap()),
+            shm_dir: PosixPath::new("/run/shm").unwrap(),
+        };
+        for (home, shell) in [
+            ("/run/shm", "/bin/sh"),
+            ("/run/shm/abuild", "/bin/sh"),
+            ("/home/abuild", "/run/shm/sh"),
+        ] {
+            let temp = TempRoot::new("shm-home");
+            let user = BuildUser::new(
+                "abuild",
+                1000,
+                1000,
+                PosixPath::new(home).unwrap(),
+                PosixPath::new(shell).unwrap(),
+            )
+            .unwrap();
+            let root = RootSpec::new(temp.0.clone(), "buildhost", user)
+                .unwrap()
+                .with_layout(layout.clone());
+            assert!(
+                prepare_root(&root, &Metrics::new()).is_err(),
+                "{home} {shell}"
+            );
+        }
+        // Home beside the shm bind stays allowed.
+        let temp = TempRoot::new("shm-sibling");
+        let user = BuildUser::new(
+            "abuild",
+            1000,
+            1000,
+            PosixPath::new("/run/home").unwrap(),
+            PosixPath::new("/bin/sh").unwrap(),
+        )
+        .unwrap();
+        let root = RootSpec::new(temp.0.clone(), "buildhost", user)
+            .unwrap()
+            .with_layout(layout);
+        assert!(prepare_root(&root, &Metrics::new()).is_ok());
+    }
+
+    #[test]
+    fn runtime_dir_cannot_be_at_or_under_the_shm_bind() {
+        for runtime in ["/run/shm", "/run/shm/run"] {
+            let layout = RootLayout {
+                merged_usr: true,
+                runtime_dir: Some(PosixPath::new(runtime).unwrap()),
+                shm_dir: PosixPath::new("/run/shm").unwrap(),
+            };
+            let temp = TempRoot::new("runtime-shm");
+            let root = RootSpec::new(
+                temp.0.clone(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap()
+            .with_layout(layout);
+            assert!(prepare_root(&root, &Metrics::new()).is_err(), "{runtime}");
+        }
+        // Shm under the runtime directory stays allowed.
+        let layout = RootLayout {
+            merged_usr: true,
+            runtime_dir: Some(PosixPath::new("/run").unwrap()),
+            shm_dir: PosixPath::new("/run/shm").unwrap(),
+        };
+        let temp = TempRoot::new("shm-under-runtime");
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap()
+        .with_layout(layout);
+        assert!(prepare_root(&root, &Metrics::new()).is_ok());
+    }
+
+    #[test]
+    fn extra_bind_cannot_shadow_plan_mounts() {
+        for target in [
+            "/buildroot/dev",
+            "/buildroot/proc/sys",
+            "/buildroot/sys/kernel",
+            "/buildroot/dev/pts/0",
+            "/buildroot/dev/null/sub",
+            "/buildroot/dev/shm/sub",
+        ] {
+            let spec = ContainerSpec::new(
+                ContainerEngine::Podman,
+                "example.invalid/build:latest",
+                root_spec("/srv/root"),
+                command(),
+            )
+            .unwrap()
+            .with_extra_binds(vec![
+                BindMount::new("/srv/other", PosixPath::new(target).unwrap(), false).unwrap(),
+            ]);
+            assert!(
+                matches!(
+                    build_invocation(&spec),
+                    Err(RunnerError::InvalidBindTarget(_))
+                ),
+                "{target}"
+            );
+        }
+        // Nested extra binds shadow each other the same way.
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_extra_binds(vec![
+            BindMount::new("/srv/a", PosixPath::new("/sources").unwrap(), true).unwrap(),
+            BindMount::new("/srv/b", PosixPath::new("/sources/sub").unwrap(), true).unwrap(),
+        ]);
+        assert!(matches!(
+            build_invocation(&spec),
+            Err(RunnerError::InvalidBindTarget(_))
+        ));
+        // Non-reserved targets under the root stay allowed.
+        for target in ["/buildroot/sources", "/buildroot/dev2", "/sources"] {
+            let spec = ContainerSpec::new(
+                ContainerEngine::Podman,
+                "example.invalid/build:latest",
+                root_spec("/srv/root"),
+                command(),
+            )
+            .unwrap()
+            .with_extra_binds(vec![
+                BindMount::new("/srv/sources", PosixPath::new(target).unwrap(), true).unwrap(),
+            ]);
+            assert!(build_invocation(&spec).is_ok(), "{target}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_root_never_follows_symlinks_inside_the_root() {
+        let temp = TempRoot::new("symlink");
+        let outside = TempRoot::new("outside");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        std::os::unix::fs::symlink(outside.0.join("passwd"), temp.0.join("etc/passwd")).unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::UnsafeSymlink { .. })
+        ));
+        assert!(!outside.0.join("passwd").exists());
+
+        // A symlinked directory is left in place, not followed.
+        let temp = TempRoot::new("symlink-dir");
+        std::fs::create_dir_all(temp.0.join("dev")).unwrap();
+        std::os::unix::fs::symlink("/run/shm", temp.0.join("dev/shm")).unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap()
+        .with_layout(RootLayout::legacy());
+        let report = prepare_root(&root, &Metrics::new()).unwrap();
+        assert_eq!(report.symlinked_dirs, 1);
+    }
+
+    struct RecordingExecutor {
+        invocations: Vec<Invocation>,
+        outcome: Result<ProcessOutcome, ProcessError>,
+    }
+
+    impl ProcessExecutor for RecordingExecutor {
+        fn execute(&mut self, invocation: &Invocation) -> Result<ProcessOutcome, ProcessError> {
+            self.invocations.push(invocation.clone());
+            self.outcome.clone()
+        }
+    }
+
+    #[test]
+    fn run_container_records_metrics_and_typed_spawn_failure() {
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap();
+        let metrics = Metrics::new();
+        let mut executor = RecordingExecutor {
+            invocations: Vec::new(),
+            outcome: Ok(ProcessOutcome::exited(0)),
+        };
+        let outcome = run_container(&spec, Stage::Build, &mut executor, &metrics).unwrap();
+        assert!(outcome.success());
+        assert_eq!(executor.invocations.len(), 1);
+
+        let mut executor = RecordingExecutor {
+            invocations: Vec::new(),
+            outcome: Err(ProcessError {
+                kind: std::io::ErrorKind::NotFound,
+                message: "podman not found".to_owned(),
+            }),
+        };
+        assert!(matches!(
+            run_container(&spec, Stage::Build, &mut executor, &metrics),
+            Err(ContainerError::Process(_))
+        ));
+        let snapshot = metrics.snapshot();
+        assert!(
+            snapshot
+                .iter()
+                .any(|metric| metric.name == "runner.podman.ok" && metric.counter.count == 1)
+        );
+        assert!(
+            snapshot
+                .iter()
+                .any(|metric| metric.name == "runner.podman.failed" && metric.counter.count == 1)
+        );
+        assert!(
+            snapshot
+                .iter()
+                .any(|metric| metric.name == "stage.build" && metric.counter.count == 2)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_root_refuses_symlinked_etc_parent() {
+        let temp = TempRoot::new("symlink-etc");
+        let outside = TempRoot::new("outside-etc");
+        std::os::unix::fs::symlink(&outside.0, temp.0.join("etc")).unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::UnsafeSymlink { .. })
+        ));
+        assert!(!outside.0.join("hostname").exists());
+        assert!(!outside.0.join("passwd").exists());
+    }
+
+    #[test]
+    fn extra_bind_cannot_shadow_the_root_mount() {
+        for target in ["/", "/buildroot2"] {
+            let spec = ContainerSpec::new(
+                ContainerEngine::Podman,
+                "example.invalid/build:latest",
+                root_spec("/srv/root"),
+                command(),
+            )
+            .unwrap()
+            .with_extra_binds(vec![
+                BindMount::new("/srv/sources", PosixPath::new(target).unwrap(), true).unwrap(),
+            ]);
+            // `/buildroot2` is a sibling, not an ancestor: allowed.
+            if target == "/" {
+                assert!(matches!(
+                    build_invocation(&spec),
+                    Err(RunnerError::InvalidBindTarget(_))
+                ));
+            } else {
+                assert!(build_invocation(&spec).is_ok());
+            }
+        }
+        // Public fields cannot bypass mount-point validation.
+        let mut root = root_spec("/srv/root");
+        root.mount_point = PosixPath::new("/proc/root").unwrap();
+        assert!(matches!(
+            RootPrepPlan::new(&root),
+            Err(RunnerError::InvalidMountPoint(_))
+        ));
+    }
+
+    #[test]
+    fn container_executor_runs_install_steps_with_step_env_and_user() {
+        let plan = InstallPlan::new(vec![
+            InstallStep::new(
+                "bulk",
+                InstallPhase::Bulk,
+                BuildCommand::new("install-tool", vec!["--bulk".to_owned()]).unwrap(),
+            )
+            .with_env(BTreeMap::from([("STEP".to_owned(), "bulk".to_owned())]))
+            .with_workdir(PosixPath::new("/").unwrap()),
+            InstallStep::new(
+                "scriptlets",
+                InstallPhase::Scriptlet,
+                BuildCommand::new("install-tool", vec!["--scriptlets".to_owned()]).unwrap(),
+            )
+            .with_run_as(RunAs::BuildUser),
+        ])
+        .unwrap();
+        // The recording executor is shared through the box; recover
+        // its invocations by running the plan against a wrapper.
+        struct Shared(std::rc::Rc<std::cell::RefCell<Vec<Invocation>>>);
+        impl ProcessExecutor for Shared {
+            fn execute(&mut self, invocation: &Invocation) -> Result<ProcessOutcome, ProcessError> {
+                self.0.borrow_mut().push(invocation.clone());
+                Ok(ProcessOutcome::exited(0))
+            }
+        }
+        let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            Box::new(Shared(recorded.clone())),
+        )
+        .unwrap()
+        .with_base_env(BTreeMap::from([
+            ("BASE".to_owned(), "1".to_owned()),
+            ("STEP".to_owned(), "base".to_owned()),
+        ]));
+        let report = execute_plan(&plan, &mut executor, &Metrics::new()).unwrap();
+        assert_eq!(report.steps.len(), 2);
+        let invocations = recorded.borrow();
+        assert_eq!(invocations.len(), 2);
+        assert!(invocations[0].args.contains(&"--user=0:0".to_owned()));
+        assert!(invocations[0].args.contains(&"--env=BASE=1".to_owned()));
+        // Step env wins over base env.
+        assert!(invocations[0].args.contains(&"--env=STEP=bulk".to_owned()));
+        assert!(
+            invocations[0]
+                .args
+                .contains(&"--workdir=/buildroot".to_owned())
+        );
+        assert!(invocations[1].args.contains(&"--user=1000:1000".to_owned()));
+        assert!(
+            invocations[1]
+                .args
+                .contains(&"--userns=keep-id:uid=1000,gid=1000".to_owned())
+        );
+    }
+
+    #[test]
+    fn local_prep_does_not_construct_runtime_binds() {
+        // A comma cannot be represented in a --mount bind source, but
+        // local preparation creates directories only.
+        let temp = TempRoot::new("comma");
+        let host_root = temp.0.join("review,root");
+        let root = RootSpec::new(
+            host_root.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        let report = prepare_root(&root, &Metrics::new()).unwrap();
+        assert_eq!(report.user, AccountOutcome::Created);
+        assert!(host_root.join("etc/passwd").is_file());
+        // The runtime bind guard is not relaxed.
+        assert!(matches!(
+            RootPrepPlan::new(&root),
+            Err(RunnerError::InvalidBindSource(_))
+        ));
+
+        // A native Windows temporary root plans local layout without
+        // satisfying the POSIX bind-source guard.
+        let root = RootSpec::new(
+            PathBuf::from(r"C:\Users\runner\AppData\Local\Temp\root"),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        let layout = RootLayoutPlan::new(&root).unwrap();
+        assert!(layout.dirs.iter().any(|dir| dir.relative == "etc"));
+        assert!(matches!(
+            RootPrepPlan::new(&root),
+            Err(RunnerError::InvalidBindSource(_))
+        ));
+        // Public fields cannot bypass the empty-host-root check.
+        let mut root = root;
+        root.host_root = PathBuf::new();
+        assert!(matches!(
+            RootLayoutPlan::new(&root),
+            Err(RunnerError::InvalidRootPath(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_source_preserves_literal_backslash_on_unix() {
+        let plan = RootPrepPlan::new(&root_spec("/srv/review\\root")).unwrap();
+        assert_eq!(plan.binds[0].source, "/srv/review\\root");
+    }
+
+    #[test]
+    fn prepare_root_rejects_malformed_account_ids_and_field_counts() {
+        for (name, passwd, group) in [
+            (
+                "bad-gid",
+                "abuild:x:1000:bad::/home/abuild:/bin/sh\n",
+                "abuild:x:1000:\n",
+            ),
+            ("missing-gid", "abuild:x:1000\n", "abuild:x:1000:\n"),
+            (
+                "other-bad-gid",
+                "other:x:1001:bad::/home/other:/bin/sh\n",
+                "abuild:x:1000:\n",
+            ),
+            (
+                "extra-passwd-field",
+                "abuild:x:1000:1000::/home/abuild:/bin/demo:foo\n",
+                "abuild:x:1000:\n",
+            ),
+            (
+                "truncated-group",
+                "abuild:x:1000:1000::/home/abuild:/bin/sh\n",
+                "abuild:x:1000\n",
+            ),
+            (
+                "bad-group-gid",
+                "abuild:x:1000:1000::/home/abuild:/bin/sh\n",
+                "abuild:x:bad:\n",
+            ),
+        ] {
+            let temp = TempRoot::new(name);
+            std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+            std::fs::write(temp.0.join("etc/passwd"), passwd).unwrap();
+            std::fs::write(temp.0.join("etc/group"), group).unwrap();
+            let root = RootSpec::new(
+                temp.0.clone(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    prepare_root(&root, &Metrics::new()),
+                    Err(PrepError::MalformedAccountFile { .. })
+                ),
+                "case {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_user_rejects_account_field_separators_in_home_and_shell() {
+        for (home, shell) in [
+            ("/home/abuild", "/bin/demo:foo"),
+            ("/home/a:b", "/bin/sh"),
+            ("/home/a\nb", "/bin/sh"),
+            ("/home/abuild", "/bin/sh\nroot:x:0:0::/root:/bin/sh"),
+            ("/home/abuild", "/bin/sh\rbad"),
+        ] {
+            assert!(
+                BuildUser::new(
+                    "abuild",
+                    1000,
+                    1000,
+                    PosixPath::new(home).unwrap_or_else(|_| PosixPath(home.to_owned())),
+                    PosixPath::new(shell).unwrap_or_else(|_| PosixPath(shell.to_owned())),
+                )
+                .is_err(),
+                "home {home:?} shell {shell:?}"
+            );
+        }
+    }
+    fn prepare_with_accounts(
+        name: &str,
+        passwd: &str,
+        group: &str,
+    ) -> Result<PrepReport, PrepError> {
+        let temp = TempRoot::new(name);
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        std::fs::write(temp.0.join("etc/passwd"), passwd).unwrap();
+        std::fs::write(temp.0.join("etc/group"), group).unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        prepare_root(&root, &Metrics::new())
+    }
+
+    #[test]
+    fn account_validation_covers_lines_after_the_match() {
+        let passwd = "abuild:x:1000:1000::/home/abuild:/bin/sh\n";
+        let group = "abuild:x:1000:\n";
+        for (name, passwd_case, group_case, malformed) in [
+            (
+                "after-bad-gid",
+                format!("{passwd}other:x:1001:bad::/home/other:/bin/sh\n"),
+                group.to_owned(),
+                true,
+            ),
+            (
+                "after-garbage",
+                format!("{passwd}garbage\n"),
+                group.to_owned(),
+                true,
+            ),
+            (
+                "after-duplicate-abuild",
+                format!("{passwd}abuild:x:0:0::/root:/bin/sh\n"),
+                group.to_owned(),
+                false,
+            ),
+            (
+                "after-uid-taken",
+                format!("{passwd}other:x:1000:1000::/home/other:/bin/sh\n"),
+                group.to_owned(),
+                false,
+            ),
+            (
+                "after-duplicate-other",
+                format!(
+                    "{passwd}other:x:1001:1001::/home/other:/bin/sh\n\
+                     other:x:1002:1002::/home/other:/bin/sh\n"
+                ),
+                group.to_owned(),
+                false,
+            ),
+            (
+                "group-after-bad-gid",
+                passwd.to_owned(),
+                format!("{group}other:x:bad:\n"),
+                true,
+            ),
+            (
+                "group-after-garbage",
+                passwd.to_owned(),
+                format!("{group}garbage\n"),
+                true,
+            ),
+            (
+                "group-after-duplicate-abuild",
+                passwd.to_owned(),
+                format!("{group}abuild:x:0:\n"),
+                false,
+            ),
+            (
+                "group-after-gid-taken",
+                passwd.to_owned(),
+                format!("{group}other:x:1000:\n"),
+                false,
+            ),
+            (
+                "group-after-duplicate-other",
+                passwd.to_owned(),
+                format!("{group}other:x:1001:\nother:x:1002:\n"),
+                false,
+            ),
+        ] {
+            let error = prepare_with_accounts(name, &passwd_case, &group_case).unwrap_err();
+            if malformed {
+                assert!(
+                    matches!(error, PrepError::MalformedAccountFile { .. }),
+                    "case {name}: {error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(error, PrepError::AccountConflict { .. }),
+                    "case {name}: {error:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn existing_user_home_and_shell_must_match_the_spec() {
+        for (name, passwd) in [
+            ("proc-home", "abuild:x:1000:1000::/proc:/bin/false\n"),
+            ("empty-home-shell", "abuild:x:1000:1000:::\n"),
+            ("other-home", "abuild:x:1000:1000::/home/other:/bin/sh\n"),
+            (
+                "other-shell",
+                "abuild:x:1000:1000::/home/abuild:/bin/false\n",
+            ),
+        ] {
+            let error = prepare_with_accounts(name, passwd, "abuild:x:1000:\n").unwrap_err();
+            assert!(
+                matches!(error, PrepError::AccountConflict { .. }),
+                "case {name}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn account_ids_are_strict_decimal() {
+        let passwd = "abuild:x:1000:1000::/home/abuild:/bin/sh\n";
+        let group = "abuild:x:1000:\n";
+        for (name, passwd_case, group_case) in [
+            (
+                "plus-uid",
+                "abuild:x:+1000:1000::/home/abuild:/bin/sh\n",
+                group,
+            ),
+            (
+                "leading-zero-gid",
+                "abuild:x:1000:01000::/home/abuild:/bin/sh\n",
+                group,
+            ),
+            ("plus-group-gid", passwd, "abuild:x:+1000:\n"),
+            ("leading-zero-group-gid", passwd, "abuild:x:01000:\n"),
+        ] {
+            let error = prepare_with_accounts(name, passwd_case, group_case).unwrap_err();
+            assert!(
+                matches!(error, PrepError::MalformedAccountFile { .. }),
+                "case {name}: {error:?}"
+            );
+        }
+        // Zero itself stays valid for the root entries.
+        let report = prepare_with_accounts(
+            "zero-ids",
+            "root:x:0:0:root:/root:/bin/sh\nabuild:x:1000:1000::/home/abuild:/bin/sh\n",
+            "root:x:0:\nabuild:x:1000:\n",
+        )
+        .unwrap();
+        assert_eq!(report.user, AccountOutcome::Existing);
+        assert_eq!(report.group, AccountOutcome::Existing);
+    }
+
+    #[test]
+    fn empty_password_field_is_malformed() {
+        for (name, passwd, group) in [
+            (
+                "empty-passwd-password",
+                "abuild::1000:1000::/home/abuild:/bin/sh\n",
+                "abuild:x:1000:\n",
+            ),
+            (
+                "empty-group-password",
+                "abuild:x:1000:1000::/home/abuild:/bin/sh\n",
+                "abuild::1000:\n",
+            ),
+            (
+                "empty-other-passwd-password",
+                "other::1001:1001::/home/other:/bin/sh\n\
+                 abuild:x:1000:1000::/home/abuild:/bin/sh\n",
+                "abuild:x:1000:\n",
+            ),
+            (
+                "empty-other-group-password",
+                "abuild:x:1000:1000::/home/abuild:/bin/sh\n",
+                "other::1001:\nabuild:x:1000:\n",
+            ),
+        ] {
+            let error = prepare_with_accounts(name, passwd, group).unwrap_err();
+            assert!(
+                matches!(error, PrepError::MalformedAccountFile { .. }),
+                "case {name}: {error:?}"
+            );
+        }
+        // Non-empty password placeholders stay accepted, as do an
+        // empty gecos field and empty or populated group members.
+        for (name, passwd, group) in [
+            (
+                "star-password",
+                "abuild:*:1000:1000::/home/abuild:/bin/sh\n",
+                "abuild:*:1000:abuild\n",
+            ),
+            (
+                "bang-password",
+                "abuild:!:1000:1000:build user:/home/abuild:/bin/sh\n",
+                "abuild:!:1000:\n",
+            ),
+        ] {
+            let report = prepare_with_accounts(name, passwd, group).unwrap();
+            assert_eq!(report.user, AccountOutcome::Existing, "case {name}");
+            assert_eq!(report.group, AccountOutcome::Existing, "case {name}");
+        }
+    }
+
+    #[test]
+    fn non_regular_account_files_are_refused() {
+        // etc/passwd as a directory.
+        let temp = TempRoot::new("passwd-dir");
+        std::fs::create_dir_all(temp.0.join("etc/passwd")).unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::NotRegularFile { .. })
+        ));
+
+        // etc/group as a directory.
+        let temp = TempRoot::new("group-dir");
+        std::fs::create_dir_all(temp.0.join("etc/group")).unwrap();
+        std::fs::write(
+            temp.0.join("etc/passwd"),
+            "abuild:x:1000:1000::/home/abuild:/bin/sh\n",
+        )
+        .unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::NotRegularFile { .. })
+        ));
+
+        // Non-UTF-8 account file is malformed, not a raw I/O error.
+        let temp = TempRoot::new("passwd-non-utf8");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        std::fs::write(temp.0.join("etc/passwd"), [0xff, 0xfe, b'\n']).unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::MalformedAccountFile { .. })
+        ));
+
+        // A non-UTF-8 engine file is overwritten with the spec contents.
+        let temp = TempRoot::new("hostname-non-utf8");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        std::fs::write(temp.0.join("etc/hostname"), [0xff, 0xfe]).unwrap();
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        prepare_root(&root, &Metrics::new()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(temp.0.join("etc/hostname")).unwrap(),
+            "buildhost\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_account_files_are_refused_without_blocking() {
+        for (name, fifo, passwd) in [
+            ("passwd-fifo", "etc/passwd", None),
+            (
+                "group-fifo",
+                "etc/group",
+                Some("abuild:x:1000:1000::/home/abuild:/bin/sh\n"),
+            ),
+        ] {
+            let temp = TempRoot::new(name);
+            std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+            if let Some(passwd) = passwd {
+                std::fs::write(temp.0.join("etc/passwd"), passwd).unwrap();
+            }
+            let status = std::process::Command::new("mkfifo")
+                .arg(temp.0.join(fifo))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let root = RootSpec::new(
+                temp.0.clone(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    prepare_root(&root, &Metrics::new()),
+                    Err(PrepError::NotRegularFile { .. })
+                ),
+                "case {name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlinked_engine_and_account_files_are_refused() {
+        for (name, relative, outside_contents, passwd) in [
+            ("hostname-hardlink", "etc/hostname", "outside\n", None),
+            ("hosts-hardlink", "etc/hosts", "outside\n", None),
+            (
+                "passwd-hardlink-append",
+                "etc/passwd",
+                "root:x:0:0:root:/root:/bin/sh\n",
+                None,
+            ),
+            (
+                "passwd-hardlink-existing",
+                "etc/passwd",
+                "abuild:x:1000:1000::/home/abuild:/bin/sh\n",
+                None,
+            ),
+            (
+                "group-hardlink",
+                "etc/group",
+                "root:x:0:\n",
+                Some("abuild:x:1000:1000::/home/abuild:/bin/sh\n"),
+            ),
+        ] {
+            let temp = TempRoot::new(name);
+            let outside = TempRoot::new(&format!("{name}-outside"));
+            std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+            if let Some(passwd) = passwd {
+                std::fs::write(temp.0.join("etc/passwd"), passwd).unwrap();
+            }
+            let outside_file = outside.0.join("file");
+            std::fs::write(&outside_file, outside_contents).unwrap();
+            std::fs::hard_link(&outside_file, temp.0.join(relative)).unwrap();
+            let root = RootSpec::new(
+                temp.0.clone(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    prepare_root(&root, &Metrics::new()),
+                    Err(PrepError::HardlinkedFile { .. })
+                ),
+                "case {name}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&outside_file).unwrap(),
+                outside_contents,
+                "case {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_shm_locations_are_rejected_in_the_plan() {
+        for shm in [
+            "/dev/pts",
+            "/dev/null",
+            "/dev/zero",
+            "/dev/full",
+            "/dev/random",
+            "/dev/urandom",
+            "/dev/tty",
+            "/dev/pts/sub",
+            "/dev/null/sub",
+        ] {
+            let layout = RootLayout {
+                merged_usr: true,
+                runtime_dir: Some(PosixPath::new("/run").unwrap()),
+                shm_dir: PosixPath::new(shm).unwrap(),
+            };
+            let root = root_spec("/srv/root").with_layout(layout);
+            assert!(RootLayoutPlan::new(&root).is_err(), "shm {shm}");
+            assert!(RootPrepPlan::new(&root).is_err(), "shm {shm}");
+        }
+        for shm in ["/dev/shm", "/run/shm"] {
+            let layout = RootLayout {
+                merged_usr: true,
+                runtime_dir: Some(PosixPath::new("/run").unwrap()),
+                shm_dir: PosixPath::new(shm).unwrap(),
+            };
+            let root = root_spec("/srv/root").with_layout(layout);
+            assert!(RootPrepPlan::new(&root).is_ok(), "shm {shm}");
+        }
+    }
+
+    #[test]
+    fn windows_unc_and_rooted_roots_are_rejected_as_bind_sources() {
+        for host_root in [
+            r"\\server\share\root",
+            r"\srv\root",
+            r"\\?\C:\root",
+            "//server/share/root",
+        ] {
+            assert!(
+                matches!(
+                    RootPrepPlan::new(&root_spec(host_root)),
+                    Err(RunnerError::InvalidBindSource(_))
+                ),
+                "host root {host_root:?}"
+            );
+        }
+        assert!(matches!(
+            BindMount::new("//server/share", PosixPath::new("/sources").unwrap(), false,),
+            Err(RunnerError::InvalidBindSource(_))
+        ));
+    }
+
+    #[test]
+    fn build_user_shell_rejects_backslash_like_home() {
+        assert!(
+            BuildUser::new(
+                "abuild",
+                1000,
+                1000,
+                PosixPath::new("/home/abuild").unwrap(),
+                PosixPath::new("/bin\\sh").unwrap(),
+            )
+            .is_err()
+        );
+    }
+}

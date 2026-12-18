@@ -8,6 +8,8 @@
 pub mod artifacts;
 pub mod backend;
 pub mod contract;
+pub mod install;
 pub mod metrics;
+pub mod runner;
 
 pub use contract::Stage;

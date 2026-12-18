@@ -33,5 +33,5 @@ buildcrab is the Rust build engine replacing obs-build: prepare a minimal contai
 
 ## Docs
 
-- Code comments state current fact/why, short; no narration. CI scans added comments with `geckonia/narration-check-action`; the checker lives in that repository, not in this tree. Docs describe the current state only: facts, no prose, no history, no dates, no who decided it. Samples use generic words. Gaps live in issues, not in the doc.
+- Code comments state current fact/why, short; no narration. CI scans added comments with `geckonia/shared-ci-actions/narration-check`; the checker lives in that repository, not in this tree. Docs describe the current state only: facts, no prose, no history, no dates, no who decided it. Samples use generic words. Gaps live in issues, not in the doc.
 - `docs/design.md` defines the scope: what gets implemented and what stays out.

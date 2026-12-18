@@ -1,0 +1,75 @@
+# Needs the LOCKFILE_REFRESH_TOKEN secret (PAT with contents+pull-requests
+# write): a PR created or updated with GITHUB_TOKEN does not trigger
+# pull_request CI (synchronize checks wait for approval), so both the
+# git push and the PR operation use the PAT, never github.token.
+name: Refresh Cargo.lock
+
+on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      # Fail fast before checkout: a missing PAT must give this
+      # error, not fail inside checkout.
+      - name: Require LOCKFILE_REFRESH_TOKEN
+        env:
+          TOKEN: ${{ secrets.LOCKFILE_REFRESH_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::LOCKFILE_REFRESH_TOKEN secret is not set; refusing to open a PR that gets no CI"
+            exit 1
+          fi
+      # No persisted credentials and no token input: checkout fetches
+      # with the default GITHUB_TOKEN, so the write-scoped PAT never
+      # sits in the credential store while third-party actions or
+      # `cargo update` run. Git authenticates explicitly in the
+      # refresh step via `gh auth setup-git`.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - name: Update lockfile within declared ranges
+        run: cargo update
+      - name: Open or update the lockfile-refresh PR
+        env:
+          GH_TOKEN: ${{ secrets.LOCKFILE_REFRESH_TOKEN }}
+        run: |
+          if git diff --quiet Cargo.lock; then
+            echo "Cargo.lock already current"
+            exit 0
+          fi
+          # Authenticate git with the PAT (GH_TOKEN, scoped to this
+          # step): checkout persisted no credentials, and the push
+          # must not fall back to github.token or the synchronize
+          # checks on an updated refresh PR wait for approval.
+          gh auth setup-git --hostname github.com
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin lockfile-refresh || true
+          verified=$(git rev-parse --verify -q FETCH_HEAD || echo "")
+          git checkout -B lockfile-refresh
+          git add Cargo.lock
+          git commit -m "build(deps): refresh Cargo.lock"
+          if [ -n "$verified" ]; then
+            git push --force-with-lease="refs/heads/lockfile-refresh:$verified" origin lockfile-refresh
+          else
+            git push origin lockfile-refresh
+          fi
+          if [ -z "$(gh pr list --head lockfile-refresh --state open --json number --jq '.[].number')" ]; then
+            gh pr create --base main --head lockfile-refresh \
+              --title "build(deps): refresh Cargo.lock" \
+              --body "Weekly lockfile refresh within declared version ranges."
+          fi

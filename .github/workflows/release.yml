@@ -1,0 +1,155 @@
+# Triggered by a bare v-prefixed tag (vX.Y.Z). Builds release binaries,
+# publishes a GitHub release with provenance attestation, and publishes
+# the crates to crates.io (needs the CARGO_REGISTRY_TOKEN secret).
+name: release
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag must match workspace version
+        run: |
+          version=$(python3 -c "import tomllib;print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
+          test "v$version" = "$GITHUB_REF_NAME"
+
+  build:
+    needs: check-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} --bin buildcrab
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          bin=target/${{ matrix.target }}/release/buildcrab
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          cp "$bin" dist/
+          cp README.md LICENSE dist/
+          cp -R man dist/man
+          cp -R completions dist/completions
+          tar -czf "buildcrab-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" -C dist .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: buildcrab-${{ matrix.target }}
+          path: buildcrab-*.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: buildcrab-*.tar.gz
+      # Draft until the crates are published: a visible release must
+      # not announce a version crates.io does not have yet. The
+      # publish-release job below undrafts it.
+      - name: Create GitHub release (draft)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" buildcrab-*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" buildcrab-*.tar.gz --generate-notes --draft --repo "$GITHUB_REPOSITORY"
+          fi
+
+  publish-crates-io:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - name: Publish crates (core first, then the binary crate)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for crate in buildcrab-core buildcrab; do
+            # Existence check against the public crates.io version
+            # endpoint: public index metadata, not an account
+            # operation, so no credential is sent (the publish token
+            # stays scoped to `cargo publish` itself). Only a
+            # confirmed 404 publishes; 200 skips; anything else
+            # (timeout, 429, 5xx) retries, then fails visibly
+            # instead of publishing on an unknown state.
+            attempt=1
+            while :; do
+              status=$(curl -sS --connect-timeout 10 --max-time 30 -o /dev/null -w '%{http_code}' -A "buildcrab-release" \
+                "https://crates.io/api/v1/crates/$crate/$version") || status="000"
+              case "$status" in
+                200)
+                  echo "$crate $version already on crates.io, skipping"
+                  break
+                  ;;
+                404)
+                  cargo publish --locked -p "$crate"
+                  break
+                  ;;
+                *)
+                  if [ "$attempt" -ge 3 ]; then
+                    echo "::error::crates.io lookup for $crate $version returned HTTP $status after $attempt attempts; refusing to publish on unknown state"
+                    exit 1
+                  fi
+                  echo "crates.io lookup for $crate $version returned HTTP $status; retrying"
+                  sleep $((attempt * 10))
+                  attempt=$((attempt + 1))
+                  ;;
+              esac
+            done
+          done
+
+  publish-release:
+    needs: publish-crates-io
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false --repo "$GITHUB_REPOSITORY"

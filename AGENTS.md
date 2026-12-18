@@ -1,0 +1,37 @@
+# AGENTS.md — buildcrab
+
+buildcrab is the Rust build engine replacing obs-build: prepare a minimal container root, install dependencies, run the recipe tool inside the prepared root, and return artifacts. Recipe formats are pluggable backends behind a core trait/registry; scheduler, signing, and publishing stay OBS-owned.
+
+## Contributing
+
+- Every change goes through a pull request from a branch, reviewed by a human. No direct pushes to main.
+- Commits are atomic, one concern per commit. Never a revert commit on a PR — fold fixes into the introducing commit (`--fixup` + autosquash). Push lease-guarded.
+- Commit subjects are Conventional: `type(scope): imperative lowercase subject`, ~72 cols. The COMMIT subject is what is checked, not just the PR title. Split so the type matches what the commit does (a test rename is `test:`, dead-code removal is `refactor:`) — never bundle two concerns under one mismatched title.
+
+## Before pushing
+
+- Run the adversarial review (OCR) over the exact final diff. Fix what it finds, then one verification re-OCR, then push.
+- Full local gate on the final tree: `cargo fmt --check`, `cargo clippy --all-targets --features gen -- -D warnings`, `cargo test --locked`, `cargo test --locked --features gen --bin buildcrab-gen` (plain workspace test silently skips the feature-gated generator), `cargo bench --locked --workspace --no-run`. All green before pushing; CI on the pushed head is the arbiter.
+- Regenerate `man/` and `completions/` with the generator and commit the result; CI fails on drift.
+- New behaviour gets a test. Tests live at the proper level; don't duplicate coverage buildcrab already has.
+
+## Rules that bind this repo
+
+- The core carries no distro assumptions: version constraints, architecture names, distro identifiers, and output kinds are opaque strings the backend owns. Distro-specific environment preparation belongs to the backend, not the core.
+- A format is claimed only when its backend's dual-run corpus is clean; unsupported fails loudly, never silently.
+- Detection returns a backend only for a unique match; ambiguity is surfaced for explicit selection, never resolved by registration or id order.
+- Observability from the start: stages time themselves through `buildcrab-core::metrics`, events count by backend/result; a new stage or backend records counters in the same change, not as a follow-up.
+
+## Follow-ups
+
+- Blocking findings stay on the PR. Anything else — a follow-up, a nit, a future improvement — gets filed as a GitHub issue so it is not lost. Check for duplicates first; link the existing issue instead of opening a new one.
+
+## Merging
+
+- Rebase-only. One approving review from a human with write access, all required checks green on the head, no standing CHANGES_REQUESTED, not a draft.
+- A CHANGES_REQUESTED stands until a new review supersedes it. One human approval dismisses the other human's standing CHANGES_REQUESTED, once every blocker verifies fixed at the current head.
+
+## Docs
+
+- Docs describe the current state only: facts, no prose, no history, no dates, no who decided it. Samples use generic words. Gaps live in issues, not in the doc.
+- `docs/design.md` is the scope: what gets implemented and what is left behind as crust.

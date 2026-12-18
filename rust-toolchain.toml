@@ -1,0 +1,5 @@
+# Track stable; the MSRV is declared once in the workspace Cargo.toml
+# (`rust-version`) and enforced by a dedicated CI job.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

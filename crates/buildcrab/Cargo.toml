@@ -1,0 +1,33 @@
+[package]
+name = "buildcrab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Rust build engine replacing obs-build"
+
+default-run = "buildcrab"
+
+[[bin]]
+name = "buildcrab"
+path = "src/main.rs"
+
+[[bin]]
+# Feature-gated generator for man pages and shell completions; never
+# linked into the shipped binary.
+name = "buildcrab-gen"
+path = "src/bin/buildcrab-gen.rs"
+required-features = ["gen"]
+
+[features]
+gen = ["dep:clap_complete", "dep:clap_mangen"]
+
+[dependencies]
+buildcrab-core = { version = "0.1.0", path = "../buildcrab-core" }
+clap = { version = "4", features = ["derive"] }
+clap_complete = { version = "4", optional = true }
+clap_mangen = { version = "0.3", optional = true }
+
+[lints]
+workspace = true

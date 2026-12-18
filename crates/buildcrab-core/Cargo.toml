@@ -1,0 +1,18 @@
+[package]
+name = "buildcrab-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core types for the buildcrab build engine"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "registry_detect"
+harness = false

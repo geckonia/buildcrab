@@ -1,0 +1,192 @@
+# Strategic proposal: Rust build engine replacing obs-build
+
+2026-12-18. Design scope only — no timeline; milestones are driven
+in git. A format/distro is supported only when its dual-run corpus
+is clean; unsupported fails loudly, never silently.
+
+## Problem
+
+obs-build predates VMs and containers. Its premise — minimal
+container + add deps + build software + return — is buried under
+pre-container surface: 14 isolation backends (chroot, kvm, xen,
+lxc, ec2, …), 20 recipe formats, 84 distro configs, ~31k lines of
+Perl/shell. Consequences:
+
+- Geectl carries ENGINE_PATCHES rewriting obs-build scripts
+  in-container because the engine assumes chroot/VM mount
+  ownership; upstream is not keen to merge the fix.
+- Build failures surface as shell exit codes and log scraping, not
+  structured stages.
+- The reachable slice is effectively untested Perl; every change
+  is fear, and anchor-line patching breaks on obs-build updates.
+- Worker fleet management (VM images, bs_worker hosts) is bespoke
+  where Kubernetes is the standard answer.
+
+## Proposal
+
+A Rust engine implementing only the premise, sold as an obs-build
+worker-engine replacement — not an OBS backend replacement.
+Scheduler, signing, and publishing stay OBS-owned; bs_worker is
+the only engine caller. What is implemented and what is left
+behind as crust is specified below; nothing outside the
+implemented set is claimed.
+
+## Deployment model
+
+| Layer | Mechanism |
+|---|---|
+| OBS services (API, scheduler, signer, publisher) | Helm-deployed |
+| Worker fleet | Kubernetes replaces VM fleet management: no VM images, no bespoke worker hosts |
+| Per build | One Pod: arch node pool, resource limits, no network, ephemeral storage, Pod security context isolating untrusted source builds |
+| Engine | Runs inside the Pod, unchanged from the design below: root prep, dep install, recipe tool in prepared root, artifact return |
+| Local builds | podman/docker under geectl; same engine, no cluster |
+| Docker/podman recipes | podman/docker build delegated, nested where the recipe requires it |
+
+Kubernetes non-goals — mapped, not magicked:
+
+- Multi-arch: node pools per arch; qemu-user emulation remains
+  for cross builds. K8s does not create hardware.
+- Exclusive-hardware constraints: node selectors/taints, declared
+  per project; not a scheduling guarantee the engine makes.
+- Build cache locality: sccache is the cache; Pod placement does
+  not promise warm local state.
+
+## Benefits
+
+- Structured failures: typed stages (init/install/scriptlet/build)
+  instead of parsing Perl log output; geectl and freshcrab get
+  machine-readable build verdicts.
+- Testability: Rust unit/integration tests with fixtures and a
+  dual-run corpus, replacing untested Perl.
+- Security surface: no shell/Perl script surgery in the build
+  root, memory-safe parsing, smaller trusted code in the Pod,
+  keys never enter the build environment.
+- Determinism: same inputs, same root prep; no distro-config
+  drift, no anchor-line patching.
+- Speed: single static binary, no Perl startup per stage.
+- Maintainability: one language across geectl/freshcrab/engine,
+  shared types.
+- Fleet: Helm + Kubernetes standard deployment and scaling
+  instead of bespoke VM management.
+- Credible upstream story: tested, container-native engine with
+  dual-run proof, versus a patch series upstream already declined.
+
+## To implement (scope, not yet implemented)
+
+### Engine core
+
+| Piece | What it does |
+|---|---|
+| Root prep | Container root, binds for proc/sys/devpts/shm, device subset, hostname, `abuild` user, fixed uid/gid mapping. No fresh mounts, no mount-ownership assumptions. |
+| Dep install | Backend-owned mechanism inside the prepared root (rpm backend: `rpm --root` two-pass, `--noscripts` bulk install in rpmlist order, then `runscripts:` scriptlet pass). Preinstall-image tar extraction into fresh root. |
+| Macro environment | Backend-owned (rpm backend: `.rpmmacros` from buildconfig `Macros:` verbatim + engine defines — topdir, dist, release, flavor, changelog, sccache). No macro evaluation in Rust. |
+| Build invocation | Recipe tool run as `abuild` in root, jobs from host/dispatcher, log streamed with timestamp prefix, `_statistics` emitted. |
+| Return | Artifacts collected from root, structured failure stage (init/install/scriptlet/build) instead of shell exit codes. |
+| Distro config | Typed parser for prjconf-format configs (Macros/Prefer/Substitute/BuildFlags/Release), round-trips all 84 shipped configs as corpus. |
+| Isolation | Container only: no network, resource limits, userns policy. On OBS, the per-build Pod is the isolation boundary; locally, geectl's podman container. |
+| Local mode | Engine runs inside geectl's container as geectl itself; same engine, no separate `build` package. |
+| Worker mode | Standalone binary under bs_worker, contract below. |
+| Observability | Counters and stage timers from the start (`buildcrab-core::metrics`): every stage times itself through one shared helper, events count by backend/result, aggregates render as machine-readable verdict lines. In-memory per invocation; the verdict is the durable record. |
+| Benchmarking | Criterion benches for the hot paths from the start, compiled in CI, informational on absolute time: a regression is measured against a baseline, not argued about. |
+
+### Delegation boundaries (never reimplemented)
+
+| Concern | Owner |
+|---|---|
+| Dependency solving / expansion | OBS scheduler (buildinfo); geectl locally |
+| Macro expansion, spec parsing | rpmbuild |
+| Scriptlet execution | rpm |
+| Recipe builds | rpmbuild, flatpak-builder, kiwi-ng, podman/docker build, productcompose tooling |
+| Compiler cache | sccache binary |
+| Container mechanics | Kubernetes (OBS worker Pods); podman/docker (local geectl builds, docker recipes) |
+| Fleet deployment/scaling | Helm + Kubernetes |
+| Signing | OBS bs_signer, after worker return; engine never sees keys |
+| Publishing, repo metadata | OBS publisher |
+| Scheduling, dispatch, constraints | OBS bs_scheduler / bs_dispatch |
+| Source/binary transport, result upload | bs_worker |
+
+### Pluggable backends
+
+Recipe formats are backends behind a trait/registry in the core
+(`buildcrab-core::backend`): each backend declares its inputs,
+dependencies, and outputs in distro-neutral terms and provides the
+build command run inside the prepared root. The core carries no rpm
+assumptions — version constraints, architecture names, distro
+identifiers, and output kinds are opaque strings the backend owns.
+rpm/spec, flatpak, kiwi, docker/podman, preinstallimage, and
+productcompose are the OBS-first backends; deb, Arch (PKGBUILD), and
+apk plug in through the same trait without core changes. That
+pluggability is a requirement, not a nicety: an engine that only
+builds rpm will not be picked up by OBS or anyone else. Backends are
+not implemented in the core crate, and a backend's format is claimed
+only when its dual-run corpus is clean. The core owns the root,
+isolation, invocation, and artifact return; distro-specific
+environment preparation (dep-install mechanism, macro/config files,
+scriptlet handling) is the backend's, declared through the trait —
+the core never learns what `rpm --root` or `.rpmmacros` mean.
+Declared URL inputs are materialized by the engine on the host side
+before the network-disabled build starts; a backend never fetches
+from inside the root. Detection returns a backend
+only for a unique match: when several backends claim a recipe, the
+ambiguity is surfaced with every claiming backend id and the caller
+selects explicitly — the registry never resolves it by registration
+or id order, and exact patterns do not outrank another backend's
+wildcard.
+
+### Formats
+
+Target supported set (not yet supported):
+
+- rpm/spec — incl. baselibs, flavors, modules, cross/qemu arch
+- flatpak (minimum requirement) — manifest parse
+  (app-id/runtime/sdk), archive-source URL rewrite to local files
+  for offline build, runtime/SDK tarball unpack, flatpak-builder +
+  build-bundle delegation, single unsigned `.flatpak` bundle
+  artifact in `OTHER/`
+- kiwi images
+- docker/podman container recipes
+- preinstallimage
+- productcompose
+
+Proof per format: dual-run corpus vs obs-build clean — exit stage,
+artifact list, `rpm -qp` metadata minus buildhost/time, payload
+lists, `_statistics` shape; flatpak: bundle metadata + payload
+lists + naming.
+
+### Distros
+
+| Status | Distros |
+|---|---|
+| Target build targets (to be corpus-proven before claiming) | Tumbleweed, Leap 16.x, SLFO, SLE 15.7, Debian 12/unstable, Fedora, Arch, Alpine, Amazon Linux 2023 |
+| Parse-but-unsupported | Remaining shipped configs incl. historical sl/sle — parser round-trips them, build target refused loudly |
+
+### Worker contract
+
+- bs_worker subprocess contract byte-compatible: argv, root layout
+  (`TOPDIR/{SOURCES,OTHER,RPMS,SRPMS}`), log shape, `_statistics`,
+  exit semantics.
+- Worker-grade: untrusted-source isolation, multi-arch native
+  (x86_64/aarch64/ppc64le/s390x/riscv64) + qemu-user emulation,
+  dispatcher constraints (jobs/disk/memory), `_buildenv`/`_buildinfo`
+  artifacts, baselibs/flavor/module builds.
+- Fallback to obs-build is an explicit per-project/worker flag,
+  visible in logs. No silent fallback inside the engine.
+
+## Left behind as crust
+
+| Crust | Reason |
+|---|---|
+| 13 of 14 isolation backends: kvm, zvm, qemu, openstack, ec2, lxc, xen, pvm, emulator, docker, nspawn, uml, chroot-as-default | Pre-container surface. Isolation is container-only; fleet management is Kubernetes' job. Deleted, not ported. |
+| Bespoke worker VM images/hosts | Helm + Kubernetes deploy and scale the fleet. |
+| ENGINE_PATCHES (bind-mount fallbacks patching obs-build scripts in-container) | Exists only because obs-build assumes chroot/VM mount ownership. Designed out by bind-only root prep. |
+| `build` package install inside geectl container | Engine is geectl itself locally / standalone binary on workers. No distro-version drift, no script patching. |
+| Icecream / distributed compile | Tom, 2026-12-18: not supported. sccache only. |
+| Formats with no backend slot: snapcraft, appimage, helm, mkosi, livebuild, collax, fissile, mock, debootstrap, simpleimage | Speculative porting is how obs-build accumulated its surface. deb/dsc, Arch, and apk are backend slots from the start (pluggable trait/registry); every other format enters scope only when a real instance asks, with its own corpus. |
+| Historical distro configs as build targets (sl8–sle12 era majority of 84 configs, ~63k lines) | Data carried for parser corpus only. Target supported set (not yet supported) is declared; the rest refuse loudly rather than build wrong. |
+| `Build/*.pm` solver/format library server-side (11,260 lines: Rpm.pm expansion, repo metadata writers, Modulemd, etc.) | Runs in OBS scheduler/publisher, not on worker. Replacing it is a separate programme; not required for a worker-engine replacement, and not claimed. |
+| OBS backend: bs_srcserver, bs_repserver, bs_scheduler, bs_dispatch, bs_warden, bs_signer, publisher, frontend | Untouched. Engine replaces only what bs_worker invokes. |
+| Signing in engine (`signdummy` local stub included) | Keys never enter the build root; bs_signer signs after return. |
+| Ostree repo publishing, signed flatpak bundles | Current obs-build behaviour is unsigned bundle, ostree repo discarded. Parity scope; differentiator only if a real instance asks. |
+| Non-archive flatpak sources (git/dir/patch/script) | Current obs-build limitation, matched for parity; extension is a deliberate scope change, never silent. |
+| Repo metadata generation in engine (Rpmmd/Zypp/Susetags/Debrepo/Archrepo/Apkrepo) | Publisher scope. Engine returns artifacts; OBS publishes. |
+| Hand-rolled parsing of YAML/JSON/manifests | Dedicated libraries (serde_yaml/serde_json) per standing rule. |

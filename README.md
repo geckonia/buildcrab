@@ -3,8 +3,39 @@
 Rust build engine replacing obs-build: spin up a minimal container,
 add dependencies, build the software, return the artifacts.
 
-Design scope: see `docs/design.md` (added in the structure PR).
-Nothing is implemented yet; a format/distro is supported only when
-its dual-run corpus is clean.
+obs-build predates VMs and containers; its premise is buried under
+pre-container surface (14 isolation backends, 20 recipe formats, 84
+distro configs, ~31k lines of Perl/shell). buildcrab will implement only
+the premise, as an obs-build worker-engine replacement — not an OBS
+backend replacement. Scheduler, signing, and publishing stay
+OBS-owned; the engine never sees signing keys.
+
+Target deployment: Helm-deployed OBS services, Kubernetes worker fleet
+(one Pod per build: arch node pool, resource limits, no network,
+ephemeral storage), engine inside the Pod unchanged. Local builds will
+run the same engine under podman/docker via geectl.
+
+Recipe formats are pluggable backends behind a core trait/registry
+(no rpm assumptions in core): rpm/spec, flatpak, kiwi, docker/podman,
+preinstallimage, and productcompose first for OBS, with deb, Arch
+(PKGBUILD), and apk as first-class backend slots from the start. A format/distro is
+supported only when its dual-run corpus is clean; unsupported fails
+loudly, never silently.
+
+Full scope — what is to be implemented and what is left behind as crust:
+[`docs/design.md`](docs/design.md).
+
+Status: structure only. No format is claimed yet.
+
+## Development
+
+```sh
+cargo test --locked
+out="$(mktemp -d)"
+cargo run --locked --features gen --bin buildcrab-gen -- "$out"
+```
+
+Man pages and completions under `man/` and `completions/` are
+generated; regenerate and commit them with any CLI change.
 
 License: Apache-2.0.

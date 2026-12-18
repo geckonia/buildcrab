@@ -1,0 +1,28 @@
+# Dependabot configuration for buildcrab.
+#
+# Strictness is intentional: every dependency update gets its own PR
+# (no grouping — nothing hidden in a group), weekly, and the open-PR
+# limit is set high enough that no update is ever suppressed. The one
+# exception is github/codeql-action below: its init and analyze steps
+# must move together. Each PR goes through the same ruleset
+# enforcement as any other change (green CI + at least 1 approving
+# review); Dependabot PRs are NOT auto-merged.
+
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 100
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 100
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action/init"
+          - "github/codeql-action/analyze"

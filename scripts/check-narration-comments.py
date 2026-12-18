@@ -12,24 +12,27 @@ Usage: check-narration-comments.py [base-ref]   (default: origin/main)
 Exit: 0 clean, 1 findings, 2 usage or git error.
 """
 
+import os
 import re
 import subprocess
 import sys
+import tempfile
 
 PATTERNS = [
-    ("red-on-purpose", re.compile(r"\bred[\s,]+on[\s,]+purpose\b", re.I)),
+    ("red-on-purpose",
+     re.compile(r"\bred[\s,!?]+on[\s,!?]+purpose\b", re.I)),
     (
         "until-published-released-merged",
         re.compile(
-            r"\buntil\b(?:(?!\.\s).){0,80}?\b(?:published|released|merged"
-            r"|publishes|releases|merges)\b",
+            r"\buntil\b(?:(?![.!?]\s).){0,80}?\b(?:published|released"
+            r"|merged|publishes|releases|merges)\b",
             re.I,
         ),
     ),
-    ("for-now", re.compile(r"\bfor\s+now\b", re.I)),
-    ("interim", re.compile(r"\binterim\b", re.I)),
-    ("temporary", re.compile(r"\btemporar(?:y|ily)\b", re.I)),
-    ("workaround", re.compile(r"\bwork\s*around\b", re.I)),
+    ("for-now", re.compile(r"\bfor[\s,!?]+now\b", re.I)),
+    ("interim", re.compile(r"\binter\s*im\b", re.I)),
+    ("temporary", re.compile(r"\btempor\s*ar(?:y|ily)\b", re.I)),
+    ("workaround", re.compile(r"\bwork\s*ar\s*ound\b", re.I)),
 ]
 
 # Dashes between words match as spaces, so hyphenated
@@ -81,7 +84,13 @@ INI_EXTS = {".ini", ".cfg", ".conf", ".reg", ".inf"}
 SYSTEMD_EXTS = {
     ".service", ".timer", ".socket", ".mount", ".automount", ".path",
     ".slice", ".scope", ".device", ".nspawn", ".desktop", ".target",
-    ".directory",
+    ".directory", ".swap", ".network", ".netdev", ".link", ".dnssd",
+    ".container", ".volume", ".kube", ".pod", ".image", ".build",
+    ".preset",
+}
+# OBS metadata files carry XML comments.
+OBS_XML_NAMES = {
+    "_service", "_constraints", "_link", "_aggregate", "_patchinfo",
 }
 DASH_EXTS = {".sql", ".lua", ".hs", ".lhs", ".elm"}
 SEMI_EXTS = {".el", ".lisp", ".clj", ".cljs", ".scm", ".rkt", ".asm"}
@@ -123,7 +132,7 @@ def comment_kind(path):
     if ext in BLOCK_EXTS:
         return ("block", ext)
     if ext in HTML_EXTS:
-        return ("html", ext in (".md", ".markdown"))
+        return ("html", ext)
     if name in MAKE_NAMES or ext == ".mk":
         return _marker(("#",), "any")
     if (
@@ -148,13 +157,15 @@ def comment_kind(path):
         if inner is not None:
             return ("composite", (template, inner))
         if ext in TEMPLATE_HTML_EXTS:
-            return ("composite", (template, ("html", False)))
+            return ("composite", (template, ("html", ".html")))
         return template
     if name.startswith("Makefile."):
         return _marker(("#",), "any")
+    if name in OBS_XML_NAMES:
+        return ("html", ".xml")
     if "/debian/" in f"/{path}" and name in (
         "control", "install", "links", "dirs", "docs", "examples",
-        "manpages", "rules",
+        "manpages", "rules", "copyright", "watch",
     ):
         return _marker(("#",), "word", "shell" if name == "rules" else "")
     if ext == ".dsc":
@@ -167,7 +178,7 @@ def comment_kind(path):
         subkind = {
             ".py": "python", ".toml": "toml", ".rb": "ruby",
             ".pl": "perl", ".pm": "perl", ".jl": "julia", ".r": "r",
-            ".cmake": "cmake",
+            ".cmake": "cmake", ".awk": "awk",
         }.get(ext, "")
         if name == "Pipfile":
             subkind = "toml"
@@ -205,6 +216,8 @@ def comment_kind(path):
     if ext in SYSTEMD_EXTS:
         markers = ("#",) if ext == ".desktop" else ("#", ";")
         return _marker(markers, "line")
+    if ext == ".hwdb":
+        return _marker(("#",), "line")
     if ext == ".properties":
         return _marker(("#", "!"), "line")
     if ext in DASH_EXTS:
@@ -236,7 +249,7 @@ SHEBANG_KINDS = {
     "elixir": _marker(("#",), "word", "elixir"),
     "ruby": _marker(("#",), "any", "ruby"),
     "perl": _marker(("#",), "any", "perl"),
-    "awk": _marker(("#",), "any"),
+    "awk": _marker(("#",), "any", "awk"),
     "node": ("slash", ".js"),
     "deno": ("slash", ".js"),
     "bun": ("slash", ".js"),
@@ -284,40 +297,237 @@ CHAR_EXTS = {
 }
 
 
-def slash_segments(ext, line, state, block_only=False):
-    """Comment segments for // and /* */ syntax.
+JSX_EXTS = {".jsx", ".tsx"}
+# Words after which a < starts a JSX element, not a comparison.
+JSX_WORDS = REGEX_WORDS | {"if", "while", "for", "switch"}
+
+
+def _jsx_element_start(line, i):
+    """True when the < at i sits in expression position."""
+    prefix = line[:i].rstrip()
+    if not prefix or prefix.endswith(("=>", "...")):
+        return True
+    if prefix[-1] in "(,=:[!&|?{};":
+        return True
+    word = re.search(r"[A-Za-z_$][A-Za-z0-9_$]*$", prefix)
+    return word is not None and word.group(0) in JSX_WORDS
+
+
+def _string_frame(close, escapes, interps=(), interp_closer="}",
+                  skips=()):
+    return ("string", close, escapes, interps, interp_closer, skips)
+
+
+def _interp_for(ext, quote, line, i):
+    """Interpolation openers for a string opening at line[i]."""
+    if ext in JSX_EXTS or ext in JS_EXTS:
+        return ("${",) if quote == "`" else ()
+    if ext == ".php":
+        return ("{$", "${") if quote in ('"', "`") else ()
+    if ext == ".swift":
+        return ("\\(",)
+    if ext in (".kt", ".kts"):
+        return ("${",)
+    if ext == ".scala":
+        # Only an interpolator prefix (s, f, raw, custom) opens
+        # interpolation; a plain string holds ${ as text.
+        if i > 0 and (line[i - 1].isalnum() or line[i - 1] == "_"):
+            return ("${",)
+        return ()
+    if ext in GROOVY_EXTS:
+        return ("${",) if quote in ('"', "`", "/") else ()
+    if ext in (".scss", ".sass"):
+        return ("#{",)
+    return ()
+
+
+def _php_heredoc_segments(line, state):
+    """Comment segments inside {$ } and ${ } interpolation."""
+    segments = []
+    i = 0
+    while i < len(line):
+        if state["heredoc_depth"] == 0:
+            starts = [idx for idx in (line.find("{$", i),
+                                      line.find("${", i)) if idx >= 0]
+            if not starts:
+                break
+            start = min(starts)
+            brace = start if line[start] == "{" else start + 1
+            depth = 1
+            inner_start = brace + 1
+            j = inner_start
+        else:
+            depth = state["heredoc_depth"]
+            inner_start = i
+            j = i
+        inner_end = None
+        while j < len(line) and depth:
+            char = line[j]
+            if char in "'\"":
+                j += 1
+                while j < len(line) and line[j] != char:
+                    j += 2 if line[j] == "\\" else 1
+                j += 1
+                continue
+            if line.startswith("/*", j):
+                end = line.find("*/", j + 2)
+                j = len(line) if end < 0 else end + 2
+                continue
+            if line.startswith("//", j) or char == "#":
+                inner_end = j
+                marker = 2 if char == "/" else 1
+                segments.append((j + marker, line[j + marker:]))
+                j = len(line)
+                break
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    inner_end = j
+            j += 1
+        if inner_end is None:
+            inner_end = len(line)
+        if state["heredoc_state"] is None:
+            state["heredoc_state"] = new_state()
+        inner, _ = slash_segments(
+            ".php", line[inner_start:inner_end],
+            state["heredoc_state"],
+        )
+        segments.extend(
+            (inner_start + off, text) for off, text in inner
+        )
+        if depth == 0:
+            state["heredoc_depth"] = 0
+            state["heredoc_state"] = None
+            i = j
+            continue
+        state["heredoc_depth"] = depth
+        break
+    return segments
+
+
+def slash_segments(ext, line, state, block_only=False, stop_brace=False):
+    """Comment segments for // and /* */ syntax, with offsets.
 
     Strings are tracked while scanning, so a marker inside a string
     is not a comment and quoted text inside a comment stays visible
-    to the patterns.
+    to the patterns. Interpolation inside a string scans as code.
+    Returns (segments, stop) where stop is the index of the closing
+    brace when stop_brace ends the scan, else None.
     """
+    base = 0
     if state["slash_heredoc"] is not None:
+        delim, interpolates = state["slash_heredoc"]
         close = re.match(
-            r"[ \t]*" + re.escape(state["slash_heredoc"])
-            + r"(?![A-Za-z0-9_])",
-            line,
+            r"[ \t]*" + re.escape(delim) + r"(?![A-Za-z0-9_])", line
         )
         if not close:
-            return []
-        rest = line[close.end():]
-        if rest.strip() and rest.strip()[0] not in ";),].":
-            return []
+            if interpolates:
+                return _php_heredoc_segments(line, state), None
+            return [], None
+        # Any rest after the closing identifier is code: operators,
+        # punctuation and comments all scan.
         state["slash_heredoc"] = None
-        line = rest
+        state["heredoc_depth"] = 0
+        state["heredoc_state"] = None
+        base = close.end()
+        line = line[close.end():]
     segments = []
+    stack = state["slash_stack"]
     i = 0
     prev = ""
     word = ""
     while i < len(line):
-        if state["slash_string"] is not None:
-            close, escapes = state["slash_string"]
+        top = stack[-1] if stack else None
+        if top is not None and top[0] == "string":
+            _, close, escapes, interps, interp_closer, skips = top
+            skipped = False
+            for skip in skips:
+                if line.startswith(skip, i):
+                    i += len(skip)
+                    skipped = True
+                    break
+            if skipped:
+                continue
+            if escapes and line.startswith("\\\\", i):
+                i += 2
+                continue
+            opener = next(
+                (op for op in interps if line.startswith(op, i)), None
+            )
+            if opener is not None:
+                stack.append(("interp", interp_closer, 1))
+                prev, word = "{", ""
+                i += len(opener)
+                continue
             if escapes and line[i] == "\\":
                 i += 2
                 continue
             if line.startswith(close, i):
-                state["slash_string"] = None
+                stack.pop()
                 prev, word = '"', ""
                 i += len(close)
+                continue
+            i += 1
+            continue
+        if top is not None and top[0] == "jsx_text":
+            if line[i] == "{":
+                stack.append(("jsx_expr", 1))
+                prev, word = "{", ""
+                i += 1
+                continue
+            if line[i] == "<":
+                nxt = line[i + 1:i + 2]
+                if nxt == ">":
+                    stack.append(("jsx_text",))
+                    i += 2
+                    continue
+                if nxt == "/" and line[i + 2:i + 3] == ">":
+                    stack.pop()
+                    prev, word = '"', ""
+                    i += 3
+                    continue
+                if nxt.isalpha():
+                    stack.append(("jsx_tag", False, None))
+                    i += 1
+                    continue
+                if nxt == "/" and line[i + 2:i + 3].isalpha():
+                    stack.append(("jsx_tag", True, None))
+                    i += 1
+                    continue
+            i += 1
+            continue
+        if top is not None and top[0] == "jsx_tag":
+            _, closing, quote = top
+            if quote is not None:
+                if line[i] == quote:
+                    stack[-1] = ("jsx_tag", closing, None)
+                i += 1
+                continue
+            if line[i] in "'\"":
+                stack[-1] = ("jsx_tag", closing, line[i])
+                i += 1
+                continue
+            if line[i] == "{":
+                stack.append(("jsx_expr", 1))
+                prev, word = "{", ""
+                i += 1
+                continue
+            if line.startswith("/>", i):
+                stack.pop()
+                prev, word = '"', ""
+                i += 2
+                continue
+            if line[i] == ">":
+                stack.pop()
+                i += 1
+                if closing:
+                    if stack and stack[-1][0] == "jsx_text":
+                        stack.pop()
+                    prev, word = '"', ""
+                else:
+                    stack.append(("jsx_text",))
                 continue
             i += 1
             continue
@@ -327,45 +537,99 @@ def slash_segments(ext, line, state, block_only=False):
             if end < 0:
                 if ext in NEST_BLOCK_EXTS:
                     state["block"] += line.count("/*", i)
-                segments.append(line[i:])
-                return segments
+                segments.append((base + i, line[i:]))
+                return segments, None
             if 0 <= open_idx < end:
-                segments.append(line[i:open_idx])
+                segments.append((base + i, line[i:open_idx]))
                 state["block"] += 1
                 i = open_idx + 2
                 continue
-            segments.append(line[i:end])
+            segments.append((base + i, line[i:end]))
             state["block"] -= 1
             i = end + 2
             continue
+        # Brace and paren depth for interpolation, JSX expression
+        # containers and template expression scans.
+        if top is not None and top[0] in ("interp", "jsx_expr"):
+            closer = top[1] if top[0] == "interp" else "}"
+            opener = "{" if closer == "}" else "("
+            depth = top[1] if top[0] == "jsx_expr" else top[2]
+            if line[i] == opener:
+                depth += 1
+                stack[-1] = (top[0], closer, depth) \
+                    if top[0] == "interp" else (top[0], depth)
+                prev, word = line[i], ""
+                i += 1
+                continue
+            if line[i] == closer:
+                depth -= 1
+                if depth == 0:
+                    stack.pop()
+                elif top[0] == "interp":
+                    stack[-1] = (top[0], closer, depth)
+                else:
+                    stack[-1] = (top[0], depth)
+                prev, word = '"', ""
+                i += 1
+                continue
+        elif stop_brace and line[i] in "{}":
+            if line[i] == "{":
+                state["expr_depth"] += 1
+            else:
+                state["expr_depth"] -= 1
+                if state["expr_depth"] == 0:
+                    return segments, i
+            prev, word = line[i], ""
+            i += 1
+            continue
         if not block_only and line.startswith("//", i):
-            segments.append(line[i + 2:])
-            return segments
+            segments.append((base + i + 2, line[i + 2:]))
+            return segments, None
         if ext in JS_EXTS and line.startswith("<!--", i):
-            segments.append(line[i + 4:])
-            return segments
+            segments.append((base + i + 4, line[i + 4:]))
+            return segments, None
         if ext in JS_EXTS and i == 0 \
                 and line.lstrip().startswith("-->"):
-            segments.append(line.lstrip()[3:])
-            return segments
+            stripped = line.lstrip()
+            segments.append(
+                (base + len(line) - len(stripped) + 3, stripped[3:])
+            )
+            return segments, None
         if line.startswith("/*", i):
             state["block"] = 1
             i += 2
             continue
+        if ext in JSX_EXTS and line[i] == "<" \
+                and _jsx_element_start(line, i):
+            nxt = line[i + 1:i + 2]
+            if nxt == ">":
+                stack.append(("jsx_text",))
+                i += 2
+                continue
+            if nxt.isalpha():
+                name = re.match(r"[A-Za-z][A-Za-z0-9_.-]*", line[i + 1:])
+                rest = line[i + 1 + name.end():]
+                # <T,>, <T = X> and <T extends X> are generics.
+                if not re.match(r"\s*(,|=)|\s+extends\b", rest):
+                    stack.append(("jsx_tag", False, None))
+                    i += 1
+                    continue
         if ext == ".php" and line.startswith("#[", i):
             # An attribute opener, not a hash comment.
             prev, word = "[", ""
             i += 2
             continue
         if ext == ".php" and line[i] == "#":
-            segments.append(line[i + 1:])
-            return segments
+            segments.append((base + i + 1, line[i + 1:]))
+            return segments, None
         if ext == ".php" and line.startswith("<<<", i):
             match = re.match(
                 r"<<<[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", line[i:]
             )
             if match:
-                state["slash_heredoc"] = match.group(2)
+                state["slash_heredoc"] = (
+                    match.group(2), match.group(1) != "'"
+                )
                 prev, word = '"', ""
                 i += match.end()
                 continue
@@ -374,7 +638,10 @@ def slash_segments(ext, line, state, block_only=False):
             if raw:
                 hashes, opener = raw.groups()
                 if opener == '"':
-                    state["slash_string"] = ('"' + hashes, False)
+                    stack.append(_string_frame(
+                        '"' + hashes, False,
+                        ("\\" + hashes + "(",), ")"
+                    ))
                     prev, word = '"', ""
                     i += raw.end()
                     continue
@@ -384,12 +651,9 @@ def slash_segments(ext, line, state, block_only=False):
                     i = end + 1 + len(hashes)
                     continue
         if ext in GROOVY_EXTS and line.startswith("$/", i):
-            end = line.find("/$", i + 2)
-            if end >= 0:
-                prev, word = '"', ""
-                i = end + 2
-                continue
-            state["slash_string"] = ("/$", True)
+            stack.append(_string_frame(
+                "/$", True, ("${",), "}", ("$$",)
+            ))
             prev, word = '"', ""
             i += 2
             continue
@@ -400,6 +664,15 @@ def slash_segments(ext, line, state, block_only=False):
             # data; division follows a value.
             if word in REGEX_WORDS or prev == "" \
                     or prev in "(,=:[!&|?{};+-*%<>^~":
+                if ext in GROOVY_EXTS:
+                    # A slashy string interpolates ${ } and may
+                    # span lines; scan it as a string frame.
+                    stack.append(_string_frame(
+                        "/", True, ("${",), "}"
+                    ))
+                    prev, word = '"', ""
+                    i += 1
+                    continue
                 j = i + 1
                 in_class = False
                 closed = False
@@ -408,9 +681,9 @@ def slash_segments(ext, line, state, block_only=False):
                     if char == "\\":
                         j += 2
                         continue
-                    if ext not in GROOVY_EXTS and char == "[":
+                    if char == "[":
                         in_class = True
-                    elif ext not in GROOVY_EXTS and char == "]":
+                    elif char == "]":
                         in_class = False
                     elif char == "/" and not in_class:
                         closed = True
@@ -423,51 +696,64 @@ def slash_segments(ext, line, state, block_only=False):
                     prev, word = '"', ""
                     i = j
                     continue
-                if ext in GROOVY_EXTS:
-                    # A slashy string may span lines.
-                    state["slash_string"] = ("/", True)
-                    prev, word = '"', ""
-                    i += 1
-                    continue
         raw = re.match(r"(?:br|cr|r)(#*)\"", line[i:]) \
             if ext == ".rs" else None
-        if raw and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
-            state["slash_string"] = ('"' + raw.group(1), False)
+        if raw and (i == 0 or not (line[i - 1].isalnum()
+                                   or line[i - 1] == "_")):
+            stack.append(_string_frame('"' + raw.group(1), False))
             prev, word = '"', ""
             i += raw.end()
             continue
-        raw_cpp = re.match(r'R"([^()\\ ]{0,16})\(', line[i:]) \
-            if ext in (".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx") else None
+        raw_cpp = re.match(
+            r'(?:u8|u|U|L)?R"([^()\\ ]{0,16})\(', line[i:]
+        ) if ext in (".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx") \
+            else None
         if raw_cpp and (i == 0 or not (line[i - 1].isalnum()
                                        or line[i - 1] == "_")):
-            state["slash_string"] = (")" + raw_cpp.group(1) + '"', False)
+            stack.append(_string_frame(
+                ")" + raw_cpp.group(1) + '"', False
+            ))
             prev, word = '"', ""
             i += raw_cpp.end()
             continue
-        if ext in TEXT_BLOCK_EXTS and line.startswith('\"\"\"', i):
-            state["slash_string"] = ('\"\"\"', ext != ".kt" and ext != ".kts")
+        if ext in TEXT_BLOCK_EXTS and line.startswith('"""', i):
+            interps = _interp_for(ext, '"', line, i)
+            stack.append(_string_frame(
+                '"""', ext not in (".kt", ".kts"), interps,
+                ")" if ext == ".swift" else "}",
+                ("$$",) if ext == ".scala" and interps else (),
+            ))
             prev, word = '"', ""
             i += 3
             continue
         if ext in GROOVY_EXTS and line.startswith("'" * 3, i):
-            state["slash_string"] = ("'" * 3, True)
+            stack.append(_string_frame("'" * 3, True))
             prev, word = '"', ""
             i += 3
             continue
         if line[i] == '"':
-            state["slash_string"] = ('"', True)
+            interps = _interp_for(ext, '"', line, i)
+            stack.append(_string_frame(
+                '"', True, interps,
+                ")" if ext == ".swift" else "}",
+                ("$$",) if ext == ".scala" and interps else (),
+            ))
             prev, word = '"', ""
             i += 1
             continue
         if line[i] == "`" and (ext in TEMPLATE_STRING_EXTS
-                                or ext == ".php"):
-            state["slash_string"] = ("`", ext != ".go")
+                               or ext == ".php"):
+            stack.append(_string_frame(
+                "`", ext != ".go", _interp_for(ext, "`", line, i)
+            ))
             prev, word = '"', ""
             i += 1
             continue
         if line[i] == "'":
             if ext in SINGLE_STRING_EXTS:
-                state["slash_string"] = ("'", True)
+                stack.append(_string_frame(
+                    "'", True, _interp_for(ext, "'", line, i)
+                ))
                 prev, word = '"', ""
                 i += 1
                 continue
@@ -485,20 +771,33 @@ def slash_segments(ext, line, state, block_only=False):
         i += 1
     # A plain string carries to the next line only where the
     # language allows it; text blocks, templates and raw strings do.
-    if state["slash_string"] is not None \
-            and state["slash_string"][0] in ('"', "'") \
+    if stack and stack[-1][0] == "string" \
+            and stack[-1][1] in ('"', "'") \
             and ext not in (".rs", ".php"):
-        state["slash_string"] = None
-    return segments
+        stack.pop()
+    return segments, None
 
 
-def html_segments(markdown, line, state):
-    """Comment segments for <!-- --> syntax.
+def html_segments(ext, line, state):
+    """Comment segments for <!-- --> syntax, with offsets.
 
     Fenced code blocks and code spans in Markdown are examples, not
     comments. Script and style bodies scan with their own syntax;
-    CDATA bodies are data.
+    CDATA bodies are data. Astro frontmatter scans as script, and
+    Astro, Svelte and Vue template expressions scan as code.
     """
+    markdown = ext in (".md", ".markdown")
+    if ext == ".astro":
+        if state["frontmatter"] == "maybe":
+            if line.strip() == "---":
+                state["frontmatter"] = "front"
+                return []
+            state["frontmatter"] = "template"
+        elif state["frontmatter"] == "front":
+            if line.strip() == "---":
+                state["frontmatter"] = "template"
+                return []
+            return slash_segments(".ts", line, state)[0]
     if markdown and not state["html"] and not state["html_mode"] \
             and not state["cdata"]:
         fence = re.match(r"\s*(```+|~~~+)", line)
@@ -516,6 +815,16 @@ def html_segments(markdown, line, state):
     segments = []
     pos = 0
     while pos < len(line):
+        if state["html_expr"]:
+            found, stop = slash_segments(
+                ".ts", line[pos:], state, stop_brace=True
+            )
+            segments.extend((pos + off, text) for off, text in found)
+            if stop is None:
+                break
+            state["html_expr"] = False
+            pos += stop + 1
+            continue
         if state["cdata"]:
             end = line.find("]]>", pos)
             if end < 0:
@@ -528,10 +837,11 @@ def html_segments(markdown, line, state):
             close_tag = "</script>" if mode == "slash" else "</style>"
             end = line.lower().find(close_tag, pos)
             content = line[pos:end] if end >= 0 else line[pos:]
-            ext = ".js" if mode == "slash" else ".css"
-            segments.extend(slash_segments(
-                ext, content, state, block_only=mode == "block"
-            ))
+            body_ext = ".js" if mode == "slash" else ".css"
+            found, _ = slash_segments(
+                body_ext, content, state, block_only=mode == "block"
+            )
+            segments.extend((pos + off, text) for off, text in found)
             if end < 0:
                 break
             state["html_mode"] = None
@@ -540,9 +850,9 @@ def html_segments(markdown, line, state):
         if state["html"]:
             end = line.find("-->", pos)
             if end < 0:
-                segments.append(line[pos:])
+                segments.append((pos, line[pos:]))
                 break
-            segments.append(line[pos:end])
+            segments.append((pos, line[pos:end]))
             state["html"] = False
             pos = end + 3
             continue
@@ -551,8 +861,13 @@ def html_segments(markdown, line, state):
         tag = re.search(r"<(script|style)\b[^>]*>", line[pos:], re.I)
         tag_idx = pos + tag.start() if tag else -1
         tick_idx = line.find("`", pos) if markdown else -1
+        expr_idx = -1
+        if ext in (".astro", ".svelte"):
+            expr_idx = line.find("{", pos)
+        elif ext == ".vue":
+            expr_idx = line.find("{{", pos)
         starts = [idx for idx in (comment_idx, cdata_idx, tag_idx,
-                                  tick_idx) if idx >= 0]
+                                  tick_idx, expr_idx) if idx >= 0]
         if not starts:
             break
         first = min(starts)
@@ -575,7 +890,12 @@ def html_segments(markdown, line, state):
                     "slash" if tag.group(1).lower() == "script"
                     else "block"
                 )
-            pos = first + tag.end()
+            pos = pos + tag.end()
+            continue
+        if first == expr_idx:
+            state["html_expr"] = True
+            state["expr_depth"] = 2 if ext == ".vue" else 1
+            pos = first + (2 if ext == ".vue" else 1)
             continue
         state["html"] = True
         pos = first + 4
@@ -780,6 +1100,7 @@ def marker_segments(detail, line, state):
     """
     markers, rule, subkind = detail
     subkinds = set(subkind.split("+")) if subkind else set()
+    base = 0
     if state["ended"]:
         return []
     if state["literal_close"] is not None:
@@ -789,6 +1110,7 @@ def marker_segments(detail, line, state):
             if not line.startswith(closer):
                 return []
             state["literal_close"] = None
+            base += len(closer)
             line = line[len(closer):]
             if not line.strip():
                 return []
@@ -815,6 +1137,7 @@ def marker_segments(detail, line, state):
                 )
                 return []
             state["literal_close"] = None
+            base += i
             line = line[i:]
             if not line.strip():
                 return []
@@ -834,6 +1157,7 @@ def marker_segments(detail, line, state):
         if end < 0:
             return []
         state["triple"] = None
+        base += end + 3
         line = line[end + 3:]
         if not line.strip():
             return []
@@ -850,22 +1174,25 @@ def marker_segments(detail, line, state):
             if line.startswith(closer):
                 state["marker_block"] = None
                 return segments
-            segments.append(line)
+            segments.append((base, line))
             return segments
         if opener in ("{{/*", "{{!"):
             closer_re = r"\*/[ \t]*-?\}\}" if opener == "{{/*" \
                 else r"-{0,2}~?\}\}"
             match = re.search(closer_re, line)
             if not match:
-                segments.append(line)
+                segments.append((base, line))
                 return segments
-            segments.append(line[:match.start()])
+            segments.append((base, line[:match.start()]))
             state["marker_block"] = None
             state["marker_depth"] = 0
-            line = line[match.end():]
-            if not line.strip():
+            rest = line[match.end():]
+            if not rest.strip():
                 return segments
-            segments.extend(marker_segments(detail, line, state))
+            segments.extend(
+                (base + match.end() + off, text)
+                for off, text in marker_segments(detail, rest, state)
+            )
             return segments
         pos = 0
         while True:
@@ -873,7 +1200,7 @@ def marker_segments(detail, line, state):
             if end < 0:
                 if nests:
                     state["marker_depth"] += line.count(opener, pos)
-                segments.append(line[pos:])
+                segments.append((base + pos, line[pos:]))
                 return segments
             if nests:
                 nested = line.find(opener, pos)
@@ -881,11 +1208,12 @@ def marker_segments(detail, line, state):
                     state["marker_depth"] += 1
                     pos = nested + len(opener)
                     continue
-            segments.append(line[pos:end])
+            segments.append((base + pos, line[pos:end]))
             state["marker_depth"] -= 1
             pos = end + len(closer)
             if state["marker_depth"] <= 0:
                 state["marker_block"] = None
+                base += pos
                 line = line[pos:]
                 break
         if not line.strip():
@@ -918,11 +1246,27 @@ def marker_segments(detail, line, state):
                 rest = line[i + match.end():]
                 end = rest.find(closer)
                 if end < 0:
-                    segments.append(rest)
+                    segments.append((base + i + match.end(), rest))
                     state["marker_block"] = ("--[[", closer, False, False)
                     state["marker_depth"] = 1
                     return segments
-                segments.append(rest[:end])
+                segments.append(
+                    (base + i + match.end(), rest[:end])
+                )
+                i += match.end() + end + len(closer)
+                continue
+        if "cmake" in subkinds and line.startswith("#[", i):
+            match = re.match(r"#\[(=*)\[", line[i:])
+            if match:
+                closer = "]" + match.group(1) + "]"
+                rest = line[i + match.end():]
+                end = rest.find(closer)
+                if end < 0:
+                    segments.append((base + i + match.end(), rest))
+                    state["marker_block"] = ("#[[", closer, False, False)
+                    state["marker_depth"] = 1
+                    return segments
+                segments.append((base + i + match.end(), rest[:end]))
                 i += match.end() + end + len(closer)
                 continue
         consumed = False
@@ -939,11 +1283,13 @@ def marker_segments(detail, line, state):
                 rest = line[i + match.end():]
                 close = re.search(closer_re, rest)
                 if close is None:
-                    segments.append(rest)
+                    segments.append((base + i + match.end(), rest))
                     state["marker_block"] = block_form
                     state["marker_depth"] = 1
                     return segments
-                segments.append(rest[:close.start()])
+                segments.append(
+                    (base + i + match.end(), rest[:close.start()])
+                )
                 i += match.end() + close.end()
                 consumed = True
                 break
@@ -959,7 +1305,7 @@ def marker_segments(detail, line, state):
                 continue
             rest = line[i + len(opener):]
             if line_close:
-                segments.append(rest)
+                segments.append((base + i + len(opener), rest))
                 state["marker_block"] = block_form
                 state["marker_depth"] = 1
                 return segments
@@ -970,7 +1316,7 @@ def marker_segments(detail, line, state):
                 if end < 0:
                     if nests:
                         depth += rest.count(opener, pos)
-                    segments.append(rest)
+                    segments.append((base + i + len(opener), rest))
                     state["marker_block"] = block_form
                     state["marker_depth"] = depth
                     return segments
@@ -982,7 +1328,9 @@ def marker_segments(detail, line, state):
                         continue
                 depth -= 1
                 pos = end + len(closer)
-            segments.append(rest[:pos - len(closer)])
+            segments.append(
+                (base + i + len(opener), rest[:pos - len(closer)])
+            )
             i += len(opener) + pos
             consumed = True
             break
@@ -1142,6 +1490,14 @@ def marker_segments(detail, line, state):
                     literal_next = True
                 literal = (end, closed, char, PAIRED.get(char, char),
                            depth, True, prev_word in ("m", "qr"))
+            elif "awk" in subkinds and char == "/":
+                if not prefix or prev_char in "(,=:[!&|?{};+-*%<>^~@" \
+                        or prev_word in (
+                            "print", "printf", "return", "case",
+                            "if", "while", "for", "else", "do",
+                        ):
+                    end, closed = _consume_regex(line, i + 1)
+                    literal = (end, closed, "/", "/", 1, True, False)
             elif subkinds & {"ruby", "perl"} and char == "/":
                 if not prefix or prev_word in SCRIPT_REGEX_WORDS \
                         or prev_char in "(,=:[!&|?{};+-*%<>^~":
@@ -1167,7 +1523,9 @@ def marker_segments(detail, line, state):
                 matched = marker
                 break
         if matched is not None:
-            segments.append(line[i + len(matched):])
+            segments.append(
+                (base + i + len(matched), line[i + len(matched):])
+            )
             break
         if char in "'\"":
             if ((char == '"' and subkinds & {"python", "toml", "julia",
@@ -1200,7 +1558,7 @@ def marker_segments(detail, line, state):
             elif i > 0 and line[i - 1] == "$":
                 string_escapes = "\\"
             elif subkinds & {"python", "ruby", "perl", "julia", "fish",
-                             "elixir", "r", "erlang"}:
+                             "elixir", "r", "erlang", "haskell"}:
                 string_escapes = "\\"
             elif "sql" in subkinds and i > 0 \
                     and line[i - 1] in "Ee" \
@@ -1235,11 +1593,16 @@ def new_state():
         "pending_heredocs": [],
         "marker_block": None,
         "marker_depth": 0,
-        "slash_string": None,
+        "slash_stack": [],
         "marker_string": None,
         "slash_heredoc": None,
+        "heredoc_depth": 0,
+        "heredoc_state": None,
         "literal_close": None,
         "html_mode": None,
+        "html_expr": False,
+        "expr_depth": 0,
+        "frontmatter": "maybe",
         "cdata": False,
         "ended": False,
         "parts": None,
@@ -1247,24 +1610,26 @@ def new_state():
 
 
 def comment_segments(kind, line, state):
-    """Return the comment text segments on one line."""
+    """Return (offset, text) comment segments in textual order."""
     if kind is None:
         return []
     family, detail = kind
     if family == "slash":
-        return slash_segments(detail, line, state)
+        return slash_segments(detail, line, state)[0]
     if family == "block":
-        return slash_segments(detail, line, state, block_only=True)
+        return slash_segments(detail, line, state, block_only=True)[0]
     if family == "html":
         return html_segments(detail, line, state)
     if family == "composite":
         # Template comments and the inner kind scan the same line,
-        # each with its own state.
+        # each with its own state; offsets join them in the order
+        # they appear on the line.
         if state["parts"] is None:
             state["parts"] = [new_state() for _ in detail]
         segments = []
         for part, part_state in zip(detail, state["parts"]):
             segments.extend(comment_segments(part, line, part_state))
+        segments.sort(key=lambda segment: segment[0])
         return segments
     return marker_segments(detail, line, state)
 
@@ -1310,9 +1675,14 @@ SEGMENT_DELIMITERS = (
     "{{!--", "--}}", "{{!", "}}", "<!--", "-->", "/*", "*/",
     "//", "--[[", "]]", "{-", "-}", "#=", "=#", "<#", "#>",
 )
-DECORATION_RE = re.compile(
-    r"^[\s/!#;%\"\'*=+<>~,:()\[\]{}?`|^ -]+"
-    r"|[\s/!#;%\"\'*=+<>~,:()\[\]{}?`|^ -]+$"
+# A trailing ! or ? stays: it ends a sentence between segments.
+LEADING_DECORATION_RE = re.compile(
+    r"^[\s/!#;%\"\'*=+<>~,:()\[\]{}?`|^_\u2022\u00b7\u2023\u25e6"
+    r"\u25aa\u2013\u2014-]+"
+)
+TRAILING_DECORATION_RE = re.compile(
+    r"[\s/#;%\"\'*=+<>~,:()\[\]{}^`|^_\u2022\u00b7\u2023\u25e6"
+    r"\u25aa\u2013\u2014-]+$"
 )
 
 
@@ -1322,10 +1692,30 @@ def clean_segment(segment):
         text = text.replace(token, " ")
     text = text.strip()
     while True:
-        stripped = DECORATION_RE.sub("", text).strip()
+        stripped = TRAILING_DECORATION_RE.sub(
+            "", LEADING_DECORATION_RE.sub("", text)
+        ).strip()
         if stripped == text:
             return text
         text = stripped
+
+
+SCRIPT_EXTS = {
+    ".sh", ".bash", ".zsh", ".ksh", ".fish", ".py", ".rb", ".pl",
+    ".pm", ".ps1", ".ex", ".exs", ".tcl", ".awk", ".jl", ".r",
+    ".php", ".groovy", ".lua", ".erl", ".hrl", ".js", ".mjs",
+    ".cjs", ".ts", ".mts", ".cts",
+}
+SCRIPT_NAMES = {
+    ".bashrc", ".zshrc", ".bash_profile", ".zprofile", ".profile",
+}
+
+
+def _is_script_path(path):
+    name = path.rsplit("/", 1)[-1]
+    dot = name.rfind(".")
+    ext = name[dot:].lower() if dot > 0 else ""
+    return ext in SCRIPT_EXTS or name in SCRIPT_NAMES
 
 
 def scan_diff(diff):
@@ -1417,16 +1807,21 @@ def scan_diff(diff):
             continue
         text = raw[1:]
         added = raw[0] == "+"
-        if new_line == 1 and kind is None and text.startswith("#!"):
-            kind = shebang_kind(text)
-            comment_lines.append(None)
-            new_line += 1
-            continue
         if new_line == 1 and text.startswith("#!"):
-            comment_lines.append(None)
-            new_line += 1
-            continue
-        segments = comment_segments(kind, text, state)
+            # A #! line skips only as a recognised shebang or in a
+            # script kind; elsewhere it is a plain comment.
+            recognised = shebang_kind(text)
+            if kind is None and recognised is not None:
+                kind = recognised
+            if recognised is not None or (
+                path is not None and _is_script_path(path)
+            ):
+                comment_lines.append(None)
+                new_line += 1
+                continue
+        segments = [
+            text for _, text in comment_segments(kind, text, state)
+        ]
         skipped = path in SKIP_FILES or path.startswith(SKIP_PREFIXES)
         if added and not skipped:
             for segment in segments:
@@ -1496,7 +1891,7 @@ def self_test():
         (".github/workflows/x.yml", "name: 'it''s # fine' # clean", 0),
         ("scripts/x.sh", "echo 'a # b' # clean", 0),
         (".github/workflows/x.yml", "url: https://example.invalid/#temporary", 0),
-        # Comment kinds beyond the original set.
+        # Comment kinds by extension and name.
         ("pkg.spec", "# temporary pin", 1),
         ("Containerfile", "# temporary pin", 1),
         ("Dockerfile.test", "# temporary pin", 1),
@@ -1646,6 +2041,93 @@ def self_test():
         ("docs/x.md", "`<!-- temporary -->`", 0),
         ("docs/x.md", "`x` <!-- temporary -->", 1),
         ("x.vue", "<script>// temporary</script>", 1),
+        # Composite segments join in textual order.
+        ("x.html.j2", "<!-- For --> {# now #}", 1),
+        ("x.css.j2", "/* For */ {# now #}", 1),
+        ("x.html.erb", "<!-- For --> <%# now %>", 1),
+        ("x.html.hbs", "<!-- For --> {{! now }}", 1),
+        ("x.rs.j2", "/* For */ {# now #}", 1),
+        ("x.md.j2", "<!-- For --> {# now #}", 1),
+        ("x.erb", "<!-- For --> <%# now %>", 1),
+        ("x.hbs", "<!-- For --> {{! now }}", 1),
+        ("x.twig", "<!-- For --> {# now #}", 1),
+        ("x.html.twig", "<!-- For --> {# now #}", 1),
+        ("x.html.j2", "<!-- For --> {# x #} <!-- now -->", 0),
+        ("x.html.j2", "{# now #} <!-- For -->", 0),
+        ("x.html", "<!-- For --> <script>/* now */</script>", 1),
+        ("x.html", "x <script>// temporary</script>", 1),
+        # Literal syntax in claimed kinds.
+        ("CMakeLists.txt", "#[[temporary]]", 1),
+        ("CMakeLists.txt", "#[==[ temporary ]==]", 1),
+        ("x.hs", "c = '\\'' -- temporary", 1),
+        ("x.elm", "c = '\\'' -- temporary", 1),
+        ("x.hs", "x' = 1 -- temporary", 1),
+        ("x.cpp", 'auto s = u8R"(")"; // temporary', 1),
+        ("x.cpp", 'auto s = LR"(")"; // temporary', 1),
+        ("x.cpp", 'auto s = uR"(")"; // temporary', 1),
+        ("x.cpp", 'auto s = UR"(")"; // temporary', 1),
+        ("x.awk", '$0 ~ /"/ { print } # temporary', 1),
+        ("x.awk", "/# temporary/ { print }", 0),
+        ("x.awk", "x = a / b # temporary", 1),
+        ("x.awk", "x /= 2 # temporary", 1),
+        # Interpolation comments scan as code.
+        ("x.js", "let s = `${x /* temporary */}`;", 1),
+        ("x.js", "let s = `temporary ${x}`;", 0),
+        ("x.js", "let s = `${/}/.test(x) /* temporary */}`;", 1),
+        ("x.swift", 'let s = "\\(x /* temporary */)"', 1),
+        ("x.swift", 'let s = "\\\\(x /* temporary */)"', 0),
+        ("x.swift", 'let s = #"\\#(x /* temporary */)"#', 1),
+        ("x.kt", 'val s = "${x /* temporary */}"', 1),
+        ("x.kt", 'val s = "\\${x /* temporary */}"', 0),
+        ("x.scala", 'val s = s"${x /* temporary */}"', 1),
+        ("x.scala", 'val s = "${x /* temporary */}"', 0),
+        ("x.groovy", 'def s = "${x /* temporary */}"', 1),
+        ("x.groovy", "def s = '${x /* temporary */}'", 0),
+        ("x.groovy", "def s = /${x /* temporary */}/", 1),
+        ("x.php", 'echo "{$x /* temporary */}";', 1),
+        ("x.php", "echo '{$x /* temporary */}';", 0),
+        ("x.scss", 'a { content: "#{$x /* temporary */}"; }', 1),
+        # JSX text holds quotes and apostrophes as text.
+        ("x.tsx", "const e = <p>don't</p>; // temporary", 1),
+        ("x.jsx", "const e = <p>don't</p>; // temporary", 1),
+        ("x.tsx", "const e = <p>// temporary</p>;", 0),
+        ("x.tsx", "const e = <div>{/* temporary */}</div>;", 1),
+        ("x.tsx", "const f = <T,>(x: T) => x; // temporary", 1),
+        ("x.tsx", "const b = a<b; // temporary", 1),
+        ("x.astro", "<p>{/* temporary */}</p>", 1),
+        ("x.svelte", "<p>{/* temporary */}</p>", 1),
+        ("x.vue", "<p>{{ /* temporary */ x }}</p>", 1),
+        # A first-line #! scans outside script kinds.
+        ("x.yml", "#! temporary", 1),
+        ("pkg.spec", "#! temporary", 1),
+        ("PKGBUILD", "#! temporary", 1),
+        ("x.properties", "#! temporary", 1),
+        ("x.yml", "#!/bin/sh", 0),
+        ("scripts/x.sh", "#! temporary", 0),
+        # Decoration and phrase spellings.
+        ("src/a.rs", "// for, now", 1),
+        ("src/a.rs", "// tempor-ary", 1),
+        ("src/a.rs", "// inter-im", 1),
+        ("src/a.rs", "// _temporary_", 1),
+        ("src/a.rs", "/* until ready! */ /* published */", 0),
+        ("src/a.rs", "/* until ready? */ /* published */", 0),
+        ("src/a.rs", "/* hardcoded for! */ /* now */", 1),
+        # Recipe and systemd kinds.
+        ("x.swap", "# temporary", 1),
+        ("x.network", "# temporary", 1),
+        ("x.netdev", "# temporary", 1),
+        ("x.link", "# temporary", 1),
+        ("x.container", "# temporary", 1),
+        ("x.volume", "# temporary", 1),
+        ("x.kube", "# temporary", 1),
+        ("x.pod", "# temporary", 1),
+        ("x.preset", "# temporary", 1),
+        ("x.hwdb", "# temporary", 1),
+        ("_service", "<!-- temporary -->", 1),
+        ("_constraints", "<!-- temporary -->", 1),
+        ("_link", "<!-- temporary -->", 1),
+        ("debian/copyright", "# temporary", 1),
+        ("debian/watch", "# temporary", 1),
     ]
     failures = 0
     for path, line, expected in cases:
@@ -1757,7 +2239,7 @@ def self_test():
          1, 4),
         ("x.jl", ["+#= outer", "+#= inner", "+=#", "+temporary", "+=#"],
          1, 4),
-        # Decorated comment prefixes still join a split phrase.
+        # Decorated comment prefixes join a split phrase.
         ("src/a.rs", ["+/// For", "+/// now"], 1, 1),
         ("src/a.rs", ["+//! For", "+//! now"], 1, 1),
         ("src/a.rs", ["+/*! For */", "+/*! now */"], 1, 1),
@@ -1820,6 +2302,40 @@ def self_test():
         ("x.rb", ["+__END__", "+# temporary"], 0, None),
         ("x.pl", ["+__DATA__", "+# temporary"], 0, None),
         ("x.erl", ['+X = "a % temporary', '+b". % clean'], 0, None),
+        # Composite order holds across wrapped lines.
+        ("x.html.j2", ["+<!-- For", "+now --> {# x #}"], 1, 1),
+        ("x.html.j2", ["+{# For", "+#} <!-- now -->"], 1, 1),
+        # PHP heredoc closers take any trailing code.
+        ("x.php", ["+$s = <<<EOS", "+body", "+EOS ?? 'x';",
+                   "+// temporary"], 1, 4),
+        ("x.php", ["+$s = <<<EOS", "+body",
+                   "+EOS ? 'a' : 'b';", "+// temporary"], 1, 4),
+        ("x.php", ["+$s = <<<EOS", "+body",
+                   "+EOS == 'x'; // temporary"], 1, 3),
+        ("x.php", ["+$s = <<<EOS", "+body",
+                   "+EOS && true; // temporary"], 1, 3),
+        ("x.php", ["+$s = <<<EOS", "+{$x /* temporary */}",
+                   "+EOS;"], 1, 2),
+        ("x.php", ["+$s = <<<'EOS'", "+{$x /* temporary */}",
+                   "+EOS;"], 0, None),
+        # CMake bracket comments span lines.
+        ("CMakeLists.txt", ["+#[[", "+temporary", "+]]"], 1, 2),
+        ("CMakeLists.txt", ["+#[==[", "+temporary", "+]==]"], 1, 2),
+        # Astro frontmatter scans as script.
+        ("x.astro", ["+---", "+// temporary", "+---",
+                     "+<p>hi</p>"], 1, 2),
+        ("x.astro", ["+<p>hi</p>", "+<!-- temporary -->"], 1, 2),
+        # JSX text spans lines; code after it scans.
+        ("x.tsx", ["+const e = <p>", "+don't", "+</p>;",
+                   "+// temporary"], 1, 4),
+        # A first-line #! split phrase scans in properties.
+        ("x.properties", ["+#! For", "+#! now"], 1, 1),
+        # Underscore and bullet decoration join split phrases.
+        ("src/a.rs", ["+//_For_", "+//_now_"], 1, 1),
+        ("src/a.rs", ["+// \u2022For", "+// \u2022now"], 1, 1),
+        # Hyphenated words join across wrapped lines.
+        ("src/a.rs", ["+// tempor-", "+// ary"], 1, 1),
+        ("src/a.rs", ["+// inter-", "+// im"], 1, 1),
     ]
     for path, lines, expected, line_no in multi:
         body = "".join(line + "\n" for line in lines)
@@ -1842,11 +2358,70 @@ def self_test():
     if not got or got[0][0] != "café.rs":
         failures += 1
         print(f"self-test FAIL quoted path: {got!r}")
+    git_failures, git_cases = _self_test_git()
+    failures += git_failures
     if failures:
         print(f"self-test: {failures} failure(s)")
         return 1
-    print(f"self-test: {len(cases) + len(multi) + 1} cases ok")
+    total = len(cases) + len(multi) + 1 + git_cases
+    print(f"self-test: {total} cases ok")
     return 0
+
+
+def _self_test_git():
+    """Diff text survives -diff, binary and driver attributes."""
+    variants = [
+        ("*.rs -diff\n", None, False, False),
+        ("*.rs binary\n", None, False, False),
+        ("*.rs diff=custom\n", "diff.custom.binary", False, False),
+        (None, None, True, False),
+        ("*.rs -diff\n", None, False, True),
+    ]
+    failures = 0
+    script = os.path.abspath(__file__)
+    env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1")
+    for attrs, config, nul, worktree_attrs in variants:
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                subprocess.run(
+                    ["git", *args], cwd=repo, env=env, check=True,
+                    capture_output=True, text=True,
+                )
+
+            def write(name, data):
+                mode = "wb" if isinstance(data, bytes) else "w"
+                with open(os.path.join(repo, name), mode) as handle:
+                    handle.write(data)
+
+            git("init", "-q")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "user.name", "Test")
+            git("config", "commit.gpgsign", "false")
+            if config:
+                git("config", config, "true")
+            write("a.rs", "// clean\n")
+            if attrs and not worktree_attrs:
+                write(".gitattributes", attrs)
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            write("a.rs", b"// temporary\n\x00\n" if nul
+                  else "// temporary\n")
+            git("add", "-A")
+            git("commit", "-qm", "change")
+            if attrs and worktree_attrs:
+                write(".gitattributes", attrs)
+            for arg in ("HEAD~1", "--all"):
+                proc = subprocess.run(
+                    [sys.executable, script, arg], cwd=repo, env=env,
+                    capture_output=True, text=True,
+                )
+                if proc.returncode != 1:
+                    failures += 1
+                    print(
+                        f"self-test FAIL git {attrs!r} {arg}: "
+                        f"exit {proc.returncode}"
+                    )
+    return failures, len(variants)
 
 
 def main(argv):
@@ -1873,7 +2448,7 @@ def main(argv):
     proc = subprocess.run(
         ["git", "-c", "core.quotepath=true", "diff", "--no-color",
          "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff",
-         "--no-textconv", "--find-renames",
+         "--no-textconv", "--text", "--find-renames",
          "--diff-algorithm=myers", "--submodule=short",
          "--unified=100000", *diff_args],
         capture_output=True,

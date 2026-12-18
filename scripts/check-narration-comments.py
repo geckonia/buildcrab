@@ -7,6 +7,7 @@ literals, and prose are not. Consecutive comment lines are also
 scanned joined, so a phrase wrapped across comment lines still flags.
 
 Usage: check-narration-comments.py [base-ref]   (default: origin/main)
+       check-narration-comments.py --all   (every tracked file)
        check-narration-comments.py --self-test
 Exit: 0 clean, 1 findings, 2 usage or git error.
 """
@@ -153,7 +154,7 @@ def comment_kind(path):
     if name == "Pipfile" or ext in HASH_ANY_EXTS:
         subkind = {
             ".py": "python", ".toml": "toml", ".rb": "ruby",
-            ".pl": "perl", ".pm": "perl", ".jl": "julia",
+            ".pl": "perl", ".pm": "perl", ".jl": "julia", ".r": "r",
         }.get(ext, "")
         if name == "Pipfile":
             subkind = "toml"
@@ -164,6 +165,10 @@ def comment_kind(path):
             subkind = "powershell"
         if ext in (".yml", ".yaml"):
             subkind = "yaml"
+        if ext == ".fish":
+            subkind = "fish"
+        if ext in (".ex", ".exs"):
+            subkind = "elixir"
         return _marker(("#",), "word", subkind)
     if name in HASH_WORD_NAMES or name.startswith(".env."):
         return _marker(("#",), "word")
@@ -199,7 +204,8 @@ SHEBANG_KINDS = {
     "sh": _marker(("#",), "word", "shell"),
     "bash": _marker(("#",), "word", "shell"),
     "zsh": _marker(("#",), "word", "shell"),
-    "fish": _marker(("#",), "word"),
+    "fish": _marker(("#",), "word", "fish"),
+    "elixir": _marker(("#",), "word", "elixir"),
     "ruby": _marker(("#",), "any", "ruby"),
     "perl": _marker(("#",), "any", "perl"),
     "awk": _marker(("#",), "any"),
@@ -209,7 +215,7 @@ SHEBANG_KINDS = {
     "tclsh": _marker(("#",), "word"),
     "pwsh": _marker(("#",), "word"),
     "powershell": _marker(("#",), "word"),
-    "Rscript": _marker(("#",), "any"),
+    "Rscript": _marker(("#",), "any", "r"),
 }
 
 
@@ -240,9 +246,18 @@ def slash_segments(ext, line, state, block_only=False):
     to the patterns.
     """
     if state["slash_heredoc"] is not None:
-        if line.strip() == state["slash_heredoc"]:
-            state["slash_heredoc"] = None
-        return []
+        close = re.match(
+            r"[ \t]*" + re.escape(state["slash_heredoc"])
+            + r"(?![A-Za-z0-9_])",
+            line,
+        )
+        if not close:
+            return []
+        rest = line[close.end():]
+        if rest.strip() and rest.strip()[0] not in ";),].":
+            return []
+        state["slash_heredoc"] = None
+        line = rest
     segments = []
     i = 0
     while i < len(line):
@@ -261,6 +276,8 @@ def slash_segments(ext, line, state, block_only=False):
             open_idx = line.find("/*", i) if ext in NEST_BLOCK_EXTS else -1
             end = line.find("*/", i)
             if end < 0:
+                if ext in NEST_BLOCK_EXTS:
+                    state["block"] += line.count("/*", i)
                 segments.append(line[i:])
                 return segments
             if 0 <= open_idx < end:
@@ -288,7 +305,8 @@ def slash_segments(ext, line, state, block_only=False):
                 state["slash_heredoc"] = match.group(1)
                 i += match.end()
                 continue
-        raw = re.match(r"(?:br|r)(#+)\"", line[i:]) if ext == ".rs" else None
+        raw = re.match(r"(?:br|cr|r)(#*)\"", line[i:]) \
+            if ext == ".rs" else None
         if raw and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
             state["slash_string"] = ('"' + raw.group(1), False)
             i += raw.end()
@@ -398,6 +416,118 @@ BLOCK_FORMS = {
 }
 
 
+def _arithmetic(line, i):
+    """True when position i sits inside (( )) arithmetic."""
+    prefix = line[:i]
+    return prefix.count("((") > prefix.count("))")
+
+
+def _shell_heredoc(line, i):
+    """(delimiter, strip, end) for a shell heredoc at i, or None.
+
+    The delimiter is the word after << with quoting removed, so
+    <<123, <<EOF-1, <<'E OF' and <<\\EOF all name their delimiter
+    exactly. Strip is "tabs" for <<-, else "".
+    """
+    pos = i + 2
+    strip = ""
+    if pos < len(line) and line[pos] == "-":
+        strip = "tabs"
+        pos += 1
+    while pos < len(line) and line[pos] in " \t":
+        pos += 1
+    delim = []
+    while pos < len(line):
+        char = line[pos]
+        if line.startswith(("$(", "${"), pos) or (
+            char in "<>" and line[pos + 1:pos + 2] == "("
+        ):
+            closer = ")" if line[pos + 1] == "(" else "}"
+            depth = 0
+            start = pos
+            while pos < len(line):
+                if line[pos] == line[start + 1]:
+                    depth += 1
+                elif line[pos] == closer:
+                    depth -= 1
+                    if depth == 0:
+                        pos += 1
+                        break
+                pos += 1
+            delim.append(line[start:pos])
+            continue
+        if char in " \t;|&<>()":
+            break
+        if char == "`":
+            end = line.find("`", pos + 1)
+            if end < 0:
+                return None
+            delim.append(line[pos:end + 1])
+            pos = end + 1
+            continue
+        if char == "$" and line[pos + 1:pos + 2] in ("'", '"'):
+            pos += 1
+            char = line[pos]
+        if char == "'":
+            end = line.find("'", pos + 1)
+            if end < 0:
+                return None
+            delim.append(line[pos + 1:end])
+            pos = end + 1
+            continue
+        if char == '"':
+            pos += 1
+            while pos < len(line) and line[pos] != '"':
+                if line[pos] == "\\" and pos + 1 < len(line) \
+                        and line[pos + 1] in '"\\$`':
+                    pos += 1
+                delim.append(line[pos])
+                pos += 1
+            if pos >= len(line):
+                return None
+            pos += 1
+            continue
+        if char == "\\":
+            if pos + 1 >= len(line):
+                return None
+            delim.append(line[pos + 1])
+            pos += 2
+            continue
+        delim.append(char)
+        pos += 1
+    if not delim:
+        return None
+    return "".join(delim), strip, pos
+
+
+def _script_heredoc(line, i, perl):
+    """(delimiter, strip, end) for a Ruby or Perl heredoc at i.
+
+    Identifiers may be lowercase; a quoted delimiter may hold
+    spaces. Ruby <<- and <<~ and Perl <<~ allow an indented
+    closing marker, reported as strip "space".
+    """
+    pos = i + 2
+    strip = ""
+    if pos < len(line) and line[pos] == "~":
+        strip = "space"
+        pos += 1
+    elif not perl and pos < len(line) and line[pos] == "-":
+        strip = "space"
+        pos += 1
+    if pos < len(line) and line[pos] in "'\"":
+        end = line.find(line[pos], pos + 1)
+        if end < 0:
+            return None
+        return line[pos + 1:end], strip, end + 1
+    if perl and pos < len(line) and line[pos] == "\\":
+        pos += 1
+    match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", line[pos:])
+    if not match:
+        return None
+    return match.group(0), strip, pos + match.end()
+
+
 def marker_segments(detail, line, state):
     """Comment segments for line-marker syntax.
 
@@ -410,9 +540,14 @@ def marker_segments(detail, line, state):
     markers, rule, subkind = detail
     subkinds = set(subkind.split("+")) if subkind else set()
     if state["heredocs"]:
-        delim, strip_tabs = state["heredocs"][0]
-        probe = line.lstrip("\t") if strip_tabs else line
-        if probe.strip() == delim:
+        delim, strip = state["heredocs"][0]
+        if strip == "tabs":
+            probe = line.lstrip("\t")
+        elif strip == "space":
+            probe = line.lstrip(" \t")
+        else:
+            probe = line
+        if probe == delim:
             state["heredocs"].pop(0)
         return []
     if state["triple"] is not None:
@@ -436,6 +571,8 @@ def marker_segments(detail, line, state):
         while True:
             end = line.find(closer, pos)
             if end < 0:
+                if nests:
+                    state["marker_depth"] += line.count(opener, pos)
                 segments.append(line[pos:])
                 return segments
             if nests:
@@ -456,12 +593,12 @@ def marker_segments(detail, line, state):
     block_form = next(
         (BLOCK_FORMS[s] for s in subkinds if s in BLOCK_FORMS), None
     )
-    string, string_escapes = state["marker_string"] or (None, False)
+    string, string_escapes = state["marker_string"] or (None, "")
     i = 0
     while i < len(line):
         char = line[i]
         if string is not None:
-            if char == "\\" and string_escapes:
+            if string_escapes and char == string_escapes:
                 i += 2
                 continue
             if char == string:
@@ -508,6 +645,8 @@ def marker_segments(detail, line, state):
                 while depth:
                     end = rest.find(closer, pos)
                     if end < 0:
+                        if nests:
+                            depth += rest.count(opener, pos)
                         segments.append(rest)
                         state["marker_block"] = block_form
                         state["marker_depth"] = depth
@@ -523,29 +662,22 @@ def marker_segments(detail, line, state):
                 segments.append(rest[:pos - len(closer)])
                 i += len(opener) + pos
                 continue
+        if "shell" in subkinds and line.startswith("<<<", i):
+            i += 3
+            continue
         if subkinds & {"shell", "ruby", "perl"} \
-                and line.startswith("<<", i) \
-                and not line.startswith("<<<", i):
+                and line.startswith("<<", i):
+            parsed = None
             if "shell" in subkinds:
-                match = re.match(
-                    r"<<(-)?[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2",
-                    line[i:],
-                )
-                arithmetic = re.search(r"\(\([^)]*$", line[:i])
-                if match and not arithmetic:
-                    state["pending_heredocs"].append(
-                        (match.group(3), bool(match.group(1)))
-                    )
-                    i += match.end()
-                    continue
+                if not _arithmetic(line, i):
+                    parsed = _shell_heredoc(line, i)
             elif i == 0 or line[i - 1] in " \t=([,;|&":
-                match = re.match(
-                    r"<<[-~]?['\"]?([A-Z_][A-Z0-9_]*)['\"]?", line[i:]
-                )
-                if match:
-                    state["pending_heredocs"].append((match.group(1), True))
-                    i += match.end()
-                    continue
+                parsed = _script_heredoc(line, i, "perl" in subkinds)
+            if parsed is not None:
+                delim, strip, end = parsed
+                state["pending_heredocs"].append((delim, strip))
+                i = end
+                continue
         matched = None
         for marker in markers:
             if line.startswith(marker, i) \
@@ -578,16 +710,26 @@ def marker_segments(detail, line, state):
                     i += 1
                     continue
             string = char
-            string_escapes = char == '"' or (
-                char == "'" and i > 0 and line[i - 1] == "$"
-            )
+            if char == '"':
+                string_escapes = "`" if "powershell" in subkinds else "\\"
+            elif i > 0 and line[i - 1] == "$":
+                string_escapes = "\\"
+            elif subkinds & {"python", "ruby", "perl", "julia", "fish",
+                             "elixir", "r"}:
+                string_escapes = "\\"
+            else:
+                string_escapes = ""
             i += 1
             continue
         i += 1
     if state["pending_heredocs"]:
         state["heredocs"].extend(state["pending_heredocs"])
         state["pending_heredocs"] = []
-    if string is not None and subkinds & {"shell", "ruby", "perl", "yaml"}:
+    carry = subkinds & {"shell", "ruby", "perl", "yaml", "powershell",
+                        "fish", "elixir", "r", "sql"}
+    if string is not None and (
+        carry or ("julia" in subkinds and string == '"')
+    ):
         state["marker_string"] = (string, string_escapes)
     else:
         state["marker_string"] = None
@@ -838,6 +980,23 @@ def self_test():
         ("x.json", '"note": "temporary pin"', 0),
         ("notes.txt", "temporary pin", 0),
         ("x.css", "// temporary pin", 0),
+        ("src/a.rs", 'let _ = r"C:\\"; // temporary', 1),
+        ("src/a.rs", 'let _ = br"C:\\"; // temporary', 1),
+        ("src/a.rs", 'let _ = cr"C:\\"; // temporary', 1),
+        ("src/a.rs", 'let s = r"// temporary";', 0),
+        ("scripts/x.py", "s = 'it\\'s # temporary'", 0),
+        ("scripts/x.py", "s = 'it\\'s'  # temporary", 1),
+        ("scripts/x.rb", "s = 'it\\'s # temporary'", 0),
+        ("scripts/x.rb", "s = 'it\\'s'  # temporary", 1),
+        ("scripts/x.pl", "my $s = 'it\\'s # temporary';", 0),
+        ("x.jl", "c = '\\'' # temporary", 1),
+        ("scripts/x.fish", "echo 'it\\'s # temporary'", 0),
+        ("x.ex", "s = 'it\\'s # temporary'", 0),
+        ("x.r", "s <- 'it\\'s # temporary'", 0),
+        ("scripts/x.sh", "echo 'it\\' # temporary", 1),
+        ("Cargo.toml", "s = 'it\\' # temporary", 1),
+        ("x.ps1", '$s = "a\\" # temporary', 1),
+        ("x.ps1", '$s = "a`" # temporary" # clean', 0),
     ]
     failures = 0
     for path, line, expected in cases:
@@ -908,6 +1067,47 @@ def self_test():
         ("x.adoc", ["+// temporary"], 1, 1),
         ("x.po", ["+# temporary"], 1, 1),
         ("x.py.j2", ['+"""Doc.', "+# temporary", '+"""'], 0, None),
+        # A here-string queues no heredoc; later comments scan.
+        ("scripts/x.sh", ['+read -r value <<< "hello"', "+# for now",
+                          '+echo "$value"', "+# temporary fix"], 2, 2),
+        ("scripts/x.sh", ["+cat <<<hello", "+# temporary"], 1, 2),
+        ("scripts/x.sh", ['+cat <<<"hello" # temporary', "+# for now"],
+         2, 1),
+        ("scripts/x.sh", ["+cat <<EOF", "+# temporary", "+EOF",
+                          "+# for now"], 1, 4),
+        ("scripts/x.sh", ["+cat <<123", "+# temporary", "+123",
+                          "+# for now"], 1, 4),
+        ("scripts/x.sh", ["+cat <<EOF-1", "+# temporary", "+EOF-1",
+                          "+# for now"], 1, 4),
+        ("scripts/x.sh", ["+cat <<'E OF'", "+# temporary", "+E OF",
+                          "+# for now"], 1, 4),
+        ("scripts/x.sh", [r"+cat <<\EOF", "+# temporary", "+EOF",
+                          "+# for now"], 1, 4),
+        ("scripts/x.sh", ["+cat <<`echo EOF`", "+# temporary",
+                          "+`echo EOF`", "+# for now"], 1, 4),
+        ("scripts/x.sh", ["+cat <<$'EOF'", "+# temporary", "+EOF",
+                          "+# for now"], 1, 4),
+        ("scripts/x.sh", ["+cat <<EOF", "+  EOF", "+# temporary",
+                          "+EOF", "+# for now"], 1, 5),
+        ("scripts/x.sh", ["+echo $(( (a<<b) + (c<<d) )) # temporary",
+                          "+# for now"], 2, 1),
+        ("x.rb", ["+s = <<eos", "+# temporary", "+eos", "+# for now"],
+         1, 4),
+        ("x.pl", [r"+my $s = <<\EOF;", "+# temporary", "+EOF",
+                  "+# for now"], 1, 4),
+        ("x.php", ["+$s = <<<EOS", "+// temporary", "+EOS;",
+                   "+// for now"], 1, 4),
+        ("x.php", ["+$s = <<<EOS", "+// temporary", "+EOS; // for now"],
+         1, 3),
+        # Nested block openers on a line without a closer count.
+        ("src/a.rs", ["+/* outer", "+/* inner", "+*/", "+temporary",
+                      "+*/"], 1, 4),
+        ("src/a.rs", ["+/* outer /* inner", "+*/", "+temporary", "+*/"],
+         1, 3),
+        ("x.hs", ["+{- outer", "+{- inner", "+-}", "+temporary", "+-}"],
+         1, 4),
+        ("x.jl", ["+#= outer", "+#= inner", "+=#", "+temporary", "+=#"],
+         1, 4),
     ]
     for path, lines, expected, line_no in multi:
         body = "".join(line + "\n" for line in lines)
@@ -933,13 +1133,23 @@ def main(argv):
     if len(argv) > 1:
         print(__doc__, file=sys.stderr)
         return 2
-    base = argv[0] if argv else "origin/main"
-    if base.startswith("-"):
-        print(__doc__, file=sys.stderr)
-        return 2
+    if argv == ["--all"]:
+        tree = subprocess.run(
+            ["git", "mktree"], input="", capture_output=True, text=True
+        )
+        if tree.returncode != 0:
+            print(tree.stderr.strip(), file=sys.stderr)
+            return 2
+        diff_args = [tree.stdout.strip()]
+    else:
+        base = argv[0] if argv else "origin/main"
+        if base.startswith("-"):
+            print(__doc__, file=sys.stderr)
+            return 2
+        diff_args = [f"{base}...HEAD"]
     # Full-file context keeps block-comment state exact for added lines.
     proc = subprocess.run(
-        ["git", "diff", "--unified=100000", f"{base}...HEAD"],
+        ["git", "diff", "--unified=100000", *diff_args],
         capture_output=True,
         text=True,
         encoding="utf-8",

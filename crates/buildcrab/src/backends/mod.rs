@@ -26,7 +26,7 @@ pub use arch::ArchBackend;
 pub use deb::DebBackend;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use buildcrab_core::backend::{BackendError, BuildRequest};
 
@@ -99,14 +99,55 @@ pub(crate) fn check_unique(
 }
 
 /// A declared file name must be one bare component: no path
-/// separators, no `.`/`..`, not empty.
+/// separators, no `.`/`..`, not empty, and not option- or
+/// glob-shaped (leading `-`, any `*`): declared names are
+/// materialized host-side and reach argv and artifact lists.
 pub(crate) fn validate_bare_filename(what: &str, name: &str) -> Result<(), BackendError> {
-    if name.is_empty() || name.contains('/') || name.contains('\\') || matches!(name, "." | "..") {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.starts_with('-')
+        || name.contains('*')
+        || matches!(name, "." | "..")
+    {
         Err(BackendError::InvalidRecipe(format!(
             "{what} is not a bare filename: {name:?}"
         )))
     } else {
         Ok(())
+    }
+}
+
+/// The distro build tools build a fixed recipe name in the
+/// recipe directory (`PKGBUILD`, `debian/control`, `APKBUILD`),
+/// so declaration and build must name that recipe: a differently
+/// named file beside it would declare one recipe and build
+/// another. A directory prefix is fine (`sub/PKGBUILD`,
+/// `sub/debian/control`); the trailing components must match.
+pub(crate) fn validate_recipe_name(
+    request: &BuildRequest,
+    expected: &str,
+) -> Result<(), BackendError> {
+    let expected_parts: Vec<_> = Path::new(expected)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    let actual: Vec<_> = request.recipe.components().collect();
+    let matches = actual.len() >= expected_parts.len()
+        && actual[actual.len() - expected_parts.len()..]
+            .iter()
+            .zip(&expected_parts)
+            .all(|(component, part)| matches!(component, Component::Normal(name) if name == part));
+    if matches {
+        Ok(())
+    } else {
+        Err(BackendError::InvalidRecipe(format!(
+            "recipe {:?} is not named {expected:?}",
+            request.recipe
+        )))
     }
 }
 
@@ -153,6 +194,16 @@ mod tests {
             "a b",
         ] {
             assert!(validate_token("token", token).is_err(), "{token}");
+        }
+    }
+
+    #[test]
+    fn bare_filenames_reject_paths_and_option_like_names() {
+        for name in ["fix.patch", ".SRCINFO", "hello_1.0-1_amd64.deb"] {
+            assert!(validate_bare_filename("name", name).is_ok(), "{name}");
+        }
+        for name in ["", ".", "..", "a/b", "a\\b", "-foo", "*", "a*b"] {
+            assert!(validate_bare_filename("name", name).is_err(), "{name}");
         }
     }
 

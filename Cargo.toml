@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/buildcrab", "crates/buildcrab-core"]
+members = ["crates/buildcrab", "crates/buildcrab-core", "crates/buildcrab-rpm"]
 
 [workspace.package]
 version = "0.1.0"

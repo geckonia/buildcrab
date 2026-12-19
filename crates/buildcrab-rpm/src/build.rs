@@ -1,0 +1,292 @@
+//! `rpmbuild` argv construction. No shell: program and arguments
+//! stay separate, and every caller-supplied token is validated
+//! before it can reach argv.
+
+use std::path::Path;
+
+use buildcrab_core::backend::{BackendError, BuildCommand, BuildRequest};
+
+use crate::config::{RpmConfig, Stage};
+
+/// Recipe file names this backend claims, for registry detection.
+pub const RECIPE_PATTERNS: &[&str] = &["*.spec"];
+
+/// Whether a recipe file name is a spec name with a non-empty stem.
+pub fn is_spec_recipe(file_name: &str) -> bool {
+    file_name
+        .strip_suffix(".spec")
+        .is_some_and(|stem| !stem.is_empty() && !stem.contains('/') && !stem.contains('\\'))
+}
+
+/// Validate a recipe path for this backend. The whole path is
+/// one argv token, so a leading `-` anywhere in its first
+/// component would reach `rpmbuild` as an option; `./-demo.spec`
+/// and absolute paths are safe.
+pub fn validate_recipe_path(recipe: &Path) -> Result<(), BackendError> {
+    let Some(recipe_str) = recipe.to_str() else {
+        return Err(BackendError::InvalidRecipe(format!(
+            "recipe path is not valid UTF-8: {}",
+            recipe.display()
+        )));
+    };
+    if recipe_str.chars().any(|c| c.is_control()) {
+        return Err(BackendError::InvalidRecipe(format!(
+            "recipe path contains control characters: {recipe_str:?}"
+        )));
+    }
+    if recipe_str.starts_with('-') {
+        return Err(BackendError::InvalidRecipe(format!(
+            "recipe path must not start with '-': {recipe_str:?}"
+        )));
+    }
+    let Some(file_name) = recipe.file_name().and_then(|name| name.to_str()) else {
+        return Err(BackendError::InvalidRecipe(format!(
+            "recipe path has no UTF-8 file name: {}",
+            recipe.display()
+        )));
+    };
+    if !is_spec_recipe(file_name) {
+        return Err(BackendError::InvalidRecipe(format!(
+            "recipe is not a .spec file: {}",
+            recipe.display()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_token(what: &str, value: &str) -> Result<(), BackendError> {
+    let mut chars = value.chars();
+    let valid = matches!(chars.next(), Some(first) if first.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'));
+    if valid {
+        Ok(())
+    } else {
+        Err(BackendError::Unsupported(format!(
+            "invalid {what}: {value:?}"
+        )))
+    }
+}
+
+/// Build the `rpmbuild` command run inside the prepared root.
+///
+/// Argument order is deterministic: stage, `--target`, `--buildroot`, macro
+/// `--define` pairs (caller data plus engine `_topdir`, plus
+/// `_smp_mflags` when jobs are set), `--with`/`--without` toggles,
+/// then the recipe path as given. The request distro identifier is
+/// not interpreted; distro macros arrive as config data.
+pub fn rpmbuild_command(
+    config: &RpmConfig,
+    request: &BuildRequest,
+) -> Result<BuildCommand, BackendError> {
+    rpmbuild_command_for_stage(config, request, config.effective_stage())
+}
+
+/// Build the `rpmbuild` command for one explicit stage, with the
+/// rest of the configuration unchanged.
+pub fn rpmbuild_command_for_stage(
+    config: &RpmConfig,
+    request: &BuildRequest,
+    stage: Stage,
+) -> Result<BuildCommand, BackendError> {
+    let mut staged = config.clone();
+    staged.set_stage(Some(stage));
+    let config = &staged;
+    validate_recipe_path(&request.recipe)?;
+    validate_token("target architecture", &request.arch)?;
+    validate_token("target distro", &request.distro)?;
+    let Some(recipe) = request.recipe.to_str() else {
+        return Err(BackendError::InvalidRecipe(format!(
+            "recipe path is not valid UTF-8: {}",
+            request.recipe.display()
+        )));
+    };
+
+    let mut macros = config.effective_macros()?;
+    if let Some(jobs) = config.jobs() {
+        if macros.get("_smp_mflags").is_some() {
+            return Err(BackendError::Unsupported(
+                "jobs and a caller _smp_mflags macro are both set; refusing to override either"
+                    .into(),
+            ));
+        }
+        macros.define("_smp_mflags", format!("-j{jobs}"))?;
+    }
+
+    let mut args = vec![
+        stage.flag().to_owned(),
+        "--target".to_owned(),
+        request.arch.clone(),
+    ];
+    if let Some(buildroot) = config.buildroot() {
+        args.push("--buildroot".to_owned());
+        args.push(buildroot.to_string_lossy().into_owned());
+    }
+    args.extend(macros.define_args()?);
+    for feature in config.with() {
+        args.push("--with".to_owned());
+        args.push(feature.clone());
+    }
+    for feature in config.without() {
+        args.push("--without".to_owned());
+        args.push(feature.clone());
+    }
+    for (enabled, flag) in [
+        (config.nodeps(), "--nodeps"),
+        (config.nocheck(), "--nocheck"),
+    ] {
+        if enabled {
+            args.push(flag.to_owned());
+        }
+    }
+    if let Some(flag) = config.verbosity().flag() {
+        args.push(flag.to_owned());
+    }
+    args.push(recipe.to_owned());
+    BuildCommand::new("rpmbuild", args)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::config::BuildMode;
+
+    fn request() -> BuildRequest {
+        BuildRequest {
+            recipe: PathBuf::from("demo.spec"),
+            sources: PathBuf::from("sources"),
+            arch: "x86_64".into(),
+            distro: "example".into(),
+        }
+    }
+
+    #[test]
+    fn argv_is_deterministic_and_shell_free() {
+        let mut config = RpmConfig::new("/build/topdir").unwrap();
+        config.macros_mut().define("dist", ".example").unwrap();
+        config.with_feature("docs").unwrap();
+        config.without_feature("check").unwrap();
+        config.set_jobs(NonZeroU32::new(8));
+        let command = rpmbuild_command(&config, &request()).unwrap();
+        assert_eq!(command.program(), "rpmbuild");
+        assert_eq!(
+            command.args(),
+            [
+                "-ba",
+                "--target",
+                "x86_64",
+                "--define",
+                "dist .example",
+                "--define",
+                "_topdir /build/topdir",
+                "--define",
+                "_smp_mflags -j8",
+                "--with",
+                "docs",
+                "--without",
+                "check",
+                "demo.spec",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_modes_map_to_rpmbuild_flags() {
+        for (mode, flag) in [
+            (BuildMode::All, "-ba"),
+            (BuildMode::Binary, "-bb"),
+            (BuildMode::Source, "-bs"),
+        ] {
+            let mut config = RpmConfig::default();
+            config.set_mode(mode);
+            let command = rpmbuild_command(&config, &request()).unwrap();
+            assert_eq!(command.args()[0], flag);
+        }
+    }
+
+    #[test]
+    fn invalid_recipe_arch_and_distro_fail_loudly() {
+        let config = RpmConfig::default();
+        for recipe in [
+            "demo.spec.in",
+            ".spec",
+            "-demo.spec",
+            "-bp/demo.spec",
+            "--define=evil/demo.spec",
+            "PKGBUILD",
+            "demo.SPEC",
+        ] {
+            let mut request = request();
+            request.recipe = PathBuf::from(recipe);
+            assert!(rpmbuild_command(&config, &request).is_err(), "{recipe:?}");
+        }
+        for arch in [
+            "",
+            "-x86_64",
+            "..",
+            "x86_64 --define",
+            "x86_64;rm",
+            "x86/64",
+        ] {
+            let mut request = request();
+            request.arch = arch.into();
+            assert!(rpmbuild_command(&config, &request).is_err(), "{arch:?}");
+        }
+        let mut request = request();
+        request.distro = String::new();
+        assert!(rpmbuild_command(&config, &request).is_err());
+    }
+
+    #[test]
+    fn spec_recipe_names() {
+        assert!(is_spec_recipe("demo.spec"));
+        assert!(is_spec_recipe("demo+flavor.spec"));
+        assert!(!is_spec_recipe(".spec"));
+        assert!(!is_spec_recipe("demo.spec.in"));
+        assert!(!is_spec_recipe("dir/demo.spec"));
+        assert!(!is_spec_recipe("dir\\demo.spec"));
+        // A leading-dash file name behind ./ is a safe argv token.
+        let mut request = request();
+        request.recipe = PathBuf::from("./-demo.spec");
+        assert!(rpmbuild_command(&RpmConfig::default(), &request).is_ok());
+    }
+
+    #[test]
+    fn stage_and_option_argv() {
+        let mut config = RpmConfig::default();
+        config.set_stage(Some(Stage::Prep));
+        let command = rpmbuild_command(&config, &request()).unwrap();
+        assert_eq!(command.args()[0], "-bp");
+        // Explicit stage overrides the configured one.
+        let command =
+            rpmbuild_command_for_stage(&config, &request(), Stage::BuildRequires).unwrap();
+        assert_eq!(command.args()[0], "-br");
+
+        let mut config = RpmConfig::default();
+        config.set_nodeps(true);
+        config.set_nocheck(true);
+        config.set_verbosity(crate::config::Verbosity::Quiet);
+        config
+            .set_buildroot(Some(std::path::PathBuf::from("/build/root")))
+            .unwrap();
+        let command = rpmbuild_command(&config, &request()).unwrap();
+        assert_eq!(
+            command.args(),
+            [
+                "-ba",
+                "--target",
+                "x86_64",
+                "--buildroot",
+                "/build/root",
+                "--define",
+                "_topdir topdir",
+                "--nodeps",
+                "--nocheck",
+                "--quiet",
+                "demo.spec",
+            ]
+        );
+    }
+}

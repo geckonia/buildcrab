@@ -1,0 +1,10 @@
+pkgbase = buildcrab-e2e-hello
+	pkgdesc = Live e2e corpus package
+	pkgver = 1.2.3
+	pkgrel = 1
+	arch = any
+	license = Apache-2.0
+	source = hello.txt
+	sha256sums = SKIP
+
+pkgname = buildcrab-e2e-hello

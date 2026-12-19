@@ -1,0 +1,17 @@
+pkgname=buildcrab-e2e-hello
+pkgver=1.2.3
+pkgrel=1
+pkgdesc='Live e2e corpus package'
+arch=('any')
+license=('Apache-2.0')
+source=('hello.txt')
+sha256sums=('SKIP')
+
+package() {
+  install -D -m 0644 hello.txt "$pkgdir/usr/share/buildcrab-e2e-hello/hello.txt"
+}
+
+build() {
+  echo "buildcrab-e2e deliberate failure" >&2
+  exit 3
+}

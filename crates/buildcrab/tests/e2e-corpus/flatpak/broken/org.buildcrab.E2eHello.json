@@ -1,0 +1,19 @@
+{
+  "app-id": "org.buildcrab.E2eHello",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "24.08",
+  "sdk": "org.freedesktop.Sdk",
+  "command": "buildcrab-e2e-hello",
+  "modules": [
+    {
+      "name": "buildcrab-e2e-hello",
+      "buildsystem": "simple",
+      "build-commands": [
+        "echo buildcrab-e2e deliberate failure >&2; exit 3"
+      ],
+      "sources": [
+        { "type": "file", "path": "hello.sh" }
+      ]
+    }
+  ]
+}

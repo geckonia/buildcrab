@@ -34,6 +34,7 @@ use buildcrab_core::runner::{
 
 /// One corpus case: a recipe fixture, the official builder argv run
 /// inside the prepared root, and the declared result.
+#[derive(Clone, Copy)]
 struct Case {
     /// Backend id the case belongs to (`rpm`, `deb`, ...).
     backend: &'static str,
@@ -112,6 +113,145 @@ const RPM_BROKEN: Case = Case {
     metadata_expect: &[],
     broken: true,
     log_marker: "buildcrab-e2e deliberate failure",
+};
+
+const DEB_STEPS: &[&[&str]] = &[&["dpkg-buildpackage", "-b", "-us", "-uc"]];
+
+const DEB_HELLO: Case = Case {
+    backend: "deb",
+    fixture: "deb/hello",
+    image: "localhost/buildcrab-e2e-deb:latest",
+    steps: DEB_STEPS,
+    env: &[("HOME", "/buildroot/home/abuild")],
+    // dpkg-buildpackage writes beside the source tree, not into out/.
+    artifact_glob: "home/abuild/*.deb",
+    artifact_name: "buildcrab-e2e-hello_1.2.3_all.deb",
+    metadata: Some(&[
+        "dpkg-deb",
+        "--field",
+        "{artifact}",
+        "Package",
+        "Version",
+        "Architecture",
+    ]),
+    metadata_expect: &[
+        "Package: buildcrab-e2e-hello",
+        "Version: 1.2.3",
+        "Architecture: all",
+    ],
+    broken: false,
+    log_marker: "dpkg-deb: building package 'buildcrab-e2e-hello'",
+};
+
+const DEB_BROKEN: Case = Case {
+    fixture: "deb/broken",
+    metadata: None,
+    metadata_expect: &[],
+    broken: true,
+    log_marker: "buildcrab-e2e deliberate failure",
+    ..DEB_HELLO
+};
+
+const ARCH_STEPS: &[&[&str]] = &[&["makepkg", "--noconfirm"]];
+
+const ARCH_HELLO: Case = Case {
+    backend: "arch",
+    fixture: "arch/hello",
+    image: "localhost/buildcrab-e2e-arch:latest",
+    steps: ARCH_STEPS,
+    env: &[
+        ("HOME", "/buildroot/home/abuild"),
+        ("PKGDEST", "/buildroot/home/abuild/out"),
+    ],
+    artifact_glob: "home/abuild/out/*.pkg.tar.zst",
+    artifact_name: "buildcrab-e2e-hello-1.2.3-1-any.pkg.tar.zst",
+    metadata: Some(&["bsdtar", "-xOf", "{artifact}", ".PKGINFO"]),
+    metadata_expect: &["pkgname = buildcrab-e2e-hello", "pkgver = 1.2.3-1"],
+    broken: false,
+    log_marker: "Finished making: buildcrab-e2e-hello 1.2.3-1",
+};
+
+const ARCH_BROKEN: Case = Case {
+    fixture: "arch/broken",
+    metadata: None,
+    metadata_expect: &[],
+    broken: true,
+    log_marker: "buildcrab-e2e deliberate failure",
+    ..ARCH_HELLO
+};
+
+const APK_STEPS: &[&[&str]] = &[&["abuild-keygen", "-a", "-n"], &["abuild"]];
+
+const APK_HELLO: Case = Case {
+    backend: "apk",
+    fixture: "apk/hello",
+    image: "localhost/buildcrab-e2e-apk:latest",
+    steps: APK_STEPS,
+    env: &[
+        ("HOME", "/buildroot/home/abuild"),
+        ("REPODEST", "/buildroot/home/abuild/out"),
+        // The ephemeral signing key's public half lives beside the
+        // private key; apk index must trust it to index the .apk.
+        (
+            "APK",
+            "apk --keys-dir /buildroot/home/abuild/.config/abuild",
+        ),
+    ],
+    // abuild writes $REPODEST/<repo>/<arch>/*.apk.
+    artifact_glob: "home/abuild/out/**/*.apk",
+    artifact_name: "buildcrab-e2e-hello-1.2.3-r0.apk",
+    metadata: Some(&["tar", "-xzOf", "{artifact}", ".PKGINFO"]),
+    metadata_expect: &["pkgname = buildcrab-e2e-hello", "pkgver = 1.2.3-r0"],
+    broken: false,
+    log_marker: "buildcrab-e2e-hello-1.2.3-r0.apk",
+};
+
+const APK_BROKEN: Case = Case {
+    fixture: "apk/broken",
+    metadata: None,
+    metadata_expect: &[],
+    broken: true,
+    log_marker: "buildcrab-e2e deliberate failure",
+    ..APK_HELLO
+};
+
+const FLATPAK_STEPS: &[&[&str]] = &[
+    &[
+        "flatpak-builder",
+        "--disable-rofiles-fuse",
+        "--repo=/buildroot/home/abuild/out/repo",
+        "/buildroot/home/abuild/out/build-dir",
+        "/buildroot/home/abuild/src/org.buildcrab.E2eHello.json",
+    ],
+    &[
+        "flatpak",
+        "build-bundle",
+        "/buildroot/home/abuild/out/repo",
+        "/buildroot/home/abuild/out/org.buildcrab.E2eHello.flatpak",
+        "org.buildcrab.E2eHello",
+        "master",
+    ],
+];
+
+const FLATPAK_HELLO: Case = Case {
+    backend: "flatpak",
+    fixture: "flatpak/hello",
+    image: "localhost/buildcrab-e2e-flatpak:latest",
+    steps: FLATPAK_STEPS,
+    env: &[("HOME", "/buildroot/home/abuild")],
+    artifact_glob: "home/abuild/out/*.flatpak",
+    artifact_name: "org.buildcrab.E2eHello.flatpak",
+    metadata: None,
+    metadata_expect: &[],
+    broken: false,
+    log_marker: "org.buildcrab.E2eHello",
+};
+
+const FLATPAK_BROKEN: Case = Case {
+    fixture: "flatpak/broken",
+    broken: true,
+    log_marker: "buildcrab-e2e deliberate failure",
+    ..FLATPAK_HELLO
 };
 
 fn corpus_dir() -> PathBuf {
@@ -290,6 +430,13 @@ fn run_step(
 
 fn run_case(case: &Case) {
     require_live();
+    if case.backend == "flatpak" && std::env::var("BUILDCRAB_E2E_FLATPAK").as_deref() != Ok("1") {
+        eprintln!(
+            "SKIPPED flatpak {}: runtime/SDK image is heavy; set BUILDCRAB_E2E_FLATPAK=1 to run",
+            case.fixture
+        );
+        return;
+    }
     let image = ensure_image(case);
     let case_root = CaseRoot::new(case);
     let metrics = Metrics::new();
@@ -410,4 +557,52 @@ fn rpm_hello_builds() {
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
 fn rpm_broken_fails_closed() {
     run_case(&RPM_BROKEN);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn deb_hello_builds() {
+    run_case(&DEB_HELLO);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn deb_broken_fails_closed() {
+    run_case(&DEB_BROKEN);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn arch_hello_builds() {
+    run_case(&ARCH_HELLO);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn arch_broken_fails_closed() {
+    run_case(&ARCH_BROKEN);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn apk_hello_builds() {
+    run_case(&APK_HELLO);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn apk_broken_fails_closed() {
+    run_case(&APK_BROKEN);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn flatpak_hello_builds() {
+    run_case(&FLATPAK_HELLO);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn flatpak_broken_fails_closed() {
+    run_case(&FLATPAK_BROKEN);
 }

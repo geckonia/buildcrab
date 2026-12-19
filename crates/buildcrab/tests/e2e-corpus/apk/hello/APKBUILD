@@ -1,0 +1,22 @@
+pkgname=buildcrab-e2e-hello
+pkgver=1.2.3
+pkgrel=0
+pkgdesc="Live e2e corpus package"
+url="https://example.invalid/buildcrab-e2e"
+arch="noarch"
+license="Apache-2.0"
+depends=""
+makedepends=""
+source="hello.txt"
+options="!check"
+sha512sums="
+c91a244bec443f336b86f6443bdf6a70f9f79773ef99c0bac33139b08b2746bca1a24b392908f2593322b0380f80f47fe2c50e9f28cf52c28029aa2c45cddc89  hello.txt
+"
+
+build() {
+	return 0
+}
+
+package() {
+	install -D -m 0644 "$srcdir/hello.txt" "$pkgdir/usr/share/buildcrab-e2e-hello/hello.txt"
+}

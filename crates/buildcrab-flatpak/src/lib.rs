@@ -81,6 +81,13 @@ impl FlatpakBackend {
         }
         validate_request_fields(request, &["release"])?;
         validate_dependency_flags(request, &[])?;
+        if request.root_layout().other() != Path::new(OUTPUT_DIR) {
+            return Err(BackendError::Unsupported(format!(
+                "flatpak bundle output is fixed under {OUTPUT_DIR}; \
+                 root layout other={} cannot be honoured",
+                request.root_layout().other().display()
+            )));
+        }
         let manifest = load_manifest(request)?;
         let declaration = declaration(&manifest, request)?;
         let recipe = validated_recipe(request)?;
@@ -115,6 +122,10 @@ impl FlatpakBackend {
             }
         }
         let builder = builder_command(&manifest, request.arch(), &manifest_path)?;
+        let builder = match request.jobs() {
+            Some(jobs) => builder.with_leading_arg(format!("--jobs={jobs}"))?,
+            None => builder,
+        };
         let bundle = bundle_command(&manifest, request.arch(), request.release())?;
         let spec = ArtifactSpec::new(
             "flatpak-bundle",

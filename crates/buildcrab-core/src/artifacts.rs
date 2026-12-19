@@ -528,24 +528,44 @@ pub fn collect(
     specs: &[ArtifactSpec],
     metrics: &Arc<Metrics>,
 ) -> Result<Manifest, ArtifactError> {
+    let (manifest, error) = collect_partial(root, backend, specs, metrics);
+    match error {
+        None => Ok(manifest),
+        Some(error) => Err(error),
+    }
+}
+
+/// Collect artifacts, retaining the partial set collected before a
+/// failure. The returned manifest is sorted by path in both cases;
+/// the error is `None` only when every required spec matched and
+/// the walk completed.
+pub fn collect_partial(
+    root: &Path,
+    backend: &str,
+    specs: &[ArtifactSpec],
+    metrics: &Arc<Metrics>,
+) -> (Manifest, Option<ArtifactError>) {
     let _timer = metrics.timer("stage.artifacts");
-    if let Err(err) = validate_backend(backend) {
+    if let Err(error) = validate_backend(backend) {
         metrics.increment("artifacts.error.invalid_backend");
-        return Err(err);
+        return (
+            Manifest {
+                version: MANIFEST_VERSION,
+                backend: backend.to_owned(),
+                artifacts: Vec::new(),
+            },
+            Some(error),
+        );
     }
-    match collect_inner(root, backend, specs) {
-        Ok(manifest) => {
-            for _ in &manifest.artifacts {
-                metrics.increment("artifacts.collected");
-            }
-            metrics.increment(&format!("artifacts.{backend}.ok"));
-            Ok(manifest)
-        }
-        Err(err) => {
-            metrics.increment(&format!("artifacts.{backend}.error"));
-            Err(err)
-        }
+    let (manifest, error) = collect_inner(root, backend, specs);
+    for _ in &manifest.artifacts {
+        metrics.increment("artifacts.collected");
     }
+    metrics.increment(&format!(
+        "artifacts.{backend}.{}",
+        if error.is_none() { "ok" } else { "error" }
+    ));
+    (manifest, error)
 }
 
 fn validate_backend(backend: &str) -> Result<(), ArtifactError> {
@@ -566,33 +586,59 @@ fn collect_inner(
     root: &Path,
     backend: &str,
     specs: &[ArtifactSpec],
-) -> Result<Manifest, ArtifactError> {
+) -> (Manifest, Option<ArtifactError>) {
+    let empty = |error| {
+        (
+            Manifest {
+                version: MANIFEST_VERSION,
+                backend: backend.to_owned(),
+                artifacts: Vec::new(),
+            },
+            Some(error),
+        )
+    };
     if specs.is_empty() {
-        return Err(ArtifactError::EmptyDeclaration);
+        return empty(ArtifactError::EmptyDeclaration);
     }
-    let canonical_root = root.canonicalize().map_err(|err| io(root, err))?;
+    let canonical_root = match root.canonicalize() {
+        Ok(root) => root,
+        Err(error) => return empty(io(root, error)),
+    };
     if !canonical_root.is_dir() {
-        return Err(ArtifactError::RootNotDirectory {
+        return empty(ArtifactError::RootNotDirectory {
             root: root.to_owned(),
         });
     }
 
     let mut match_counts = vec![0usize; specs.len()];
     let mut artifacts = Vec::new();
+    let mut failure = None;
     let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
-    while let Some(dir) = stack.pop() {
-        let entries = read_sorted(&canonical_root, &dir)?;
+    'walk: while let Some(dir) = stack.pop() {
+        let entries = match read_sorted(&canonical_root, &dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        };
         let mut subdirs = Vec::new();
         for entry in entries {
             let relative = dir.join(entry.file_name());
-            let file_type = entry.file_type().map_err(|err| io(&relative, err))?;
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) => {
+                    failure = Some(io(&relative, error));
+                    break 'walk;
+                }
+            };
             let matched: Vec<usize> = specs
                 .iter()
                 .enumerate()
                 .filter(|(_, spec)| spec.matches(&relative))
                 .map(|(index, _)| index)
                 .collect();
-            if file_type.is_symlink() {
+            let result = if file_type.is_symlink() {
                 collect_symlink(
                     &canonical_root,
                     &relative,
@@ -600,40 +646,62 @@ fn collect_inner(
                     &matched,
                     &mut match_counts,
                     &mut artifacts,
-                )?;
+                )
             } else if file_type.is_dir() {
                 let components: Vec<&OsStr> = relative.iter().collect();
                 if specs.iter().any(|spec| spec.can_contain(&components)) {
                     subdirs.push(relative);
                 }
+                Ok(())
             } else if file_type.is_file() {
-                if let Some(&first) = matched.first() {
-                    for &index in &matched {
-                        match_counts[index] += 1;
+                match matched.first() {
+                    Some(&first) => {
+                        match hash_file(&canonical_root, &relative, specs[first].kind()) {
+                            Ok(artifact) => {
+                                for &index in &matched {
+                                    match_counts[index] += 1;
+                                }
+                                artifacts.push(artifact);
+                                Ok(())
+                            }
+                            Err(error) => Err(error),
+                        }
                     }
-                    artifacts.push(hash_file(&canonical_root, &relative, specs[first].kind())?);
+                    None => Ok(()),
                 }
             } else if !matched.is_empty() {
-                return Err(ArtifactError::UnsupportedFileType { path: relative });
+                Err(ArtifactError::UnsupportedFileType { path: relative })
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result {
+                failure = Some(error);
+                break 'walk;
             }
         }
         subdirs.reverse();
         stack.extend(subdirs);
     }
 
-    for (spec, &count) in specs.iter().zip(&match_counts) {
-        if spec.required() && count == 0 {
-            return Err(ArtifactError::NoMatch {
-                pattern: spec.pattern().to_owned(),
-            });
+    if failure.is_none() {
+        for (spec, &count) in specs.iter().zip(&match_counts) {
+            if spec.required() && count == 0 {
+                failure = Some(ArtifactError::NoMatch {
+                    pattern: spec.pattern().to_owned(),
+                });
+                break;
+            }
         }
     }
     artifacts.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(Manifest {
-        version: MANIFEST_VERSION,
-        backend: backend.to_owned(),
-        artifacts,
-    })
+    (
+        Manifest {
+            version: MANIFEST_VERSION,
+            backend: backend.to_owned(),
+            artifacts,
+        },
+        failure,
+    )
 }
 
 fn read_sorted(canonical_root: &Path, dir: &Path) -> Result<Vec<std::fs::DirEntry>, ArtifactError> {
@@ -858,6 +926,21 @@ mod tests {
         );
         assert_eq!(manifest.artifacts.len(), 1);
         assert_eq!(manifest.artifacts[0].kind, "rpm");
+    }
+
+    #[test]
+    fn partial_collection_retains_artifacts_before_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "RPMS/a.rpm", b"a");
+        let metrics = Metrics::new();
+        let (manifest, error) = collect_partial(
+            dir.path(),
+            "demo",
+            &[spec("rpm", "RPMS/*.rpm"), spec("srpm", "SRPMS/*.rpm")],
+            &metrics,
+        );
+        assert!(matches!(error, Some(ArtifactError::NoMatch { .. })));
+        assert_eq!(paths(&manifest), ["RPMS/a.rpm"]);
     }
 
     #[test]

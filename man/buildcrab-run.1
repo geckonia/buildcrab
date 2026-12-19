@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH buildcrab-run 1  "buildcrab-run 0.1.0" 
+.SH NAME
+buildcrab\-run \- Run one build from a JSON request file and write the verdict JSON file. Exits 0 only on a success verdict
+.SH SYNOPSIS
+\fBbuildcrab run\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIREQUEST\fR> <\fIVERDICT\fR> 
+.SH DESCRIPTION
+Run one build from a JSON request file and write the verdict JSON file. Exits 0 only on a success verdict
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIREQUEST\fR>
+Path of the request JSON file to read
+.TP
+<\fIVERDICT\fR>
+Path of the verdict JSON file to write
+.SH VERSION
+v0.1.0

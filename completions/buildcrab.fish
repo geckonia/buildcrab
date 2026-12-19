@@ -1,6 +1,6 @@
 # Print an optspec for argparse to handle cmd's options that are independent of any subcommand.
 function __fish_buildcrab_global_optspecs
-    string join \n h/help V/version
+    string join \n h/help
 end
 
 function __fish_buildcrab_needs_command
@@ -24,7 +24,8 @@ function __fish_buildcrab_using_subcommand
     contains -- $cmd[1] $argv
 end
 
-complete -c buildcrab -n "__fish_buildcrab_needs_command" -s h -l help -d 'Print help'
-complete -c buildcrab -n "__fish_buildcrab_needs_command" -s V -l version -d 'Print version'
-complete -c buildcrab -n "__fish_buildcrab_needs_command" -f -a "info" -d 'Print the engine version and supported recipe formats'
+complete -c buildcrab -n "__fish_buildcrab_needs_command" -s h -l help -d 'Print help (see more with \'--help\')'
+complete -c buildcrab -n "__fish_buildcrab_needs_command" -f -a "info" -d 'Write engine discovery JSON (version, contract range, backends, claimed entries) to a file'
+complete -c buildcrab -n "__fish_buildcrab_needs_command" -f -a "run" -d 'Run one build from a JSON request file and write the verdict JSON file. Exits 0 only on a success verdict'
 complete -c buildcrab -n "__fish_buildcrab_using_subcommand info" -s h -l help -d 'Print help'
+complete -c buildcrab -n "__fish_buildcrab_using_subcommand run" -s h -l help -d 'Print help'

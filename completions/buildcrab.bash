@@ -19,6 +19,9 @@ _buildcrab() {
             buildcrab,info)
                 cmd="buildcrab__subcmd__info"
                 ;;
+            buildcrab,run)
+                cmd="buildcrab__subcmd__run"
+                ;;
             *)
                 ;;
         esac
@@ -26,7 +29,7 @@ _buildcrab() {
 
     case "${cmd}" in
         buildcrab)
-            opts="-h -V --help --version info"
+            opts="-h --help info run"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -40,6 +43,20 @@ _buildcrab() {
             return 0
             ;;
         buildcrab__subcmd__info)
+            opts="-h --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        buildcrab__subcmd__run)
             opts="-h --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )

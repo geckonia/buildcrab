@@ -10,14 +10,22 @@
 use std::collections::HashSet;
 use std::str::FromStr;
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildRequest, Declaration, Dependency, Input, InputSource, Output,
-    RecipeBackend,
+    BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
+    PlanContext, RecipeBackend, staged_dependencies, validate_dependency_flags,
+    validate_request_fields,
 };
+use buildcrab_core::contract::{BuildRequest, ExecutionMode};
+use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use deb822_lossless::{Deb822, Paragraph};
 
 use super::{
-    check_unique, read_recipe, validate_bare_filename, validate_recipe_name, validate_request,
+    check_unique, read_recipe, staged_recipe_dir, validate_bare_filename, validate_recipe_name,
+    validate_request, workdir,
 };
 
 /// The Debian backend.
@@ -263,7 +271,7 @@ impl RecipeBackend for DebBackend {
                         "debian/control: Package-Type {package_type:?} in binary paragraph {name:?} is not modelled; only deb outputs are declared"
                     )));
                 }
-                if arch_matches(paragraph.get("Architecture").as_deref(), &request.arch)? {
+                if arch_matches(paragraph.get("Architecture").as_deref(), request.arch())? {
                     outputs.push(Output {
                         name,
                         kind: "deb".into(),
@@ -283,7 +291,7 @@ impl RecipeBackend for DebBackend {
         if outputs.is_empty() {
             return Err(BackendError::Unsupported(format!(
                 "no binary package in debian/control builds for {}",
-                request.arch
+                request.arch()
             )));
         }
         // The toolchain metapackage is declared once: an
@@ -309,26 +317,108 @@ impl RecipeBackend for DebBackend {
         Ok(Declaration {
             inputs: vec![Input {
                 name: "recipe".into(),
-                source: InputSource::File(request.recipe.clone()),
+                source: InputSource::File(request.recipe().to_owned()),
             }],
             dependencies: deps,
             outputs,
         })
     }
 
-    fn build_command(&self, request: &BuildRequest) -> Result<BuildCommand, BackendError> {
-        validate_request(request)?;
-        validate_recipe_name(request, "debian/control")?;
-        // Unsigned: signing .changes/.dsc is the caller's step
-        // outside the root; the key never enters the build.
-        BuildCommand::new(
+    fn capabilities(&self) -> &'static [&'static str] {
+        &["deb"]
+    }
+
+    fn execution_modes(&self) -> &'static [ExecutionMode] {
+        &[ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot]
+    }
+
+    fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+        let request = context.request();
+        if context.mode() == ExecutionMode::DeclarationLess {
+            return Err(BackendError::Unsupported(
+                "deb declaration is static; declaration-less mode is not supported".into(),
+            ));
+        }
+        validate_request_fields(request, &["checks"])?;
+        validate_dependency_flags(request, &["preinstall", "runscripts", "noinstall"])?;
+        let declaration = self.declare(request)?;
+
+        // apt installs the resolved local packages; preinstall
+        // dependencies go first. Signing stays outside the root.
+        let staged = staged_dependencies(request)?;
+        let mut install_steps = Vec::new();
+        for (id, preinstall) in [("preinstall", true), ("install", false)] {
+            let files: Vec<String> = staged
+                .iter()
+                .filter(|(_, dependency, _)| {
+                    dependency.is_preinstall() == preinstall && !dependency.is_noinstall()
+                })
+                .map(|(_, _, path)| format!("./{}", path.display()))
+                .collect();
+            if !files.is_empty() {
+                let mut args = vec![
+                    "install".into(),
+                    "-y".into(),
+                    "--no-install-recommends".into(),
+                ];
+                args.extend(files);
+                install_steps.push(
+                    Step::install(id, InstallPhase::Bulk, BuildCommand::new("apt-get", args)?)
+                        .with_env(BTreeMap::from([(
+                            "DEBIAN_FRONTEND".into(),
+                            "noninteractive".into(),
+                        )])),
+                );
+            }
+        }
+        let install = InstallPlan::new(install_steps)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+
+        // dpkg-buildpackage runs in the source root (the parent of
+        // debian/) and writes artifacts to its parent directory.
+        let debian_dir = staged_recipe_dir(request);
+        let source_dir = debian_dir
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let artifact_dir = source_dir.parent().map(PathBuf::from);
+        let pattern = |glob: &str| match &artifact_dir {
+            Some(dir) if !dir.as_os_str().is_empty() => format!("{}/{glob}", dir.display()),
+            _ => glob.to_owned(),
+        };
+        let spec = |kind: &str, glob: &str| {
+            ArtifactSpec::new(kind, pattern(glob))
+                .map_err(|error| BackendError::Unsupported(error.to_string()))
+        };
+        let mut args = vec![
+            "--build=any,all".into(),
+            "--unsigned-source".into(),
+            "--unsigned-changes".into(),
+        ];
+        if let Some(jobs) = request.jobs() {
+            args.push(format!("--jobs={jobs}"));
+        }
+        let mut build_step = Step::build(
             "dpkg-buildpackage",
-            vec![
-                "--build=any,all".into(),
-                "--unsigned-source".into(),
-                "--unsigned-changes".into(),
-            ],
+            BuildCommand::new("dpkg-buildpackage", args)?,
         )
+        .with_workdir(workdir(&source_dir)?);
+        if request.checks() == Some(false) {
+            build_step = build_step.with_env(BTreeMap::from([(
+                "DEB_BUILD_OPTIONS".into(),
+                "nocheck".into(),
+            )]));
+        }
+        let plan = BuildPlan::new(declaration, context.mode())
+            .with_install(install)
+            .with_build_steps(vec![build_step])
+            .with_artifact_specs(vec![
+                spec("deb", "*.deb")?,
+                spec("changes", "*.changes")?.optional(),
+                spec("dsc", "*.dsc")?.optional(),
+            ]);
+        plan.validate()?;
+        Ok(plan)
     }
 }
 
@@ -398,12 +488,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("debian")).unwrap();
         std::fs::write(dir.join("debian/control"), control).unwrap();
-        let request = BuildRequest {
-            recipe: PathBuf::from("debian/control"),
-            sources: dir.clone(),
-            arch: "amd64".into(),
-            distro: "trixie".into(),
-        };
+        let request = super::super::test_request("debian/control", dir.clone(), "amd64", "trixie");
         (dir, request)
     }
 
@@ -419,10 +504,11 @@ mod tests {
             declaration.dependencies[1].constraint.as_deref(),
             Some("libfoo-dev | libbar-dev")
         );
-        assert_eq!(
-            DebBackend::new().build_command(&request).unwrap().program(),
-            "dpkg-buildpackage"
-        );
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps()[0].command.program(), "dpkg-buildpackage");
+        assert_eq!(plan.artifact_specs()[0].kind(), "deb");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -547,20 +633,24 @@ mod tests {
         std::fs::write(dir.join("debian/custom"), control).unwrap();
         std::fs::write(dir.join("control"), control).unwrap();
         for recipe in ["custom", "debian/custom", "control"] {
-            request.recipe = PathBuf::from(recipe);
+            request = request.with_recipe(PathBuf::from(recipe)).unwrap();
             assert!(DebBackend::new().declare(&request).is_err(), "{recipe}");
             assert!(
-                DebBackend::new().build_command(&request).is_err(),
+                DebBackend::new()
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_err(),
                 "{recipe}"
             );
         }
         std::fs::create_dir_all(dir.join("sub/debian")).unwrap();
         std::fs::write(dir.join("sub/debian/control"), control).unwrap();
         for recipe in ["debian/control", "sub/debian/control"] {
-            request.recipe = PathBuf::from(recipe);
+            request = request.with_recipe(PathBuf::from(recipe)).unwrap();
             assert!(DebBackend::new().declare(&request).is_ok(), "{recipe}");
             assert!(
-                DebBackend::new().build_command(&request).is_ok(),
+                DebBackend::new()
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_ok(),
                 "{recipe}"
             );
         }

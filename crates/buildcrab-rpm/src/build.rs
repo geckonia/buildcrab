@@ -4,7 +4,8 @@
 
 use std::path::Path;
 
-use buildcrab_core::backend::{BackendError, BuildCommand, BuildRequest};
+use buildcrab_core::backend::{BackendError, BuildCommand};
+use buildcrab_core::contract::BuildRequest;
 
 use crate::config::{RpmConfig, Stage};
 
@@ -91,13 +92,13 @@ pub fn rpmbuild_command_for_stage(
     let mut staged = config.clone();
     staged.set_stage(Some(stage));
     let config = &staged;
-    validate_recipe_path(&request.recipe)?;
-    validate_token("target architecture", &request.arch)?;
-    validate_token("target distro", &request.distro)?;
-    let Some(recipe) = request.recipe.to_str() else {
+    validate_recipe_path(request.recipe())?;
+    validate_token("target architecture", request.arch())?;
+    validate_token("target distro", request.distro().id())?;
+    let Some(recipe) = request.recipe().to_str() else {
         return Err(BackendError::InvalidRecipe(format!(
             "recipe path is not valid UTF-8: {}",
-            request.recipe.display()
+            request.recipe().display()
         )));
     };
 
@@ -115,7 +116,7 @@ pub fn rpmbuild_command_for_stage(
     let mut args = vec![
         stage.flag().to_owned(),
         "--target".to_owned(),
-        request.arch.clone(),
+        request.arch().to_owned(),
     ];
     if let Some(buildroot) = config.buildroot() {
         args.push("--buildroot".to_owned());
@@ -148,18 +149,20 @@ pub fn rpmbuild_command_for_stage(
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
-    use std::path::PathBuf;
 
     use super::*;
     use crate::config::BuildMode;
 
     fn request() -> BuildRequest {
-        BuildRequest {
-            recipe: PathBuf::from("demo.spec"),
-            sources: PathBuf::from("sources"),
-            arch: "x86_64".into(),
-            distro: "example".into(),
-        }
+        BuildRequest::new(
+            None,
+            "demo.spec",
+            "sources",
+            "x86_64",
+            buildcrab_core::contract::DistroConfig::new("example").unwrap(),
+            buildcrab_core::contract::RootLayout::new(crate::test_root()).unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -218,8 +221,7 @@ mod tests {
             "PKGBUILD",
             "demo.SPEC",
         ] {
-            let mut request = request();
-            request.recipe = PathBuf::from(recipe);
+            let request = request().with_recipe(recipe).unwrap();
             assert!(rpmbuild_command(&config, &request).is_err(), "{recipe:?}");
         }
         for arch in [
@@ -230,13 +232,18 @@ mod tests {
             "x86_64;rm",
             "x86/64",
         ] {
-            let mut request = request();
-            request.arch = arch.into();
-            assert!(rpmbuild_command(&config, &request).is_err(), "{arch:?}");
+            // The contract rejects some tokens before the backend
+            // sees them; either refusal is fail-closed.
+            let refused = match request().with_arch(arch) {
+                Ok(request) => rpmbuild_command(&config, &request).is_err(),
+                Err(_) => true,
+            };
+            assert!(refused, "{arch:?}");
         }
-        let mut request = request();
-        request.distro = String::new();
-        assert!(rpmbuild_command(&config, &request).is_err());
+        assert!(
+            buildcrab_core::contract::DistroConfig::new("").is_err(),
+            "empty distro id is refused by the contract"
+        );
     }
 
     #[test]
@@ -248,8 +255,7 @@ mod tests {
         assert!(!is_spec_recipe("dir/demo.spec"));
         assert!(!is_spec_recipe("dir\\demo.spec"));
         // A leading-dash file name behind ./ is a safe argv token.
-        let mut request = request();
-        request.recipe = PathBuf::from("./-demo.spec");
+        let request = request().with_recipe("./-demo.spec").unwrap();
         assert!(rpmbuild_command(&RpmConfig::default(), &request).is_ok());
     }
 

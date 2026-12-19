@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::Stage;
 use crate::backend::BuildCommand;
-use crate::install::{ExecutorError, InstallStep, StepExecutor, StepOutcome};
+use crate::install::{ExecutorError, Step, StepExecutor, StepOutcome};
 use crate::metrics::{Metrics, stage_metric};
 
 /// Absolute POSIX path inside the container or the prepared root.
@@ -1708,23 +1708,27 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
     })
 }
 
-/// Result of one executed process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Result of one executed process, with captured output.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProcessOutcome {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
+    /// Combined stdout/stderr captured from the process.
+    pub output: String,
+    /// The process was killed at the timeout.
+    pub timed_out: bool,
 }
 
 impl ProcessOutcome {
     pub fn exited(exit_code: i32) -> Self {
         Self {
             exit_code: Some(exit_code),
-            signal: None,
+            ..Self::default()
         }
     }
 
     pub fn success(&self) -> bool {
-        self.exit_code == Some(0)
+        self.exit_code == Some(0) && !self.timed_out
     }
 }
 
@@ -1742,24 +1746,76 @@ impl std::fmt::Display for ProcessError {
 
 impl std::error::Error for ProcessError {}
 
-/// Executes a constructed invocation. The system implementation
-/// inherits stdio so build logs stream to the caller.
+/// Executes a constructed invocation, capturing combined output
+/// and killing the process at `timeout` when given.
 pub trait ProcessExecutor {
-    fn execute(&mut self, invocation: &Invocation) -> Result<ProcessOutcome, ProcessError>;
+    fn execute(
+        &mut self,
+        invocation: &Invocation,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<ProcessOutcome, ProcessError>;
 }
 
 #[derive(Debug, Default)]
 pub struct SystemExecutor;
 
 impl ProcessExecutor for SystemExecutor {
-    fn execute(&mut self, invocation: &Invocation) -> Result<ProcessOutcome, ProcessError> {
-        let status = invocation
+    fn execute(
+        &mut self,
+        invocation: &Invocation,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<ProcessOutcome, ProcessError> {
+        use std::io::Read;
+        use std::process::Stdio;
+        let process_error = |error: std::io::Error| ProcessError {
+            kind: error.kind(),
+            message: error.to_string(),
+        };
+        let mut child = invocation
             .to_command()
-            .status()
-            .map_err(|error| ProcessError {
-                kind: error.kind(),
-                message: error.to_string(),
-            })?;
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(process_error)?;
+        // Drain both pipes concurrently so a chatty process cannot
+        // deadlock on a full pipe buffer.
+        fn drain<R: Read + Send + 'static>(
+            pipe: Option<R>,
+        ) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+            pipe.map(|mut pipe| {
+                std::thread::spawn(move || {
+                    let mut buffer = Vec::new();
+                    let _ = pipe.read_to_end(&mut buffer);
+                    buffer
+                })
+            })
+        }
+        let readers: Vec<_> = [drain(child.stdout.take()), drain(child.stderr.take())]
+            .into_iter()
+            .flatten()
+            .collect();
+        let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
+        let mut timed_out = false;
+        let status = loop {
+            match child.try_wait().map_err(process_error)? {
+                Some(status) => break status,
+                None => {
+                    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                        timed_out = true;
+                        let _ = child.kill();
+                        break child.wait().map_err(process_error)?;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        };
+        let mut output = Vec::new();
+        for reader in readers {
+            if let Ok(buffer) = reader.join() {
+                output.extend_from_slice(&buffer);
+            }
+        }
         #[cfg(unix)]
         let signal = {
             use std::os::unix::process::ExitStatusExt;
@@ -1770,6 +1826,8 @@ impl ProcessExecutor for SystemExecutor {
         Ok(ProcessOutcome {
             exit_code: status.code(),
             signal,
+            output: String::from_utf8_lossy(&output).into_owned(),
+            timed_out,
         })
     }
 }
@@ -1788,7 +1846,7 @@ pub fn run_container(
         .map_err(ContainerError::Invocation)
         .and_then(|invocation| {
             executor
-                .execute(&invocation)
+                .execute(&invocation, None)
                 .map_err(ContainerError::Process)
         });
     match &result {
@@ -1819,7 +1877,7 @@ impl std::fmt::Display for ContainerError {
 
 impl std::error::Error for ContainerError {}
 
-/// Install-step executor backed by container invocations: each step
+/// Step executor backed by container invocations: each step
 /// runs as its own `podman run`/`docker run` over the same prepared
 /// root, so binds and user mapping are identical for every step.
 pub struct ContainerExecutor {
@@ -1876,7 +1934,11 @@ impl ContainerExecutor {
 }
 
 impl StepExecutor for ContainerExecutor {
-    fn run_step(&mut self, step: &InstallStep) -> Result<StepOutcome, ExecutorError> {
+    fn run_step(
+        &mut self,
+        step: &Step,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<StepOutcome, ExecutorError> {
         let mut env = self.base_env.clone();
         env.extend(step.env.iter().map(|(k, v)| (k.clone(), v.clone())));
         let mut spec = ContainerSpec::new(
@@ -1898,11 +1960,13 @@ impl StepExecutor for ContainerExecutor {
             .map_err(|error| ExecutorError::invocation(error.to_string()))?;
         let outcome = self
             .executor
-            .execute(&invocation)
+            .execute(&invocation, timeout)
             .map_err(|error| ExecutorError::spawn(error.to_string()))?;
         Ok(StepOutcome {
             exit_code: outcome.exit_code,
             signal: outcome.signal,
+            output: outcome.output,
+            timed_out: outcome.timed_out,
         })
     }
 }
@@ -3172,7 +3236,11 @@ mod tests {
     }
 
     impl ProcessExecutor for RecordingExecutor {
-        fn execute(&mut self, invocation: &Invocation) -> Result<ProcessOutcome, ProcessError> {
+        fn execute(
+            &mut self,
+            invocation: &Invocation,
+            _timeout: Option<std::time::Duration>,
+        ) -> Result<ProcessOutcome, ProcessError> {
             self.invocations.push(invocation.clone());
             self.outcome.clone()
         }
@@ -3280,14 +3348,14 @@ mod tests {
     #[test]
     fn container_executor_runs_install_steps_with_step_env_and_user() {
         let plan = InstallPlan::new(vec![
-            InstallStep::new(
+            Step::install(
                 "bulk",
                 InstallPhase::Bulk,
                 BuildCommand::new("install-tool", vec!["--bulk".to_owned()]).unwrap(),
             )
             .with_env(BTreeMap::from([("STEP".to_owned(), "bulk".to_owned())]))
             .with_workdir(PosixPath::new("/").unwrap()),
-            InstallStep::new(
+            Step::install(
                 "scriptlets",
                 InstallPhase::Scriptlet,
                 BuildCommand::new("install-tool", vec!["--scriptlets".to_owned()]).unwrap(),
@@ -3299,7 +3367,11 @@ mod tests {
         // its invocations by running the plan against a wrapper.
         struct Shared(std::rc::Rc<std::cell::RefCell<Vec<Invocation>>>);
         impl ProcessExecutor for Shared {
-            fn execute(&mut self, invocation: &Invocation) -> Result<ProcessOutcome, ProcessError> {
+            fn execute(
+                &mut self,
+                invocation: &Invocation,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<ProcessOutcome, ProcessError> {
                 self.0.borrow_mut().push(invocation.clone());
                 Ok(ProcessOutcome::exited(0))
             }

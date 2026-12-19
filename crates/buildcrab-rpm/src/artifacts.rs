@@ -1,0 +1,378 @@
+//! Expected artifacts and artifact discovery.
+//!
+//! `rpmbuild` writes binary packages to `RPMS/<arch>/` and the
+//! source package to `SRPMS/` under `_topdir`. Expected file
+//! names derive from the spec summary only when name, version,
+//! and release are literal; macro-bearing values fail closed as
+//! [`BackendError::Unsupported`] instead of being pattern-matched
+//! against guesses — expansion is `rpmbuild`'s job, and the
+//! engine reconciles against what it actually wrote.
+
+use std::path::{Path, PathBuf};
+
+use buildcrab_core::backend::{BackendError, BuildRequest};
+
+use crate::config::RpmConfig;
+use crate::plan::TopdirLayout;
+use crate::spec::SpecSummary;
+
+/// Parsed `name-version-release.arch.rpm` file name. The epoch is
+/// not part of the file name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpmFileName {
+    pub name: String,
+    pub version: String,
+    pub release: String,
+    pub arch: String,
+    /// `.src.rpm` or `.nosrc.rpm`.
+    pub source: bool,
+}
+
+pub fn parse_rpm_file_name(file_name: &str) -> Result<RpmFileName, BackendError> {
+    let invalid = || BackendError::InvalidRecipe(format!("not an rpm file name: {file_name:?}"));
+    let stem = file_name.strip_suffix(".rpm").ok_or_else(invalid)?;
+    let (nvr, arch) = stem.rsplit_once('.').ok_or_else(invalid)?;
+    let (nv, release) = nvr.rsplit_once('-').ok_or_else(invalid)?;
+    let (name, version) = nv.rsplit_once('-').ok_or_else(invalid)?;
+    if name.is_empty() || version.is_empty() || release.is_empty() || arch.is_empty() {
+        return Err(invalid());
+    }
+    Ok(RpmFileName {
+        name: name.to_owned(),
+        version: version.to_owned(),
+        release: release.to_owned(),
+        arch: arch.to_owned(),
+        source: matches!(arch, "src" | "nosrc"),
+    })
+}
+
+/// Kind of one package artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactKind {
+    Binary,
+    Source,
+    DebugInfo,
+    DebugSource,
+}
+
+impl ArtifactKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ArtifactKind::Binary => "binary",
+            ArtifactKind::Source => "source",
+            ArtifactKind::DebugInfo => "debuginfo",
+            ArtifactKind::DebugSource => "debugsource",
+        }
+    }
+}
+
+fn classify(file_name: &RpmFileName) -> ArtifactKind {
+    if file_name.source {
+        ArtifactKind::Source
+    } else if file_name.name.ends_with("-debuginfo") {
+        ArtifactKind::DebugInfo
+    } else if file_name.name.ends_with("-debugsource") {
+        ArtifactKind::DebugSource
+    } else {
+        ArtifactKind::Binary
+    }
+}
+
+/// One artifact the build is expected to produce.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedArtifact {
+    pub package: String,
+    pub kind: ArtifactKind,
+    pub arch: String,
+    pub directory: PathBuf,
+    pub file_name: String,
+}
+
+impl ExpectedArtifact {
+    pub fn path(&self) -> PathBuf {
+        self.directory.join(&self.file_name)
+    }
+}
+
+fn literal<'a>(what: &str, value: &'a str) -> Result<&'a str, BackendError> {
+    if value.contains('%') {
+        Err(BackendError::Unsupported(format!(
+            "{what} {value:?} carries macros; expected artifact names cannot be derived without expansion"
+        )))
+    } else {
+        Ok(value)
+    }
+}
+
+/// Architecture a package builds for: the first literal
+/// `BuildArch:` entry naming the request arch or `noarch`. A
+/// macro entry before that match, or a list with no match, fails
+/// closed instead of guessing.
+fn package_arch(
+    build_arch: &[String],
+    request_arch: &str,
+    package: &str,
+) -> Result<String, BackendError> {
+    for arch in build_arch {
+        if arch == request_arch || arch == "noarch" {
+            return Ok(arch.clone());
+        }
+        if arch.contains('%') {
+            return Err(BackendError::Unsupported(format!(
+                "package {package:?} BuildArch {} carries macros; the architecture cannot be verified without expansion",
+                build_arch.join(", ")
+            )));
+        }
+    }
+    if build_arch.is_empty() {
+        Ok(request_arch.to_owned())
+    } else {
+        Err(BackendError::Unsupported(format!(
+            "package {package:?} BuildArch {} does not include target architecture {request_arch:?}",
+            build_arch.join(", ")
+        )))
+    }
+}
+
+/// Artifacts the configured stage produces for a parsed spec.
+pub fn expected_artifacts(
+    config: &RpmConfig,
+    request: &BuildRequest,
+    summary: &SpecSummary,
+) -> Result<Vec<ExpectedArtifact>, BackendError> {
+    crate::validate_declaration(request, summary)?;
+    let layout = TopdirLayout::from_config(config);
+    let stage = config.effective_stage();
+    let version = literal("version", &summary.version)?;
+    let release = literal("release", &summary.release)?;
+    let mut expected = Vec::new();
+    if stage.produces_binary() {
+        let main_arch = package_arch(&summary.build_arch, &request.arch, &summary.name)?;
+        let mut packages = vec![(summary.name.as_str(), main_arch)];
+        for package in &summary.packages {
+            let arch = if package.build_arch.is_empty() {
+                packages[0].1.clone()
+            } else {
+                package_arch(&package.build_arch, &request.arch, &package.name)?
+            };
+            packages.push((package.name.as_str(), arch));
+        }
+        for (package, arch) in packages {
+            let package = literal("package name", package)?;
+            expected.push(ExpectedArtifact {
+                package: package.to_owned(),
+                kind: ArtifactKind::Binary,
+                directory: layout.rpms_for_arch(&arch)?,
+                file_name: format!("{package}-{version}-{release}.{arch}.rpm"),
+                arch,
+            });
+        }
+    }
+    if stage.produces_source() {
+        let package = literal("package name", &summary.name)?;
+        // Excluded sources or patches make the source package a
+        // `.nosrc.rpm`.
+        let arch = if summary.excluded_sources.is_empty() && summary.excluded_patches.is_empty() {
+            "src"
+        } else {
+            "nosrc"
+        };
+        expected.push(ExpectedArtifact {
+            package: package.to_owned(),
+            kind: ArtifactKind::Source,
+            directory: layout.srpms.clone(),
+            file_name: format!("{package}-{version}-{release}.{arch}.rpm"),
+            arch: arch.to_owned(),
+        });
+    }
+    Ok(expected)
+}
+
+/// One package file found under the topdir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundArtifact {
+    pub path: PathBuf,
+    pub file_name: Option<RpmFileName>,
+    pub kind: Option<ArtifactKind>,
+}
+
+/// Expected artifacts compared with what was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactReport {
+    pub found: Vec<FoundArtifact>,
+    pub missing: Vec<ExpectedArtifact>,
+    /// Found files matching no expectation. Debuginfo and
+    /// debugsource packages of an expected package are optional;
+    /// stale or foreign ones are unexpected.
+    pub unexpected: Vec<FoundArtifact>,
+    /// Paths whose file name duplicates an earlier found file.
+    pub duplicates: Vec<PathBuf>,
+}
+
+impl ArtifactReport {
+    pub fn is_complete(&self) -> bool {
+        self.missing.is_empty() && self.unexpected.is_empty() && self.duplicates.is_empty()
+    }
+}
+
+/// Compare expected artifacts with the files present. Matching is
+/// by exact expected path, so a package in the wrong
+/// architecture directory is unexpected, not found.
+pub fn discover_artifacts(
+    config: &RpmConfig,
+    request: &BuildRequest,
+    summary: &SpecSummary,
+    present: &[PathBuf],
+) -> Result<ArtifactReport, BackendError> {
+    let expected = expected_artifacts(config, request, summary)?;
+    let mut found = Vec::new();
+    let mut duplicates = Vec::new();
+    for path in present {
+        if found.iter().any(|f: &FoundArtifact| &f.path == path) {
+            duplicates.push(path.clone());
+            continue;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| parse_rpm_file_name(name).ok());
+        let kind = file_name.as_ref().map(classify);
+        found.push(FoundArtifact {
+            path: path.clone(),
+            file_name,
+            kind,
+        });
+    }
+    let missing: Vec<ExpectedArtifact> = expected
+        .iter()
+        .filter(|artifact| !found.iter().any(|f| f.path == artifact.path()))
+        .cloned()
+        .collect();
+    let unexpected: Vec<FoundArtifact> = found
+        .iter()
+        .filter(|f| {
+            if expected.iter().any(|artifact| artifact.path() == f.path) {
+                return false;
+            }
+            // Optional debug packages of an expected binary.
+            !matches!(
+                f.kind,
+                Some(ArtifactKind::DebugInfo | ArtifactKind::DebugSource)
+            ) || !f.file_name.as_ref().is_some_and(|parsed| {
+                expected.iter().any(|artifact| {
+                    artifact.kind == ArtifactKind::Binary
+                        && artifact.arch == parsed.arch
+                        && artifact.directory == f.path.parent().unwrap_or(Path::new(""))
+                        && (parsed.name == format!("{}-debuginfo", artifact.package)
+                            || parsed.name == format!("{}-debugsource", artifact.package))
+                        && f.file_name.as_ref().is_some_and(|p| {
+                            p.version == summary.version && p.release == summary.release
+                        })
+                })
+            })
+        })
+        .cloned()
+        .collect();
+    Ok(ArtifactReport {
+        found,
+        missing,
+        unexpected,
+        duplicates,
+    })
+}
+
+/// List `.rpm` files under the layout's `RPMS/` and `SRPMS/`
+/// directories. Missing directories list as empty.
+pub fn scan_artifacts(layout: &TopdirLayout) -> Result<Vec<PathBuf>, BackendError> {
+    let mut paths = Vec::new();
+    fn scan(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<(), BackendError> {
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(BackendError::InvalidRecipe(format!(
+                    "cannot list {}: {error}",
+                    directory.display()
+                )));
+            }
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                BackendError::InvalidRecipe(format!("cannot list {}: {error}", directory.display()))
+            })?;
+            let path = entry.path();
+            if path.is_dir() {
+                scan(&path, paths)?;
+            } else if path.extension().is_some_and(|ext| ext == "rpm") {
+                paths.push(path);
+            }
+        }
+        Ok(())
+    }
+    scan(&layout.rpms, &mut paths)?;
+    scan(&layout.srpms, &mut paths)?;
+    paths.sort();
+    Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::parse_spec;
+
+    fn request() -> BuildRequest {
+        BuildRequest {
+            recipe: "demo.spec".into(),
+            sources: "sources".into(),
+            arch: "x86_64".into(),
+            distro: "example".into(),
+        }
+    }
+
+    #[test]
+    fn expected_and_discovery() {
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1.2\nRelease: 3\nSource0: demo.tar.gz\nNoSource: 0\n\n%package devel\n",
+        )
+        .unwrap();
+        let config = RpmConfig::default();
+        let expected = expected_artifacts(&config, &request(), &summary).unwrap();
+        let names: Vec<&str> = expected.iter().map(|a| a.file_name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "demo-1.2-3.x86_64.rpm",
+                "demo-devel-1.2-3.x86_64.rpm",
+                "demo-1.2-3.nosrc.rpm"
+            ]
+        );
+        let present: Vec<PathBuf> = expected.iter().map(|a| a.path()).collect();
+        let report = discover_artifacts(&config, &request(), &summary, &present).unwrap();
+        assert!(report.is_complete(), "{report:?}");
+
+        let mut present = present;
+        present.pop();
+        present.push(PathBuf::from("topdir/RPMS/x86_64/foreign-1-1.x86_64.rpm"));
+        let report = discover_artifacts(&config, &request(), &summary, &present).unwrap();
+        assert_eq!(report.missing.len(), 1);
+        assert_eq!(report.unexpected.len(), 1);
+        assert!(!report.is_complete());
+    }
+
+    #[test]
+    fn macro_bearing_names_fail_closed() {
+        let summary = parse_spec("Name: demo%{?flavor}\nVersion: 1\nRelease: 1\n").unwrap();
+        let error = expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap_err();
+        assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
+    }
+
+    #[test]
+    fn rpm_file_names() {
+        let parsed = parse_rpm_file_name("demo-devel-1.2-3.noarch.rpm").unwrap();
+        assert_eq!(parsed.name, "demo-devel");
+        assert_eq!(parsed.version, "1.2");
+        assert!(!parsed.source);
+        assert!(parse_rpm_file_name("demo-1-1.src.rpm").unwrap().source);
+        assert!(parse_rpm_file_name("demo.rpm").is_err());
+    }
+}

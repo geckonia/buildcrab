@@ -1,0 +1,376 @@
+//! Buildconfig (prjconf-style) parsing as typed data.
+//!
+//! A buildconfig carries the distro environment for a build:
+//! macro definitions plus solver and root-preparation hints.
+//! Unknown directives fail closed as
+//! [`BackendError::Unsupported`] naming the directive, never
+//! silently dropped. Token-level validity is the solver's and
+//! `rpmbuild`'s call; this parser checks directive shape only.
+
+use buildcrab_core::backend::BackendError;
+
+use crate::config::{MacroSet, RpmConfig};
+
+/// `Substitute: package replacement…` — replace one package with
+/// others when solving build dependencies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Substitute {
+    pub package: String,
+    pub replacements: Vec<String>,
+}
+
+/// Parsed buildconfig.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildConfig {
+    pub macros: MacroSet,
+    pub substitutes: Vec<Substitute>,
+    pub prefer: Vec<String>,
+    /// Each entry is one `Conflict:` group of packages that must
+    /// not be installed together.
+    pub conflicts: Vec<Vec<String>>,
+    pub support: Vec<String>,
+    pub ignore: Vec<String>,
+    pub vm_install: Vec<String>,
+    pub preinstall: Vec<String>,
+    pub runscripts: Vec<String>,
+    pub expand_flags: Vec<String>,
+    pub keep: Vec<String>,
+    pub release: Option<String>,
+    pub pattern_type: Option<String>,
+    pub required_for_build: Vec<String>,
+    /// `FileProvides: path package` pairs.
+    pub file_provides: Vec<(String, String)>,
+    pub export_filter: Vec<String>,
+    pub publish_flags: Vec<String>,
+    /// Each entry is one `Order:` group: packages in build order.
+    pub order: Vec<Vec<String>>,
+    /// `Binarytype:` value, e.g. `rpm`.
+    pub binary_type: Option<String>,
+    /// Each entry is one `Constraint:` token group.
+    pub constraints: Vec<Vec<String>>,
+    /// `Type:` build recipe type, e.g. `spec`.
+    pub recipe_type: Option<String>,
+    /// `BuildFlags:` tokens, `FLAG` or `FLAG:VALUE`.
+    pub build_flags: Vec<String>,
+}
+
+/// Solver/root hints a buildconfig contributes, separated from
+/// the macro environment that merges into [`RpmConfig`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SolverHints {
+    pub substitutes: Vec<Substitute>,
+    pub prefer: Vec<String>,
+    pub conflicts: Vec<Vec<String>>,
+    pub support: Vec<String>,
+    pub ignore: Vec<String>,
+    pub vm_install: Vec<String>,
+    pub preinstall: Vec<String>,
+    pub runscripts: Vec<String>,
+    pub expand_flags: Vec<String>,
+    pub keep: Vec<String>,
+    pub release: Option<String>,
+    pub pattern_type: Option<String>,
+    pub required_for_build: Vec<String>,
+    pub file_provides: Vec<(String, String)>,
+    pub export_filter: Vec<String>,
+    pub publish_flags: Vec<String>,
+    pub order: Vec<Vec<String>>,
+    pub binary_type: Option<String>,
+    pub constraints: Vec<Vec<String>>,
+    pub recipe_type: Option<String>,
+    pub build_flags: Vec<String>,
+}
+
+fn tokens(directive: &str, value: &str, line_number: usize) -> Result<Vec<String>, BackendError> {
+    let tokens: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
+    if tokens.is_empty() {
+        return Err(BackendError::InvalidRecipe(format!(
+            "buildconfig line {line_number}: {directive}: needs at least one value"
+        )));
+    }
+    Ok(tokens)
+}
+
+/// Parse buildconfig text. Directive names are case-insensitive;
+/// the `Macros:` … `:Macros` block is macro-file content.
+pub fn parse_buildconfig(text: &str) -> Result<BuildConfig, BackendError> {
+    let mut config = BuildConfig::default();
+    let mut lines = text.lines().enumerate().peekable();
+    while let Some((index, raw_line)) = lines.next() {
+        let line_number = index + 1;
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.eq_ignore_ascii_case("Macros:") {
+            let mut block = String::new();
+            let mut closed = false;
+            for (_, block_line) in lines.by_ref() {
+                if block_line.trim().eq_ignore_ascii_case(":Macros") {
+                    closed = true;
+                    break;
+                }
+                block.push_str(block_line);
+                block.push('\n');
+            }
+            if !closed {
+                return Err(BackendError::InvalidRecipe(format!(
+                    "buildconfig line {line_number}: Macros: block is not closed by :Macros"
+                )));
+            }
+            let macros = MacroSet::parse_rpmmacros(&block).map_err(|error| {
+                BackendError::InvalidRecipe(format!(
+                    "buildconfig Macros: block at line {line_number}: {error}"
+                ))
+            })?;
+            config.macros.merge(&macros);
+            continue;
+        }
+        let Some((directive, value)) = line.split_once(':') else {
+            return Err(BackendError::InvalidRecipe(format!(
+                "buildconfig line {line_number}: not a directive: {line:?}"
+            )));
+        };
+        let value = value.trim();
+        match directive.to_ascii_lowercase().as_str() {
+            "substitute" => {
+                let tokens = tokens(directive, value, line_number)?;
+                if tokens.len() < 2 {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "buildconfig line {line_number}: Substitute: needs a package and at least one replacement"
+                    )));
+                }
+                config.substitutes.push(Substitute {
+                    package: tokens[0].clone(),
+                    replacements: tokens[1..].to_vec(),
+                });
+            }
+            "prefer" => config.prefer.extend(tokens(directive, value, line_number)?),
+            "support" => config
+                .support
+                .extend(tokens(directive, value, line_number)?),
+            "ignore" => config.ignore.extend(tokens(directive, value, line_number)?),
+            "vminstall" => config
+                .vm_install
+                .extend(tokens(directive, value, line_number)?),
+            "preinstall" => config
+                .preinstall
+                .extend(tokens(directive, value, line_number)?),
+            "runscripts" => config
+                .runscripts
+                .extend(tokens(directive, value, line_number)?),
+            "requiredforbuild" => {
+                config
+                    .required_for_build
+                    .extend(tokens(directive, value, line_number)?)
+            }
+            "expandflags" => config
+                .expand_flags
+                .extend(tokens(directive, value, line_number)?),
+            "publishflags" => config
+                .publish_flags
+                .extend(tokens(directive, value, line_number)?),
+            "buildflags" => config
+                .build_flags
+                .extend(tokens(directive, value, line_number)?),
+            "keep" => config.keep.extend(tokens(directive, value, line_number)?),
+            "exportfilter" => config
+                .export_filter
+                .extend(tokens(directive, value, line_number)?),
+            "conflict" | "order" | "constraint" => {
+                let tokens = tokens(directive, value, line_number)?;
+                if tokens.len() < 2 {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "buildconfig line {line_number}: {directive}: needs at least two values"
+                    )));
+                }
+                match directive.to_ascii_lowercase().as_str() {
+                    "conflict" => config.conflicts.push(tokens),
+                    "order" => config.order.push(tokens),
+                    _ => config.constraints.push(tokens),
+                }
+            }
+            "release" | "patterntype" | "binarytype" | "type" => {
+                let tokens = tokens(directive, value, line_number)?;
+                if tokens.len() != 1 {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "buildconfig line {line_number}: {directive}: takes one value"
+                    )));
+                }
+                let slot = match directive.to_ascii_lowercase().as_str() {
+                    "release" => &mut config.release,
+                    "patterntype" => &mut config.pattern_type,
+                    "type" => &mut config.recipe_type,
+                    _ => &mut config.binary_type,
+                };
+                if slot.is_some() {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "buildconfig line {line_number}: duplicate {directive}: directive"
+                    )));
+                }
+                *slot = tokens.into_iter().next();
+            }
+            "fileprovides" => {
+                let tokens = tokens(directive, value, line_number)?;
+                if tokens.len() != 2 || !tokens[0].starts_with('/') {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "buildconfig line {line_number}: FileProvides: takes an absolute path and a package"
+                    )));
+                }
+                config
+                    .file_provides
+                    .push((tokens[0].clone(), tokens[1].clone()));
+            }
+            other => {
+                return Err(BackendError::Unsupported(format!(
+                    "buildconfig line {line_number}: unknown directive {other:?}; refusing to drop it"
+                )));
+            }
+        }
+    }
+    Ok(config)
+}
+
+impl BuildConfig {
+    /// Canonical rendering; parsing it returns the same config.
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        let mut list = |directive: &str, values: &[String]| {
+            if !values.is_empty() {
+                out.push_str(directive);
+                out.push_str(": ");
+                out.push_str(&values.join(" "));
+                out.push('\n');
+            }
+        };
+        for substitute in &self.substitutes {
+            let mut values = vec![substitute.package.clone()];
+            values.extend(substitute.replacements.iter().cloned());
+            list("Substitute", &values);
+        }
+        list("Prefer", &self.prefer);
+        for group in &self.conflicts {
+            list("Conflict", group);
+        }
+        list("Support", &self.support);
+        list("Ignore", &self.ignore);
+        list("VMinstall", &self.vm_install);
+        list("Preinstall", &self.preinstall);
+        list("Runscripts", &self.runscripts);
+        list("ExpandFlags", &self.expand_flags);
+        list("Keep", &self.keep);
+        if let Some(release) = &self.release {
+            list("Release", std::slice::from_ref(release));
+        }
+        if let Some(pattern_type) = &self.pattern_type {
+            list("Patterntype", std::slice::from_ref(pattern_type));
+        }
+        list("Requiredforbuild", &self.required_for_build);
+        for (path, package) in &self.file_provides {
+            list("FileProvides", &[path.clone(), package.clone()]);
+        }
+        list("ExportFilter", &self.export_filter);
+        list("PublishFlags", &self.publish_flags);
+        for group in &self.order {
+            list("Order", group);
+        }
+        if let Some(binary_type) = &self.binary_type {
+            list("Binarytype", std::slice::from_ref(binary_type));
+        }
+        for group in &self.constraints {
+            list("Constraint", group);
+        }
+        if let Some(recipe_type) = &self.recipe_type {
+            list("Type", std::slice::from_ref(recipe_type));
+        }
+        list("BuildFlags", &self.build_flags);
+        if !self.macros.is_empty() {
+            out.push_str("Macros:\n");
+            out.push_str(&self.macros.render_rpmmacros());
+            out.push_str(":Macros\n");
+        }
+        out
+    }
+
+    /// The solver/root hints, without the macro environment.
+    pub fn solver_hints(&self) -> SolverHints {
+        SolverHints {
+            substitutes: self.substitutes.clone(),
+            prefer: self.prefer.clone(),
+            conflicts: self.conflicts.clone(),
+            support: self.support.clone(),
+            ignore: self.ignore.clone(),
+            vm_install: self.vm_install.clone(),
+            preinstall: self.preinstall.clone(),
+            runscripts: self.runscripts.clone(),
+            expand_flags: self.expand_flags.clone(),
+            keep: self.keep.clone(),
+            release: self.release.clone(),
+            pattern_type: self.pattern_type.clone(),
+            required_for_build: self.required_for_build.clone(),
+            file_provides: self.file_provides.clone(),
+            export_filter: self.export_filter.clone(),
+            publish_flags: self.publish_flags.clone(),
+            order: self.order.clone(),
+            binary_type: self.binary_type.clone(),
+            constraints: self.constraints.clone(),
+            recipe_type: self.recipe_type.clone(),
+            build_flags: self.build_flags.clone(),
+        }
+    }
+}
+
+/// Merge a buildconfig's macros into the backend config and
+/// return its solver/root hints for the caller.
+pub fn apply_buildconfig(config: &mut RpmConfig, buildconfig: &BuildConfig) -> SolverHints {
+    config.macros_mut().merge(&buildconfig.macros);
+    buildconfig.solver_hints()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONFIG: &str = "\
+# distro environment
+Substitute: gcc gcc13
+Prefer: perl-DBI
+Support: rpm-build
+Preinstall: filesystem
+Runscripts: glibc
+Release: 1.<CI_CNT>
+Binarytype: rpm
+Type: spec
+BuildFlags: --with docs
+Macros:
+%dist .example
+%global flavor plain
+:Macros
+";
+
+    #[test]
+    fn parses_and_round_trips() {
+        let config = parse_buildconfig(CONFIG).unwrap();
+        assert_eq!(config.substitutes[0].package, "gcc");
+        assert_eq!(config.macros.get("dist"), Some(".example"));
+        assert_eq!(config.release.as_deref(), Some("1.<CI_CNT>"));
+        assert_eq!(parse_buildconfig(&config.render()).unwrap(), config);
+    }
+
+    #[test]
+    fn unknown_directive_fails_closed() {
+        let error = parse_buildconfig("Frobnicate: yes\n").unwrap_err();
+        assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
+        assert!(parse_buildconfig("Macros:\n%dist .example\n").is_err());
+        assert!(parse_buildconfig("Release: 1\nRelease: 2\n").is_err());
+    }
+
+    #[test]
+    fn apply_merges_macros_and_returns_hints() {
+        let buildconfig = parse_buildconfig(CONFIG).unwrap();
+        let mut config = RpmConfig::default();
+        let hints = apply_buildconfig(&mut config, &buildconfig);
+        assert_eq!(config.macros().get("dist"), Some(".example"));
+        assert_eq!(hints.prefer, ["perl-DBI"]);
+    }
+}

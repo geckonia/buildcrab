@@ -1,0 +1,307 @@
+//! Topdir layout and source staging plan.
+//!
+//! The engine owns the prepared root; this module states, as
+//! data, where `rpmbuild` expects the recipe and its inputs under
+//! `_topdir` and where artifacts land, so staging and collection
+//! never guess paths.
+
+use std::path::PathBuf;
+
+use buildcrab_core::backend::{BackendError, BuildRequest, InputSource};
+
+use crate::config::RpmConfig;
+use crate::spec::SpecSummary;
+
+/// `_topdir` directory layout `rpmbuild` uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopdirLayout {
+    pub topdir: PathBuf,
+    pub sources: PathBuf,
+    pub specs: PathBuf,
+    pub build: PathBuf,
+    pub buildroot: PathBuf,
+    pub rpms: PathBuf,
+    pub srpms: PathBuf,
+}
+
+impl TopdirLayout {
+    pub fn new(topdir: impl Into<PathBuf>) -> Self {
+        let topdir = topdir.into();
+        Self {
+            sources: topdir.join("SOURCES"),
+            specs: topdir.join("SPECS"),
+            build: topdir.join("BUILD"),
+            buildroot: topdir.join("BUILDROOT"),
+            rpms: topdir.join("RPMS"),
+            srpms: topdir.join("SRPMS"),
+            topdir,
+        }
+    }
+
+    pub fn from_config(config: &RpmConfig) -> Self {
+        Self::new(config.topdir().to_owned())
+    }
+
+    pub fn directories(&self) -> Vec<PathBuf> {
+        vec![
+            self.sources.clone(),
+            self.specs.clone(),
+            self.build.clone(),
+            self.buildroot.clone(),
+            self.rpms.clone(),
+            self.srpms.clone(),
+        ]
+    }
+
+    pub fn rpms_for_arch(&self, arch: &str) -> Result<PathBuf, BackendError> {
+        crate::build::validate_token("target architecture", arch)?;
+        Ok(self.rpms.join(arch))
+    }
+}
+
+/// Kind of a staged input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedKind {
+    Recipe,
+    Source,
+    Patch,
+    Include,
+}
+
+impl StagedKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StagedKind::Recipe => "recipe",
+            StagedKind::Source => "source",
+            StagedKind::Patch => "patch",
+            StagedKind::Include => "include",
+        }
+    }
+}
+
+fn kind_for_label(label: &str) -> StagedKind {
+    if label.starts_with("Patch") || label.starts_with("patchlist") {
+        StagedKind::Patch
+    } else if label.starts_with("include") {
+        StagedKind::Include
+    } else {
+        StagedKind::Source
+    }
+}
+
+/// One file to stage into the topdir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedInput {
+    pub label: String,
+    pub kind: StagedKind,
+    pub origin: InputSource,
+    /// Destination under the topdir. `None` when the declared
+    /// name carries macros, so the literal file name is only
+    /// known after expansion inside the root.
+    pub destination: Option<PathBuf>,
+    /// `NoSource:`/`NoPatch:` inputs are staged for the build but
+    /// excluded from the source package.
+    pub include_in_srpm: bool,
+}
+
+impl StagedInput {
+    pub fn unresolved(&self) -> bool {
+        self.destination.is_none()
+    }
+}
+
+/// Staging plan for one build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagingPlan {
+    pub layout: TopdirLayout,
+    pub entries: Vec<StagedInput>,
+}
+
+impl StagingPlan {
+    pub fn unresolved(&self) -> Vec<&StagedInput> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.unresolved())
+            .collect()
+    }
+
+    /// Compare the plan against the files present under the
+    /// topdir after staging.
+    pub fn verify(&self, present: &[PathBuf]) -> StagedReport {
+        let destinations: Vec<&PathBuf> = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.destination.as_ref())
+            .collect();
+        StagedReport {
+            missing: destinations
+                .iter()
+                .filter(|destination| !present.contains(destination))
+                .map(|destination| (*destination).clone())
+                .collect(),
+            extra: present
+                .iter()
+                .filter(|path| !destinations.contains(path))
+                .cloned()
+                .collect(),
+            unresolved: self
+                .unresolved()
+                .iter()
+                .map(|entry| entry.label.clone())
+                .collect(),
+        }
+    }
+}
+
+/// Result of comparing a staging plan with staged files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedReport {
+    pub missing: Vec<PathBuf>,
+    pub extra: Vec<PathBuf>,
+    pub unresolved: Vec<String>,
+}
+
+impl StagedReport {
+    pub fn is_complete(&self) -> bool {
+        self.missing.is_empty() && self.unresolved.is_empty() && self.extra.is_empty()
+    }
+}
+
+fn destination_name(origin: &InputSource) -> Option<String> {
+    let name = match origin {
+        InputSource::File(path) => path.file_name()?.to_str()?.to_owned(),
+        InputSource::Url(url) => url
+            .rsplit('/')
+            .next()
+            .filter(|segment| !segment.is_empty())?
+            .to_owned(),
+        InputSource::Generated => return None,
+    };
+    if name.contains('%')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(|c| c.is_control())
+        || name == "."
+        || name == ".."
+    {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn excluded(label: &str, kind: StagedKind, summary: &SpecSummary) -> bool {
+    let number = |prefix: &str| -> Option<u32> {
+        let rest = label.strip_prefix(prefix)?;
+        if rest.is_empty() {
+            Some(0)
+        } else {
+            rest.parse().ok()
+        }
+    };
+    match kind {
+        StagedKind::Source => {
+            number("Source").is_some_and(|number| summary.excluded_sources.contains(&number))
+        }
+        StagedKind::Patch => {
+            number("Patch").is_some_and(|number| summary.excluded_patches.contains(&number))
+        }
+        _ => false,
+    }
+}
+
+/// Build the staging plan. The declaration validation set runs
+/// first, so unsafe inputs fail here exactly as they fail
+/// declaration. Two inputs staging to the same destination are
+/// an error, never a silent overwrite.
+pub fn staging_plan(
+    config: &RpmConfig,
+    request: &BuildRequest,
+    summary: &SpecSummary,
+) -> Result<StagingPlan, BackendError> {
+    crate::validate_declaration(request, summary)?;
+    let layout = TopdirLayout::from_config(config);
+    let recipe_name = request
+        .recipe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            BackendError::InvalidRecipe(format!(
+                "recipe path has no UTF-8 file name: {}",
+                request.recipe.display()
+            ))
+        })?;
+    let mut entries = vec![StagedInput {
+        label: "recipe".into(),
+        kind: StagedKind::Recipe,
+        origin: InputSource::File(request.recipe.clone()),
+        destination: Some(layout.specs.join(recipe_name)),
+        include_in_srpm: true,
+    }];
+    for input in &summary.inputs {
+        let kind = kind_for_label(&input.label);
+        let origin = crate::input_source(&request.sources, &input.value)?;
+        let destination = destination_name(&origin).map(|name| layout.sources.join(name));
+        if let Some(destination) = &destination
+            && entries
+                .iter()
+                .any(|entry| entry.destination.as_ref() == Some(destination))
+        {
+            return Err(BackendError::InvalidRecipe(format!(
+                "staging destination collision: {}",
+                destination.display()
+            )));
+        }
+        entries.push(StagedInput {
+            label: input.label.clone(),
+            kind,
+            origin,
+            destination,
+            include_in_srpm: !excluded(&input.label, kind, summary),
+        });
+    }
+    Ok(StagingPlan { layout, entries })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::spec::parse_spec;
+
+    #[test]
+    fn staging_plan_destinations() {
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/demo-1.tar.gz\nPatch0: fix.patch\nNoPatch: 0\n",
+        )
+        .unwrap();
+        let request = BuildRequest {
+            recipe: "demo.spec".into(),
+            sources: "sources".into(),
+            arch: "x86_64".into(),
+            distro: "example".into(),
+        };
+        let plan = staging_plan(&RpmConfig::default(), &request, &summary).unwrap();
+        let destinations: Vec<Option<&Path>> = plan
+            .entries
+            .iter()
+            .map(|entry| entry.destination.as_deref())
+            .collect();
+        assert_eq!(
+            destinations,
+            [
+                Some(Path::new("topdir/SPECS/demo.spec")),
+                Some(Path::new("topdir/SOURCES/demo-1.tar.gz")),
+                Some(Path::new("topdir/SOURCES/fix.patch")),
+            ]
+        );
+        assert!(!plan.entries[2].include_in_srpm);
+        let present: Vec<PathBuf> = plan
+            .entries
+            .iter()
+            .filter_map(|entry| entry.destination.clone())
+            .collect();
+        assert!(plan.verify(&present).is_complete());
+    }
+}

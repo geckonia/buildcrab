@@ -1,0 +1,22 @@
+[package]
+name = "buildcrab-rpm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "RPM/spec recipe backend for the buildcrab build engine"
+
+[lints]
+workspace = true
+
+[dependencies]
+buildcrab-core = { version = "0.1.0", path = "../buildcrab-core" }
+rpm-spec = { version = "0.4.1", default-features = false, features = ["parser"] }
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "spec_parse"
+harness = false

@@ -1,3 +1,6 @@
+<img src="https://raw.githubusercontent.com/geckonia/buildcrab/main/docs/assets/logo.png"
+     align="right" width="130" alt="buildcrab logo">
+
 # buildcrab
 
 Rust build engine replacing obs-build: spin up a minimal container,

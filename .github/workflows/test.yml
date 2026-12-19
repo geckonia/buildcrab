@@ -20,6 +20,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/bump-version-stale-check-test.sh
+      - run: bash scripts/e2e-live-test.sh
       - uses: geckonia/shared-ci-actions/rust-checks@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           toolchain: stable

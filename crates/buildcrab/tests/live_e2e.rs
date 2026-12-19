@@ -1,13 +1,13 @@
-//! Opt-in live end-to-end harness: real recipes built by each
+//! Live end-to-end harness: real recipes built by each
 //! format's official builder, inside a podman container over a root
 //! prepared by `buildcrab-core`, with artifacts returned through
 //! `buildcrab_core::artifacts::collect`.
 //!
-//! The suite is not part of the default gate. Every test is
-//! `#[ignore]`d and additionally refuses to run unless
-//! `BUILDCRAB_E2E_LIVE=1` is set, so an accidental `--ignored` run
-//! fails loudly instead of reporting a green build that never ran.
-//! `scripts/e2e-live.sh` is the entry point; see `docs/e2e.md`.
+//! The suite runs in CI on every pull request (smoke tier) and on
+//! a schedule (full corpus); see `.github/workflows/e2e.yml` and
+//! `docs/e2e.md`. Tests are `#[ignore]`d only so the unit gate
+//! does not build containers; the CI jobs and
+//! `scripts/e2e-live.sh` run them explicitly with `--ignored`.
 //!
 //! Cases drive the real backends through the core registry:
 //! detection by recipe name, `declare` for the declared outputs, and
@@ -259,12 +259,12 @@ const APK_BACKEND_GAP: Case = Case {
     ..APK_HELLO
 };
 
-// flatpak-builder sandboxes modules with bubblewrap; nested inside
-// the runner's cap-dropped, no-new-privileges container bwrap
-// cannot mount proc (only a privileged container works). The
-// runner has no privileged/sandbox mode, so the flatpak cases pin
-// that failure shape instead of claiming a bundle was built. When
-// the engine grows the mode, these flip to artifact assertions.
+// flatpak-builder sandboxes modules with bubblewrap. Nested in
+// the runner container that works where the host permits nested
+// user namespaces (CI); on an SELinux-enforcing host bwrap cannot
+// mount proc and only a privileged container works, which the
+// runner has no mode for. The cases assert the real bundle; the
+// local SELinux venue failure is documented in docs/e2e.md.
 const FLATPAK_HELLO: Case = Case {
     backend: "flatpak",
     fixture: "flatpak/hello",
@@ -282,13 +282,14 @@ const FLATPAK_HELLO: Case = Case {
     artifact_names: &["org.buildcrab.E2eHello-1.2.3.flatpak"],
     metadata: None,
     metadata_expect: &[],
-    broken: true,
-    log_marker: "bwrap: Can't mount proc on /newroot/proc",
+    broken: false,
+    log_marker: "Exporting org.buildcrab.E2eHello to repo",
 };
 
 const FLATPAK_BROKEN: Case = Case {
     fixture: "flatpak/broken",
-    // The recipe command never runs: bwrap fails first, same gap.
+    broken: true,
+    log_marker: "buildcrab-e2e deliberate failure",
     ..FLATPAK_HELLO
 };
 
@@ -296,13 +297,8 @@ fn corpus_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e-corpus")
 }
 
-/// The live gate: explicit opt-in, never a silent skip.
-fn require_live() {
-    assert_eq!(
-        std::env::var("BUILDCRAB_E2E_LIVE").as_deref(),
-        Ok("1"),
-        "live e2e suite is opt-in: run scripts/e2e-live.sh (sets BUILDCRAB_E2E_LIVE=1)"
-    );
+/// The suite needs podman; absence is a failure, never a skip.
+fn require_podman() {
     let podman = Command::new("podman").arg("--version").output();
     assert!(
         matches!(podman, Ok(output) if output.status.success()),
@@ -541,14 +537,7 @@ fn argv_command(argv: &[&str]) -> BuildCommand {
 /// argv or trait shape, so the stand-in swaps for the engine
 /// pipeline and its verdict without rewriting the corpus.
 fn run_case(case: &Case) {
-    require_live();
-    if case.backend == "flatpak" && std::env::var("BUILDCRAB_E2E_FLATPAK").as_deref() != Ok("1") {
-        eprintln!(
-            "SKIPPED flatpak {}: runtime/SDK image is heavy; set BUILDCRAB_E2E_FLATPAK=1 to run",
-            case.fixture
-        );
-        return;
-    }
+    require_podman();
     let image = ensure_image(case);
     let case_root = CaseRoot::new(case);
     let metrics = Metrics::new();
@@ -600,6 +589,11 @@ fn run_case(case: &Case) {
 
     if case.backend == "rpm" {
         stage_rpm_topdir(&case_root.path, &request);
+    }
+    if case.backend == "flatpak" {
+        // Declared bundle directory; flatpak build-bundle does
+        // not create it.
+        fs::create_dir_all(staged_src.join("OTHER")).expect("create OTHER dir");
     }
     relabel_root(&case_root.path);
 
@@ -797,7 +791,7 @@ fn apk_backend_command_gap() {
 
 #[test]
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
-fn flatpak_hello_gap_bwrap() {
+fn flatpak_hello_builds() {
     run_case(&FLATPAK_HELLO);
 }
 

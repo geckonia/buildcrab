@@ -1,18 +1,30 @@
 # Live end-to-end harness
 
-Opt-in suite that builds real recipes with each format's official
+Suite that builds real recipes with each format's official
 builder inside a podman container, over a root prepared by
 `buildcrab-core`, and returns artifacts through artifact collection.
-It is not part of the default gate: the tests are `#[ignore]`d and
-refuse to run without `BUILDCRAB_E2E_LIVE=1`, so a green result
-always means a build actually ran.
+It runs in CI, in two tiers, neither optional:
+
+- **Smoke, every pull request and push to main** (`e2e-smoke`
+  job): the good case per backend, real package built and
+  metadata read back.
+- **Full corpus, scheduled daily and on demand** (`e2e-full`
+  job): every case, including broken recipes and gap pins.
+
+Tests are `#[ignore]`d only so the unit gate does not build
+containers; the CI jobs run them explicitly with `--ignored`.
 
 ## Run
 
 ```sh
-scripts/e2e-live.sh              # whole corpus, serial
-scripts/e2e-live.sh rpm_hello    # one case by name filter
+scripts/e2e-live.sh                   # whole corpus, serial
+scripts/e2e-live.sh rpm_hello_builds  # one case by exact name
 ```
+
+Named cases are validated against the ignored test list
+before anything runs: an unknown, partial or duplicated name
+fails closed, so a renamed test cannot silently drop a
+backend from the smoke gate.
 
 Requirements: podman on `PATH`; network access the first time each
 backend image is prepared. Builds themselves run with
@@ -72,13 +84,10 @@ supported (see `design.md`).
 | deb | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes` | Ubuntu 24.04 + `build-essential`, `dpkg-dev`, `debhelper` | `buildcrab-e2e-hello_1.2.3_all.deb`, metadata via `dpkg-deb --field` | `dh` build override exits 3 |
 | arch | `makepkg --noconfirm --log --holdver` | Arch Linux + `base-devel` | `buildcrab-e2e-hello-1.2.3-1-any.pkg.tar.zst`, metadata via `.PKGINFO` | `build()` exits 3 |
 | apk | `abuild` (see gaps) | Alpine + `alpine-sdk` | `buildcrab-e2e-hello-1.2.3-r0.apk`, metadata via `.PKGINFO` | `build()` exits 3 |
-| flatpak | `flatpak-builder` + `flatpak build-bundle` | Ubuntu 24.04 + `flatpak-builder`, Freedesktop 24.08 runtime/SDK | blocked, see gaps | blocked, see gaps |
+| flatpak | `flatpak-builder` + `flatpak build-bundle` | Ubuntu 24.04 + `flatpak-builder`, Freedesktop 24.08 runtime/SDK | `org.buildcrab.E2eHello-1.2.3.flatpak` under `OTHER/` | module build exits 3 |
 
-The flatpak case additionally needs the Freedesktop runtime/SDK in
-the image, so it is opt-in on top of the suite opt-in:
-`BUILDCRAB_E2E_FLATPAK=1 scripts/e2e-live.sh flatpak`. Without it
-the case reports itself skipped with the reason; it never reports a
-build that did not run.
+The flatpak image carries the Freedesktop runtime/SDK, so its
+first preparation downloads both.
 
 ## Gaps the corpus pins
 
@@ -101,12 +110,15 @@ engine turns the pin red and the workaround comes out.
   generates the ephemeral key (`abuild-keygen -a -n`) and points
   `APK` at a keys directory so `apk index` trusts it.
 - **flatpak bubblewrap.** `flatpak-builder` sandboxes modules with
-  bwrap; nested in the runner's cap-dropped, `no-new-privileges`
-  container bwrap cannot mount proc. Only a privileged container
-  works, and the runner has no privileged/sandbox mode. The
-  flatpak cases pin the bwrap failure shape; no bundle is claimed.
+  bwrap. Nested in the runner container that works where the host
+  permits nested user namespaces (CI builds the bundle); on an
+  SELinux-enforcing host bwrap cannot mount proc and only a
+  privileged container works, which the runner has no mode for, so
+  the flatpak cases fail locally on such a host at the bwrap step.
   The bundle step is also a second command the backend trait does
-  not carry, so the harness invokes `bundle_command` itself.
+  not carry, so the harness invokes `bundle_command` itself, and
+  `flatpak build-bundle` does not create the declared `OTHER/`
+  directory, so the harness stages it.
 - **flatpak JSON BuildVersion.** The backend accepts a
   `#!BuildVersion:` line in a JSON manifest; `flatpak-builder`
   rejects it as a parse error. The corpus manifest is YAML, where

@@ -1,8 +1,9 @@
 # Integration: geectl, buildcrab, and OBS
 
-Status: design. Typed contract types exist in
-`buildcrab-core::contract`; no engine invocation or recorded
-fixture is implemented, and no format is claimed. Scope is in
+Status: logical core implemented. Typed contract types, verdict
+and info output, and the engine orchestrator exist in
+`buildcrab-core`; caller surface adapters and recorded fixtures
+are not implemented, and no format is claimed. Scope is in
 [`design.md`](design.md). This document specifies the logical
 contract between the engine and its callers; field-level schema
 detail belongs to the contract types and their tests, not here.

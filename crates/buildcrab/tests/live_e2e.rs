@@ -1,5 +1,5 @@
-//! Opt-in live end-to-end harness: real recipes built by the official
-//! builder for each format, inside a podman container over a root
+//! Opt-in live end-to-end harness: real recipes built by each
+//! format's official builder, inside a podman container over a root
 //! prepared by `buildcrab-core`, with artifacts returned through
 //! `buildcrab_core::artifacts::collect`.
 //!
@@ -9,13 +9,12 @@
 //! fails loudly instead of reporting a green build that never ran.
 //! `scripts/e2e-live.sh` is the entry point; see `docs/e2e.md`.
 //!
-//! Stage 1 drives the core path that exists on main today
-//! (`prepare_root` + `run_container` + artifact collection) with the
-//! builder argv declared per corpus case. It does not exercise a
-//! backend's `declare`/`build_command`: no backend is merged yet, and
-//! the harness must not copy backend code to pretend otherwise. When a
-//! backend lands, its cases take the argv and declared outputs from
-//! the backend instead of the corpus table.
+//! Cases drive the real backends through the core registry:
+//! detection by recipe name, `declare` for the declared outputs, and
+//! `build_command` for the builder argv run inside the root. Where a
+//! backend command cannot run under the runner's isolation today,
+//! the case says so explicitly and pins the failure instead of
+//! silently substituting another command (see the apk cases).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -23,17 +22,22 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use buildcrab::backends::{ApkBackend, ArchBackend, DebBackend};
 use buildcrab_core::Stage;
 use buildcrab_core::artifacts::{self, ArtifactSpec};
-use buildcrab_core::backend::BuildCommand;
+use buildcrab_core::backend::{
+    BackendError, BuildCommand, BuildRequest, InputSource, RecipeBackend, Registry,
+};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{
     BuildUser, ContainerEngine, ContainerSpec, Invocation, PosixPath, ProcessError,
     ProcessExecutor, ProcessOutcome, RootSpec, RunAs, prepare_root, run_container,
 };
+use buildcrab_flatpak::{FlatpakBackend, ManifestFormat, bundle_command, parse_manifest};
+use buildcrab_rpm::{RpmBackend, RpmConfig};
 
-/// One corpus case: a recipe fixture, the official builder argv run
-/// inside the prepared root, and the declared result.
+/// One corpus case: a recipe fixture plus the declared result the
+/// backend build must produce.
 #[derive(Clone, Copy)]
 struct Case {
     /// Backend id the case belongs to (`rpm`, `deb`, ...).
@@ -43,52 +47,66 @@ struct Case {
     /// Derived image tag; built from the backend's `Containerfile`
     /// when absent. `BUILDCRAB_E2E_IMAGE_<BACKEND>` overrides it.
     image: &'static str,
-    /// Builder argv, run in order inside the root; the first failing
-    /// step stops the case. Paths are inside the container: the
-    /// prepared root is bind-mounted at `/buildroot`, sources are
-    /// staged at `/buildroot/home/abuild/src`, and builders write to
-    /// `/buildroot/home/abuild/out` unless the format's tool owns its
-    /// output location.
-    steps: &'static [&'static [&'static str]],
+    /// Recipe path relative to the staged source tree, as the
+    /// backend request carries it.
+    recipe: &'static str,
+    /// Target architecture and distro identifiers for the request.
+    arch: &'static str,
+    distro: &'static str,
+    /// Preparation argv run inside the root before the backend
+    /// command (engine-side staging a backend declares it needs,
+    /// e.g. the apk ephemeral signing key).
+    prep_steps: &'static [&'static [&'static str]],
+    /// Builder argv override. `None` runs the backend's
+    /// `build_command`. An override is only for a backend command
+    /// that cannot run under the runner today; the gap is pinned by
+    /// its own case and documented in `docs/e2e.md`.
+    command_override: Option<&'static [&'static [&'static str]]>,
     /// Extra environment for the builder steps.
     env: &'static [(&'static str, &'static str)],
-    /// Declared artifact glob, relative to the prepared root.
-    artifact_glob: &'static str,
-    /// Exact artifact file name the declaration promises.
-    artifact_name: &'static str,
+    /// Declared output name from `declare`, or `None` when the
+    /// backend's declaration is unsupported (apk: `APKBUILD` has no
+    /// static declaration form).
+    declared_output: Option<&'static str>,
+    /// Artifact specs (kind, glob relative to the prepared root)
+    /// collected after the build.
+    artifact_specs: &'static [(&'static str, &'static str)],
+    /// Exact artifact file names the build must return, sorted.
+    artifact_names: &'static [&'static str],
     /// Optional metadata query run inside the container against the
-    /// collected artifact; `{artifact}` is replaced with the
+    /// first collected artifact; `{artifact}` is replaced with the
     /// artifact's path inside the container. The log must then
     /// contain every string in `metadata_expect`.
     metadata: Option<&'static [&'static str]>,
     metadata_expect: &'static [&'static str],
-    /// `true` when the recipe is deliberately broken: the builder
+    /// `true` when the recipe is broken: the builder
     /// must fail, the log must carry `log_marker`, and artifact
     /// collection must fail closed with no match.
     broken: bool,
     log_marker: &'static str,
 }
 
+const HOME_ENV: &[(&str, &str)] = &[("HOME", "/buildroot/home/abuild")];
+
 const RPM_HELLO: Case = Case {
     backend: "rpm",
     fixture: "rpm/hello",
     image: "localhost/buildcrab-e2e-rpm:latest",
-    steps: &[&[
-        "rpmbuild",
-        "-bb",
-        "--define",
-        "_topdir /buildroot/home/abuild/rpmbuild",
-        "--define",
-        "_sourcedir /buildroot/home/abuild/src",
-        "--define",
-        "_rpmdir /buildroot/home/abuild/out",
-        "--define",
-        "_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm",
-        "/buildroot/home/abuild/src/buildcrab-e2e-hello.spec",
-    ]],
-    env: &[],
-    artifact_glob: "home/abuild/out/*.rpm",
-    artifact_name: "buildcrab-e2e-hello-1.2.3-1.noarch.rpm",
+    recipe: "buildcrab-e2e-hello.spec",
+    arch: "x86_64",
+    distro: "opensuse-tumbleweed",
+    prep_steps: &[],
+    command_override: None,
+    env: HOME_ENV,
+    declared_output: Some("buildcrab-e2e-hello"),
+    artifact_specs: &[
+        ("rpm", "home/abuild/out/RPMS/**/*.rpm"),
+        ("srpm", "home/abuild/out/SRPMS/*.src.rpm"),
+    ],
+    artifact_names: &[
+        "buildcrab-e2e-hello-1.2.3-1.noarch.rpm",
+        "buildcrab-e2e-hello-1.2.3-1.src.rpm",
+    ],
     metadata: Some(&[
         "rpm",
         "-qp",
@@ -98,34 +116,32 @@ const RPM_HELLO: Case = Case {
     ]),
     metadata_expect: &["buildcrab-e2e-hello 1.2.3-1 noarch"],
     broken: false,
-    log_marker: "Wrote: /buildroot/home/abuild/out/buildcrab-e2e-hello-1.2.3-1.noarch.rpm",
+    log_marker: "buildcrab-e2e-hello-1.2.3-1.noarch.rpm",
 };
 
 const RPM_BROKEN: Case = Case {
-    backend: "rpm",
     fixture: "rpm/broken",
-    image: "localhost/buildcrab-e2e-rpm:latest",
-    steps: RPM_HELLO.steps,
-    env: &[],
-    artifact_glob: "home/abuild/out/*.rpm",
-    artifact_name: "buildcrab-e2e-hello-1.2.3-1.noarch.rpm",
     metadata: None,
     metadata_expect: &[],
     broken: true,
     log_marker: "buildcrab-e2e deliberate failure",
+    ..RPM_HELLO
 };
-
-const DEB_STEPS: &[&[&str]] = &[&["dpkg-buildpackage", "-b", "-us", "-uc"]];
 
 const DEB_HELLO: Case = Case {
     backend: "deb",
     fixture: "deb/hello",
     image: "localhost/buildcrab-e2e-deb:latest",
-    steps: DEB_STEPS,
-    env: &[("HOME", "/buildroot/home/abuild")],
+    recipe: "debian/control",
+    arch: "amd64",
+    distro: "ubuntu-24.04",
+    prep_steps: &[],
+    command_override: None,
+    env: HOME_ENV,
+    declared_output: Some("buildcrab-e2e-hello"),
     // dpkg-buildpackage writes beside the source tree, not into out/.
-    artifact_glob: "home/abuild/*.deb",
-    artifact_name: "buildcrab-e2e-hello_1.2.3_all.deb",
+    artifact_specs: &[("deb", "home/abuild/*.deb")],
+    artifact_names: &["buildcrab-e2e-hello_1.2.3_all.deb"],
     metadata: Some(&[
         "dpkg-deb",
         "--field",
@@ -152,19 +168,22 @@ const DEB_BROKEN: Case = Case {
     ..DEB_HELLO
 };
 
-const ARCH_STEPS: &[&[&str]] = &[&["makepkg", "--noconfirm"]];
-
 const ARCH_HELLO: Case = Case {
     backend: "arch",
     fixture: "arch/hello",
     image: "localhost/buildcrab-e2e-arch:latest",
-    steps: ARCH_STEPS,
+    recipe: "PKGBUILD",
+    arch: "x86_64",
+    distro: "archlinux",
+    prep_steps: &[],
+    command_override: None,
     env: &[
         ("HOME", "/buildroot/home/abuild"),
         ("PKGDEST", "/buildroot/home/abuild/out"),
     ],
-    artifact_glob: "home/abuild/out/*.pkg.tar.zst",
-    artifact_name: "buildcrab-e2e-hello-1.2.3-1-any.pkg.tar.zst",
+    declared_output: Some("buildcrab-e2e-hello"),
+    artifact_specs: &[("pkg.tar.zst", "home/abuild/out/*.pkg.tar.zst")],
+    artifact_names: &["buildcrab-e2e-hello-1.2.3-1-any.pkg.tar.zst"],
     metadata: Some(&["bsdtar", "-xOf", "{artifact}", ".PKGINFO"]),
     metadata_expect: &["pkgname = buildcrab-e2e-hello", "pkgver = 1.2.3-1"],
     broken: false,
@@ -180,13 +199,24 @@ const ARCH_BROKEN: Case = Case {
     ..ARCH_HELLO
 };
 
-const APK_STEPS: &[&[&str]] = &[&["abuild-keygen", "-a", "-n"], &["abuild"]];
+const APK_PREP: &[&[&str]] = &[&["abuild-keygen", "-a", "-n"]];
+// The backend command is `abuild -r`: dependency installation goes
+// through the setuid `abuild-apk` helper, which the runner's
+// `no-new-privileges` and missing supplementary groups block today
+// (pinned by `apk_backend_command_gap`). The corpus cases run plain
+// `abuild` with build deps preinstalled in the image instead, and
+// say so rather than claiming the backend argv ran.
+const APK_OVERRIDE: &[&[&str]] = &[&["abuild"]];
 
 const APK_HELLO: Case = Case {
     backend: "apk",
     fixture: "apk/hello",
     image: "localhost/buildcrab-e2e-apk:latest",
-    steps: APK_STEPS,
+    recipe: "APKBUILD",
+    arch: "x86_64",
+    distro: "alpine-3.22",
+    prep_steps: APK_PREP,
+    command_override: Some(APK_OVERRIDE),
     env: &[
         ("HOME", "/buildroot/home/abuild"),
         ("REPODEST", "/buildroot/home/abuild/out"),
@@ -197,9 +227,10 @@ const APK_HELLO: Case = Case {
             "apk --keys-dir /buildroot/home/abuild/.config/abuild",
         ),
     ],
+    declared_output: None,
     // abuild writes $REPODEST/<repo>/<arch>/*.apk.
-    artifact_glob: "home/abuild/out/**/*.apk",
-    artifact_name: "buildcrab-e2e-hello-1.2.3-r0.apk",
+    artifact_specs: &[("apk", "home/abuild/out/**/*.apk")],
+    artifact_names: &["buildcrab-e2e-hello-1.2.3-r0.apk"],
     metadata: Some(&["tar", "-xzOf", "{artifact}", ".PKGINFO"]),
     metadata_expect: &["pkgname = buildcrab-e2e-hello", "pkgver = 1.2.3-r0"],
     broken: false,
@@ -215,42 +246,49 @@ const APK_BROKEN: Case = Case {
     ..APK_HELLO
 };
 
-const FLATPAK_STEPS: &[&[&str]] = &[
-    &[
-        "flatpak-builder",
-        "--disable-rofiles-fuse",
-        "--repo=/buildroot/home/abuild/out/repo",
-        "/buildroot/home/abuild/out/build-dir",
-        "/buildroot/home/abuild/src/org.buildcrab.E2eHello.json",
-    ],
-    &[
-        "flatpak",
-        "build-bundle",
-        "/buildroot/home/abuild/out/repo",
-        "/buildroot/home/abuild/out/org.buildcrab.E2eHello.flatpak",
-        "org.buildcrab.E2eHello",
-        "master",
-    ],
-];
+/// The apk backend command itself, which fails under the
+/// runner today: `abuild -r` needs the setuid `abuild-apk` helper
+/// and `abuild` group membership. When the engine grows either,
+/// this case goes red and the override above comes out.
+const APK_BACKEND_GAP: Case = Case {
+    command_override: None,
+    metadata: None,
+    metadata_expect: &[],
+    broken: true,
+    log_marker: "abuild-apk",
+    ..APK_HELLO
+};
 
+// flatpak-builder sandboxes modules with bubblewrap; nested inside
+// the runner's cap-dropped, no-new-privileges container bwrap
+// cannot mount proc (only a privileged container works). The
+// runner has no privileged/sandbox mode, so the flatpak cases pin
+// that failure shape instead of claiming a bundle was built. When
+// the engine grows the mode, these flip to artifact assertions.
 const FLATPAK_HELLO: Case = Case {
     backend: "flatpak",
     fixture: "flatpak/hello",
     image: "localhost/buildcrab-e2e-flatpak:latest",
-    steps: FLATPAK_STEPS,
-    env: &[("HOME", "/buildroot/home/abuild")],
-    artifact_glob: "home/abuild/out/*.flatpak",
-    artifact_name: "org.buildcrab.E2eHello.flatpak",
+    recipe: "flatpak.yaml",
+    arch: "x86_64",
+    distro: "freedesktop-24.08",
+    prep_steps: &[],
+    command_override: None,
+    env: HOME_ENV,
+    declared_output: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
+    // The backend declares the bundle under OTHER/ relative to the
+    // source tree it runs in.
+    artifact_specs: &[("flatpak-bundle", "home/abuild/src/OTHER/*.flatpak")],
+    artifact_names: &["org.buildcrab.E2eHello-1.2.3.flatpak"],
     metadata: None,
     metadata_expect: &[],
-    broken: false,
-    log_marker: "org.buildcrab.E2eHello",
+    broken: true,
+    log_marker: "bwrap: Can't mount proc on /newroot/proc",
 };
 
 const FLATPAK_BROKEN: Case = Case {
     fixture: "flatpak/broken",
-    broken: true,
-    log_marker: "buildcrab-e2e deliberate failure",
+    // The recipe command never runs: bwrap fails first, same gap.
     ..FLATPAK_HELLO
 };
 
@@ -403,19 +441,78 @@ fn relabel_root(root: &Path) {
     );
 }
 
+/// Every backend registered, as the engine would. The rpm backend
+/// carries the engine topdir inside the prepared root.
+fn registry() -> Registry {
+    let mut registry = Registry::new();
+    let rpm_config = RpmConfig::new("/buildroot/home/abuild/out").expect("rpm config");
+    for backend in [
+        Box::new(RpmBackend::with_config(rpm_config)) as Box<dyn RecipeBackend>,
+        Box::new(DebBackend::new()),
+        Box::new(ArchBackend::new()),
+        Box::new(ApkBackend::new()),
+        Box::new(FlatpakBackend::default()),
+    ] {
+        registry.register(backend).expect("register backend");
+    }
+    registry
+}
+
+/// Stage the rpm topdir from the backend's staging plan: layout
+/// directories plus each declared input at its destination. Plan
+/// paths are inside the container (`/buildroot/...`); the host root
+/// is the same tree without the mount point.
+fn stage_rpm_topdir(case_root: &Path, request: &BuildRequest) {
+    let config = RpmConfig::new("/buildroot/home/abuild/out").expect("rpm config");
+    let backend = RpmBackend::with_config(config);
+    let summary = buildcrab_rpm::parse_spec(
+        &fs::read_to_string(request.sources.join(&request.recipe)).expect("read spec"),
+    )
+    .expect("parse spec");
+    let plan = backend
+        .staging_plan(request, &summary)
+        .expect("staging plan");
+    assert!(
+        plan.unresolved().is_empty(),
+        "corpus spec inputs must stage resolved: {:?}",
+        plan.unresolved()
+    );
+    let host = |container_path: &Path| {
+        case_root.join(
+            container_path
+                .strip_prefix("/buildroot")
+                .expect("plan path inside the root"),
+        )
+    };
+    for dir in plan.layout.directories() {
+        fs::create_dir_all(host(&dir)).expect("create topdir layout dir");
+    }
+    for entry in &plan.entries {
+        let destination = host(entry.destination.as_ref().expect("resolved destination"));
+        if let InputSource::File(origin) = &entry.origin {
+            // Recipe origin is source-tree-relative; other inputs
+            // carry the joined host path.
+            let origin = if origin.is_absolute() {
+                origin.clone()
+            } else {
+                request.sources.join(origin)
+            };
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent).expect("create staging dir");
+            }
+            fs::copy(&origin, &destination).expect("stage input");
+        }
+    }
+}
+
 fn run_step(
     image: &str,
     root: &RootSpec,
-    argv: &[&str],
+    command: BuildCommand,
     env: &[(&str, &str)],
     executor: &mut LogExecutor,
     metrics: &std::sync::Arc<Metrics>,
 ) -> ProcessOutcome {
-    let command = BuildCommand::new(
-        argv[0],
-        argv[1..].iter().map(|arg| (*arg).to_owned()).collect(),
-    )
-    .expect("builder argv names a program");
     let env: BTreeMap<String, String> = env
         .iter()
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
@@ -428,6 +525,21 @@ fn run_step(
     run_container(&spec, Stage::Build, executor, metrics).expect("run container")
 }
 
+fn argv_command(argv: &[&str]) -> BuildCommand {
+    BuildCommand::new(
+        argv[0],
+        argv[1..].iter().map(|arg| (*arg).to_owned()).collect(),
+    )
+    .expect("argv names a program")
+}
+
+/// Drive one case and assert its outcome. The driving half is a
+/// temporary orchestrator stand-in: there is no engine pipeline or
+/// verdict type yet, so this wires detect/declare/stage/build/
+/// collect itself. Assertions target outcomes only (exit, log
+/// marker, collected artifact names, artifact metadata), never
+/// argv or trait shape, so the stand-in swaps for the engine
+/// pipeline and its verdict without rewriting the corpus.
 fn run_case(case: &Case) {
     require_live();
     if case.backend == "flatpak" && std::env::var("BUILDCRAB_E2E_FLATPAK").as_deref() != Ok("1") {
@@ -445,14 +557,82 @@ fn run_case(case: &Case) {
     prepare_root(&root, &metrics).expect("prepare root");
 
     let home = case_root.path.join("home/abuild");
-    copy_fixture(&corpus_dir().join(case.fixture), &home.join("src"));
+    let staged_src = home.join("src");
+    copy_fixture(&corpus_dir().join(case.fixture), &staged_src);
     fs::create_dir_all(home.join("out")).expect("create out dir");
+
+    let request = BuildRequest {
+        recipe: PathBuf::from(case.recipe),
+        sources: staged_src.clone(),
+        arch: case.arch.to_owned(),
+        distro: case.distro.to_owned(),
+    };
+    let registry = registry();
+    let detected = registry
+        .detect(case.recipe)
+        .expect("detect recipe")
+        .expect("a backend claims the recipe");
+    assert_eq!(detected.id(), case.backend, "registry detection");
+    let backend = registry.get(case.backend).expect("backend registered");
+
+    match (backend.declare(&request), case.declared_output) {
+        (Ok(declaration), Some(expected)) => {
+            assert!(
+                declaration
+                    .outputs
+                    .iter()
+                    .any(|output| output.name == expected),
+                "declared outputs {:?} must contain {expected:?}",
+                declaration.outputs
+            );
+            eprintln!("declared: {declaration:?}");
+        }
+        (Err(BackendError::Unsupported(reason)), None) => {
+            eprintln!("declaration unsupported as expected: {reason}");
+        }
+        (result, expected) => {
+            panic!(
+                "declare for {}: got {result:?}, expected output {expected:?}",
+                case.backend
+            )
+        }
+    }
+
+    if case.backend == "rpm" {
+        stage_rpm_topdir(&case_root.path, &request);
+    }
     relabel_root(&case_root.path);
+
+    let mut commands: Vec<BuildCommand> = case
+        .prep_steps
+        .iter()
+        .map(|argv| argv_command(argv))
+        .collect();
+    match case.command_override {
+        Some(steps) => commands.extend(steps.iter().map(|argv| argv_command(argv))),
+        None => {
+            commands.push(
+                backend
+                    .build_command(&request)
+                    .expect("backend build command"),
+            );
+            if case.backend == "flatpak" {
+                // The trait carries one command; the bundle step is
+                // the caller's second invocation.
+                let content =
+                    fs::read_to_string(staged_src.join(case.recipe)).expect("read manifest");
+                let manifest =
+                    parse_manifest(ManifestFormat::Yaml, &content).expect("parse manifest");
+                commands.push(bundle_command(&manifest, case.arch, None).expect("bundle command"));
+            }
+        }
+    }
 
     let mut executor = LogExecutor { log: String::new() };
     let mut outcome = ProcessOutcome::exited(0);
-    for step in case.steps {
-        outcome = run_step(&image, &root, step, case.env, &mut executor, &metrics);
+    for command in commands {
+        eprintln!("run: {} {:?}", command.program(), command.args());
+        outcome = run_step(&image, &root, command, case.env, &mut executor, &metrics);
         if !outcome.success() {
             break;
         }
@@ -474,7 +654,11 @@ fn run_case(case: &Case) {
         executor.log
     );
 
-    let specs = [ArtifactSpec::new(case.backend, case.artifact_glob).expect("artifact spec")];
+    let specs: Vec<ArtifactSpec> = case
+        .artifact_specs
+        .iter()
+        .map(|(kind, glob)| ArtifactSpec::new(*kind, *glob).expect("artifact spec"))
+        .collect();
     let collected = artifacts::collect(&case_root.path, case.backend, &specs, &metrics);
 
     if case.broken {
@@ -499,7 +683,7 @@ fn run_case(case: &Case) {
         executor.log
     );
     let manifest = collected.expect("collect artifacts");
-    let names: Vec<&str> = manifest
+    let mut names: Vec<&str> = manifest
         .artifacts
         .iter()
         .map(|artifact| {
@@ -510,12 +694,15 @@ fn run_case(case: &Case) {
                 .expect("artifact path has a file name")
         })
         .collect();
+    names.sort_unstable();
     assert_eq!(
-        names,
-        [case.artifact_name],
+        names, case.artifact_names,
         "collected artifacts must match the declaration"
     );
-    assert!(manifest.artifacts[0].size > 0, "artifact must not be empty");
+    assert!(
+        manifest.artifacts.iter().all(|artifact| artifact.size > 0),
+        "artifacts must not be empty"
+    );
     eprintln!("manifest: {}", manifest.to_json());
 
     if let Some(metadata) = case.metadata {
@@ -531,7 +718,14 @@ fn run_case(case: &Case) {
             })
             .collect();
         let mut query = LogExecutor { log: String::new() };
-        let outcome = run_step(&image, &root, &argv, &[], &mut query, &metrics);
+        let outcome = run_step(
+            &image,
+            &root,
+            argv_command(&argv),
+            &[],
+            &mut query,
+            &metrics,
+        );
         assert!(
             outcome.success(),
             "metadata query must succeed:\n{}",
@@ -597,7 +791,13 @@ fn apk_broken_fails_closed() {
 
 #[test]
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
-fn flatpak_hello_builds() {
+fn apk_backend_command_gap() {
+    run_case(&APK_BACKEND_GAP);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn flatpak_hello_gap_bwrap() {
     run_case(&FLATPAK_HELLO);
 }
 

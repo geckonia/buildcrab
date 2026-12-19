@@ -233,6 +233,8 @@ dependencies = [
  "alpm-srcinfo",
  "alpm-types",
  "buildcrab-core",
+ "buildcrab-flatpak",
+ "buildcrab-rpm",
  "clap",
  "clap_complete",
  "clap_mangen",

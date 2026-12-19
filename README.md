@@ -18,12 +18,14 @@ run the same engine under podman/docker via geectl.
 Recipe formats are pluggable backends behind a core trait/registry
 (no rpm assumptions in core): rpm/spec, flatpak, kiwi, docker/podman,
 preinstallimage, and productcompose first for OBS, with deb, Arch
-(PKGBUILD), and apk as first-class backend slots from the start. A format/distro is
+(PKGBUILD), and apk as first-class backend slots. A format/distro is
 supported only when its dual-run corpus is clean; unsupported fails
 loudly, never silently.
 
 Full scope — what is to be implemented and what is left behind as crust:
 [`docs/design.md`](docs/design.md).
+Integration with geectl and OBS:
+[`docs/integration.md`](docs/integration.md).
 
 Status: structure only. No format is claimed yet.
 

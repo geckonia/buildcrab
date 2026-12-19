@@ -1,0 +1,194 @@
+# Integration: geectl, buildcrab, and OBS
+
+Status: design. Typed contract types exist in
+`buildcrab-core::contract`; no engine invocation or recorded
+fixture is implemented, and no format is claimed. Scope is in
+[`design.md`](design.md). This document specifies the logical
+contract between the engine and its callers; field-level schema
+detail belongs to the contract types and their tests, not here.
+
+## Surfaces and ownership
+
+One engine, two caller surfaces:
+
+- **geectl** (local): the engine is geectl re-executed inside its
+  own container. The surface is a versioned JSON request/verdict
+  contract, specified below.
+- **bs_worker** (OBS): the standalone buildcrab binary. The
+  surface stays byte-compatible with the obs-build worker
+  contract — argv, root layout, log shape, `_statistics`, exit
+  semantics — and is not versioned by the scheme below.
+
+Both surfaces drive the same engine and report the same stage
+vocabulary: `init`, `install`, `scriptlet`, `build`, `artifacts`.
+A change to one surface must not silently change the other;
+shared types carry the stage and verdict definitions.
+
+Ownership follows the layer:
+
+| Layer | Owner |
+|---|---|
+| Engine core, backends, distro-config parsing | buildcrab |
+| Caller contract (request, verdict, exit semantics) | buildcrab |
+| OBS access, buildinfo/buildconfig fetch, dependency resolution and download | geectl locally, OBS on workers |
+| Container shape, local OBS provisioning, end-to-end local build | geectl |
+| Scheduler, dispatch, signing, publishing | OBS |
+
+geectl is the integration harness: its end-to-end local-build
+job provisions a local OBS instance, resolves dependencies from
+buildinfo, drives the container shape under test, and asserts
+the returned artifacts. That job is the only end-to-end proof of
+OBS + container + engine together; buildcrab does not copy the
+harness. freshcrab is not a direct engine caller — it consumes
+the verdict JSON geectl surfaces, so there is no third contract.
+
+## Data flow
+
+1. The caller reads the engine **info** output: engine version,
+   supported contract range, and per backend its capabilities
+   and claimed entries (format, distro, release, arches proven
+   by the dual-run corpus). Discovery never claims support: a
+   declared but unclaimed backend or entry is refused as a
+   build target.
+2. The caller resolves and downloads dependencies, materializes
+   declared URL inputs to files, and writes the **request**.
+3. The engine validates the request at the `init` stage, prepares
+   the root, installs dependencies, runs scriptlets and the
+   build tool with networking disabled, and collects artifacts.
+4. The engine writes the **verdict** and exits zero only on a
+   success verdict. The caller asserts on verdict fields and
+   artifacts, never on scraped log text; the log is human
+   diagnostics.
+
+Request and verdict are JSON files; argv carries their paths,
+never inline payloads.
+
+## Interfaces
+
+A request names: contract version; backend selection (explicit
+id, or detection with ambiguity surfaced for explicit selection,
+never resolved by registration order); required capabilities by
+name; recipe and source tree; distro config and target arch;
+materialized inputs (each declared URL with the file the caller
+fetched for it); the resolved dependency set with caller-side
+locations; resource limits and jobs; artifact and log locations.
+
+A verdict names: contract version used, supported range, engine
+version, backend id when one was selected; outcome (`success`
+or `failure`, authoritative for whether the build succeeded);
+the stage that failed, or the final stage on success; error
+kind on failure; structured diagnostic detail naming what a
+refusal names; the artifact manifest (relative paths, kind,
+size, sha256, completeness flag — on failure the partial set,
+marked incomplete); stage timings and counters; log location.
+
+## Invariants
+
+- **Fail closed.** Unsupported format, distro, arch, or
+  capability, an unknown distro-config directive, and a config
+  requiring an undeclared capability are refused at `init`,
+  naming the unsupported thing. Nothing unsupported is silently
+  ignored or approximated.
+- **Claimed means proven.** A backend entry is claimed only
+  when its dual-run corpus against obs-build is clean. Distro
+  support is data-driven — config data plus declared backend
+  capabilities, never code branches keyed by distro or release
+  name.
+- **The engine never fetches.** Dependency solving, download,
+  and URL materialization are caller-side, before the
+  network-disabled build. A backend never fetches from inside
+  the root.
+- **Outcome decides.** Only the exact outcome `success` is a
+  success. Unknown verdict fields are ignored; an unknown stage
+  or error kind is preserved verbatim, never mapped to a
+  default or to success.
+
+## Error and auth boundaries
+
+Error kinds distinguish engine failure, unsupported, contract
+mismatch, invalid request, recipe-tool failure, and caller
+outcome (cancellation, resource-limit kill). A recipe failure is
+never reported as an engine failure or the reverse, and the
+engine claims no stage verdict for a build the caller stopped.
+
+Exit status and verdict must agree. A missing, unparsable, or
+schema-invalid verdict or info output is an engine failure:
+the caller asserts no artifacts and surfaces a failure verdict
+built from the request and its own observation, trusting no
+field from the invalid output.
+
+A declared URL is validated at `init` and refused when
+malformed — including a stray `%` that does not start a full
+hex triplet, which some URL parsers accept and preserve. The
+contract claims no canonical form and no equivalence between
+different spellings of a URL: a declared URL is identified by
+its exact string, paired with the file the caller fetched for
+it, and is never decoded or rewritten by the engine.
+
+Credentials never enter the contract. No OBS credential is in
+the request, signing keys never enter the build environment,
+and fetching credentials stay caller-side. A credential-bearing
+declared URL is refused at `init`; diagnostics never name a
+declared URL by value, and such a request is never recorded in
+a fixture or uploaded as a run artifact.
+
+## Versioning
+
+The contract version is a positive integer, independent of the
+crate version. The pre-negotiation surface is invariant across
+versions — the `contract_version` field and the argv positions
+carrying request, verdict, and info paths never change — so any
+engine can read the requested version and refuse cleanly.
+
+- The request schema is exact per version: adding, removing, or
+  renaming a field, changing its meaning or constraints, or
+  changing a closed enum a caller may send is a new version.
+  Backend ids, capability names, arch names, and artifact kinds
+  are discovery vocabulary from the info output, not closed
+  enums; adding one does not bump the version, and sending an
+  undeclared one is rejected at `init`.
+- Verdict and info output are additive within a version: new
+  optional fields, stages, and error kinds do not bump it. The
+  engine is strict about what it is asked to build; the caller
+  is tolerant about diagnostics it does not yet understand.
+- The caller selects the highest version both sides support.
+  No common version is an `init`-stage contract mismatch,
+  before root preparation: no partial build, no silent fallback
+  to obs-build (fallback is an explicit caller flag). The
+  mismatch verdict carries only the stable fields every version
+  shares, so a caller that cannot speak the engine's version
+  can still parse the refusal. A malformed request gets the
+  same stable shape with error kind invalid request.
+- A contract change lands in buildcrab with its recorded
+  fixtures updated in the same change; geectl consumes it only
+  through a pin bump whose end-to-end job passes.
+
+## Proof
+
+Each layer is proved where it lives; no layer copies another
+layer's harness.
+
+- **buildcrab**: unit tests; the config corpus (every shipped
+  distro config round-trips through the typed parser — corpus
+  round-trip never licenses ignoring a directive at build
+  time); the dual-run corpus per claimed entry (obs-build as
+  test-only comparator, recorded buildinfo, no OBS
+  provisioning); contract tests replaying recorded geectl
+  requests against the standalone binary.
+- **Recorded requests** are recorded from geectl, not
+  hand-written: request, referenced inputs, expected normalized
+  verdict and manifest, replayable offline. A fixture is
+  regenerated, never edited by hand to pass; a recording
+  containing a credential is rejected, not scrubbed. Coverage:
+  a success case per claimed entry and a case per failure
+  stage, including a deliberate contract-mismatch recording.
+  The contract CI job lands with the first fixture and fails
+  on missing fixtures or incomplete coverage — a job with no
+  fixtures would pass vacuously.
+- **geectl pin**: CI checks out buildcrab at a full commit SHA
+  (never a branch or floating tag) and builds against it; the
+  shipped registry dependency declares the exact version
+  containing that commit, and pin and declaration move together
+  in one change gated by the end-to-end job. A red bump leaves
+  the pin at the last green SHA; the pin is never moved past a
+  red run by weakening an assertion.

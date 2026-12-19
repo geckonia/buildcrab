@@ -322,14 +322,25 @@ fn ensure_image(case: &Case) -> String {
         return case.image.to_owned();
     }
     let context = corpus_dir().join(case.backend);
-    let status = Command::new("podman")
-        .args(["build", "-t", case.image, "-f"])
-        .arg(context.join("Containerfile"))
-        .arg(&context)
-        .status()
-        .expect("run podman build");
+    // Image preparation fetches from distribution mirrors; one
+    // retry absorbs a transient mirror failure. A second failure
+    // is the result.
+    let mut status = None;
+    for _ in 0..2 {
+        let attempt = Command::new("podman")
+            .args(["build", "-t", case.image, "-f"])
+            .arg(context.join("Containerfile"))
+            .arg(&context)
+            .status()
+            .expect("run podman build");
+        let success = attempt.success();
+        status = Some(attempt);
+        if success {
+            break;
+        }
+    }
     assert!(
-        status.success(),
+        status.expect("at least one build attempt").success(),
         "building {} from {} failed",
         case.image,
         context.display()

@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/check-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/check-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         id: version
         with:
           inherit-members: |
@@ -83,13 +83,13 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           merge-multiple: true
-      - uses: geckonia/shared-ci-actions/sign-artifacts@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/sign-artifacts@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         with:
           private-key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
           fingerprint: ${{ secrets.GPG_SIGNING_FINGERPRINT }}
           files: buildcrab-*.tar.gz
-      - uses: geckonia/shared-ci-actions/attest-provenance@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/attest-provenance@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         with:
           subject-path: buildcrab-*.tar.gz
       # Draft release: a visible release must not announce a version
@@ -115,7 +115,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - uses: geckonia/shared-ci-actions/crates-publish@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/crates-publish@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         with:
           crates: |
             buildcrab-core
@@ -152,7 +152,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - uses: geckonia/shared-ci-actions/post-release-bump@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/post-release-bump@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         with:
           token: ${{ secrets.LOCKFILE_REFRESH_TOKEN }}
           released: ${{ needs.check-version.outputs.version }}

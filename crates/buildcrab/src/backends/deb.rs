@@ -16,7 +16,9 @@ use buildcrab_core::backend::{
 };
 use deb822_lossless::{Deb822, Paragraph};
 
-use super::{check_unique, read_recipe, validate_bare_filename, validate_request};
+use super::{
+    check_unique, read_recipe, validate_bare_filename, validate_recipe_name, validate_request,
+};
 
 /// The Debian backend.
 #[derive(Debug, Default)]
@@ -69,11 +71,6 @@ fn dependencies(field: &str) -> Result<Vec<Dependency>, BackendError> {
         if !valid_package_name(name) {
             return Err(BackendError::InvalidRecipe(format!(
                 "build dependency entry {entry:?} has invalid package name {name:?}"
-            )));
-        }
-        if name.is_empty() {
-            return Err(BackendError::InvalidRecipe(format!(
-                "build dependency entry {entry:?} has no package name"
             )));
         }
         let dep = Dependency {
@@ -176,6 +173,7 @@ impl RecipeBackend for DebBackend {
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         validate_request(request)?;
+        validate_recipe_name(request, "debian/control")?;
         let control = parse(&read_recipe(request)?, "debian/control")?;
         let mut source_name = None;
         let mut deps = Vec::new();
@@ -225,6 +223,23 @@ impl RecipeBackend for DebBackend {
                              build dependencies belong in the Source paragraph"
                         )));
                     }
+                }
+                // Fields that change the output set or kind are
+                // not modelled: a profile-restricted package is
+                // not built without its profile, and a udeb is
+                // not a deb. Fail closed naming the construct
+                // rather than declaring a normal deb output.
+                if paragraph.get("Build-Profiles").is_some() {
+                    return Err(BackendError::Unsupported(format!(
+                        "debian/control: Build-Profiles in binary paragraph {name:?} is not modelled; the output set depends on the active build profiles"
+                    )));
+                }
+                if let Some(package_type) = paragraph.get("Package-Type")
+                    && package_type.trim() != "deb"
+                {
+                    return Err(BackendError::Unsupported(format!(
+                        "debian/control: Package-Type {package_type:?} in binary paragraph {name:?} is not modelled; only deb outputs are declared"
+                    )));
                 }
                 if arch_matches(paragraph.get("Architecture").as_deref(), &request.arch)? {
                     outputs.push(Output {
@@ -281,6 +296,7 @@ impl RecipeBackend for DebBackend {
 
     fn build_command(&self, request: &BuildRequest) -> Result<BuildCommand, BackendError> {
         validate_request(request)?;
+        validate_recipe_name(request, "debian/control")?;
         // Unsigned: signing .changes/.dsc is the caller's step
         // outside the root; the key never enters the build.
         BuildCommand::new(
@@ -331,11 +347,6 @@ pub fn artifacts_from_changes(text: &str) -> Result<Vec<String>, BackendError> {
         }
         let name = fields[4];
         validate_bare_filename(".changes artifact name", name)?;
-        if name.starts_with('-') || name.contains('*') {
-            return Err(BackendError::InvalidRecipe(format!(
-                ".changes artifact name is not a bare filename: {name:?}"
-            )));
-        }
         if names.contains(&name.to_owned()) {
             return Err(BackendError::InvalidRecipe(format!(
                 ".changes lists artifact twice: {name:?}"
@@ -507,6 +518,68 @@ mod tests {
     }
 
     #[test]
+    fn recipe_name_must_be_debian_control() {
+        let control = "Source: hello\n\nPackage: hello\nArchitecture: amd64\n";
+        let (dir, mut request) = fixture(control);
+        std::fs::write(dir.join("custom"), control).unwrap();
+        std::fs::write(dir.join("debian/custom"), control).unwrap();
+        std::fs::write(dir.join("control"), control).unwrap();
+        for recipe in ["custom", "debian/custom", "control"] {
+            request.recipe = PathBuf::from(recipe);
+            assert!(DebBackend::new().declare(&request).is_err(), "{recipe}");
+            assert!(
+                DebBackend::new().build_command(&request).is_err(),
+                "{recipe}"
+            );
+        }
+        std::fs::create_dir_all(dir.join("sub/debian")).unwrap();
+        std::fs::write(dir.join("sub/debian/control"), control).unwrap();
+        for recipe in ["debian/control", "sub/debian/control"] {
+            request.recipe = PathBuf::from(recipe);
+            assert!(DebBackend::new().declare(&request).is_ok(), "{recipe}");
+            assert!(
+                DebBackend::new().build_command(&request).is_ok(),
+                "{recipe}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn binary_build_profiles_and_package_type_refused() {
+        // Build-Profiles makes the output set profile-dependent
+        // and a non-deb Package-Type changes the output kind;
+        // neither is modelled, so both fail closed naming the
+        // field, even for a package filtered out by architecture.
+        for (field, value) in [
+            ("Build-Profiles", "<stage1>"),
+            ("Build-Profiles", "<!stage1>"),
+            ("Package-Type", "udeb"),
+            ("package-type", "udeb"),
+        ] {
+            let control =
+                format!("Source: hello\n\nPackage: hello\nArchitecture: amd64\n{field}: {value}\n");
+            let (dir, request) = fixture(&control);
+            let result = DebBackend::new().declare(&request);
+            assert!(
+                matches!(&result, Err(BackendError::Unsupported(message))
+                    if message.to_ascii_lowercase().contains(&field.to_ascii_lowercase())),
+                "{field}: {value}: {result:?}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert!(declare_err(
+            "Source: hello\n\nPackage: hello\nArchitecture: arm64\nBuild-Profiles: <stage1>\n\nPackage: hello-tools\nArchitecture: amd64\n"
+        ));
+        // The modelled kind stated explicitly stays a deb output.
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nPackage-Type: deb\n");
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        assert_eq!(declaration.outputs[0].kind, "deb");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn changes_duplicate_fields_refused() {
         let text = "Format: 1.8\nFiles:\n 0123456789abcdef0123456789abcdef 1234 utils optional hello_1.0-1_amd64.deb\nFiles:\n 0123456789abcdef0123456789abcdef 1234 utils optional other_1.0-1_amd64.deb\n";
         assert!(artifacts_from_changes(text).is_err());
@@ -519,5 +592,11 @@ mod tests {
             artifacts_from_changes(text).unwrap(),
             ["hello_1.0-1_amd64.deb"]
         );
+        for name in ["-hello.deb", "*.deb"] {
+            let text = format!(
+                "Format: 1.8\nFiles:\n 0123456789abcdef0123456789abcdef 1234 utils optional {name}\n"
+            );
+            assert!(artifacts_from_changes(&text).is_err(), "{name}");
+        }
     }
 }

@@ -19,7 +19,9 @@ use buildcrab_core::backend::{
     RecipeBackend,
 };
 
-use super::{check_unique, recipe_path, validate_bare_filename, validate_request};
+use super::{
+    check_unique, recipe_path, validate_bare_filename, validate_recipe_name, validate_request,
+};
 
 /// The Arch backend.
 #[derive(Debug, Default)]
@@ -55,15 +57,7 @@ impl RecipeBackend for ArchBackend {
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         let arch = parse_arch(request)?;
-        if request
-            .recipe
-            .file_name()
-            .is_some_and(|name| name == ".SRCINFO")
-        {
-            return Err(BackendError::InvalidRecipe(
-                "recipe is .SRCINFO, not PKGBUILD".into(),
-            ));
-        }
+        validate_recipe_name(request, "PKGBUILD")?;
         if !recipe_path(request).exists() {
             return Err(BackendError::InvalidRecipe(
                 "PKGBUILD does not exist".into(),
@@ -155,6 +149,23 @@ impl RecipeBackend for ArchBackend {
             for merged in &package.sources {
                 let (name, input_source) = match &merged.source {
                     Source::File { filename, location } => {
+                        // The origin is validated like the
+                        // destination name: a renamed source
+                        // (`fix.patch::..`) must not escape the
+                        // recipe directory or alias its files.
+                        let Some(location_name) = location.to_str() else {
+                            return Err(BackendError::InvalidRecipe(
+                                ".SRCINFO source location is not UTF-8".into(),
+                            ));
+                        };
+                        validate_bare_filename(".SRCINFO source location", location_name)?;
+                        if location_name == ".SRCINFO"
+                            || recipe_name.as_deref() == Some(location_name)
+                        {
+                            return Err(BackendError::InvalidRecipe(format!(
+                                ".SRCINFO source location {location_name:?} collides with the recipe files"
+                            )));
+                        }
                         let name = filename.clone().unwrap_or_else(|| location.clone());
                         // Local sources sit beside the PKGBUILD,
                         // in the same form as the recipe inputs.
@@ -226,6 +237,7 @@ impl RecipeBackend for ArchBackend {
 
     fn build_command(&self, request: &BuildRequest) -> Result<BuildCommand, BackendError> {
         parse_arch(request)?;
+        validate_recipe_name(request, "PKGBUILD")?;
         // Dependencies are installed by the engine from the
         // declaration, so no --syncdeps/sudo; integrity checks
         // stay on; --holdver keeps artifact names predictable
@@ -368,6 +380,50 @@ mod tests {
             source.source,
             InputSource::File(PathBuf::from("sub/fix.patch"))
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn renamed_local_source_location_must_stay_beside_recipe() {
+        // The destination name is bare in each case; the local
+        // origin must not escape the recipe directory or alias
+        // the recipe files.
+        for source in [
+            "fix.patch::..",
+            "fix.patch::.",
+            "fix.patch::PKGBUILD",
+            "fix.patch::.SRCINFO",
+            "fix.patch::-fix.patch",
+        ] {
+            let srcinfo = format!(
+                "pkgbase = hello\n\tpkgver = 1.0\n\tpkgrel = 1\n\tarch = x86_64\n\tsource = {source}\n\tsha256sums = SKIP\n\npkgname = hello\n"
+            );
+            assert!(declare_err(&srcinfo), "{source}");
+        }
+    }
+
+    #[test]
+    fn recipe_name_must_be_pkgbuild() {
+        let (dir, mut request) = fixture(true);
+        std::fs::write(dir.join("custom"), "pkgname=hello\n").unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/custom"), "pkgname=hello\n").unwrap();
+        std::fs::write(dir.join("sub/.SRCINFO"), SRCINFO).unwrap();
+        for recipe in ["custom", "sub/custom", ".SRCINFO"] {
+            request.recipe = PathBuf::from(recipe);
+            assert!(ArchBackend::new().declare(&request).is_err(), "{recipe}");
+            assert!(
+                ArchBackend::new().build_command(&request).is_err(),
+                "{recipe}"
+            );
+        }
+        for recipe in ["PKGBUILD", "sub/PKGBUILD"] {
+            request.recipe = PathBuf::from(recipe);
+            assert!(
+                ArchBackend::new().build_command(&request).is_ok(),
+                "{recipe}"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

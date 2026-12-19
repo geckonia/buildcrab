@@ -14,7 +14,7 @@ use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildRequest, Declaration, RecipeBackend,
 };
 
-use super::validate_request;
+use super::{validate_recipe_name, validate_request};
 
 /// The apk backend.
 #[derive(Debug, Default)]
@@ -35,7 +35,8 @@ impl RecipeBackend for ApkBackend {
         &["APKBUILD"]
     }
 
-    fn declare(&self, _request: &BuildRequest) -> Result<Declaration, BackendError> {
+    fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        validate_recipe_name(request, "APKBUILD")?;
         Err(BackendError::Unsupported(
             "APKBUILD has no static declaration form; abuild sources it inside the \
              prepared root and installs makedepends itself (abuild -r)"
@@ -45,6 +46,7 @@ impl RecipeBackend for ApkBackend {
 
     fn build_command(&self, request: &BuildRequest) -> Result<BuildCommand, BackendError> {
         validate_request(request)?;
+        validate_recipe_name(request, "APKBUILD")?;
         // -r: install missing makedepends/depends from the
         // configured repositories. REPODEST and PACKAGER are
         // engine configuration in the root environment, not
@@ -84,5 +86,30 @@ mod tests {
         bad.arch = "x86_64".into();
         bad.distro = "Alpine..3.22".into();
         assert!(ApkBackend::new().build_command(&bad).is_err());
+    }
+
+    #[test]
+    fn recipe_name_must_be_apkbuild() {
+        let mut request = BuildRequest {
+            recipe: PathBuf::from("custom"),
+            sources: PathBuf::from("."),
+            arch: "x86_64".into(),
+            distro: "alpine-3.22".into(),
+        };
+        for recipe in ["custom", "sub/custom"] {
+            request.recipe = PathBuf::from(recipe);
+            assert!(
+                ApkBackend::new().build_command(&request).is_err(),
+                "{recipe}"
+            );
+            assert!(ApkBackend::new().declare(&request).is_err(), "{recipe}");
+        }
+        for recipe in ["APKBUILD", "sub/APKBUILD"] {
+            request.recipe = PathBuf::from(recipe);
+            assert!(
+                ApkBackend::new().build_command(&request).is_ok(),
+                "{recipe}"
+            );
+        }
     }
 }

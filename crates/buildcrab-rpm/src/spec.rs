@@ -11,18 +11,23 @@
 //! [`BackendError::Unsupported`] naming the construct: Lua macro
 //! forms in declaration values (`%{lua:...}` and the Lua-backed
 //! `%{gsub ...}` / `%{rep ...}` / `%{sub ...}` builtins), bare
-//! top-level macro statements, which can declare inputs or
-//! dependencies the summary cannot see, conflicting scalar values
-//! across conditional branches, and `NoSource:` / `NoPatch:`
-//! exclusions whose number is a macro. Lua inside shell sections
-//! is not declaration input; `rpmbuild` executes it at build time.
+//! macro statements in declaration position, which can declare
+//! inputs or dependencies the summary cannot see, conflicting
+//! scalar values across conditional branches, `NoSource:` /
+//! `NoPatch:` exclusions whose number is a macro, the declarative
+//! `BuildSystem:` / `BuildOption:` tags, which generate build
+//! scripts and dependencies, `ExclusiveOS:` / `ExcludeOS:`
+//! restrictions, and per-subpackage `Version:` / `Release:` /
+//! `Epoch:` values. `BuildPreReq:` is the legacy `BuildRequires:`
+//! alias and is modelled as such. Lua inside shell sections is
+//! not declaration input; `rpmbuild` executes it at build time.
 
 use buildcrab_core::backend::{BackendError, Dependency};
 use rpm_spec::ast::{
     BoolDep, BuildScriptKind, ConditionalMacro, DepAtom, DepExpr, MacroKind, MacroRef, PackageName,
     PreambleContent, PreambleItem, Section, SpecItem, Tag, TagValue, Text, TextSegment, VerOp,
 };
-use rpm_spec::parse_result::Severity;
+use rpm_spec::parse_result::{Severity, codes};
 
 /// One declared source input (`Source0:`, `Patch0:`, `%sourcelist`
 /// entry, `%include`, …), macros unexpanded.
@@ -113,17 +118,31 @@ struct Partial {
 /// Parse a spec file into its declaration summary. Macros are
 /// preserved, never expanded.
 pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
-    // A bare `%lua{...}` statement is not modelled by the parser
-    // AST; it can declare anything, so it fails closed by name.
-    if source
-        .lines()
-        .any(|line| line.trim_start().starts_with("%lua"))
-    {
-        return Err(BackendError::Unsupported(
-            "unsupported construct: %lua statement; declaration does not evaluate Lua".into(),
-        ));
-    }
     let result = rpm_spec::parser::parse_str(source);
+    // A bare `%lua{...}` statement in declaration position is not
+    // modelled by the parser AST: it surfaces as a line the parser
+    // could not recognize at the top level or inside a `%package`
+    // body, and it can declare anything, so it fails closed by
+    // name. The same text inside a shell, description, or
+    // changelog body is section content the parser consumes, not
+    // declaration input, and never reaches this check. A bare
+    // `%lua` line is a macro statement and fails closed in
+    // `walk_items` with every other bare statement.
+    for diagnostic in &result.diagnostics {
+        if matches!(
+            diagnostic.code.as_deref(),
+            Some(codes::W_LINE_NOT_RECOGNIZED | codes::W_LINE_NOT_RECOGNIZED_IN_PACKAGE)
+        ) && diagnostic
+            .span
+            .as_ref()
+            .and_then(|span| source.get(span.start_byte..span.end_byte))
+            .is_some_and(is_lua_statement)
+        {
+            return Err(BackendError::Unsupported(
+                "unsupported construct: %lua statement; declaration does not evaluate Lua".into(),
+            ));
+        }
+    }
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     for diagnostic in &result.diagnostics {
@@ -192,6 +211,12 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         });
     }
 
+    validate_exclusions(
+        &partial.inputs,
+        &partial.excluded_sources,
+        &partial.excluded_patches,
+    )?;
+
     Ok(SpecSummary {
         name,
         version,
@@ -209,6 +234,54 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         dynamic_build_requires: partial.dynamic_build_requires,
         warnings,
     })
+}
+
+/// A `%lua` statement head: the macro name is exactly `lua`, so
+/// `%luarocks_build` and friends are ordinary macros, not Lua.
+fn is_lua_statement(text: &str) -> bool {
+    text.trim_start()
+        .strip_prefix("%lua")
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// Every `NoSource:` / `NoPatch:` number must name a declared
+/// `SourceN:` / `PatchN:` input (the bare `Source:` / `Patch:`
+/// forms are number 0). `%sourcelist` / `%patchlist` entries carry
+/// no numbers and satisfy no exclusion, as `rpmbuild` reports it.
+/// The exclusion set drives the `.src.rpm` / `.nosrc.rpm` artifact
+/// name, so an unmatched number is refused, never predicted from.
+pub(crate) fn validate_exclusions(
+    inputs: &[SpecInput],
+    excluded_sources: &[u32],
+    excluded_patches: &[u32],
+) -> Result<(), BackendError> {
+    let declared = |prefix: &str| -> Vec<u32> {
+        inputs
+            .iter()
+            .filter_map(|input| {
+                let rest = input.label.strip_prefix(prefix)?;
+                if rest.is_empty() {
+                    Some(0)
+                } else {
+                    rest.parse().ok()
+                }
+            })
+            .collect()
+    };
+    for (tag, prefix, excluded) in [
+        ("NoSource", "Source", excluded_sources),
+        ("NoPatch", "Patch", excluded_patches),
+    ] {
+        let declared = declared(prefix);
+        for number in excluded {
+            if !declared.contains(number) {
+                return Err(BackendError::InvalidRecipe(format!(
+                    "{tag}: {number} has no matching {prefix}{number}: declaration"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn path_safe_token(value: &str) -> bool {
@@ -283,22 +356,127 @@ fn validate_scalar_text(
     Ok(())
 }
 
-/// The same grammar for an already-rendered literal value (a
-/// summary built without [`parse_spec`]). A macro-bearing value
-/// returns `Ok`: its literal segments were checked when parsed,
-/// and expansion stays with `rpmbuild`.
+/// The same grammar for an already-rendered value (a summary
+/// built without [`parse_spec`]): the value must be non-empty,
+/// every literal segment must satisfy the grammar, and every
+/// macro segment must be a well-formed macro form whose contents
+/// stay unexpanded for `rpmbuild`. Lua macro forms fail closed
+/// exactly as they do in a parsed declaration value, so a macro
+/// segment never bypasses the literal checks around it.
 pub(crate) fn validate_literal_scalar(
     tag: &str,
     value: &str,
     grammar: ScalarGrammar,
 ) -> Result<(), BackendError> {
-    if value.contains('%') {
-        return Ok(());
+    if value.is_empty() {
+        return Err(BackendError::InvalidRecipe(format!(
+            "{tag} must not be empty"
+        )));
     }
-    let text = Text {
-        segments: vec![TextSegment::Literal(value.to_owned())],
-    };
-    validate_scalar_text(tag, &text, grammar)
+    let mut rest = value;
+    let mut first = true;
+    while !rest.is_empty() {
+        if let Some(macro_rest) = rest.strip_prefix('%') {
+            rest = validate_macro_segment(tag, value, macro_rest)?;
+            first = false;
+            continue;
+        }
+        let end = rest.find('%').unwrap_or(rest.len());
+        let literal = &rest[..end];
+        if first
+            && matches!(grammar, ScalarGrammar::PackageName { absolute: true })
+            && literal.starts_with(['-', '.', '+'])
+        {
+            return Err(BackendError::InvalidRecipe(format!(
+                "{tag} must not start with '-', '.', or '+': {value:?}"
+            )));
+        }
+        if let Some(c) = literal.chars().find(|c| !grammar.allows(*c)) {
+            return Err(BackendError::InvalidRecipe(format!(
+                "illegal character {c:?} in {tag}: {value:?}"
+            )));
+        }
+        first = false;
+        rest = &rest[end..];
+    }
+    Ok(())
+}
+
+/// One macro segment of a rendered scalar value, given the text
+/// after its `%`. Returns the text after the segment. The forms
+/// are the ones `render_macro` produces; anything else is refused
+/// rather than guessed at.
+fn validate_macro_segment<'a>(
+    tag: &str,
+    value: &str,
+    rest: &'a str,
+) -> Result<&'a str, BackendError> {
+    let invalid =
+        || BackendError::InvalidRecipe(format!("malformed macro segment in {tag}: {value:?}"));
+    // `%%` is a literal percent, which no scalar grammar allows.
+    if rest.starts_with('%') {
+        return Err(BackendError::InvalidRecipe(format!(
+            "illegal character '%' in {tag}: {value:?}"
+        )));
+    }
+    for (open, close) in [('{', '}'), ('(', ')'), ('[', ']')] {
+        if let Some(body) = rest.strip_prefix(open) {
+            let mut depth = 1usize;
+            for (index, c) in body.char_indices() {
+                if c == open {
+                    depth += 1;
+                } else if c == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        if open == '{' {
+                            let name = macro_name(&body[..index]).ok_or_else(invalid)?;
+                            if matches!(name, "lua" | "gsub" | "rep" | "sub") {
+                                return Err(BackendError::Unsupported(format!(
+                                    "unsupported construct: %{{{name}:...}} (Lua) in a \
+                                     declaration value; declaration does not evaluate Lua"
+                                )));
+                            }
+                        }
+                        return Ok(&body[index + c.len_utf8()..]);
+                    }
+                }
+            }
+            return Err(invalid());
+        }
+    }
+    // A plain macro reference, optionally conditional: `%name`,
+    // `%?name`, `%!?name`.
+    let name = rest
+        .strip_prefix("!?")
+        .or_else(|| rest.strip_prefix('?'))
+        .unwrap_or(rest);
+    let end = name
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(name.len());
+    if end == 0 {
+        return Err(invalid());
+    }
+    if matches!(&name[..end], "gsub" | "rep" | "sub") {
+        return Err(BackendError::Unsupported(format!(
+            "unsupported construct: %{} (Lua) in a declaration value; \
+             declaration does not evaluate Lua",
+            &name[..end]
+        )));
+    }
+    Ok(&name[end..])
+}
+
+/// The macro name at the head of a `%{...}` body, past an optional
+/// conditional marker.
+fn macro_name(body: &str) -> Option<&str> {
+    let body = body
+        .strip_prefix("!?")
+        .or_else(|| body.strip_prefix('?'))
+        .unwrap_or(body);
+    let end = body
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(body.len());
+    (end > 0).then(|| &body[..end])
 }
 
 pub(crate) fn package_name_grammar() -> ScalarGrammar {
@@ -471,37 +649,56 @@ fn text_value(item: &PreambleItem) -> Result<String, BackendError> {
     }
 }
 
-fn arch_values(item: &PreambleItem) -> Result<Vec<String>, BackendError> {
-    match &item.value {
+fn arch_values(tag: &str, item: &PreambleItem) -> Result<Vec<String>, BackendError> {
+    let values: Vec<String> = match &item.value {
         TagValue::ArchList(texts) => texts
             .iter()
             .map(|text| Ok(render_text(text)?.trim().to_owned()))
-            .collect(),
-        TagValue::Text(text) => Ok(render_text(text)?
+            .collect::<Result<_, BackendError>>()?,
+        TagValue::Text(text) => render_text(text)?
             .split_whitespace()
             .map(str::to_owned)
-            .collect()),
-        _ => Err(BackendError::InvalidRecipe(
-            "architecture tag value has an unexpected shape".into(),
-        )),
+            .collect(),
+        _ => {
+            return Err(BackendError::InvalidRecipe(
+                "architecture tag value has an unexpected shape".into(),
+            ));
+        }
+    };
+    if values.is_empty() || values.iter().any(|value| value.is_empty()) {
+        return Err(BackendError::InvalidRecipe(format!("Empty tag: {tag}:")));
     }
+    Ok(values)
 }
 
-fn dependencies(item: &PreambleItem) -> Result<Vec<Dependency>, BackendError> {
+fn dependencies(tag: &str, item: &PreambleItem) -> Result<Vec<Dependency>, BackendError> {
     match &item.value {
         TagValue::Dep(dep) => Ok(vec![dependency(dep)?]),
         TagValue::Text(text) => {
             // The parser falls back to text for shapes it does not
-            // model; each whitespace-separated token is one opaque
-            // dependency name, as rpmbuild reads the line.
+            // model, and for tags it does not know are dependency
+            // tags (`BuildPreReq:`). The rendered value goes back
+            // through the parser's own dependency-list splitter and
+            // expression parser, so constraints and rich forms keep
+            // their meaning; a slice that does not parse fails
+            // closed instead of being tokenized by guesswork.
             let rendered = render_text(text)?;
-            Ok(rendered
-                .split_whitespace()
-                .map(|name| Dependency {
-                    name: name.to_owned(),
-                    constraint: None,
+            if rendered.trim().is_empty() {
+                return Err(BackendError::InvalidRecipe(format!("Empty tag: {tag}:")));
+            }
+            let state = rpm_spec::parser::ParserState::new();
+            rpm_spec::parser::preamble::split_dep_list(rendered.trim())
+                .iter()
+                .map(|slice| {
+                    let dep =
+                        rpm_spec::parser::deps::parse_dep_expr(&state, slice).map_err(|()| {
+                            BackendError::InvalidRecipe(format!(
+                                "{tag}: dependency does not parse: {slice:?}"
+                            ))
+                        })?;
+                    dependency(&dep)
                 })
-                .collect())
+                .collect()
         }
         _ => Err(BackendError::InvalidRecipe(
             "dependency tag value has an unexpected shape".into(),
@@ -556,11 +753,49 @@ fn exclusion(tag: &str, item: &PreambleItem, excluded: &mut Vec<u32>) -> Result<
     Ok(())
 }
 
+/// The tag name as `rpmbuild` reports it, for error messages.
+fn tag_name(tag: &Tag) -> String {
+    match tag {
+        Tag::Source(Some(number)) => format!("Source{number}"),
+        Tag::Source(None) => "Source".into(),
+        Tag::Patch(Some(number)) => format!("Patch{number}"),
+        Tag::Patch(None) => "Patch".into(),
+        Tag::NoSource(number) => format!("NoSource{number}"),
+        Tag::NoPatch(number) => format!("NoPatch{number}"),
+        Tag::Other(name) => name.clone(),
+        // Unit variants are named for their canonical tag.
+        _ => format!("{tag:?}"),
+    }
+}
+
+/// A preamble tag with no value: `rpmbuild` rejects every empty
+/// tag, declaration-relevant or not, so an empty tag is never a
+/// silent no-op in the summary.
+fn tag_value_empty(item: &PreambleItem) -> bool {
+    fn text_empty(text: &Text) -> bool {
+        text.segments.iter().all(|segment| match segment {
+            TextSegment::Literal(literal) => literal.trim().is_empty(),
+            _ => false,
+        })
+    }
+    match &item.value {
+        TagValue::Text(text) => text_empty(text),
+        TagValue::ArchList(texts) => texts.iter().all(text_empty),
+        _ => false,
+    }
+}
+
 fn walk_preamble(
     item: &PreambleItem,
     package: Option<usize>,
     partial: &mut Partial,
 ) -> Result<(), BackendError> {
+    if tag_value_empty(item) {
+        return Err(BackendError::InvalidRecipe(format!(
+            "Empty tag: {}:",
+            tag_name(&item.tag)
+        )));
+    }
     match &item.tag {
         Tag::Name if package.is_none() => set_scalar(
             &mut partial.name,
@@ -582,19 +817,71 @@ fn walk_preamble(
             "Epoch",
             scalar_value(item, "Epoch", ScalarGrammar::Epoch)?,
         )?,
+        // Identity tags inside a `%package` body are not the main
+        // package's: a second `Name:` is a duplicate `rpmbuild`
+        // rejects, and a subpackage `Version:` / `Release:` /
+        // `Epoch:` changes that package's artifact names, which
+        // the summary's single identity cannot represent.
+        Tag::Name => {
+            return Err(BackendError::InvalidRecipe(
+                "Name: tag inside a %package body duplicates the main package name".into(),
+            ));
+        }
+        Tag::Version | Tag::Release | Tag::Epoch => {
+            return Err(BackendError::Unsupported(format!(
+                "unsupported construct: {}: tag inside a %package body; declaration \
+                 carries one package identity",
+                tag_name(&item.tag)
+            )));
+        }
         Tag::BuildArch => {
-            let arches = arch_values(item)?;
+            let arches = arch_values("BuildArch", item)?;
             match package {
                 Some(index) => partial.packages[index].2.extend(arches),
                 None => partial.build_arch.extend(arches),
             }
         }
-        Tag::ExclusiveArch if package.is_none() => {
-            partial.exclusive_arch.extend(arch_values(item)?)
+        Tag::ExclusiveArch if package.is_none() => partial
+            .exclusive_arch
+            .extend(arch_values("ExclusiveArch", item)?),
+        Tag::ExcludeArch if package.is_none() => partial
+            .exclude_arch
+            .extend(arch_values("ExcludeArch", item)?),
+        // The summary carries no OS restriction and the request
+        // names no target OS, so the restriction cannot be
+        // represented or verified; it fails closed like the arch
+        // restrictions the summary cannot verify.
+        Tag::ExclusiveOS | Tag::ExcludeOS => {
+            let tag = tag_name(&item.tag);
+            return Err(BackendError::Unsupported(format!(
+                "unsupported construct: {tag}: {}; declaration does not carry OS restrictions",
+                arch_values(&tag, item)?.join(", ")
+            )));
         }
-        Tag::ExcludeArch if package.is_none() => partial.exclude_arch.extend(arch_values(item)?),
-        Tag::BuildRequires => partial.build_requires.extend(dependencies(item)?),
-        Tag::BuildConflicts => partial.build_conflicts.extend(dependencies(item)?),
+        Tag::BuildRequires => partial
+            .build_requires
+            .extend(dependencies("BuildRequires", item)?),
+        Tag::BuildConflicts => partial
+            .build_conflicts
+            .extend(dependencies("BuildConflicts", item)?),
+        // The legacy `BuildRequires:` alias.
+        Tag::Other(name) if name.eq_ignore_ascii_case("BuildPreReq") => partial
+            .build_requires
+            .extend(dependencies("BuildPreReq", item)?),
+        // The declarative buildsystem generates the build scripts
+        // and dependencies from the source; the summary cannot
+        // represent the generated declaration, and marking the
+        // build-requires dynamic would still hide the generated
+        // scripts, so it fails closed by name.
+        Tag::Other(name)
+            if name.eq_ignore_ascii_case("BuildSystem")
+                || name.eq_ignore_ascii_case("BuildOption") =>
+        {
+            return Err(BackendError::Unsupported(format!(
+                "unsupported construct: {name}: tag; the declarative buildsystem \
+                 generates build scripts and dependencies declaration cannot represent"
+            )));
+        }
         Tag::Source(number) => partial.inputs.push(SpecInput {
             label: match number {
                 Some(number) => format!("Source{number}"),
@@ -625,6 +912,9 @@ fn walk_preamble(
         }
         // Every other tag (Summary, License, Requires, …) is
         // package metadata rpmbuild owns, not declaration data.
+        // `ExclusiveArch:` / `ExcludeArch:` inside a `%package`
+        // body land here too: rpmbuild ignores them there, so the
+        // summary is accurate without them.
         _ => {}
     }
     Ok(())
@@ -972,9 +1262,96 @@ echo gcc
 
     #[test]
     fn lua_in_shell_section_is_rpmbuild_input() {
-        let summary =
-            parse_spec("Name: demo\nVersion: 1\nRelease: 1\n\n%build\n%{lua:print(1)}\n").unwrap();
-        assert_eq!(summary.name, "demo");
+        for source in [
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%build\n%{lua:print(1)}\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%build\n%lua\nprint(1)\n%end\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%build\n%luarocks_build\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%description\n%lua mentioned\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%changelog\n* Mon Jan 01 2024 x - 1-1\n- %lua fix\n",
+        ] {
+            let summary = parse_spec(source).unwrap();
+            assert_eq!(summary.name, "demo", "{source:?}");
+        }
+        // Declaration position still fails closed: top level and
+        // inside a `%package` body.
+        for source in [
+            "%lua\nprint(1)\n%end\nName: demo\nVersion: 1\nRelease: 1\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%package devel\n%lua{print(1)}\n",
+        ] {
+            let error = parse_spec(source).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{source:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn declaration_tags_are_modelled_or_fail_closed() {
+        // BuildPreReq is the legacy BuildRequires alias, in the
+        // main preamble and in a subpackage body alike.
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildPreReq: gcc >= 12, make\n\n%package devel\nBuildPreReq: docs-tool\n",
+        )
+        .unwrap();
+        assert_eq!(
+            summary.build_requires,
+            [
+                Dependency {
+                    name: "gcc".into(),
+                    constraint: Some(">= 12".into())
+                },
+                Dependency {
+                    name: "make".into(),
+                    constraint: None
+                },
+                Dependency {
+                    name: "docs-tool".into(),
+                    constraint: None
+                },
+            ]
+        );
+        assert!(!summary.dynamic_build_requires);
+        for source in [
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildSystem: meson\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildOption: foo\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nExclusiveOS: windows\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nExcludeOS: linux\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%package devel\nExcludeOS: linux\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%package devel\nVersion: 2\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%package devel\nEpoch: 3\n",
+        ] {
+            let error = parse_spec(source).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{source:?}: {error}"
+            );
+        }
+        assert!(
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\n\n%package devel\nName: other\n")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn empty_tags_fail() {
+        for source in [
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires:\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildConflicts: \n",
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildArch:\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nExclusiveArch:\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nExclusiveOS:\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0:\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary:\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nEpoch:\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%package devel\nBuildArch:\n",
+        ] {
+            let error = parse_spec(source).unwrap_err();
+            assert!(
+                matches!(error, BackendError::InvalidRecipe(_)),
+                "{source:?}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -1062,6 +1439,21 @@ echo gcc
             parse_spec("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar\nNoSource: 0\n")
                 .unwrap();
         assert_eq!(summary.excluded_sources, [0]);
+        // The bare Source:/Patch: forms are number 0.
+        let summary =
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nSource: demo.tar\nNoSource: 0\n")
+                .unwrap();
+        assert_eq!(summary.excluded_sources, [0]);
+        // An exclusion naming no declared input is refused, and
+        // list entries carry no numbers to exclude.
+        for source in [
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar\nNoSource: 99\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nPatch0: fix.patch\nNoPatch: 99\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nNoSource: 0\n\n%sourcelist\ndemo.tar\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nNoPatch: 0\n\n%patchlist\nfix.patch\n",
+        ] {
+            assert!(parse_spec(source).is_err(), "{source:?}");
+        }
     }
 
     #[test]

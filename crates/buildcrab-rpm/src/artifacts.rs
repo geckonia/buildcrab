@@ -30,11 +30,38 @@ pub struct RpmFileName {
 
 pub fn parse_rpm_file_name(file_name: &str) -> Result<RpmFileName, BackendError> {
     let invalid = || BackendError::InvalidRecipe(format!("not an rpm file name: {file_name:?}"));
+    // A produced file name is literal; macros belong to the spec.
+    if file_name.contains('%') {
+        return Err(invalid());
+    }
     let stem = file_name.strip_suffix(".rpm").ok_or_else(invalid)?;
     let (nvr, arch) = stem.rsplit_once('.').ok_or_else(invalid)?;
     let (nv, release) = nvr.rsplit_once('-').ok_or_else(invalid)?;
     let (name, version) = nv.rsplit_once('-').ok_or_else(invalid)?;
-    if name.is_empty() || version.is_empty() || release.is_empty() || arch.is_empty() {
+    // The components carry the same scalar grammar declaration
+    // applies, so a name rpmbuild cannot produce does not parse:
+    // no slash or leading punctuation in the package name, no
+    // epoch colon in the version, no space in the architecture.
+    crate::spec::validate_literal_scalar("package name", name, crate::spec::package_name_grammar())
+        .map_err(|_| invalid())?;
+    crate::spec::validate_literal_scalar(
+        "version",
+        version,
+        crate::spec::version_release_grammar(),
+    )
+    .map_err(|_| invalid())?;
+    crate::spec::validate_literal_scalar(
+        "release",
+        release,
+        crate::spec::version_release_grammar(),
+    )
+    .map_err(|_| invalid())?;
+    if arch.is_empty()
+        || !arch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        || !arch.starts_with(|c: char| c.is_ascii_alphanumeric())
+    {
         return Err(invalid());
     }
     Ok(RpmFileName {
@@ -143,6 +170,12 @@ pub fn expected_artifacts(
     crate::validate_declaration(request, summary)?;
     let layout = TopdirLayout::from_config(config);
     let stage = config.effective_stage();
+    // A stage that produces no packages expects no artifacts,
+    // whatever the identity values carry; the literal requirement
+    // belongs only to stages producing binary or source packages.
+    if !stage.produces_binary() && !stage.produces_source() {
+        return Ok(Vec::new());
+    }
     let version = literal("version", &summary.version)?;
     let release = literal("release", &summary.release)?;
     let mut expected = Vec::new();
@@ -367,6 +400,26 @@ mod tests {
     }
 
     #[test]
+    fn non_producing_stages_expect_no_artifacts() {
+        let summary = parse_spec("Name: demo\nVersion: %{ver}\nRelease: 1\n").unwrap();
+        for stage in [
+            crate::config::Stage::Prep,
+            crate::config::Stage::Compile,
+            crate::config::Stage::Install,
+            crate::config::Stage::CheckDependencies,
+        ] {
+            let mut config = RpmConfig::default();
+            config.set_stage(Some(stage));
+            let expected = expected_artifacts(&config, &request(), &summary).unwrap();
+            assert!(expected.is_empty(), "{stage:?}");
+        }
+        // A producing stage still demands literal identity values.
+        let mut config = RpmConfig::default();
+        config.set_stage(Some(crate::config::Stage::Source));
+        assert!(expected_artifacts(&config, &request(), &summary).is_err());
+    }
+
+    #[test]
     fn rpm_file_names() {
         let parsed = parse_rpm_file_name("demo-devel-1.2-3.noarch.rpm").unwrap();
         assert_eq!(parsed.name, "demo-devel");
@@ -374,5 +427,13 @@ mod tests {
         assert!(!parsed.source);
         assert!(parse_rpm_file_name("demo-1-1.src.rpm").unwrap().source);
         assert!(parse_rpm_file_name("demo.rpm").is_err());
+        for name in [
+            "a/b-1-1.x86_64.rpm",
+            "demo-1:2-3.x86_64.rpm",
+            "demo-1-1.x86 64.rpm",
+            "-demo-1-1.x86_64.rpm",
+        ] {
+            assert!(parse_rpm_file_name(name).is_err(), "{name}");
+        }
     }
 }

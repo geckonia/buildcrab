@@ -133,17 +133,23 @@ impl StagingPlan {
             .iter()
             .filter_map(|entry| entry.destination.as_ref())
             .collect();
+        // A duplicate present path is extra: the plan stages each
+        // destination once, so a second copy is not completeness.
+        let mut seen: Vec<&PathBuf> = Vec::new();
+        let mut extra = Vec::new();
+        for path in present {
+            if seen.contains(&path) || !destinations.contains(&path) {
+                extra.push(path.clone());
+            }
+            seen.push(path);
+        }
         StagedReport {
             missing: destinations
                 .iter()
                 .filter(|destination| !present.contains(destination))
                 .map(|destination| (*destination).clone())
                 .collect(),
-            extra: present
-                .iter()
-                .filter(|path| !destinations.contains(path))
-                .cloned()
-                .collect(),
+            extra,
             unresolved: self
                 .unresolved()
                 .iter()
@@ -316,5 +322,10 @@ mod tests {
             .filter_map(|entry| entry.destination.clone())
             .collect();
         assert!(plan.verify(&present).is_complete());
+        let mut duplicated = present.clone();
+        duplicated.push(present[0].clone());
+        let report = plan.verify(&duplicated);
+        assert!(!report.is_complete());
+        assert_eq!(report.extra, [present[0].clone()]);
     }
 }

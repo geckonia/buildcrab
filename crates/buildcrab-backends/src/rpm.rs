@@ -404,7 +404,7 @@ impl RpmBackend {
                         _ => dependency.is_runscripts(),
                     }
                 })
-                .map(|(_, _, path)| path.display().to_string())
+                .map(|(_, _, path)| buildcrab_core::backend::posix_path(path))
                 .collect();
             if files.is_empty() {
                 continue;
@@ -449,7 +449,11 @@ impl RpmBackend {
                     specs.push(
                         ArtifactSpec::new(
                             kind,
-                            format!("{}/{}", artifact.directory.display(), artifact.file_name),
+                            format!(
+                                "{}/{}",
+                                buildcrab_core::backend::posix_path(&artifact.directory),
+                                artifact.file_name
+                            ),
                         )
                         .map_err(|error| BackendError::Unsupported(error.to_string()))?,
                     );
@@ -458,8 +462,20 @@ impl RpmBackend {
             Err(BackendError::Unsupported(_)) => {
                 let layout = TopdirLayout::from_config(&config);
                 for (kind, pattern) in [
-                    ("rpm", format!("{}/**/*.rpm", layout.rpms.display())),
-                    ("srpm", format!("{}/*.rpm", layout.srpms.display())),
+                    (
+                        "rpm",
+                        format!(
+                            "{}/**/*.rpm",
+                            buildcrab_core::backend::posix_path(&layout.rpms)
+                        ),
+                    ),
+                    (
+                        "srpm",
+                        format!(
+                            "{}/*.rpm",
+                            buildcrab_core::backend::posix_path(&layout.srpms)
+                        ),
+                    ),
                 ] {
                     specs.push(
                         ArtifactSpec::new(kind, pattern)

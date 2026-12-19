@@ -272,7 +272,7 @@ impl RecipeBackend for ArchBackend {
                 .filter(|(_, dependency, _)| {
                     dependency.is_preinstall() == preinstall && !dependency.is_noinstall()
                 })
-                .map(|(_, _, path)| path.display().to_string())
+                .map(|(_, _, path)| buildcrab_core::backend::posix_path(path))
                 .collect();
             if !files.is_empty() {
                 let mut args = vec!["-U".into(), "--noconfirm".into()];
@@ -318,7 +318,10 @@ impl RecipeBackend for ArchBackend {
         }
         let spec = ArtifactSpec::new(
             "pkg.tar.zst",
-            format!("{}/*.pkg.tar.zst", recipe_dir.display()),
+            format!(
+                "{}/*.pkg.tar.zst",
+                buildcrab_core::backend::posix_path(&recipe_dir)
+            ),
         )
         .map_err(|error| BackendError::Unsupported(error.to_string()))?;
         let plan = BuildPlan::new(declaration, context.mode())

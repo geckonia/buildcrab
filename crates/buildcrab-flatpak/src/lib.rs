@@ -15,10 +15,9 @@
 //! archive URLs to local files and unpacking runtime/SDK tarballs
 //! are engine preparation steps, not part of this module.
 //!
-//! `RecipeBackend::build_command` carries one command, the
-//! `flatpak-builder` invocation. The bundle step is exposed
-//! separately as [`bundle_command`]; sequencing the two is the
-//! engine's, and no shell chaining is constructed here.
+//! The build plan carries both steps in order: the
+//! `flatpak-builder` invocation, then `flatpak build-bundle`.
+//! No shell chaining is constructed here.
 //!
 //! Rootless execution is unverified: `flatpak-builder` needs
 //! bubblewrap with nested user namespaces in the engine container.
@@ -31,10 +30,14 @@ pub mod manifest;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildRequest, Declaration, Dependency, Input, InputSource, Output,
-    RecipeBackend,
+    BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
+    PlanContext, RecipeBackend, StagingEntry, StagingSource, validate_dependency_flags,
+    validate_request_fields,
 };
+use buildcrab_core::contract::{BuildRequest, ExecutionMode};
+use buildcrab_core::install::Step;
 use buildcrab_core::metrics::Metrics;
 
 pub use manifest::{Manifest, ManifestFormat, Module, Source, parse_manifest};
@@ -68,6 +71,70 @@ impl FlatpakBackend {
     pub fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
     }
+
+    fn plan_inner(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+        let request = context.request();
+        if context.mode() == ExecutionMode::DeclarationLess {
+            return Err(BackendError::Unsupported(
+                "flatpak declaration is static; declaration-less mode is not supported".into(),
+            ));
+        }
+        validate_request_fields(request, &["release"])?;
+        validate_dependency_flags(request, &[])?;
+        let manifest = load_manifest(request)?;
+        let declaration = declaration(&manifest, request)?;
+        let recipe = validated_recipe(request)?;
+        // The engine stages the source tree under the layout
+        // sources directory; build steps run at the root so
+        // BUILD_DIR, REPO_DIR, and OTHER are root-relative.
+        let manifest_path = request.root_layout().sources().join(&recipe);
+        let recipe_dir = manifest_path
+            .parent()
+            .map(Path::to_owned)
+            .unwrap_or_default();
+        // Materialized archive sources stage beside the manifest
+        // under their URL file names; --disable-download keeps the
+        // build offline.
+        let mut staging = Vec::new();
+        for input in &declaration.inputs {
+            if let InputSource::Url(url) = &input.source {
+                let name = url
+                    .rsplit('/')
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| {
+                        BackendError::Unsupported(
+                            "declared flatpak source URL names no file".into(),
+                        )
+                    })?;
+                staging.push(StagingEntry {
+                    label: input.name.clone(),
+                    source: StagingSource::Materialized(url.clone()),
+                    destination: recipe_dir.join(name),
+                });
+            }
+        }
+        let builder = builder_command(&manifest, request.arch(), &manifest_path)?;
+        let bundle = bundle_command(&manifest, request.arch(), request.release())?;
+        let spec = ArtifactSpec::new(
+            "flatpak-bundle",
+            format!(
+                "{OUTPUT_DIR}/{}",
+                bundle_file_name(&manifest, request.release())?
+            ),
+        )
+        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+        let plan = BuildPlan::new(declaration, context.mode())
+            .with_staging(staging)
+            .with_directories(vec![PathBuf::from(OUTPUT_DIR)])
+            .with_build_steps(vec![
+                Step::build("flatpak-builder", builder),
+                Step::build("flatpak-bundle", bundle),
+            ])
+            .with_artifact_specs(vec![spec]);
+        plan.validate()?;
+        Ok(plan)
+    }
 }
 
 impl Default for FlatpakBackend {
@@ -94,14 +161,22 @@ impl RecipeBackend for FlatpakBackend {
         result
     }
 
-    fn build_command(&self, request: &BuildRequest) -> Result<BuildCommand, BackendError> {
-        let result = load_manifest(request).and_then(|manifest| {
-            builder_command(&manifest, &request.arch, &validated_recipe(request)?)
-        });
+    fn capabilities(&self) -> &'static [&'static str] {
+        &["flatpak"]
+    }
+
+    fn execution_modes(&self) -> &'static [ExecutionMode] {
+        &[ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot]
+    }
+
+    fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+        let request = context.request();
+        let result = self.plan_inner(context);
         self.metrics.increment(match &result {
-            Ok(_) => "builds.flatpak.build_command.ok",
-            Err(_) => "builds.flatpak.build_command.error",
+            Ok(_) => "builds.flatpak.plan.ok",
+            Err(_) => "builds.flatpak.plan.error",
         });
+        let _ = request;
         result
     }
 }
@@ -117,24 +192,27 @@ fn validated_recipe(request: &BuildRequest) -> Result<PathBuf, BackendError> {
     // or final dot component is refused on the original spelling,
     // before component normalization erases the ending. Applies to
     // absolute recipes too, whose stripped form would lose it.
-    if let Some(text) = request.recipe.to_str()
+    if let Some(text) = request.recipe().to_str()
         && (text.ends_with(['/', '\\']) || text.ends_with("/.") || text.ends_with("\\."))
     {
         return Err(BackendError::InvalidRecipe(format!(
             "flatpak recipe {} must name a file, not a directory",
-            request.recipe.display()
+            request.recipe().display()
         )));
     }
-    let relative = if request.recipe.is_absolute() {
-        request.recipe.strip_prefix(&request.sources).map_err(|_| {
-            BackendError::InvalidRecipe(format!(
-                "flatpak recipe {} is outside the source tree {}",
-                request.recipe.display(),
-                request.sources.display()
-            ))
-        })?
+    let relative = if request.recipe().is_absolute() {
+        request
+            .recipe()
+            .strip_prefix(request.sources())
+            .map_err(|_| {
+                BackendError::InvalidRecipe(format!(
+                    "flatpak recipe {} is outside the source tree {}",
+                    request.recipe().display(),
+                    request.sources().display()
+                ))
+            })?
     } else {
-        &request.recipe
+        request.recipe()
     };
     // Rebuild from components so a native Windows separator in a
     // stripped absolute recipe becomes the source-tree-relative
@@ -147,7 +225,7 @@ fn validated_recipe(request: &BuildRequest) -> Result<PathBuf, BackendError> {
             component.as_os_str().to_str().ok_or_else(|| {
                 BackendError::Unsupported(format!(
                     "flatpak recipe {} is not valid UTF-8",
-                    request.recipe.display()
+                    request.recipe().display()
                 ))
             })
         })
@@ -162,18 +240,18 @@ fn validated_recipe(request: &BuildRequest) -> Result<PathBuf, BackendError> {
 /// reading, so a symlinked recipe cannot pull a manifest from
 /// outside the tree.
 fn load_manifest(request: &BuildRequest) -> Result<Manifest, BackendError> {
-    let path = request.sources.join(validated_recipe(request)?);
+    let path = request.sources().join(validated_recipe(request)?);
     let format = ManifestFormat::from_path(&path)?;
     let io_error = |err: std::io::Error| {
         BackendError::InvalidRecipe(format!("flatpak manifest {}: {err}", path.display()))
     };
-    let canonical_sources = request.sources.canonicalize().map_err(io_error)?;
+    let canonical_sources = request.sources().canonicalize().map_err(io_error)?;
     let canonical_path = path.canonicalize().map_err(io_error)?;
     if !canonical_path.starts_with(&canonical_sources) {
         return Err(BackendError::InvalidRecipe(format!(
             "flatpak recipe {} is outside the source tree {}",
-            request.recipe.display(),
-            request.sources.display()
+            request.recipe().display(),
+            request.sources().display()
         )));
     }
     let content = std::fs::read_to_string(&canonical_path).map_err(io_error)?;
@@ -196,9 +274,9 @@ pub fn declaration(
     manifest: &Manifest,
     request: &BuildRequest,
 ) -> Result<Declaration, BackendError> {
-    validate_arch(&request.arch)?;
+    validate_arch(request.arch())?;
     manifest::validate_manifest(manifest)?;
-    validate_manifest_paths(manifest, &request.arch)?;
+    validate_manifest_paths(manifest, request.arch())?;
     let recipe = validated_recipe(request)?;
     let base = recipe.parent().unwrap_or(Path::new("")).to_owned();
     let mut inputs = vec![Input {
@@ -212,7 +290,7 @@ pub fn declaration(
         });
     }
     for module in &manifest.modules {
-        collect_sources(module, &request.arch, &base, &mut inputs)?;
+        collect_sources(module, request.arch(), &base, &mut inputs)?;
     }
     Ok(Declaration {
         inputs,
@@ -657,12 +735,19 @@ modules:
     }
 
     fn request() -> BuildRequest {
-        BuildRequest {
-            recipe: "flatpak.yaml".into(),
-            sources: ".".into(),
-            arch: "x86_64".into(),
-            distro: "example".into(),
-        }
+        BuildRequest::new(
+            None,
+            "flatpak.yaml",
+            ".",
+            "x86_64",
+            buildcrab_core::contract::DistroConfig::new("example").unwrap(),
+            buildcrab_core::contract::RootLayout::new(crate::test_root()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn plan(backend: &FlatpakBackend, request: &BuildRequest) -> Result<BuildPlan, BackendError> {
+        backend.plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
     }
 
     #[test]
@@ -855,8 +940,7 @@ modules:
     fn empty_arch_fails_loudly() {
         assert!(builder_command(&manifest(), "", Path::new("flatpak.yaml")).is_err());
         assert!(bundle_command(&manifest(), "x86 64", None).is_err());
-        let mut request = request();
-        request.arch = String::new();
+        let request = request().with_arch("x86-64").unwrap();
         assert!(declaration(&manifest(), &request).is_err());
     }
 
@@ -1198,8 +1282,11 @@ modules:
             "sub/flatpak.yaml/",
             "sub/flatpak.yaml/.",
         ] {
-            let mut request = request();
-            request.recipe = recipe.into();
+            // Parent-directory and empty spellings are refused by
+            // the contract before the backend sees them.
+            let Ok(request) = request().with_recipe(recipe) else {
+                continue;
+            };
             let err = declaration(&manifest(), &request).unwrap_err();
             assert!(
                 matches!(err, BackendError::InvalidRecipe(_)),
@@ -1223,27 +1310,33 @@ modules:
         // prefix is not absolute on Windows.
         let tree = std::env::temp_dir().join("buildcrab-flatpak-tree");
         let mut request = request();
-        request.sources = tree.join("src");
-        request.recipe = tree.join("src").join("flatpak.yaml");
+        request = request.with_sources(tree.join("src")).unwrap();
+        request = request
+            .with_recipe(tree.join("src").join("flatpak.yaml"))
+            .unwrap();
         let declared = declaration(&manifest(), &request).unwrap();
         assert_eq!(
             declared.inputs[0].source,
             InputSource::File("flatpak.yaml".into())
         );
-        request.recipe = tree.join("src2").join("flatpak.yaml");
+        request = request
+            .with_recipe(tree.join("src2").join("flatpak.yaml"))
+            .unwrap();
         assert!(declaration(&manifest(), &request).is_err());
         // Directory-only spellings of an absolute recipe are
         // refused on the original spelling, before normalization.
         for suffix in ["/", "/."] {
-            request.recipe = PathBuf::from(format!(
-                "{}{suffix}",
-                tree.join("src").join("flatpak.yaml").display()
-            ));
-            request.sources = tree.join("src");
+            request = request
+                .with_recipe(PathBuf::from(format!(
+                    "{}{suffix}",
+                    tree.join("src").join("flatpak.yaml").display()
+                )))
+                .unwrap();
+            request = request.with_sources(tree.join("src")).unwrap();
             assert!(
                 declaration(&manifest(), &request).is_err(),
                 "{:?}",
-                request.recipe
+                request.recipe()
             );
         }
     }
@@ -1257,41 +1350,42 @@ modules:
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(dir.join("flatpak.yaml"), YAML).unwrap();
         let backend = FlatpakBackend::default();
-        for recipe in [PathBuf::from("../flatpak.yaml"), dir.join("flatpak.yaml")] {
-            let request = BuildRequest {
-                recipe,
-                sources: src.clone(),
-                ..request()
-            };
-            assert!(backend.declare(&request).is_err(), "{:?}", request.recipe);
-            assert!(
-                backend.build_command(&request).is_err(),
-                "{:?}",
-                request.recipe
-            );
+        assert!(request().with_recipe("../flatpak.yaml").is_err());
+        {
+            let recipe = dir.join("flatpak.yaml");
+            let request = request()
+                .with_recipe(recipe)
+                .unwrap()
+                .with_sources(src.clone())
+                .unwrap();
+            assert!(backend.declare(&request).is_err(), "{:?}", request.recipe());
+            assert!(plan(&backend, &request).is_err(), "{:?}", request.recipe());
         }
         // An absolute recipe inside the tree works and is declared
         // and delegated by its relative path.
         std::fs::write(src.join("flatpak.yaml"), YAML).unwrap();
-        let request = BuildRequest {
-            recipe: src.join("flatpak.yaml"),
-            sources: src.clone(),
-            ..request()
-        };
+        let request = request()
+            .with_recipe(src.join("flatpak.yaml"))
+            .unwrap()
+            .with_sources(src.clone())
+            .unwrap();
         let declaration = backend.declare(&request).unwrap();
         assert_eq!(
             declaration.inputs[0].source,
             InputSource::File("flatpak.yaml".into())
         );
+        let plan = plan(&backend, &request).unwrap();
+        assert_eq!(plan.build_steps().len(), 2);
         assert_eq!(
-            backend
-                .build_command(&request)
-                .unwrap()
+            plan.build_steps()[0]
+                .command
                 .args()
                 .last()
                 .map(String::as_str),
-            Some("flatpak.yaml")
+            Some("SOURCES/flatpak.yaml")
         );
+        assert_eq!(plan.build_steps()[1].command.program(), "flatpak");
+        assert_eq!(plan.artifact_specs()[0].kind(), "flatpak-bundle");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1307,13 +1401,10 @@ modules:
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(dir.join("flatpak.yaml"), YAML).unwrap();
         std::os::unix::fs::symlink(dir.join("flatpak.yaml"), src.join("flatpak.yaml")).unwrap();
-        let request = BuildRequest {
-            sources: src,
-            ..request()
-        };
+        let request = request().with_sources(src).unwrap();
         let backend = FlatpakBackend::default();
         assert!(backend.declare(&request).is_err());
-        assert!(backend.build_command(&request).is_err());
+        assert!(plan(&backend, &request).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1338,7 +1429,7 @@ modules:
         )
         .unwrap();
         let mut request = request();
-        request.recipe = "sub/flatpak.yaml".into();
+        request = request.with_recipe("sub/flatpak.yaml").unwrap();
         let declared = declaration(&manifest, &request).unwrap();
         let sources: Vec<&InputSource> =
             declared.inputs.iter().map(|input| &input.source).collect();
@@ -1360,8 +1451,10 @@ modules:
         // An absolute recipe inside an absolute tree reduces to the
         // same nested relative form for the manifest and its inputs.
         let tree = std::env::temp_dir().join("buildcrab-flatpak-tree");
-        request.sources = tree.join("src");
-        request.recipe = tree.join("src").join("sub").join("flatpak.yaml");
+        request = request.with_sources(tree.join("src")).unwrap();
+        request = request
+            .with_recipe(tree.join("src").join("sub").join("flatpak.yaml"))
+            .unwrap();
         let declared = declaration(&manifest, &request).unwrap();
         assert_eq!(
             declared.inputs[1].source,
@@ -1386,11 +1479,11 @@ modules:
         .unwrap();
         std::fs::write(sub.join("app.metadata"), "metadata\n").unwrap();
         std::fs::write(sub.join("fix.patch"), "patch\n").unwrap();
-        let request = BuildRequest {
-            recipe: "sub/flatpak.yaml".into(),
-            sources: dir.clone(),
-            ..request()
-        };
+        let request = request()
+            .with_recipe("sub/flatpak.yaml")
+            .unwrap()
+            .with_sources(dir.clone())
+            .unwrap();
         let backend = FlatpakBackend::default();
         let declaration = backend.declare(&request).unwrap();
         let sources: Vec<&InputSource> = declaration
@@ -1407,13 +1500,12 @@ modules:
             ]
         );
         assert_eq!(
-            backend
-                .build_command(&request)
-                .unwrap()
+            plan(&backend, &request).unwrap().build_steps()[0]
+                .command
                 .args()
                 .last()
                 .map(String::as_str),
-            Some("sub/flatpak.yaml")
+            Some("SOURCES/sub/flatpak.yaml")
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1459,20 +1551,16 @@ modules:
             std::env::temp_dir().join(format!("buildcrab-flatpak-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("flatpak.yaml"), YAML).unwrap();
-        let request = BuildRequest {
-            sources: dir.clone(),
-            ..request()
-        };
+        let request = request().with_sources(dir.clone()).unwrap();
         let backend = FlatpakBackend::default();
         assert_eq!(backend.declare(&request).unwrap().outputs.len(), 1);
         assert_eq!(
-            backend.build_command(&request).unwrap().program(),
+            plan(&backend, &request).unwrap().build_steps()[0]
+                .command
+                .program(),
             "flatpak-builder"
         );
-        let missing = BuildRequest {
-            recipe: "flatpak.json".into(),
-            ..request
-        };
+        let missing = request.with_recipe("flatpak.json").unwrap();
         assert!(backend.declare(&missing).is_err());
         let rendered = backend.metrics().render();
         assert!(
@@ -1484,7 +1572,7 @@ modules:
             "{rendered}"
         );
         assert!(
-            rendered.contains("builds.flatpak.build_command.ok count=1"),
+            rendered.contains("builds.flatpak.plan.ok count=1"),
             "{rendered}"
         );
         std::fs::remove_dir_all(&dir).unwrap();

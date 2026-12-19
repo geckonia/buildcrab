@@ -617,6 +617,13 @@ impl RpmConfig {
         &self.topdir
     }
 
+    pub fn set_topdir(&mut self, topdir: impl Into<PathBuf>) -> Result<&mut Self, BackendError> {
+        let topdir = topdir.into();
+        validate_path("topdir", &topdir)?;
+        self.topdir = topdir;
+        Ok(self)
+    }
+
     pub fn macros(&self) -> &MacroSet {
         &self.macros
     }

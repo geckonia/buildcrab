@@ -14,13 +14,20 @@ use std::str::FromStr;
 
 use alpm_srcinfo::SourceInfoV1;
 use alpm_types::{Source, SystemArchitecture};
+use std::collections::BTreeMap;
+
+use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildRequest, Declaration, Dependency, Input, InputSource, Output,
-    RecipeBackend,
+    BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
+    PlanContext, RecipeBackend, StagingEntry, StagingSource, staged_dependencies,
+    validate_dependency_flags, validate_request_fields,
 };
+use buildcrab_core::contract::{BuildRequest, ExecutionMode};
+use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 
 use super::{
-    check_unique, recipe_path, validate_bare_filename, validate_recipe_name, validate_request,
+    check_unique, recipe_path, staged_recipe_dir, validate_bare_filename, validate_recipe_name,
+    validate_request, workdir,
 };
 
 /// The Arch backend.
@@ -41,8 +48,8 @@ fn srcinfo_path(request: &BuildRequest) -> PathBuf {
 /// for declaration and for the build command.
 fn parse_arch(request: &BuildRequest) -> Result<SystemArchitecture, BackendError> {
     validate_request(request)?;
-    SystemArchitecture::from_str(&request.arch).map_err(|_| {
-        BackendError::Unsupported(format!("invalid Arch architecture {:?}", request.arch))
+    SystemArchitecture::from_str(request.arch()).map_err(|_| {
+        BackendError::Unsupported(format!("invalid Arch architecture {:?}", request.arch()))
     })
 }
 
@@ -87,7 +94,7 @@ impl RecipeBackend for ArchBackend {
         if packages.is_empty() {
             return Err(BackendError::Unsupported(format!(
                 "no package in .SRCINFO builds for {}",
-                request.arch
+                request.arch()
             )));
         }
         let mut dependencies = Vec::new();
@@ -122,11 +129,11 @@ impl RecipeBackend for ArchBackend {
         let mut inputs = vec![
             Input {
                 name: "recipe".into(),
-                source: InputSource::File(request.recipe.clone()),
+                source: InputSource::File(request.recipe().to_owned()),
             },
             Input {
                 name: "srcinfo".into(),
-                source: InputSource::File(request.recipe.with_file_name(".SRCINFO")),
+                source: InputSource::File(request.recipe().with_file_name(".SRCINFO")),
             },
         ];
         // Input names are unique within a declaration. Split
@@ -138,7 +145,7 @@ impl RecipeBackend for ArchBackend {
             .map(|input| (input.name.clone(), input.source.clone()))
             .collect();
         let recipe_name = request
-            .recipe
+            .recipe()
             .file_name()
             .map(|name| name.to_string_lossy().into_owned());
         // Sources are declared so the engine materializes them
@@ -169,7 +176,7 @@ impl RecipeBackend for ArchBackend {
                         let name = filename.clone().unwrap_or_else(|| location.clone());
                         // Local sources sit beside the PKGBUILD,
                         // in the same form as the recipe inputs.
-                        let parent = request.recipe.parent().unwrap_or_else(|| Path::new(""));
+                        let parent = request.recipe().parent().unwrap_or_else(|| Path::new(""));
                         (name, InputSource::File(parent.join(location)))
                     }
                     Source::SourceUrl {
@@ -235,17 +242,92 @@ impl RecipeBackend for ArchBackend {
         })
     }
 
-    fn build_command(&self, request: &BuildRequest) -> Result<BuildCommand, BackendError> {
-        parse_arch(request)?;
-        validate_recipe_name(request, "PKGBUILD")?;
+    fn capabilities(&self) -> &'static [&'static str] {
+        &["arch"]
+    }
+
+    fn execution_modes(&self) -> &'static [ExecutionMode] {
+        &[ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot]
+    }
+
+    fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+        let request = context.request();
+        if context.mode() == ExecutionMode::DeclarationLess {
+            return Err(BackendError::Unsupported(
+                "arch declaration is static (.SRCINFO); declaration-less mode is not supported"
+                    .into(),
+            ));
+        }
+        validate_request_fields(request, &["checks"])?;
+        validate_dependency_flags(request, &["preinstall", "runscripts", "noinstall"])?;
+        let declaration = self.declare(request)?;
+
+        // pacman installs the resolved local packages; preinstall
+        // dependencies go first.
+        let staged = staged_dependencies(request)?;
+        let mut install_steps = Vec::new();
+        for (id, preinstall) in [("preinstall", true), ("install", false)] {
+            let files: Vec<String> = staged
+                .iter()
+                .filter(|(_, dependency, _)| {
+                    dependency.is_preinstall() == preinstall && !dependency.is_noinstall()
+                })
+                .map(|(_, _, path)| path.display().to_string())
+                .collect();
+            if !files.is_empty() {
+                let mut args = vec!["-U".into(), "--noconfirm".into()];
+                args.extend(files);
+                install_steps.push(Step::install(
+                    id,
+                    InstallPhase::Bulk,
+                    BuildCommand::new("pacman", args)?,
+                ));
+            }
+        }
+        let install = InstallPlan::new(install_steps)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+
+        // Materialized URL sources stage beside the PKGBUILD under
+        // their declared names; makepkg never fetches.
+        let recipe_dir = staged_recipe_dir(request);
+        let mut staging = Vec::new();
+        for input in &declaration.inputs {
+            if let InputSource::Url(url) = &input.source {
+                let name = input.name.strip_prefix("source:").unwrap_or(&input.name);
+                staging.push(StagingEntry {
+                    label: input.name.clone(),
+                    source: StagingSource::Materialized(url.clone()),
+                    destination: recipe_dir.join(name),
+                });
+            }
+        }
+
         // Dependencies are installed by the engine from the
         // declaration, so no --syncdeps/sudo; integrity checks
         // stay on; --holdver keeps artifact names predictable
         // from .SRCINFO. Signing is detached, after the build.
-        BuildCommand::new(
-            "makepkg",
-            vec!["--noconfirm".into(), "--log".into(), "--holdver".into()],
+        let mut args = vec!["--noconfirm".into(), "--log".into(), "--holdver".into()];
+        if request.checks() == Some(false) {
+            args.push("--nocheck".into());
+        }
+        let mut build_step = Step::build("makepkg", BuildCommand::new("makepkg", args)?)
+            .with_workdir(workdir(&recipe_dir)?);
+        if let Some(jobs) = request.jobs() {
+            build_step =
+                build_step.with_env(BTreeMap::from([("MAKEFLAGS".into(), format!("-j{jobs}"))]));
+        }
+        let spec = ArtifactSpec::new(
+            "pkg.tar.zst",
+            format!("{}/*.pkg.tar.zst", recipe_dir.display()),
         )
+        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+        let plan = BuildPlan::new(declaration, context.mode())
+            .with_install(install)
+            .with_staging(staging)
+            .with_build_steps(vec![build_step])
+            .with_artifact_specs(vec![spec]);
+        plan.validate()?;
+        Ok(plan)
     }
 }
 
@@ -267,12 +349,7 @@ mod tests {
         if with_srcinfo {
             std::fs::write(dir.join(".SRCINFO"), SRCINFO).unwrap();
         }
-        let request = BuildRequest {
-            recipe: PathBuf::from("PKGBUILD"),
-            sources: dir.clone(),
-            arch: "x86_64".into(),
-            distro: "arch".into(),
-        };
+        let request = super::super::test_request("PKGBUILD", dir.clone(), "x86_64", "arch");
         (dir, request)
     }
 
@@ -332,12 +409,14 @@ mod tests {
     }
 
     #[test]
-    fn build_command_refuses_non_arch_tokens() {
+    fn plan_refuses_non_arch_tokens() {
         let (dir, mut request) = fixture(true);
         for arch in ["x86-64", "any", "X86_64"] {
-            request.arch = arch.into();
+            request = request.with_arch(arch).unwrap();
             assert!(
-                ArchBackend::new().build_command(&request).is_err(),
+                ArchBackend::new()
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_err(),
                 "{arch}"
             );
         }
@@ -355,6 +434,11 @@ mod tests {
                 .iter()
                 .any(|dep| dep.name.starts_with("cmake"))
         );
+        let plan = ArchBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps()[0].command.program(), "makepkg");
+        assert_eq!(plan.artifact_specs()[0].kind(), "pkg.tar.zst");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -369,7 +453,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("sub/fix.patch"), "patch\n").unwrap();
-        request.recipe = PathBuf::from("sub/PKGBUILD");
+        request = request.with_recipe(PathBuf::from("sub/PKGBUILD")).unwrap();
         let declaration = ArchBackend::new().declare(&request).unwrap();
         let source = declaration
             .inputs
@@ -408,19 +492,24 @@ mod tests {
         std::fs::write(dir.join("custom"), "pkgname=hello\n").unwrap();
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub/custom"), "pkgname=hello\n").unwrap();
+        std::fs::write(dir.join("sub/PKGBUILD"), "pkgname=hello\n").unwrap();
         std::fs::write(dir.join("sub/.SRCINFO"), SRCINFO).unwrap();
         for recipe in ["custom", "sub/custom", ".SRCINFO"] {
-            request.recipe = PathBuf::from(recipe);
+            request = request.with_recipe(PathBuf::from(recipe)).unwrap();
             assert!(ArchBackend::new().declare(&request).is_err(), "{recipe}");
             assert!(
-                ArchBackend::new().build_command(&request).is_err(),
+                ArchBackend::new()
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_err(),
                 "{recipe}"
             );
         }
         for recipe in ["PKGBUILD", "sub/PKGBUILD"] {
-            request.recipe = PathBuf::from(recipe);
+            request = request.with_recipe(PathBuf::from(recipe)).unwrap();
             assert!(
-                ArchBackend::new().build_command(&request).is_ok(),
+                ArchBackend::new()
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_ok(),
                 "{recipe}"
             );
         }

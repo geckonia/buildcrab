@@ -28,14 +28,15 @@ pub use deb::DebBackend;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-use buildcrab_core::backend::{BackendError, BuildRequest};
+use buildcrab_core::backend::BackendError;
+use buildcrab_core::contract::BuildRequest;
 
 /// Recipe path resolved against the source tree.
 pub(crate) fn recipe_path(request: &BuildRequest) -> PathBuf {
-    if request.recipe.is_absolute() {
-        request.recipe.clone()
+    if request.recipe().is_absolute() {
+        request.recipe().to_owned()
     } else {
-        request.sources.join(&request.recipe)
+        request.sources().join(request.recipe())
     }
 }
 
@@ -69,16 +70,20 @@ pub(crate) fn validate_token(what: &str, value: &str) -> Result<(), BackendError
 }
 
 pub(crate) fn validate_request(request: &BuildRequest) -> Result<(), BackendError> {
-    validate_token("target architecture", &request.arch)?;
+    validate_token("target architecture", request.arch())?;
     // `any`/`all`/`noarch` are package architecture classes,
     // not a target a root can be prepared for.
-    if matches!(request.arch.as_str(), "any" | "all" | "noarch") {
+    if matches!(request.arch(), "any" | "all" | "noarch") {
         return Err(BackendError::Unsupported(format!(
             "target architecture {:?} is not a concrete architecture",
-            request.arch
+            request.arch()
         )));
     }
-    validate_token("target distro", &request.distro)
+    validate_token("target distro", request.distro().id())?;
+    if let Some(release) = request.distro().release() {
+        validate_token("target distro release", release)?;
+    }
+    Ok(())
 }
 
 /// Declaration names are unique: a repeated field, package, or
@@ -136,7 +141,7 @@ pub(crate) fn validate_recipe_name(
             _ => None,
         })
         .collect();
-    let actual: Vec<_> = request.recipe.components().collect();
+    let actual: Vec<_> = request.recipe().components().collect();
     let matches = actual.len() >= expected_parts.len()
         && actual[actual.len() - expected_parts.len()..]
             .iter()
@@ -147,9 +152,57 @@ pub(crate) fn validate_recipe_name(
     } else {
         Err(BackendError::InvalidRecipe(format!(
             "recipe {:?} is not named {expected:?}",
-            request.recipe
+            request.recipe()
         )))
     }
+}
+
+/// Source-tree-relative recipe directory inside the staged root:
+/// the engine stages the source tree under the layout sources
+/// directory, so build steps work there.
+pub(crate) fn staged_recipe_dir(request: &BuildRequest) -> PathBuf {
+    let sources = request.root_layout().sources();
+    match request.recipe().parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => sources.join(parent),
+        _ => sources.to_owned(),
+    }
+}
+
+/// Posix workdir for a root-relative directory.
+pub(crate) fn workdir(directory: &Path) -> Result<buildcrab_core::runner::PosixPath, BackendError> {
+    let text = directory.to_str().ok_or_else(|| {
+        BackendError::Unsupported(format!("staged directory {directory:?} is not UTF-8"))
+    })?;
+    buildcrab_core::runner::PosixPath::new(format!("/{text}"))
+        .map_err(|error| BackendError::Unsupported(error.to_string()))
+}
+
+#[cfg(test)]
+pub(crate) fn test_root() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(r"C:\build\root")
+    } else {
+        PathBuf::from("/build/root")
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_request(
+    recipe: &str,
+    sources: PathBuf,
+    arch: &str,
+    distro: &str,
+) -> BuildRequest {
+    use buildcrab_core::contract::{DistroConfig, RootLayout};
+    BuildRequest::new(
+        None,
+        recipe,
+        sources,
+        arch,
+        DistroConfig::new(distro).unwrap(),
+        RootLayout::new(test_root()).unwrap(),
+    )
+    .unwrap()
 }
 
 #[cfg(test)]
@@ -158,12 +211,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn request(arch: &str, distro: &str) -> BuildRequest {
-        BuildRequest {
-            recipe: PathBuf::from("recipe"),
-            sources: PathBuf::from("."),
-            arch: arch.into(),
-            distro: distro.into(),
-        }
+        test_request("recipe", PathBuf::from("."), arch, distro)
     }
 
     #[test]

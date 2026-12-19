@@ -7,7 +7,8 @@
 
 use std::path::PathBuf;
 
-use buildcrab_core::backend::{BackendError, BuildRequest, InputSource};
+use buildcrab_core::backend::{BackendError, InputSource};
+use buildcrab_core::contract::BuildRequest;
 
 use crate::config::RpmConfig;
 use crate::spec::SpecSummary;
@@ -27,13 +28,22 @@ pub struct TopdirLayout {
 impl TopdirLayout {
     pub fn new(topdir: impl Into<PathBuf>) -> Self {
         let topdir = topdir.into();
+        // A `.` topdir is the root itself; its directories are
+        // bare root-relative names, not `./SOURCES` spellings.
+        let join = |name: &str| {
+            if topdir.as_os_str() == "." {
+                PathBuf::from(name)
+            } else {
+                topdir.join(name)
+            }
+        };
         Self {
-            sources: topdir.join("SOURCES"),
-            specs: topdir.join("SPECS"),
-            build: topdir.join("BUILD"),
-            buildroot: topdir.join("BUILDROOT"),
-            rpms: topdir.join("RPMS"),
-            srpms: topdir.join("SRPMS"),
+            sources: join("SOURCES"),
+            specs: join("SPECS"),
+            build: join("BUILD"),
+            buildroot: join("BUILDROOT"),
+            rpms: join("RPMS"),
+            srpms: join("SRPMS"),
             topdir,
         }
     }
@@ -231,25 +241,25 @@ pub fn staging_plan(
     crate::validate_declaration(request, summary)?;
     let layout = TopdirLayout::from_config(config);
     let recipe_name = request
-        .recipe
+        .recipe()
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| {
             BackendError::InvalidRecipe(format!(
                 "recipe path has no UTF-8 file name: {}",
-                request.recipe.display()
+                request.recipe().display()
             ))
         })?;
     let mut entries = vec![StagedInput {
         label: "recipe".into(),
         kind: StagedKind::Recipe,
-        origin: InputSource::File(request.recipe.clone()),
+        origin: InputSource::File(request.recipe().to_owned()),
         destination: Some(layout.specs.join(recipe_name)),
         include_in_srpm: true,
     }];
     for input in &summary.inputs {
         let kind = kind_for_label(&input.label);
-        let origin = crate::input_source(&request.sources, &input.value)?;
+        let origin = crate::input_source(request.sources(), &input.value)?;
         let destination = destination_name(&origin).map(|name| layout.sources.join(name));
         if let Some(destination) = &destination
             && entries
@@ -285,12 +295,15 @@ mod tests {
             "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/demo-1.tar.gz\nPatch0: fix.patch\nNoPatch: 0\n",
         )
         .unwrap();
-        let request = BuildRequest {
-            recipe: "demo.spec".into(),
-            sources: "sources".into(),
-            arch: "x86_64".into(),
-            distro: "example".into(),
-        };
+        let request = BuildRequest::new(
+            None,
+            "demo.spec",
+            "sources",
+            "x86_64",
+            buildcrab_core::contract::DistroConfig::new("example").unwrap(),
+            buildcrab_core::contract::RootLayout::new(crate::test_root()).unwrap(),
+        )
+        .unwrap();
         let plan = staging_plan(&RpmConfig::default(), &request, &summary).unwrap();
         let destinations: Vec<Option<&Path>> = plan
             .entries

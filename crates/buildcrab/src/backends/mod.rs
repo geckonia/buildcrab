@@ -100,14 +100,15 @@ pub(crate) fn check_unique(
 
 /// A declared file name must be one bare component: no path
 /// separators, no `.`/`..`, not empty, and not option- or
-/// glob-shaped (leading `-`, any `*`): declared names are
-/// materialized host-side and reach argv and artifact lists.
+/// glob-shaped (leading `-`, any of `*?[]{}` — the core
+/// artifact-glob syntax): declared names are materialized
+/// host-side and reach argv and artifact lists.
 pub(crate) fn validate_bare_filename(what: &str, name: &str) -> Result<(), BackendError> {
     if name.is_empty()
         || name.contains('/')
         || name.contains('\\')
         || name.starts_with('-')
-        || name.contains('*')
+        || name.contains(['*', '?', '[', ']', '{', '}'])
         || matches!(name, "." | "..")
     {
         Err(BackendError::InvalidRecipe(format!(
@@ -202,7 +203,10 @@ mod tests {
         for name in ["fix.patch", ".SRCINFO", "hello_1.0-1_amd64.deb"] {
             assert!(validate_bare_filename("name", name).is_ok(), "{name}");
         }
-        for name in ["", ".", "..", "a/b", "a\\b", "-foo", "*", "a*b"] {
+        for name in [
+            "", ".", "..", "a/b", "a\\b", "-foo", "*", "a*b", "a?b", "a[1]b", "a]b", "a{b,c}d",
+            "a}b",
+        ] {
             assert!(validate_bare_filename("name", name).is_err(), "{name}");
         }
     }

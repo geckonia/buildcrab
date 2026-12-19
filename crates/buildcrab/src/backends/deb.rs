@@ -203,6 +203,21 @@ impl RecipeBackend for DebBackend {
                         deps.extend(dependencies(&value)?);
                     }
                 }
+                // Declaration has no conflicts field, so root
+                // prep cannot honour Build-Conflicts*: fail
+                // closed naming the field rather than dropping
+                // it and failing later in dpkg-checkbuilddeps.
+                for field in [
+                    "Build-Conflicts",
+                    "Build-Conflicts-Arch",
+                    "Build-Conflicts-Indep",
+                ] {
+                    if paragraph.get(field).is_some() {
+                        return Err(BackendError::Unsupported(format!(
+                            "debian/control: {field} is not modelled; declaration cannot represent build conflicts"
+                        )));
+                    }
+                }
             } else if let Some(name) = paragraph.get("Package") {
                 if !valid_package_name(&name) {
                     return Err(BackendError::InvalidRecipe(format!(
@@ -216,11 +231,18 @@ impl RecipeBackend for DebBackend {
                     "debian/control Package paragraph",
                     &name,
                 )?;
-                for field in ["Build-Depends", "Build-Depends-Arch", "Build-Depends-Indep"] {
+                for field in [
+                    "Build-Depends",
+                    "Build-Depends-Arch",
+                    "Build-Depends-Indep",
+                    "Build-Conflicts",
+                    "Build-Conflicts-Arch",
+                    "Build-Conflicts-Indep",
+                ] {
                     if paragraph.get(field).is_some() {
                         return Err(BackendError::InvalidRecipe(format!(
                             "debian/control: {field} in a binary paragraph is not read; \
-                             build dependencies belong in the Source paragraph"
+                             build dependency and conflict fields belong in the Source paragraph"
                         )));
                     }
                 }
@@ -580,6 +602,35 @@ mod tests {
     }
 
     #[test]
+    fn build_conflicts_refused() {
+        // Declaration has no conflicts field, so root prep
+        // cannot honour Build-Conflicts*: fail closed naming
+        // the field instead of silently dropping it, in any
+        // case and whatever the value.
+        for (field, value) in [
+            ("Build-Conflicts", "gcc-12"),
+            ("Build-Conflicts-Arch", "gcc-12"),
+            ("Build-Conflicts-Indep", "gcc-12"),
+            ("build-conflicts", "${misc:Conflicts}"),
+        ] {
+            let control =
+                format!("Source: hello\n{field}: {value}\n\nPackage: hello\nArchitecture: amd64\n");
+            let (dir, request) = fixture(&control);
+            let result = DebBackend::new().declare(&request);
+            assert!(
+                matches!(&result, Err(BackendError::Unsupported(message))
+                    if message.to_ascii_lowercase().contains(&field.to_ascii_lowercase())),
+                "{field}: {value}: {result:?}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // In a binary paragraph the field is not read either.
+        assert!(declare_err(
+            "Source: hello\n\nPackage: hello\nArchitecture: amd64\nBuild-Conflicts: gcc-12\n"
+        ));
+    }
+
+    #[test]
     fn changes_duplicate_fields_refused() {
         let text = "Format: 1.8\nFiles:\n 0123456789abcdef0123456789abcdef 1234 utils optional hello_1.0-1_amd64.deb\nFiles:\n 0123456789abcdef0123456789abcdef 1234 utils optional other_1.0-1_amd64.deb\n";
         assert!(artifacts_from_changes(text).is_err());
@@ -592,7 +643,13 @@ mod tests {
             artifacts_from_changes(text).unwrap(),
             ["hello_1.0-1_amd64.deb"]
         );
-        for name in ["-hello.deb", "*.deb"] {
+        for name in [
+            "-hello.deb",
+            "*.deb",
+            "hello?.deb",
+            "hello[1].deb",
+            "hello{a,b}.deb",
+        ] {
             let text = format!(
                 "Format: 1.8\nFiles:\n 0123456789abcdef0123456789abcdef 1234 utils optional {name}\n"
             );

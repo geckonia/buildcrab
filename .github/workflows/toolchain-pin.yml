@@ -1,0 +1,33 @@
+# Monthly check of the dtolnay/rust-toolchain SHA pin.
+#
+# Every workflow pins the toolchain action to the v1 tag commit.
+# The shared toolchain-pin action fails when the pin is not one
+# SHA across the workflow files or no longer resolves upstream.
+# The tag is immutable and Dependabot tracks it, so the age limit
+# is zero: resolve-only.
+name: toolchain-pin
+
+on:
+  schedule:
+    - cron: "0 7 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  toolchain-pin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: geckonia/shared-ci-actions/toolchain-pin@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          max-age-days: "0"
+          branch: v1
+          token: ${{ github.token }}

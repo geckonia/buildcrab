@@ -17,4 +17,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+      - uses: geckonia/shared-ci-actions/dependency-review@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          fail-on-severity: low
+          comment-summary-in-pr: never
+          # Mirrors deny.toml.
+          allow-licenses: 'Apache-2.0, MIT, Unicode-3.0'
+          # rust-cache is CI-only.
+          allow-dependencies-licenses: 'pkg:githubactions/swatinem/rust-cache'

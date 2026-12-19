@@ -96,10 +96,16 @@ impl RecipeBackend for ApkBackend {
             .with_env(env);
         let spec = ArtifactSpec::new("apk", format!("{}/**/*.apk", other.display()))
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+        let index = ArtifactSpec::new(
+            "apk-index",
+            format!("{}/**/APKINDEX.tar.gz", other.display()),
+        )
+        .map(|spec| spec.optional())
+        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
         let plan = BuildPlan::new(Declaration::default(), context.mode())
             .with_directories(vec![other])
             .with_build_steps(vec![build_step])
-            .with_artifact_specs(vec![spec]);
+            .with_artifact_specs(vec![spec, index]);
         plan.validate()?;
         Ok(plan)
     }

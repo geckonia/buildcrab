@@ -239,6 +239,7 @@ dependencies = [
  "clap_complete",
  "clap_mangen",
  "deb822-lossless",
+ "serde_json",
 ]
 
 [[package]]

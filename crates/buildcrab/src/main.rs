@@ -1,22 +1,28 @@
-use buildcrab::{Cli, Command, SUPPORTED_FORMATS};
-use buildcrab_core::Stage;
+use std::process::ExitCode;
+
+use buildcrab::{Cli, Command, registry};
+use buildcrab_core::engine;
 use clap::Parser;
 
-fn main() {
+fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Some(Command::Info) | None => {
-            println!("buildcrab {}", env!("CARGO_PKG_VERSION"));
-            let stages: Vec<&str> = [Stage::Init, Stage::Install, Stage::Scriptlet, Stage::Build]
-                .iter()
-                .map(|s| s.name())
-                .collect();
-            println!("stages: {}", stages.join(", "));
-            if SUPPORTED_FORMATS.is_empty() {
-                println!("supported formats: none yet (see docs/design.md)");
-            } else {
-                println!("supported formats: {}", SUPPORTED_FORMATS.join(", "));
+        Some(Command::Info) | None => match registry().and_then(|registry| engine::info(&registry))
+        {
+            Ok(info) => match serde_json::to_string_pretty(&info) {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("buildcrab: cannot serialize engine info: {error}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(error) => {
+                eprintln!("buildcrab: cannot build engine info: {error}");
+                ExitCode::FAILURE
             }
-        }
+        },
     }
 }

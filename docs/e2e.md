@@ -65,7 +65,7 @@ supported (see `design.md`).
 | Backend | Builder | Image base | Good case | Broken case |
 |---|---|---|---|---|
 | rpm | `rpmbuild -bb` | openSUSE Tumbleweed + `rpm-build` | `buildcrab-e2e-hello-1.2.3-1.noarch.rpm`, metadata via `rpm -qp` | `%install` exits 3 |
-| deb | `dpkg-buildpackage -b` | Ubuntu 24.04 + `dpkg-dev`, `debhelper` | `buildcrab-e2e-hello_1.2.3_all.deb`, metadata via `dpkg-deb --field` | `dh` build override exits 3 |
+| deb | `dpkg-buildpackage -b` | Ubuntu 24.04 + `build-essential`, `dpkg-dev`, `debhelper` | `buildcrab-e2e-hello_1.2.3_all.deb`, metadata via `dpkg-deb --field` | `dh` build override exits 3 |
 | arch | `makepkg` | Arch Linux + `base-devel` | `buildcrab-e2e-hello-1.2.3-1-any.pkg.tar.zst`, metadata via `.PKGINFO` | `build()` exits 3 |
 | apk | `abuild` | Alpine + `alpine-sdk` | `buildcrab-e2e-hello-1.2.3-r0.apk`, metadata via `.PKGINFO` | `build()` exits 3 |
 | flatpak | `flatpak-builder` + `flatpak build-bundle` | Ubuntu 24.04 + `flatpak-builder` | `org.buildcrab.E2eHello.flatpak` | module build exits 3 |

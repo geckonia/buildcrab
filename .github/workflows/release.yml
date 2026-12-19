@@ -1,5 +1,6 @@
 # Triggered by a bare v-prefixed tag (vX.Y.Z). Builds release binaries,
-# publishes a GitHub release with provenance attestation, and publishes
+# publishes a GitHub release with GPG signatures and provenance
+# attestation, and publishes
 # the crates to crates.io (needs the CARGO_REGISTRY_TOKEN secret).
 name: release
 
@@ -18,14 +19,18 @@ concurrency:
 jobs:
   check-version:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Tag must match workspace version
-        run: |
-          version=$(python3 -c "import tomllib;print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
-          test "v$version" = "$GITHUB_REF_NAME"
+      - uses: geckonia/shared-ci-actions/check-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        id: version
+        with:
+          inherit-members: |
+            crates/buildcrab/Cargo.toml
+            crates/buildcrab-core/Cargo.toml
 
   build:
     needs: check-version
@@ -78,7 +83,13 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           merge-multiple: true
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      - uses: geckonia/shared-ci-actions/sign-artifacts@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+          fingerprint: ${{ secrets.GPG_SIGNING_FINGERPRINT }}
+          files: buildcrab-*.tar.gz
+      - uses: geckonia/shared-ci-actions/attest-provenance@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           subject-path: buildcrab-*.tar.gz
       # Draft release: a visible release must not announce a version
@@ -89,13 +100,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" buildcrab-*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$GITHUB_REF_NAME" buildcrab-*.tar.gz buildcrab-*.tar.gz.asc --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$GITHUB_REF_NAME" buildcrab-*.tar.gz --generate-notes --draft --repo "$GITHUB_REPOSITORY"
+            gh release create "$GITHUB_REF_NAME" buildcrab-*.tar.gz buildcrab-*.tar.gz.asc --generate-notes --draft --repo "$GITHUB_REPOSITORY"
           fi
 
   publish-crates-io:
-    needs: release
+    needs: [check-version, release]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -104,44 +115,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - name: Publish crates (core first, then the binary crate)
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          for crate in buildcrab-core buildcrab; do
-            # Existence check against the public crates.io version
-            # endpoint: public index metadata, not an account
-            # operation, so no credential is sent (the publish token
-            # stays scoped to `cargo publish` itself). Only a
-            # confirmed 404 publishes; 200 skips; anything else
-            # (timeout, 429, 5xx) retries, then fails visibly
-            # instead of publishing on an unknown state.
-            attempt=1
-            while :; do
-              status=$(curl -sS --connect-timeout 10 --max-time 30 -o /dev/null -w '%{http_code}' -A "buildcrab-release" \
-                "https://crates.io/api/v1/crates/$crate/$version") || status="000"
-              case "$status" in
-                200)
-                  echo "$crate $version already on crates.io, skipping"
-                  break
-                  ;;
-                404)
-                  cargo publish --locked -p "$crate"
-                  break
-                  ;;
-                *)
-                  if [ "$attempt" -ge 3 ]; then
-                    echo "::error::crates.io lookup for $crate $version returned HTTP $status after $attempt attempts; refusing to publish on unknown state"
-                    exit 1
-                  fi
-                  echo "crates.io lookup for $crate $version returned HTTP $status; retrying"
-                  sleep $((attempt * 10))
-                  attempt=$((attempt + 1))
-                  ;;
-              esac
-            done
-          done
+      - uses: geckonia/shared-ci-actions/crates-publish@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          crates: |
+            buildcrab-core
+            buildcrab
+          version: ${{ needs.check-version.outputs.version }}
+          token: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
   publish-release:
     needs: publish-crates-io
@@ -153,3 +133,38 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release edit "$GITHUB_REF_NAME" --draft=false --repo "$GITHUB_REPOSITORY"
+
+  # Opens the post-release development bump as a PR with rebase
+  # auto-merge, so main stops carrying the shipped version. The
+  # shared action authenticates every write with the PAT input;
+  # the job token only reads.
+  post-release-bump:
+    needs: [check-version, publish-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: geckonia/shared-ci-actions/post-release-bump@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          token: ${{ secrets.LOCKFILE_REFRESH_TOKEN }}
+          released: ${{ needs.check-version.outputs.version }}
+          paths: |
+            Cargo.toml
+            crates/buildcrab/Cargo.toml
+            Cargo.lock
+            man
+            completions
+          allowed: |
+            ^Cargo\.toml$
+            ^crates/buildcrab/Cargo\.toml$
+            ^Cargo\.lock$
+            ^man/[^/]*\.1$
+            ^completions/[^/]*$

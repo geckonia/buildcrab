@@ -19,16 +19,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      - run: bash scripts/bump-version-stale-check-test.sh
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           toolchain: stable
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: bash scripts/bump-version-stale-check-test.sh
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets --features gen --locked -- -D warnings
-      - run: cargo test --locked
-      - run: cargo test --locked --features gen --bin buildcrab-gen
+          components: rustfmt,clippy
+          cache: "true"
+          checks: fmt,clippy,test
+          clippy-args: "--all-targets --features gen --locked -- -D warnings"
+          test-args: "--locked"
+          gen-bin: buildcrab-gen
 
   rust-beta:
     runs-on: ubuntu-latest
@@ -38,26 +38,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           toolchain: beta
           components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --all-targets --features gen --locked -- -D warnings
-      - run: cargo test --locked
+          cache: "true"
+          checks: clippy,test
+          clippy-args: "--all-targets --features gen --locked -- -D warnings"
+          test-args: "--locked"
 
   rust-msrv:
     runs-on: ubuntu-latest
-    env:
-      RUSTUP_TOOLCHAIN: "1.100"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      # The toolchain is derived from Cargo.toml `rust-version` (the
+      # single source of truth) by the shared read-rust-version step,
+      # which also exports RUSTUP_TOOLCHAIN so the derived toolchain
+      # outranks rust-toolchain.toml; rust-checks asserts it.
+      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        id: toolchain
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
-          toolchain: "1.100"
-      - run: cargo check --all-targets --features gen --locked
+          toolchain: ${{ steps.toolchain.outputs.value }}
+          checks: check
+          check-args: "--all-targets --features gen --locked"
 
   rust-macos:
     runs-on: macos-latest
@@ -65,13 +71,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --locked
-      - run: cargo clippy --all-targets --features gen --locked -- -D warnings
+          cache: "true"
+          checks: test,clippy
+          clippy-args: "--all-targets --features gen --locked -- -D warnings"
+          test-args: "--locked"
 
   rust-windows:
     runs-on: windows-latest
@@ -79,13 +86,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --locked
-      - run: cargo clippy --all-targets --features gen --locked -- -D warnings
+          cache: "true"
+          checks: test,clippy
+          clippy-args: "--all-targets --features gen --locked -- -D warnings"
+          test-args: "--locked"
 
   rust-deny:
     runs-on: ubuntu-latest
@@ -96,10 +104,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - run: cargo install cargo-deny@0.21.0 --locked
-      - run: cargo install cargo-audit@0.23.0 --locked
-      - run: cargo deny check
-      - run: cargo audit
+      - uses: geckonia/shared-ci-actions/rust-deny@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          audit: "true"
 
   rust-bench:
     # Benchmarks compile in CI; absolute timings on shared runners
@@ -109,8 +116,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo bench --locked --workspace --no-run
+          cache: "true"
+          checks: bench
+          bench-args: "--locked --workspace --no-run"

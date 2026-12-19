@@ -15,3 +15,7 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+name = "colored"

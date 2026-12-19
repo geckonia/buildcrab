@@ -23,5 +23,5 @@ jobs:
           comment-summary-in-pr: never
           # Mirrors deny.toml.
           allow-licenses: 'Apache-2.0, MIT, Unicode-3.0'
-          # rust-cache is CI-only.
-          allow-dependencies-licenses: 'pkg:githubactions/swatinem/rust-cache'
+          # rust-cache is CI-only; colored MPL-2.0 exception mirrors deny.toml.
+          allow-dependencies-licenses: 'pkg:githubactions/swatinem/rust-cache, pkg:cargo/colored'

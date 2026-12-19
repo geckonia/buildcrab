@@ -23,6 +23,12 @@
 #     bash stand-up.sh
 #   BUILD_ENGINE=/harness/capture-shim.sh bash stand-up.sh
 #     (capture arm; default is the stock engine)
+#   COMPOSE="docker compose" bash stand-up.sh
+#     (CI venue; the default is rootless podman. The worker is
+#     privileged under either engine: rootless podman maps that
+#     into a user namespace, docker on a CI runner does not.)
+#   FIXTURE_TIER=full bash stand-up.sh
+#     (whole corpus; the default smoke tier is buildcrab-hello)
 #
 # State (OBS checkout, captures) lives under HARNESS_STATE.
 # The instance is loopback-only on FRONTEND_PORT (default 3000)
@@ -41,25 +47,46 @@ export FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 export OBS_SOURCE_DIR="${OBS_SOURCE_DIR:-$HARNESS_STATE/obs}"
 export HARNESS_DIR
 export CONTAINER_USERID="${CONTAINER_USERID:-$(id -u)}"
+# One engine for the whole stack: provision.sh, the worker, and
+# every exec below must agree, so COMPOSE is resolved once here
+# and exported for provision.sh (which honours an explicit COMPOSE
+# untouched). ENGINE is the container CLI behind the compose
+# command, used for exec/restart/inspect.
+export COMPOSE="${COMPOSE:-podman compose}"
+ENGINE="${ENGINE:-$(basename "${COMPOSE%% *}")}"
+case "$ENGINE" in
+    podman|docker) ;;
+    *)
+        echo "ENGINE must be podman or docker: got '$ENGINE' (COMPOSE='$COMPOSE')" >&2
+        exit 1
+        ;;
+esac
 BASE_URL="http://127.0.0.1:$FRONTEND_PORT"
 BACKEND_CONTAINER="$COMPOSE_PROJECT_NAME-backend-1"
 WORKER_CONTAINER="$COMPOSE_PROJECT_NAME-worker-1"
 
 compose() {
-    podman compose \
-        -f "$GEECTL_DIR/tests/live/docker-compose.yml" \
-        -f "$GEECTL_DIR/tests/live/docker-compose.podman.yml" \
-        -f "$HARNESS_DIR/docker-compose.worker.yml" "$@"
+    # The podman override carries keep-id user mapping, which
+    # docker rejects; it loads only under podman, matching
+    # provision.sh.
+    local files=(-f "$GEECTL_DIR/tests/live/docker-compose.yml")
+    if [ "$ENGINE" = podman ]; then
+        files+=(-f "$GEECTL_DIR/tests/live/docker-compose.podman.yml")
+    fi
+    files+=(-f "$HARNESS_DIR/docker-compose.worker.yml")
+    # COMPOSE is a word list (e.g. `docker compose`), split on purpose.
+    # shellcheck disable=SC2086
+    $COMPOSE "${files[@]}" "$@"
 }
 
 mkdir -p "$HARNESS_STATE" "$HARNESS_DIR/captures"
 
-echo "Provisioning OBS instance (project $COMPOSE_PROJECT_NAME) ..."
+echo "Provisioning OBS instance (project $COMPOSE_PROJECT_NAME, engine $ENGINE) ..."
 # provision.sh refuses to run over a stack that is already up;
 # a rerun of this script (new engine arm, fixture refresh) skips
 # straight to the worker/fixture steps when the API answers.
 if curl -fsS -o /dev/null "$BASE_URL/about" 2>/dev/null \
-    && podman container exists "$BACKEND_CONTAINER"; then
+    && "$ENGINE" container inspect "$BACKEND_CONTAINER" >/dev/null 2>&1; then
     echo "Instance already up at $BASE_URL; skipping provision."
 else
     LIVE_ENABLE_DOD=1 bash "$GEECTL_DIR/tests/live/provision.sh"
@@ -71,32 +98,44 @@ if ! grep -q '^\$BSConfig::sign = undef;' "$bsconfig"; then
     # shellcheck disable=SC2016 # literal Perl, no shell expansion
     printf '%s\n' '$BSConfig::sign = undef;' '1;' >> "$bsconfig"
     echo "Signing disabled in backend config; restarting backend ..."
-    podman restart "$BACKEND_CONTAINER" >/dev/null
+    "$ENGINE" restart "$BACKEND_CONTAINER" >/dev/null
     # The worker wedges when the backend restarts under it; it is
     # (re)created below, after the backend is back.
     # /about needs only frontend+db; also wait for the backend
     # source server process, which fixture writes go through.
+    backend_ready=
     for _ in $(seq 1 30); do
         if curl -fsS -o /dev/null "$BASE_URL/about" 2>/dev/null \
-            && podman exec "$BACKEND_CONTAINER" sh -c 'ps aux | grep -q "[b]s_srcserver"'; then
+            && "$ENGINE" exec "$BACKEND_CONTAINER" sh -c 'ps aux | grep -q "[b]s_srcserver"'; then
+            backend_ready=1
             break
         fi
         sleep 5
     done
-    curl -fsS -o /dev/null "$BASE_URL/about"
-    sleep 5
+    if [ -z "$backend_ready" ]; then
+        echo "stand-up: backend did not come back after restart (no /about or no bs_srcserver within 150s)" >&2
+        "$ENGINE" logs --tail 40 "$BACKEND_CONTAINER" >&2 2>&1 || true
+        exit 1
+    fi
 fi
 
-if ! podman exec "$BACKEND_CONTAINER" sh -c 'ps aux | grep -q "[b]s_dodup"'; then
+if ! "$ENGINE" exec "$BACKEND_CONTAINER" sh -c 'ps aux | grep -q "[b]s_dodup"'; then
     echo "Starting bs_dodup ..."
-    podman exec -d "$BACKEND_CONTAINER" \
+    "$ENGINE" exec -d "$BACKEND_CONTAINER" \
         /obs/src/backend/bs_dodup --logfile /srv/obs/log/bs_dodup.log
 fi
 
 echo "Starting worker (engine: ${BUILD_ENGINE:-stock}) ..."
 compose up -d --force-recreate worker
+if [ "$("$ENGINE" container inspect -f '{{.State.Running}}' "$WORKER_CONTAINER" 2>/dev/null)" != "true" ]; then
+    echo "stand-up: worker container $WORKER_CONTAINER is not running after start" >&2
+    "$ENGINE" logs --tail 40 "$WORKER_CONTAINER" >&2 2>&1 || true
+    exit 1
+fi
 
 echo "Creating fixture project ..."
+ENGINE="$ENGINE" \
+FIXTURE_TIER="${FIXTURE_TIER:-smoke}" \
 GEECTL_LIVE_URL="$BASE_URL" \
 BACKEND_CONTAINER="$BACKEND_CONTAINER" \
 TUMBLEWEED_CONF="${TUMBLEWEED_CONF:-$GEECTL_DIR/tests/local_build_e2e/tumbleweed.conf}" \

@@ -2,7 +2,9 @@
 # Create the buildcrab stage 2 fixture on the local OBS instance:
 # project buildcrab:stage2 with a download-on-demand Tumbleweed
 # repository, the Tumbleweed build config as _config, and the
-# buildcrab-hello smoke package. Shape follows geectl's
+# corpus packages for the tier (FIXTURE_TIER=smoke, the default,
+# is buildcrab-hello alone; full adds the C, Python, failing, and
+# unresolvable corpus packages). Shape follows geectl's
 # tests/local_build_e2e/provision-fixture.sh; the difference is
 # that here the scheduler dispatches to a real worker instead of
 # the package being built locally.
@@ -12,6 +14,9 @@
 #   BACKEND_CONTAINER=buildcrab-stage2-backend-1 \
 #   TUMBLEWEED_CONF=/path/to/tumbleweed.conf \
 #     bash provision-fixture.sh
+# ENGINE names the container CLI holding the backend (podman by
+# default, docker in CI); it must match the engine stand-up.sh
+# provisioned the stack under.
 # The config must match the current Tumbleweed repository: the
 # copy inside the OBS checkout's obs-build submodule is stale
 # (old gcc/macroserial) and does not resolve against it.
@@ -26,6 +31,43 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT="buildcrab:stage2"
 REPO="standard"
 PACKAGE="buildcrab-hello"
+ENGINE="${ENGINE:-podman}"
+case "$ENGINE" in
+    podman|docker) ;;
+    *)
+        echo "ENGINE must be podman or docker: got '$ENGINE'" >&2
+        exit 1
+        ;;
+esac
+# The download-on-demand base URL. The default is the public
+# redirector; CI overrides it with the content CDN, which serves
+# the same repository directly: from a GitHub runner the
+# redirector picks a mirror whose connection times out, and the
+# metadata fetch never lands. Content is checksum-verified by
+# bs_dodup either way.
+DOD_URL="${DOD_URL:-https://download.opensuse.org/tumbleweed/repo/oss/}"
+case "$DOD_URL" in
+    https://*/*) ;;
+    *)
+        echo "DOD_URL must be an https URL with a path: got '$DOD_URL'" >&2
+        exit 1
+        ;;
+esac
+case "$DOD_URL" in
+    *['"<> ']*)
+        echo "DOD_URL must not contain quotes, angle brackets, or spaces: got '$DOD_URL'" >&2
+        exit 1
+        ;;
+esac
+FIXTURE_TIER="${FIXTURE_TIER:-smoke}"
+case "$FIXTURE_TIER" in
+    smoke) PACKAGES=(buildcrab-hello) ;;
+    full) PACKAGES=(buildcrab-hello buildcrab-c buildcrab-python buildcrab-failing buildcrab-unresolvable) ;;
+    *)
+        echo "FIXTURE_TIER must be smoke or full: got '$FIXTURE_TIER'" >&2
+        exit 1
+        ;;
+esac
 ARCH="${FIXTURE_ARCH:-x86_64}"
 case "$ARCH" in
     ''|*[!A-Za-z0-9_]*)
@@ -41,8 +83,8 @@ DOD_RECHECK_TIMEOUT_SECONDS="${FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS:-1200}"
 auth=(-u "Admin:opensuse")
 dod_cookie="/srv/obs/build/$PROJECT/$REPO/$ARCH/:full/doddata.cookie"
 
-created_at="$(podman exec "$BACKEND_CONTAINER" date +%s)"
-cookie_before="$(podman exec "$BACKEND_CONTAINER" cat "$dod_cookie" 2>/dev/null | awk '{print $1}' || true)"
+created_at="$("$ENGINE" exec "$BACKEND_CONTAINER" date +%s)"
+cookie_before="$("$ENGINE" exec "$BACKEND_CONTAINER" cat "$dod_cookie" 2>/dev/null | awk '{print $1}' || true)"
 
 echo "Creating fixture project $PROJECT on $BASE_URL ..."
 curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
@@ -58,50 +100,50 @@ curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml'
     <disable/>
   </publish>
   <repository name="$REPO">
-    <download arch="$ARCH" url="https://download.opensuse.org/tumbleweed/repo/oss/" repotype="rpmmd"/>
+    <download arch="$ARCH" url="$DOD_URL" repotype="rpmmd"/>
     <arch>$ARCH</arch>
   </repository>
 </project>
-XML
-
-echo "Creating fixture package $PACKAGE ..."
-curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
-    --data-binary @- "$BASE_URL/source/$PROJECT/$PACKAGE/_meta" <<XML
-<package name="$PACKAGE" project="$PROJECT"><title>buildcrab harness smoke package</title><description>Smoke package for the buildcrab OBS harness.</description></package>
 XML
 
 echo "Uploading fixture project config ..."
 curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
     --data-binary @"$TUMBLEWEED_CONF" "$BASE_URL/source/$PROJECT/_config"
 
-echo "Uploading fixture spec ..."
-curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
-    --data-binary @"$SCRIPT_DIR/buildcrab-hello.spec" \
-    "$BASE_URL/source/$PROJECT/$PACKAGE/buildcrab-hello.spec"
+for pkg in "${PACKAGES[@]}"; do
+    echo "Creating fixture package $pkg ..."
+    curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
+        --data-binary @- "$BASE_URL/source/$PROJECT/$pkg/_meta" <<XML
+<package name="$pkg" project="$PROJECT"><title>buildcrab harness corpus package</title><description>Corpus package for the buildcrab OBS harness.</description></package>
+XML
+    curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
+        --data-binary @"$SCRIPT_DIR/$pkg.spec" \
+        "$BASE_URL/source/$PROJECT/$pkg/$pkg.spec"
+done
 
 echo "Waiting for the download-on-demand daemon to recheck $PROJECT/$REPO ..."
 deadline=$((SECONDS + DOD_RECHECK_TIMEOUT_SECONDS))
 while true; do
-    printf '%s\n' "$PROJECT/$REPO" | podman exec -i "$BACKEND_CONTAINER" \
+    printf '%s\n' "$PROJECT/$REPO" | "$ENGINE" exec -i "$BACKEND_CONTAINER" \
         tee /srv/obs/dods/buildcrab-stage2.recheck >/dev/null 2>&1 || true
     # bs_dodup only rescans its directory on startup or when
     # .changed appears; on a fixture rerun the scheduler does not
     # rewrite the doddata entry, so touch it here.
-    podman exec "$BACKEND_CONTAINER" touch /srv/obs/dods/.changed >/dev/null 2>&1 || true
-    cookie_epoch="$(podman exec "$BACKEND_CONTAINER" cat "$dod_cookie" 2>/dev/null | awk '{print $1}' || true)"
+    "$ENGINE" exec "$BACKEND_CONTAINER" touch /srv/obs/dods/.changed >/dev/null 2>&1 || true
+    cookie_epoch="$("$ENGINE" exec "$BACKEND_CONTAINER" cat "$dod_cookie" 2>/dev/null | awk '{print $1}' || true)"
     if [ -n "$cookie_epoch" ] && { [ "$cookie_epoch" -gt "$created_at" ] 2>/dev/null || [ "$cookie_epoch" != "$cookie_before" ]; }; then
         echo "Download-on-demand daemon rechecked $PROJECT/$REPO."
         break
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then
         echo "download-on-demand daemon did not recheck $PROJECT/$REPO within ${DOD_RECHECK_TIMEOUT_SECONDS}s" >&2
-        podman exec "$BACKEND_CONTAINER" sh -c 'ls -la /srv/obs/dods/ 2>&1; tail -40 /srv/obs/log/bs_dodup.log 2>&1' >&2 || true
+        "$ENGINE" exec "$BACKEND_CONTAINER" sh -c 'ls -la /srv/obs/dods/ 2>&1; tail -40 /srv/obs/log/bs_dodup.log 2>&1' >&2 || true
         exit 1
     fi
     sleep 10
 done
 
-echo "Waiting for the buildinfo to resolve ..."
+echo "Waiting for the $PACKAGE buildinfo to resolve ..."
 buildinfo_url="$BASE_URL/build/$PROJECT/$REPO/$ARCH/$PACKAGE/_buildinfo"
 deadline=$((SECONDS + POLL_TIMEOUT_SECONDS))
 body_file="$(mktemp)"
@@ -128,10 +170,19 @@ while true; do
     if [ "$SECONDS" -ge "$deadline" ]; then
         echo "buildinfo did not resolve within ${POLL_TIMEOUT_SECONDS}s" >&2
         printf '%s\n' "$last_body" >&2
+        "$ENGINE" exec "$BACKEND_CONTAINER" sh -c \
+            'ls -la /srv/obs/dods/.failed/ 2>&1; cat /srv/obs/dods/.failed/* 2>/dev/null; tail -40 /srv/obs/log/bs_dodup.log 2>&1' >&2 || true
         exit 1
     fi
     if [ $((attempt % 6)) -eq 0 ]; then
         echo "still waiting for the buildinfo ($attempt polls) ..."
+        # bs_dodup stamps the cookie even when the fetch errors,
+        # and its next scheduled check is far out; keep requesting
+        # a recheck so one transient fetch failure recovers here
+        # instead of leaving the repository unresolvable.
+        printf '%s\n' "$PROJECT/$REPO" | "$ENGINE" exec -i "$BACKEND_CONTAINER" \
+            tee /srv/obs/dods/buildcrab-stage2.recheck >/dev/null 2>&1 || true
+        "$ENGINE" exec "$BACKEND_CONTAINER" touch /srv/obs/dods/.changed >/dev/null 2>&1 || true
     fi
     sleep 10
 done

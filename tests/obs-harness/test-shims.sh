@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Unit checks for the harness shims that do not need a live OBS:
-# capture-shim delegation/recording/redaction and
-# mknod-bind-shim argument forms. The live path is proven by
-# stand-up.sh against a real instance.
+# Unit checks for the harness shims and driver that do not need a
+# live OBS: capture-shim delegation/recording/redaction,
+# mknod-bind-shim argument forms, and run-harness.sh arm
+# selection/freshness/capture correlation against stubbed
+# stand-up and OBS responses. The live path is proven by
+# stand-up.sh against a real instance. CI runs this before the
+# stack stand-up.
 set -euo pipefail
 
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -89,5 +92,121 @@ bash "$HARNESS_DIR/mknod-bind-shim.sh" -m640 -- "$tmp/dev/loop96" b 7 96 2>/dev/
 [ -f "$tmp/dev/loop96" ] || fail_test "mknod target after -- lost"
 bash "$HARNESS_DIR/mknod-bind-shim.sh" -- "$tmp/dev/loop95" b 7 95 2>/dev/null
 [ -f "$tmp/dev/loop95" ] || fail_test "mknod bare -- target lost"
+
+# Driver checks: stub stand-up.sh and curl, run the real
+# run-harness.sh smoke tier. The stub OBS always reports a stale
+# succeeded result; only a rebuild that records a newer
+# job-history entry (and, for the capture arm, a new
+# buildcrab-hello.spec capture after stand-up) may pass.
+# Modes: happy, unchanged, fresh-failed, wrong-spec,
+# pre-rebuild, stale-stock, stale-capture.
+run_driver_case() {
+    local mode="$1" want_exit="$2" want_text="$3"
+    local dir="$tmp/driver-$mode"
+    mkdir -p "$dir/harness/captures" "$dir/bin"
+    cp "$HARNESS_DIR/run-harness.sh" "$dir/harness/"
+    echo 100 > "$dir/jobend"
+    echo 0 > "$dir/rebuilds"
+    cat > "$dir/harness/stand-up.sh" <<EOF
+#!/usr/bin/env bash
+echo "BUILD_ENGINE=[\${BUILD_ENGINE-<unset>}]" >> "$dir/engines"
+if [ "\${BUILD_ENGINE:-}" = "/harness/capture-shim.sh" ] && [ "$mode" = "pre-rebuild" ]; then
+    mkdir -p "$dir/harness/captures/pre1/inputs"
+    printf -- '--root\n/tmp/root\nbuildcrab-hello.spec\n' > "$dir/harness/captures/pre1/argv"
+    echo 0 > "$dir/harness/captures/pre1/exit-code"
+    echo x > "$dir/harness/captures/pre1/inputs/.build.config"
+    echo x > "$dir/harness/captures/pre1/inputs/.build.rpmlist"
+fi
+EOF
+    cat > "$dir/bin/curl" <<EOF
+#!/usr/bin/env bash
+url="\${@: -1}"
+case "\$url" in
+    *cmd=rebuild*)
+        n=\$((\$(cat "$dir/rebuilds") + 1))
+        echo "\$n" > "$dir/rebuilds"
+        case "$mode" in
+            stale-stock) ;;
+            stale-capture)
+                if [ "\$n" -eq 1 ]; then
+                    echo 200 > "$dir/jobend"
+                fi
+                ;;
+            *)
+                echo \$((\$(cat "$dir/jobend") + 100)) > "$dir/jobend"
+                ;;
+        esac
+        if [ "\$n" -ge 2 ]; then
+            case "$mode" in
+                wrong-spec) recipe=buildcrab-c.spec ;;
+                pre-rebuild) recipe= ;;
+                *) recipe=buildcrab-hello.spec ;;
+            esac
+            if [ -n "\$recipe" ]; then
+                mkdir -p "$dir/harness/captures/new1/inputs"
+                printf -- '--root\n/tmp/root\n%s\n' "\$recipe" > "$dir/harness/captures/new1/argv"
+                if [ "$mode" = "unchanged" ]; then
+                    echo 2 > "$dir/harness/captures/new1/exit-code"
+                else
+                    echo 0 > "$dir/harness/captures/new1/exit-code"
+                fi
+                echo x > "$dir/harness/captures/new1/inputs/.build.config"
+                echo x > "$dir/harness/captures/new1/inputs/.build.rpmlist"
+            fi
+        fi
+        ;;
+    *_jobhistory*)
+        case "$mode" in
+            unchanged) jcode=unchanged ;;
+            fresh-failed) jcode=failed ;;
+            *) jcode=succeeded ;;
+        esac
+        echo "<jobhistlist><jobhist package='buildcrab-hello' endtime='\$(cat "$dir/jobend")' code='\$jcode'/></jobhistlist>"
+        ;;
+    *_result)
+        echo '<resultlist><result><status package="buildcrab-hello" code="succeeded"/></result></resultlist>'
+        ;;
+    *_log) echo "build log" ;;
+    *)
+        echo '<binarylist><binary filename="_buildenv"/><binary filename="_statistics"/><binary filename="x.rpm"/></binarylist>'
+        ;;
+esac
+EOF
+    chmod +x "$dir/bin/curl"
+    set +e
+    PATH="$dir/bin:$PATH" BUILD_ENGINE=/harness/capture-shim.sh \
+        COMPOSE="true compose" WAIT_TIMEOUT_SECONDS=3 \
+        WAIT_POLL_SECONDS=1 \
+        bash "$dir/harness/run-harness.sh" smoke > "$dir/out" 2>&1
+    local code=$?
+    set -e
+    if [ "$want_exit" = "pass" ] && [ "$code" -ne 0 ]; then
+        cat "$dir/out" >&2
+        fail_test "driver case $mode exited $code, want pass"
+    fi
+    if [ "$want_exit" = "fail" ] && [ "$code" -eq 0 ]; then
+        cat "$dir/out" >&2
+        fail_test "driver case $mode passed, want failure"
+    fi
+    grep -q "$want_text" "$dir/out" || {
+        cat "$dir/out" >&2
+        fail_test "driver case $mode output lacks '$want_text'"
+    }
+    # Inherited BUILD_ENGINE must not leak into the stock arm.
+    [ "$(sed -n 1p "$dir/engines")" = "BUILD_ENGINE=[]" ] \
+        || fail_test "driver case $mode stock arm engine: $(sed -n 1p "$dir/engines")"
+    if [ "$(wc -l < "$dir/engines")" -ge 2 ]; then
+        [ "$(sed -n 2p "$dir/engines")" = "BUILD_ENGINE=[/harness/capture-shim.sh]" ] \
+            || fail_test "driver case $mode capture arm engine: $(sed -n 2p "$dir/engines")"
+    fi
+}
+
+run_driver_case happy pass "smoke tier passed"
+run_driver_case unchanged pass "smoke tier passed"
+run_driver_case fresh-failed fail "fresh job ended 'failed'"
+run_driver_case wrong-spec fail "no new buildcrab-hello.spec capture"
+run_driver_case pre-rebuild fail "no new buildcrab-hello.spec capture"
+run_driver_case stale-stock fail "no fresh job"
+run_driver_case stale-capture fail "no fresh job"
 
 echo "shim tests passed"

@@ -1,6 +1,8 @@
-//! Deb, Arch, and apk backends.
+//! Recipe backends: rpm, deb, Arch, apk, and flatpak in one
+//! crate, one module per format. The binary crate carries only
+//! the CLI; backend parser dependencies live here.
 //!
-//! One shape for all three, mirroring the rpm backend: narrow
+//! One shape for all five: narrow
 //! declaration through a dedicated parser where a static
 //! declaration format exists, and the distro's own build tool
 //! inside the engine-prepared root. The engine owns isolation
@@ -20,10 +22,14 @@
 pub mod apk;
 pub mod arch;
 pub mod deb;
+pub mod flatpak;
+pub mod rpm;
 
 pub use apk::ApkBackend;
 pub use arch::ArchBackend;
 pub use deb::DebBackend;
+pub use flatpak::FlatpakBackend;
+pub use rpm::RpmBackend;
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};

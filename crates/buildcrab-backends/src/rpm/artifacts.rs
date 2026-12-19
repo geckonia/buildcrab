@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use buildcrab_core::backend::BackendError;
 use buildcrab_core::contract::BuildRequest;
 
-use crate::config::RpmConfig;
-use crate::plan::TopdirLayout;
-use crate::spec::SpecSummary;
+use crate::rpm::config::RpmConfig;
+use crate::rpm::plan::TopdirLayout;
+use crate::rpm::spec::SpecSummary;
 
 /// Parsed `name-version-release.arch.rpm` file name. The epoch is
 /// not part of the file name.
@@ -43,18 +43,22 @@ pub fn parse_rpm_file_name(file_name: &str) -> Result<RpmFileName, BackendError>
     // applies, so a name rpmbuild cannot produce does not parse:
     // no slash or leading punctuation in the package name, no
     // epoch colon in the version, no space in the architecture.
-    crate::spec::validate_literal_scalar("package name", name, crate::spec::package_name_grammar())
-        .map_err(|_| invalid())?;
-    crate::spec::validate_literal_scalar(
-        "version",
-        version,
-        crate::spec::version_release_grammar(),
+    crate::rpm::spec::validate_literal_scalar(
+        "package name",
+        name,
+        crate::rpm::spec::package_name_grammar(),
     )
     .map_err(|_| invalid())?;
-    crate::spec::validate_literal_scalar(
+    crate::rpm::spec::validate_literal_scalar(
+        "version",
+        version,
+        crate::rpm::spec::version_release_grammar(),
+    )
+    .map_err(|_| invalid())?;
+    crate::rpm::spec::validate_literal_scalar(
         "release",
         release,
-        crate::spec::version_release_grammar(),
+        crate::rpm::spec::version_release_grammar(),
     )
     .map_err(|_| invalid())?;
     if arch.is_empty()
@@ -168,7 +172,7 @@ pub fn expected_artifacts(
     request: &BuildRequest,
     summary: &SpecSummary,
 ) -> Result<Vec<ExpectedArtifact>, BackendError> {
-    crate::validate_declaration(request, summary)?;
+    crate::rpm::validate_declaration(request, summary)?;
     let layout = TopdirLayout::from_config(config);
     let stage = config.effective_stage();
     // A stage that produces no packages expects no artifacts,
@@ -352,7 +356,7 @@ pub fn scan_artifacts(layout: &TopdirLayout) -> Result<Vec<PathBuf>, BackendErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::parse_spec;
+    use crate::rpm::spec::parse_spec;
 
     fn request() -> BuildRequest {
         BuildRequest::new(
@@ -407,10 +411,10 @@ mod tests {
     fn non_producing_stages_expect_no_artifacts() {
         let summary = parse_spec("Name: demo\nVersion: %{ver}\nRelease: 1\n").unwrap();
         for stage in [
-            crate::config::Stage::Prep,
-            crate::config::Stage::Compile,
-            crate::config::Stage::Install,
-            crate::config::Stage::CheckDependencies,
+            crate::rpm::config::Stage::Prep,
+            crate::rpm::config::Stage::Compile,
+            crate::rpm::config::Stage::Install,
+            crate::rpm::config::Stage::CheckDependencies,
         ] {
             let mut config = RpmConfig::default();
             config.set_stage(Some(stage));
@@ -419,7 +423,7 @@ mod tests {
         }
         // A producing stage still demands literal identity values.
         let mut config = RpmConfig::default();
-        config.set_stage(Some(crate::config::Stage::Source));
+        config.set_stage(Some(crate::rpm::config::Stage::Source));
         assert!(expected_artifacts(&config, &request(), &summary).is_err());
     }
 

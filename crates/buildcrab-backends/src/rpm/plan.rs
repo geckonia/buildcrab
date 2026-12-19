@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use buildcrab_core::backend::{BackendError, InputSource};
 use buildcrab_core::contract::BuildRequest;
 
-use crate::config::RpmConfig;
-use crate::spec::SpecSummary;
+use crate::rpm::config::RpmConfig;
+use crate::rpm::spec::SpecSummary;
 
 /// `_topdir` directory layout `rpmbuild` uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +64,7 @@ impl TopdirLayout {
     }
 
     pub fn rpms_for_arch(&self, arch: &str) -> Result<PathBuf, BackendError> {
-        crate::build::validate_token("target architecture", arch)?;
+        crate::rpm::build::validate_token("target architecture", arch)?;
         Ok(self.rpms.join(arch))
     }
 }
@@ -238,7 +238,7 @@ pub fn staging_plan(
     request: &BuildRequest,
     summary: &SpecSummary,
 ) -> Result<StagingPlan, BackendError> {
-    crate::validate_declaration(request, summary)?;
+    crate::rpm::validate_declaration(request, summary)?;
     let layout = TopdirLayout::from_config(config);
     let recipe_name = request
         .recipe()
@@ -259,7 +259,7 @@ pub fn staging_plan(
     }];
     for input in &summary.inputs {
         let kind = kind_for_label(&input.label);
-        let origin = crate::input_source(request.sources(), &input.value)?;
+        let origin = crate::rpm::input_source(request.sources(), &input.value)?;
         let destination = destination_name(&origin).map(|name| layout.sources.join(name));
         if let Some(destination) = &destination
             && entries
@@ -287,7 +287,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::spec::parse_spec;
+    use crate::rpm::spec::parse_spec;
 
     #[test]
     fn staging_plan_destinations() {

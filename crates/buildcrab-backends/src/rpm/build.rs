@@ -7,7 +7,7 @@ use std::path::Path;
 use buildcrab_core::backend::{BackendError, BuildCommand};
 use buildcrab_core::contract::BuildRequest;
 
-use crate::config::{RpmConfig, Stage};
+use crate::rpm::config::{RpmConfig, Stage};
 
 /// Recipe file names this backend claims, for registry detection.
 pub const RECIPE_PATTERNS: &[&str] = &["*.spec"];
@@ -151,7 +151,7 @@ mod tests {
     use std::num::NonZeroU32;
 
     use super::*;
-    use crate::config::BuildMode;
+    use crate::rpm::config::BuildMode;
 
     fn request() -> BuildRequest {
         BuildRequest::new(
@@ -273,7 +273,7 @@ mod tests {
         let mut config = RpmConfig::default();
         config.set_nodeps(true);
         config.set_nocheck(true);
-        config.set_verbosity(crate::config::Verbosity::Quiet);
+        config.set_verbosity(crate::rpm::config::Verbosity::Quiet);
         config
             .set_buildroot(Some(std::path::PathBuf::from("/build/root")))
             .unwrap();

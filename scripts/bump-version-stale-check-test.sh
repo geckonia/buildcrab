@@ -3,8 +3,8 @@
 #
 # [workspace.package] in Cargo.toml is the single source of the
 # release version and every member manifest inherits it, so a bump
-# moves that one line, the buildcrab-core dependency floors in the
-# buildcrab, buildcrab-flatpak and buildcrab-rpm manifests, the
+# moves that one line, the internal dependency floors in the
+# buildcrab and buildcrab-backends manifests, the
 # lock entries and
 # the generated man pages and completions. A stale copy
 # of any surface's old version on a release surface (root markdown,
@@ -62,7 +62,7 @@ new="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*
 case "$1" in
   update)
     tmp="$(mktemp)"
-    sed -e '/^name = "buildcrab"$/{n;s/^version = "[^"]*"/version = "'"$new"'"/;}' -e '/^name = "buildcrab-core"$/{n;s/^version = "[^"]*"/version = "'"$new"'"/;}' -e '/^name = "buildcrab-flatpak"$/{n;s/^version = "[^"]*"/version = "'"$new"'"/;}' -e '/^name = "buildcrab-rpm"$/{n;s/^version = "[^"]*"/version = "'"$new"'"/;}' Cargo.lock >"$tmp"
+    sed -e '/^name = "buildcrab"$/{n;s/^version = "[^"]*"/version = "'"$new"'"/;}' -e '/^name = "buildcrab-core"$/{n;s/^version = "[^"]*"/version = "'"$new"'"/;}' -e '/^name = "buildcrab-backends"$/{n;s/^version = "[^"]*"/version = "'"$new"'"/;}' Cargo.lock >"$tmp"
     cat "$tmp" > Cargo.lock
     rm -f "$tmp"
     ;;
@@ -108,12 +108,12 @@ make_fixture() {
   local dir="$1"
   mkdir -p "$dir/scripts" "$dir/man" "$dir/completions" "$dir/docs" \
     "$dir/crates/buildcrab" "$dir/crates/buildcrab-core" \
-    "$dir/crates/buildcrab-flatpak" "$dir/crates/buildcrab-rpm"
+    "$dir/crates/buildcrab-backends"
   cp "${BUMP}" "$dir/scripts/bump-version.sh"
   cat > "$dir/Cargo.toml" <<'EOF'
 [workspace]
 resolver = "3"
-members = ["crates/buildcrab", "crates/buildcrab-core", "crates/buildcrab-flatpak", "crates/buildcrab-rpm"]
+members = ["crates/buildcrab", "crates/buildcrab-backends", "crates/buildcrab-core"]
 
 [workspace.package]
 version = "9.9.9" # workspace version
@@ -126,11 +126,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+buildcrab-backends = { version = "9.9.9", path = "../buildcrab-backends" }
 buildcrab-core = { version = "9.9.9", path = "../buildcrab-core" }
-
-[dev-dependencies]
-buildcrab-flatpak = { version = "9.9.9", path = "../buildcrab-flatpak" }
-buildcrab-rpm = { version = "9.9.9", path = "../buildcrab-rpm" }
 EOF
   cat > "$dir/crates/buildcrab-core/Cargo.toml" <<'EOF'
 [package]
@@ -138,18 +135,9 @@ name = "buildcrab-core"
 version.workspace = true
 edition.workspace = true
 EOF
-  cat > "$dir/crates/buildcrab-flatpak/Cargo.toml" <<'EOF'
+  cat > "$dir/crates/buildcrab-backends/Cargo.toml" <<'EOF'
 [package]
-name = "buildcrab-flatpak"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-buildcrab-core = { version = "9.9.9", path = "../buildcrab-core" }
-EOF
-  cat > "$dir/crates/buildcrab-rpm/Cargo.toml" <<'EOF'
-[package]
-name = "buildcrab-rpm"
+name = "buildcrab-backends"
 version.workspace = true
 edition.workspace = true
 
@@ -170,12 +158,9 @@ name = "buildcrab-core"
 version = "9.9.9"
 
 [[package]]
-name = "buildcrab-flatpak"
+name = "buildcrab-backends"
 version = "9.9.9"
 
-[[package]]
-name = "buildcrab-rpm"
-version = "9.9.9"
 EOF
   printf '.TH buildcrab 1 "" "buildcrab 9.9.9"\n' > "$dir/man/buildcrab.1"
   printf '.TH buildcrab-info 1 "" "buildcrab-info 9.9.9"\n' > "$dir/man/buildcrab-info.1"
@@ -257,31 +242,24 @@ run_case() {
 # still inherit.
 assert_bumped() {
   local dir="$1" version="${2:-9.9.10}"
-  local manifest floor flatpak_floor rpm_floor dev_flatpak_floor dev_rpm_floor locked core_locked flatpak_locked rpm_locked
+  local manifest floor backends_floor core_floor locked core_locked backends_locked
   manifest=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.toml" | head -1)
   floor=$(sed -n 's/^[[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/buildcrab/Cargo.toml" | head -1)
-  flatpak_floor=$(sed -n 's/^[[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/buildcrab-flatpak/Cargo.toml" | head -1)
-  rpm_floor=$(sed -n 's/^[[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/buildcrab-rpm/Cargo.toml" | head -1)
-  dev_flatpak_floor=$(sed -n 's/^[[:space:]]*buildcrab-flatpak[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/buildcrab/Cargo.toml" | head -1)
-  dev_rpm_floor=$(sed -n 's/^[[:space:]]*buildcrab-rpm[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/buildcrab/Cargo.toml" | head -1)
+  backends_floor=$(sed -n 's/^[[:space:]]*buildcrab-backends[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/buildcrab/Cargo.toml" | head -1)
+  core_floor=$(sed -n 's/^[[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/buildcrab-backends/Cargo.toml" | head -1)
   locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"buildcrab"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
   core_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"buildcrab-core"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
-  flatpak_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"buildcrab-flatpak"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
-  rpm_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"buildcrab-rpm"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
+  backends_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"buildcrab-backends"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
   if [ "$manifest" != "$version" ] || [ "$floor" != "$version" ] \
-    || [ "$flatpak_floor" != "$version" ] || [ "$locked" != "$version" ] \
-    || [ "$rpm_floor" != "$version" ] || [ "$locked" != "$version" ] \
-    || [ "$core_locked" != "$version" ] || [ "$rpm_locked" != "$version" ] \
-    || [ "$dev_flatpak_floor" != "$version" ] || [ "$dev_rpm_floor" != "$version" ] \
-    || [ "$core_locked" != "$version" ] || [ "$flatpak_locked" != "$version" ]; then
-    echo "FAIL: bumped versions wrong (Cargo.toml=$manifest floors=$floor/$flatpak_floor/$rpm_floor/$dev_flatpak_floor/$dev_rpm_floor Cargo.lock=$locked/$core_locked/$flatpak_locked/$rpm_locked, expected $version)" >&2
+    || [ "$backends_floor" != "$version" ] || [ "$core_floor" != "$version" ] \
+    || [ "$core_locked" != "$version" ] || [ "$backends_locked" != "$version" ]; then
+    echo "FAIL: bumped versions wrong (Cargo.toml=$manifest floors=$floor/$backends_floor/$core_floor Cargo.lock=$locked/$backends_locked/$core_locked, expected $version)" >&2
     failures=1
     return
   fi
   if ! grep -F -q 'version.workspace = true' "$dir/crates/buildcrab/Cargo.toml" \
     || ! grep -F -q 'version.workspace = true' "$dir/crates/buildcrab-core/Cargo.toml" \
-    || ! grep -F -q 'version.workspace = true' "$dir/crates/buildcrab-rpm/Cargo.toml" \
-    || ! grep -F -q 'version.workspace = true' "$dir/crates/buildcrab-flatpak/Cargo.toml"; then
+    || ! grep -F -q 'version.workspace = true' "$dir/crates/buildcrab-backends/Cargo.toml"; then
     echo "FAIL: a manifest stopped inheriting the workspace version" >&2
     failures=1
     return
@@ -425,115 +403,77 @@ rm -f "$dir/Cargo.lock.bak"
 plant "$dir" "lock entry ahead of target"
 run_case "lock entry ahead of target fails" fail "$dir" "refusing to downgrade Cargo.lock buildcrab from 9.9.11 to 9.9.10"
 
-# The flatpak floor and lock entry are surfaces of their own: a
-# lagging flatpak floor synchronizes, one ahead refuses, and a
-# lagging flatpak lock entry synchronizes.
-dir="${TMP}/flatpak-floor-lags"
+# The backends floor and lock entry are surfaces of their own: a
+# lagging backends floor synchronizes, one ahead refuses, and a
+# lagging backends lock entry synchronizes.
+dir="${TMP}/backends-floor-lags"
 make_fixture "$dir"
-sed -i.bak 's/buildcrab-core = { version = "9.9.9"/buildcrab-core = { version = "9.9.8"/' "$dir/crates/buildcrab-flatpak/Cargo.toml"
-rm -f "$dir/crates/buildcrab-flatpak/Cargo.toml.bak"
-plant "$dir" "flatpak floor lags workspace"
-run_case "lagging flatpak floor synchronizes" pass "$dir"
+sed -i.bak 's/buildcrab-core = { version = "9.9.9"/buildcrab-core = { version = "9.9.8"/' "$dir/crates/buildcrab-backends/Cargo.toml"
+rm -f "$dir/crates/buildcrab-backends/Cargo.toml.bak"
+plant "$dir" "backends floor lags workspace"
+run_case "lagging backends floor synchronizes" pass "$dir"
 assert_bumped "$dir"
 
-dir="${TMP}/flatpak-floor-ahead"
+dir="${TMP}/backends-floor-ahead"
 make_fixture "$dir"
-sed -i.bak 's/buildcrab-core = { version = "9.9.9"/buildcrab-core = { version = "9.9.11"/' "$dir/crates/buildcrab-flatpak/Cargo.toml"
-rm -f "$dir/crates/buildcrab-flatpak/Cargo.toml.bak"
-plant "$dir" "flatpak floor ahead of target"
-run_case "flatpak floor ahead of target fails" fail "$dir" "refusing to downgrade crates/buildcrab-flatpak/Cargo.toml buildcrab-core floor from 9.9.11 to 9.9.10"
+sed -i.bak 's/buildcrab-core = { version = "9.9.9"/buildcrab-core = { version = "9.9.11"/' "$dir/crates/buildcrab-backends/Cargo.toml"
+rm -f "$dir/crates/buildcrab-backends/Cargo.toml.bak"
+plant "$dir" "backends floor ahead of target"
+run_case "backends floor ahead of target fails" fail "$dir" "refusing to downgrade crates/buildcrab-backends/Cargo.toml buildcrab-core floor from 9.9.11 to 9.9.10"
 
-dir="${TMP}/flatpak-lock-lags"
+dir="${TMP}/backends-lock-lags"
 make_fixture "$dir"
-sed -i.bak '/^name = "buildcrab-flatpak"$/{n;s/^version = "9.9.9"/version = "9.9.8"/;}' "$dir/Cargo.lock"
+sed -i.bak '/^name = "buildcrab-backends"$/{n;s/^version = "9.9.9"/version = "9.9.8"/;}' "$dir/Cargo.lock"
 rm -f "$dir/Cargo.lock.bak"
-plant "$dir" "flatpak lock entry lags workspace"
-run_case "lagging flatpak lock entry synchronizes" pass "$dir"
+plant "$dir" "backends lock entry lags workspace"
+run_case "lagging backends lock entry synchronizes" pass "$dir"
 assert_bumped "$dir"
 
-dir="${TMP}/flatpak-lock-ahead"
+dir="${TMP}/backends-lock-ahead"
 make_fixture "$dir"
-sed -i.bak '/^name = "buildcrab-flatpak"$/{n;s/^version = "9.9.9"/version = "9.9.11"/;}' "$dir/Cargo.lock"
+sed -i.bak '/^name = "buildcrab-backends"$/{n;s/^version = "9.9.9"/version = "9.9.11"/;}' "$dir/Cargo.lock"
 rm -f "$dir/Cargo.lock.bak"
-plant "$dir" "flatpak lock entry ahead of target"
-run_case "flatpak lock entry ahead of target fails" fail "$dir" "refusing to downgrade Cargo.lock buildcrab-flatpak from 9.9.11 to 9.9.10"
+plant "$dir" "backends lock entry ahead of target"
+run_case "backends lock entry ahead of target fails" fail "$dir" "refusing to downgrade Cargo.lock buildcrab-backends from 9.9.11 to 9.9.10"
 
-# A flatpak manifest carrying a literal version, a missing flatpak
-# manifest, and an extra internal floor in the flatpak manifest
+# A backends manifest carrying a literal version, a missing backends
+# manifest, and an extra internal floor in the backends manifest
 # fail closed the same way as the other members.
-dir="${TMP}/flatpak-member-literal"
+dir="${TMP}/backends-member-literal"
 make_fixture "$dir"
-sed -i.bak 's/version\.workspace = true/version = "9.9.10"/' "$dir/crates/buildcrab-flatpak/Cargo.toml"
-rm -f "$dir/crates/buildcrab-flatpak/Cargo.toml.bak"
-plant "$dir" "flatpak member carries a literal version"
-run_case "literal flatpak member version fails" fail "$dir" "crates/buildcrab-flatpak/Cargo.toml does not inherit the workspace version"
+sed -i.bak 's/version\.workspace = true/version = "9.9.10"/' "$dir/crates/buildcrab-backends/Cargo.toml"
+rm -f "$dir/crates/buildcrab-backends/Cargo.toml.bak"
+plant "$dir" "backends member carries a literal version"
+run_case "literal backends member version fails" fail "$dir" "crates/buildcrab-backends/Cargo.toml does not inherit the workspace version"
 
-dir="${TMP}/missing-flatpak-manifest"
+dir="${TMP}/missing-backends-manifest"
 make_fixture "$dir"
-(cd "$dir" && git rm -q crates/buildcrab-flatpak/Cargo.toml \
-  && git -c user.name=test -c user.email=test@example.com commit -qm "no flatpak manifest")
-run_case "missing flatpak manifest fails" fail "$dir" "refusing to bump: crates/buildcrab-flatpak/Cargo.toml is missing or not a regular file"
+(cd "$dir" && git rm -q crates/buildcrab-backends/Cargo.toml \
+  && git -c user.name=test -c user.email=test@example.com commit -qm "no backends manifest")
+run_case "missing backends manifest fails" fail "$dir" "refusing to bump: crates/buildcrab-backends/Cargo.toml is missing or not a regular file"
 
-dir="${TMP}/flatpak-floor-extra"
+dir="${TMP}/backends-floor-extra"
 make_fixture "$dir"
-printf '\n[dev-dependencies]\nbuildcrab = "9.9.9"\n' >> "$dir/crates/buildcrab-flatpak/Cargo.toml"
-plant "$dir" "extra internal floor in flatpak manifest"
-run_case "extra flatpak internal floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+printf '\n[dev-dependencies]\nbuildcrab = "9.9.9"\n' >> "$dir/crates/buildcrab-backends/Cargo.toml"
+plant "$dir" "extra internal floor in backends manifest"
+run_case "extra backends internal floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
-# The rpm floor and lock entry are surfaces of their own: a
-# lagging rpm floor synchronizes, one ahead refuses, and a
-# lagging rpm lock entry synchronizes.
-dir="${TMP}/rpm-floor-lags"
+# The buildcrab-backends floor in the buildcrab manifest is a
+# surface of its own: lagging synchronizes, ahead refuses.
+dir="${TMP}/backends-dep-floor-lags"
 make_fixture "$dir"
-sed -i.bak 's/buildcrab-core = { version = "9.9.9"/buildcrab-core = { version = "9.9.8"/' "$dir/crates/buildcrab-rpm/Cargo.toml"
-rm -f "$dir/crates/buildcrab-rpm/Cargo.toml.bak"
-plant "$dir" "rpm floor lags workspace"
-run_case "lagging rpm floor synchronizes" pass "$dir"
+sed -i.bak 's/buildcrab-backends = { version = "9.9.9"/buildcrab-backends = { version = "9.9.8"/' "$dir/crates/buildcrab/Cargo.toml"
+rm -f "$dir/crates/buildcrab/Cargo.toml.bak"
+plant "$dir" "backends floor lags workspace"
+run_case "lagging backends dep floor synchronizes" pass "$dir"
 assert_bumped "$dir"
 
-dir="${TMP}/rpm-floor-ahead"
+dir="${TMP}/backends-dep-floor-ahead"
 make_fixture "$dir"
-sed -i.bak 's/buildcrab-core = { version = "9.9.9"/buildcrab-core = { version = "9.9.11"/' "$dir/crates/buildcrab-rpm/Cargo.toml"
-rm -f "$dir/crates/buildcrab-rpm/Cargo.toml.bak"
-plant "$dir" "rpm floor ahead of target"
-run_case "rpm floor ahead of target fails" fail "$dir" "refusing to downgrade crates/buildcrab-rpm/Cargo.toml buildcrab-core floor from 9.9.11 to 9.9.10"
-
-dir="${TMP}/rpm-lock-lags"
-make_fixture "$dir"
-sed -i.bak '/^name = "buildcrab-rpm"$/{n;s/^version = "9.9.9"/version = "9.9.8"/;}' "$dir/Cargo.lock"
-rm -f "$dir/Cargo.lock.bak"
-plant "$dir" "rpm lock entry lags workspace"
-run_case "lagging rpm lock entry synchronizes" pass "$dir"
-assert_bumped "$dir"
-
-dir="${TMP}/rpm-lock-ahead"
-make_fixture "$dir"
-sed -i.bak '/^name = "buildcrab-rpm"$/{n;s/^version = "9.9.9"/version = "9.9.11"/;}' "$dir/Cargo.lock"
-rm -f "$dir/Cargo.lock.bak"
-plant "$dir" "rpm lock entry ahead of target"
-run_case "rpm lock entry ahead of target fails" fail "$dir" "refusing to downgrade Cargo.lock buildcrab-rpm from 9.9.11 to 9.9.10"
-
-# A rpm manifest carrying a literal version, a missing rpm
-# manifest, and an extra internal floor in the rpm manifest
-# fail closed the same way as the other members.
-dir="${TMP}/rpm-member-literal"
-make_fixture "$dir"
-sed -i.bak 's/version\.workspace = true/version = "9.9.10"/' "$dir/crates/buildcrab-rpm/Cargo.toml"
-rm -f "$dir/crates/buildcrab-rpm/Cargo.toml.bak"
-plant "$dir" "rpm member carries a literal version"
-run_case "literal rpm member version fails" fail "$dir" "crates/buildcrab-rpm/Cargo.toml does not inherit the workspace version"
-
-dir="${TMP}/missing-rpm-manifest"
-make_fixture "$dir"
-(cd "$dir" && git rm -q crates/buildcrab-rpm/Cargo.toml \
-  && git -c user.name=test -c user.email=test@example.com commit -qm "no rpm manifest")
-run_case "missing rpm manifest fails" fail "$dir" "refusing to bump: crates/buildcrab-rpm/Cargo.toml is missing or not a regular file"
-
-dir="${TMP}/rpm-floor-extra"
-make_fixture "$dir"
-printf '\n[dev-dependencies]\nbuildcrab = "9.9.9"\n' >> "$dir/crates/buildcrab-rpm/Cargo.toml"
-plant "$dir" "extra internal floor in rpm manifest"
-run_case "extra rpm internal floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+sed -i.bak 's/buildcrab-backends = { version = "9.9.9"/buildcrab-backends = { version = "9.9.11"/' "$dir/crates/buildcrab/Cargo.toml"
+rm -f "$dir/crates/buildcrab/Cargo.toml.bak"
+plant "$dir" "backends floor ahead of target"
+run_case "backends dep floor ahead of target fails" fail "$dir" "refusing to downgrade crates/buildcrab/Cargo.toml buildcrab-backends floor from 9.9.11 to 9.9.10"
 
 # A member carrying a literal version instead of inheriting fails
 # closed before any edit, even when it equals the target.
@@ -567,7 +507,7 @@ version = "9.9.9"
 path = "../buildcrab-core"
 EOF
 plant "$dir" "floor in table form"
-run_case "table-form floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "table-form floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 # The floor keys in the other order still bump: the floor read is
 # not anchored to `version` coming first.
@@ -585,7 +525,7 @@ make_fixture "$dir"
 sed -i.bak 's/buildcrab-core = { version = "9.9.9", path = "..\/buildcrab-core" }/core = { package = "buildcrab-core", version = "9.9.9", path = "..\/buildcrab-core" }/' "$dir/crates/buildcrab/Cargo.toml"
 rm -f "$dir/crates/buildcrab/Cargo.toml.bak"
 plant "$dir" "renamed internal dependency"
-run_case "renamed internal dependency fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "renamed internal dependency fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 # A [workspace.dependencies] floor beside the member floor is a
 # second copy and fails closed.
@@ -593,14 +533,14 @@ dir="${TMP}/floor-workspace-deps"
 make_fixture "$dir"
 printf '\n[workspace.dependencies]\nbuildcrab-core = { version = "9.9.9", path = "crates/buildcrab-core" }\n' >> "$dir/Cargo.toml"
 plant "$dir" "workspace dependencies floor"
-run_case "workspace dependencies floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "workspace dependencies floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 # A second internal floor fails closed.
 dir="${TMP}/floor-second"
 make_fixture "$dir"
 printf 'buildcrab = { version = "9.9.9", path = "../buildcrab" }\n' >> "$dir/crates/buildcrab-core/Cargo.toml"
 plant "$dir" "second internal floor"
-run_case "second internal floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "second internal floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 # The version only moves forward, and the argument is one X.Y.Z.
 dir="${TMP}/backward"
@@ -681,65 +621,48 @@ fi
 # and a dotted prefix all carry a version copy beside the owned one.
 dir="${TMP}/floor-dotted"
 make_fixture "$dir"
-printf '\n[build-dependencies]\nbuildcrab-core.version = "9.9.9"\nbuildcrab-core.path = "../buildcrab-core"\n' >> "$dir/crates/buildcrab/Cargo.toml"
+printf '\n[dev-dependencies]\nbuildcrab-core.version = "9.9.9"\nbuildcrab-core.path = "../buildcrab-core"\n' >> "$dir/crates/buildcrab/Cargo.toml"
 plant "$dir" "dotted dev floor"
-run_case "dotted dev floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "dotted dev floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 dir="${TMP}/floor-workspace-simple"
 make_fixture "$dir"
 printf '\n[workspace.dependencies]\nbuildcrab-core = "9.9.9"\n' >> "$dir/Cargo.toml"
 plant "$dir" "simple workspace floor"
-run_case "simple workspace floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "simple workspace floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 dir="${TMP}/floor-workspace-dotted"
 make_fixture "$dir"
 printf '\n[workspace.dependencies]\nbuildcrab-core.version = "9.9.9"\nbuildcrab-core.path = "crates/buildcrab-core"\n' >> "$dir/Cargo.toml"
 plant "$dir" "dotted workspace floor"
-run_case "dotted workspace floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "dotted workspace floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 dir="${TMP}/floor-quoted"
 make_fixture "$dir"
-printf '\n[build-dependencies]\n"buildcrab-core" = { version = "9.9.9", path = "../buildcrab-core" }\n' >> "$dir/crates/buildcrab/Cargo.toml"
+printf '\n[dev-dependencies]\n"buildcrab-core" = { version = "9.9.9", path = "../buildcrab-core" }\n' >> "$dir/crates/buildcrab/Cargo.toml"
 plant "$dir" "quoted dev floor"
-run_case "quoted dev floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "quoted dev floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 dir="${TMP}/floor-simple-dev"
 make_fixture "$dir"
 printf '\n[dev-dependencies]\nbuildcrab = "9.9.9"\n' >> "$dir/crates/buildcrab-core/Cargo.toml"
 plant "$dir" "simple dev floor"
-run_case "simple dev floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "simple dev floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 dir="${TMP}/floor-dotted-prefix"
 make_fixture "$dir"
 sed -i.bak 's/^edition.workspace = true$/edition.workspace = true\ndev-dependencies.buildcrab-core = { version = "9.9.9", path = "..\/buildcrab-core" }/' "$dir/crates/buildcrab/Cargo.toml"
 rm -f "$dir/crates/buildcrab/Cargo.toml.bak"
 plant "$dir" "dotted-prefix dev floor"
-run_case "dotted-prefix dev floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
-
-# A dev-dependency floor lagging the workspace version
-# synchronizes; one ahead of the target refuses.
-dir="${TMP}/dev-floor-lags"
-make_fixture "$dir"
-sed -i.bak 's/buildcrab-rpm = { version = "9.9.9"/buildcrab-rpm = { version = "9.9.8"/' "$dir/crates/buildcrab/Cargo.toml"
-rm -f "$dir/crates/buildcrab/Cargo.toml.bak"
-plant "$dir" "dev floor lags workspace"
-run_case "lagging dev floor synchronizes" pass "$dir"
-assert_bumped "$dir"
-
-dir="${TMP}/dev-floor-ahead"
-make_fixture "$dir"
-sed -i.bak 's/buildcrab-flatpak = { version = "9.9.9"/buildcrab-flatpak = { version = "9.9.11"/' "$dir/crates/buildcrab/Cargo.toml"
-rm -f "$dir/crates/buildcrab/Cargo.toml.bak"
-plant "$dir" "dev floor ahead of target"
-run_case "dev floor ahead of target fails" fail "$dir" "refusing to downgrade crates/buildcrab/Cargo.toml buildcrab-flatpak dev floor from 9.9.11 to 9.9.10"
+run_case "dotted-prefix dev floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 # A renamed internal dependency with a single-quoted package value
 # fails closed the same way as the double-quoted form.
 dir="${TMP}/floor-renamed-single-quote"
 make_fixture "$dir"
-printf "\n[build-dependencies]\ncore = { package = 'buildcrab-core', version = \"9.9.9\", path = \"../buildcrab-core\" }\n" >> "$dir/crates/buildcrab/Cargo.toml"
+printf "\n[dev-dependencies]\ncore = { package = 'buildcrab-core', version = \"9.9.9\", path = \"../buildcrab-core\" }\n" >> "$dir/crates/buildcrab/Cargo.toml"
 plant "$dir" "renamed dev floor, single-quoted package"
-run_case "renamed single-quoted floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "renamed single-quoted floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 # A second internal floor nested inside an inline table, a target
 # table, a quoted dotted prefix or a patch table counts the same:
@@ -750,31 +673,31 @@ printf '\n[package.metadata]\n' >> "$dir/crates/buildcrab/Cargo.toml"
 sed -i.bak 's/^\[dependencies\]$/dev-dependencies = { buildcrab-core = { version = "9.9.9", path = "..\/buildcrab-core" } }\n\n[dependencies]/' "$dir/crates/buildcrab/Cargo.toml"
 rm -f "$dir/crates/buildcrab/Cargo.toml.bak"
 plant "$dir" "nested dev inline floor"
-run_case "nested dev inline floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "nested dev inline floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 dir="${TMP}/floor-workspace-inline"
 make_fixture "$dir"
 printf '\n[workspace.metadata]\ndependencies = { buildcrab-core = { version = "9.9.9", path = "crates/buildcrab-core" } }\n' >> "$dir/Cargo.toml"
 plant "$dir" "nested workspace inline floor"
-run_case "nested workspace inline floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "nested workspace inline floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 dir="${TMP}/floor-target-inline"
 make_fixture "$dir"
 printf '\n[target."cfg(unix)".dev-dependencies]\nbuildcrab-core = { version = "9.9.9", path = "../buildcrab-core" }\n' >> "$dir/crates/buildcrab/Cargo.toml"
 plant "$dir" "target dev floor"
-run_case "target dev floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "target dev floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 dir="${TMP}/floor-quoted-prefix"
 make_fixture "$dir"
 printf '"dev-dependencies"."buildcrab-core" = { version = "9.9.9", path = "../buildcrab-core" }\n' >> "$dir/crates/buildcrab/Cargo.toml"
 plant "$dir" "quoted-prefix dev floor"
-run_case "quoted-prefix dev floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "quoted-prefix dev floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 dir="${TMP}/floor-patch-inline"
 make_fixture "$dir"
 printf '\n[patch.crates-io]\nbuildcrab-core = { version = "9.9.9", path = "crates/buildcrab-core" }\n' >> "$dir/Cargo.toml"
 plant "$dir" "patch floor"
-run_case "patch floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
+run_case "patch floor fails" fail "$dir" "no single X.Y.Z internal dependency floors found"
 
 # A stale copy in a release-surface filename fails, even with no
 # copy in the content; a longer version in a filename passes, and
@@ -824,7 +747,7 @@ fi
 # Every edited surface, ignored and untracked, refuses and its
 # content survives byte for byte.
 for surface in Cargo.toml crates/buildcrab/Cargo.toml \
-  crates/buildcrab-core/Cargo.toml crates/buildcrab-flatpak/Cargo.toml crates/buildcrab-rpm/Cargo.toml \
+  crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
   Cargo.lock; do
   dir="${TMP}/ignored-surface-$(printf '%s' "$surface" | tr '/' '_')"
   make_fixture "$dir"
@@ -882,7 +805,7 @@ fi
 # A symlinked surface is never written through; the link target
 # and the link itself both survive the refusal unchanged.
 for surface in Cargo.toml crates/buildcrab/Cargo.toml \
-  crates/buildcrab-core/Cargo.toml crates/buildcrab-flatpak/Cargo.toml crates/buildcrab-rpm/Cargo.toml \
+  crates/buildcrab-core/Cargo.toml crates/buildcrab-backends/Cargo.toml \
   Cargo.lock; do
   dir="${TMP}/symlink-surface-$(printf '%s' "$surface" | tr '/' '_')"
   make_fixture "$dir"
@@ -911,7 +834,7 @@ dir="${TMP}/symlink-component"
 make_fixture "$dir"
 mkdir -p "${TMP}/outside-crates"
 cp -a "$dir/crates/buildcrab" "$dir/crates/buildcrab-core" \
-  "$dir/crates/buildcrab-flatpak" "$dir/crates/buildcrab-rpm" "${TMP}/outside-crates/"
+  "$dir/crates/buildcrab-backends" "${TMP}/outside-crates/"
 (cd "$dir" && git rm -qr crates && ln -s "${TMP}/outside-crates" crates \
   && git add -A \
   && git -c user.name=test -c user.email=test@example.com commit -qm "symlinked crates")

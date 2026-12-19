@@ -1,8 +1,8 @@
 //! End-to-end declaration through the core backend trait.
 
+use buildcrab_backends::RpmBackend;
 use buildcrab_core::backend::{PlanContext, Registry};
 use buildcrab_core::contract::{BuildRequest, DistroConfig, ExecutionMode, RootLayout};
-use buildcrab_rpm::RpmBackend;
 
 #[test]
 fn registry_detects_and_declares_a_spec() {

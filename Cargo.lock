@@ -230,16 +230,28 @@ dependencies = [
 name = "buildcrab"
 version = "0.1.0"
 dependencies = [
- "alpm-srcinfo",
- "alpm-types",
+ "buildcrab-backends",
  "buildcrab-core",
- "buildcrab-flatpak",
- "buildcrab-rpm",
  "clap",
  "clap_complete",
  "clap_mangen",
- "deb822-lossless",
  "serde_json",
+]
+
+[[package]]
+name = "buildcrab-backends"
+version = "0.1.0"
+dependencies = [
+ "alpm-srcinfo",
+ "alpm-types",
+ "buildcrab-core",
+ "criterion",
+ "deb822-lossless",
+ "rpm-spec",
+ "serde",
+ "serde_json",
+ "url",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -253,27 +265,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "url",
-]
-
-[[package]]
-name = "buildcrab-flatpak"
-version = "0.1.0"
-dependencies = [
- "buildcrab-core",
- "serde",
- "serde_json",
- "url",
- "yaml_serde",
-]
-
-[[package]]
-name = "buildcrab-rpm"
-version = "0.1.0"
-dependencies = [
- "buildcrab-core",
- "criterion",
- "rpm-spec",
  "url",
 ]
 

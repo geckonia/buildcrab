@@ -4,11 +4,14 @@
 # Usage: scripts/bump-version.sh X.Y.Z
 #
 # [workspace.package] in Cargo.toml is the single source of the
-# release version; crates/buildcrab and crates/buildcrab-core inherit
-# it with `version.workspace = true`, so the version surfaces are:
-# that one workspace line, the buildcrab-core path-dependency floor
-# in crates/buildcrab/Cargo.toml, the buildcrab and buildcrab-core
-# entries in Cargo.lock, and the generated man pages and shell
+# release version; crates/buildcrab, crates/buildcrab-core and
+# crates/buildcrab-flatpak inherit it with
+# `version.workspace = true`, so the version surfaces are:
+# that one workspace line, the buildcrab-core path-dependency floors
+# in crates/buildcrab/Cargo.toml and
+# crates/buildcrab-flatpak/Cargo.toml, the buildcrab,
+# buildcrab-core and buildcrab-flatpak entries in Cargo.lock, and
+# the generated man pages and shell
 # completions under man/ and completions/ (the man pages stamp the
 # version in their `.TH` header). README.md, AGENTS.md and docs/
 # carry no version copy. The stale check below is scoped to the
@@ -66,7 +69,8 @@ fi
 # pruned. The asset directories are flat; the generator produces
 # only regular files directly under man/ and completions/.
 for surface in Cargo.toml crates/buildcrab/Cargo.toml \
-  crates/buildcrab-core/Cargo.toml Cargo.lock; do
+  crates/buildcrab-core/Cargo.toml crates/buildcrab-flatpak/Cargo.toml \
+  Cargo.lock; do
   if [ -L "$surface" ] || [ ! -f "$surface" ]; then
     echo "refusing to bump: $surface is missing or not a regular file" >&2
     exit 1
@@ -78,7 +82,8 @@ for asset_dir in man completions; do
     exit 1
   fi
 done
-for component in crates crates/buildcrab crates/buildcrab-core; do
+for component in crates crates/buildcrab crates/buildcrab-core \
+  crates/buildcrab-flatpak; do
   if [ -L "$component" ]; then
     echo "refusing to bump: $component is a symlink" >&2
     exit 1
@@ -107,7 +112,8 @@ fi
 # surface the script touches, rather than delete or strand them.
 ignored_surfaces=$(git ls-files --others --ignored --exclude-standard -- \
   Cargo.toml Cargo.lock crates/buildcrab/Cargo.toml \
-  crates/buildcrab-core/Cargo.toml man completions)
+  crates/buildcrab-core/Cargo.toml crates/buildcrab-flatpak/Cargo.toml \
+  man completions)
 if [ -n "$ignored_surfaces" ]; then
   echo "refusing to bump: ignored untracked files on version surfaces:" >&2
   printf '%s\n' "$ignored_surfaces" >&2
@@ -141,6 +147,7 @@ cleanup() {
     git checkout -- Cargo.toml 2>/dev/null || true
     git checkout -- crates/buildcrab/Cargo.toml 2>/dev/null || true
     git checkout -- crates/buildcrab-core/Cargo.toml 2>/dev/null || true
+    git checkout -- crates/buildcrab-flatpak/Cargo.toml 2>/dev/null || true
     git checkout -- Cargo.lock 2>/dev/null || true
     if [ "$assets_touched" -eq 1 ]; then
       # The regenerated assets are restored the same way. The tree
@@ -174,25 +181,29 @@ inherits_workspace_version() {
   [ "$inherit" -eq 1 ] && [ "$literal" -eq 0 ]
 }
 
-# Internal dependency floors: exactly one entry in the workspace
+# Internal dependency floors: exactly two entries in the workspace
 # manifests may name a buildcrab crate as a dependency — the
-# buildcrab-core floor in crates/buildcrab/Cargo.toml. The count is
+# buildcrab-core floors in crates/buildcrab/Cargo.toml and
+# crates/buildcrab-flatpak/Cargo.toml. The count is
 # taken from the parsed TOML, so every form counts: table, dotted,
 # quoted, simple-string, nested inline table, target-specific and
 # renamed (package =) entries alike. Any second entry is a version
 # copy this script does not own and fails closed below.
 internal_dep_count() {
   python3 - Cargo.toml crates/buildcrab/Cargo.toml \
-    crates/buildcrab-core/Cargo.toml <<'PYEOF'
+    crates/buildcrab-core/Cargo.toml \
+    crates/buildcrab-flatpak/Cargo.toml <<'PYEOF'
 import sys, tomllib
 count = 0
 def walk(node, counted=False):
     global count
     if isinstance(node, dict):
-        if not counted and node.get("package") in ("buildcrab", "buildcrab-core"):
+        if not counted and node.get("package") in (
+            "buildcrab", "buildcrab-core", "buildcrab-flatpak"):
             count += 1
         for key, value in node.items():
-            if key in ("buildcrab", "buildcrab-core") and isinstance(value, (dict, str)):
+            if key in ("buildcrab", "buildcrab-core", "buildcrab-flatpak") \
+                    and isinstance(value, (dict, str)):
                 count += 1
                 walk(value, counted=True)
             else:
@@ -211,9 +222,9 @@ print(count)
 PYEOF
 }
 
-floor_version() {
+floor_version() { # manifest
   sed -n 's/^[[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
-    crates/buildcrab/Cargo.toml
+    "$1"
 }
 
 # Lock-entry version read, scoped to the exact package name so the
@@ -228,24 +239,30 @@ if [ "$(printf '%s' "$old" | grep -c . || true)" -ne 1 ] || ! [[ "$old" =~ $semv
   echo "no single X.Y.Z [workspace.package] version found in Cargo.toml (got '$old')" >&2
   exit 1
 fi
-for manifest in crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml; do
+for manifest in crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml \
+  crates/buildcrab-flatpak/Cargo.toml; do
   if ! inherits_workspace_version "$manifest"; then
     echo "$manifest does not inherit the workspace version (expected version.workspace = true in [package], no literal version)" >&2
     exit 1
   fi
 done
-floor_old=$(floor_version)
+floor_old=$(floor_version crates/buildcrab/Cargo.toml)
+flatpak_floor_old=$(floor_version crates/buildcrab-flatpak/Cargo.toml)
 dep_count=$(internal_dep_count)
-if [ "$dep_count" -ne 1 ] \
+if [ "$dep_count" -ne 2 ] \
   || [ "$(printf '%s' "$floor_old" | grep -c . || true)" -ne 1 ] \
-  || ! [[ "$floor_old" =~ $semver ]]; then
-  echo "no single X.Y.Z buildcrab-core dependency floor found in crates/buildcrab/Cargo.toml (got '$floor_old')" >&2
+  || ! [[ "$floor_old" =~ $semver ]] \
+  || [ "$(printf '%s' "$flatpak_floor_old" | grep -c . || true)" -ne 1 ] \
+  || ! [[ "$flatpak_floor_old" =~ $semver ]]; then
+  echo "no single X.Y.Z buildcrab-core dependency floor found in each of crates/buildcrab/Cargo.toml and crates/buildcrab-flatpak/Cargo.toml (got buildcrab='$floor_old' buildcrab-flatpak='$flatpak_floor_old' internal entries=$dep_count)" >&2
   exit 1
 fi
 locked_old=$(lock_version buildcrab)
 core_locked_old=$(lock_version buildcrab-core)
-if ! [[ "$locked_old" =~ $semver ]] || ! [[ "$core_locked_old" =~ $semver ]]; then
-  echo "no X.Y.Z lock entries found in Cargo.lock (got buildcrab=$locked_old buildcrab-core=$core_locked_old)" >&2
+flatpak_locked_old=$(lock_version buildcrab-flatpak)
+if ! [[ "$locked_old" =~ $semver ]] || ! [[ "$core_locked_old" =~ $semver ]] \
+  || ! [[ "$flatpak_locked_old" =~ $semver ]]; then
+  echo "no X.Y.Z lock entries found in Cargo.lock (got buildcrab=$locked_old buildcrab-core=$core_locked_old buildcrab-flatpak=$flatpak_locked_old)" >&2
   exit 1
 fi
 
@@ -273,7 +290,9 @@ fi
 # own current version; a surface already past the target would be a
 # downgrade, so refuse before editing anything.
 for surface in "crates/buildcrab/Cargo.toml buildcrab-core floor:$floor_old" \
-  "Cargo.lock buildcrab:$locked_old" "Cargo.lock buildcrab-core:$core_locked_old"; do
+  "crates/buildcrab-flatpak/Cargo.toml buildcrab-core floor:$flatpak_floor_old" \
+  "Cargo.lock buildcrab:$locked_old" "Cargo.lock buildcrab-core:$core_locked_old" \
+  "Cargo.lock buildcrab-flatpak:$flatpak_locked_old"; do
   if version_gt "${surface##*:}" "$new"; then
     echo "refusing to downgrade ${surface%:*} from ${surface##*:} to $new" >&2
     exit 1
@@ -296,15 +315,17 @@ subst() { # sed-script file
 
 old_re=${old//./\\.}
 floor_old_re=${floor_old//./\\.}
+flatpak_floor_old_re=${flatpak_floor_old//./\\.}
 
 edited=1
 subst "/^\[workspace\.package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\"\(.*\)/\1\"$new\"\2/" Cargo.toml
 subst "s/^\([[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$floor_old_re\"/\1\"$new\"/" crates/buildcrab/Cargo.toml
+subst "s/^\([[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*\)\"$flatpak_floor_old_re\"/\1\"$new\"/" crates/buildcrab-flatpak/Cargo.toml
 
-# -p buildcrab -p buildcrab-core updates only the workspace crates'
-# lock entries; dependencies stay put. Anything more (a newer cargo
+# Updating only the workspace crates by name moves only their lock
+# entries; dependencies stay put. Anything more (a newer cargo
 # rewriting the lock format, say) is out of scope for a version bump.
-cargo update -p buildcrab -p buildcrab-core --quiet
+cargo update -p buildcrab -p buildcrab-core -p buildcrab-flatpak --quiet
 # Compare against HEAD, not the worktree: a staged pre-existing edit
 # would otherwise evade the check. Each surface must move exactly its
 # version line when it was not already at the target, and not at all
@@ -316,21 +337,26 @@ diff_lines() {
 }
 expected_floor=0
 [ "$floor_old" != "$new" ] && expected_floor=1
+expected_flatpak_floor=0
+[ "$flatpak_floor_old" != "$new" ] && expected_flatpak_floor=1
 expected_lock=0
 [ "$locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
 [ "$core_locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
+[ "$flatpak_locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
 toml_diff=$(diff_lines Cargo.toml)
 buildcrab_toml_diff=$(diff_lines crates/buildcrab/Cargo.toml)
 core_toml_diff=$(diff_lines crates/buildcrab-core/Cargo.toml)
+flatpak_toml_diff=$(diff_lines crates/buildcrab-flatpak/Cargo.toml)
 lock_diff=$(diff_lines Cargo.lock)
 # The core manifest carries no version copy, so it must not move at
 # all; anything more is out of scope for a bump.
 if [ "$toml_diff" != "$(printf '1\t1')" ] \
   || [ "$buildcrab_toml_diff" != "$(printf '%s\t%s' "$expected_floor" "$expected_floor")" ] \
   || [ "$core_toml_diff" != "$(printf '0\t0')" ] \
+  || [ "$flatpak_toml_diff" != "$(printf '%s\t%s' "$expected_flatpak_floor" "$expected_flatpak_floor")" ] \
   || [ "$lock_diff" != "$(printf '%s\t%s' "$expected_lock" "$expected_lock")" ]; then
-  echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/buildcrab/Cargo.toml=$buildcrab_toml_diff crates/buildcrab-core/Cargo.toml=$core_toml_diff Cargo.lock=$lock_diff):" >&2
-  git diff HEAD -- Cargo.toml crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml Cargo.lock >&2
+  echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/buildcrab/Cargo.toml=$buildcrab_toml_diff crates/buildcrab-core/Cargo.toml=$core_toml_diff crates/buildcrab-flatpak/Cargo.toml=$flatpak_toml_diff Cargo.lock=$lock_diff):" >&2
+  git diff HEAD -- Cargo.toml crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml crates/buildcrab-flatpak/Cargo.toml Cargo.lock >&2
   exit 1
 fi
 
@@ -363,20 +389,24 @@ if [ -n "$non_regular" ]; then
   exit 1
 fi
 
-# Verify the workspace line, the floor and the lock entries carry
+# Verify the workspace line, the floors and the lock entries carry
 # the new version, every manifest still inherits it, and the
 # regenerated man page stamps it. The stale check below covers the
 # remaining release surfaces.
 manifest=$(workspace_version)
-floor=$(floor_version)
+floor=$(floor_version crates/buildcrab/Cargo.toml)
+flatpak_floor=$(floor_version crates/buildcrab-flatpak/Cargo.toml)
 locked=$(lock_version buildcrab)
 core_locked=$(lock_version buildcrab-core)
+flatpak_locked=$(lock_version buildcrab-flatpak)
 if [ "$manifest" != "$new" ] || [ "$floor" != "$new" ] \
-  || [ "$locked" != "$new" ] || [ "$core_locked" != "$new" ]; then
-  echo "version mismatch after bump: Cargo.toml=$manifest floor=$floor Cargo.lock=$locked/$core_locked (expected $new)" >&2
+  || [ "$flatpak_floor" != "$new" ] || [ "$locked" != "$new" ] \
+  || [ "$core_locked" != "$new" ] || [ "$flatpak_locked" != "$new" ]; then
+  echo "version mismatch after bump: Cargo.toml=$manifest floors=$floor/$flatpak_floor Cargo.lock=$locked/$core_locked/$flatpak_locked (expected $new)" >&2
   exit 1
 fi
-for manifest_file in crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml; do
+for manifest_file in crates/buildcrab/Cargo.toml crates/buildcrab-core/Cargo.toml \
+  crates/buildcrab-flatpak/Cargo.toml; do
   if ! inherits_workspace_version "$manifest_file"; then
     echo "$manifest_file does not inherit the workspace version after the bump" >&2
     exit 1
@@ -487,7 +517,8 @@ check_stale_version() {
   stale_tmp=""
 }
 seen_olds=" "
-for check_old in "$old" "$floor_old" "$locked_old" "$core_locked_old"; do
+for check_old in "$old" "$floor_old" "$flatpak_floor_old" "$locked_old" \
+  "$core_locked_old" "$flatpak_locked_old"; do
   [ "$check_old" = "$new" ] && continue
   case "$seen_olds" in
     *" $check_old "*) continue ;;

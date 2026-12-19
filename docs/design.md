@@ -78,8 +78,9 @@ The contract, backend plan trait, execution modes, claimed-entry
 refusal, and engine orchestrator (init, root preparation, install,
 scriptlets, build, artifact collection, partial manifest, log, and
 timeout) are implemented in `buildcrab-core`. Caller surface
-adapters, container isolation proof, and every format claim remain
-unimplemented. The table below is remaining scope, not a claim.
+adapters (OBS-compat argv and the JSON info/run argv) are
+implemented in the standalone binary. Container isolation proof
+and every format claim remain unimplemented. The table below is remaining scope, not a claim.
 
 ### Engine core
 

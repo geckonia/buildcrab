@@ -353,7 +353,7 @@ impl RecipeBackend for DebBackend {
                 .filter(|(_, dependency, _)| {
                     dependency.is_preinstall() == preinstall && !dependency.is_noinstall()
                 })
-                .map(|(_, _, path)| format!("./{}", path.display()))
+                .map(|(_, _, path)| format!("./{}", buildcrab_core::backend::posix_path(path)))
                 .collect();
             if !files.is_empty() {
                 let mut args = vec![
@@ -383,7 +383,9 @@ impl RecipeBackend for DebBackend {
             .unwrap_or_else(|| PathBuf::from("."));
         let artifact_dir = source_dir.parent().map(PathBuf::from);
         let pattern = |glob: &str| match &artifact_dir {
-            Some(dir) if !dir.as_os_str().is_empty() => format!("{}/{glob}", dir.display()),
+            Some(dir) if !dir.as_os_str().is_empty() => {
+                format!("{}/{glob}", buildcrab_core::backend::posix_path(dir))
+            }
             _ => glob.to_owned(),
         };
         let spec = |kind: &str, glob: &str| {

@@ -1,0 +1,471 @@
+//! Debian backend: `debian/control` declaration via the
+//! `deb822-lossless` parser, build delegated to
+//! `dpkg-buildpackage` in the prepared root.
+//!
+//! Build dependencies are declared raw (alternatives, arch
+//! restrictions, and build profiles stay in the constraint
+//! string); apt/dpkg resolve them. Nothing here evaluates
+//! substvars or dependency relations.
+
+use std::collections::HashSet;
+use std::str::FromStr;
+
+use buildcrab_core::backend::{
+    BackendError, BuildCommand, BuildRequest, Declaration, Dependency, Input, InputSource, Output,
+    RecipeBackend,
+};
+use deb822_lossless::{Deb822, Paragraph};
+
+use super::{check_unique, read_recipe, validate_bare_filename, validate_request};
+
+/// The Debian backend.
+#[derive(Debug, Default)]
+pub struct DebBackend;
+
+impl DebBackend {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+fn parse(text: &str, what: &str) -> Result<Deb822, BackendError> {
+    Deb822::from_str(text).map_err(|error| BackendError::InvalidRecipe(format!("{what}: {error}")))
+}
+
+/// Field lookup is first-wins, so a repeated field (field names
+/// are case-insensitive) would silently drop the later value.
+fn check_duplicate_fields(paragraph: &Paragraph, what: &str) -> Result<(), BackendError> {
+    let mut seen = HashSet::new();
+    for key in paragraph.keys() {
+        check_unique(
+            &mut seen,
+            &format!("{what} field"),
+            &key.to_ascii_lowercase(),
+        )?;
+    }
+    Ok(())
+}
+
+/// One dependency entry: name is its first relation's package
+/// name, constraint is the entry verbatim for apt/dpkg.
+fn dependencies(field: &str) -> Result<Vec<Dependency>, BackendError> {
+    let mut deps = Vec::new();
+    for entry in field.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err(BackendError::InvalidRecipe(
+                "build dependency field has an empty entry".into(),
+            ));
+        }
+        if entry.contains("${") {
+            return Err(BackendError::Unsupported(format!(
+                "build dependency {entry:?} uses a substvar; declaration cannot resolve it"
+            )));
+        }
+        let name = entry
+            .split(|c: char| c.is_whitespace() || matches!(c, '|' | '(' | '[' | '<' | ':'))
+            .next()
+            .unwrap_or_default();
+        if !valid_package_name(name) {
+            return Err(BackendError::InvalidRecipe(format!(
+                "build dependency entry {entry:?} has invalid package name {name:?}"
+            )));
+        }
+        if name.is_empty() {
+            return Err(BackendError::InvalidRecipe(format!(
+                "build dependency entry {entry:?} has no package name"
+            )));
+        }
+        let dep = Dependency {
+            name: name.to_owned(),
+            constraint: Some(entry.to_owned()),
+        };
+        if !deps.contains(&dep) {
+            deps.push(dep);
+        }
+    }
+    Ok(deps)
+}
+
+fn valid_package_name(name: &str) -> bool {
+    if name.len() < 2 {
+        return false;
+    }
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
+}
+
+fn arch_matches(architecture: Option<&str>, arch: &str) -> Result<bool, BackendError> {
+    // Exact, `any`, or `all` only. Wildcards/tuples/negations
+    // are dpkg-architecture's to judge: fail closed naming it.
+    let Some(list) = architecture else {
+        return Err(BackendError::InvalidRecipe(
+            "binary paragraph has no Architecture field".into(),
+        ));
+    };
+    let values: Vec<&str> = list.split_whitespace().collect();
+    if values.is_empty() {
+        return Err(BackendError::InvalidRecipe(
+            "binary paragraph has an empty Architecture field".into(),
+        ));
+    }
+    let mut seen = HashSet::new();
+    for value in &values {
+        check_unique(&mut seen, "debian/control Architecture value", value)?;
+    }
+    if values.len() > 1 && values.iter().any(|value| matches!(*value, "any" | "all")) {
+        return Err(BackendError::InvalidRecipe(format!(
+            "debian/control: Architecture {list:?} combines any/all with other values"
+        )));
+    }
+    let mut matched = false;
+    for value in values {
+        if value == arch || value == "any" || value == "all" {
+            matched = true;
+        } else if !value
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        {
+            // Wildcards, tuples, negations, and malformed names
+            // are dpkg-architecture's to judge: fail closed.
+            // A plain name is another architecture: no match.
+            return Err(BackendError::Unsupported(format!(
+                "Architecture value {value:?} cannot be judged in declaration"
+            )));
+        }
+    }
+    Ok(matched)
+}
+
+impl RecipeBackend for DebBackend {
+    fn id(&self) -> &'static str {
+        "deb"
+    }
+
+    fn recipe_patterns(&self) -> &'static [&'static str] {
+        &["debian/control"]
+    }
+
+    fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        validate_request(request)?;
+        let control = parse(&read_recipe(request)?, "debian/control")?;
+        let mut source_name = None;
+        let mut deps = Vec::new();
+        let mut outputs = Vec::new();
+        let mut package_names = HashSet::new();
+        for paragraph in control.paragraphs() {
+            check_duplicate_fields(&paragraph, "debian/control")?;
+            if paragraph.get("Source").is_some() && paragraph.get("Package").is_some() {
+                return Err(BackendError::InvalidRecipe(
+                    "debian/control: paragraph has both Source and Package".into(),
+                ));
+            }
+            if let Some(name) = paragraph.get("Source") {
+                if source_name.is_some() {
+                    return Err(BackendError::InvalidRecipe(
+                        "debian/control: more than one Source paragraph".into(),
+                    ));
+                }
+                if !valid_package_name(&name) {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "debian/control: invalid Source name {name:?}"
+                    )));
+                }
+                source_name = Some(name);
+                for field in ["Build-Depends", "Build-Depends-Arch", "Build-Depends-Indep"] {
+                    if let Some(value) = paragraph.get(field) {
+                        deps.extend(dependencies(&value)?);
+                    }
+                }
+            } else if let Some(name) = paragraph.get("Package") {
+                if !valid_package_name(&name) {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "debian/control: invalid Package name {name:?}"
+                    )));
+                }
+                // Uniqueness is over all binary paragraphs, not
+                // only the ones building for this architecture.
+                check_unique(
+                    &mut package_names,
+                    "debian/control Package paragraph",
+                    &name,
+                )?;
+                for field in ["Build-Depends", "Build-Depends-Arch", "Build-Depends-Indep"] {
+                    if paragraph.get(field).is_some() {
+                        return Err(BackendError::InvalidRecipe(format!(
+                            "debian/control: {field} in a binary paragraph is not read; \
+                             build dependencies belong in the Source paragraph"
+                        )));
+                    }
+                }
+                if arch_matches(paragraph.get("Architecture").as_deref(), &request.arch)? {
+                    outputs.push(Output {
+                        name,
+                        kind: "deb".into(),
+                    });
+                }
+            } else {
+                return Err(BackendError::InvalidRecipe(
+                    "debian/control: paragraph with neither Source nor Package".into(),
+                ));
+            }
+        }
+        if source_name.is_none() {
+            return Err(BackendError::InvalidRecipe(
+                "debian/control: no Source paragraph".into(),
+            ));
+        }
+        if outputs.is_empty() {
+            return Err(BackendError::Unsupported(format!(
+                "no binary package in debian/control builds for {}",
+                request.arch
+            )));
+        }
+        // The toolchain metapackage is declared once: an
+        // unconditional recipe-declared build-essential (plain
+        // or versioned) already covers it. An alternative or
+        // arch/profile-restricted entry may resolve without
+        // installing it, so it does not.
+        let unconditional = deps.iter().any(|dep| {
+            dep.name == "build-essential"
+                && dep.constraint.as_deref().is_some_and(|entry| {
+                    entry == "build-essential"
+                        || (entry.starts_with("build-essential (") && entry.ends_with(')'))
+                })
+        });
+        if !unconditional {
+            deps.push(Dependency {
+                name: "build-essential".into(),
+                constraint: None,
+            });
+        }
+        let mut seen = std::collections::HashSet::new();
+        deps.retain(|dep| seen.insert((dep.name.clone(), dep.constraint.clone())));
+        Ok(Declaration {
+            inputs: vec![Input {
+                name: "recipe".into(),
+                source: InputSource::File(request.recipe.clone()),
+            }],
+            dependencies: deps,
+            outputs,
+        })
+    }
+
+    fn build_command(&self, request: &BuildRequest) -> Result<BuildCommand, BackendError> {
+        validate_request(request)?;
+        // Unsigned: signing .changes/.dsc is the caller's step
+        // outside the root; the key never enters the build.
+        BuildCommand::new(
+            "dpkg-buildpackage",
+            vec![
+                "--build=any,all".into(),
+                "--unsigned-source".into(),
+                "--unsigned-changes".into(),
+            ],
+        )
+    }
+}
+
+/// Artifact file names listed in a `.changes` file. Discovery
+/// parses the `.changes` dpkg wrote; it never globs.
+pub fn artifacts_from_changes(text: &str) -> Result<Vec<String>, BackendError> {
+    let changes = parse(text, ".changes")?;
+    let mut paragraphs = changes.paragraphs();
+    let paragraph = paragraphs
+        .next()
+        .ok_or_else(|| BackendError::InvalidRecipe(".changes is empty".into()))?;
+    if paragraphs.next().is_some() {
+        return Err(BackendError::InvalidRecipe(
+            ".changes has more than one paragraph".into(),
+        ));
+    }
+    check_duplicate_fields(&paragraph, ".changes")?;
+    let files = paragraph
+        .get("Files")
+        .ok_or_else(|| BackendError::InvalidRecipe(".changes has no Files field".into()))?;
+    // Files lines are `md5 size section priority filename`;
+    // anything else, or a non-bare filename, is an error.
+    let mut names = Vec::new();
+    for line in files.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() != 5 {
+            return Err(BackendError::InvalidRecipe(format!(
+                ".changes Files line is not 5 fields: {line:?}"
+            )));
+        }
+        if fields[0].len() != 32
+            || !fields[0].chars().all(|c| c.is_ascii_hexdigit())
+            || fields[1].parse::<u64>().is_err()
+        {
+            return Err(BackendError::InvalidRecipe(format!(
+                ".changes Files line has invalid md5/size: {line:?}"
+            )));
+        }
+        let name = fields[4];
+        validate_bare_filename(".changes artifact name", name)?;
+        if name.starts_with('-') || name.contains('*') {
+            return Err(BackendError::InvalidRecipe(format!(
+                ".changes artifact name is not a bare filename: {name:?}"
+            )));
+        }
+        if names.contains(&name.to_owned()) {
+            return Err(BackendError::InvalidRecipe(format!(
+                ".changes lists artifact twice: {name:?}"
+            )));
+        }
+        names.push(name.to_owned());
+    }
+    if names.is_empty() {
+        return Err(BackendError::InvalidRecipe(
+            ".changes lists no artifact files".into(),
+        ));
+    }
+    Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fixture(control: &str) -> (PathBuf, BuildRequest) {
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-deb-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("debian")).unwrap();
+        std::fs::write(dir.join("debian/control"), control).unwrap();
+        let request = BuildRequest {
+            recipe: PathBuf::from("debian/control"),
+            sources: dir.clone(),
+            arch: "amd64".into(),
+            distro: "trixie".into(),
+        };
+        (dir, request)
+    }
+
+    #[test]
+    fn declare_reads_control_and_build_delegates() {
+        let (dir, request) = fixture(
+            "Source: hello\nBuild-Depends: debhelper-compat (= 13), libfoo-dev | libbar-dev\n\nPackage: hello\nArchitecture: any\nDescription: hi\n\nPackage: hello-data\nArchitecture: all\nDescription: data\n",
+        );
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        assert_eq!(declaration.outputs.len(), 2);
+        assert_eq!(declaration.dependencies[0].name, "debhelper-compat");
+        assert_eq!(
+            declaration.dependencies[1].constraint.as_deref(),
+            Some("libfoo-dev | libbar-dev")
+        );
+        assert_eq!(
+            DebBackend::new().build_command(&request).unwrap().program(),
+            "dpkg-buildpackage"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn declare_refuses_substvars() {
+        let (dir, request) = fixture(
+            "Source: hello\nBuild-Depends: ${misc:Depends}\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n",
+        );
+        assert!(DebBackend::new().declare(&request).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn declare_err(control: &str) -> bool {
+        let (dir, request) = fixture(control);
+        let result = DebBackend::new().declare(&request);
+        let _ = std::fs::remove_dir_all(dir);
+        result.is_err()
+    }
+
+    #[test]
+    fn duplicate_fields_are_refused() {
+        // A second field must not be silently dropped by a
+        // first-wins lookup, in any paragraph, any case.
+        for control in [
+            "Source: hello\nBuild-Depends: debhelper\nBuild-Depends: cmake\n\nPackage: hello\nArchitecture: amd64\n",
+            "Source: hello\nBuild-Depends: debhelper\nbuild-depends: cmake\n\nPackage: hello\nArchitecture: amd64\n",
+            "Source: hello\nSource: other\n\nPackage: hello\nArchitecture: amd64\n",
+            "Source: hello\n\nPackage: hello\nPackage: other\nArchitecture: amd64\n",
+            "Source: hello\n\nPackage: hello\nArchitecture: arm64\nArchitecture: amd64\n",
+        ] {
+            assert!(declare_err(control), "{control}");
+        }
+    }
+
+    #[test]
+    fn duplicate_package_refused_even_if_arch_filtered() {
+        assert!(declare_err(
+            "Source: hello\n\nPackage: hello\nArchitecture: arm64\n\nPackage: hello\nArchitecture: amd64\n"
+        ));
+    }
+
+    #[test]
+    fn build_essential_declared_once() {
+        let (dir, request) = fixture(
+            "Source: hello\nBuild-Depends: build-essential (>= 12), debhelper\n\nPackage: hello\nArchitecture: amd64\n",
+        );
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        let essential: Vec<_> = declaration
+            .dependencies
+            .iter()
+            .filter(|dep| dep.name == "build-essential")
+            .collect();
+        assert_eq!(essential.len(), 1);
+        assert_eq!(
+            essential[0].constraint.as_deref(),
+            Some("build-essential (>= 12)")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // An alternative may resolve without build-essential,
+        // so the unconditional toolchain entry stays.
+        let (dir, request) = fixture(
+            "Source: hello\nBuild-Depends: build-essential | foo\n\nPackage: hello\nArchitecture: amd64\n",
+        );
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        assert!(
+            declaration
+                .dependencies
+                .iter()
+                .any(|dep| dep.name == "build-essential" && dep.constraint.is_none())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn architecture_field_integrity() {
+        for architecture in ["amd64 amd64", "any amd64", "all any", "", "AMD64", "amd64!"] {
+            let control =
+                format!("Source: hello\n\nPackage: hello\nArchitecture: {architecture}\n");
+            assert!(declare_err(&control), "{architecture:?}");
+        }
+    }
+
+    #[test]
+    fn build_depends_in_binary_paragraph_refused() {
+        assert!(declare_err(
+            "Source: hello\n\nPackage: hello\nArchitecture: amd64\nBuild-Depends: cmake\n"
+        ));
+    }
+
+    #[test]
+    fn changes_duplicate_fields_refused() {
+        let text = "Format: 1.8\nFiles:\n 0123456789abcdef0123456789abcdef 1234 utils optional hello_1.0-1_amd64.deb\nFiles:\n 0123456789abcdef0123456789abcdef 1234 utils optional other_1.0-1_amd64.deb\n";
+        assert!(artifacts_from_changes(text).is_err());
+    }
+
+    #[test]
+    fn changes_lists_artifacts() {
+        let text = "Format: 1.8\nSource: hello\nBinary: hello\nArchitecture: amd64\nVersion: 1.0-1\nDistribution: trixie\nUrgency: medium\nMaintainer: A <a@example.org>\nFiles:\n 0123456789abcdef0123456789abcdef 1234 utils optional hello_1.0-1_amd64.deb\n";
+        assert_eq!(
+            artifacts_from_changes(text).unwrap(),
+            ["hello_1.0-1_amd64.deb"]
+        );
+    }
+}

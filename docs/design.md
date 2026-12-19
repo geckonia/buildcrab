@@ -72,7 +72,14 @@ Kubernetes non-goals — mapped, not magicked:
   instead of bespoke VM management.
 - Adoption: tested, container-native engine with dual-run proof.
 
-## To implement (scope, not yet implemented)
+## Implemented core and remaining scope
+
+The contract, backend plan trait, execution modes, claimed-entry
+refusal, and engine orchestrator (init, root preparation, install,
+scriptlets, build, artifact collection, partial manifest, log, and
+timeout) are implemented in `buildcrab-core`. Caller surface
+adapters, container isolation proof, and every format claim remain
+unimplemented. The table below is remaining scope, not a claim.
 
 ### Engine core
 
@@ -110,8 +117,15 @@ Kubernetes non-goals — mapped, not magicked:
 
 Recipe formats are backends behind a trait/registry in the core
 (`buildcrab-core::backend`): each backend declares its inputs,
-dependencies, and outputs in distro-neutral terms and provides the
-build command run inside the prepared root. The core carries no rpm
+dependencies, and outputs in distro-neutral terms and provides a
+build plan — install steps, config files, staging, build steps,
+and artifact specs — for the engine orchestrator. Execution modes
+are engine-root, provider-owns-root, and declaration-less; a mode
+or target is refused at init unless a claimed entry covers it.
+All backends live in one `buildcrab-backends` crate, one module
+per format; the `buildcrab` crate carries only the CLI. One
+backends crate is the cheaper shape: no per-format version
+surfaces, and the binary depends on core plus backends only. The core carries no rpm
 assumptions — version constraints, architecture names, distro
 identifiers, and output kinds are opaque strings the backend owns.
 rpm/spec, flatpak, kiwi, docker/podman, preinstallimage, and

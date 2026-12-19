@@ -1,10 +1,10 @@
 # Deb, Arch, and apk backends
 
-Contract for the backend slots in `crates/buildcrab/src/backends/`.
-Declaration and build commands are implemented; engine wiring
-(registration, root prep, cwd, artifact collection) is not yet,
-and no format is claimed in `SUPPORTED_FORMATS` until its
-dual-run corpus is clean.
+Contract for the deb, Arch, and apk backends in
+`crates/buildcrab-backends/`. Declaration and build plans are
+implemented and registered with the engine orchestrator; claimed
+entries are empty, so real builds refuse at init until a dual-run
+corpus is clean.
 
 One shape, mirroring rpm: narrow declaration through a
 dedicated parser where a static declaration format exists, and
@@ -14,15 +14,14 @@ artifact return. No shell recipe is parsed or evaluated.
 
 | | Declaration | Build in prepared root | Artifacts |
 |---|---|---|---|
-| deb | `debian/control` via `deb822-lossless` crate (Apache-2.0) | `dpkg-buildpackage --build=any,all -us -uc` | parse `.changes` Files list, never glob |
-| arch | `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) | `makepkg --noconfirm --log --holdver` | `PKGDEST/*.pkg.tar.zst`, cross-check split names |
-| apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | `abuild -r` (sources recipe, installs makedepends, indexes) | `$REPODEST/<repo>/<arch>/*.apk` + `APKINDEX.tar.gz` |
+| deb | `debian/control` via `deb822-lossless` crate (Apache-2.0) | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes` | `*.deb` required, `*.changes`/`*.dsc` optional beside the source root |
+| arch | `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) | `makepkg --noconfirm --log --holdver` | `*.pkg.tar.zst` beside the staged recipe |
+| apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | `abuild -r` (sources recipe, installs makedepends, indexes) | `OTHER/**/*.apk` + optional `APKINDEX.tar.gz` |
 
-Apk is declaration-less: it needs a core declaration-less mode
-(engine preps an Alpine root, `abuild -r` installs makedepends
-and fetches distfiles inside it) before it can run in the
-declare-first flow. That mode, and its network policy, is a
-core interface decision; the slot does not pretend otherwise.
+Apk uses declaration-less mode: the engine prepares the root,
+skips dependency installation, and `abuild -r` installs
+makedepends inside it. Its network policy and root shape are not
+corpus-proven, so apk remains unclaimed.
 
 ## Official clean-room wrappers
 
@@ -40,12 +39,11 @@ a clean root. They own root preparation themselves:
   profile.
 
 Nesting any of them inside the engine container duplicates
-isolation and needs privileges that defeat it. They fit a
-provider-owns-root execution mode (host process, no engine
-container), which is a core interface addition, not a backend
-build command. Until that mode exists, the prepared-root
-delegation above is the supported path; it is the same shape
-obs-build uses for Arch/apk recipes.
+isolation and needs privileges that defeat it. They fit the
+provider-owns-root execution mode: the engine skips root
+preparation and staging, and the provider tool owns the root.
+No wrapper is implemented or claimed; the prepared-root plan
+above is the implemented path.
 
 ## Rejected
 

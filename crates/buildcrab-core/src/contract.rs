@@ -235,6 +235,36 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_default_root_preparation(value: &RootPreparation) -> bool {
+    *value == RootPreparation::default()
+}
+
+fn is_default_staging_mode(value: &StagingMode) -> bool {
+    *value == StagingMode::default()
+}
+
+fn is_default_retry_hint(value: &RetryHint) -> bool {
+    *value == RetryHint::default()
+}
+
+/// Multiline text (changelog): non-empty, no control characters
+/// other than tab and newline.
+fn validate_multiline(field: &'static str, value: &str) -> Result<(), ContractError> {
+    if value.trim().is_empty() {
+        return Err(ContractError::EmptyField { field });
+    }
+    if value
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n'))
+    {
+        return Err(ContractError::InvalidField {
+            field,
+            reason: "must not contain control characters other than tab and newline",
+        });
+    }
+    Ok(())
+}
+
 /// A build stage, reported structurally instead of scraped from logs.
 /// Declaration order is execution order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -248,11 +278,19 @@ pub enum Stage {
     Scriptlet,
     /// Run the recipe build tool.
     Build,
+    /// Collect artifacts from the finished root.
+    Artifacts,
 }
 
 impl Stage {
     /// Every stage, in execution order.
-    pub const ALL: [Stage; 4] = [Stage::Init, Stage::Install, Stage::Scriptlet, Stage::Build];
+    pub const ALL: [Stage; 5] = [
+        Stage::Init,
+        Stage::Install,
+        Stage::Scriptlet,
+        Stage::Build,
+        Stage::Artifacts,
+    ];
 
     /// Stable lowercase name for machine-readable verdicts. The
     /// serialized form is the same string.
@@ -262,7 +300,566 @@ impl Stage {
             Stage::Install => "install",
             Stage::Scriptlet => "scriptlet",
             Stage::Build => "build",
+            Stage::Artifacts => "artifacts",
         }
+    }
+}
+
+/// A stage name as it appears in a verdict. Known names map to
+/// [`Stage`]; an unknown name from a newer engine is preserved
+/// verbatim, never mapped to a default stage.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct StageName(String);
+
+impl TryFrom<String> for StageName {
+    type Error = ContractError;
+
+    fn try_from(name: String) -> Result<Self, ContractError> {
+        validate_token("stage", &name)?;
+        Ok(StageName(name))
+    }
+}
+
+impl From<StageName> for String {
+    fn from(name: StageName) -> String {
+        name.0
+    }
+}
+
+impl From<Stage> for StageName {
+    fn from(stage: Stage) -> Self {
+        StageName(stage.name().to_owned())
+    }
+}
+
+impl StageName {
+    /// The name verbatim.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The known stage this name denotes, when this engine knows it.
+    pub fn known(&self) -> Option<Stage> {
+        Stage::ALL.into_iter().find(|stage| stage.name() == self.0)
+    }
+}
+
+impl std::fmt::Display for StageName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why a build failed, in caller-actionable terms. A recipe failure
+/// is never reported as an engine failure or the reverse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ErrorKind {
+    /// The engine itself failed (root preparation, executor,
+    /// artifact collection machinery).
+    Engine,
+    /// The requested format, distro, arch, capability, or mode is
+    /// not supported or not claimed.
+    Unsupported,
+    /// No contract version is common to caller and engine.
+    #[serde(rename = "contract")]
+    ContractMismatch,
+    /// The request is malformed or internally inconsistent.
+    #[serde(rename = "invalid")]
+    InvalidRequest,
+    /// The recipe or its build tool failed.
+    Recipe,
+    /// The caller stopped the build (cancellation, resource-limit
+    /// kill, timeout).
+    Caller,
+}
+
+impl ErrorKind {
+    /// Every error kind.
+    pub const ALL: [ErrorKind; 6] = [
+        ErrorKind::Engine,
+        ErrorKind::Unsupported,
+        ErrorKind::ContractMismatch,
+        ErrorKind::InvalidRequest,
+        ErrorKind::Recipe,
+        ErrorKind::Caller,
+    ];
+
+    /// Stable kebab-case name; the serialized form is the same.
+    pub fn name(self) -> &'static str {
+        match self {
+            ErrorKind::Engine => "engine",
+            ErrorKind::Unsupported => "unsupported",
+            ErrorKind::ContractMismatch => "contract",
+            ErrorKind::InvalidRequest => "invalid",
+            ErrorKind::Recipe => "recipe",
+            ErrorKind::Caller => "caller",
+        }
+    }
+}
+
+/// An error-kind name as it appears in a verdict. An unknown name
+/// from a newer engine is preserved verbatim, never mapped to a
+/// default kind.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ErrorKindName(String);
+
+impl TryFrom<String> for ErrorKindName {
+    type Error = ContractError;
+
+    fn try_from(name: String) -> Result<Self, ContractError> {
+        validate_token("error_kind", &name)?;
+        Ok(ErrorKindName(name))
+    }
+}
+
+impl From<ErrorKindName> for String {
+    fn from(name: ErrorKindName) -> String {
+        name.0
+    }
+}
+
+impl From<ErrorKind> for ErrorKindName {
+    fn from(kind: ErrorKind) -> Self {
+        ErrorKindName(kind.name().to_owned())
+    }
+}
+
+impl ErrorKindName {
+    /// The name verbatim.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The known kind this name denotes, when this engine knows it.
+    pub fn known(&self) -> Option<ErrorKind> {
+        ErrorKind::ALL
+            .into_iter()
+            .find(|kind| kind.name() == self.0)
+    }
+}
+
+impl std::fmt::Display for ErrorKindName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// How the build root is owned for one build.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecutionMode {
+    /// The engine prepares the root, installs dependencies, and
+    /// runs the recipe tool inside it.
+    #[default]
+    EngineRoot,
+    /// The backend's own tool prepares and owns the root (clean-room
+    /// wrappers); the engine runs the plan steps and collects
+    /// artifacts without preparing a root itself.
+    ProviderOwnsRoot,
+    /// The recipe has no static declaration form; the recipe tool
+    /// resolves and installs its own dependencies inside the
+    /// engine-prepared root.
+    DeclarationLess,
+}
+
+impl ExecutionMode {
+    /// Stable kebab-case name; the serialized form is the same.
+    pub fn name(self) -> &'static str {
+        match self {
+            ExecutionMode::EngineRoot => "engine-root",
+            ExecutionMode::ProviderOwnsRoot => "provider-owns-root",
+            ExecutionMode::DeclarationLess => "declaration-less",
+        }
+    }
+}
+
+/// Whether the engine prepares a fresh root, reuses the prepared
+/// root as-is, or cleans it first.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum RootPreparation {
+    /// Prepare the root idempotently, keeping existing content.
+    #[default]
+    Init,
+    /// Remove the root content, then prepare a fresh root.
+    Clean,
+    /// Skip dependency installation; the root is already installed.
+    Reuse,
+    /// Skip dependency installation and root layout preparation;
+    /// the root and its layout are already prepared.
+    ReuseTopdir,
+}
+
+impl RootPreparation {
+    /// Stable kebab-case name; the serialized form is the same.
+    pub fn name(self) -> &'static str {
+        match self {
+            RootPreparation::Init => "init",
+            RootPreparation::Clean => "clean",
+            RootPreparation::Reuse => "reuse",
+            RootPreparation::ReuseTopdir => "reuse-topdir",
+        }
+    }
+}
+
+/// The inclusive range of contract versions an engine speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawContractRange")]
+pub struct ContractRange {
+    min: u32,
+    max: u32,
+}
+
+#[derive(Deserialize)]
+struct RawContractRange {
+    min: u32,
+    max: u32,
+}
+
+impl TryFrom<RawContractRange> for ContractRange {
+    type Error = ContractError;
+
+    fn try_from(raw: RawContractRange) -> Result<Self, ContractError> {
+        ContractRange::new(raw.min, raw.max)
+    }
+}
+
+impl ContractRange {
+    /// A range of positive versions with `min <= max`.
+    pub fn new(min: u32, max: u32) -> Result<Self, ContractError> {
+        if min == 0 || max < min {
+            return Err(ContractError::InvalidField {
+                field: "supported_contract_versions",
+                reason: "must be a positive range with min <= max",
+            });
+        }
+        Ok(ContractRange { min, max })
+    }
+
+    /// Lowest supported contract version.
+    pub fn min(&self) -> u32 {
+        self.min
+    }
+
+    /// Highest supported contract version.
+    pub fn max(&self) -> u32 {
+        self.max
+    }
+
+    /// Whether `version` is in the range.
+    pub fn contains(&self, version: u32) -> bool {
+        (self.min..=self.max).contains(&version)
+    }
+}
+
+/// Validate a declared URL: absolute, with a host, no credentials,
+/// and every `%` starting a full hex triplet. The value is never
+/// named in the error: a refused URL may carry credentials.
+pub fn validate_declared_url(value: &str) -> Result<(), ContractError> {
+    let invalid = |reason: &'static str| ContractError::InvalidField {
+        field: "url",
+        reason,
+    };
+    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid("must be a non-empty URL without whitespace"));
+    }
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = |byte: u8| byte.is_ascii_hexdigit();
+            if index + 2 >= bytes.len() || !hex(bytes[index + 1]) || !hex(bytes[index + 2]) {
+                return Err(invalid("every % must start a full hex triplet"));
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    let parsed = url::Url::parse(value).map_err(|_| invalid("must be an absolute URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https" | "ftp") {
+        return Err(invalid("scheme must be http, https, or ftp"));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(invalid("must name a host"));
+    }
+    // Any userinfo, even empty, is credentials; the parser does not
+    // surface empty userinfo, so the raw authority is checked.
+    let authority = value
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default())
+        .unwrap_or_default();
+    if authority.contains('@') || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(invalid("must not carry credentials"));
+    }
+    Ok(())
+}
+
+/// How the source tree is staged into the root.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum StagingMode {
+    /// Copy source files into the root.
+    #[default]
+    Copy,
+    /// Copy sources as-is, preserving names verbatim.
+    CopyAsIs,
+    /// Hardlink sources into the root where the filesystem allows.
+    Link,
+}
+
+impl StagingMode {
+    /// Stable kebab-case name; the serialized form is the same.
+    pub fn name(self) -> &'static str {
+        match self {
+            StagingMode::Copy => "copy",
+            StagingMode::CopyAsIs => "copy-as-is",
+            StagingMode::Link => "link",
+        }
+    }
+}
+
+/// Build user identity inside the root. Root is not representable:
+/// builds run unprivileged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawBuildUserRef")]
+pub struct BuildUserRef {
+    uid: u32,
+    gid: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBuildUserRef {
+    uid: u32,
+    gid: u32,
+}
+
+impl TryFrom<RawBuildUserRef> for BuildUserRef {
+    type Error = ContractError;
+
+    fn try_from(raw: RawBuildUserRef) -> Result<Self, ContractError> {
+        BuildUserRef::new(raw.uid, raw.gid)
+    }
+}
+
+impl BuildUserRef {
+    /// A non-root uid/gid pair.
+    pub fn new(uid: u32, gid: u32) -> Result<Self, ContractError> {
+        if uid == 0 || gid == 0 || uid == u32::MAX || gid == u32::MAX {
+            return Err(ContractError::InvalidField {
+                field: "build_user",
+                reason: "uid and gid must not be root",
+            });
+        }
+        Ok(BuildUserRef { uid, gid })
+    }
+
+    /// Build user uid.
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+
+    /// Build user gid.
+    pub fn gid(&self) -> u32 {
+        self.gid
+    }
+}
+
+/// Caller build metadata stamped into the build environment. All
+/// values are opaque strings the backend renders; credentials are
+/// never metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawBuildMetadata")]
+pub struct BuildMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disturl: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incarnation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buildtime: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vcs: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_arch: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBuildMetadata {
+    #[serde(default)]
+    package: Option<String>,
+    #[serde(default)]
+    disturl: Option<String>,
+    #[serde(default)]
+    incarnation: Option<u64>,
+    #[serde(default)]
+    buildtime: Option<u64>,
+    #[serde(default)]
+    vcs: Option<String>,
+    #[serde(default)]
+    host_arch: Option<String>,
+}
+
+impl TryFrom<RawBuildMetadata> for BuildMetadata {
+    type Error = ContractError;
+
+    fn try_from(raw: RawBuildMetadata) -> Result<Self, ContractError> {
+        let mut metadata = BuildMetadata::default();
+        if let Some(package) = raw.package {
+            metadata = metadata.with_package(package)?;
+        }
+        if let Some(disturl) = raw.disturl {
+            metadata = metadata.with_disturl(disturl)?;
+        }
+        metadata.incarnation = raw.incarnation;
+        metadata.buildtime = raw.buildtime;
+        if let Some(vcs) = raw.vcs {
+            metadata = metadata.with_vcs(vcs)?;
+        }
+        if let Some(host_arch) = raw.host_arch {
+            metadata = metadata.with_host_arch(host_arch)?;
+        }
+        Ok(metadata)
+    }
+}
+
+impl BuildMetadata {
+    /// Whether no metadata is set.
+    pub fn is_empty(&self) -> bool {
+        *self == BuildMetadata::default()
+    }
+
+    /// Set the caller package name.
+    pub fn with_package(mut self, package: impl Into<String>) -> Result<Self, ContractError> {
+        let package = package.into();
+        validate_token("package", &package)?;
+        self.package = Some(package);
+        Ok(self)
+    }
+
+    /// Set the distribution URL stamp. Credential-bearing URLs are
+    /// refused like declared URLs.
+    pub fn with_disturl(mut self, disturl: impl Into<String>) -> Result<Self, ContractError> {
+        let disturl = disturl.into();
+        validate_declared_url(&disturl)?;
+        self.disturl = Some(disturl);
+        Ok(self)
+    }
+
+    /// Set the build incarnation counter.
+    pub fn with_incarnation(mut self, incarnation: u64) -> Self {
+        self.incarnation = Some(incarnation);
+        self
+    }
+
+    /// Set the build timestamp stamp, seconds since the epoch.
+    pub fn with_buildtime(mut self, buildtime: u64) -> Self {
+        self.buildtime = Some(buildtime);
+        self
+    }
+
+    /// Set the VCS revision stamp.
+    pub fn with_vcs(mut self, vcs: impl Into<String>) -> Result<Self, ContractError> {
+        let vcs = vcs.into();
+        validate_text("vcs", &vcs)?;
+        self.vcs = Some(vcs);
+        Ok(self)
+    }
+
+    /// Set the host architecture, opaque.
+    pub fn with_host_arch(mut self, host_arch: impl Into<String>) -> Result<Self, ContractError> {
+        let host_arch = host_arch.into();
+        validate_token("host_arch", &host_arch)?;
+        self.host_arch = Some(host_arch);
+        Ok(self)
+    }
+
+    /// Caller package name, when set.
+    pub fn package(&self) -> Option<&str> {
+        self.package.as_deref()
+    }
+
+    /// Distribution URL stamp, when set.
+    pub fn disturl(&self) -> Option<&str> {
+        self.disturl.as_deref()
+    }
+
+    /// Build incarnation counter, when set.
+    pub fn incarnation(&self) -> Option<u64> {
+        self.incarnation
+    }
+
+    /// Build timestamp stamp, when set.
+    pub fn buildtime(&self) -> Option<u64> {
+        self.buildtime
+    }
+
+    /// VCS revision stamp, when set.
+    pub fn vcs(&self) -> Option<&str> {
+        self.vcs.as_deref()
+    }
+
+    /// Host architecture, when set.
+    pub fn host_arch(&self) -> Option<&str> {
+        self.host_arch.as_deref()
+    }
+}
+
+/// One declared URL input paired with the file the caller fetched
+/// for it. The URL is identified by its exact string; the engine
+/// never fetches, decodes, or rewrites it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawMaterializedInput")]
+pub struct MaterializedInput {
+    url: String,
+    file: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMaterializedInput {
+    url: String,
+    file: PathBuf,
+}
+
+impl TryFrom<RawMaterializedInput> for MaterializedInput {
+    type Error = ContractError;
+
+    fn try_from(raw: RawMaterializedInput) -> Result<Self, ContractError> {
+        MaterializedInput::new(raw.url, raw.file)
+    }
+}
+
+impl MaterializedInput {
+    /// Pair a declared URL with its caller-fetched file.
+    pub fn new(url: impl Into<String>, file: impl Into<PathBuf>) -> Result<Self, ContractError> {
+        let url = url.into();
+        validate_declared_url(&url)?;
+        let file = file.into();
+        validate_path_text("file", &file)?;
+        Ok(MaterializedInput { url, file })
+    }
+
+    /// Declared URL, verbatim.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Caller-side file fetched for the URL.
+    pub fn file(&self) -> &Path {
+        &self.file
     }
 }
 
@@ -299,7 +896,7 @@ impl StageOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "RawStageResult")]
 pub struct StageResult {
-    stage: Stage,
+    stage: StageName,
     outcome: StageOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
@@ -311,7 +908,7 @@ pub struct StageResult {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawStageResult {
-    stage: Stage,
+    stage: StageName,
     outcome: StageOutcome,
     #[serde(default)]
     exit_code: Option<i32>,
@@ -341,7 +938,7 @@ impl StageResult {
     /// A stage that completed in `duration`.
     pub fn succeeded(stage: Stage, duration: Duration) -> Self {
         StageResult {
-            stage,
+            stage: stage.into(),
             outcome: StageOutcome::Succeeded,
             exit_code: None,
             duration_ms: duration_ms(duration),
@@ -360,7 +957,7 @@ impl StageResult {
         message: impl Into<String>,
     ) -> Result<Self, ContractError> {
         let result = StageResult {
-            stage,
+            stage: stage.into(),
             outcome: StageOutcome::Failed,
             exit_code,
             duration_ms: duration_ms(duration),
@@ -373,7 +970,7 @@ impl StageResult {
     /// A stage that did not run, with the reason it was skipped.
     pub fn skipped(stage: Stage, message: impl Into<String>) -> Result<Self, ContractError> {
         let result = StageResult {
-            stage,
+            stage: stage.into(),
             outcome: StageOutcome::Skipped,
             exit_code: None,
             duration_ms: 0,
@@ -425,9 +1022,9 @@ impl StageResult {
         Ok(())
     }
 
-    /// The stage this result reports.
-    pub fn stage(&self) -> Stage {
-        self.stage
+    /// The stage this result reports, verbatim.
+    pub fn stage(&self) -> &StageName {
+        &self.stage
     }
 
     /// How the stage ended.
@@ -466,10 +1063,12 @@ impl StageResult {
     /// (`stage.<stage>.<outcome>`). Metric names derive from the
     /// stage and outcome enums only.
     pub fn record_metrics(&self, metrics: &Metrics) {
-        metrics.record(&stage_metric(self.stage), self.duration());
+        if let Some(stage) = self.stage.known() {
+            metrics.record(&stage_metric(stage), self.duration());
+        }
         metrics.increment(&format!(
             "stage.{}.{}",
-            self.stage.name(),
+            self.stage.as_str(),
             self.outcome.name()
         ));
     }
@@ -498,8 +1097,29 @@ pub struct DependencyRef {
     constraint: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
     preinstall: bool,
+    /// Install into the VM image rather than the build root.
+    #[serde(skip_serializing_if = "is_false")]
+    vminstall: bool,
+    /// Run this dependency's scriptlets in the scriptlet pass.
+    #[serde(skip_serializing_if = "is_false")]
+    runscripts: bool,
+    /// Resolve and stage, but do not install.
+    #[serde(skip_serializing_if = "is_false")]
+    noinstall: bool,
+    /// Install only; never part of the build environment proper.
+    #[serde(skip_serializing_if = "is_false")]
+    installonly: bool,
+    /// Install under a sysroot prefix.
+    #[serde(skip_serializing_if = "is_false")]
+    sysroot: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     location: Option<PathBuf>,
+    /// Header digest recorded by the solver, opaque.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hdrmd5: Option<String>,
+    /// Origin recorded by the solver, opaque.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -511,7 +1131,21 @@ struct RawDependencyRef {
     #[serde(default)]
     preinstall: bool,
     #[serde(default)]
+    vminstall: bool,
+    #[serde(default)]
+    runscripts: bool,
+    #[serde(default)]
+    noinstall: bool,
+    #[serde(default)]
+    installonly: bool,
+    #[serde(default)]
+    sysroot: bool,
+    #[serde(default)]
     location: Option<PathBuf>,
+    #[serde(default)]
+    hdrmd5: Option<String>,
+    #[serde(default)]
+    origin: Option<String>,
 }
 
 impl TryFrom<RawDependencyRef> for DependencyRef {
@@ -523,8 +1157,19 @@ impl TryFrom<RawDependencyRef> for DependencyRef {
             dependency = dependency.with_constraint(constraint)?;
         }
         dependency.preinstall = raw.preinstall;
+        dependency.vminstall = raw.vminstall;
+        dependency.runscripts = raw.runscripts;
+        dependency.noinstall = raw.noinstall;
+        dependency.installonly = raw.installonly;
+        dependency.sysroot = raw.sysroot;
         if let Some(location) = raw.location {
             dependency = dependency.with_location(location)?;
+        }
+        if let Some(hdrmd5) = raw.hdrmd5 {
+            dependency = dependency.with_hdrmd5(hdrmd5)?;
+        }
+        if let Some(origin) = raw.origin {
+            dependency = dependency.with_origin(origin)?;
         }
         Ok(dependency)
     }
@@ -540,7 +1185,14 @@ impl DependencyRef {
             name,
             constraint: None,
             preinstall: false,
+            vminstall: false,
+            runscripts: false,
+            noinstall: false,
+            installonly: false,
+            sysroot: false,
             location: None,
+            hdrmd5: None,
+            origin: None,
         })
     }
 
@@ -557,6 +1209,54 @@ impl DependencyRef {
     pub fn with_preinstall(mut self, preinstall: bool) -> Self {
         self.preinstall = preinstall;
         self
+    }
+
+    /// Mark whether the dependency installs into the VM image
+    /// rather than the build root.
+    pub fn with_vminstall(mut self, vminstall: bool) -> Self {
+        self.vminstall = vminstall;
+        self
+    }
+
+    /// Mark whether the dependency's scriptlets run in the
+    /// scriptlet pass.
+    pub fn with_runscripts(mut self, runscripts: bool) -> Self {
+        self.runscripts = runscripts;
+        self
+    }
+
+    /// Mark whether the dependency is staged but not installed.
+    pub fn with_noinstall(mut self, noinstall: bool) -> Self {
+        self.noinstall = noinstall;
+        self
+    }
+
+    /// Mark whether the dependency is install-only.
+    pub fn with_installonly(mut self, installonly: bool) -> Self {
+        self.installonly = installonly;
+        self
+    }
+
+    /// Mark whether the dependency installs under a sysroot prefix.
+    pub fn with_sysroot(mut self, sysroot: bool) -> Self {
+        self.sysroot = sysroot;
+        self
+    }
+
+    /// Attach the solver-recorded header digest, verbatim.
+    pub fn with_hdrmd5(mut self, hdrmd5: impl Into<String>) -> Result<Self, ContractError> {
+        let hdrmd5 = hdrmd5.into();
+        validate_token("hdrmd5", &hdrmd5)?;
+        self.hdrmd5 = Some(hdrmd5);
+        Ok(self)
+    }
+
+    /// Attach the solver-recorded origin, verbatim.
+    pub fn with_origin(mut self, origin: impl Into<String>) -> Result<Self, ContractError> {
+        let origin = origin.into();
+        validate_text("origin", &origin)?;
+        self.origin = Some(origin);
+        Ok(self)
     }
 
     /// Attach the caller-side location of the downloaded dependency
@@ -584,10 +1284,45 @@ impl DependencyRef {
         self.preinstall
     }
 
+    /// Whether the dependency installs into the VM image.
+    pub fn is_vminstall(&self) -> bool {
+        self.vminstall
+    }
+
+    /// Whether the dependency's scriptlets run in the scriptlet pass.
+    pub fn is_runscripts(&self) -> bool {
+        self.runscripts
+    }
+
+    /// Whether the dependency is staged but not installed.
+    pub fn is_noinstall(&self) -> bool {
+        self.noinstall
+    }
+
+    /// Whether the dependency is install-only.
+    pub fn is_installonly(&self) -> bool {
+        self.installonly
+    }
+
+    /// Whether the dependency installs under a sysroot prefix.
+    pub fn is_sysroot(&self) -> bool {
+        self.sysroot
+    }
+
     /// Caller-side location of the downloaded dependency package,
     /// when declared.
     pub fn location(&self) -> Option<&Path> {
         self.location.as_deref()
+    }
+
+    /// Solver-recorded header digest, when declared.
+    pub fn hdrmd5(&self) -> Option<&str> {
+        self.hdrmd5.as_deref()
+    }
+
+    /// Solver-recorded origin, when declared.
+    pub fn origin(&self) -> Option<&str> {
+        self.origin.as_deref()
     }
 }
 
@@ -1148,12 +1883,77 @@ pub struct BuildRequest {
     memory_bytes: Option<NonZeroU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     disk_bytes: Option<NonZeroU64>,
+    /// Capabilities the caller requires the backend to declare.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    required_capabilities: Vec<String>,
+    /// Declared URL inputs paired with caller-fetched files.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    materialized_inputs: Vec<MaterializedInput>,
+    /// Execution mode the caller requires; absent selects the
+    /// backend default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_mode: Option<ExecutionMode>,
+    #[serde(skip_serializing_if = "is_default_root_preparation")]
+    root_preparation: RootPreparation,
+    /// Release string the caller stamps on the build, opaque.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release: Option<String>,
+    /// Changelog text the caller stamps on the build.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changelog: Option<String>,
+    /// Compiler-cache store archive, caller-side file path. A
+    /// network store is not representable: the engine never fetches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sccache_store: Option<PathBuf>,
+    /// Write the compiler-cache store back after the build.
+    #[serde(skip_serializing_if = "is_false")]
+    sccache_create_archive: bool,
+    /// Caller-side directory of previous packages for unchanged
+    /// detection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oldpackages_dir: Option<PathBuf>,
+    /// Why the caller dispatched this build, opaque text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    /// Macro defines in caller order, verbatim `name value` lines
+    /// for backends with a macro environment.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    defines: Vec<String>,
+    /// Build-condition features to enable, backend vocabulary.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    with_features: Vec<String>,
+    /// Build-condition features to disable, backend vocabulary.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    without_features: Vec<String>,
+    /// Extra dependency names the caller placed files for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    extra_packages: Vec<String>,
+    /// Post-build checks on or off; absent is the backend default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checks: Option<bool>,
+    #[serde(skip_serializing_if = "is_default_staging_mode")]
+    staging_mode: StagingMode,
+    /// Build user uid/gid inside the root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_user: Option<BuildUserRef>,
+    /// Caller build metadata stamped into the build environment.
+    #[serde(skip_serializing_if = "BuildMetadata::is_empty")]
+    metadata: BuildMetadata,
+    /// Caller-side preinstall image archive extracted into a fresh
+    /// root before dependency installation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preinstall_image: Option<PathBuf>,
+    /// Caller-side location the engine writes the build log to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_path: Option<PathBuf>,
+    /// Caller-side directory collected artifacts are copied to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifact_dir: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawBuildRequest {
-    #[serde(default = "default_contract_version")]
     contract_version: u32,
     #[serde(default)]
     backend: Option<String>,
@@ -1174,17 +1974,55 @@ struct RawBuildRequest {
     memory_bytes: Option<NonZeroU64>,
     #[serde(default)]
     disk_bytes: Option<NonZeroU64>,
-}
-
-fn default_contract_version() -> u32 {
-    BuildRequest::CONTRACT_VERSION
+    #[serde(default)]
+    required_capabilities: Vec<String>,
+    #[serde(default)]
+    materialized_inputs: Vec<MaterializedInput>,
+    #[serde(default)]
+    execution_mode: Option<ExecutionMode>,
+    #[serde(default)]
+    root_preparation: RootPreparation,
+    #[serde(default)]
+    release: Option<String>,
+    #[serde(default)]
+    changelog: Option<String>,
+    #[serde(default)]
+    sccache_store: Option<PathBuf>,
+    #[serde(default)]
+    sccache_create_archive: bool,
+    #[serde(default)]
+    oldpackages_dir: Option<PathBuf>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    defines: Vec<String>,
+    #[serde(default)]
+    with_features: Vec<String>,
+    #[serde(default)]
+    without_features: Vec<String>,
+    #[serde(default)]
+    extra_packages: Vec<String>,
+    #[serde(default)]
+    checks: Option<bool>,
+    #[serde(default)]
+    staging_mode: StagingMode,
+    #[serde(default)]
+    build_user: Option<BuildUserRef>,
+    #[serde(default)]
+    metadata: BuildMetadata,
+    #[serde(default)]
+    preinstall_image: Option<PathBuf>,
+    #[serde(default)]
+    log_path: Option<PathBuf>,
+    #[serde(default)]
+    artifact_dir: Option<PathBuf>,
 }
 
 impl TryFrom<RawBuildRequest> for BuildRequest {
     type Error = ContractError;
 
     fn try_from(raw: RawBuildRequest) -> Result<Self, ContractError> {
-        if raw.contract_version != BuildRequest::CONTRACT_VERSION {
+        if !BuildRequest::SUPPORTED_CONTRACT_VERSIONS.contains(raw.contract_version) {
             return Err(ContractError::UnsupportedContractVersion {
                 found: raw.contract_version,
                 supported: BuildRequest::CONTRACT_VERSION,
@@ -1206,13 +2044,53 @@ impl TryFrom<RawBuildRequest> for BuildRequest {
         request.timeout_secs = raw.timeout_secs;
         request.memory_bytes = raw.memory_bytes;
         request.disk_bytes = raw.disk_bytes;
+        request = request.with_required_capabilities(raw.required_capabilities)?;
+        request = request.with_materialized_inputs(raw.materialized_inputs)?;
+        request.execution_mode = raw.execution_mode;
+        request.root_preparation = raw.root_preparation;
+        if let Some(release) = raw.release {
+            request = request.with_release(release)?;
+        }
+        if let Some(changelog) = raw.changelog {
+            request = request.with_changelog(changelog)?;
+        }
+        if let Some(sccache_store) = raw.sccache_store {
+            request = request.with_sccache_store(sccache_store)?;
+        }
+        request.sccache_create_archive = raw.sccache_create_archive;
+        if let Some(oldpackages_dir) = raw.oldpackages_dir {
+            request = request.with_oldpackages_dir(oldpackages_dir)?;
+        }
+        if let Some(reason) = raw.reason {
+            request = request.with_reason(reason)?;
+        }
+        request = request.with_defines(raw.defines)?;
+        request = request.with_with_features(raw.with_features)?;
+        request = request.with_without_features(raw.without_features)?;
+        request = request.with_extra_packages(raw.extra_packages)?;
+        request.checks = raw.checks;
+        request.staging_mode = raw.staging_mode;
+        request.build_user = raw.build_user;
+        request.metadata = raw.metadata;
+        if let Some(preinstall_image) = raw.preinstall_image {
+            request = request.with_preinstall_image(preinstall_image)?;
+        }
+        if let Some(log_path) = raw.log_path {
+            request = request.with_log_path(log_path)?;
+        }
+        if let Some(artifact_dir) = raw.artifact_dir {
+            request = request.with_artifact_dir(artifact_dir)?;
+        }
         Ok(request)
     }
 }
 
 impl BuildRequest {
-    /// Serialized contract version.
+    /// Serialized contract version this build writes.
     pub const CONTRACT_VERSION: u32 = 1;
+
+    /// Contract versions this build reads.
+    pub const SUPPORTED_CONTRACT_VERSIONS: ContractRange = ContractRange { min: 1, max: 1 };
 
     /// A request with no dependencies, variant, or resource
     /// limits. `backend` is the explicit backend id, or `None` for
@@ -1248,6 +2126,27 @@ impl BuildRequest {
             timeout_secs: None,
             memory_bytes: None,
             disk_bytes: None,
+            required_capabilities: Vec::new(),
+            materialized_inputs: Vec::new(),
+            execution_mode: None,
+            root_preparation: RootPreparation::default(),
+            release: None,
+            changelog: None,
+            sccache_store: None,
+            sccache_create_archive: false,
+            oldpackages_dir: None,
+            reason: None,
+            defines: Vec::new(),
+            with_features: Vec::new(),
+            without_features: Vec::new(),
+            extra_packages: Vec::new(),
+            checks: None,
+            staging_mode: StagingMode::default(),
+            build_user: None,
+            metadata: BuildMetadata::default(),
+            preinstall_image: None,
+            log_path: None,
+            artifact_dir: None,
         })
     }
 
@@ -1287,6 +2186,200 @@ impl BuildRequest {
     pub fn with_disk_bytes(mut self, disk_bytes: NonZeroU64) -> Self {
         self.disk_bytes = Some(disk_bytes);
         self
+    }
+
+    /// Set the capabilities the backend must declare. Names are
+    /// unique tokens from the info output vocabulary.
+    pub fn with_required_capabilities(
+        mut self,
+        capabilities: Vec<String>,
+    ) -> Result<Self, ContractError> {
+        let mut seen = std::collections::BTreeSet::new();
+        for capability in &capabilities {
+            validate_token("required_capabilities", capability)?;
+            if !seen.insert(capability.clone()) {
+                return Err(ContractError::InvalidField {
+                    field: "required_capabilities",
+                    reason: "must not repeat a capability",
+                });
+            }
+        }
+        self.required_capabilities = capabilities;
+        Ok(self)
+    }
+
+    /// Set the materialized URL inputs. Each declared URL appears
+    /// at most once, identified by its exact string.
+    pub fn with_materialized_inputs(
+        mut self,
+        inputs: Vec<MaterializedInput>,
+    ) -> Result<Self, ContractError> {
+        let mut seen = std::collections::BTreeSet::new();
+        for input in &inputs {
+            if !seen.insert(input.url().to_owned()) {
+                return Err(ContractError::InvalidField {
+                    field: "materialized_inputs",
+                    reason: "must not repeat a declared URL",
+                });
+            }
+        }
+        self.materialized_inputs = inputs;
+        Ok(self)
+    }
+
+    /// Require one execution mode; absent selects the backend
+    /// default.
+    pub fn with_execution_mode(mut self, mode: ExecutionMode) -> Self {
+        self.execution_mode = Some(mode);
+        self
+    }
+
+    /// Set how the build root is prepared.
+    pub fn with_root_preparation(mut self, preparation: RootPreparation) -> Self {
+        self.root_preparation = preparation;
+        self
+    }
+
+    /// Set the opaque release string stamped on the build.
+    pub fn with_release(mut self, release: impl Into<String>) -> Result<Self, ContractError> {
+        let release = release.into();
+        validate_text("release", &release)?;
+        self.release = Some(release);
+        Ok(self)
+    }
+
+    /// Set the changelog text stamped on the build.
+    pub fn with_changelog(mut self, changelog: impl Into<String>) -> Result<Self, ContractError> {
+        let changelog = changelog.into();
+        validate_multiline("changelog", &changelog)?;
+        self.changelog = Some(changelog);
+        Ok(self)
+    }
+
+    /// Set the compiler-cache store archive path.
+    pub fn with_sccache_store(
+        mut self,
+        sccache_store: impl Into<PathBuf>,
+    ) -> Result<Self, ContractError> {
+        let sccache_store = sccache_store.into();
+        validate_path_text("sccache_store", &sccache_store)?;
+        self.sccache_store = Some(sccache_store);
+        Ok(self)
+    }
+
+    /// Write the compiler-cache store back after the build.
+    pub fn with_sccache_create_archive(mut self, create: bool) -> Self {
+        self.sccache_create_archive = create;
+        self
+    }
+
+    /// Set the previous-packages directory for unchanged detection.
+    pub fn with_oldpackages_dir(
+        mut self,
+        oldpackages_dir: impl Into<PathBuf>,
+    ) -> Result<Self, ContractError> {
+        let oldpackages_dir = oldpackages_dir.into();
+        validate_path_text("oldpackages_dir", &oldpackages_dir)?;
+        self.oldpackages_dir = Some(oldpackages_dir);
+        Ok(self)
+    }
+
+    /// Set the dispatch reason text.
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Result<Self, ContractError> {
+        let reason = reason.into();
+        validate_multiline("reason", &reason)?;
+        self.reason = Some(reason);
+        Ok(self)
+    }
+
+    /// Set macro defines in caller order, verbatim.
+    pub fn with_defines(mut self, defines: Vec<String>) -> Result<Self, ContractError> {
+        for define in &defines {
+            validate_multiline("defines", define)?;
+        }
+        self.defines = defines;
+        Ok(self)
+    }
+
+    /// Set build-condition features to enable.
+    pub fn with_with_features(mut self, features: Vec<String>) -> Result<Self, ContractError> {
+        for feature in &features {
+            validate_token("with_features", feature)?;
+        }
+        self.with_features = features;
+        Ok(self)
+    }
+
+    /// Set build-condition features to disable.
+    pub fn with_without_features(mut self, features: Vec<String>) -> Result<Self, ContractError> {
+        for feature in &features {
+            validate_token("without_features", feature)?;
+        }
+        self.without_features = features;
+        Ok(self)
+    }
+
+    /// Set extra dependency names the caller placed files for.
+    pub fn with_extra_packages(mut self, packages: Vec<String>) -> Result<Self, ContractError> {
+        for package in &packages {
+            validate_token("extra_packages", package)?;
+        }
+        self.extra_packages = packages;
+        Ok(self)
+    }
+
+    /// Set post-build checks on or off.
+    pub fn with_checks(mut self, checks: bool) -> Self {
+        self.checks = Some(checks);
+        self
+    }
+
+    /// Set how sources are staged into the root.
+    pub fn with_staging_mode(mut self, mode: StagingMode) -> Self {
+        self.staging_mode = mode;
+        self
+    }
+
+    /// Set the build user uid/gid inside the root.
+    pub fn with_build_user(mut self, build_user: BuildUserRef) -> Self {
+        self.build_user = Some(build_user);
+        self
+    }
+
+    /// Set caller build metadata.
+    pub fn with_metadata(mut self, metadata: BuildMetadata) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    /// Set the caller-side preinstall image archive.
+    pub fn with_preinstall_image(
+        mut self,
+        preinstall_image: impl Into<PathBuf>,
+    ) -> Result<Self, ContractError> {
+        let preinstall_image = preinstall_image.into();
+        validate_path_text("preinstall_image", &preinstall_image)?;
+        self.preinstall_image = Some(preinstall_image);
+        Ok(self)
+    }
+
+    /// Set the caller-side build log location.
+    pub fn with_log_path(mut self, log_path: impl Into<PathBuf>) -> Result<Self, ContractError> {
+        let log_path = log_path.into();
+        validate_path_text("log_path", &log_path)?;
+        self.log_path = Some(log_path);
+        Ok(self)
+    }
+
+    /// Set the caller-side artifact directory.
+    pub fn with_artifact_dir(
+        mut self,
+        artifact_dir: impl Into<PathBuf>,
+    ) -> Result<Self, ContractError> {
+        let artifact_dir = artifact_dir.into();
+        validate_path_text("artifact_dir", &artifact_dir)?;
+        self.artifact_dir = Some(artifact_dir);
+        Ok(self)
     }
 
     /// Serialized contract version.
@@ -1354,6 +2447,983 @@ impl BuildRequest {
     pub fn disk_bytes(&self) -> Option<NonZeroU64> {
         self.disk_bytes
     }
+    /// Capabilities the backend must declare.
+    pub fn required_capabilities(&self) -> &[String] {
+        &self.required_capabilities
+    }
+
+    /// Declared URL inputs paired with caller-fetched files.
+    pub fn materialized_inputs(&self) -> &[MaterializedInput] {
+        &self.materialized_inputs
+    }
+
+    /// Required execution mode, when declared.
+    pub fn execution_mode(&self) -> Option<ExecutionMode> {
+        self.execution_mode
+    }
+
+    /// How the build root is prepared.
+    pub fn root_preparation(&self) -> RootPreparation {
+        self.root_preparation
+    }
+
+    /// Release string stamped on the build, when declared.
+    pub fn release(&self) -> Option<&str> {
+        self.release.as_deref()
+    }
+
+    /// Changelog text stamped on the build, when declared.
+    pub fn changelog(&self) -> Option<&str> {
+        self.changelog.as_deref()
+    }
+
+    /// Compiler-cache store archive, when declared.
+    pub fn sccache_store(&self) -> Option<&Path> {
+        self.sccache_store.as_deref()
+    }
+
+    /// Whether the compiler-cache store is written back.
+    pub fn sccache_create_archive(&self) -> bool {
+        self.sccache_create_archive
+    }
+
+    /// Previous-packages directory, when declared.
+    pub fn oldpackages_dir(&self) -> Option<&Path> {
+        self.oldpackages_dir.as_deref()
+    }
+
+    /// Dispatch reason, when declared.
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    /// Macro defines in caller order.
+    pub fn defines(&self) -> &[String] {
+        &self.defines
+    }
+
+    /// Build-condition features to enable.
+    pub fn with_features(&self) -> &[String] {
+        &self.with_features
+    }
+
+    /// Build-condition features to disable.
+    pub fn without_features(&self) -> &[String] {
+        &self.without_features
+    }
+
+    /// Extra dependency names.
+    pub fn extra_packages(&self) -> &[String] {
+        &self.extra_packages
+    }
+
+    /// Post-build checks setting, when declared.
+    pub fn checks(&self) -> Option<bool> {
+        self.checks
+    }
+
+    /// How sources are staged into the root.
+    pub fn staging_mode(&self) -> StagingMode {
+        self.staging_mode
+    }
+
+    /// Build user uid/gid, when declared.
+    pub fn build_user(&self) -> Option<BuildUserRef> {
+        self.build_user
+    }
+
+    /// Caller build metadata.
+    pub fn metadata(&self) -> &BuildMetadata {
+        &self.metadata
+    }
+
+    /// Caller-side preinstall image archive, when declared.
+    pub fn preinstall_image(&self) -> Option<&Path> {
+        self.preinstall_image.as_deref()
+    }
+
+    /// Caller-side build log location, when declared.
+    pub fn log_path(&self) -> Option<&Path> {
+        self.log_path.as_deref()
+    }
+
+    /// Caller-side artifact directory, when declared.
+    pub fn artifact_dir(&self) -> Option<&Path> {
+        self.artifact_dir.as_deref()
+    }
+}
+
+/// Whether a build succeeded. Only the exact outcome `success` is
+/// a success; anything else a caller reads is a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Success,
+    Failure,
+}
+
+impl Outcome {
+    /// Stable lowercase name; the serialized form is the same.
+    pub fn name(self) -> &'static str {
+        match self {
+            Outcome::Success => "success",
+            Outcome::Failure => "failure",
+        }
+    }
+}
+
+/// The artifact manifest in a verdict: collected artifacts with a
+/// completeness flag. On failure the partial set is reported,
+/// marked incomplete.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawArtifactManifest")]
+pub struct ArtifactManifest {
+    #[serde(default)]
+    artifacts: Vec<ArtifactRef>,
+    complete: bool,
+}
+
+#[derive(Deserialize)]
+struct RawArtifactManifest {
+    #[serde(default)]
+    artifacts: Vec<ArtifactRef>,
+    #[serde(default)]
+    complete: bool,
+}
+
+impl TryFrom<RawArtifactManifest> for ArtifactManifest {
+    type Error = ContractError;
+
+    fn try_from(raw: RawArtifactManifest) -> Result<Self, ContractError> {
+        let manifest = ArtifactManifest {
+            artifacts: raw.artifacts,
+            complete: raw.complete,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+}
+
+impl ArtifactManifest {
+    /// A manifest over `artifacts`; `complete` only when collection
+    /// finished and every declared output was found. Paths are
+    /// unique.
+    pub fn new(artifacts: Vec<ArtifactRef>, complete: bool) -> Result<Self, ContractError> {
+        let manifest = ArtifactManifest {
+            artifacts,
+            complete,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// The empty, incomplete manifest of a build that collected
+    /// nothing.
+    pub fn empty_incomplete() -> Self {
+        ArtifactManifest {
+            artifacts: Vec::new(),
+            complete: false,
+        }
+    }
+
+    fn validate(&self) -> Result<(), ContractError> {
+        let mut seen = std::collections::BTreeSet::new();
+        for artifact in &self.artifacts {
+            if !seen.insert(artifact.path().to_owned()) {
+                return Err(ContractError::InvalidField {
+                    field: "artifacts",
+                    reason: "must not repeat an artifact path",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Collected artifacts.
+    pub fn artifacts(&self) -> &[ArtifactRef] {
+        &self.artifacts
+    }
+
+    /// Whether collection completed with every declared output.
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+}
+
+/// One metrics aggregate as reported in a verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawMetricCounter")]
+pub struct MetricCounter {
+    name: String,
+    count: u64,
+    total_ms: u64,
+    max_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct RawMetricCounter {
+    name: String,
+    #[serde(default)]
+    count: u64,
+    #[serde(default)]
+    total_ms: u64,
+    #[serde(default)]
+    max_ms: u64,
+}
+
+impl TryFrom<RawMetricCounter> for MetricCounter {
+    type Error = ContractError;
+
+    fn try_from(raw: RawMetricCounter) -> Result<Self, ContractError> {
+        MetricCounter::new(raw.name, raw.count, raw.total_ms, raw.max_ms)
+    }
+}
+
+impl MetricCounter {
+    /// One aggregate: observation count and duration sum/max in
+    /// milliseconds (zero durations for pure event counters).
+    pub fn new(
+        name: impl Into<String>,
+        count: u64,
+        total_ms: u64,
+        max_ms: u64,
+    ) -> Result<Self, ContractError> {
+        let name = name.into();
+        validate_token("counters", &name)?;
+        Ok(MetricCounter {
+            name,
+            count,
+            total_ms,
+            max_ms,
+        })
+    }
+
+    /// Aggregate name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Observations recorded.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Sum of observed durations, milliseconds.
+    pub fn total_ms(&self) -> u64 {
+        self.total_ms
+    }
+
+    /// Slowest single observation, milliseconds.
+    pub fn max_ms(&self) -> u64 {
+        self.max_ms
+    }
+}
+
+/// Whether retrying a failed build can help, for caller exit
+/// mapping. Only engine and caller failures carry a retry hint.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum RetryHint {
+    /// Retrying cannot help, or no hint applies.
+    #[default]
+    None,
+    /// Transient host cause; retry may succeed.
+    Retry,
+    /// Fatal host cause; retry, but not on this host.
+    RetryOtherHost,
+}
+
+impl RetryHint {
+    /// Stable kebab-case name; the serialized form is the same.
+    pub fn name(self) -> &'static str {
+        match self {
+            RetryHint::None => "none",
+            RetryHint::Retry => "retry",
+            RetryHint::RetryOtherHost => "retry-other-host",
+        }
+    }
+}
+
+/// The structured result of one build invocation. The outcome is
+/// authoritative for whether the build succeeded; callers assert
+/// on verdict fields, never on scraped log text. Unknown fields
+/// are ignored on deserialize and unknown stage/error-kind names
+/// are preserved verbatim, so a newer engine's verdict stays
+/// readable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawVerdict")]
+pub struct Verdict {
+    contract_version: u32,
+    supported_contract_versions: ContractRange,
+    engine_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend: Option<String>,
+    outcome: Outcome,
+    /// Success produced the same artifacts as the previous build.
+    #[serde(skip_serializing_if = "is_false")]
+    unchanged: bool,
+    #[serde(skip_serializing_if = "is_default_retry_hint")]
+    retry: RetryHint,
+    stage: StageName,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_kind: Option<ErrorKindName>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic: Option<String>,
+    manifest: ArtifactManifest,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stages: Vec<StageResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    counters: Vec<MetricCounter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_path: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct RawVerdict {
+    contract_version: u32,
+    supported_contract_versions: ContractRange,
+    engine_version: String,
+    #[serde(default)]
+    backend: Option<String>,
+    outcome: Outcome,
+    #[serde(default)]
+    unchanged: bool,
+    #[serde(default)]
+    retry: RetryHint,
+    stage: StageName,
+    #[serde(default)]
+    error_kind: Option<ErrorKindName>,
+    #[serde(default)]
+    diagnostic: Option<String>,
+    #[serde(default = "ArtifactManifest::empty_incomplete")]
+    manifest: ArtifactManifest,
+    #[serde(default)]
+    stages: Vec<StageResult>,
+    #[serde(default)]
+    counters: Vec<MetricCounter>,
+    #[serde(default)]
+    log_path: Option<PathBuf>,
+}
+
+impl TryFrom<RawVerdict> for Verdict {
+    type Error = ContractError;
+
+    fn try_from(raw: RawVerdict) -> Result<Self, ContractError> {
+        let verdict = Verdict {
+            contract_version: raw.contract_version,
+            supported_contract_versions: raw.supported_contract_versions,
+            engine_version: raw.engine_version,
+            backend: raw.backend,
+            outcome: raw.outcome,
+            unchanged: raw.unchanged,
+            retry: raw.retry,
+            stage: raw.stage,
+            error_kind: raw.error_kind,
+            diagnostic: raw.diagnostic,
+            manifest: raw.manifest,
+            stages: raw.stages,
+            counters: raw.counters,
+            log_path: raw.log_path,
+        };
+        verdict.validate()?;
+        Ok(verdict)
+    }
+}
+
+impl Verdict {
+    /// A success verdict: final stage `artifacts`, complete
+    /// manifest, no error kind or diagnostic.
+    pub fn success(
+        engine_version: impl Into<String>,
+        backend: Option<String>,
+        manifest: ArtifactManifest,
+        stages: Vec<StageResult>,
+        counters: Vec<MetricCounter>,
+        log_path: Option<PathBuf>,
+    ) -> Result<Self, ContractError> {
+        let verdict = Verdict {
+            contract_version: BuildRequest::CONTRACT_VERSION,
+            supported_contract_versions: BuildRequest::SUPPORTED_CONTRACT_VERSIONS,
+            engine_version: engine_version.into(),
+            backend,
+            outcome: Outcome::Success,
+            unchanged: false,
+            retry: RetryHint::None,
+            stage: Stage::Artifacts.into(),
+            error_kind: None,
+            diagnostic: None,
+            manifest,
+            stages,
+            counters,
+            log_path,
+        };
+        verdict.validate()?;
+        Ok(verdict)
+    }
+
+    /// A failure verdict at `stage` with an error kind and a
+    /// diagnostic naming what the refusal or failure names. The
+    /// manifest is the partial set, marked incomplete.
+    #[allow(clippy::too_many_arguments)]
+    pub fn failure(
+        engine_version: impl Into<String>,
+        backend: Option<String>,
+        stage: Stage,
+        error_kind: ErrorKind,
+        diagnostic: impl Into<String>,
+        manifest: ArtifactManifest,
+        stages: Vec<StageResult>,
+        counters: Vec<MetricCounter>,
+        log_path: Option<PathBuf>,
+    ) -> Result<Self, ContractError> {
+        let verdict = Verdict {
+            contract_version: BuildRequest::CONTRACT_VERSION,
+            supported_contract_versions: BuildRequest::SUPPORTED_CONTRACT_VERSIONS,
+            engine_version: engine_version.into(),
+            backend,
+            outcome: Outcome::Failure,
+            unchanged: false,
+            retry: RetryHint::None,
+            stage: stage.into(),
+            error_kind: Some(error_kind.into()),
+            diagnostic: Some(diagnostic.into()),
+            manifest,
+            stages,
+            counters,
+            log_path,
+        };
+        verdict.validate()?;
+        Ok(verdict)
+    }
+
+    /// The stable-shape refusal for a request this engine cannot
+    /// speak to: only the fields every contract version shares, so
+    /// a caller that cannot speak this version can still parse it.
+    pub fn stable_refusal(
+        engine_version: impl Into<String>,
+        error_kind: ErrorKind,
+        diagnostic: impl Into<String>,
+    ) -> Self {
+        Verdict {
+            contract_version: BuildRequest::CONTRACT_VERSION,
+            supported_contract_versions: BuildRequest::SUPPORTED_CONTRACT_VERSIONS,
+            engine_version: engine_version.into(),
+            backend: None,
+            outcome: Outcome::Failure,
+            unchanged: false,
+            retry: RetryHint::None,
+            stage: Stage::Init.into(),
+            error_kind: Some(error_kind.into()),
+            diagnostic: Some(diagnostic.into()),
+            manifest: ArtifactManifest::empty_incomplete(),
+            stages: Vec::new(),
+            counters: Vec::new(),
+            log_path: None,
+        }
+    }
+
+    /// Mark a success verdict unchanged against the previous
+    /// build's artifacts.
+    pub fn with_unchanged(mut self, unchanged: bool) -> Result<Self, ContractError> {
+        self.unchanged = unchanged;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Attach a retry hint to a failure verdict.
+    pub fn with_retry(mut self, retry: RetryHint) -> Result<Self, ContractError> {
+        self.retry = retry;
+        self.validate()?;
+        Ok(self)
+    }
+
+    fn validate(&self) -> Result<(), ContractError> {
+        if self.contract_version == 0 {
+            return Err(ContractError::InvalidField {
+                field: "contract_version",
+                reason: "must be positive",
+            });
+        }
+        validate_token("engine_version", &self.engine_version)?;
+        if let Some(backend) = &self.backend {
+            validate_token("backend", backend)?;
+        }
+        if let Some(diagnostic) = &self.diagnostic {
+            validate_multiline("diagnostic", diagnostic)?;
+        }
+        if let Some(log_path) = &self.log_path {
+            validate_path_text("log_path", log_path)?;
+        }
+        let invalid = |reason: &'static str| ContractError::InvalidField {
+            field: "outcome",
+            reason,
+        };
+        match self.outcome {
+            Outcome::Success => {
+                if self.error_kind.is_some() || self.diagnostic.is_some() {
+                    return Err(invalid(
+                        "success verdict must not carry an error kind or diagnostic",
+                    ));
+                }
+                if self.stage.known() != Some(Stage::Artifacts) {
+                    return Err(invalid("success verdict final stage is artifacts"));
+                }
+                if !self.manifest.is_complete() {
+                    return Err(invalid("success verdict manifest must be complete"));
+                }
+                if self.retry != RetryHint::None {
+                    return Err(invalid("success verdict must not carry a retry hint"));
+                }
+            }
+            Outcome::Failure => {
+                if self.unchanged {
+                    return Err(invalid("failure verdict is never unchanged"));
+                }
+                if self.error_kind.is_none() {
+                    return Err(invalid("failure verdict must carry an error kind"));
+                }
+                if self.diagnostic.is_none() {
+                    return Err(invalid("failure verdict must carry a diagnostic"));
+                }
+                if self.manifest.is_complete() {
+                    return Err(invalid(
+                        "failure verdict manifest is the partial set, marked incomplete",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Contract version used for this verdict.
+    pub fn contract_version(&self) -> u32 {
+        self.contract_version
+    }
+
+    /// Contract versions the engine supports.
+    pub fn supported_contract_versions(&self) -> ContractRange {
+        self.supported_contract_versions
+    }
+
+    /// Engine version that produced the verdict.
+    pub fn engine_version(&self) -> &str {
+        &self.engine_version
+    }
+
+    /// Backend that ran, when one was selected.
+    pub fn backend(&self) -> Option<&str> {
+        self.backend.as_deref()
+    }
+
+    /// Build outcome, authoritative.
+    pub fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    /// Whether success produced the same artifacts as the
+    /// previous build.
+    pub fn unchanged(&self) -> bool {
+        self.unchanged
+    }
+
+    /// Retry hint for caller exit mapping.
+    pub fn retry(&self) -> RetryHint {
+        self.retry
+    }
+
+    /// Whether the build succeeded.
+    pub fn is_success(&self) -> bool {
+        self.outcome == Outcome::Success
+    }
+
+    /// Stage that failed, or the final stage on success, verbatim.
+    pub fn stage(&self) -> &StageName {
+        &self.stage
+    }
+
+    /// Error kind on failure, verbatim.
+    pub fn error_kind(&self) -> Option<&ErrorKindName> {
+        self.error_kind.as_ref()
+    }
+
+    /// Structured diagnostic detail on failure.
+    pub fn diagnostic(&self) -> Option<&str> {
+        self.diagnostic.as_deref()
+    }
+
+    /// Artifact manifest; partial and incomplete on failure.
+    pub fn manifest(&self) -> &ArtifactManifest {
+        &self.manifest
+    }
+
+    /// Per-stage results with timings, in execution order.
+    pub fn stages(&self) -> &[StageResult] {
+        &self.stages
+    }
+
+    /// Metrics counters recorded during the build.
+    pub fn counters(&self) -> &[MetricCounter] {
+        &self.counters
+    }
+
+    /// Build log location, when the engine wrote one.
+    pub fn log_path(&self) -> Option<&Path> {
+        self.log_path.as_deref()
+    }
+}
+
+/// One claimed backend entry: a distro/release/arch/mode
+/// combination proven by the dual-run corpus. A declared but
+/// unclaimed entry is refused as a build target.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawClaimedEntry")]
+pub struct ClaimedEntry {
+    format: String,
+    distro: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    arches: Vec<String>,
+    mode: ExecutionMode,
+}
+
+#[derive(Deserialize)]
+struct RawClaimedEntry {
+    format: String,
+    distro: String,
+    #[serde(default)]
+    release: Option<String>,
+    #[serde(default)]
+    arches: Vec<String>,
+    #[serde(default)]
+    mode: ExecutionMode,
+}
+
+impl TryFrom<RawClaimedEntry> for ClaimedEntry {
+    type Error = ContractError;
+
+    fn try_from(raw: RawClaimedEntry) -> Result<Self, ContractError> {
+        let mut entry = ClaimedEntry::new(raw.format, raw.distro, raw.mode)?;
+        if let Some(release) = raw.release {
+            entry = entry.with_release(release)?;
+        }
+        entry = entry.with_arches(raw.arches)?;
+        Ok(entry)
+    }
+}
+
+impl ClaimedEntry {
+    /// A claimed entry for `format` on `distro` in `mode`, any
+    /// release, any arch, until narrowed.
+    pub fn new(
+        format: impl Into<String>,
+        distro: impl Into<String>,
+        mode: ExecutionMode,
+    ) -> Result<Self, ContractError> {
+        let format = format.into();
+        validate_token("format", &format)?;
+        let distro = distro.into();
+        validate_token("distro", &distro)?;
+        Ok(ClaimedEntry {
+            format,
+            distro,
+            release: None,
+            arches: Vec::new(),
+            mode,
+        })
+    }
+
+    /// Narrow the claim to one opaque release string.
+    pub fn with_release(mut self, release: impl Into<String>) -> Result<Self, ContractError> {
+        let release = release.into();
+        validate_text("release", &release)?;
+        self.release = Some(release);
+        Ok(self)
+    }
+
+    /// Narrow the claim to these architectures; empty claims any.
+    pub fn with_arches(mut self, arches: Vec<String>) -> Result<Self, ContractError> {
+        for arch in &arches {
+            validate_token("arches", arch)?;
+        }
+        self.arches = arches;
+        Ok(self)
+    }
+
+    /// Whether this entry claims the given target.
+    pub fn matches(
+        &self,
+        distro: &str,
+        release: Option<&str>,
+        arch: &str,
+        mode: ExecutionMode,
+    ) -> bool {
+        self.distro == distro
+            && self.mode == mode
+            && self
+                .release
+                .as_deref()
+                .is_none_or(|claimed| Some(claimed) == release)
+            && (self.arches.is_empty() || self.arches.iter().any(|claimed| claimed == arch))
+    }
+
+    /// Claimed recipe format, opaque.
+    pub fn format(&self) -> &str {
+        &self.format
+    }
+
+    /// Claimed distro identifier, opaque.
+    pub fn distro(&self) -> &str {
+        &self.distro
+    }
+
+    /// Claimed release, when narrowed.
+    pub fn release(&self) -> Option<&str> {
+        self.release.as_deref()
+    }
+
+    /// Claimed architectures; empty claims any.
+    pub fn arches(&self) -> &[String] {
+        &self.arches
+    }
+
+    /// Claimed execution mode.
+    pub fn mode(&self) -> ExecutionMode {
+        self.mode
+    }
+}
+
+/// One backend as reported in engine info: identity, capabilities,
+/// execution modes, and claimed entries. Discovery never claims
+/// support beyond the claimed entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawBackendInfo")]
+pub struct BackendInfo {
+    id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    capabilities: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    execution_modes: Vec<ExecutionMode>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    claimed: Vec<ClaimedEntry>,
+}
+
+#[derive(Deserialize)]
+struct RawBackendInfo {
+    id: String,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default)]
+    execution_modes: Vec<ExecutionMode>,
+    #[serde(default)]
+    claimed: Vec<ClaimedEntry>,
+}
+
+impl TryFrom<RawBackendInfo> for BackendInfo {
+    type Error = ContractError;
+
+    fn try_from(raw: RawBackendInfo) -> Result<Self, ContractError> {
+        let mut info = BackendInfo::new(raw.id)?;
+        info = info.with_capabilities(raw.capabilities)?;
+        info.execution_modes = raw.execution_modes;
+        info.claimed = raw.claimed;
+        Ok(info)
+    }
+}
+
+impl BackendInfo {
+    /// A backend with no capabilities, modes, or claimed entries.
+    pub fn new(id: impl Into<String>) -> Result<Self, ContractError> {
+        let id = id.into();
+        validate_token("id", &id)?;
+        Ok(BackendInfo {
+            id,
+            capabilities: Vec::new(),
+            execution_modes: Vec::new(),
+            claimed: Vec::new(),
+        })
+    }
+
+    /// Set the declared capability names.
+    pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Result<Self, ContractError> {
+        for capability in &capabilities {
+            validate_token("capabilities", capability)?;
+        }
+        self.capabilities = capabilities;
+        Ok(self)
+    }
+
+    /// Set the supported execution modes.
+    pub fn with_execution_modes(mut self, modes: Vec<ExecutionMode>) -> Self {
+        self.execution_modes = modes;
+        self
+    }
+
+    /// Set the claimed entries.
+    pub fn with_claimed(mut self, claimed: Vec<ClaimedEntry>) -> Self {
+        self.claimed = claimed;
+        self
+    }
+
+    /// Backend id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Declared capability names.
+    pub fn capabilities(&self) -> &[String] {
+        &self.capabilities
+    }
+
+    /// Supported execution modes.
+    pub fn execution_modes(&self) -> &[ExecutionMode] {
+        &self.execution_modes
+    }
+
+    /// Claimed entries proven by the dual-run corpus.
+    pub fn claimed(&self) -> &[ClaimedEntry] {
+        &self.claimed
+    }
+}
+
+/// Engine discovery output: engine version, supported contract
+/// range, and per-backend capabilities and claimed entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawInfo")]
+pub struct Info {
+    engine_version: String,
+    contract_range: ContractRange,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    backends: Vec<BackendInfo>,
+}
+
+#[derive(Deserialize)]
+struct RawInfo {
+    engine_version: String,
+    contract_range: ContractRange,
+    #[serde(default)]
+    backends: Vec<BackendInfo>,
+}
+
+impl TryFrom<RawInfo> for Info {
+    type Error = ContractError;
+
+    fn try_from(raw: RawInfo) -> Result<Self, ContractError> {
+        let info = Info {
+            engine_version: raw.engine_version,
+            contract_range: raw.contract_range,
+            backends: raw.backends,
+        };
+        info.validate()?;
+        Ok(info)
+    }
+}
+
+impl Info {
+    /// Info for this engine build over `backends`.
+    pub fn new(
+        engine_version: impl Into<String>,
+        backends: Vec<BackendInfo>,
+    ) -> Result<Self, ContractError> {
+        let info = Info {
+            engine_version: engine_version.into(),
+            contract_range: BuildRequest::SUPPORTED_CONTRACT_VERSIONS,
+            backends,
+        };
+        info.validate()?;
+        Ok(info)
+    }
+
+    fn validate(&self) -> Result<(), ContractError> {
+        validate_token("engine_version", &self.engine_version)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for backend in &self.backends {
+            if !seen.insert(backend.id().to_owned()) {
+                return Err(ContractError::InvalidField {
+                    field: "backends",
+                    reason: "must not repeat a backend id",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Engine version.
+    pub fn engine_version(&self) -> &str {
+        &self.engine_version
+    }
+
+    /// Contract versions the engine supports.
+    pub fn contract_range(&self) -> ContractRange {
+        self.contract_range
+    }
+
+    /// Registered backends.
+    pub fn backends(&self) -> &[BackendInfo] {
+        &self.backends
+    }
+}
+
+/// Parse a request JSON document with version negotiation: the
+/// `contract_version` field is read before the rest of the schema,
+/// and a version outside the supported range — or a malformed
+/// request — is refused with the stable-shape verdict instead of a
+/// deserialize error, before any root preparation.
+pub fn parse_request(json: &str, engine_version: &str) -> Result<BuildRequest, Box<Verdict>> {
+    #[derive(Deserialize)]
+    struct VersionProbe {
+        contract_version: Option<serde_json::Value>,
+    }
+    let refuse = |kind: ErrorKind, diagnostic: String| {
+        Box::new(Verdict::stable_refusal(
+            engine_version.to_owned(),
+            kind,
+            diagnostic,
+        ))
+    };
+    let probe: VersionProbe = serde_json::from_str(json).map_err(|error| {
+        refuse(
+            ErrorKind::InvalidRequest,
+            format!("request is not a JSON object: {error}"),
+        )
+    })?;
+    let Some(version) = probe.contract_version else {
+        return Err(refuse(
+            ErrorKind::InvalidRequest,
+            "request has no contract_version".into(),
+        ));
+    };
+    let Some(version) = version.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+        return Err(refuse(
+            ErrorKind::InvalidRequest,
+            "contract_version must be a positive integer".into(),
+        ));
+    };
+    if version == 0 {
+        return Err(refuse(
+            ErrorKind::InvalidRequest,
+            "contract_version must be a positive integer".into(),
+        ));
+    }
+    let supported = BuildRequest::SUPPORTED_CONTRACT_VERSIONS;
+    if !supported.contains(version) {
+        return Err(refuse(
+            ErrorKind::ContractMismatch,
+            format!(
+                "unsupported contract_version {version}; supported versions are {}..={}",
+                supported.min(),
+                supported.max()
+            ),
+        ));
+    }
+    serde_json::from_str(json).map_err(|error| {
+        refuse(
+            ErrorKind::InvalidRequest,
+            format!("request does not match contract version {version}: {error}"),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1423,7 +3493,7 @@ mod tests {
     fn stage_names_and_serialized_forms_are_stable() {
         assert_eq!(
             Stage::ALL.map(Stage::name),
-            ["init", "install", "scriptlet", "build"]
+            ["init", "install", "scriptlet", "build", "artifacts"]
         );
         for stage in Stage::ALL {
             let json = serde_json::to_string(&stage).unwrap();
@@ -1462,6 +3532,7 @@ mod tests {
     #[test]
     fn build_request_defaults_apply_to_absent_optional_fields() {
         let json = serde_json::json!({
+            "contract_version": BuildRequest::CONTRACT_VERSION,
             "recipe": "pkg.example",
             "sources": ".",
             "arch": "x86_64",
@@ -1797,6 +3868,7 @@ mod tests {
                 "build failed",
             )
             .unwrap(),
+            StageResult::skipped(Stage::Artifacts, "build failed").unwrap(),
         ];
         record_stage_metrics(&metrics, &results);
         let snapshot = metrics.snapshot();
@@ -1816,7 +3888,7 @@ mod tests {
         assert_eq!(by_name("stage.install.succeeded").count, 1);
         assert_eq!(by_name("stage.scriptlet.skipped").count, 1);
         assert_eq!(by_name("stage.build.failed").count, 1);
-        assert_eq!(snapshot.len(), 8);
+        assert_eq!(snapshot.len(), 10);
     }
 
     #[test]
@@ -1825,5 +3897,222 @@ mod tests {
         let rendered = error.to_string();
         assert_eq!(rendered.lines().count(), 1);
         assert!(rendered.contains(r"\n"));
+    }
+    #[test]
+    fn verdict_round_trips_and_preserves_unknown_names() {
+        let manifest = ArtifactManifest::new(
+            vec![
+                ArtifactRef::new("rpm", "RPMS/x86_64/demo-1-1.x86_64.rpm")
+                    .unwrap()
+                    .with_size_bytes(3)
+                    .with_sha256("a".repeat(64))
+                    .unwrap(),
+            ],
+            true,
+        )
+        .unwrap();
+        let verdict = Verdict::success(
+            "0.1.0",
+            Some("rpm".into()),
+            manifest,
+            vec![StageResult::succeeded(
+                Stage::Artifacts,
+                Duration::from_millis(1),
+            )],
+            vec![MetricCounter::new("builds.rpm.ok", 1, 0, 0).unwrap()],
+            Some(PathBuf::from("build.log")),
+        )
+        .unwrap();
+        let json = serde_json::to_string(&verdict).unwrap();
+        assert_eq!(serde_json::from_str::<Verdict>(&json).unwrap(), verdict);
+
+        // Unknown fields ignored; unknown stage/error-kind verbatim.
+        let wire = serde_json::json!({
+            "contract_version": 1,
+            "supported_contract_versions": {"min": 1, "max": 2},
+            "engine_version": "9.9.9",
+            "outcome": "failure",
+            "stage": "signing",
+            "error_kind": "quota-exceeded",
+            "diagnostic": "quota",
+            "future_field": {"nested": true},
+        });
+        let verdict: Verdict = serde_json::from_value(wire).unwrap();
+        assert_eq!(verdict.stage().as_str(), "signing");
+        assert_eq!(verdict.stage().known(), None);
+        assert_eq!(verdict.error_kind().unwrap().as_str(), "quota-exceeded");
+        assert!(!verdict.is_success());
+        assert!(!verdict.manifest().is_complete());
+    }
+
+    #[test]
+    fn verdict_invariants_reject_contradictions() {
+        let complete = ArtifactManifest::new(vec![], true).unwrap();
+        assert!(
+            Verdict::failure(
+                "0.1.0",
+                None,
+                Stage::Build,
+                ErrorKind::Recipe,
+                "failed",
+                complete,
+                vec![],
+                vec![],
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            Verdict::success(
+                "0.1.0",
+                None,
+                ArtifactManifest::empty_incomplete(),
+                vec![],
+                vec![],
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_request_negotiates_version_with_stable_refusal() {
+        let good = serde_json::to_string(&request()).unwrap();
+        assert_eq!(parse_request(&good, "0.1.0").unwrap(), request());
+
+        let mut value = serde_json::to_value(request()).unwrap();
+        value["contract_version"] = serde_json::json!(99);
+        // Even with the rest of the schema unrecognisable, the
+        // version refusal comes first and parses as a verdict.
+        value["nonsense"] = serde_json::json!(true);
+        let refusal = parse_request(&value.to_string(), "0.1.0").unwrap_err();
+        assert_eq!(
+            refusal.error_kind().unwrap().known(),
+            Some(ErrorKind::ContractMismatch)
+        );
+        assert_eq!(refusal.stage().known(), Some(Stage::Init));
+        let reparsed: Verdict =
+            serde_json::from_str(&serde_json::to_string(&*refusal).unwrap()).unwrap();
+        assert_eq!(reparsed, *refusal);
+
+        for bad in ["{}", "{\"contract_version\": 0}", "not json"] {
+            let refusal = parse_request(bad, "0.1.0").unwrap_err();
+            assert_eq!(
+                refusal.error_kind().unwrap().known(),
+                Some(ErrorKind::InvalidRequest),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_urls_refuse_credentials_and_stray_percent() {
+        for url in [
+            "https://example.invalid/demo-1.tar.gz",
+            "https://example.invalid/demo%20name.tar.gz",
+            "ftp://example.invalid/demo.tar.gz",
+        ] {
+            assert!(validate_declared_url(url).is_ok(), "{url}");
+        }
+        for url in [
+            "https://user:secret@example.invalid/demo.tar.gz",
+            "https://@example.invalid/demo.tar.gz",
+            "https://example.invalid/demo%2.tar.gz",
+            "https://example.invalid/demo%.tar.gz",
+            "https://example.invalid/demo%zz.tar.gz",
+            "file:///etc/passwd",
+            "demo.tar.gz",
+        ] {
+            let error = validate_declared_url(url).unwrap_err();
+            assert!(error.to_string().contains("url"), "{url}");
+            assert!(!error.to_string().contains("secret"), "{url}");
+        }
+    }
+
+    #[test]
+    fn request_fields_round_trip() {
+        let request = request()
+            .with_required_capabilities(vec!["rpm-spec".into()])
+            .unwrap()
+            .with_materialized_inputs(vec![
+                MaterializedInput::new(
+                    "https://example.invalid/demo-1.tar.gz",
+                    "inputs/demo-1.tar.gz",
+                )
+                .unwrap(),
+            ])
+            .unwrap()
+            .with_execution_mode(ExecutionMode::EngineRoot)
+            .with_root_preparation(RootPreparation::Clean)
+            .with_release("1.1")
+            .unwrap()
+            .with_changelog("* change\n- fix")
+            .unwrap()
+            .with_sccache_store("cache/sccache.tar")
+            .unwrap()
+            .with_preinstall_image("images/preinstall.tar")
+            .unwrap()
+            .with_log_path("logs/build.log")
+            .unwrap()
+            .with_artifact_dir("artifacts")
+            .unwrap();
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BuildRequest>(&json).unwrap(),
+            request
+        );
+        assert!(
+            request
+                .clone()
+                .with_required_capabilities(vec!["a".into(), "a".into()])
+                .is_err()
+        );
+        let dep = DependencyRef::new("compiler")
+            .unwrap()
+            .with_vminstall(true)
+            .with_runscripts(true)
+            .with_noinstall(true)
+            .with_installonly(true)
+            .with_sysroot(true)
+            .with_hdrmd5("abc123")
+            .unwrap()
+            .with_origin("repo")
+            .unwrap();
+        let json = serde_json::to_string(&dep).unwrap();
+        assert_eq!(serde_json::from_str::<DependencyRef>(&json).unwrap(), dep);
+    }
+
+    #[test]
+    fn info_and_claimed_entries_round_trip() {
+        let info = Info::new(
+            "0.1.0",
+            vec![
+                BackendInfo::new("rpm")
+                    .unwrap()
+                    .with_capabilities(vec!["rpm-spec".into()])
+                    .unwrap()
+                    .with_execution_modes(vec![ExecutionMode::EngineRoot])
+                    .with_claimed(vec![
+                        ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot)
+                            .unwrap()
+                            .with_release("1")
+                            .unwrap()
+                            .with_arches(vec!["x86_64".into()])
+                            .unwrap(),
+                    ]),
+            ],
+        )
+        .unwrap();
+        let json = serde_json::to_string(&info).unwrap();
+        assert_eq!(serde_json::from_str::<Info>(&json).unwrap(), info);
+        let claimed = &info.backends()[0].claimed()[0];
+        assert!(claimed.matches("example", Some("1"), "x86_64", ExecutionMode::EngineRoot));
+        assert!(!claimed.matches("example", Some("2"), "x86_64", ExecutionMode::EngineRoot));
+        assert!(!claimed.matches(
+            "example",
+            Some("1"),
+            "x86_64",
+            ExecutionMode::ProviderOwnsRoot
+        ));
     }
 }

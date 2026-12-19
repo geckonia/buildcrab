@@ -1,11 +1,8 @@
 //! buildcrab CLI definition, shared by the binary and the asset
 //! generator so man pages and completions cannot drift from the CLI.
 
-pub mod backends;
-
+use buildcrab_backends::{ApkBackend, ArchBackend, DebBackend, FlatpakBackend, RpmBackend};
 use buildcrab_core::backend::{BackendError, Registry};
-use buildcrab_flatpak::FlatpakBackend;
-use buildcrab_rpm::RpmBackend;
 use clap::{Parser, Subcommand};
 
 /// Rust build engine replacing obs-build: minimal container, add deps,
@@ -29,9 +26,9 @@ pub enum Command {
 pub fn registry() -> Result<Registry, BackendError> {
     let mut registry = Registry::new();
     registry.register(Box::new(RpmBackend::new()))?;
-    registry.register(Box::new(backends::deb::DebBackend::new()))?;
-    registry.register(Box::new(backends::arch::ArchBackend::new()))?;
-    registry.register(Box::new(backends::apk::ApkBackend::new()))?;
+    registry.register(Box::new(DebBackend::new()))?;
+    registry.register(Box::new(ArchBackend::new()))?;
+    registry.register(Box::new(ApkBackend::new()))?;
     registry.register(Box::new(FlatpakBackend::default()))?;
     Ok(registry)
 }

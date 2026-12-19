@@ -1,6 +1,6 @@
 use std::hint::black_box;
 
-use buildcrab_rpm::spec::parse_spec;
+use buildcrab_backends::rpm::spec::parse_spec;
 use criterion::{Criterion, criterion_group, criterion_main};
 
 const SPEC: &str = "\

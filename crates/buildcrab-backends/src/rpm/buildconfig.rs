@@ -9,7 +9,7 @@
 
 use buildcrab_core::backend::BackendError;
 
-use crate::config::{MacroSet, RpmConfig};
+use crate::rpm::config::{MacroSet, RpmConfig};
 
 /// `Substitute: package replacement…` — replace one package with
 /// others when solving build dependencies.

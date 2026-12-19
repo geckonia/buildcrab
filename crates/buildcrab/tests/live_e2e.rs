@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use buildcrab::backends::{ApkBackend, ArchBackend, DebBackend};
+use buildcrab_backends::{ApkBackend, ArchBackend, DebBackend, FlatpakBackend, RpmBackend};
 use buildcrab_core::Stage;
 use buildcrab_core::artifacts::{self, ArtifactSpec};
 use buildcrab_core::backend::{
@@ -33,8 +33,8 @@ use buildcrab_core::runner::{
     BuildUser, ContainerEngine, ContainerSpec, Invocation, PosixPath, ProcessError,
     ProcessExecutor, ProcessOutcome, RootSpec, RunAs, prepare_root, run_container,
 };
-use buildcrab_flatpak::{FlatpakBackend, ManifestFormat, bundle_command, parse_manifest};
-use buildcrab_rpm::{RpmBackend, RpmConfig};
+use buildcrab_backends::flatpak::{ManifestFormat, bundle_command, parse_manifest};
+use buildcrab_backends::rpm::RpmConfig;
 
 /// One corpus case: a recipe fixture plus the declared result the
 /// backend build must produce.
@@ -472,7 +472,7 @@ fn registry() -> Registry {
 fn stage_rpm_topdir(case_root: &Path, request: &BuildRequest) {
     let config = RpmConfig::new("/buildroot/home/abuild/out").expect("rpm config");
     let backend = RpmBackend::with_config(config);
-    let summary = buildcrab_rpm::parse_spec(
+    let summary = buildcrab_backends::rpm::parse_spec(
         &fs::read_to_string(request.sources.join(&request.recipe)).expect("read spec"),
     )
     .expect("parse spec");

@@ -1,10 +1,11 @@
-//! Dependency install plan execution.
+//! Plan step execution: dependency installation and build steps.
 //!
-//! A backend declares the install mechanism as an ordered plan of
-//! typed-argv steps; the core executes the plan inside the prepared
-//! root through a [`StepExecutor`], times each phase, and reports
-//! failures as typed stage errors instead of scraped exit codes.
-//! The core does not know what any step's argv means.
+//! A backend declares its mechanism as ordered typed-argv steps;
+//! the core executes steps inside the prepared root through a
+//! [`StepExecutor`], captures output for the log, enforces the
+//! timeout, times each stage, and reports failures as typed stage
+//! errors instead of scraped exit codes. The core does not know
+//! what any step's argv means.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -45,11 +46,13 @@ impl InstallPhase {
     }
 }
 
-/// One install step: typed argv run inside the prepared root.
+/// One plan step: typed argv run inside the prepared root.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstallStep {
+pub struct Step {
     pub id: String,
-    pub phase: InstallPhase,
+    pub stage: Stage,
+    /// Install phase, for install steps; `None` for build steps.
+    pub phase: Option<InstallPhase>,
     pub command: BuildCommand,
     pub run_as: RunAs,
     pub env: BTreeMap<String, String>,
@@ -59,16 +62,35 @@ pub struct InstallStep {
     pub allow_failure: bool,
 }
 
-impl InstallStep {
-    pub fn new(id: impl Into<String>, phase: InstallPhase, command: BuildCommand) -> Self {
+impl Step {
+    /// A step in `stage` with no install phase.
+    pub fn new(id: impl Into<String>, stage: Stage, command: BuildCommand) -> Self {
         Self {
             id: id.into(),
-            phase,
+            stage,
+            phase: None,
             command,
             run_as: RunAs::Root,
             env: BTreeMap::new(),
             workdir: None,
             allow_failure: false,
+        }
+    }
+
+    /// An install step; its stage derives from the phase.
+    pub fn install(id: impl Into<String>, phase: InstallPhase, command: BuildCommand) -> Self {
+        Self {
+            stage: phase.stage(),
+            phase: Some(phase),
+            ..Self::new(id, phase.stage(), command)
+        }
+    }
+
+    /// A build step, run as the build user by default.
+    pub fn build(id: impl Into<String>, command: BuildCommand) -> Self {
+        Self {
+            run_as: RunAs::BuildUser,
+            ..Self::new(id, Stage::Build, command)
         }
     }
 
@@ -97,11 +119,11 @@ impl InstallStep {
 /// build with no dependencies installs nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallPlan {
-    steps: Vec<InstallStep>,
+    steps: Vec<Step>,
 }
 
 impl InstallPlan {
-    pub fn new(steps: Vec<InstallStep>) -> Result<Self, PlanError> {
+    pub fn new(steps: Vec<Step>) -> Result<Self, PlanError> {
         let mut ids = BTreeSet::new();
         let mut previous: Option<InstallPhase> = None;
         for step in &steps {
@@ -111,16 +133,19 @@ impl InstallPlan {
             if !ids.insert(step.id.clone()) {
                 return Err(PlanError::DuplicateStepId(step.id.clone()));
             }
+            let Some(phase) = step.phase else {
+                return Err(PlanError::MissingPhase(step.id.clone()));
+            };
             if let Some(previous) = previous
-                && step.phase < previous
+                && phase < previous
             {
                 return Err(PlanError::PhaseOutOfOrder {
                     step_id: step.id.clone(),
-                    phase: step.phase,
+                    phase,
                     previous,
                 });
             }
-            previous = Some(step.phase);
+            previous = Some(phase);
             for (key, value) in &step.env {
                 validate_env(key, value).map_err(|error| PlanError::InvalidEnv {
                     step_id: step.id.clone(),
@@ -131,13 +156,34 @@ impl InstallPlan {
         Ok(Self { steps })
     }
 
-    pub fn steps(&self) -> &[InstallStep] {
+    pub fn steps(&self) -> &[Step] {
         &self.steps
     }
 
     pub fn is_empty(&self) -> bool {
         self.steps.is_empty()
     }
+}
+
+/// Validate a step list outside an install plan (build steps):
+/// unique well-formed ids and valid environment entries.
+pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
+    let mut ids = BTreeSet::new();
+    for step in steps {
+        if !valid_step_id(&step.id) {
+            return Err(PlanError::InvalidStepId(step.id.clone()));
+        }
+        if !ids.insert(step.id.clone()) {
+            return Err(PlanError::DuplicateStepId(step.id.clone()));
+        }
+        for (key, value) in &step.env {
+            validate_env(key, value).map_err(|error| PlanError::InvalidEnv {
+                step_id: step.id.clone(),
+                detail: error.to_string(),
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn valid_step_id(id: &str) -> bool {
@@ -160,6 +206,8 @@ pub enum PlanError {
         step_id: String,
         detail: String,
     },
+    /// An install-plan step carries no install phase.
+    MissingPhase(String),
 }
 
 impl std::fmt::Display for PlanError {
@@ -180,29 +228,37 @@ impl std::fmt::Display for PlanError {
             PlanError::InvalidEnv { step_id, detail } => {
                 write!(f, "install step {step_id:?}: {detail}")
             }
+            PlanError::MissingPhase(step_id) => {
+                write!(f, "install step {step_id:?} carries no install phase")
+            }
         }
     }
 }
 
 impl std::error::Error for PlanError {}
 
-/// Result of one executed step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Result of one executed step, with captured output for the log
+/// and failure classification.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepOutcome {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
+    /// Combined stdout/stderr captured from the step.
+    pub output: String,
+    /// The step was killed at the timeout.
+    pub timed_out: bool,
 }
 
 impl StepOutcome {
     pub fn exited(exit_code: i32) -> Self {
         Self {
             exit_code: Some(exit_code),
-            signal: None,
+            ..Self::default()
         }
     }
 
     pub fn success(&self) -> bool {
-        self.exit_code == Some(0)
+        self.exit_code == Some(0) && !self.timed_out
     }
 }
 
@@ -252,19 +308,29 @@ impl std::fmt::Display for ExecutorError {
 
 impl std::error::Error for ExecutorError {}
 
-/// Runs one install step inside the prepared root. Implementations
-/// own the mechanism (container invocation, in-root exec); the plan
-/// executor owns ordering, timing, and failure typing.
+/// Runs one step inside the prepared root. Implementations own
+/// the mechanism (container invocation, in-root exec), capture
+/// combined output, and kill the step at `timeout` when given;
+/// the plan executor owns ordering, timing, and failure typing.
 pub trait StepExecutor {
-    fn run_step(&mut self, step: &InstallStep) -> Result<StepOutcome, ExecutorError>;
+    fn run_step(
+        &mut self,
+        step: &Step,
+        timeout: Option<Duration>,
+    ) -> Result<StepOutcome, ExecutorError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepReport {
     pub id: String,
-    pub phase: InstallPhase,
+    pub stage: Stage,
+    pub phase: Option<InstallPhase>,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
+    /// Combined output captured from the step.
+    pub output: String,
+    /// The step was killed at the timeout.
+    pub timed_out: bool,
     /// Executor failure for a step that could not run; set only on
     /// an allowed failure, where no exit code or signal exists.
     pub error: Option<ExecutorError>,
@@ -274,134 +340,156 @@ pub struct StepReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstallReport {
+pub struct StepsReport {
     pub steps: Vec<StepReport>,
     pub duration: Duration,
 }
 
-/// Typed install failure. `completed` carries every step that ran
+/// Typed step failure. `completed` carries every step that ran
 /// before the failure, including allowed failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InstallError {
+pub enum StepsError {
     StepFailed {
         step_id: String,
-        phase: InstallPhase,
+        stage: Stage,
+        phase: Option<InstallPhase>,
         exit_code: Option<i32>,
         signal: Option<i32>,
+        output: String,
+        timed_out: bool,
         completed: Vec<StepReport>,
     },
     ExecutorFailed {
         step_id: String,
-        phase: InstallPhase,
+        stage: Stage,
+        phase: Option<InstallPhase>,
         error: ExecutorError,
         completed: Vec<StepReport>,
     },
 }
 
-impl InstallError {
+impl StepsError {
     pub fn step_id(&self) -> &str {
         match self {
-            InstallError::StepFailed { step_id, .. }
-            | InstallError::ExecutorFailed { step_id, .. } => step_id,
-        }
-    }
-
-    pub fn phase(&self) -> InstallPhase {
-        match self {
-            InstallError::StepFailed { phase, .. } | InstallError::ExecutorFailed { phase, .. } => {
-                *phase
+            StepsError::StepFailed { step_id, .. } | StepsError::ExecutorFailed { step_id, .. } => {
+                step_id
             }
         }
     }
 
     pub fn stage(&self) -> Stage {
-        self.phase().stage()
+        match self {
+            StepsError::StepFailed { stage, .. } | StepsError::ExecutorFailed { stage, .. } => {
+                *stage
+            }
+        }
+    }
+
+    pub fn phase(&self) -> Option<InstallPhase> {
+        match self {
+            StepsError::StepFailed { phase, .. } | StepsError::ExecutorFailed { phase, .. } => {
+                *phase
+            }
+        }
     }
 
     pub fn completed(&self) -> &[StepReport] {
         match self {
-            InstallError::StepFailed { completed, .. }
-            | InstallError::ExecutorFailed { completed, .. } => completed,
+            StepsError::StepFailed { completed, .. }
+            | StepsError::ExecutorFailed { completed, .. } => completed,
         }
     }
 }
 
-impl std::fmt::Display for InstallError {
+impl std::fmt::Display for StepsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            InstallError::StepFailed {
+            StepsError::StepFailed {
                 step_id,
-                phase,
+                stage,
                 exit_code,
                 signal,
+                timed_out,
                 ..
             } => write!(
                 f,
-                "install step {step_id:?} ({}) failed: exit_code={exit_code:?} signal={signal:?}",
-                phase.name()
+                "step {step_id:?} ({}) failed: exit_code={exit_code:?} signal={signal:?} timed_out={timed_out}",
+                stage.name()
             ),
-            InstallError::ExecutorFailed {
+            StepsError::ExecutorFailed {
                 step_id,
-                phase,
+                stage,
                 error,
                 ..
             } => write!(
                 f,
-                "install step {step_id:?} ({}) could not run: {error}",
-                phase.name()
+                "step {step_id:?} ({}) could not run: {error}",
+                stage.name()
             ),
         }
     }
 }
 
-impl std::error::Error for InstallError {}
+impl std::error::Error for StepsError {}
 
-/// Execute a plan in order, failing fast on the first step that
-/// fails without `allow_failure`. Each phase times itself through
-/// the shared stage timer; step and plan results count by phase.
-pub fn execute_plan(
-    plan: &InstallPlan,
+/// Execute steps in order, failing fast on the first step that
+/// fails without `allow_failure`. Each stage times itself through
+/// the shared stage timer; step results count by stage. `deadline`
+/// bounds the whole list: each step receives the remaining time
+/// as its timeout, and an expired deadline fails the next step as
+/// timed out without running it.
+pub fn execute_steps(
+    steps: &[Step],
     executor: &mut dyn StepExecutor,
     metrics: &Arc<Metrics>,
-) -> Result<InstallReport, InstallError> {
+    deadline: Option<Instant>,
+) -> Result<StepsReport, StepsError> {
     let started = Instant::now();
     let mut completed: Vec<StepReport> = Vec::new();
     let mut stage_timer: Option<(Stage, Timer)> = None;
 
-    for step in plan.steps() {
-        if stage_timer.as_ref().map(|(stage, _)| *stage) != Some(step.phase.stage()) {
+    for step in steps {
+        if stage_timer.as_ref().map(|(stage, _)| *stage) != Some(step.stage) {
             // Dropping the previous guard records that stage segment.
-            stage_timer = Some((
-                step.phase.stage(),
-                metrics.timer(&stage_metric(step.phase.stage())),
-            ));
+            stage_timer = Some((step.stage, metrics.timer(&stage_metric(step.stage))));
+        }
+        let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        if timeout == Some(Duration::ZERO) {
+            metrics.increment(&format!("step.{}.timed_out", step.stage.name()));
+            return Err(StepsError::StepFailed {
+                step_id: step.id.clone(),
+                stage: step.stage,
+                phase: step.phase,
+                exit_code: None,
+                signal: None,
+                output: String::new(),
+                timed_out: true,
+                completed,
+            });
         }
         let step_started = Instant::now();
-        let outcome = match executor.run_step(step) {
+        let outcome = match executor.run_step(step, timeout) {
             Ok(outcome) => outcome,
             Err(error) => {
-                metrics.increment(&format!(
-                    "install.step.{}.executor_failed",
-                    step.phase.name()
-                ));
+                metrics.increment(&format!("step.{}.executor_failed", step.stage.name()));
                 if !step.allow_failure {
-                    metrics.increment("install.plan.failed");
-                    return Err(InstallError::ExecutorFailed {
+                    return Err(StepsError::ExecutorFailed {
                         step_id: step.id.clone(),
+                        stage: step.stage,
                         phase: step.phase,
                         error,
                         completed,
                     });
                 }
-                metrics.increment(&format!(
-                    "install.step.{}.failed_allowed",
-                    step.phase.name()
-                ));
+                metrics.increment(&format!("step.{}.failed_allowed", step.stage.name()));
                 completed.push(StepReport {
                     id: step.id.clone(),
+                    stage: step.stage,
                     phase: step.phase,
                     exit_code: None,
                     signal: None,
+                    output: String::new(),
+                    timed_out: false,
                     error: Some(error),
                     duration: step_started.elapsed(),
                     allowed_failure: true,
@@ -411,57 +499,78 @@ pub fn execute_plan(
         };
         let duration = step_started.elapsed();
         if outcome.success() {
-            metrics.increment(&format!("install.step.{}.ok", step.phase.name()));
+            metrics.increment(&format!("step.{}.ok", step.stage.name()));
             completed.push(StepReport {
                 id: step.id.clone(),
+                stage: step.stage,
                 phase: step.phase,
                 exit_code: outcome.exit_code,
                 signal: outcome.signal,
+                output: outcome.output,
+                timed_out: false,
                 error: None,
                 duration,
                 allowed_failure: false,
             });
-        } else if step.allow_failure {
-            metrics.increment(&format!(
-                "install.step.{}.failed_allowed",
-                step.phase.name()
-            ));
+        } else if step.allow_failure && !outcome.timed_out {
+            metrics.increment(&format!("step.{}.failed_allowed", step.stage.name()));
             completed.push(StepReport {
                 id: step.id.clone(),
+                stage: step.stage,
                 phase: step.phase,
                 exit_code: outcome.exit_code,
                 signal: outcome.signal,
+                output: outcome.output,
+                timed_out: outcome.timed_out,
                 error: None,
                 duration,
                 allowed_failure: true,
             });
         } else {
-            metrics.increment(&format!("install.step.{}.failed", step.phase.name()));
-            metrics.increment("install.plan.failed");
-            return Err(InstallError::StepFailed {
+            metrics.increment(&format!(
+                "step.{}.{}",
+                step.stage.name(),
+                if outcome.timed_out {
+                    "timed_out"
+                } else {
+                    "failed"
+                }
+            ));
+            return Err(StepsError::StepFailed {
                 step_id: step.id.clone(),
+                stage: step.stage,
                 phase: step.phase,
                 exit_code: outcome.exit_code,
                 signal: outcome.signal,
+                output: outcome.output,
+                timed_out: outcome.timed_out,
                 completed,
             });
         }
     }
 
     drop(stage_timer);
-    metrics.increment("install.plan.ok");
-    Ok(InstallReport {
+    Ok(StepsReport {
         steps: completed,
         duration: started.elapsed(),
     })
+}
+
+/// Execute an install plan. See [`execute_steps`].
+pub fn execute_plan(
+    plan: &InstallPlan,
+    executor: &mut dyn StepExecutor,
+    metrics: &Arc<Metrics>,
+) -> Result<StepsReport, StepsError> {
+    execute_steps(plan.steps(), executor, metrics, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn step(id: &str, phase: InstallPhase) -> InstallStep {
-        InstallStep::new(
+    fn step(id: &str, phase: InstallPhase) -> Step {
+        Step::install(
             id,
             phase,
             BuildCommand::new("install-tool", vec![id.to_owned()]).unwrap(),
@@ -483,7 +592,11 @@ mod tests {
     }
 
     impl StepExecutor for ScriptedExecutor {
-        fn run_step(&mut self, step: &InstallStep) -> Result<StepOutcome, ExecutorError> {
+        fn run_step(
+            &mut self,
+            step: &Step,
+            _timeout: Option<Duration>,
+        ) -> Result<StepOutcome, ExecutorError> {
             self.ran.push(step.id.clone());
             self.outcomes
                 .pop_front()
@@ -555,9 +668,8 @@ mod tests {
         );
         assert_eq!(report.steps.len(), 4);
         assert!(report.steps.iter().all(|step| !step.allowed_failure));
-        assert_eq!(counter(&metrics, "install.plan.ok"), 1);
-        assert_eq!(counter(&metrics, "install.step.bulk.ok"), 1);
-        assert_eq!(counter(&metrics, "install.step.scriptlet.ok"), 1);
+        assert_eq!(counter(&metrics, "step.install.ok"), 2);
+        assert_eq!(counter(&metrics, "step.scriptlet.ok"), 1);
         // Prepare, bulk+finalize share the install stage timer with
         // the scriptlet phase between them: three timer records.
         assert_eq!(counter(&metrics, "stage.init"), 1);
@@ -573,7 +685,6 @@ mod tests {
         let metrics = Metrics::new();
         let report = execute_plan(&plan, &mut executor, &metrics).unwrap();
         assert!(report.steps.is_empty());
-        assert_eq!(counter(&metrics, "install.plan.ok"), 1);
     }
 
     #[test]
@@ -589,26 +700,26 @@ mod tests {
             Ok(StepOutcome {
                 exit_code: None,
                 signal: Some(9),
+                ..StepOutcome::default()
             }),
         ]);
         let metrics = Metrics::new();
         let error = execute_plan(&plan, &mut executor, &metrics).unwrap_err();
         assert_eq!(executor.ran, vec!["bulk", "scriptlets"]);
         assert_eq!(error.step_id(), "scriptlets");
-        assert_eq!(error.phase(), InstallPhase::Scriptlet);
+        assert_eq!(error.phase(), Some(InstallPhase::Scriptlet));
         assert_eq!(error.stage(), Stage::Scriptlet);
         assert_eq!(error.completed().len(), 1);
         assert_eq!(error.completed()[0].id, "bulk");
         assert!(matches!(
             error,
-            InstallError::StepFailed {
+            StepsError::StepFailed {
                 exit_code: None,
                 signal: Some(9),
                 ..
             }
         ));
-        assert_eq!(counter(&metrics, "install.step.scriptlet.failed"), 1);
-        assert_eq!(counter(&metrics, "install.plan.failed"), 1);
+        assert_eq!(counter(&metrics, "step.scriptlet.failed"), 1);
         // The failing phase still records its stage timer.
         assert_eq!(counter(&metrics, "stage.scriptlet"), 1);
     }
@@ -630,7 +741,7 @@ mod tests {
         assert_eq!(error.completed().len(), 1);
         assert!(matches!(
             error,
-            InstallError::ExecutorFailed {
+            StepsError::ExecutorFailed {
                 error: ExecutorError {
                     kind: ExecutorErrorKind::Spawn,
                     ..
@@ -638,11 +749,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(
-            counter(&metrics, "install.step.scriptlet.executor_failed"),
-            1
-        );
-        assert_eq!(counter(&metrics, "install.plan.failed"), 1);
+        assert_eq!(counter(&metrics, "step.scriptlet.executor_failed"), 1);
     }
 
     #[test]
@@ -681,16 +788,8 @@ mod tests {
             Some(ExecutorError::spawn("engine not found".to_owned()))
         );
         assert_eq!(report.steps[1].error, None);
-        assert_eq!(
-            counter(&metrics, "install.step.scriptlet.executor_failed"),
-            1
-        );
-        assert_eq!(
-            counter(&metrics, "install.step.scriptlet.failed_allowed"),
-            1
-        );
-        assert_eq!(counter(&metrics, "install.plan.failed"), 0);
-        assert_eq!(counter(&metrics, "install.plan.ok"), 1);
+        assert_eq!(counter(&metrics, "step.scriptlet.executor_failed"), 1);
+        assert_eq!(counter(&metrics, "step.scriptlet.failed_allowed"), 1);
     }
 
     #[test]
@@ -711,10 +810,6 @@ mod tests {
         assert_eq!(report.steps.len(), 3);
         assert!(report.steps[1].allowed_failure);
         assert_eq!(report.steps[1].exit_code, Some(1));
-        assert_eq!(
-            counter(&metrics, "install.step.scriptlet.failed_allowed"),
-            1
-        );
-        assert_eq!(counter(&metrics, "install.plan.ok"), 1);
+        assert_eq!(counter(&metrics, "step.scriptlet.failed_allowed"), 1);
     }
 }

@@ -20,10 +20,14 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildRequest, Declaration, Dependency, Input, InputSource, Output,
-    RecipeBackend,
+    BackendError, BuildCommand, BuildPlan, Declaration, Dependency, FailureClassification, Input,
+    InputSource, Output, PlanContext, RecipeBackend, StagingEntry, StagingSource,
+    staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
+use buildcrab_core::contract::{BuildRequest, ErrorKind, ExecutionMode, Stage as ContractStage};
+use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::metrics::Metrics;
 
 pub use artifacts::{
@@ -196,17 +200,36 @@ impl RpmBackend {
         summary: &SpecSummary,
     ) -> Result<Declaration, BackendError> {
         validate_declaration(request, summary)?;
+        if !summary.build_conflicts.is_empty() {
+            let names: Vec<&str> = summary
+                .build_conflicts
+                .iter()
+                .map(|dep| dep.name.as_str())
+                .collect();
+            return Err(BackendError::Unsupported(format!(
+                "BuildConflicts {} cannot be honoured by root preparation; refusing \
+                 to drop the conflict",
+                names.join(", ")
+            )));
+        }
+        if summary.dynamic_build_requires {
+            return Err(BackendError::Unsupported(
+                "dynamic build-requires (%generate_buildrequires) is not supported; \
+                 the dependency set is not static"
+                    .into(),
+            ));
+        }
         if summary.dynamic_build_requires {
             self.metrics
                 .increment("backend.rpm.declare.dynamic_build_requires");
         }
         let mut inputs = vec![Input {
             name: "recipe".into(),
-            source: InputSource::File(request.recipe.clone()),
+            source: InputSource::File(request.recipe().to_owned()),
         }];
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         for input in &summary.inputs {
-            let source = input_source(&request.sources, &input.value)?;
+            let source = input_source(request.sources(), &input.value)?;
             let count = seen.entry(input.label.clone()).or_default();
             *count += 1;
             let name = if *count == 1 {
@@ -239,12 +262,231 @@ impl RpmBackend {
         })
     }
 
-    fn declare_inner(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
-        build::validate_recipe_path(&request.recipe)?;
-        let path: PathBuf = if request.recipe.is_absolute() {
-            request.recipe.clone()
+    fn plan_inner(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+        let request = context.request();
+        if context.mode() != ExecutionMode::EngineRoot {
+            return Err(BackendError::Unsupported(format!(
+                "rpm supports engine-root only, not {}",
+                context.mode().name()
+            )));
+        }
+        validate_request_fields(
+            request,
+            &[
+                "defines",
+                "with_features",
+                "without_features",
+                "checks",
+                "release",
+            ],
+        )?;
+        validate_dependency_flags(
+            request,
+            &["preinstall", "runscripts", "noinstall", "installonly"],
+        )?;
+
+        // Effective config: backend config, topdir from the
+        // request layout, distro macros, caller defines/features.
+        let mut config = self.config.clone();
+        config.set_topdir(topdir_from_layout(request)?)?;
+        for (key, values) in request.distro().settings() {
+            match key.as_str() {
+                "macros" => {
+                    for value in values {
+                        let macros = MacroSet::parse_rpmmacros(value)?;
+                        config.macros_mut().merge(&macros);
+                    }
+                }
+                "release" => {
+                    if let (Some(setting), Some(release)) = (values.first(), request.release())
+                        && setting != release
+                    {
+                        return Err(BackendError::Unsupported(format!(
+                            "distro release setting {setting:?} conflicts with \
+                                 request release {release:?}"
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for define in request.defines() {
+            let (name, value) = match define.split_once([' ', '\t']) {
+                Some((name, value)) => (name, value.trim()),
+                None => (define.as_str(), ""),
+            };
+            config.macros_mut().define(name, value)?;
+        }
+        if let Some(release) = request.release() {
+            config.macros_mut().define("release", release)?;
+        }
+        for feature in request.with_features() {
+            config.with_feature(feature.clone())?;
+        }
+        for feature in request.without_features() {
+            config.without_feature(feature.clone())?;
+        }
+        if request.checks() == Some(false) {
+            config.set_nocheck(true);
+        }
+        if let Some(jobs) = request.jobs() {
+            config.set_jobs(Some(jobs));
+        }
+
+        build::validate_recipe_path(request.recipe())?;
+        let path: PathBuf = if request.recipe().is_absolute() {
+            request.recipe().to_owned()
         } else {
-            request.sources.join(&request.recipe)
+            request.sources().join(request.recipe())
+        };
+        let source = std::fs::read_to_string(&path).map_err(|error| {
+            BackendError::InvalidRecipe(format!("cannot read recipe {}: {error}", path.display()))
+        })?;
+        let summary = parse_spec(&source)?;
+        let declaration = self.declaration(request, &summary)?;
+
+        // Staging from the topdir plan; a macro-bearing
+        // destination cannot be staged literally.
+        let staging_plan = staging_plan(&config, request, &summary)?;
+        let mut staging = Vec::new();
+        let mut recipe_destination = None;
+        for entry in &staging_plan.entries {
+            let destination = entry.destination.clone().ok_or_else(|| {
+                BackendError::Unsupported(format!(
+                    "staging destination for {} carries macros; cannot stage literally",
+                    entry.label
+                ))
+            })?;
+            if entry.kind == StagedKind::Recipe {
+                recipe_destination = Some(destination.clone());
+            }
+            let source = match &entry.origin {
+                InputSource::File(path) => StagingSource::File(
+                    path.strip_prefix(request.sources())
+                        .map(Path::to_owned)
+                        .unwrap_or_else(|_| path.clone()),
+                ),
+                InputSource::Url(url) => StagingSource::Materialized(url.clone()),
+                InputSource::Generated => {
+                    return Err(BackendError::Unsupported(format!(
+                        "generated input {} cannot be staged",
+                        entry.label
+                    )));
+                }
+            };
+            staging.push(StagingEntry {
+                label: entry.label.clone(),
+                source,
+                destination,
+            });
+        }
+        let recipe_destination = recipe_destination
+            .ok_or_else(|| BackendError::Unsupported("staging plan carries no recipe".into()))?;
+
+        // Install: rpm into the root, scripts deferred to the
+        // scriptlet pass for runscripts dependencies.
+        let staged = staged_dependencies(request)?;
+        let mut install_steps = Vec::new();
+        for (id, phase, select) in [
+            ("preinstall", InstallPhase::Bulk, 0),
+            ("install", InstallPhase::Bulk, 1),
+            ("scriptlets", InstallPhase::Scriptlet, 2),
+        ] {
+            let files: Vec<String> = staged
+                .iter()
+                .filter(|(_, dependency, _)| {
+                    if dependency.is_noinstall() {
+                        return false;
+                    }
+                    match select {
+                        0 => dependency.is_preinstall(),
+                        1 => !dependency.is_preinstall(),
+                        _ => dependency.is_runscripts(),
+                    }
+                })
+                .map(|(_, _, path)| path.display().to_string())
+                .collect();
+            if files.is_empty() {
+                continue;
+            }
+            let mut args = vec![
+                "--root".into(),
+                ".".into(),
+                "--install".into(),
+                "--nodeps".into(),
+            ];
+            if phase == InstallPhase::Scriptlet {
+                args.push("--replacepkgs".into());
+            } else {
+                args.push("--noscripts".into());
+            }
+            args.extend(files);
+            install_steps.push(Step::install(id, phase, BuildCommand::new("rpm", args)?));
+        }
+        let install = InstallPlan::new(install_steps)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+
+        // Build: rpmbuild on the staged recipe; the request
+        // recipe path is replaced by its staged destination.
+        let staged_request = request
+            .clone()
+            .with_recipe(recipe_destination)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+        let build_step = Step::build("rpmbuild", rpmbuild_command(&config, &staged_request)?);
+
+        // Artifacts: exact expected paths when literal, glob
+        // fallback when version/release carry macros.
+        let mut specs = Vec::new();
+        match expected_artifacts(&config, request, &summary) {
+            Ok(expected) => {
+                for artifact in expected {
+                    let kind = match artifact.kind {
+                        ArtifactKind::Binary => "rpm",
+                        ArtifactKind::Source => "srpm",
+                        ArtifactKind::DebugInfo => "debuginfo",
+                        ArtifactKind::DebugSource => "debugsource",
+                    };
+                    specs.push(
+                        ArtifactSpec::new(
+                            kind,
+                            format!("{}/{}", artifact.directory.display(), artifact.file_name),
+                        )
+                        .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+                    );
+                }
+            }
+            Err(BackendError::Unsupported(_)) => {
+                let layout = TopdirLayout::from_config(&config);
+                for (kind, pattern) in [
+                    ("rpm", format!("{}/**/*.rpm", layout.rpms.display())),
+                    ("srpm", format!("{}/*.rpm", layout.srpms.display())),
+                ] {
+                    specs.push(
+                        ArtifactSpec::new(kind, pattern)
+                            .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+                    );
+                }
+            }
+            Err(error) => return Err(error),
+        }
+
+        let directories = TopdirLayout::from_config(&config).directories();
+        let plan = BuildPlan::new(declaration, context.mode())
+            .with_install(install)
+            .with_staging(staging)
+            .with_directories(directories)
+            .with_build_steps(vec![build_step])
+            .with_artifact_specs(specs);
+        plan.validate()?;
+        Ok(plan)
+    }
+
+    fn declare_inner(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        build::validate_recipe_path(request.recipe())?;
+        let path: PathBuf = if request.recipe().is_absolute() {
+            request.recipe().to_owned()
+        } else {
+            request.sources().join(request.recipe())
         };
         let source = std::fs::read_to_string(&path).map_err(|error| {
             BackendError::InvalidRecipe(format!("cannot read recipe {}: {error}", path.display()))
@@ -273,9 +515,9 @@ pub(crate) fn validate_declaration(
     request: &BuildRequest,
     summary: &SpecSummary,
 ) -> Result<(), BackendError> {
-    build::validate_recipe_path(&request.recipe)?;
-    build::validate_token("target architecture", &request.arch)?;
-    build::validate_token("target distro", &request.distro)?;
+    build::validate_recipe_path(request.recipe())?;
+    build::validate_token("target architecture", request.arch())?;
+    build::validate_token("target distro", request.distro().id())?;
     if !summary.warnings.is_empty() {
         return Err(BackendError::InvalidRecipe(format!(
             "spec parser warnings: {}",
@@ -316,7 +558,7 @@ pub(crate) fn validate_declaration(
         &summary.excluded_patches,
     )?;
     for input in &summary.inputs {
-        input_source(&request.sources, &input.value)?;
+        input_source(request.sources(), &input.value)?;
     }
     check_arch_restrictions(request, summary)
 }
@@ -328,7 +570,7 @@ fn check_arch_restrictions(
     request: &BuildRequest,
     summary: &SpecSummary,
 ) -> Result<(), BackendError> {
-    let arch = &request.arch;
+    let arch = request.arch();
     let unverifiable = |tag: &str, values: &[String]| {
         BackendError::Unsupported(format!(
             "{tag} {} carries macros; the restriction cannot be verified without expansion",
@@ -463,6 +705,37 @@ pub(crate) fn input_source(sources: &Path, value: &str) -> Result<InputSource, B
     Ok(InputSource::File(sources.join(path)))
 }
 
+/// The rpm `_topdir` implied by the contract layout: `SOURCES`,
+/// `BUILD`, `RPMS`, and `SRPMS` are siblings under it. A layout
+/// that does not have that shape cannot drive `rpmbuild` through
+/// `_topdir` alone and is refused naming the layout.
+fn topdir_from_layout(request: &BuildRequest) -> Result<PathBuf, BackendError> {
+    let layout = request.root_layout();
+    let parent = layout.sources().parent().unwrap_or_else(|| Path::new(""));
+    let shaped = layout
+        .sources()
+        .file_name()
+        .is_some_and(|name| name == "SOURCES")
+        && layout.build() == parent.join("BUILD")
+        && layout.rpms() == parent.join("RPMS")
+        && layout.srpms() == parent.join("SRPMS");
+    if !shaped {
+        return Err(BackendError::Unsupported(format!(
+            "root layout sources={} build={} rpms={} srpms={} is not an rpm topdir shape \
+             (SOURCES/BUILD/RPMS/SRPMS siblings)",
+            layout.sources().display(),
+            layout.build().display(),
+            layout.rpms().display(),
+            layout.srpms().display()
+        )));
+    }
+    Ok(if parent.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        parent.to_owned()
+    })
+}
+
 impl RecipeBackend for RpmBackend {
     fn id(&self) -> &'static str {
         "rpm"
@@ -482,14 +755,87 @@ impl RecipeBackend for RpmBackend {
         result
     }
 
-    fn build_command(&self, request: &BuildRequest) -> Result<BuildCommand, BackendError> {
-        let _timer = self.metrics.timer("backend.rpm.build_command");
-        let result = rpmbuild_command(&self.config, request);
+    fn capabilities(&self) -> &'static [&'static str] {
+        &["rpm-spec"]
+    }
+
+    fn execution_modes(&self) -> &'static [ExecutionMode] {
+        &[ExecutionMode::EngineRoot]
+    }
+
+    fn distro_setting_keys(&self) -> &'static [&'static str] {
+        // Buildconfig directive names, lowercased. Solver-side
+        // directives are caller data already reflected in the
+        // resolved dependency set; `macros` and `release` are
+        // applied by the plan.
+        &[
+            "substitute",
+            "prefer",
+            "conflict",
+            "support",
+            "ignore",
+            "vminstall",
+            "preinstall",
+            "runscripts",
+            "expandflags",
+            "keep",
+            "release",
+            "patterntype",
+            "requiredforbuild",
+            "fileprovides",
+            "exportfilter",
+            "publishflags",
+            "order",
+            "binarytype",
+            "constraint",
+            "type",
+            "buildflags",
+            "macros",
+        ]
+    }
+
+    fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+        let _timer = self.metrics.timer("backend.rpm.plan");
+        let result = self.plan_inner(context);
         self.metrics.increment(match &result {
-            Ok(_) => "backend.rpm.build_command.ok",
-            Err(_) => "backend.rpm.build_command.error",
+            Ok(_) => "backend.rpm.plan.ok",
+            Err(_) => "backend.rpm.plan.error",
         });
         result
+    }
+
+    fn classify_failure(
+        &self,
+        _stage: ContractStage,
+        exit_code: Option<i32>,
+        output: &str,
+    ) -> FailureClassification {
+        let failure = match classify_rpmbuild(exit_code, output) {
+            RpmbuildOutcome::Failed(failure) => failure,
+            RpmbuildOutcome::Success => {
+                return FailureClassification {
+                    kind: ErrorKind::Recipe,
+                    detail: "rpmbuild exited successfully but the step failed".into(),
+                };
+            }
+        };
+        let kind = match failure.kind {
+            FailureKind::MissingBuildDependencies => ErrorKind::Engine,
+            FailureKind::SpecError | FailureKind::MacroError | FailureKind::ArchExcluded => {
+                ErrorKind::Unsupported
+            }
+            FailureKind::PatchFailed
+            | FailureKind::BuildScriptFailed
+            | FailureKind::UnpackagedFiles
+            | FailureKind::MissingFiles
+            | FailureKind::MissingSource
+            | FailureKind::Unknown => ErrorKind::Recipe,
+        };
+        let mut detail = format!("rpmbuild failure: {}", failure.kind.as_str());
+        if let Some(section) = &failure.section {
+            detail.push_str(&format!(" in {section}"));
+        }
+        FailureClassification { kind, detail }
     }
 }
 
@@ -498,12 +844,15 @@ mod tests {
     use super::*;
 
     fn request() -> BuildRequest {
-        BuildRequest {
-            recipe: "demo.spec".into(),
-            sources: "sources".into(),
-            arch: "x86_64".into(),
-            distro: "example".into(),
-        }
+        BuildRequest::new(
+            None,
+            "demo.spec",
+            "sources",
+            "x86_64",
+            buildcrab_core::contract::DistroConfig::new("example").unwrap(),
+            buildcrab_core::contract::RootLayout::new(crate::test_root()).unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -531,6 +880,41 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("demo", "rpm"), ("demo-devel", "rpm"), ("demo", "srpm")]
         );
+    }
+
+    #[test]
+    fn plan_sequences_install_build_and_artifacts() {
+        let dir = std::env::temp_dir().join(format!("buildcrab-rpm-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: demo-1.tar.gz\nBuildRequires: gcc\n",
+        )
+        .unwrap();
+        let request = request().with_sources(dir.clone()).unwrap();
+        let plan = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps()[0].command.program(), "rpmbuild");
+        assert!(
+            plan.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg == "SPECS/demo.spec")
+        );
+        assert_eq!(plan.artifact_specs().len(), 2);
+        assert_eq!(plan.staging().len(), 2);
+        // BuildConflicts and dynamic build-requires fail closed.
+        for spec in [
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildConflicts: bad\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n%generate_buildrequires\n",
+        ] {
+            std::fs::write(dir.join("demo.spec"), spec).unwrap();
+            assert!(RpmBackend::new().declare(&request).is_err(), "{spec}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

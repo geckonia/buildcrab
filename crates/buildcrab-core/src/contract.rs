@@ -2150,6 +2150,36 @@ impl BuildRequest {
         })
     }
 
+    /// Replace the recipe path.
+    pub fn with_recipe(mut self, recipe: impl Into<PathBuf>) -> Result<Self, ContractError> {
+        let recipe = recipe.into();
+        validate_recipe_path(&recipe)?;
+        self.recipe = recipe;
+        Ok(self)
+    }
+
+    /// Replace the host source tree path.
+    pub fn with_sources(mut self, sources: impl Into<PathBuf>) -> Result<Self, ContractError> {
+        let sources = sources.into();
+        validate_path_text("sources", &sources)?;
+        self.sources = sources;
+        Ok(self)
+    }
+
+    /// Replace the target architecture.
+    pub fn with_arch(mut self, arch: impl Into<String>) -> Result<Self, ContractError> {
+        let arch = arch.into();
+        validate_token("arch", &arch)?;
+        self.arch = arch;
+        Ok(self)
+    }
+
+    /// Replace the distro configuration.
+    pub fn with_distro(mut self, distro: DistroConfig) -> Self {
+        self.distro = distro;
+        self
+    }
+
     /// Set the declared dependencies, in install order.
     pub fn with_dependencies(mut self, dependencies: DepSet) -> Self {
         self.dependencies = dependencies;

@@ -10,7 +10,8 @@
 
 use std::path::{Path, PathBuf};
 
-use buildcrab_core::backend::{BackendError, BuildRequest};
+use buildcrab_core::backend::BackendError;
+use buildcrab_core::contract::BuildRequest;
 
 use crate::config::RpmConfig;
 use crate::plan::TopdirLayout;
@@ -180,13 +181,13 @@ pub fn expected_artifacts(
     let release = literal("release", &summary.release)?;
     let mut expected = Vec::new();
     if stage.produces_binary() {
-        let main_arch = package_arch(&summary.build_arch, &request.arch, &summary.name)?;
+        let main_arch = package_arch(&summary.build_arch, request.arch(), &summary.name)?;
         let mut packages = vec![(summary.name.as_str(), main_arch)];
         for package in &summary.packages {
             let arch = if package.build_arch.is_empty() {
                 packages[0].1.clone()
             } else {
-                package_arch(&package.build_arch, &request.arch, &package.name)?
+                package_arch(&package.build_arch, request.arch(), &package.name)?
             };
             packages.push((package.name.as_str(), arch));
         }
@@ -354,12 +355,15 @@ mod tests {
     use crate::spec::parse_spec;
 
     fn request() -> BuildRequest {
-        BuildRequest {
-            recipe: "demo.spec".into(),
-            sources: "sources".into(),
-            arch: "x86_64".into(),
-            distro: "example".into(),
-        }
+        BuildRequest::new(
+            None,
+            "demo.spec",
+            "sources",
+            "x86_64",
+            buildcrab_core::contract::DistroConfig::new("example").unwrap(),
+            buildcrab_core::contract::RootLayout::new(crate::test_root()).unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]

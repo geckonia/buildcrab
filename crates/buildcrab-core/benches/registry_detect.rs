@@ -4,7 +4,8 @@
 //! stage/event. CI compiles the benches (`cargo bench --no-run`);
 //! absolute timings on shared runners are informational.
 
-use buildcrab_core::backend::{BackendError, BuildRequest, Declaration, RecipeBackend, Registry};
+use buildcrab_core::backend::{BackendError, Declaration, RecipeBackend, Registry};
+use buildcrab_core::contract::BuildRequest;
 use buildcrab_core::metrics::Metrics;
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
@@ -21,12 +22,6 @@ impl RecipeBackend for Stub {
     }
     fn declare(&self, _request: &BuildRequest) -> Result<Declaration, BackendError> {
         Ok(Declaration::default())
-    }
-    fn build_command(
-        &self,
-        _request: &BuildRequest,
-    ) -> Result<buildcrab_core::backend::BuildCommand, BackendError> {
-        buildcrab_core::backend::BuildCommand::new("stub-build", vec![])
     }
 }
 

@@ -4,3 +4,4 @@ completions/buildcrab.bash
 completions/buildcrab.fish
 man/buildcrab-info.1
 man/buildcrab.1
+man/buildcrab-run.1

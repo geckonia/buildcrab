@@ -4,19 +4,21 @@
 .SH NAME
 buildcrab \- Rust build engine replacing obs\-build
 .SH SYNOPSIS
-\fBbuildcrab\fR [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
+\fBbuildcrab\fR [\fB\-h\fR|\fB\-\-help\fR] [\fIsubcommands\fR]
 .SH DESCRIPTION
-Rust build engine replacing obs\-build
+Rust build engine replacing obs\-build: minimal container, add deps, build software, return artifacts.
+.PP
+With no `info`/`run` subcommand, argv is the obs\-build worker surface: build flags and one recipe, exit codes 0\-4, TOPDIR root layout. See `buildcrab \-\-help` for that surface.
 .SH OPTIONS
 .TP
 \fB\-h\fR, \fB\-\-help\fR
-Print help
-.TP
-\fB\-V\fR, \fB\-\-version\fR
-Print version
+Print help (see a summary with \*(Aq\-h\*(Aq)
 .SH SUBCOMMANDS
 .TP
 buildcrab\-info(1)
-Print the engine version and supported recipe formats
+Write engine discovery JSON (version, contract range, backends, claimed entries) to a file
+.TP
+buildcrab\-run(1)
+Run one build from a JSON request file and write the verdict JSON file. Exits 0 only on a success verdict
 .SH VERSION
 v0.1.0

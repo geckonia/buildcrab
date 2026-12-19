@@ -71,6 +71,7 @@ case "$1" in
     mkdir -p "$gen_dir/man" "$gen_dir/completions"
     printf '.TH buildcrab 1 "" "buildcrab %s"\n' "$new" > "$gen_dir/man/buildcrab.1"
     printf '.TH buildcrab-info 1 "" "buildcrab-info %s"\n' "$new" > "$gen_dir/man/buildcrab-info.1"
+    printf '.TH buildcrab-run 1 "" "buildcrab-run %s"\n' "$new" > "$gen_dir/man/buildcrab-run.1"
     printf '# buildcrab completions\n' > "$gen_dir/completions/buildcrab.bash"
     printf '# buildcrab completions\n' > "$gen_dir/completions/_buildcrab"
     printf '# buildcrab completions\n' > "$gen_dir/completions/buildcrab.fish"

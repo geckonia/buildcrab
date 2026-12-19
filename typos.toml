@@ -1,4 +1,6 @@
 [default.extend-words]
+# obs-build missing-argument message, preserved verbatim (sic).
+agrument = "agrument"
 # Domain terms typos should not flag.
 # rpmbuild stage flags (-ba, -bb, -bs, -bp, -bc, -bi, -br, -bd).
 ba = "ba"

@@ -1,28 +1,15 @@
 use std::process::ExitCode;
 
-use buildcrab::{Cli, Command, registry};
-use buildcrab_core::engine;
-use clap::Parser;
-
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match cli.command {
-        Some(Command::Info) | None => match registry().and_then(|registry| engine::info(&registry))
-        {
-            Ok(info) => match serde_json::to_string_pretty(&info) {
-                Ok(json) => {
-                    println!("{json}");
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("buildcrab: cannot serialize engine info: {error}");
-                    ExitCode::FAILURE
-                }
-            },
-            Err(error) => {
-                eprintln!("buildcrab: cannot build engine info: {error}");
-                ExitCode::FAILURE
+    let mut args = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        match arg.into_string() {
+            Ok(arg) => args.push(arg),
+            Err(arg) => {
+                eprintln!("buildcrab: argument is not valid UTF-8: {arg:?}");
+                return ExitCode::FAILURE;
             }
-        },
+        }
     }
+    ExitCode::from(u8::try_from(buildcrab::run_cli(&args)).unwrap_or(1))
 }

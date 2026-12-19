@@ -142,7 +142,7 @@ pub fn rpmbuild_command_for_stage(
     if let Some(flag) = config.verbosity().flag() {
         args.push(flag.to_owned());
     }
-    args.push(recipe.to_owned());
+    args.push(buildcrab_core::backend::posix_path(Path::new(recipe)));
     BuildCommand::new("rpmbuild", args)
 }
 

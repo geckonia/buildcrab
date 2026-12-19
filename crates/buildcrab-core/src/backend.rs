@@ -361,6 +361,15 @@ fn validate_root_relative(what: &str, path: &Path) -> Result<(), BackendError> {
 /// Root-relative path the engine stages a resolved dependency file
 /// to, shared by the engine and backend install steps so argv and
 /// staging cannot drift.
+/// Root-relative path in POSIX form for argv, specs, and config
+/// inside the prepared root, independent of host separators.
+pub fn posix_path(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 pub fn dependency_staging_path(index: usize, dependency: &DependencyRef) -> PathBuf {
     let name = dependency
         .location()
@@ -764,6 +773,14 @@ mod tests {
 
     fn detected_id(registry: &Registry, recipe: &str) -> Option<&'static str> {
         registry.detect(recipe).unwrap().map(|b| b.id())
+    }
+
+    #[test]
+    fn posix_path_uses_forward_slashes() {
+        assert_eq!(
+            posix_path(&PathBuf::from("SOURCES").join("sub").join("recipe")),
+            "SOURCES/sub/recipe"
+        );
     }
 
     #[test]

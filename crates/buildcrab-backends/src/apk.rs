@@ -87,18 +87,27 @@ impl RecipeBackend for ApkBackend {
         if request.checks() == Some(false) {
             args.push("-C".into());
         }
-        let mut env = BTreeMap::from([("REPODEST".into(), format!("/{}", other.display()))]);
+        let mut env = BTreeMap::from([(
+            "REPODEST".into(),
+            format!("/{}", buildcrab_core::backend::posix_path(&other)),
+        )]);
         if let Some(jobs) = request.jobs() {
             env.insert("MAKEFLAGS".into(), format!("-j{jobs}"));
         }
         let build_step = Step::build("abuild", BuildCommand::new("abuild", args)?)
             .with_workdir(workdir(&staged_recipe_dir(request))?)
             .with_env(env);
-        let spec = ArtifactSpec::new("apk", format!("{}/**/*.apk", other.display()))
-            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+        let spec = ArtifactSpec::new(
+            "apk",
+            format!("{}/**/*.apk", buildcrab_core::backend::posix_path(&other)),
+        )
+        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
         let index = ArtifactSpec::new(
             "apk-index",
-            format!("{}/**/APKINDEX.tar.gz", other.display()),
+            format!(
+                "{}/**/APKINDEX.tar.gz",
+                buildcrab_core::backend::posix_path(&other)
+            ),
         )
         .map(|spec| spec.optional())
         .map_err(|error| BackendError::Unsupported(error.to_string()))?;

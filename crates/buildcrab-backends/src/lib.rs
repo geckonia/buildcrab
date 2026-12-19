@@ -176,11 +176,16 @@ pub(crate) fn staged_recipe_dir(request: &BuildRequest) -> PathBuf {
 
 /// Posix workdir for a root-relative directory.
 pub(crate) fn workdir(directory: &Path) -> Result<buildcrab_core::runner::PosixPath, BackendError> {
-    let text = directory.to_str().ok_or_else(|| {
-        BackendError::Unsupported(format!("staged directory {directory:?} is not UTF-8"))
-    })?;
-    buildcrab_core::runner::PosixPath::new(format!("/{text}"))
-        .map_err(|error| BackendError::Unsupported(error.to_string()))
+    if directory.to_str().is_none() {
+        return Err(BackendError::Unsupported(format!(
+            "staged directory {directory:?} is not UTF-8"
+        )));
+    }
+    buildcrab_core::runner::PosixPath::new(format!(
+        "/{}",
+        buildcrab_core::backend::posix_path(directory)
+    ))
+    .map_err(|error| BackendError::Unsupported(error.to_string()))
 }
 
 #[cfg(test)]

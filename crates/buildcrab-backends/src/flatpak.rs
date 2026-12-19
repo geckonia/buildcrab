@@ -656,12 +656,21 @@ pub fn builder_command(
     validate_arch(arch)?;
     manifest::validate_manifest(manifest)?;
     validate_manifest_paths(manifest, arch)?;
-    let manifest_path = manifest_path.to_str().ok_or_else(|| {
-        BackendError::Unsupported(format!(
+    if manifest_path.to_str().is_none() {
+        return Err(BackendError::Unsupported(format!(
             "flatpak manifest path {} is not valid UTF-8",
             manifest_path.display()
-        ))
-    })?;
+        )));
+    }
+    let raw = manifest_path.to_str().unwrap_or_default();
+    if raw.ends_with('/') || raw.ends_with("/.") || raw.ends_with("\\.") {
+        return Err(BackendError::InvalidRecipe(format!(
+            "flatpak manifest: recipe {raw:?} must be a nonempty source-tree-relative path"
+        )));
+    }
+    let manifest_path = buildcrab_core::backend::posix_path(manifest_path);
+    manifest::validate_source_path("recipe", Path::new(&manifest_path))?;
+    let manifest_path = manifest_path.as_str();
     if manifest_path.is_empty() || manifest_path.starts_with('-') || manifest_path.contains('\0') {
         return Err(BackendError::Unsupported(format!(
             "flatpak manifest path {manifest_path:?} is not valid"
@@ -669,7 +678,6 @@ pub fn builder_command(
     }
     // The argv runs inside the prepared root; the manifest path is
     // source-tree-relative, as declared.
-    manifest::validate_source_path("recipe", Path::new(manifest_path))?;
     BuildCommand::new(
         "flatpak-builder",
         vec![

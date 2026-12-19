@@ -163,13 +163,13 @@ impl StepExecutor for RootExecutor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use buildcrab_core::backend::BuildCommand;
 
-    fn current_uid() -> u32 {
-        let output = std::process::Command::new("id").arg("-u").output().unwrap();
+    fn current_id(flag: &str) -> u32 {
+        let output = std::process::Command::new("id").arg(flag).output().unwrap();
         String::from_utf8(output.stdout)
             .unwrap()
             .trim()
@@ -181,8 +181,8 @@ mod tests {
         RootExecutor::new(
             root.to_owned(),
             root.join("home/abuild"),
-            current_uid(),
-            current_uid(),
+            current_id("-u"),
+            current_id("-g"),
         )
     }
 
@@ -195,6 +195,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     #[test]
     fn runs_step_in_root_and_captures_output() {
         let dir = tempfile::tempdir().unwrap();
@@ -212,6 +213,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn nonzero_exit_is_an_outcome_not_an_executor_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -223,6 +225,7 @@ mod tests {
         assert!(!outcome.timed_out);
     }
 
+    #[cfg(unix)]
     #[test]
     fn timeout_kills_the_step() {
         let dir = tempfile::tempdir().unwrap();
@@ -236,6 +239,7 @@ mod tests {
         assert!(outcome.timed_out);
     }
 
+    #[cfg(unix)]
     #[test]
     fn missing_program_is_a_spawn_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -249,9 +253,10 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn identity_downgrade_is_refused() {
-        if current_uid() == 0 {
+        if current_id("-u") == 0 {
             return;
         }
         let dir = tempfile::tempdir().unwrap();

@@ -127,6 +127,10 @@ edition.workspace = true
 
 [dependencies]
 buildcrab-core = { version = "9.9.9", path = "../buildcrab-core" }
+
+[dev-dependencies]
+buildcrab-flatpak = { version = "9.9.9", path = "../buildcrab-flatpak" }
+buildcrab-rpm = { version = "9.9.9", path = "../buildcrab-rpm" }
 EOF
   cat > "$dir/crates/buildcrab-core/Cargo.toml" <<'EOF'
 [package]
@@ -253,11 +257,13 @@ run_case() {
 # still inherit.
 assert_bumped() {
   local dir="$1" version="${2:-9.9.10}"
-  local manifest floor flatpak_floor rpm_floor locked core_locked flatpak_locked rpm_locked
+  local manifest floor flatpak_floor rpm_floor dev_flatpak_floor dev_rpm_floor locked core_locked flatpak_locked rpm_locked
   manifest=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.toml" | head -1)
   floor=$(sed -n 's/^[[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/buildcrab/Cargo.toml" | head -1)
   flatpak_floor=$(sed -n 's/^[[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/buildcrab-flatpak/Cargo.toml" | head -1)
   rpm_floor=$(sed -n 's/^[[:space:]]*buildcrab-core[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/buildcrab-rpm/Cargo.toml" | head -1)
+  dev_flatpak_floor=$(sed -n 's/^[[:space:]]*buildcrab-flatpak[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/buildcrab/Cargo.toml" | head -1)
+  dev_rpm_floor=$(sed -n 's/^[[:space:]]*buildcrab-rpm[[:space:]]*=[[:space:]]*{[^}]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/buildcrab/Cargo.toml" | head -1)
   locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"buildcrab"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
   core_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"buildcrab-core"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
   flatpak_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"buildcrab-flatpak"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
@@ -266,8 +272,9 @@ assert_bumped() {
     || [ "$flatpak_floor" != "$version" ] || [ "$locked" != "$version" ] \
     || [ "$rpm_floor" != "$version" ] || [ "$locked" != "$version" ] \
     || [ "$core_locked" != "$version" ] || [ "$rpm_locked" != "$version" ] \
+    || [ "$dev_flatpak_floor" != "$version" ] || [ "$dev_rpm_floor" != "$version" ] \
     || [ "$core_locked" != "$version" ] || [ "$flatpak_locked" != "$version" ]; then
-    echo "FAIL: bumped versions wrong (Cargo.toml=$manifest floors=$floor/$flatpak_floor/$rpm_floor Cargo.lock=$locked/$core_locked/$flatpak_locked/$rpm_locked, expected $version)" >&2
+    echo "FAIL: bumped versions wrong (Cargo.toml=$manifest floors=$floor/$flatpak_floor/$rpm_floor/$dev_flatpak_floor/$dev_rpm_floor Cargo.lock=$locked/$core_locked/$flatpak_locked/$rpm_locked, expected $version)" >&2
     failures=1
     return
   fi
@@ -674,7 +681,7 @@ fi
 # and a dotted prefix all carry a version copy beside the owned one.
 dir="${TMP}/floor-dotted"
 make_fixture "$dir"
-printf '\n[dev-dependencies]\nbuildcrab-core.version = "9.9.9"\nbuildcrab-core.path = "../buildcrab-core"\n' >> "$dir/crates/buildcrab/Cargo.toml"
+printf '\n[build-dependencies]\nbuildcrab-core.version = "9.9.9"\nbuildcrab-core.path = "../buildcrab-core"\n' >> "$dir/crates/buildcrab/Cargo.toml"
 plant "$dir" "dotted dev floor"
 run_case "dotted dev floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
 
@@ -692,7 +699,7 @@ run_case "dotted workspace floor fails" fail "$dir" "no single X.Y.Z buildcrab-c
 
 dir="${TMP}/floor-quoted"
 make_fixture "$dir"
-printf '\n[dev-dependencies]\n"buildcrab-core" = { version = "9.9.9", path = "../buildcrab-core" }\n' >> "$dir/crates/buildcrab/Cargo.toml"
+printf '\n[build-dependencies]\n"buildcrab-core" = { version = "9.9.9", path = "../buildcrab-core" }\n' >> "$dir/crates/buildcrab/Cargo.toml"
 plant "$dir" "quoted dev floor"
 run_case "quoted dev floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
 
@@ -709,11 +716,28 @@ rm -f "$dir/crates/buildcrab/Cargo.toml.bak"
 plant "$dir" "dotted-prefix dev floor"
 run_case "dotted-prefix dev floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
 
+# A dev-dependency floor lagging the workspace version
+# synchronizes; one ahead of the target refuses.
+dir="${TMP}/dev-floor-lags"
+make_fixture "$dir"
+sed -i.bak 's/buildcrab-rpm = { version = "9.9.9"/buildcrab-rpm = { version = "9.9.8"/' "$dir/crates/buildcrab/Cargo.toml"
+rm -f "$dir/crates/buildcrab/Cargo.toml.bak"
+plant "$dir" "dev floor lags workspace"
+run_case "lagging dev floor synchronizes" pass "$dir"
+assert_bumped "$dir"
+
+dir="${TMP}/dev-floor-ahead"
+make_fixture "$dir"
+sed -i.bak 's/buildcrab-flatpak = { version = "9.9.9"/buildcrab-flatpak = { version = "9.9.11"/' "$dir/crates/buildcrab/Cargo.toml"
+rm -f "$dir/crates/buildcrab/Cargo.toml.bak"
+plant "$dir" "dev floor ahead of target"
+run_case "dev floor ahead of target fails" fail "$dir" "refusing to downgrade crates/buildcrab/Cargo.toml buildcrab-flatpak dev floor from 9.9.11 to 9.9.10"
+
 # A renamed internal dependency with a single-quoted package value
 # fails closed the same way as the double-quoted form.
 dir="${TMP}/floor-renamed-single-quote"
 make_fixture "$dir"
-printf "\n[dev-dependencies]\ncore = { package = 'buildcrab-core', version = \"9.9.9\", path = \"../buildcrab-core\" }\n" >> "$dir/crates/buildcrab/Cargo.toml"
+printf "\n[build-dependencies]\ncore = { package = 'buildcrab-core', version = \"9.9.9\", path = \"../buildcrab-core\" }\n" >> "$dir/crates/buildcrab/Cargo.toml"
 plant "$dir" "renamed dev floor, single-quoted package"
 run_case "renamed single-quoted floor fails" fail "$dir" "no single X.Y.Z buildcrab-core dependency floor found"
 

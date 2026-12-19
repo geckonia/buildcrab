@@ -1,6 +1,8 @@
 //! buildcrab CLI definition, shared by the binary and the asset
 //! generator so man pages and completions cannot drift from the CLI.
 
+pub mod backends;
+
 use clap::{Parser, Subcommand};
 
 /// Rust build engine replacing obs-build: minimal container, add deps,

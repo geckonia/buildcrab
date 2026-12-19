@@ -1,11 +1,11 @@
 [default.extend-words]
 # Domain terms typos should not flag.
-# rpmbuild stage flags (-ba, -bb, -bs, -bp, -bc, -bi, -bl, -br).
+# rpmbuild stage flags (-ba, -bb, -bs, -bp, -bc, -bi, -br, -bd).
 ba = "ba"
 bb = "bb"
 bs = "bs"
 bp = "bp"
 bc = "bc"
 bi = "bi"
-bl = "bl"
 br = "br"
+bd = "bd"

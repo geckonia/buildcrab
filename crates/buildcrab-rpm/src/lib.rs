@@ -232,8 +232,6 @@ impl RpmBackend {
                 kind: "srpm".into(),
             });
         }
-        outputs.dedup();
-
         Ok(Declaration {
             inputs,
             dependencies: dedup_dependencies(&summary.build_requires),
@@ -284,10 +282,10 @@ pub(crate) fn validate_declaration(
             summary.warnings.join("; ")
         )));
     }
-    // Literal identity values carry the RPM grammar even in a
-    // summary built without parse_spec, so no entry point declares
-    // an output rpmbuild would reject. Macro-bearing values were
-    // checked on their literal segments when parsed.
+    // Identity values carry the RPM grammar even in a summary
+    // built without parse_spec, so no entry point declares an
+    // output rpmbuild would reject: non-empty, literal segments
+    // grammatical, macro segments well-formed and not Lua.
     spec::validate_literal_scalar("Name", &summary.name, spec::package_name_grammar())?;
     for package in &summary.packages {
         spec::validate_literal_scalar(
@@ -301,6 +299,22 @@ pub(crate) fn validate_declaration(
     if let Some(epoch) = &summary.epoch {
         spec::validate_literal_scalar("Epoch", epoch, spec::epoch_grammar())?;
     }
+    // Package names are unique across the main package and every
+    // subpackage, wherever the duplicates sit in the list.
+    let mut names: Vec<&str> = Vec::new();
+    for name in summary.package_names() {
+        if names.contains(&name) {
+            return Err(BackendError::InvalidRecipe(format!(
+                "duplicate package name: {name:?}"
+            )));
+        }
+        names.push(name);
+    }
+    spec::validate_exclusions(
+        &summary.inputs,
+        &summary.excluded_sources,
+        &summary.excluded_patches,
+    )?;
     for input in &summary.inputs {
         input_source(&request.sources, &input.value)?;
     }
@@ -340,18 +354,35 @@ fn check_arch_restrictions(
     if summary.exclude_arch.iter().any(|v| v.contains('%')) {
         return Err(unverifiable("ExcludeArch", &summary.exclude_arch));
     }
-    if !summary.build_arch.is_empty()
-        && !summary
-            .build_arch
+    check_build_arch(arch, "BuildArch", &summary.build_arch)?;
+    // Subpackage BuildArch values are restrictions on the same
+    // target, validated in the same set: a subpackage the target
+    // cannot build fails declaration, not artifact prediction.
+    for package in &summary.packages {
+        check_build_arch(
+            arch,
+            &format!("%package {} BuildArch", package.name),
+            &package.build_arch,
+        )?;
+    }
+    Ok(())
+}
+
+fn check_build_arch(arch: &str, tag: &str, values: &[String]) -> Result<(), BackendError> {
+    if !values.is_empty()
+        && !values
             .iter()
             .any(|value| value == arch || value == "noarch")
     {
-        if summary.build_arch.iter().any(|v| v.contains('%')) {
-            return Err(unverifiable("BuildArch", &summary.build_arch));
+        if values.iter().any(|v| v.contains('%')) {
+            return Err(BackendError::Unsupported(format!(
+                "{tag} {} carries macros; the restriction cannot be verified without expansion",
+                values.join(", ")
+            )));
         }
         return Err(BackendError::Unsupported(format!(
-            "target architecture {arch:?} does not match BuildArch: {}",
-            summary.build_arch.join(", ")
+            "target architecture {arch:?} does not match {tag}: {}",
+            values.join(", ")
         )));
     }
     Ok(())
@@ -402,14 +433,16 @@ pub(crate) fn input_source(sources: &Path, value: &str) -> Result<InputSource, B
         // only its shape was validated.
         return Ok(InputSource::Url(value.to_owned()));
     }
-    // A macro in the first component could expand to a scheme or
-    // an absolute path; a macro inside a file name stays a
-    // confined file input.
-    if let Some((first, _)) = value.split_once('/')
-        && first.starts_with('%')
+    // A macro in any directory component could expand to a scheme,
+    // an absolute path, or `..` and escape the source tree, so the
+    // input cannot be classified as confined. A macro inside the
+    // file name itself stays a confined file input; its staging
+    // destination is unresolved until expansion.
+    if let Some((directories, _)) = value.rsplit_once('/')
+        && directories.contains('%')
     {
         return Err(unsupported(
-            "source input first component carries macros and cannot be classified",
+            "source input directory carries macros and cannot be confined to the source tree",
         ));
     }
     if value.contains('\\') || value.contains(':') {
@@ -526,6 +559,98 @@ mod tests {
         let summary =
             parse_spec("Name: demo\nVersion: 1\nRelease: 1\nExclusiveArch: aarch64\n").unwrap();
         assert!(RpmBackend::new().declaration(&request(), &summary).is_err());
+    }
+
+    #[test]
+    fn subpackage_build_arch_is_validated() {
+        for source in [
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%package devel\nBuildArch: aarch64\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%package devel\nBuildArch: %{arch}\n",
+        ] {
+            let summary = parse_spec(source).unwrap();
+            assert!(
+                RpmBackend::new().declaration(&request(), &summary).is_err(),
+                "{source:?}"
+            );
+        }
+        let summary =
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\n\n%package devel\nBuildArch: noarch\n")
+                .unwrap();
+        assert!(RpmBackend::new().declaration(&request(), &summary).is_ok());
+    }
+
+    #[test]
+    fn hand_built_identity_is_validated() {
+        let base = parse_spec("Name: demo\nVersion: 1\nRelease: 1\n").unwrap();
+        let mut empty = base.clone();
+        empty.name = String::new();
+        empty.version = String::new();
+        empty.release = String::new();
+        empty.epoch = Some(String::new());
+        assert!(RpmBackend::new().declaration(&request(), &empty).is_err());
+
+        // A macro segment does not bypass the literal grammar
+        // around it, and Lua forms fail closed.
+        for name in ["bad@%{lua:print(1)}/evil", "%{lua:print(1)}", "demo%%"] {
+            let mut summary = base.clone();
+            summary.name = name.into();
+            assert!(
+                RpmBackend::new().declaration(&request(), &summary).is_err(),
+                "{name}"
+            );
+        }
+        let mut summary = base.clone();
+        summary.name = "demo%{?flavor:-%{flavor}}".into();
+        summary.version = "%{ver}".into();
+        assert!(RpmBackend::new().declaration(&request(), &summary).is_ok());
+
+        // Duplicate package names are refused wherever they sit.
+        let mut summary = base;
+        summary.packages = vec![
+            SpecPackage {
+                name: "demo-devel".into(),
+                build_arch: vec![],
+            },
+            SpecPackage {
+                name: "demo".into(),
+                build_arch: vec![],
+            },
+            SpecPackage {
+                name: "demo-devel".into(),
+                build_arch: vec![],
+            },
+        ];
+        assert!(RpmBackend::new().declaration(&request(), &summary).is_err());
+    }
+
+    #[test]
+    fn macro_directory_inputs_are_not_confined() {
+        for source in [
+            "a/%{x}/demo.tar.gz",
+            "a%{x}/demo.tar.gz",
+            "pre%{dir}/demo.tar.gz",
+            "%{x}/demo.tar.gz",
+        ] {
+            let summary = parse_spec(&format!(
+                "Name: demo\nVersion: 1\nRelease: 1\nSource0: {source}\n"
+            ))
+            .unwrap();
+            assert!(
+                RpmBackend::new().declaration(&request(), &summary).is_err(),
+                "{source}"
+            );
+        }
+        // A macro in the file name stays a confined file input.
+        for source in ["%{name}-%{version}.tar.gz", "sub/%{name}.tar.gz"] {
+            let summary = parse_spec(&format!(
+                "Name: demo\nVersion: 1\nRelease: 1\nSource0: {source}\n"
+            ))
+            .unwrap();
+            assert!(
+                RpmBackend::new().declaration(&request(), &summary).is_ok(),
+                "{source}"
+            );
+        }
     }
 
     #[test]

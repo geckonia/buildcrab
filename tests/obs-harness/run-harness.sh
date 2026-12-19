@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# Drive the OBS harness end to end and assert the OBS-visible
+# result: the CI entry point, usable locally with the same tiers.
+#
+#   bash run-harness.sh smoke   # stock + capture hello build
+#   bash run-harness.sh full    # whole corpus, then capture hello
+#
+# Smoke is the per-PR tier; full is the scheduled tier. Neither
+# tier is opt-in: a tier that cannot run fails, it never skips.
+# Assertions cover OBS-visible state only (result code, binaries,
+# log, recorded invocation). Equivalence assertions between arms
+# belong to the verdict/engine::run surface and are not frozen
+# here.
+#
+# Every arm gates on a job dispatched for that arm, never on a
+# result a previous run left behind: stand-up recreates the
+# worker with the arm's engine, the driver snapshots the latest
+# job-history endtime, requests a rebuild, and accepts the
+# terminal result only once a newer job-history entry exists.
+# An identical rebuild records an `unchanged` job-history entry
+# and a `succeeded` result, so warm reruns prove dispatch the
+# same way fresh instances do. The capture arm additionally
+# snapshots captures after stand-up and before the rebuild, and
+# requires a new capture whose recipe is buildcrab-hello.spec.
+#
+# Environment is stand-up.sh's (GEECTL_DIR, HARNESS_STATE, COMPOSE,
+# FRONTEND_PORT, COMPOSE_PROJECT_NAME). WAIT_TIMEOUT_SECONDS bounds
+# each wait for terminal build states; WAIT_POLL_SECONDS is the
+# poll interval. BUILD_ENGINE is set explicitly per arm and any
+# inherited value is ignored, so the stock arm stays stock.
+set -euo pipefail
+
+TIER="${1:-smoke}"
+case "$TIER" in
+    smoke|full) ;;
+    *)
+        echo "usage: run-harness.sh [smoke|full]" >&2
+        exit 1
+        ;;
+esac
+HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FRONTEND_PORT="${FRONTEND_PORT:-3000}"
+BASE_URL="http://127.0.0.1:$FRONTEND_PORT"
+PROJECT="buildcrab:stage2"
+REPO="standard"
+ARCH="${FIXTURE_ARCH:-x86_64}"
+WAIT_TIMEOUT_SECONDS="${WAIT_TIMEOUT_SECONDS:-2700}"
+WAIT_POLL_SECONDS="${WAIT_POLL_SECONDS:-15}"
+case "$WAIT_TIMEOUT_SECONDS" in
+    ''|*[!0-9]*)
+        echo "WAIT_TIMEOUT_SECONDS must be a positive integer: got '$WAIT_TIMEOUT_SECONDS'" >&2
+        exit 1
+        ;;
+esac
+case "$WAIT_POLL_SECONDS" in
+    ''|*[!0-9]*|0)
+        echo "WAIT_POLL_SECONDS must be a positive integer: got '$WAIT_POLL_SECONDS'" >&2
+        exit 1
+        ;;
+esac
+COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-buildcrab-stage2}"
+COMPOSE="${COMPOSE:-podman compose}"
+ENGINE="${ENGINE:-$(basename "${COMPOSE%% *}")}"
+# OBS development bootstrap admin (published dev default, ephemeral
+# loopback instance only; never a real credential).
+auth=(-u "Admin:opensuse")
+
+diagnostics() {
+    echo "--- harness diagnostics ---" >&2
+    curl -sS "${auth[@]}" "$BASE_URL/build/$PROJECT/_result" >&2 || true
+    echo >&2
+    for svc in backend worker; do
+        echo "--- $svc log (tail) ---" >&2
+        "$ENGINE" logs --tail 40 "$COMPOSE_PROJECT_NAME-$svc-1" >&2 2>&1 || true
+    done
+}
+
+fail() {
+    echo "run-harness: $*" >&2
+    diagnostics
+    exit 1
+}
+
+result_code() {
+    # $1 = package; prints its status code, empty when absent.
+    curl -sS "${auth[@]}" "$BASE_URL/build/$PROJECT/_result" 2>/dev/null \
+        | sed -n "s/.*<status package=\"$1\" code=\"\([^\"]*\)\".*/\1/p" \
+        | head -1
+}
+
+latest_job() {
+    # $1 = package; prints "<endtime> <code>" of its newest
+    # job-history entry, empty when it has never completed a job.
+    # Attribute order and quote style vary; parse both.
+    local xml
+    xml="$(curl -sS "${auth[@]}" \
+        "$BASE_URL/build/$PROJECT/$REPO/$ARCH/_jobhistory?package=$1&limit=100" \
+        2>/dev/null)" || xml=""
+    printf '%s' "$xml" | tr '\n' ' ' \
+        | sed "s/<jobhist /\n<jobhist /g" \
+        | sed -n \
+            -e "s/.*endtime=['\"]\([0-9][0-9]*\)['\"].*code=['\"]\([a-z][a-z]*\)['\"].*/\1 \2/p" \
+            -e "s/.*code=['\"]\([a-z][a-z]*\)['\"].*endtime=['\"]\([0-9][0-9]*\)['\"].*/\2 \1/p" \
+        | sort -n | tail -1
+}
+
+request_rebuild() {
+    # $1 = package.
+    curl -fsS "${auth[@]}" -X POST \
+        "$BASE_URL/build/$PROJECT?cmd=rebuild&package=$1&repository=$REPO&arch=$ARCH" \
+        >/dev/null || fail "rebuild request for $1 failed"
+}
+
+wait_result_present() {
+    # $1 = package; the scheduler must know it before a rebuild
+    # request or a job-history snapshot means anything.
+    local pkg="$1" deadline=$((SECONDS + WAIT_TIMEOUT_SECONDS))
+    while [ -z "$(result_code "$pkg")" ]; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            fail "$pkg has no build result after ${WAIT_TIMEOUT_SECONDS}s"
+        fi
+        sleep "$WAIT_POLL_SECONDS"
+    done
+}
+
+wait_fresh() {
+    # $1 = package, $2 = expected terminal result code,
+    # $3 = job-history endtime snapshot taken before the rebuild
+    # request. Accepts only a terminal result backed by a newer
+    # job-history entry whose code agrees with the expectation;
+    # a stale terminal result from a previous run never passes.
+    local pkg="$1" want="$2" before="$3"
+    local job job_end job_code code mismatches=0
+    local deadline=$((SECONDS + WAIT_TIMEOUT_SECONDS))
+    while true; do
+        job="$(latest_job "$pkg")"
+        job_end="${job%% *}"
+        job_code="${job##* }"
+        code="$(result_code "$pkg")"
+        if [ -n "$job" ] && [ "$job_end" -gt "$before" ]; then
+            case "$want:$job_code" in
+                succeeded:succeeded|succeeded:unchanged|failed:failed) ;;
+                *)
+                    fail "$pkg fresh job ended '$job_code', expected $want"
+                    ;;
+            esac
+            if [ "$code" = "$want" ]; then
+                echo "$pkg: $code (fresh job endtime $job_end, $job_code)"
+                return 0
+            fi
+            case "$code" in
+                succeeded|failed|unresolvable|broken|disabled|excluded)
+                    # Job history is written just before the
+                    # status; give the status one poll to catch
+                    # up before calling this a mismatch.
+                    mismatches=$((mismatches + 1))
+                    if [ "$mismatches" -ge 2 ]; then
+                        fail "$pkg reached $code, expected $want"
+                    fi
+                    ;;
+                *)
+                    mismatches=0
+                    ;;
+            esac
+        fi
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            fail "$pkg no fresh job within ${WAIT_TIMEOUT_SECONDS}s (result '${code:-absent}', latest job '${job:-none}', snapshot endtime $before), expected $want"
+        fi
+        sleep "$WAIT_POLL_SECONDS"
+    done
+}
+
+rebuild_and_wait() {
+    # $1 = package, $2 = expected terminal result code. Snapshot
+    # after stand-up (the worker already runs this arm's engine),
+    # then request the rebuild explicitly: re-uploading the same
+    # spec is not a new revision and dispatches nothing by itself.
+    local pkg="$1" want="$2" before
+    wait_result_present "$pkg"
+    before="$(latest_job "$pkg")"
+    before="${before%% *}"
+    request_rebuild "$pkg"
+    wait_fresh "$pkg" "$want" "${before:-0}"
+}
+
+wait_unresolvable() {
+    # No job is dispatched for an unresolvable package, so there
+    # is no job-history entry to gate on. The fresh proof is the
+    # scheduler recomputing buildinfo on request and still
+    # reporting the missing dependency, plus the result code,
+    # after a rebuild request.
+    local pkg="buildcrab-unresolvable" code body mismatches=0
+    local deadline=$((SECONDS + WAIT_TIMEOUT_SECONDS))
+    wait_result_present "$pkg"
+    request_rebuild "$pkg"
+    while true; do
+        code="$(result_code "$pkg")"
+        body="$(curl -sS "${auth[@]}" \
+            "$BASE_URL/build/$PROJECT/$REPO/$ARCH/$pkg/_buildinfo" \
+            2>/dev/null)" || body=""
+        if [ "$code" = unresolvable ]; then
+            case "$body" in
+                *buildcrab-nonexistent-dependency*)
+                    echo "$pkg: unresolvable (buildinfo names the missing dependency)"
+                    return 0
+                    ;;
+            esac
+        fi
+        case "$code" in
+            succeeded|failed|broken|disabled|excluded)
+                mismatches=$((mismatches + 1))
+                if [ "$mismatches" -ge 2 ]; then
+                    fail "$pkg reached $code, expected unresolvable"
+                fi
+                ;;
+        esac
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            fail "$pkg still '${code:-absent}' after ${WAIT_TIMEOUT_SECONDS}s, expected unresolvable with buildinfo naming buildcrab-nonexistent-dependency"
+        fi
+        sleep "$WAIT_POLL_SECONDS"
+    done
+}
+
+assert_binaries_and_log() {
+    # $1 = package that succeeded; binaries and log must be
+    # retrievable through the API, the normal-flow proof.
+    local pkg="$1" binaries log
+    binaries="$(curl -fsS "${auth[@]}" "$BASE_URL/build/$PROJECT/$REPO/$ARCH/$pkg")" \
+        || fail "$pkg: binary list request failed"
+    for want in '_buildenv' '_statistics' '.rpm'; do
+        case "$binaries" in
+            *"$want"*) ;;
+            *) fail "$pkg: binaries missing $want: $binaries" ;;
+        esac
+    done
+    log="$(curl -fsS "${auth[@]}" "$BASE_URL/build/$PROJECT/$REPO/$ARCH/$pkg/_log")" \
+        || fail "$pkg: log request failed"
+    [ -n "$log" ] || fail "$pkg: empty build log"
+    echo "$pkg: binaries and log present via API"
+}
+
+echo "=== stock arm ($TIER tier) ==="
+# Explicitly empty: an inherited BUILD_ENGINE must not turn the
+# stock baseline into the capture arm.
+BUILD_ENGINE='' FIXTURE_TIER="$TIER" bash "$HARNESS_DIR/stand-up.sh"
+rebuild_and_wait buildcrab-hello succeeded
+assert_binaries_and_log buildcrab-hello
+if [ "$TIER" = full ]; then
+    rebuild_and_wait buildcrab-c succeeded
+    assert_binaries_and_log buildcrab-c
+    rebuild_and_wait buildcrab-python succeeded
+    assert_binaries_and_log buildcrab-python
+    rebuild_and_wait buildcrab-failing failed
+    wait_unresolvable
+fi
+
+echo "=== capture arm ==="
+BUILD_ENGINE=/harness/capture-shim.sh FIXTURE_TIER="$TIER" \
+    bash "$HARNESS_DIR/stand-up.sh"
+# Snapshot after stand-up, immediately before requesting the
+# rebuild: a capture from stand-up or an earlier arm proves
+# nothing about this rebuild.
+captures_before="$(find "$HARNESS_DIR/captures" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort)"
+wait_result_present buildcrab-hello
+hello_before="$(latest_job buildcrab-hello)"
+hello_before="${hello_before%% *}"
+request_rebuild buildcrab-hello
+# Gate on the capture itself, for the expected recipe: the result
+# still shows the stock arm's success until the scheduler picks
+# the rebuild up, so the recorded invocation is the proof the
+# capture arm ran this job.
+capture_dir=""
+deadline=$((SECONDS + WAIT_TIMEOUT_SECONDS))
+while [ -z "$capture_dir" ]; do
+    for d in "$HARNESS_DIR"/captures/*/; do
+        [ -f "$d/exit-code" ] && [ -f "$d/argv" ] || continue
+        case "
+$captures_before
+" in
+            *"
+${d%/}
+"*) continue ;;
+        esac
+        grep -qx -- '--root' "$d/argv" 2>/dev/null || continue
+        recipe="$(tail -n 1 "$d/argv")"
+        case "$recipe" in
+            */buildcrab-hello.spec|buildcrab-hello.spec)
+                capture_dir="${d%/}"
+                break
+                ;;
+        esac
+    done
+    if [ -z "$capture_dir" ]; then
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            fail "no new buildcrab-hello.spec capture recorded within ${WAIT_TIMEOUT_SECONDS}s"
+        fi
+        sleep "$WAIT_POLL_SECONDS"
+    fi
+done
+echo "capture recorded: $capture_dir"
+# Engine exit 0 is success and 2 is unchanged (the rebuild is
+# identical to the stock arm's result, which bs_worker records as
+# same-result); both prove the capture arm built. Anything else
+# is a failure the result code alone would mask.
+case "$(cat "$capture_dir/exit-code")" in
+    0|2) ;;
+    *) fail "capture arm engine exit code $(cat "$capture_dir/exit-code"), expected 0 or 2" ;;
+esac
+[ -s "$capture_dir/inputs/.build.config" ] \
+    || fail "capture missing or empty inputs/.build.config"
+[ -s "$capture_dir/inputs/.build.rpmlist" ] \
+    || fail "capture missing or empty inputs/.build.rpmlist"
+# Correlate the final result with the captured job: a newer
+# job-history entry must back the succeeded result.
+wait_fresh buildcrab-hello succeeded "${hello_before:-0}"
+assert_binaries_and_log buildcrab-hello
+
+echo "run-harness: $TIER tier passed"

@@ -16,9 +16,34 @@ argv, environment, `.build.*` inputs, exit code — and delegates
 to the stock engine, so the obs-compat surface is designed
 against observed data.
 
+## CI
+
+`.github/workflows/obs-harness.yml` runs the harness as a
+mandatory job, in two tiers:
+
+- Smoke, on every pull request and push to main: stock arm and
+  capture arm build `buildcrab-hello` end to end.
+- Full, daily on schedule and on manual dispatch: the whole
+  corpus on the stock arm, then the capture arm. The schedule
+  also catches OBS-master and Tumbleweed snapshot drift.
+
+CI runs the stack under docker compose on the GitHub runner,
+where the privileged worker container is genuinely privileged;
+the geectl fixture is checked out at a pinned commit.
+`run-harness.sh` is the driver both tiers and local runs share;
+it asserts OBS-visible state only (result code, binaries, log,
+recorded invocation) and fails rather than skips when a tier
+cannot run. Each arm gates on a job dispatched for that arm
+(job-history snapshot, rebuild request, newer job-history entry
+backing the result), so a warm rerun cannot pass on a previous
+run's result; the stock arm clears any inherited `BUILD_ENGINE`.
+`test-shims.sh` covers the shims and that driver logic against
+stubs and runs in CI before the stack stand-up.
+
 ## Run
 
-Rootless podman on x86_64 is the proven venue. State lives under
+Rootless podman on x86_64 is the proven local venue; CI uses
+docker (`COMPOSE="docker compose"`). State lives under
 `HARNESS_STATE`, never `/tmp`.
 
 ```sh
@@ -118,12 +143,13 @@ backend restart.
 Smallest first, same instance and project config, sequential
 arms (stock, then capture/engine) at the same srcmd5:
 
-1. `buildcrab-hello` — smoke, proven.
-2. Small C compile package with subpackage and debuginfo.
-3. Python/noarch package with scriptlets.
-4. Failing build — failure stage and log shape.
-5. Unresolvable BuildRequires — scheduler-side control.
-6. A small real Factory package.
+1. `buildcrab-hello` — smoke tier, both arms.
+2. `buildcrab-c` — C compile with subpackage and debuginfo.
+3. `buildcrab-python` — noarch Python with scriptlets.
+4. `buildcrab-failing` — `%build` exits 1; failure shape.
+5. `buildcrab-unresolvable` — scheduler-side control, no
+   dispatch.
+6. A small real Factory package, once 1-5 are clean.
 
 Per package, record exit code, artifact list, rpm metadata minus
 buildhost/buildtime, payload lists, `_statistics` shape, log

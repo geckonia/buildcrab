@@ -1,9 +1,10 @@
 # Integration: geectl, buildcrab, and OBS
 
-Status: logical core implemented. Typed contract types, verdict
-and info output, and the engine orchestrator exist in
-`buildcrab-core`; caller surface adapters and recorded fixtures
-are not implemented, and no format is claimed. Scope is in
+Status: logical core and caller surface adapters implemented.
+Typed contract types, verdict and info output, and the engine
+orchestrator exist in `buildcrab-core`; the standalone binary
+carries both caller surfaces below. Recorded fixtures are not
+implemented, and no format is claimed. Scope is in
 [`design.md`](design.md). This document specifies the logical
 contract between the engine and its callers; field-level schema
 detail belongs to the contract types and their tests, not here.
@@ -14,11 +15,19 @@ One engine, two caller surfaces:
 
 - **geectl** (local): the engine is geectl re-executed inside its
   own container. The surface is a versioned JSON request/verdict
-  contract, specified below.
-- **bs_worker** (OBS): the standalone buildcrab binary. The
-  surface stays byte-compatible with the obs-build worker
-  contract — argv, root layout, log shape, `_statistics`, exit
-  semantics — and is not versioned by the scheme below.
+  contract, specified below: `info <info.json>` and
+  `run <request.json> <verdict.json>` argv, verdict always written
+  when the verdict path is writable, exit 0 only on success. The
+  standalone binary speaks the same argv, so recorded fixtures
+  replay against either.
+- **bs_worker** (OBS): the standalone buildcrab binary with no
+  subcommand token. The surface stays byte-compatible with the
+  obs-build worker contract — argv, root layout, log shape,
+  `_statistics`, exit semantics 0-4 — and is not versioned by the
+  scheme below. Deleted isolation and caller-owned work (VM
+  types, shell, kill, fetching, signing) refuse at init naming
+  the flag; inert VM plumbing is accepted, ignored, and logged
+  by name.
 
 Both surfaces drive the same engine and report the same stage
 vocabulary: `init`, `install`, `scriptlet`, `build`, `artifacts`.

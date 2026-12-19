@@ -664,7 +664,6 @@ fn run_case(case: &Case) {
         .iter()
         .map(|(kind, glob)| ArtifactSpec::new(*kind, *glob).expect("artifact spec"))
         .collect();
-    let collected = artifacts::collect(&case_root.path, case.backend, &specs, &metrics);
 
     if case.broken {
         assert!(
@@ -673,13 +672,24 @@ fn run_case(case: &Case) {
             case.backend,
             executor.log
         );
+        // Optional specs: a required spec's NoMatch would also fire
+        // when another spec did match, hiding a partial artifact
+        // (rpm writes the srpm and the rpm under separate specs).
+        // The broken case must prove zero artifacts, not one
+        // unmatched spec.
+        let optional: Vec<ArtifactSpec> = specs.into_iter().map(ArtifactSpec::optional).collect();
+        let collected = artifacts::collect(&case_root.path, case.backend, &optional, &metrics)
+            .expect("collect with optional specs");
         assert!(
-            matches!(collected, Err(artifacts::ArtifactError::NoMatch { .. })),
-            "broken {} recipe must collect no artifacts, got {collected:?}",
-            case.backend
+            collected.artifacts.is_empty(),
+            "broken {} recipe must collect no artifacts, got {:?}",
+            case.backend,
+            collected.artifacts
         );
         return;
     }
+
+    let collected = artifacts::collect(&case_root.path, case.backend, &specs, &metrics);
 
     assert!(
         outcome.success(),

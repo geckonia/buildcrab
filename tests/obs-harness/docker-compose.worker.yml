@@ -1,0 +1,22 @@
+# Worker service for the buildcrab stage 2 OBS harness.
+# Loaded on top of geectl's tests/live/docker-compose.yml (plus the
+# podman override) with the same compose project, so the worker joins
+# the provisioned stack's network and registers with its backend.
+# The harness directory is mounted at /harness for the entry script
+# and, later, the capture shim and its captures.
+services:
+  worker:
+    image: registry.opensuse.org/obs/server/unstable/containers/containers/openbuildservice/backend:latest
+    labels:
+      - geectl-live.checkout=${OBS_SOURCE_DIR:-./obs}
+    volumes:
+      - ${OBS_SOURCE_DIR:-./obs}:/obs:z
+      - ${HARNESS_DIR:?set HARNESS_DIR to the tests/obs-harness directory}:/harness:z
+    privileged: true
+    environment:
+      # Empty = stock engine; set to /harness/capture-shim.sh for
+      # the capture arm (see worker-entry.sh).
+      BUILD_ENGINE: ${BUILD_ENGINE:-}
+    depends_on:
+      - backend
+    command: /bin/bash /harness/worker-entry.sh

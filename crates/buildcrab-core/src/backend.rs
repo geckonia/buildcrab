@@ -96,6 +96,13 @@ impl BuildCommand {
         Ok(Self { program, args })
     }
 
+    /// Copy with `arg` inserted before the existing arguments.
+    pub fn with_leading_arg(&self, arg: impl Into<String>) -> Result<Self, BackendError> {
+        let mut args = vec![arg.into()];
+        args.extend(self.args.iter().cloned());
+        Self::new(self.program.clone(), args)
+    }
+
     /// Executable to run inside the prepared root.
     pub fn program(&self) -> &str {
         &self.program

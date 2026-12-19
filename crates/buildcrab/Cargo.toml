@@ -25,6 +25,9 @@ gen = ["dep:clap_complete", "dep:clap_mangen"]
 
 [dependencies]
 buildcrab-core = { version = "0.1.0", path = "../buildcrab-core" }
+buildcrab-flatpak = { version = "0.1.0", path = "../buildcrab-flatpak" }
+buildcrab-rpm = { version = "0.1.0", path = "../buildcrab-rpm" }
+serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 alpm-srcinfo = "0.7"
 alpm-types = "0.13"

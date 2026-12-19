@@ -34,3 +34,7 @@ clap_mangen = { version = "0.3", optional = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+buildcrab-flatpak = { version = "0.1.0", path = "../buildcrab-flatpak" }
+buildcrab-rpm = { version = "0.1.0", path = "../buildcrab-rpm" }

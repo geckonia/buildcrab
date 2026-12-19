@@ -15,10 +15,7 @@ scripts/e2e-live.sh rpm_hello    # one case by name filter
 ```
 
 Requirements: podman on `PATH`; network access the first time each
-backend image is prepared. On an SELinux host the harness relabels
-the staged root to `container_file_t` before the build (the runner
-invocation carries no relabel option); without that the container
-cannot read the bind-mounted root. Builds themselves run with
+backend image is prepared. Builds themselves run with
 `--network=none`, as the `abuild` user (uid/gid 1000) in the prepared
 root, which is bind-mounted at `/buildroot`. Sources are staged at
 `/buildroot/home/abuild/src`; builders write to
@@ -32,16 +29,20 @@ Per case, in order:
 
 1. `prepare_root` prepares the root (directories, engine files,
    `abuild` account).
-2. The official builder runs inside the container through
-   `run_container` (typed argv, no shell, no network); output is
-   captured to `out/build.log`.
-3. `artifacts::collect` collects the declared glob from the root.
-   The collected file name must match the declaration exactly
-   (name and version), and the artifact must be non-empty.
-4. Where the format has a metadata query tool, the artifact's own
+2. The recipe is detected through the core registry with every
+   backend registered, and `declare` must name the expected output
+   (apk declaration is unsupported by design and asserted as such).
+3. The backend's `build_command` argv runs inside the container
+   through `run_container` (typed argv, no shell, no network);
+   output is captured to `out/build.log`. The rpm case also stages
+   the topdir from the backend's staging plan.
+4. `artifacts::collect` collects the declared globs from the root.
+   Collected file names must match the declaration exactly (name
+   and version), and artifacts must be non-empty.
+5. Where the format has a metadata query tool, the artifact's own
    metadata (name, version, arch) is read back inside the container
    and must match the declaration.
-5. A deliberately broken recipe per backend must fail closed:
+6. A deliberately broken recipe per backend must fail closed:
    non-zero builder exit, the failure marker in the log, and
    artifact collection failing with no match. No artifact is
    reported for a failed build.
@@ -52,8 +53,11 @@ One derived image per backend, built from
 `crates/buildcrab/tests/e2e-corpus/<backend>/Containerfile` when
 absent and cached as `localhost/buildcrab-e2e-<backend>:latest`.
 The base is the format's home distribution; the image adds only the
-official builder. `BUILDCRAB_E2E_IMAGE_<BACKEND>` overrides the
-image for a run (the override is used as-is, never rebuilt).
+official builder and the build dependencies the corpus declares
+(the engine dependency-install step is not wired to the backends
+yet, so the image preinstalls them). `BUILDCRAB_E2E_IMAGE_<BACKEND>`
+overrides the image for a run (the override is used as-is, never
+rebuilt).
 
 ## Corpus
 
@@ -62,13 +66,13 @@ builder, real artifact metadata. The corpus proves the engine path
 per format; it is not the dual-run corpus that claims a format as
 supported (see `design.md`).
 
-| Backend | Builder | Image base | Good case | Broken case |
+| Backend | Builder argv (backend) | Image base | Good case | Broken case |
 |---|---|---|---|---|
-| rpm | `rpmbuild -bb` | openSUSE Tumbleweed + `rpm-build` | `buildcrab-e2e-hello-1.2.3-1.noarch.rpm`, metadata via `rpm -qp` | `%install` exits 3 |
-| deb | `dpkg-buildpackage -b` | Ubuntu 24.04 + `build-essential`, `dpkg-dev`, `debhelper` | `buildcrab-e2e-hello_1.2.3_all.deb`, metadata via `dpkg-deb --field` | `dh` build override exits 3 |
-| arch | `makepkg` | Arch Linux + `base-devel` | `buildcrab-e2e-hello-1.2.3-1-any.pkg.tar.zst`, metadata via `.PKGINFO` | `build()` exits 3 |
-| apk | `abuild` | Alpine + `alpine-sdk` | `buildcrab-e2e-hello-1.2.3-r0.apk`, metadata via `.PKGINFO` | `build()` exits 3 |
-| flatpak | `flatpak-builder` + `flatpak build-bundle` | Ubuntu 24.04 + `flatpak-builder` | `org.buildcrab.E2eHello.flatpak` | module build exits 3 |
+| rpm | `rpmbuild -ba --target x86_64` | openSUSE Tumbleweed + `rpm-build` | `buildcrab-e2e-hello-1.2.3-1.noarch.rpm` + `.src.rpm`, metadata via `rpm -qp` | `%install` exits 3 |
+| deb | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes` | Ubuntu 24.04 + `build-essential`, `dpkg-dev`, `debhelper` | `buildcrab-e2e-hello_1.2.3_all.deb`, metadata via `dpkg-deb --field` | `dh` build override exits 3 |
+| arch | `makepkg --noconfirm --log --holdver` | Arch Linux + `base-devel` | `buildcrab-e2e-hello-1.2.3-1-any.pkg.tar.zst`, metadata via `.PKGINFO` | `build()` exits 3 |
+| apk | `abuild` (see gaps) | Alpine + `alpine-sdk` | `buildcrab-e2e-hello-1.2.3-r0.apk`, metadata via `.PKGINFO` | `build()` exits 3 |
+| flatpak | `flatpak-builder` + `flatpak build-bundle` | Ubuntu 24.04 + `flatpak-builder`, Freedesktop 24.08 runtime/SDK | blocked, see gaps | blocked, see gaps |
 
 The flatpak case additionally needs the Freedesktop runtime/SDK in
 the image, so it is opt-in on top of the suite opt-in:
@@ -76,16 +80,51 @@ the image, so it is opt-in on top of the suite opt-in:
 the case reports itself skipped with the reason; it never reports a
 build that did not run.
 
-## Backend integration
+## Gaps the corpus pins
 
-Stage 1 drives the core path that exists today
-(`prepare_root` + `run_container` + artifact collection) with the
-builder argv declared in the corpus table in
-`crates/buildcrab/tests/live_e2e.rs`. No backend is merged yet, so
-no case exercises a backend's `declare`/`build_command`, and the
-harness does not copy backend code to stand in for one. When a
-backend lands, its cases take argv and declared outputs from the
-backend (through the registry) instead of the corpus table; the
-assertions stay the same. Until then a case proves the
-root/container/artifact path for its format, not backend recipe
-parsing or declaration.
+Each gap has a case or an explicit harness step, so fixing the
+engine turns the pin red and the workaround comes out.
+
+- **SELinux relabel.** The runner invocation carries no relabel
+  option; on an SELinux host the container cannot read the
+  bind-mounted root. The harness relabels the staged root to
+  `container_file_t` before the build and fails closed when it
+  cannot.
+- **apk `abuild -r`.** The backend command installs build
+  dependencies through the setuid `abuild-apk` helper and requires
+  `abuild` group membership; the runner drops all capabilities,
+  sets `no-new-privileges`, and sets no supplementary groups, so
+  the backend argv cannot run today. `apk_backend_command_gap`
+  pins that failure. The corpus cases run plain `abuild` with
+  dependencies preinstalled in the image, and say so. Signing is
+  engine configuration that does not exist yet: the harness
+  generates the ephemeral key (`abuild-keygen -a -n`) and points
+  `APK` at a keys directory so `apk index` trusts it.
+- **flatpak bubblewrap.** `flatpak-builder` sandboxes modules with
+  bwrap; nested in the runner's cap-dropped, `no-new-privileges`
+  container bwrap cannot mount proc. Only a privileged container
+  works, and the runner has no privileged/sandbox mode. The
+  flatpak cases pin the bwrap failure shape; no bundle is claimed.
+  The bundle step is also a second command the backend trait does
+  not carry, so the harness invokes `bundle_command` itself.
+- **flatpak JSON BuildVersion.** The backend accepts a
+  `#!BuildVersion:` line in a JSON manifest; `flatpak-builder`
+  rejects it as a parse error. The corpus manifest is YAML, where
+  the line is a comment.
+- **Dependency installation.** Backends declare dependencies
+  (deb `build-essential`/`debhelper-compat`, arch `base-devel`,
+  flatpak runtime/SDK), but no engine step installs them into the
+  root yet; corpus images preinstall them. Arch `PKGDEST` and apk
+  `REPODEST` are likewise harness-set environment, not engine
+  configuration.
+
+## Seams
+
+The harness driving code is a temporary orchestrator stand-in: no
+engine pipeline or verdict type exists yet, so it wires
+detect/declare/stage/build/collect itself. Assertions target
+outcomes only (exit, log marker, collected artifact names,
+artifact metadata), never argv or trait shape. When the engine
+pipeline lands, the stand-in is replaced by that entry point and
+assertions move to its verdict; the corpus, images, and expected
+outcomes stay.

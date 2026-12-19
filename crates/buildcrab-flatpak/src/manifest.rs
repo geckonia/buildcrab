@@ -1,0 +1,867 @@
+//! Flatpak manifest parsing.
+//!
+//! Only the fields the backend declares on are modelled: identity,
+//! runtime/SDK, branch, modules, and module sources. Every other
+//! manifest property is flatpak-builder's to interpret at build time.
+//! Properties that change the declared dependencies or the output
+//! kind are rejected as unsupported instead of being ignored.
+
+use std::path::{Component, Path};
+
+use buildcrab_core::backend::BackendError;
+use serde::Deserialize;
+
+/// Manifest file format, selected by file extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestFormat {
+    Yaml,
+    Json,
+}
+
+impl ManifestFormat {
+    /// Format for a manifest path: `.yaml`/`.yml` or `.json`.
+    /// Any other extension is unsupported.
+    pub fn from_path(path: &Path) -> Result<Self, BackendError> {
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match extension.as_str() {
+            "yaml" | "yml" => Ok(Self::Yaml),
+            "json" => Ok(Self::Json),
+            _ => Err(BackendError::Unsupported(format!(
+                "flatpak manifest {}: extension must be .yaml, .yml, or .json",
+                path.display()
+            ))),
+        }
+    }
+}
+
+/// A parsed flatpak manifest, reduced to the declared surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    pub app_id: String,
+    pub runtime: String,
+    pub runtime_version: String,
+    pub sdk: String,
+    /// Export branch from the manifest `branch` key, when set.
+    /// The manifest `default-branch` key is overridden by the
+    /// `--default-branch` argument the backend passes, so it does
+    /// not select the branch here.
+    pub branch: Option<String>,
+    /// Base metadata file from the `metadata` key, when set.
+    pub metadata: Option<String>,
+    /// Version from the `#!BuildVersion:` comment, `0` when absent.
+    pub build_version: String,
+    pub modules: Vec<Module>,
+}
+
+impl Manifest {
+    /// Branch the application is exported under: the manifest
+    /// `branch` key, else the build version passed as
+    /// `--default-branch`.
+    pub fn effective_branch(&self) -> &str {
+        self.branch.as_deref().unwrap_or(&self.build_version)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Module {
+    pub name: String,
+    /// Build subdirectory inside the module source, when set.
+    pub subdir: Option<String>,
+    /// License files relative to the module source directory.
+    pub license_files: Vec<String>,
+    pub disabled: bool,
+    pub only_arches: Vec<String>,
+    pub skip_arches: Vec<String>,
+    pub sources: Vec<Source>,
+    pub modules: Vec<Module>,
+}
+
+impl Module {
+    /// Whether flatpak-builder builds this module for `arch`.
+    pub fn is_active(&self, arch: &str) -> bool {
+        !self.disabled
+            && (self.only_arches.is_empty() || self.only_arches.iter().any(|a| a == arch))
+            && !self.skip_arches.iter().any(|a| a == arch)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    /// Source `type` verbatim, e.g. `archive`, `patch`, `git`.
+    pub kind: String,
+    pub url: Option<String>,
+    /// Alternative download URLs; declared unsupported.
+    pub mirror_urls: Vec<String>,
+    pub path: Option<String>,
+    /// Patch source `paths`, in application order.
+    pub paths: Vec<String>,
+    /// Directory inside the module source the source lands in.
+    pub dest: Option<String>,
+    /// File name the source lands under, when set.
+    pub dest_filename: Option<String>,
+    pub only_arches: Vec<String>,
+    pub skip_arches: Vec<String>,
+}
+
+impl Source {
+    /// Whether flatpak-builder uses this source for `arch`.
+    pub fn is_active(&self, arch: &str) -> bool {
+        (self.only_arches.is_empty() || self.only_arches.iter().any(|a| a == arch))
+            && !self.skip_arches.iter().any(|a| a == arch)
+    }
+}
+
+/// Parse manifest `content` in `format`.
+///
+/// The `#!BuildVersion: <version>` comment is an OBS extension, not
+/// flatpak manifest syntax; it is read and removed before parsing,
+/// in JSON manifests as well as YAML ones.
+pub fn parse_manifest(format: ManifestFormat, content: &str) -> Result<Manifest, BackendError> {
+    let (build_version, body) = extract_build_version(content)?;
+    let raw: RawManifest = match format {
+        ManifestFormat::Yaml => yaml_serde::from_str(&body)
+            .map_err(|err| BackendError::InvalidRecipe(format!("flatpak manifest: {err}")))?,
+        ManifestFormat::Json => serde_json::from_str(&body)
+            .map_err(|err| BackendError::InvalidRecipe(format!("flatpak manifest: {err}")))?,
+    };
+    raw.into_manifest(build_version)
+}
+
+/// Read the `#!BuildVersion:` comment from the leading comment
+/// region (blank lines, comments, YAML directives, and the `---`
+/// document marker) and remove it from the body. The same line
+/// after manifest content starts is content, not a declaration;
+/// root anchor/tag property lines are not scanned, so a version
+/// comment after one is not recognised.
+fn extract_build_version(content: &str) -> Result<(String, String), BackendError> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut version: Option<String> = None;
+    let mut body = String::with_capacity(content.len());
+    let mut leading = true;
+    for segment in content.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\n', '\r']);
+        let trimmed = line.trim();
+        if leading
+            && !(trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with('%')
+                || trimmed == "---"
+                || trimmed.starts_with("--- ")
+                || trimmed.starts_with("---\t"))
+        {
+            leading = false;
+        }
+        if leading && let Some(rest) = line.strip_prefix("#!BuildVersion:") {
+            let value = rest.trim();
+            if value.is_empty()
+                || value.split_whitespace().count() != 1
+                || !value.chars().all(|c| c.is_ascii_digit() || c == '.')
+                || value.starts_with('.')
+                || value.ends_with('.')
+                || value.contains("..")
+            {
+                return Err(BackendError::InvalidRecipe(format!(
+                    "flatpak manifest: invalid BuildVersion {value:?}"
+                )));
+            }
+            if version.is_some() {
+                return Err(BackendError::InvalidRecipe(
+                    "flatpak manifest: duplicate BuildVersion".into(),
+                ));
+            }
+            version = Some(value.to_owned());
+        } else {
+            body.push_str(segment);
+            if !segment.ends_with('\n') {
+                body.push('\n');
+            }
+        }
+    }
+    Ok((version.unwrap_or_else(|| "0".into()), body))
+}
+
+/// Raw manifest keys. Hyphenated keys carry underscore aliases:
+/// flatpak-builder resolves manifest properties through GObject,
+/// which treats `-` and `_` in property names as the same.
+#[derive(Deserialize)]
+struct RawManifest {
+    #[serde(rename = "app-id", alias = "app_id")]
+    app_id: Option<String>,
+    id: Option<String>,
+    runtime: Option<String>,
+    #[serde(rename = "runtime-version", alias = "runtime_version")]
+    runtime_version: Option<VersionScalar>,
+    sdk: Option<String>,
+    branch: Option<String>,
+    metadata: Option<String>,
+    #[serde(rename = "extension-tag", alias = "extension_tag")]
+    extension_tag: Option<serde_json::Value>,
+    #[serde(rename = "token-type", alias = "token_type", default)]
+    token_type: i64,
+    #[serde(rename = "id-platform", alias = "id_platform")]
+    id_platform: Option<serde_json::Value>,
+    #[serde(rename = "metadata-platform", alias = "metadata_platform")]
+    metadata_platform: Option<serde_json::Value>,
+    #[serde(rename = "build-runtime", alias = "build_runtime", default)]
+    build_runtime: bool,
+    #[serde(rename = "build-extension", alias = "build_extension", default)]
+    build_extension: bool,
+    base: Option<serde_json::Value>,
+    #[serde(rename = "base-version", alias = "base_version")]
+    base_version: Option<serde_json::Value>,
+    #[serde(rename = "base-extensions", alias = "base_extensions", default)]
+    base_extensions: Vec<serde_json::Value>,
+    #[serde(rename = "sdk-extensions", alias = "sdk_extensions", default)]
+    sdk_extensions: Vec<serde_json::Value>,
+    #[serde(rename = "platform-extensions", alias = "platform_extensions", default)]
+    platform_extensions: Vec<serde_json::Value>,
+    #[serde(rename = "inherit-extensions", alias = "inherit_extensions", default)]
+    inherit_extensions: Vec<serde_json::Value>,
+    #[serde(
+        rename = "inherit-sdk-extensions",
+        alias = "inherit-sdk_extensions",
+        alias = "inherit_sdk-extensions",
+        alias = "inherit_sdk_extensions",
+        default
+    )]
+    inherit_sdk_extensions: Vec<serde_json::Value>,
+    #[serde(rename = "add-extensions", alias = "add_extensions")]
+    add_extensions: Option<serde_json::Value>,
+    #[serde(
+        rename = "add-build-extensions",
+        alias = "add-build_extensions",
+        alias = "add_build-extensions",
+        alias = "add_build_extensions"
+    )]
+    add_build_extensions: Option<serde_json::Value>,
+    var: Option<serde_json::Value>,
+    #[serde(default)]
+    modules: Vec<RawModuleEntry>,
+}
+
+impl RawManifest {
+    fn into_manifest(self, build_version: String) -> Result<Manifest, BackendError> {
+        for (key, present) in [
+            ("build-runtime", self.build_runtime),
+            ("build-extension", self.build_extension),
+            ("base", self.base.is_some()),
+            ("base-version", self.base_version.is_some()),
+            ("base-extensions", !self.base_extensions.is_empty()),
+            ("sdk-extensions", !self.sdk_extensions.is_empty()),
+            ("platform-extensions", !self.platform_extensions.is_empty()),
+            ("inherit-extensions", !self.inherit_extensions.is_empty()),
+            (
+                "inherit-sdk-extensions",
+                !self.inherit_sdk_extensions.is_empty(),
+            ),
+            ("add-extensions", self.add_extensions.is_some()),
+            ("add-build-extensions", self.add_build_extensions.is_some()),
+            ("var", self.var.is_some()),
+            ("extension-tag", self.extension_tag.is_some()),
+            ("token-type", self.token_type != 0),
+            ("id-platform", self.id_platform.is_some()),
+            ("metadata-platform", self.metadata_platform.is_some()),
+        ] {
+            if present {
+                return Err(BackendError::Unsupported(format!(
+                    "flatpak manifest key {key:?}: not supported by this backend"
+                )));
+            }
+        }
+
+        let app_id = match (self.app_id, self.id) {
+            (Some(app_id), Some(id)) if app_id != id => {
+                return Err(BackendError::InvalidRecipe(format!(
+                    "flatpak manifest: app-id {app_id:?} and id {id:?} differ"
+                )));
+            }
+            (Some(app_id), _) | (None, Some(app_id)) => app_id,
+            (None, None) => {
+                return Err(BackendError::InvalidRecipe(
+                    "flatpak manifest: missing app-id".into(),
+                ));
+            }
+        };
+        validate_id("app-id", &app_id)?;
+        let runtime = required("runtime", self.runtime)?;
+        validate_id("runtime", &runtime)?;
+        let sdk = required("sdk", self.sdk)?;
+        validate_id("sdk", &sdk)?;
+        let runtime_version = match self.runtime_version {
+            Some(VersionScalar::Text(text)) if !text.trim().is_empty() => text,
+            Some(VersionScalar::Integer(value)) if value >= 0 => value.to_string(),
+            Some(VersionScalar::Float) => {
+                return Err(BackendError::InvalidRecipe(
+                    "flatpak manifest: runtime-version must be quoted; \
+                     an unquoted number loses trailing zeroes"
+                        .into(),
+                ));
+            }
+            _ => {
+                return Err(BackendError::InvalidRecipe(
+                    "flatpak manifest: missing runtime-version".into(),
+                ));
+            }
+        };
+        validate_branch("runtime-version", &runtime_version)?;
+        if let Some(branch) = &self.branch {
+            validate_branch("branch", branch)?;
+        }
+        let modules = self
+            .modules
+            .into_iter()
+            .map(RawModuleEntry::into_module)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Manifest {
+            app_id,
+            runtime,
+            runtime_version,
+            sdk,
+            branch: self.branch,
+            metadata: self.metadata,
+            build_version,
+            modules,
+        })
+    }
+}
+
+fn required(key: &str, value: Option<String>) -> Result<String, BackendError> {
+    match value {
+        Some(value) if !value.trim().is_empty() => Ok(value),
+        _ => Err(BackendError::InvalidRecipe(format!(
+            "flatpak manifest: missing {key}"
+        ))),
+    }
+}
+
+/// Validate the ref components of a manifest. Parsing runs this
+/// through the field checks; the declaration and argv builders run
+/// it again so a directly constructed [`Manifest`] is held to the
+/// same shape before anything is handed to the engine.
+pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), BackendError> {
+    validate_id("app-id", &manifest.app_id)?;
+    validate_id("runtime", &manifest.runtime)?;
+    validate_id("sdk", &manifest.sdk)?;
+    validate_branch("runtime-version", &manifest.runtime_version)?;
+    validate_branch("build-version", &manifest.build_version)?;
+    if let Some(branch) = &manifest.branch {
+        validate_branch("branch", branch)?;
+    }
+    Ok(())
+}
+
+/// Flatpak ids are reverse-DNS names with at least three
+/// elements; the same shape names the runtime and SDK. Hyphens
+/// are allowed only in the final element, matching libflatpak
+/// ref parsing. The check also keeps ids safe to embed in the
+/// bundle file name.
+pub(crate) fn validate_id(key: &str, value: &str) -> Result<(), BackendError> {
+    let elements = value.split('.').count();
+    let valid = value.len() <= 255
+        && elements >= 3
+        && value.split('.').enumerate().all(|(index, element)| {
+            !element.is_empty()
+                && element
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && element.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || c == '_' || (c == '-' && index + 1 == elements)
+                })
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(BackendError::InvalidRecipe(format!(
+            "flatpak manifest: invalid {key} {value:?}"
+        )))
+    }
+}
+
+/// A flatpak ref branch component: one path element, so no `/`.
+/// The same shape covers `branch`, `runtime-version`, and the
+/// build version used as the default branch. A leading `-` is
+/// refused so the value cannot be read as an option in argv.
+pub(crate) fn validate_branch(key: &str, branch: &str) -> Result<(), BackendError> {
+    let valid = !branch.is_empty()
+        && !branch.starts_with('-')
+        && !branch.starts_with('.')
+        && !branch.contains("..")
+        && branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(BackendError::InvalidRecipe(format!(
+            "flatpak manifest: invalid {key} {branch:?}"
+        )))
+    }
+}
+
+/// A manifest-provided local file name, emitted as a declared
+/// input: nonempty and relative to the source tree, with no
+/// parent, root, or drive component escaping it.
+pub(crate) fn validate_source_path(what: &str, path: &Path) -> Result<(), BackendError> {
+    validate_relative(what, path, false)
+}
+
+/// The directory form: `.` and a trailing separator name the
+/// directory itself, for `dest` and module `subdir`.
+pub(crate) fn validate_source_dir(what: &str, path: &Path) -> Result<(), BackendError> {
+    validate_relative(what, path, true)
+}
+
+fn validate_relative(what: &str, path: &Path, directory: bool) -> Result<(), BackendError> {
+    let mut has_normal = false;
+    let mut has_cur_dir = false;
+    let mut last_is_cur_dir = false;
+    let mut valid = true;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => {
+                has_normal = true;
+                last_is_cur_dir = false;
+            }
+            Component::CurDir => {
+                has_cur_dir = true;
+                last_is_cur_dir = true;
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => valid = false,
+        }
+    }
+    if let Some(text) = path.to_str() {
+        let bytes = text.as_bytes();
+        let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        valid &= !text.contains('\\')
+            && !text.contains('\0')
+            && !drive
+            && (directory || (!text.ends_with('/') && !text.ends_with("/.")));
+    }
+    let named = if directory {
+        has_normal || has_cur_dir
+    } else {
+        has_normal && !last_is_cur_dir
+    };
+    if valid && named {
+        Ok(())
+    } else {
+        Err(BackendError::InvalidRecipe(format!(
+            "flatpak manifest: {what} {path:?} must be a nonempty \
+             source-tree-relative path"
+        )))
+    }
+}
+
+/// `runtime-version` as written: a string, or a bare integer.
+/// A bare decimal is kept distinct so it can be refused instead of
+/// silently reformatted.
+enum VersionScalar {
+    Text(String),
+    Integer(i64),
+    Float,
+}
+
+impl<'de> Deserialize<'de> for VersionScalar {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = VersionScalar;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a runtime version string or integer")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<VersionScalar, E> {
+                Ok(VersionScalar::Text(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<VersionScalar, E> {
+                Ok(VersionScalar::Text(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<VersionScalar, E> {
+                Ok(VersionScalar::Integer(value))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<VersionScalar, E> {
+                i64::try_from(value)
+                    .map(VersionScalar::Integer)
+                    .map_err(|_| serde::de::Error::custom("runtime-version out of range"))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<VersionScalar, E> {
+                let _ = value;
+                Ok(VersionScalar::Float)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawModuleEntry {
+    Inline(Box<RawModule>),
+    External(String),
+}
+
+impl RawModuleEntry {
+    fn into_module(self) -> Result<Module, BackendError> {
+        match self {
+            RawModuleEntry::External(path) => Err(BackendError::Unsupported(format!(
+                "flatpak manifest: external module file {path:?} is not supported"
+            ))),
+            RawModuleEntry::Inline(module) => module.into_module(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawModule {
+    name: Option<String>,
+    subdir: Option<String>,
+    #[serde(rename = "license-files", alias = "license_files", default)]
+    license_files: Vec<String>,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(rename = "only-arches", alias = "only_arches", default)]
+    only_arches: Vec<String>,
+    #[serde(rename = "skip-arches", alias = "skip_arches", default)]
+    skip_arches: Vec<String>,
+    #[serde(default)]
+    sources: Vec<RawSourceEntry>,
+    #[serde(default)]
+    modules: Vec<RawModuleEntry>,
+}
+
+impl RawModule {
+    fn into_module(self) -> Result<Module, BackendError> {
+        let name = match self.name {
+            Some(name)
+                if !name.trim().is_empty()
+                    && !name.chars().any(|c| c.is_whitespace() || c == '/') =>
+            {
+                name
+            }
+            _ => {
+                return Err(BackendError::InvalidRecipe(
+                    "flatpak manifest: module without a name".into(),
+                ));
+            }
+        };
+        let mut sources = Vec::with_capacity(self.sources.len());
+        for entry in self.sources {
+            let source = match entry {
+                RawSourceEntry::External(path) => {
+                    return Err(BackendError::Unsupported(format!(
+                        "flatpak manifest: external source file {path:?} is not supported"
+                    )));
+                }
+                RawSourceEntry::Inline(source) => source,
+            };
+            let kind = match source.kind {
+                Some(kind) if !kind.trim().is_empty() => kind,
+                _ => {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "flatpak manifest: module {name:?} has a source without a type"
+                    )));
+                }
+            };
+            sources.push(Source {
+                kind,
+                url: source.url,
+                mirror_urls: source.mirror_urls,
+                path: source.path,
+                paths: source.paths,
+                dest: source.dest,
+                dest_filename: source.dest_filename,
+                only_arches: source.only_arches,
+                skip_arches: source.skip_arches,
+            });
+        }
+        let modules = self
+            .modules
+            .into_iter()
+            .map(RawModuleEntry::into_module)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Module {
+            name,
+            subdir: self.subdir,
+            license_files: self.license_files,
+            disabled: self.disabled,
+            only_arches: self.only_arches,
+            skip_arches: self.skip_arches,
+            sources,
+            modules,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawSourceEntry {
+    Inline(Box<RawSource>),
+    External(String),
+}
+
+#[derive(Deserialize)]
+struct RawSource {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    url: Option<String>,
+    #[serde(rename = "mirror-urls", alias = "mirror_urls", default)]
+    mirror_urls: Vec<String>,
+    path: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    dest: Option<String>,
+    #[serde(rename = "dest-filename", alias = "dest_filename")]
+    dest_filename: Option<String>,
+    #[serde(rename = "only-arches", alias = "only_arches", default)]
+    only_arches: Vec<String>,
+    #[serde(rename = "skip-arches", alias = "skip_arches", default)]
+    skip_arches: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const YAML: &str = "\
+#!BuildVersion: 3.38.2
+---
+app-id: org.gnome.Mahjongg
+runtime: org.gnome.Platform
+sdk: org.gnome.Sdk
+runtime-version: '3.38'
+command: gnome-mahjongg
+modules:
+- name: gnome-mahjongg
+  buildsystem: meson
+  sources:
+  - type: archive
+    url: https://example.org/gnome-mahjongg-3.38.2.tar.xz
+    sha256: '928708b4c625cad4b05199ca2948f6a545bfab368a1fc576feed0a7432e454f3'
+";
+
+    fn yaml(content: &str) -> Result<Manifest, BackendError> {
+        parse_manifest(ManifestFormat::Yaml, content)
+    }
+
+    #[test]
+    fn parses_yaml_manifest_with_build_version() {
+        let manifest = yaml(YAML).unwrap();
+        assert_eq!(manifest.app_id, "org.gnome.Mahjongg");
+        assert_eq!(manifest.runtime, "org.gnome.Platform");
+        assert_eq!(manifest.runtime_version, "3.38");
+        assert_eq!(manifest.sdk, "org.gnome.Sdk");
+        assert_eq!(manifest.build_version, "3.38.2");
+        assert_eq!(manifest.branch, None);
+        assert_eq!(manifest.effective_branch(), "3.38.2");
+        assert_eq!(manifest.modules.len(), 1);
+        assert_eq!(manifest.modules[0].sources[0].kind, "archive");
+    }
+
+    #[test]
+    fn parses_json_manifest_with_build_version_comment() {
+        let manifest = parse_manifest(
+            ManifestFormat::Json,
+            "#!BuildVersion: 3.36.2\n{\n\
+             \"app-id\": \"org.gnome.Chess\",\n\
+             \"runtime\": \"org.gnome.Platform\",\n\
+             \"runtime-version\": \"3.36\",\n\
+             \"sdk\": \"org.gnome.Sdk\",\n\
+             \"modules\": [{\"name\": \"gnome-chess\", \"sources\": [\
+             {\"type\": \"archive\", \"url\": \"https://example.org/chess.tar.xz\"},\
+             {\"type\": \"patch\", \"path\": \"fix.patch\"}]}]\n}",
+        )
+        .unwrap();
+        assert_eq!(manifest.app_id, "org.gnome.Chess");
+        assert_eq!(manifest.build_version, "3.36.2");
+        assert_eq!(manifest.modules[0].sources.len(), 2);
+    }
+
+    #[test]
+    fn build_version_defaults_to_zero_and_branch_wins() {
+        let manifest = yaml(
+            "app-id: org.example.App\nruntime: org.example.Platform\n\
+             runtime-version: '1'\nsdk: org.example.Sdk\nbranch: stable\n",
+        )
+        .unwrap();
+        assert_eq!(manifest.build_version, "0");
+        assert_eq!(manifest.effective_branch(), "stable");
+    }
+
+    #[test]
+    fn id_is_an_app_id_alias_but_must_agree() {
+        let manifest = yaml(
+            "id: org.example.App\nruntime: org.example.Platform\n\
+             runtime-version: '1'\nsdk: org.example.Sdk\n",
+        )
+        .unwrap();
+        assert_eq!(manifest.app_id, "org.example.App");
+        let err = yaml(
+            "app-id: org.example.App\nid: org.example.Other\n\
+             runtime: org.example.Platform\nruntime-version: '1'\nsdk: org.example.Sdk\n",
+        )
+        .unwrap_err();
+        assert!(matches!(err, BackendError::InvalidRecipe(_)), "{err}");
+    }
+
+    #[test]
+    fn missing_required_keys_fail_loudly() {
+        for content in [
+            "runtime: org.example.Platform\nruntime-version: '1'\nsdk: org.example.Sdk\n",
+            "app-id: org.example.App\nruntime-version: '1'\nsdk: org.example.Sdk\n",
+            "app-id: org.example.App\nruntime: org.example.Platform\nsdk: org.example.Sdk\n",
+            "app-id: org.example.App\nruntime: org.example.Platform\nruntime-version: '1'\n",
+        ] {
+            let err = yaml(content).unwrap_err();
+            assert!(matches!(err, BackendError::InvalidRecipe(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn runtime_version_integer_is_exact_decimal_is_refused() {
+        let manifest = yaml(
+            "app-id: org.example.App\nruntime: org.gnome.Platform\n\
+             runtime-version: 47\nsdk: org.gnome.Sdk\n",
+        )
+        .unwrap();
+        assert_eq!(manifest.runtime_version, "47");
+        let err = yaml(
+            "app-id: org.example.App\nruntime: org.example.Platform\n\
+             runtime-version: 25.10\nsdk: org.example.Sdk\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must be quoted"), "{err}");
+    }
+
+    #[test]
+    fn invalid_build_version_fails_loudly() {
+        for content in [
+            "#!BuildVersion: 1.0-rc1\napp-id: org.example.App\n",
+            "#!BuildVersion:\napp-id: org.example.App\n",
+            "#!BuildVersion: 1..0\napp-id: org.example.App\n",
+            "#!BuildVersion: 1.0\n#!BuildVersion: 2.0\napp-id: org.example.App\n",
+        ] {
+            let err = yaml(content).unwrap_err();
+            assert!(matches!(err, BackendError::InvalidRecipe(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn keys_that_change_deps_or_output_are_unsupported() {
+        for extra in [
+            "build-runtime: true\n",
+            "build-extension: true\n",
+            "base: org.example.Base\n",
+            "sdk-extensions: [org.example.Extension]\n",
+            "add-build-extensions: {org.example.Extension: {directory: ext}}\n",
+            "var: org.example.Platform\n",
+            "extension-tag: stable\n",
+            "token-type: 1\n",
+            "id-platform: org.example.Platform\n",
+        ] {
+            let content = format!(
+                "app-id: org.example.App\nruntime: org.example.Platform\n\
+                 runtime-version: '1'\nsdk: org.example.Sdk\n{extra}"
+            );
+            let err = yaml(&content).unwrap_err();
+            assert!(
+                matches!(err, BackendError::Unsupported(_)),
+                "{extra}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_module_file_is_unsupported() {
+        let err = yaml(
+            "app-id: org.example.App\nruntime: org.example.Platform\n\
+             runtime-version: '1'\nsdk: org.example.Sdk\nmodules: [shared-modules/example.json]\n",
+        )
+        .unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
+    }
+
+    #[test]
+    fn external_source_file_is_unsupported() {
+        let err = yaml(
+            "app-id: org.example.App\nruntime: org.example.Platform\n\
+             runtime-version: '1'\nsdk: org.example.Sdk\n\
+             modules:\n- name: app\n  sources: [cargo-sources.json]\n",
+        )
+        .unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
+    }
+
+    #[test]
+    fn invalid_ids_and_branch_fail_loudly() {
+        for content in [
+            "app-id: ../evil\nruntime: org.example.Platform\nruntime-version: '1'\nsdk: org.example.Sdk\n",
+            "app-id: org.App\nruntime: org.example.Platform\nruntime-version: '1'\nsdk: org.example.Sdk\n",
+            "app-id: org.example.App\nruntime: org.Platform\nruntime-version: '1'\nsdk: org.example.Sdk\n",
+            "app-id: org.example.App\nruntime: org.example.Platform\nruntime-version: '1'\nsdk: org.Sdk\n",
+            "app-id: org.ex-ample.App\nruntime: org.example.Platform\nruntime-version: '1'\nsdk: org.example.Sdk\n",
+            "app-id: org.example.App\nruntime: org.free-desktop.Platform\nruntime-version: '1'\nsdk: org.example.Sdk\n",
+            "app-id: org.example.App\nruntime: org.example.Platform\nruntime-version: '1'\nsdk: org.ex-ample.Sdk\n",
+            "app-id: org.example.App\nruntime: 'org/example Platform'\nruntime-version: '1'\nsdk: org.example.Sdk\n",
+            "app-id: org.example.App\nruntime: org.example.Platform\nruntime-version: '1'\nsdk: org.example.Sdk\nbranch: --gpg-sign=key\n",
+            "app-id: org.example.App\nruntime: org.example.Platform\nruntime-version: '1'\nsdk: org.example.Sdk\nbranch: stable/test\n",
+            "app-id: org.example.App\nruntime: org.example.Platform\nruntime-version: '1'\nsdk: org.example.Sdk\nbranch: ''\n",
+            "app-id: org.example.App\nruntime: org.example.Platform\nruntime-version: '1'\nsdk: org.example.Sdk\nbranch: .stable\n",
+            "app-id: org.example.App\nruntime: org.example.Platform\nruntime-version: '.1'\nsdk: org.example.Sdk\n",
+            "app-id: org.example.App\nruntime: org.example.Platform\nruntime-version: '+1'\nsdk: org.example.Sdk\n",
+        ] {
+            let err = yaml(content).unwrap_err();
+            assert!(matches!(err, BackendError::InvalidRecipe(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn hyphen_in_final_id_component_is_valid() {
+        let manifest = yaml(
+            "app-id: org.example.My-App\nruntime: org.example.Platform\n\
+             runtime-version: '1'\nsdk: org.example.Sdk\n",
+        )
+        .unwrap();
+        assert_eq!(manifest.app_id, "org.example.My-App");
+    }
+
+    #[test]
+    fn format_comes_from_extension_only() {
+        assert_eq!(
+            ManifestFormat::from_path(Path::new("flatpak.yaml")).unwrap(),
+            ManifestFormat::Yaml
+        );
+        assert_eq!(
+            ManifestFormat::from_path(Path::new("flatpak.yml")).unwrap(),
+            ManifestFormat::Yaml
+        );
+        assert_eq!(
+            ManifestFormat::from_path(Path::new("flatpak.json")).unwrap(),
+            ManifestFormat::Json
+        );
+        assert!(matches!(
+            ManifestFormat::from_path(Path::new("flatpak.toml")),
+            Err(BackendError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn malformed_manifest_is_invalid_not_unsupported() {
+        let err = yaml("app-id: [unclosed\n").unwrap_err();
+        assert!(matches!(err, BackendError::InvalidRecipe(_)), "{err}");
+        let err = parse_manifest(ManifestFormat::Json, "{not json").unwrap_err();
+        assert!(matches!(err, BackendError::InvalidRecipe(_)), "{err}");
+    }
+}

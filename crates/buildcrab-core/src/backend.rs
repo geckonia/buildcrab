@@ -15,7 +15,8 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::artifacts::ArtifactSpec;
 use crate::contract::{
-    BackendInfo, BuildRequest, ClaimedEntry, DependencyRef, ErrorKind, ExecutionMode, Stage,
+    BackendInfo, BuildRequest, ClaimedEntry, DependencyRef, ErrorKind, ExecutionMode,
+    RootPreparation, Stage,
 };
 use crate::install::{InstallPlan, Step, validate_steps};
 use crate::runner::StepText;
@@ -689,18 +690,31 @@ pub fn validate_dependency_flags(
                 )));
             }
         }
+        // Contradictory combinations refuse here, at init, even
+        // when the backend declares both flags: a staged-only
+        // dependency is never installed, so it cannot also be
+        // preinstalled or run its scripts in the root.
+        for (flag, set) in [
+            ("preinstall", dependency.is_preinstall()),
+            ("runscripts", dependency.is_runscripts()),
+        ] {
+            if dependency.is_noinstall() && set {
+                return Err(BackendError::Unsupported(format!(
+                    "dependency {:?} sets both noinstall and {flag}, which cannot both be honoured",
+                    dependency.name()
+                )));
+            }
+        }
     }
     Ok(())
 }
 
-/// Refuse request fields the backend cannot honour yet, naming
-/// the field. Schema fields land before their plumbing; silently
-/// ignoring one would build something other than what was asked.
-pub fn validate_request_fields(
-    request: &BuildRequest,
-    supported: &[&str],
-) -> Result<(), BackendError> {
-    let fields = [
+/// Request fields a backend must declare support for, with
+/// whether each is set. One list drives both
+/// [`validate_request_fields`] and the engine-level refusal in
+/// [`validate_backend_init`], so the two cannot drift.
+fn request_field_set(request: &BuildRequest) -> [(&'static str, bool); 14] {
+    [
         ("variant", request.variant().is_some()),
         ("release", request.release().is_some()),
         ("changelog", request.changelog().is_some()),
@@ -715,8 +729,28 @@ pub fn validate_request_fields(
         ("memory_bytes", request.memory_bytes().is_some()),
         ("disk_bytes", request.disk_bytes().is_some()),
         ("build_user", request.build_user().is_some()),
-    ];
-    for (field, set) in fields {
+    ]
+}
+
+/// Fields no executor signature honours yet: refused by the
+/// engine even when a backend declares support for them.
+const ENGINE_REFUSED_FIELDS: &[&str] = &[
+    "memory_bytes",
+    "disk_bytes",
+    "preinstall_image",
+    "sccache_store",
+    "sccache_create_archive",
+    "build_user",
+];
+
+/// Refuse request fields the backend cannot honour yet, naming
+/// the field. Schema fields land before their plumbing; silently
+/// ignoring one would build something other than what was asked.
+pub fn validate_request_fields(
+    request: &BuildRequest,
+    supported: &[&str],
+) -> Result<(), BackendError> {
+    for (field, set) in request_field_set(request) {
         if set && !supported.contains(&field) {
             return Err(BackendError::Unsupported(format!(
                 "request field {field} is not supported by this backend"
@@ -763,6 +797,143 @@ pub fn validate_request_fields(
     Ok(())
 }
 
+/// Refuse fields no executor signature honours, naming the
+/// field. Runs before backend selection in the engine, so an
+/// unselectable request cannot mask them, and again inside
+/// [`validate_backend_init`] for adapters that validate against
+/// a selected backend.
+pub fn validate_engine_fields(request: &BuildRequest) -> Result<(), BackendError> {
+    for (field, set) in request_field_set(request) {
+        if set && ENGINE_REFUSED_FIELDS.contains(&field) {
+            return Err(BackendError::Unsupported(format!(
+                "request field {field} is not supported by the engine"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a request whose target shape no backend can plan:
+/// the architecture must be a concrete lowercase token (package
+/// architecture classes such as `any`/`all`/`noarch` are not a
+/// target a root can be prepared for) and distro/release must
+/// be canonical contract names.
+pub fn validate_request_shape(request: &BuildRequest) -> Result<(), BackendError> {
+    let arch = request.arch();
+    let valid = !arch.is_empty()
+        && arch.split(['_', '-', '.', '+']).all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        });
+    if !valid {
+        return Err(BackendError::Unsupported(
+            "invalid target architecture".into(),
+        ));
+    }
+    if matches!(arch, "any" | "all" | "noarch") {
+        return Err(BackendError::Unsupported(
+            "target architecture is not a concrete architecture".into(),
+        ));
+    }
+    crate::contract::validate_canonical_distro(request.distro().id())
+        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+    if let Some(release) = request.distro().release() {
+        crate::contract::validate_canonical_release(release)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Refuse a recipe not named as the backend's build tool
+/// requires (`PKGBUILD`, `debian/control`, `APKBUILD`): a
+/// differently named file beside it would declare one recipe
+/// and build another. A directory prefix is fine; the trailing
+/// components must match.
+pub fn validate_recipe_name(request: &BuildRequest, expected: &str) -> Result<(), BackendError> {
+    let expected_parts: Vec<_> = Path::new(expected)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    let actual: Vec<_> = request.recipe().components().collect();
+    let matches = actual.len() >= expected_parts.len()
+        && actual[actual.len() - expected_parts.len()..]
+            .iter()
+            .zip(&expected_parts)
+            .all(|(component, part)| matches!(component, Component::Normal(name) if name == part));
+    if matches {
+        Ok(())
+    } else {
+        Err(BackendError::InvalidRecipe(format!(
+            "recipe is not named {expected:?}"
+        )))
+    }
+}
+
+/// Refuse at init every request input no layer honours, naming
+/// the field, flag, capability, or setting: engine-level fields
+/// no executor signature carries, request fields and dependency
+/// flags outside the backend's declared support, contradictory
+/// dependency-flag combinations, undeclared required
+/// capabilities, unknown distro-setting keys, request shape,
+/// a fixed recipe name, and an execution mode or root
+/// preparation the backend cannot plan. This is
+/// the shared init validation: the engine runs it before the
+/// claimed-entry check, so an unclaimed target cannot mask a
+/// refused field, and caller adapters run it before touching a
+/// build root. Returns the selected execution mode.
+pub fn validate_backend_init(
+    request: &BuildRequest,
+    backend: &dyn RecipeBackend,
+) -> Result<ExecutionMode, BackendError> {
+    validate_engine_fields(request)?;
+    validate_request_shape(request)?;
+    if let Some(expected) = backend.recipe_name() {
+        validate_recipe_name(request, expected)?;
+    }
+    validate_request_fields(request, backend.supported_request_fields())?;
+    validate_dependency_flags(request, backend.supported_dependency_flags())?;
+    for capability in request.required_capabilities() {
+        if !backend.capabilities().contains(&capability.as_str()) {
+            return Err(BackendError::Unsupported(format!(
+                "backend {:?} does not declare required capability {capability:?}",
+                backend.id()
+            )));
+        }
+    }
+    for key in request.distro().settings().keys() {
+        if !backend.distro_setting_keys().contains(&key.as_str()) {
+            return Err(BackendError::Unsupported(format!(
+                "backend {:?} does not understand distro setting {key:?}",
+                backend.id()
+            )));
+        }
+    }
+    let mode = request
+        .execution_mode()
+        .unwrap_or_else(|| backend.default_mode());
+    if !backend.execution_modes().contains(&mode) {
+        return Err(BackendError::Unsupported(format!(
+            "backend {:?} does not support execution mode {}",
+            backend.id(),
+            mode.name()
+        )));
+    }
+    if mode == ExecutionMode::ProviderOwnsRoot
+        && request.root_preparation() != RootPreparation::Init
+    {
+        return Err(BackendError::Unsupported(format!(
+            "root preparation {} cannot be honoured in provider-owns-root mode",
+            request.root_preparation().name()
+        )));
+    }
+    Ok(mode)
+}
+
 /// Resolved dependencies with their staged root-relative paths, in
 /// install order. A dependency without a caller-side location
 /// cannot be installed by the engine, which never fetches.
@@ -806,6 +977,13 @@ pub trait RecipeBackend: Send + Sync {
     /// `sub/debian/control`). There is no glob semantics beyond
     /// that. Empty means explicit selection only.
     fn recipe_patterns(&self) -> &'static [&'static str];
+
+    /// Fixed recipe name the backend's build tool requires, if
+    /// any (`PKGBUILD`, `debian/control`, `APKBUILD`). Refused
+    /// at init when the request recipe is named differently.
+    fn recipe_name(&self) -> Option<&'static str> {
+        None
+    }
 
     /// Capability names this backend declares, from the info
     /// vocabulary. A request requiring an undeclared capability is

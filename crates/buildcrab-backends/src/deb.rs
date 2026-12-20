@@ -24,9 +24,8 @@ use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use deb822_lossless::{Deb822, Paragraph};
 
 use super::{
-    check_unique, read_recipe, staged_recipe_dir, validate_bare_filename,
-    validate_dependency_flag_combinations, validate_distro_settings, validate_recipe_name,
-    validate_request, workdir,
+    check_unique, read_recipe, staged_recipe_dir, validate_bare_filename, validate_distro_settings,
+    validate_recipe_name, validate_request, workdir,
 };
 
 /// The Debian backend.
@@ -181,6 +180,10 @@ impl RecipeBackend for DebBackend {
 
     fn recipe_patterns(&self) -> &'static [&'static str] {
         &["debian/control"]
+    }
+
+    fn recipe_name(&self) -> Option<&'static str> {
+        Some("debian/control")
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
@@ -363,7 +366,6 @@ impl RecipeBackend for DebBackend {
         // package; there is no scriptlet pass to defer to, so
         // `runscripts` is refused rather than claimed.
         validate_dependency_flags(request, &["preinstall", "noinstall"])?;
-        validate_dependency_flag_combinations(request)?;
         validate_distro_settings(request, &[])?;
         let declaration = self.declare(request)?;
 

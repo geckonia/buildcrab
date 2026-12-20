@@ -12,10 +12,15 @@
 //! previous `.build.log`. An unmarked root with other content
 //! (a stock-built worker root) is refused, except under
 //! `--clean`: the caller ordering the old root deleted before
-//! init adopts it, once every init validation has passed, and
+//! init adopts it, once init validation has passed, and
 //! the adopted root is then marked engine-owned. `--wipe`
-//! stays marker-only. Init refusals never create the layout,
-//! plant the marker, or delete anything in the root; they write
+//! stays marker-only. Fields, dependency flags, capabilities,
+//! distro settings, and request shape no layer honours refuse
+//! at init naming the field, before adoption: such a refusal
+//! never creates the layout, plants the marker, or deletes
+//! anything in the root. An unclaimed target is not such a
+//! refusal: it still adopts under `--clean` and produces
+//! layout and log before the engine refuses it. Init refusals write
 //! the log only, and clear previous result markers only inside a
 //! marked root. Layout writes refuse symlinked components instead
 //! of writing through them.
@@ -36,7 +41,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use buildcrab_backends::rpm::buildconfig::parse_buildconfig;
-use buildcrab_core::backend::Registry;
+use buildcrab_core::backend::{Registry, validate_backend_init};
 use buildcrab_core::contract::{
     BuildMetadata, BuildRequest, BuildUserRef, DepSet, DependencyRef, DistroConfig, Outcome,
     RetryHint, RootLayout, RootPreparation, Stage, StagingMode, Verdict,
@@ -2443,9 +2448,34 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
                 );
             }
         };
+    // Refused fields, flags, capabilities, and settings are
+    // init refusals: validate them against the selected backend
+    // before the root is adopted, laid out, or marked, so a
+    // refusal deletes nothing, --clean notwithstanding.
+    let Some(backend_impl) = registry.get(backend) else {
+        return init_failure(
+            args,
+            &context,
+            &recipe.file_name,
+            Some(recipe.build_type),
+            &format!("backend {backend:?} is not registered; refusing"),
+        );
+    };
+    if let Err(error) = validate_backend_init(&request, backend_impl) {
+        return init_failure(
+            args,
+            &context,
+            &recipe.file_name,
+            Some(recipe.build_type),
+            &error.to_string(),
+        );
+    }
     // Proceeding to the engine run: adopt an unmarked root
-    // under --clean (every init validation above has passed,
-    // so a refusal never deletes), then take the root (absent,
+    // under --clean (the init validation above has passed, so
+    // a refused field, flag, capability, setting, or shape
+    // never deletes; an unclaimed target still adopts and
+    // produces layout and log before the engine refuses it),
+    // then take the root (absent,
     // adoptable, or marked), plant or validate the marker, and
     // clear previous result markers before the outcome is known.
     if context.root_state == RootState::Unmarked {
@@ -4053,7 +4083,7 @@ mod tests {
 
     #[test]
     fn clean_init_refusal_deletes_nothing() {
-        // Adoption happens only once every init validation has
+        // Adoption happens only once init validation has
         // passed; a refusal before that deletes nothing and
         // plants no marker, --clean notwithstanding.
         let dir = tempfile::tempdir().unwrap();
@@ -4067,6 +4097,117 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "keep");
         assert!(!root.join(ENGINE_MARKER).exists());
+    }
+
+    #[test]
+    fn clean_refused_fields_delete_nothing_and_name_the_field() {
+        // Fields and capabilities no layer honours refuse at
+        // adapter init, before --clean adoption can delete the
+        // unmarked root or the layout is created.
+        let cases: Vec<(&str, Vec<&str>)> = vec![
+            ("changelog", vec!["--changelog"]),
+            ("sccache", vec!["--sccache"]),
+            ("sccache_store", vec!["--sccache-uri", "/cache.tar"]),
+            ("metadata", vec!["--incarnation", "3"]),
+            ("metadata", vec!["--hostarch", "x86_64"]),
+            ("variant", vec!["--buildflavor", "foo"]),
+            ("build_user", vec!["--uid", "1000:1000"]),
+            ("memory_bytes", vec!["--vm-memory", "512"]),
+            ("debuginfo", vec!["--debuginfo"]),
+            ("baselibs", vec!["--baselibs"]),
+        ];
+        for (field, extra) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("keep"), "keep").unwrap();
+            let recipe = write_recipe(dir.path());
+            let mut args = vec!["--clean", "--root", root.to_str().unwrap()];
+            args.extend(extra);
+            args.push(recipe.to_str().unwrap());
+            assert_eq!(run_args(&args, dir.path()), 1, "{field}");
+            assert_eq!(
+                fs::read_to_string(root.join("keep")).unwrap(),
+                "keep",
+                "{field}: --clean deleted the root before refusing"
+            );
+            assert!(!root.join(ENGINE_MARKER).exists(), "{field}");
+            let log = fs::read_to_string(root.join(".build.log")).unwrap();
+            assert!(
+                log.contains(field),
+                "{field}: log does not name the field: {log}"
+            );
+            assert!(
+                !log.contains("does not claim"),
+                "{field}: refusal masked by unclaimed-target diagnostic: {log}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_preinstall_inputs_delete_nothing_and_name_the_field() {
+        // A rpmlist preinstall image and a buildconfig
+        // Preinstall: setting are refused at adapter init the
+        // same way.
+        for (field, setup) in [
+            ("preinstall_image", "rpmlist"),
+            ("preinstall", "dist"),
+            ("noinstall and preinstall", "combo"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("keep"), "keep").unwrap();
+            let recipe = write_recipe(dir.path());
+            let extra = if setup == "combo" {
+                // preinstall:+noinstall: on one name: rpm declares
+                // both flags, so only the combination refusal at
+                // init stands between --clean and the root.
+                let pkg = dir.path().join("gcc.rpm");
+                fs::write(&pkg, "rpm").unwrap();
+                let rpmlist = dir.path().join("rpmlist");
+                fs::write(
+                    &rpmlist,
+                    format!("preinstall: gcc\nnoinstall: gcc\ngcc {}\n", pkg.display()),
+                )
+                .unwrap();
+                vec!["--rpmlist".to_owned(), rpmlist.to_str().unwrap().to_owned()]
+            } else if setup == "rpmlist" {
+                let image = dir.path().join("image.tar");
+                fs::write(&image, "image").unwrap();
+                let rpmlist = dir.path().join("rpmlist");
+                fs::write(&rpmlist, format!("preinstallimage: {}\n", image.display())).unwrap();
+                vec!["--rpmlist".to_owned(), rpmlist.to_str().unwrap().to_owned()]
+            } else {
+                let dist = dir.path().join("example.conf");
+                fs::write(&dist, "Preinstall: gcc\n").unwrap();
+                vec!["--dist".to_owned(), dist.to_str().unwrap().to_owned()]
+            };
+            let mut args = vec![
+                "--clean".to_owned(),
+                "--root".to_owned(),
+                root.to_str().unwrap().to_owned(),
+            ];
+            args.extend(extra);
+            args.push(recipe.to_str().unwrap().to_owned());
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(run_args(&args, dir.path()), 1, "{field}");
+            assert_eq!(
+                fs::read_to_string(root.join("keep")).unwrap(),
+                "keep",
+                "{field}: --clean deleted the root before refusing"
+            );
+            assert!(!root.join(ENGINE_MARKER).exists(), "{field}");
+            let log = fs::read_to_string(root.join(".build.log")).unwrap();
+            assert!(
+                log.contains(field),
+                "{field}: log does not name the field: {log}"
+            );
+            assert!(
+                !log.contains("does not claim"),
+                "{field}: refusal masked by unclaimed-target diagnostic: {log}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -4651,37 +4792,18 @@ mod tests {
         );
     }
 
-    // Layout rendering creates the .build.packages symlink;
-    // Windows symlink creation needs a privilege CI lacks.
-    #[cfg(unix)]
     #[test]
     fn buildenv_omits_unset_incarnation() {
+        // Rendering only: an incarnation request refuses at init
+        // as unhonoured metadata, so no run renders it.
         let dir = tempfile::tempdir().unwrap();
-        let recipe = write_recipe(dir.path());
-        let root = dir.path().join("root");
-        assert_eq!(
-            run_args(
-                &["--root", root.to_str().unwrap(), recipe.to_str().unwrap()],
-                dir.path()
-            ),
-            1
-        );
-        let buildenv = fs::read_to_string(root.join(".buildenv")).unwrap();
+        let mut args = ObsArgs::default();
+        write_buildenv(&args, dir.path()).unwrap();
+        let buildenv = fs::read_to_string(dir.path().join(".buildenv")).unwrap();
         assert!(!buildenv.contains("BUILD_INCARNATION"), "{buildenv}");
-        assert_eq!(
-            run_args(
-                &[
-                    "--root",
-                    root.to_str().unwrap(),
-                    "--incarnation",
-                    "0",
-                    recipe.to_str().unwrap(),
-                ],
-                dir.path()
-            ),
-            1
-        );
-        let buildenv = fs::read_to_string(root.join(".buildenv")).unwrap();
+        args.incarnation = Some(0);
+        write_buildenv(&args, dir.path()).unwrap();
+        let buildenv = fs::read_to_string(dir.path().join(".buildenv")).unwrap();
         assert!(buildenv.contains("BUILD_INCARNATION=0"), "{buildenv}");
     }
 

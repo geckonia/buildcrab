@@ -30,7 +30,7 @@ use buildcrab_core::contract::{BuildRequest, ErrorKind, ExecutionMode, Stage as 
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::metrics::Metrics;
 
-use super::{validate_declared_source_url, validate_dependency_flag_combinations};
+use super::validate_declared_source_url;
 
 pub use artifacts::{
     ArtifactKind, ArtifactReport, ExpectedArtifact, FoundArtifact, RpmFileName, discover_artifacts,
@@ -282,7 +282,6 @@ impl RpmBackend {
         // `installonly` has no differentiated install step;
         // it is refused rather than claimed.
         validate_dependency_flags(request, &["preinstall", "runscripts", "noinstall"])?;
-        validate_dependency_flag_combinations(request)?;
 
         // Effective config: backend config, topdir from the
         // request layout, distro macros, caller defines/features.

@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
-    PlanContext, RecipeBackend, StagingEntry, StagingSource, recipe_inside_sources,
+    PlanContext, RecipeBackend, StagingEntry, StagingSource, inside_sources, recipe_inside_sources,
     staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
@@ -39,10 +39,6 @@ impl ArchBackend {
     pub fn new() -> Self {
         Self
     }
-}
-
-fn srcinfo_path(request: &BuildRequest) -> PathBuf {
-    recipe_path(request).with_file_name(".SRCINFO")
 }
 
 /// The target architecture in alpm terms, judged the same way
@@ -79,7 +75,15 @@ impl RecipeBackend for ArchBackend {
                 "PKGBUILD does not exist".into(),
             ));
         }
-        let path = srcinfo_path(request);
+        // `.SRCINFO` is read beside the recipe, so it goes
+        // through the same physical containment: a symlinked
+        // `.SRCINFO` pointing outside the source tree refuses
+        // instead of declaring from outside content.
+        let path = inside_sources(
+            request,
+            &request.recipe().with_file_name(".SRCINFO"),
+            ".SRCINFO",
+        )?;
         if !path.exists() {
             return Err(BackendError::Unsupported(
                 "PKGBUILD without .SRCINFO: declaration needs the static metadata form; \
@@ -571,6 +575,35 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("runscripts"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_srcinfo_escaping_sources_refuses() {
+        let (dir, request) = fixture(false);
+        let outside = std::env::temp_dir().join(format!(
+            "buildcrab-arch-outside-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join(".SRCINFO"), SRCINFO).unwrap();
+        std::os::unix::fs::symlink(outside.join(".SRCINFO"), dir.join(".SRCINFO")).unwrap();
+        let error = ArchBackend::new().declare(&request).unwrap_err();
+        assert!(
+            error.to_string().contains(".SRCINFO resolves outside"),
+            "{error}"
+        );
+        // A symlink staying inside the source tree is contained
+        // and declares from the in-tree file.
+        std::fs::remove_file(dir.join(".SRCINFO")).unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/real.srcinfo"), SRCINFO).unwrap();
+        std::os::unix::fs::symlink(dir.join("sub/real.srcinfo"), dir.join(".SRCINFO")).unwrap();
+        assert!(ArchBackend::new().declare(&request).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(outside);
     }
 
     #[test]

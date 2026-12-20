@@ -24,11 +24,13 @@ use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, FailureClassification, Input,
     InputSource, Output, PlanContext, RecipeBackend, StagingEntry, StagingSource,
-    staged_dependencies, validate_dependency_flags, validate_request_fields,
+    recipe_inside_sources, staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ErrorKind, ExecutionMode, Stage as ContractStage};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::metrics::Metrics;
+
+use super::{validate_declared_source_url, validate_dependency_flag_combinations};
 
 pub use artifacts::{
     ArtifactKind, ArtifactReport, ExpectedArtifact, FoundArtifact, RpmFileName, discover_artifacts,
@@ -201,16 +203,11 @@ impl RpmBackend {
     ) -> Result<Declaration, BackendError> {
         validate_declaration(request, summary)?;
         if !summary.build_conflicts.is_empty() {
-            let names: Vec<&str> = summary
-                .build_conflicts
-                .iter()
-                .map(|dep| dep.name.as_str())
-                .collect();
-            return Err(BackendError::Unsupported(format!(
-                "BuildConflicts {} cannot be honoured by root preparation; refusing \
-                 to drop the conflict",
-                names.join(", ")
-            )));
+            return Err(BackendError::Unsupported(
+                "BuildConflicts cannot be honoured by root preparation; refusing \
+                 to drop the conflict"
+                    .into(),
+            ));
         }
         if summary.dynamic_build_requires {
             return Err(BackendError::Unsupported(
@@ -247,12 +244,14 @@ impl RpmBackend {
             outputs.extend(summary.package_names().map(|name| Output {
                 name: name.to_owned(),
                 kind: "rpm".into(),
+                name_is_placeholder: false,
             }));
         }
         if self.config.effective_stage().produces_source() {
             outputs.push(Output {
                 name: summary.name.clone(),
                 kind: "srpm".into(),
+                name_is_placeholder: false,
             });
         }
         Ok(Declaration {
@@ -280,34 +279,53 @@ impl RpmBackend {
                 "release",
             ],
         )?;
-        validate_dependency_flags(
-            request,
-            &["preinstall", "runscripts", "noinstall", "installonly"],
-        )?;
+        // `installonly` has no differentiated install step;
+        // it is refused rather than claimed.
+        validate_dependency_flags(request, &["preinstall", "runscripts", "noinstall"])?;
+        validate_dependency_flag_combinations(request)?;
 
         // Effective config: backend config, topdir from the
         // request layout, distro macros, caller defines/features.
         let mut config = self.config.clone();
         config.set_topdir(topdir_from_layout(request)?)?;
+        // Only `macros` and `release` are applied; every other
+        // setting is refused naming the key, never dropped
+        // unverified. Solver-side buildconfig directives belong
+        // in the resolved dependency set the caller sends.
+        let mut distro_release: Option<&str> = None;
         for (key, values) in request.distro().settings() {
             match key.as_str() {
                 "macros" => {
+                    if values.is_empty() || values.iter().any(|value| value.trim().is_empty()) {
+                        return Err(BackendError::Unsupported(
+                            "distro setting \"macros\" carries no macro definitions".into(),
+                        ));
+                    }
                     for value in values {
                         let macros = MacroSet::parse_rpmmacros(value)?;
                         config.macros_mut().merge(&macros);
                     }
                 }
                 "release" => {
-                    if let (Some(setting), Some(release)) = (values.first(), request.release())
+                    let [setting] = values.as_slice() else {
+                        return Err(BackendError::Unsupported(
+                            "distro setting \"release\" must carry exactly one value".into(),
+                        ));
+                    };
+                    if let Some(release) = request.release()
                         && setting != release
                     {
-                        return Err(BackendError::Unsupported(format!(
-                            "distro release setting {setting:?} conflicts with \
-                                 request release {release:?}"
-                        )));
+                        return Err(BackendError::Unsupported(
+                            "distro release setting conflicts with the request release".into(),
+                        ));
                     }
+                    distro_release = Some(setting);
                 }
-                _ => {}
+                _ => {
+                    return Err(BackendError::Unsupported(format!(
+                        "distro setting {key:?} is not supported by this backend"
+                    )));
+                }
             }
         }
         for define in request.defines() {
@@ -317,7 +335,7 @@ impl RpmBackend {
             };
             config.macros_mut().define(name, value)?;
         }
-        if let Some(release) = request.release() {
+        if let Some(release) = request.release().or(distro_release) {
             config.macros_mut().define("release", release)?;
         }
         for feature in request.with_features() {
@@ -334,14 +352,9 @@ impl RpmBackend {
         }
 
         build::validate_recipe_path(request.recipe())?;
-        let path: PathBuf = if request.recipe().is_absolute() {
-            request.recipe().to_owned()
-        } else {
-            request.sources().join(request.recipe())
-        };
-        let source = std::fs::read_to_string(&path).map_err(|error| {
-            BackendError::InvalidRecipe(format!("cannot read recipe {}: {error}", path.display()))
-        })?;
+        let path = recipe_inside_sources(request)?;
+        let source = std::fs::read_to_string(&path)
+            .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
         let summary = parse_spec(&source)?;
         let declaration = self.declaration(request, &summary)?;
 
@@ -361,10 +374,19 @@ impl RpmBackend {
                 recipe_destination = Some(destination.clone());
             }
             let source = match &entry.origin {
+                // A relative origin is already source-tree-relative.
+                // An absolute origin must name a file inside the
+                // source tree and is reduced to that form; one
+                // outside is refused, never staged as given.
+                InputSource::File(path) if !path.is_absolute() => StagingSource::File(path.clone()),
                 InputSource::File(path) => StagingSource::File(
                     path.strip_prefix(request.sources())
                         .map(Path::to_owned)
-                        .unwrap_or_else(|_| path.clone()),
+                        .map_err(|_| {
+                            BackendError::Unsupported(
+                                "staging source file is outside the source tree".into(),
+                            )
+                        })?,
                 ),
                 InputSource::Url(url) => StagingSource::Materialized(url.clone()),
                 InputSource::Generated => {
@@ -405,7 +427,7 @@ impl RpmBackend {
                     }
                 })
                 .map(|(_, _, path)| buildcrab_core::backend::posix_path(path))
-                .collect();
+                .collect::<Result<_, _>>()?;
             if files.is_empty() {
                 continue;
             }
@@ -434,56 +456,28 @@ impl RpmBackend {
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
         let build_step = Step::build("rpmbuild", rpmbuild_command(&config, &staged_request)?);
 
-        // Artifacts: exact expected paths when literal, glob
-        // fallback when version/release carry macros.
+        // Artifacts: exact expected paths only. A summary whose
+        // expected names cannot be derived fails closed; no
+        // glob fallback collects whatever packages are present.
         let mut specs = Vec::new();
-        match expected_artifacts(&config, request, &summary) {
-            Ok(expected) => {
-                for artifact in expected {
-                    let kind = match artifact.kind {
-                        ArtifactKind::Binary => "rpm",
-                        ArtifactKind::Source => "srpm",
-                        ArtifactKind::DebugInfo => "debuginfo",
-                        ArtifactKind::DebugSource => "debugsource",
-                    };
-                    specs.push(
-                        ArtifactSpec::new(
-                            kind,
-                            format!(
-                                "{}/{}",
-                                buildcrab_core::backend::posix_path(&artifact.directory),
-                                artifact.file_name
-                            ),
-                        )
-                        .map_err(|error| BackendError::Unsupported(error.to_string()))?,
-                    );
-                }
-            }
-            Err(BackendError::Unsupported(_)) => {
-                let layout = TopdirLayout::from_config(&config);
-                for (kind, pattern) in [
-                    (
-                        "rpm",
-                        format!(
-                            "{}/**/*.rpm",
-                            buildcrab_core::backend::posix_path(&layout.rpms)
-                        ),
+        for artifact in expected_artifacts(&config, request, &summary)? {
+            let kind = match artifact.kind {
+                ArtifactKind::Binary => "rpm",
+                ArtifactKind::Source => "srpm",
+                ArtifactKind::DebugInfo => "debuginfo",
+                ArtifactKind::DebugSource => "debugsource",
+            };
+            specs.push(
+                ArtifactSpec::new(
+                    kind,
+                    format!(
+                        "{}/{}",
+                        buildcrab_core::backend::posix_path(&artifact.directory)?,
+                        artifact.file_name
                     ),
-                    (
-                        "srpm",
-                        format!(
-                            "{}/*.rpm",
-                            buildcrab_core::backend::posix_path(&layout.srpms)
-                        ),
-                    ),
-                ] {
-                    specs.push(
-                        ArtifactSpec::new(kind, pattern)
-                            .map_err(|error| BackendError::Unsupported(error.to_string()))?,
-                    );
-                }
-            }
-            Err(error) => return Err(error),
+                )
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+            );
         }
 
         let directories = TopdirLayout::from_config(&config).directories();
@@ -499,14 +493,9 @@ impl RpmBackend {
 
     fn declare_inner(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         build::validate_recipe_path(request.recipe())?;
-        let path: PathBuf = if request.recipe().is_absolute() {
-            request.recipe().to_owned()
-        } else {
-            request.sources().join(request.recipe())
-        };
-        let source = std::fs::read_to_string(&path).map_err(|error| {
-            BackendError::InvalidRecipe(format!("cannot read recipe {}: {error}", path.display()))
-        })?;
+        let path = recipe_inside_sources(request)?;
+        let source = std::fs::read_to_string(&path)
+            .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
         let summary = parse_spec(&source)?;
         self.declaration(request, &summary)
     }
@@ -532,6 +521,7 @@ pub(crate) fn validate_declaration(
     summary: &SpecSummary,
 ) -> Result<(), BackendError> {
     build::validate_recipe_path(request.recipe())?;
+    recipe_inside_sources(request)?;
     build::validate_token("target architecture", request.arch())?;
     build::validate_token("target distro", request.distro().id())?;
     if !summary.warnings.is_empty() {
@@ -562,9 +552,7 @@ pub(crate) fn validate_declaration(
     let mut names: Vec<&str> = Vec::new();
     for name in summary.package_names() {
         if names.contains(&name) {
-            return Err(BackendError::InvalidRecipe(format!(
-                "duplicate package name: {name:?}"
-            )));
+            return Err(BackendError::InvalidRecipe("duplicate package name".into()));
         }
         names.push(name);
     }
@@ -587,41 +575,35 @@ fn check_arch_restrictions(
     summary: &SpecSummary,
 ) -> Result<(), BackendError> {
     let arch = request.arch();
-    let unverifiable = |tag: &str, values: &[String]| {
+    let unverifiable = |tag: &str| {
         BackendError::Unsupported(format!(
-            "{tag} {} carries macros; the restriction cannot be verified without expansion",
-            values.join(", ")
+            "{tag} carries macros; the restriction cannot be verified without expansion"
         ))
     };
     if !summary.exclusive_arch.is_empty()
         && !summary.exclusive_arch.iter().any(|value| value == arch)
     {
         if summary.exclusive_arch.iter().any(|v| v.contains('%')) {
-            return Err(unverifiable("ExclusiveArch", &summary.exclusive_arch));
+            return Err(unverifiable("ExclusiveArch"));
         }
-        return Err(BackendError::Unsupported(format!(
-            "target architecture {arch:?} is not in ExclusiveArch: {}",
-            summary.exclusive_arch.join(", ")
-        )));
+        return Err(BackendError::Unsupported(
+            "target architecture is not in ExclusiveArch".into(),
+        ));
     }
     if summary.exclude_arch.iter().any(|value| value == arch) {
-        return Err(BackendError::Unsupported(format!(
-            "target architecture {arch:?} is in ExcludeArch"
-        )));
+        return Err(BackendError::Unsupported(
+            "target architecture is in ExcludeArch".into(),
+        ));
     }
     if summary.exclude_arch.iter().any(|v| v.contains('%')) {
-        return Err(unverifiable("ExcludeArch", &summary.exclude_arch));
+        return Err(unverifiable("ExcludeArch"));
     }
     check_build_arch(arch, "BuildArch", &summary.build_arch)?;
     // Subpackage BuildArch values are restrictions on the same
     // target, validated in the same set: a subpackage the target
     // cannot build fails declaration, not artifact prediction.
     for package in &summary.packages {
-        check_build_arch(
-            arch,
-            &format!("%package {} BuildArch", package.name),
-            &package.build_arch,
-        )?;
+        check_build_arch(arch, "%package BuildArch", &package.build_arch)?;
     }
     Ok(())
 }
@@ -634,13 +616,11 @@ fn check_build_arch(arch: &str, tag: &str, values: &[String]) -> Result<(), Back
     {
         if values.iter().any(|v| v.contains('%')) {
             return Err(BackendError::Unsupported(format!(
-                "{tag} {} carries macros; the restriction cannot be verified without expansion",
-                values.join(", ")
+                "{tag} carries macros; the restriction cannot be verified without expansion"
             )));
         }
         return Err(BackendError::Unsupported(format!(
-            "target architecture {arch:?} does not match {tag}: {}",
-            values.join(", ")
+            "target architecture does not match {tag}"
         )));
     }
     Ok(())
@@ -648,38 +628,25 @@ fn check_build_arch(arch: &str, tag: &str, values: &[String]) -> Result<(), Back
 
 /// Classify one declared input value: an `http`/`https`/`ftp`
 /// URL the engine materializes host-side, or a file confined to
-/// the source tree. Anything else fails closed. A URL is
-/// validated with a URL parser and declared verbatim: macros in
-/// the path stay preserved for expansion, while a macro where
-/// the parser needs a literal scheme, host, or port prevents
-/// validation and fails closed.
+/// the source tree. Anything else fails closed. A macro URL
+/// cannot be materialized as declared (the contract URL form
+/// rejects `%{`), so it is refused naming the construct; the
+/// value is never named in an error, as it may carry
+/// credentials.
 pub(crate) fn input_source(sources: &Path, value: &str) -> Result<InputSource, BackendError> {
-    let unsupported = |what: &str| BackendError::Unsupported(format!("{what}: {value:?}"));
+    let unsupported = |what: &str| BackendError::Unsupported(what.to_owned());
     if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(unsupported("invalid source input"));
     }
     if value.contains("://") {
-        if value.contains('\\') {
-            return Err(unsupported("source URL contains a backslash"));
+        if value.contains("%{") || value.contains("%(") {
+            return Err(unsupported(
+                "macro URL source input is not supported; the declared URL must be literal",
+            ));
         }
-        let parsed = url::Url::parse(value)
-            .map_err(|_| unsupported("source URL does not parse or carries macros where a literal scheme, host, or port is required"))?;
-        if !matches!(parsed.scheme(), "http" | "https" | "ftp") {
-            return Err(unsupported("unsupported source URL scheme"));
-        }
-        if parsed.host_str().is_none_or(str::is_empty) {
-            return Err(unsupported("source URL has no host"));
-        }
-        // Any userinfo, even empty, is credentials the declaration
-        // does not carry; the parser does not surface empty
-        // userinfo, so the raw authority segment is checked.
-        let authority = value
-            .split_once("://")
-            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default())
-            .unwrap_or_default();
-        if authority.contains('@') {
-            return Err(unsupported("source URL carries credentials"));
-        }
+        validate_declared_source_url("source", value, &["http", "https", "ftp"])?;
+        let parsed =
+            url::Url::parse(value).map_err(|_| unsupported("source URL does not parse"))?;
         let file_name = parsed
             .path_segments()
             .and_then(|mut segments| segments.next_back())
@@ -687,8 +654,6 @@ pub(crate) fn input_source(sources: &Path, value: &str) -> Result<InputSource, B
         if file_name.is_empty() || file_name == "." || file_name == ".." {
             return Err(unsupported("source URL names no file"));
         }
-        // The declared value stays verbatim (macros preserved);
-        // only its shape was validated.
         return Ok(InputSource::Url(value.to_owned()));
     }
     // A macro in any directory component could expand to a scheme,
@@ -718,7 +683,15 @@ pub(crate) fn input_source(sources: &Path, value: &str) -> Result<InputSource, B
     if !confined {
         return Err(unsupported("source input path escapes the source tree"));
     }
-    Ok(InputSource::File(sources.join(path)))
+    // A `./` spelling names the same confined file; the declared
+    // form is component-clean.
+    let mut cleaned = PathBuf::new();
+    for component in path.components() {
+        if let Component::Normal(part) = component {
+            cleaned.push(part);
+        }
+    }
+    Ok(InputSource::File(sources.join(cleaned)))
 }
 
 /// The rpm `_topdir` implied by the contract layout: `SOURCES`,
@@ -736,14 +709,11 @@ fn topdir_from_layout(request: &BuildRequest) -> Result<PathBuf, BackendError> {
         && layout.rpms() == parent.join("RPMS")
         && layout.srpms() == parent.join("SRPMS");
     if !shaped {
-        return Err(BackendError::Unsupported(format!(
-            "root layout sources={} build={} rpms={} srpms={} is not an rpm topdir shape \
-             (SOURCES/BUILD/RPMS/SRPMS siblings)",
-            layout.sources().display(),
-            layout.build().display(),
-            layout.rpms().display(),
-            layout.srpms().display()
-        )));
+        return Err(BackendError::Unsupported(
+            "root layout is not an rpm topdir shape \
+             (SOURCES/BUILD/RPMS/SRPMS siblings)"
+                .into(),
+        ));
     }
     Ok(if parent.as_os_str().is_empty() {
         PathBuf::from(".")
@@ -779,35 +749,26 @@ impl RecipeBackend for RpmBackend {
         &[ExecutionMode::EngineRoot]
     }
 
-    fn distro_setting_keys(&self) -> &'static [&'static str] {
-        // Buildconfig directive names, lowercased. Solver-side
-        // directives are caller data already reflected in the
-        // resolved dependency set; `macros` and `release` are
-        // applied by the plan.
+    fn supported_request_fields(&self) -> &'static [&'static str] {
         &[
-            "substitute",
-            "prefer",
-            "conflict",
-            "support",
-            "ignore",
-            "vminstall",
-            "preinstall",
-            "runscripts",
-            "expandflags",
-            "keep",
+            "defines",
+            "with_features",
+            "without_features",
+            "checks",
             "release",
-            "patterntype",
-            "requiredforbuild",
-            "fileprovides",
-            "exportfilter",
-            "publishflags",
-            "order",
-            "binarytype",
-            "constraint",
-            "type",
-            "buildflags",
-            "macros",
         ]
+    }
+
+    fn supported_dependency_flags(&self) -> &'static [&'static str] {
+        &["preinstall", "runscripts", "noinstall"]
+    }
+
+    fn distro_setting_keys(&self) -> &'static [&'static str] {
+        // Only the settings the plan applies. Solver-side
+        // buildconfig directives are caller data already
+        // reflected in the resolved dependency set; carrying
+        // them as settings is refused, not dropped unverified.
+        &["macros", "release"]
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
@@ -957,8 +918,11 @@ mod tests {
             );
         }
         let summary =
-            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nExclusiveArch: aarch64\n").unwrap();
-        assert!(RpmBackend::new().declaration(&request(), &summary).is_err());
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nExclusiveArch: s3cr3tvalue\n").unwrap();
+        let error = RpmBackend::new()
+            .declaration(&request(), &summary)
+            .unwrap_err();
+        assert!(!error.to_string().contains("s3cr3tvalue"), "{error}");
     }
 
     #[test]
@@ -1008,7 +972,7 @@ mod tests {
         let mut summary = base;
         summary.packages = vec![
             SpecPackage {
-                name: "demo-devel".into(),
+                name: "s3cr3tvalue-devel".into(),
                 build_arch: vec![],
             },
             SpecPackage {
@@ -1016,11 +980,14 @@ mod tests {
                 build_arch: vec![],
             },
             SpecPackage {
-                name: "demo-devel".into(),
+                name: "s3cr3tvalue-devel".into(),
                 build_arch: vec![],
             },
         ];
-        assert!(RpmBackend::new().declaration(&request(), &summary).is_err());
+        let error = RpmBackend::new()
+            .declaration(&request(), &summary)
+            .unwrap_err();
+        assert!(!error.to_string().contains("s3cr3tvalue"), "{error}");
     }
 
     #[test]
@@ -1054,15 +1021,123 @@ mod tests {
     }
 
     #[test]
-    fn macro_path_url_is_declared_verbatim() {
+    fn macro_url_refused_at_declaration() {
         let summary = parse_spec(
             "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{name}-%{version}.tar.gz\n",
         )
         .unwrap();
-        let declaration = RpmBackend::new().declaration(&request(), &summary).unwrap();
-        assert_eq!(
-            declaration.inputs[1].source,
-            InputSource::Url("https://example.invalid/%{name}-%{version}.tar.gz".into())
+        let error = RpmBackend::new()
+            .declaration(&request(), &summary)
+            .unwrap_err();
+        assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
+        assert!(error.to_string().contains("macro URL"), "{error}");
+        // A credential URL is refused without echoing it.
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://user:secret@example.invalid/demo.tar.gz\n",
+        )
+        .unwrap();
+        let error = RpmBackend::new()
+            .declaration(&request(), &summary)
+            .unwrap_err();
+        assert!(!error.to_string().contains("secret"), "{error}");
+    }
+
+    fn plan_fixture(spec: &str) -> (PathBuf, BuildRequest) {
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-rpm-plan-fixture-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("demo.spec"), spec).unwrap();
+        let request = request().with_sources(dir.clone()).unwrap();
+        (dir, request)
+    }
+
+    #[test]
+    fn macro_version_plan_fails_closed_without_glob_fallback() {
+        let (dir, request) =
+            plan_fixture("Name: demo\nVersion: %{ver}\nRelease: 1\nSource0: demo.tar.gz\n");
+        let error = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn distro_settings_applied_or_refused() {
+        use buildcrab_core::contract::DistroConfig;
+        let (dir, request) =
+            plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let backend = RpmBackend::new();
+        let plan = |request: &BuildRequest| {
+            backend.plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+        };
+        // Unknown and solver-side keys are refused naming the key.
+        for key in ["prefer", "substitute", "nonsense"] {
+            let bad = request.clone().with_distro(
+                DistroConfig::new("example")
+                    .unwrap()
+                    .with_setting(key, vec!["gcc".into()])
+                    .unwrap(),
+            );
+            let error = plan(&bad).unwrap_err();
+            assert!(error.to_string().contains(key), "{key}: {error}");
+        }
+        // A release setting with extra values is refused; a
+        // single value is applied as the release macro when the
+        // request carries no release.
+        let bad = request.clone().with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting("release", vec!["2".into(), "3".into()])
+                .unwrap(),
         );
+        assert!(plan(&bad).is_err());
+        let good = request.clone().with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting("release", vec!["2".into()])
+                .unwrap(),
+        );
+        let built = plan(&good).unwrap();
+        assert!(
+            built.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg.contains("release 2")),
+            "{:?}",
+            built.build_steps()[0].command.args()
+        );
+        // Empty macros are refused, not dropped.
+        let bad = request.with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting("macros", vec![])
+                .unwrap(),
+        );
+        assert!(plan(&bad).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn installonly_dependency_refused() {
+        use buildcrab_core::contract::DependencyRef;
+        let (dir, request) =
+            plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let dependency = DependencyRef::new("gcc")
+            .unwrap()
+            .with_installonly(true)
+            .with_location("gcc.rpm")
+            .unwrap();
+        let request = request.with_dependencies([dependency].into_iter().collect());
+        let error = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("installonly"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

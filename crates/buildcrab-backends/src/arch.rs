@@ -19,15 +19,16 @@ use std::collections::BTreeMap;
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
-    PlanContext, RecipeBackend, StagingEntry, StagingSource, staged_dependencies,
-    validate_dependency_flags, validate_request_fields,
+    PlanContext, RecipeBackend, StagingEntry, StagingSource, recipe_inside_sources,
+    staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 
 use super::{
-    check_unique, recipe_path, staged_recipe_dir, validate_bare_filename, validate_recipe_name,
-    validate_request, workdir,
+    check_unique, recipe_path, staged_recipe_dir, validate_bare_filename,
+    validate_declared_source_url, validate_dependency_flag_combinations, validate_distro_settings,
+    validate_recipe_name, validate_request, workdir,
 };
 
 /// The Arch backend.
@@ -48,9 +49,8 @@ fn srcinfo_path(request: &BuildRequest) -> PathBuf {
 /// for declaration and for the build command.
 fn parse_arch(request: &BuildRequest) -> Result<SystemArchitecture, BackendError> {
     validate_request(request)?;
-    SystemArchitecture::from_str(request.arch()).map_err(|_| {
-        BackendError::Unsupported(format!("invalid Arch architecture {:?}", request.arch()))
-    })
+    SystemArchitecture::from_str(request.arch())
+        .map_err(|_| BackendError::Unsupported("invalid Arch architecture".into()))
 }
 
 impl RecipeBackend for ArchBackend {
@@ -62,9 +62,18 @@ impl RecipeBackend for ArchBackend {
         &["PKGBUILD"]
     }
 
+    fn supported_request_fields(&self) -> &'static [&'static str] {
+        &["checks"]
+    }
+
+    fn supported_dependency_flags(&self) -> &'static [&'static str] {
+        &["preinstall", "noinstall"]
+    }
+
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         let arch = parse_arch(request)?;
         validate_recipe_name(request, "PKGBUILD")?;
+        recipe_inside_sources(request)?;
         if !recipe_path(request).exists() {
             return Err(BackendError::InvalidRecipe(
                 "PKGBUILD does not exist".into(),
@@ -79,7 +88,7 @@ impl RecipeBackend for ArchBackend {
             ));
         }
         let source_info = SourceInfoV1::from_file(&path)
-            .map_err(|error| BackendError::InvalidRecipe(format!(".SRCINFO: {error}")))?;
+            .map_err(|_| BackendError::InvalidRecipe(".SRCINFO does not parse".into()))?;
         // Split-package names are unique across all pkgname
         // sections, not only the ones building for this arch.
         let mut package_names = HashSet::new();
@@ -92,10 +101,9 @@ impl RecipeBackend for ArchBackend {
         }
         let packages: Vec<_> = source_info.packages_for_architecture(arch).collect();
         if packages.is_empty() {
-            return Err(BackendError::Unsupported(format!(
-                "no package in .SRCINFO builds for {}",
-                request.arch()
-            )));
+            return Err(BackendError::Unsupported(
+                "no package in .SRCINFO builds for the target architecture".into(),
+            ));
         }
         let mut dependencies = Vec::new();
         for package in &packages {
@@ -169,9 +177,9 @@ impl RecipeBackend for ArchBackend {
                         if location_name == ".SRCINFO"
                             || recipe_name.as_deref() == Some(location_name)
                         {
-                            return Err(BackendError::InvalidRecipe(format!(
-                                ".SRCINFO source location {location_name:?} collides with the recipe files"
-                            )));
+                            return Err(BackendError::InvalidRecipe(
+                                ".SRCINFO source location collides with the recipe files".into(),
+                            ));
                         }
                         let name = filename.clone().unwrap_or_else(|| location.clone());
                         // Local sources sit beside the PKGBUILD,
@@ -184,18 +192,24 @@ impl RecipeBackend for ArchBackend {
                         source_url,
                     } => {
                         if source_url.vcs_info.is_some() {
-                            return Err(BackendError::Unsupported(format!(
-                                "VCS source {source_url} is not declared"
-                            )));
+                            return Err(BackendError::Unsupported(
+                                "VCS source is not declared".into(),
+                            ));
                         }
                         let url = source_url.url.as_str();
-                        if !(url.starts_with("https://") || url.starts_with("http://")) {
-                            return Err(BackendError::Unsupported(format!(
-                                "source URL scheme is not http/https: {url}"
-                            )));
-                        }
+                        validate_declared_source_url(".SRCINFO source", url, &["http", "https"])?;
                         let name = filename.clone().unwrap_or_else(|| {
-                            PathBuf::from(url.rsplit('/').next().unwrap_or_default())
+                            PathBuf::from(
+                                url::Url::parse(url)
+                                    .ok()
+                                    .and_then(|parsed| {
+                                        parsed
+                                            .path_segments()
+                                            .and_then(|mut segments| segments.next_back())
+                                            .map(str::to_owned)
+                                    })
+                                    .unwrap_or_default(),
+                            )
                         });
                         (name, InputSource::Url(url.to_owned()))
                     }
@@ -207,9 +221,9 @@ impl RecipeBackend for ArchBackend {
                 };
                 validate_bare_filename(".SRCINFO source name", name)?;
                 if name == ".SRCINFO" || recipe_name.as_deref() == Some(name) {
-                    return Err(BackendError::InvalidRecipe(format!(
-                        ".SRCINFO source {name:?} collides with the recipe files"
-                    )));
+                    return Err(BackendError::InvalidRecipe(
+                        ".SRCINFO source collides with the recipe files".into(),
+                    ));
                 }
                 let input = Input {
                     name: format!("source:{name}"),
@@ -218,9 +232,9 @@ impl RecipeBackend for ArchBackend {
                 match input_origins.get(&input.name) {
                     Some(origin) if *origin == input.source => {}
                     Some(_) => {
-                        return Err(BackendError::InvalidRecipe(format!(
-                            ".SRCINFO source {name:?} is declared with different origins"
-                        )));
+                        return Err(BackendError::InvalidRecipe(
+                            ".SRCINFO source is declared with different origins".into(),
+                        ));
                     }
                     None => {
                         input_origins.insert(input.name.clone(), input.source.clone());
@@ -237,6 +251,7 @@ impl RecipeBackend for ArchBackend {
                 .map(|package| Output {
                     name: package.name.to_string(),
                     kind: "pkg.tar.zst".into(),
+                    name_is_placeholder: false,
                 })
                 .collect(),
         })
@@ -259,7 +274,12 @@ impl RecipeBackend for ArchBackend {
             ));
         }
         validate_request_fields(request, &["checks"])?;
-        validate_dependency_flags(request, &["preinstall", "runscripts", "noinstall"])?;
+        // pacman runs install scripts for every installed
+        // package; there is no scriptlet pass to defer to, so
+        // `runscripts` is refused rather than claimed.
+        validate_dependency_flags(request, &["preinstall", "noinstall"])?;
+        validate_dependency_flag_combinations(request)?;
+        validate_distro_settings(request, &[])?;
         let declaration = self.declare(request)?;
 
         // pacman installs the resolved local packages; preinstall
@@ -273,7 +293,7 @@ impl RecipeBackend for ArchBackend {
                     dependency.is_preinstall() == preinstall && !dependency.is_noinstall()
                 })
                 .map(|(_, _, path)| buildcrab_core::backend::posix_path(path))
-                .collect();
+                .collect::<Result<_, _>>()?;
             if !files.is_empty() {
                 let mut args = vec!["-U".into(), "--noconfirm".into()];
                 args.extend(files);
@@ -320,7 +340,7 @@ impl RecipeBackend for ArchBackend {
             "pkg.tar.zst",
             format!(
                 "{}/*.pkg.tar.zst",
-                buildcrab_core::backend::posix_path(&recipe_dir)
+                buildcrab_core::backend::posix_path(&recipe_dir)?
             ),
         )
         .map_err(|error| BackendError::Unsupported(error.to_string()))?;
@@ -516,6 +536,40 @@ mod tests {
                 "{recipe}"
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn credential_source_url_refused_without_echoing_it() {
+        for source in [
+            "https://user:secret@example.org/hello.tar.gz",
+            "ftp://example.org/hello.tar.gz",
+        ] {
+            let srcinfo = format!(
+                "pkgbase = hello\n\tpkgver = 1.0\n\tpkgrel = 1\n\tarch = x86_64\n\tsource = {source}\n\tsha256sums = SKIP\n\npkgname = hello\n"
+            );
+            let (dir, request) = fixture_srcinfo(&srcinfo);
+            let error = ArchBackend::new().declare(&request).unwrap_err();
+            assert!(!error.to_string().contains("secret"), "{error}");
+            assert!(!error.to_string().contains("user:"), "{error}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn runscripts_dependency_refused() {
+        use buildcrab_core::contract::DependencyRef;
+        let (dir, request) = fixture(true);
+        let dependency = DependencyRef::new("glibc")
+            .unwrap()
+            .with_runscripts(true)
+            .with_location("glibc.pkg.tar.zst")
+            .unwrap();
+        let request = request.with_dependencies([dependency].into_iter().collect());
+        let error = ArchBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("runscripts"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

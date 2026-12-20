@@ -27,20 +27,22 @@
 
 pub mod manifest;
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
-    PlanContext, RecipeBackend, StagingEntry, StagingSource, validate_dependency_flags,
-    validate_request_fields,
+    PlanContext, RecipeBackend, StagingEntry, StagingSource, recipe_inside_sources,
+    validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::Step;
 use buildcrab_core::metrics::Metrics;
 
 pub use manifest::{Manifest, ManifestFormat, Module, Source, parse_manifest};
+
+use super::{validate_declared_source_url, validate_distro_settings};
 
 /// Build directory flatpak-builder writes the application tree to,
 /// relative to the prepared root.
@@ -81,11 +83,22 @@ impl FlatpakBackend {
         }
         validate_request_fields(request, &["release"])?;
         validate_dependency_flags(request, &[])?;
+        validate_distro_settings(request, &[])?;
+        // The plan has no step that installs the declared
+        // runtime/SDK dependencies into the root; staging them
+        // under deps/ with nothing consuming them would build
+        // against whatever the root already holds.
+        if !request.dependencies().is_empty() {
+            return Err(BackendError::Unsupported(
+                "flatpak runtime/SDK dependency install is not supported; \
+                 resolved dependencies cannot be installed into the root"
+                    .into(),
+            ));
+        }
         if request.root_layout().other() != Path::new(OUTPUT_DIR) {
             return Err(BackendError::Unsupported(format!(
                 "flatpak bundle output is fixed under {OUTPUT_DIR}; \
-                 root layout other={} cannot be honoured",
-                request.root_layout().other().display()
+                 the root layout other directory cannot be honoured"
             )));
         }
         let manifest = load_manifest(request)?;
@@ -100,26 +113,19 @@ impl FlatpakBackend {
             .map(Path::to_owned)
             .unwrap_or_default();
         // Materialized archive sources stage beside the manifest
-        // under their URL file names; --disable-download keeps the
-        // build offline.
+        // at their validated dest/dest-filename (the URL file
+        // name when neither is set); --disable-download keeps
+        // the build offline.
         let mut staging = Vec::new();
-        for input in &declaration.inputs {
-            if let InputSource::Url(url) = &input.source {
-                let name = url
-                    .rsplit('/')
-                    .next()
-                    .filter(|name| !name.is_empty())
-                    .ok_or_else(|| {
-                        BackendError::Unsupported(
-                            "declared flatpak source URL names no file".into(),
-                        )
-                    })?;
-                staging.push(StagingEntry {
-                    label: input.name.clone(),
-                    source: StagingSource::Materialized(url.clone()),
-                    destination: recipe_dir.join(name),
-                });
-            }
+        let mut source_index = 0;
+        for module in &manifest.modules {
+            collect_staging(
+                module,
+                request.arch(),
+                &recipe_dir,
+                &mut source_index,
+                &mut staging,
+            )?;
         }
         let builder = builder_command(&manifest, request.arch(), &manifest_path)?;
         let builder = match request.jobs() {
@@ -161,6 +167,14 @@ impl RecipeBackend for FlatpakBackend {
 
     fn recipe_patterns(&self) -> &'static [&'static str] {
         &["flatpak.yaml", "flatpak.yml", "flatpak.json"]
+    }
+
+    fn supported_request_fields(&self) -> &'static [&'static str] {
+        &["release"]
+    }
+
+    fn supported_dependency_flags(&self) -> &'static [&'static str] {
+        &[]
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
@@ -206,21 +220,16 @@ fn validated_recipe(request: &BuildRequest) -> Result<PathBuf, BackendError> {
     if let Some(text) = request.recipe().to_str()
         && (text.ends_with(['/', '\\']) || text.ends_with("/.") || text.ends_with("\\."))
     {
-        return Err(BackendError::InvalidRecipe(format!(
-            "flatpak recipe {} must name a file, not a directory",
-            request.recipe().display()
-        )));
+        return Err(BackendError::InvalidRecipe(
+            "flatpak recipe must name a file, not a directory".into(),
+        ));
     }
     let relative = if request.recipe().is_absolute() {
         request
             .recipe()
             .strip_prefix(request.sources())
             .map_err(|_| {
-                BackendError::InvalidRecipe(format!(
-                    "flatpak recipe {} is outside the source tree {}",
-                    request.recipe().display(),
-                    request.sources().display()
-                ))
+                BackendError::InvalidRecipe("flatpak recipe is outside the source tree".into())
             })?
     } else {
         request.recipe()
@@ -234,10 +243,7 @@ fn validated_recipe(request: &BuildRequest) -> Result<PathBuf, BackendError> {
         .components()
         .map(|component| {
             component.as_os_str().to_str().ok_or_else(|| {
-                BackendError::Unsupported(format!(
-                    "flatpak recipe {} is not valid UTF-8",
-                    request.recipe().display()
-                ))
+                BackendError::Unsupported("flatpak recipe is not valid UTF-8".into())
             })
         })
         .collect::<Result<Vec<_>, _>>()?
@@ -251,19 +257,18 @@ fn validated_recipe(request: &BuildRequest) -> Result<PathBuf, BackendError> {
 /// reading, so a symlinked recipe cannot pull a manifest from
 /// outside the tree.
 fn load_manifest(request: &BuildRequest) -> Result<Manifest, BackendError> {
+    recipe_inside_sources(request)?;
     let path = request.sources().join(validated_recipe(request)?);
     let format = ManifestFormat::from_path(&path)?;
     let io_error = |err: std::io::Error| {
-        BackendError::InvalidRecipe(format!("flatpak manifest {}: {err}", path.display()))
+        BackendError::InvalidRecipe(format!("cannot read flatpak manifest: {err}"))
     };
     let canonical_sources = request.sources().canonicalize().map_err(io_error)?;
     let canonical_path = path.canonicalize().map_err(io_error)?;
     if !canonical_path.starts_with(&canonical_sources) {
-        return Err(BackendError::InvalidRecipe(format!(
-            "flatpak recipe {} is outside the source tree {}",
-            request.recipe().display(),
-            request.sources().display()
-        )));
+        return Err(BackendError::InvalidRecipe(
+            "flatpak recipe is outside the source tree".into(),
+        ));
     }
     let content = std::fs::read_to_string(&canonical_path).map_err(io_error)?;
     parse_manifest(format, &content)
@@ -316,8 +321,12 @@ pub fn declaration(
             },
         ],
         outputs: vec![Output {
-            name: format!("{OUTPUT_DIR}/{}", bundle_file_name(manifest, None)?),
+            name: format!(
+                "{OUTPUT_DIR}/{}",
+                bundle_file_name(manifest, request.release())?
+            ),
             kind: "flatpak-bundle".into(),
+            name_is_placeholder: false,
         }],
     })
 }
@@ -455,11 +464,100 @@ fn collect_sources(
     Ok(())
 }
 
+/// Staging entries for materialized URL sources, in the same
+/// traversal order `collect_sources` declares them, so labels
+/// match the declaration input names. The destination is the
+/// validated `dest` directory and `dest-filename` when set,
+/// else the URL file name.
+fn collect_staging(
+    module: &Module,
+    arch: &str,
+    recipe_dir: &Path,
+    source_index: &mut usize,
+    staging: &mut Vec<StagingEntry>,
+) -> Result<(), BackendError> {
+    if !module.is_active(arch) {
+        return Ok(());
+    }
+    for nested in &module.modules {
+        collect_staging(nested, arch, recipe_dir, source_index, staging)?;
+    }
+    for source in &module.sources {
+        if !source.is_active(arch) {
+            continue;
+        }
+        match source.kind.as_str() {
+            "archive" | "file" => {
+                let input_source = archive_input(module, source, Path::new(""))?;
+                if let InputSource::Url(url) = input_source {
+                    let mut destination = recipe_dir.to_owned();
+                    if let Some(dest) = &source.dest {
+                        destination = join_validated(&destination, Path::new(dest));
+                    }
+                    match &source.dest_filename {
+                        Some(dest_filename) => {
+                            destination = join_validated(&destination, Path::new(dest_filename));
+                        }
+                        None => {
+                            let name = url::Url::parse(&url)
+                                .ok()
+                                .and_then(|parsed| {
+                                    parsed
+                                        .path_segments()
+                                        .and_then(|mut segments| segments.next_back())
+                                        .map(str::to_owned)
+                                })
+                                .filter(|name| !name.is_empty())
+                                .ok_or_else(|| {
+                                    BackendError::Unsupported(
+                                        "declared flatpak source URL names no file".into(),
+                                    )
+                                })?;
+                            super::validate_bare_filename("flatpak source URL file name", &name)?;
+                            destination.push(name);
+                        }
+                    }
+                    staging.push(StagingEntry {
+                        label: format!("source:{source_index}"),
+                        source: StagingSource::Materialized(url),
+                        destination,
+                    });
+                }
+                *source_index += 1;
+            }
+            "patch" => {
+                *source_index += patch_inputs(module, source, Path::new(""))?.len();
+            }
+            other => {
+                return Err(BackendError::Unsupported(format!(
+                    "flatpak module {:?}: source type {other:?} is not supported",
+                    module.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Join a validated relative path onto a destination, dropping
+/// `.` components so the result stays component-clean.
+fn join_validated(base: &Path, relative: &Path) -> PathBuf {
+    let mut joined = base.to_owned();
+    for component in relative.components() {
+        if let Component::Normal(part) = component {
+            joined.push(part);
+        }
+    }
+    joined
+}
+
 /// A manifest-local file declared in source-tree-relative form:
 /// flatpak-builder resolves it relative to the manifest parent
 /// (`base`), so the declared input carries that prefix.
 fn local_input(base: &Path, path: &Path) -> InputSource {
-    InputSource::File(base.join(path))
+    // Declared inputs are component-clean: a `./` spelling in the
+    // manifest names the same file without the dot component.
+    InputSource::File(join_validated(base, path))
 }
 
 fn archive_input(
@@ -521,7 +619,7 @@ fn patch_inputs(
 fn validate_local_url(module: &Module, value: &str) -> Result<(), BackendError> {
     if value.contains(['%', '?', '#']) {
         Err(BackendError::InvalidRecipe(format!(
-            "flatpak module {:?}: invalid local source url {value:?}",
+            "flatpak module {:?}: invalid local source url",
             module.name
         )))
     } else {
@@ -548,35 +646,21 @@ fn classify_url(module: &Module, value: &str, base: &Path) -> Result<InputSource
     match url::Url::parse(value) {
         Ok(url) => match url.scheme() {
             "http" | "https" => {
-                // Refuse forms URL parsing would silently rewrite:
-                // the declared URL is the manifest value verbatim
+                // The declared URL is the manifest value verbatim
                 // (the engine matches inputs by exact string), so
-                // the parsed form only validates it.
-                let rewritten = value
-                    .chars()
-                    .any(|c| c <= ' ' || c == '\u{7f}' || c == '\\');
-                // The authority as written must be present: URL
-                // parsing collapses `https:///app.tar.gz` onto host
-                // `app.tar.gz`, a different declared URL.
-                let authority = value
-                    .split_once("://")
-                    .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default());
-                if rewritten
-                    || authority.is_none_or(str::is_empty)
-                    || url.host_str().is_none_or(str::is_empty)
-                {
-                    Err(BackendError::InvalidRecipe(format!(
-                        "flatpak module {:?}: invalid source url {value:?}",
-                        module.name
-                    )))
-                } else {
-                    Ok(InputSource::Url(value.to_owned()))
-                }
+                // validation only judges it: no credentials, no
+                // form URL parsing would silently rewrite.
+                validate_declared_source_url(
+                    &format!("flatpak module {:?} source", module.name),
+                    value,
+                    &["http", "https"],
+                )?;
+                Ok(InputSource::Url(value.to_owned()))
             }
             "file" => {
                 let path = url.to_file_path().map_err(|()| {
                     BackendError::InvalidRecipe(format!(
-                        "flatpak module {:?}: invalid file url {value:?}",
+                        "flatpak module {:?}: invalid file url",
                         module.name
                     ))
                 })?;
@@ -599,8 +683,8 @@ fn classify_url(module: &Module, value: &str, base: &Path) -> Result<InputSource
             )?;
             Ok(local_input(base, Path::new(value)))
         }
-        Err(err) => Err(BackendError::InvalidRecipe(format!(
-            "flatpak module {:?}: invalid source url {value:?}: {err}",
+        Err(_) => Err(BackendError::InvalidRecipe(format!(
+            "flatpak module {:?}: invalid source url",
             module.name
         ))),
     }
@@ -626,10 +710,10 @@ pub fn bundle_file_name(
                 manifest.app_id, manifest.build_version
             )
         }
-        Some(release) => {
-            return Err(BackendError::Unsupported(format!(
-                "flatpak bundle release {release:?} is not a valid release suffix"
-            )));
+        Some(_) => {
+            return Err(BackendError::Unsupported(
+                "flatpak bundle release is not a valid release suffix".into(),
+            ));
         }
     };
     // The bundle is one file-name component under `OTHER/`; the
@@ -656,25 +740,37 @@ pub fn builder_command(
     validate_arch(arch)?;
     manifest::validate_manifest(manifest)?;
     validate_manifest_paths(manifest, arch)?;
-    if manifest_path.to_str().is_none() {
-        return Err(BackendError::Unsupported(format!(
-            "flatpak manifest path {} is not valid UTF-8",
-            manifest_path.display()
-        )));
-    }
-    let raw = manifest_path.to_str().unwrap_or_default();
+    let Some(raw) = manifest_path.to_str() else {
+        return Err(BackendError::Unsupported(
+            "flatpak manifest path is not valid UTF-8".into(),
+        ));
+    };
     if raw.ends_with('/') || raw.ends_with("/.") || raw.ends_with("\\.") {
-        return Err(BackendError::InvalidRecipe(format!(
-            "flatpak manifest: recipe {raw:?} must be a nonempty source-tree-relative path"
-        )));
+        return Err(BackendError::InvalidRecipe(
+            "flatpak manifest: recipe must be a nonempty source-tree-relative path".into(),
+        ));
     }
-    let manifest_path = buildcrab_core::backend::posix_path(manifest_path);
+    // A leading `./` names the same in-root file; argv carries the
+    // component-clean form.
+    let mut cleaned = PathBuf::new();
+    for component in manifest_path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => cleaned.push(part),
+            _ => {
+                return Err(BackendError::InvalidRecipe(
+                    "flatpak manifest: recipe must be a nonempty source-tree-relative path".into(),
+                ));
+            }
+        }
+    }
+    let manifest_path = buildcrab_core::backend::posix_path(&cleaned)?;
     manifest::validate_source_path("recipe", Path::new(&manifest_path))?;
     let manifest_path = manifest_path.as_str();
     if manifest_path.is_empty() || manifest_path.starts_with('-') || manifest_path.contains('\0') {
-        return Err(BackendError::Unsupported(format!(
-            "flatpak manifest path {manifest_path:?} is not valid"
-        )));
+        return Err(BackendError::Unsupported(
+            "flatpak manifest path is not valid".into(),
+        ));
     }
     // The argv runs inside the prepared root; the manifest path is
     // source-tree-relative, as declared.
@@ -720,9 +816,9 @@ pub fn bundle_command(
 
 fn validate_arch(arch: &str) -> Result<(), BackendError> {
     if arch.is_empty() || !arch.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(BackendError::Unsupported(format!(
-            "flatpak target arch {arch:?} is not valid"
-        )));
+        return Err(BackendError::Unsupported(
+            "flatpak target arch is not valid".into(),
+        ));
     }
     Ok(())
 }
@@ -831,6 +927,7 @@ modules:
             vec![Output {
                 name: "OTHER/org.gnome.Mahjongg-3.38.2.flatpak".into(),
                 kind: "flatpak-bundle".into(),
+                name_is_placeholder: false,
             }]
         );
     }
@@ -1051,7 +1148,7 @@ modules:
             vec![
                 &InputSource::File("flatpak.yaml".into()),
                 &InputSource::File("sub/app.metadata".into()),
-                &InputSource::File("./fix.patch".into()),
+                &InputSource::File("fix.patch".into()),
                 &InputSource::File("sub/app.tar.gz".into()),
                 &InputSource::File("abcd\u{e9}.txt".into()),
             ]
@@ -1132,7 +1229,7 @@ modules:
             vec![
                 &InputSource::File("flatpak.yaml".into()),
                 &InputSource::File("local.tar.gz".into()),
-                &InputSource::File("./local.txt".into()),
+                &InputSource::File("local.txt".into()),
             ]
         );
     }
@@ -1343,19 +1440,20 @@ modules:
             .unwrap();
         assert!(declaration(&manifest(), &request).is_err());
         // Directory-only spellings of an absolute recipe are
-        // refused on the original spelling, before normalization.
+        // refused, by the contract or on the original spelling
+        // before normalization.
         for suffix in ["/", "/."] {
-            request = request
-                .with_recipe(PathBuf::from(format!(
-                    "{}{suffix}",
-                    tree.join("src").join("flatpak.yaml").display()
-                )))
-                .unwrap();
-            request = request.with_sources(tree.join("src")).unwrap();
+            let Ok(spelled) = request.clone().with_recipe(PathBuf::from(format!(
+                "{}{suffix}",
+                tree.join("src").join("flatpak.yaml").display()
+            ))) else {
+                continue;
+            };
+            let spelled = spelled.with_sources(tree.join("src")).unwrap();
             assert!(
-                declaration(&manifest(), &request).is_err(),
+                declaration(&manifest(), &spelled).is_err(),
                 "{:?}",
-                request.recipe()
+                spelled.recipe()
             );
         }
     }
@@ -1562,6 +1660,66 @@ modules:
         long_version.app_id = "org.example.App".into();
         long_version.build_version = "1".repeat(300);
         assert!(bundle_file_name(&long_version, None).is_err());
+    }
+
+    #[test]
+    fn credential_source_url_refused_without_echoing_it() {
+        let content = "app-id: org.example.App\nruntime: org.example.Platform\n\
+             runtime-version: '1'\nsdk: org.example.Sdk\n\
+             modules:\n- name: app\n  sources:\n  - type: archive\n\
+             \x20   url: https://user:secret@example.org/app.tar.gz\n";
+        let manifest = parse_manifest(ManifestFormat::Yaml, content).unwrap();
+        let error = declaration(&manifest, &request()).unwrap_err();
+        assert!(!error.to_string().contains("secret"), "{error}");
+        assert!(!error.to_string().contains("user:"), "{error}");
+    }
+
+    #[test]
+    fn declared_output_and_staging_honour_release_and_dest() {
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-flatpak-dest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("flatpak.yaml"),
+            "app-id: org.example.App\nruntime: org.example.Platform\n\
+             runtime-version: '1'\nsdk: org.example.Sdk\n\
+             modules:\n- name: app\n  sources:\n  - type: archive\n\
+             \x20   url: https://example.org/app.tar.gz\n\
+             \x20   dest: vendor\n    dest-filename: renamed.tar.gz\n",
+        )
+        .unwrap();
+        let request = request()
+            .with_sources(dir.clone())
+            .unwrap()
+            .with_release("2")
+            .unwrap();
+        let backend = FlatpakBackend::default();
+        let declaration = backend.declare(&request).unwrap();
+        assert_eq!(
+            declaration.outputs[0].name,
+            "OTHER/org.example.App-0-2.flatpak"
+        );
+        let built = plan(&backend, &request).unwrap();
+        assert_eq!(built.staging().len(), 1);
+        assert_eq!(
+            built.staging()[0].destination,
+            PathBuf::from("SOURCES/vendor/renamed.tar.gz")
+        );
+        assert_eq!(
+            built.artifact_specs()[0].pattern(),
+            "OTHER/org.example.App-0-2.flatpak"
+        );
+        // Resolved runtime/SDK dependencies have no install
+        // step to honour them; the plan refuses naming them.
+        let dependency = buildcrab_core::contract::DependencyRef::new("org.example.Sdk-v1")
+            .unwrap()
+            .with_location("sdk.flatpak")
+            .unwrap();
+        let with_deps = request.with_dependencies([dependency].into_iter().collect());
+        let error = plan(&backend, &with_deps).unwrap_err();
+        assert!(error.to_string().contains("runtime/SDK"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

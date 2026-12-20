@@ -183,6 +183,11 @@ impl StagedReport {
     }
 }
 
+/// Literal staging file name, when the declared name has one.
+/// `None` (a macro-bearing file name, a URL with no file
+/// segment) is the plan's reported unresolved state, checked
+/// by `StagingPlan::unresolved` and `verify`; the input is
+/// never dropped from the plan.
 fn destination_name(origin: &InputSource) -> Option<String> {
     let name = match origin {
         InputSource::File(path) => path.file_name()?.to_str()?.to_owned(),
@@ -209,24 +214,16 @@ fn destination_name(origin: &InputSource) -> Option<String> {
     }
 }
 
-fn excluded(label: &str, kind: StagedKind, summary: &SpecSummary) -> bool {
-    let number = |prefix: &str| -> Option<u32> {
-        let rest = label.strip_prefix(prefix)?;
-        if rest.is_empty() {
-            Some(0)
-        } else {
-            rest.parse().ok()
-        }
-    };
-    match kind {
-        StagedKind::Source => {
-            number("Source").is_some_and(|number| summary.excluded_sources.contains(&number))
-        }
-        StagedKind::Patch => {
-            number("Patch").is_some_and(|number| summary.excluded_patches.contains(&number))
-        }
+fn excluded(label: &str, kind: StagedKind, summary: &SpecSummary) -> Result<bool, BackendError> {
+    // A malformed `Source`/`Patch` label fails closed through
+    // the shared label grammar, never silently unexcluded.
+    Ok(match kind {
+        StagedKind::Source => crate::rpm::spec::input_number(label, "Source")?
+            .is_some_and(|number| summary.excluded_sources.contains(&number)),
+        StagedKind::Patch => crate::rpm::spec::input_number(label, "Patch")?
+            .is_some_and(|number| summary.excluded_patches.contains(&number)),
         _ => false,
-    }
+    })
 }
 
 /// Build the staging plan. The declaration validation set runs
@@ -244,12 +241,7 @@ pub fn staging_plan(
         .recipe()
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            BackendError::InvalidRecipe(format!(
-                "recipe path has no UTF-8 file name: {}",
-                request.recipe().display()
-            ))
-        })?;
+        .ok_or_else(|| BackendError::InvalidRecipe("recipe path has no UTF-8 file name".into()))?;
     let mut entries = vec![StagedInput {
         label: "recipe".into(),
         kind: StagedKind::Recipe,
@@ -267,8 +259,8 @@ pub fn staging_plan(
                 .any(|entry| entry.destination.as_ref() == Some(destination))
         {
             return Err(BackendError::InvalidRecipe(format!(
-                "staging destination collision: {}",
-                destination.display()
+                "staging destination collision for {} input",
+                kind.as_str()
             )));
         }
         entries.push(StagedInput {
@@ -276,7 +268,7 @@ pub fn staging_plan(
             kind,
             origin,
             destination,
-            include_in_srpm: !excluded(&input.label, kind, summary),
+            include_in_srpm: !excluded(&input.label, kind, summary)?,
         });
     }
     Ok(StagingPlan { layout, entries })
@@ -288,6 +280,48 @@ mod tests {
 
     use super::*;
     use crate::rpm::spec::parse_spec;
+
+    fn request() -> BuildRequest {
+        BuildRequest::new(
+            None,
+            "demo.spec",
+            "sources",
+            "x86_64",
+            buildcrab_core::contract::DistroConfig::new("example").unwrap(),
+            buildcrab_core::contract::RootLayout::new(crate::test_root()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn staging_collision_never_echoes_the_file_name() {
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\n\
+             Source0: a/s3cr3tvalue.tar.gz\nSource1: b/s3cr3tvalue.tar.gz\n",
+        )
+        .unwrap();
+        let error = staging_plan(&RpmConfig::default(), &request(), &summary).unwrap_err();
+        assert!(!error.to_string().contains("s3cr3tvalue"), "{error}");
+    }
+
+    #[test]
+    fn malformed_input_label_fails_staging() {
+        let mut summary =
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar\n").unwrap();
+        summary.inputs[0].label = "Sourcefoo".into();
+        assert!(staging_plan(&RpmConfig::default(), &request(), &summary).is_err());
+    }
+
+    #[test]
+    fn macro_named_input_is_reported_unresolved_not_dropped() {
+        let summary =
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nSource0: %{name}-1.tar.gz\n").unwrap();
+        let plan = staging_plan(&RpmConfig::default(), &request(), &summary).unwrap();
+        assert_eq!(plan.unresolved().len(), 1);
+        let report = plan.verify(&[]);
+        assert_eq!(report.unresolved, ["Source0"]);
+        assert!(!report.is_complete());
+    }
 
     #[test]
     fn staging_plan_destinations() {

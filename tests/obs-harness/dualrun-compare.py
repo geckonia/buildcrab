@@ -16,7 +16,15 @@ A snapshot directory (written by run-harness.sh) holds:
                         filename suffix; snapshot-extract.py
                         writes the non-rpm evidence, the rpm
                         query format excludes buildhost/
-                        buildtime). Payload rows are paths,
+                        buildtime). Deb/arch meta is framed:
+                        a header line carries the primary
+                        metadata byte length, mode, and
+                        digest, then the exact primary bytes,
+                        then mode/digest evidence lines with
+                        percent-encoded member names, so
+                        member evidence cannot collide with
+                        or forge primary content. Payload
+                        rows are paths,
                         sizes, modes, and per-file digests;
                         build-specific metadata lines
                         (deb Installed-Size, arch builddate/
@@ -39,11 +47,18 @@ the marker sequence -- must match. A malformed snapshot is a
 difference, never a pass: missing evidence cannot prove parity.
 Meta identity is total too: identity values must be
 non-empty, unique, and match the package/version/arch the
-binary filename names, and payload rows must be canonical
-(normalized absolute paths, entry type and device numbers
-encoded, type-consistent size/digest/target, non-empty for
-a succeeded corpus package) -- identical garbage meta or
-payload in both arms is malformed evidence, never parity.
+binary filename names, the deb/arch framing header must
+slice and digest-verify the primary metadata it frames,
+every evidence line after it must be canonical (encoded
+member name, mode, digest), and payload rows must be
+canonical (normalized absolute paths, entry type and
+device numbers encoded, type-consistent size/digest/
+target in the rpm shape as in the common shape, non-empty
+for a succeeded corpus package) -- identical garbage meta
+or payload in both arms is malformed evidence, never
+parity. A top-level format directory no listed binary
+needs (an empty arch/ beside a deb snapshot) is unlisted
+evidence and diffs, like an unlisted file.
 Validation is total at load: every result.json field is
 type- and range-checked and an invalid value is replaced before
 comparison, binary names must be safe relative paths, downloaded
@@ -444,6 +459,17 @@ def load_snapshot(path):
         if not stat.S_ISDIR(info.st_mode):
             problems.append(f"{sub}/ is not a directory")
             continue
+        needed = bool(snap["binaries"]) if sub == "files" else any(
+            binary_format(name) == sub for name in snap["binaries"]
+        )
+        if not needed:
+            # An empty format directory no listed binary
+            # needs is unlisted evidence: the driver creates
+            # only the directories the binary list names, so
+            # a stray arch/ beside a deb snapshot diffs in
+            # either arm, or both.
+            problems.append(f"unneeded snapshot directory {sub + '/'!r}")
+            continue
         allowed_dirs = {
             "/".join(expected.split("/")[:depth])
             for expected in expected_files
@@ -568,6 +594,41 @@ def decode_field(field):
     return text if encoded == field else None
 
 
+def canonical_encoded_token(field):
+    """Decoded bytes of a canonical percent-encoded token, or None.
+
+    Member names in meta evidence lines are opaque bytes:
+    spaces, newlines, and non-UTF-8 bytes percent-encode
+    (the extractor's encode_field), so a crafted name
+    cannot forge another evidence line. Canonical means
+    every escape is uppercase and necessary -- re-encoding
+    the decoded bytes is the field.
+    """
+    raw = bytearray()
+    index = 0
+    while index < len(field):
+        char = field[index]
+        if char == "%":
+            escape = field[index + 1:index + 3]
+            if len(escape) != 2 or any(
+                digit not in "0123456789ABCDEF" for digit in escape
+            ):
+                return None
+            raw.append(int(escape, 16))
+            index += 3
+        elif 0x21 <= ord(char) <= 0x7E:
+            raw.append(ord(char))
+            index += 1
+        else:
+            return None
+    encoded = "".join(
+        chr(byte) if 0x21 <= byte <= 0x7E and chr(byte) != "%"
+        else f"%{byte:02X}"
+        for byte in raw
+    )
+    return bytes(raw) if encoded == field and raw else None
+
+
 def canonical_payload_path(path):
     """Normalized absolute path: no empty, `.`, or `..` part."""
     if path == "/":
@@ -585,46 +646,111 @@ def canonical_size(text):
     )
 
 
+
+# Rpm payload row owner/group: a user/group name or a
+# numeric id, never punctuation garbage.
+OWNER_RE = re.compile(r"[0-9]+|[A-Za-z_][A-Za-z0-9_.@-]{0,63}")
+# Rpm mode file-type bits -> common payload type token.
+RPM_TYPES = {
+    0o100000: "f",
+    0o040000: "d",
+    0o120000: "l",
+    0o060000: "b",
+    0o020000: "c",
+    0o010000: "p",
+    0o140000: "s",
+}
+
+
 def payload_rows(text):
     """(rows, problems) for the rpm --dump payload shape.
 
     Rows are `path size mtime digest mode owner group
-    isconfig isdoc rdev symlink-target` (digest absent on
-    entries with no content); the mtime column is dropped
-    from the compared row. A row that does not parse --
-    traversal path, unicode-digit size, non-octal mode --
-    is malformed evidence reported as a problem, never
-    compared verbatim into a pass. Duplicate paths and an
-    empty payload are malformed too: one path, one row, and
-    a succeeded corpus package carries payload.
+    isconfig isdoc rdev symlink-target`; the mtime column
+    is dropped from the compared row. Validation is
+    type-consistent, the same standard as the common
+    shape: mode is the canonical rpm spelling (`0` plus
+    octal, file-type bits naming a real type), the digest
+    is present on every row and is a real digest exactly
+    on regular files (all-zero on every other type, as
+    rpm --dump prints it; a zero-digest regular file is a
+    ghost shape this corpus does not carry), size is zero
+    except on regular files and symlinks (whose size is
+    the target length), rdev is nonzero exactly on
+    devices, the target is `X` except on symlinks, and
+    owner/group are name-shaped. Identical impossible rows
+    in both arms are malformed evidence, never parity.
+    Duplicate paths and an empty payload are malformed
+    too: one path, one row, and a succeeded corpus package
+    carries payload.
     """
     rows = []
     problems = []
     seen = set()
     for line in text.splitlines():
         fields = line.split()
-        # Mode/owner/group/isconfig/isdoc/rdev/target are the
-        # last seven fields whether or not digest is present.
-        if (
-            len(fields) not in (10, 11)
-            or not canonical_payload_path(fields[0])
-            or not canonical_size(fields[1])
-            or not canonical_size(fields[2])
-            or (
-                len(fields) == 11
-                and not (
-                    len(fields[3]) in (32, 40, 64)
-                    and all(
-                        char in "0123456789abcdef" for char in fields[3]
-                    )
-                )
+        malformed = len(fields) != 11
+        if not malformed:
+            (path, size_text, mtime_text, digest, mode_text,
+             owner, group, isconfig, isdoc, rdev_text,
+             target) = fields
+            mode = None
+            if (
+                len(mode_text) in (6, 7)
+                and all(char in "01234567" for char in mode_text)
+            ):
+                mode = int(mode_text, 8)
+                if mode_text != "0" + format(mode, "o"):
+                    mode = None
+            entry_type = (
+                RPM_TYPES.get(mode & 0o170000) if mode is not None
+                else None
             )
-            or len(fields[-7]) not in (6, 7)
-            or any(char not in "01234567" for char in fields[-7])
-            or fields[-4] not in ("0", "1")
-            or fields[-3] not in ("0", "1")
-            or not canonical_size(fields[-2])
-        ):
+            malformed = (
+                not canonical_payload_path(path)
+                or not canonical_size(size_text)
+                or not canonical_size(mtime_text)
+                or int(mtime_text) > EPOCH_MAX
+                or len(digest) not in (32, 40, 64)
+                or any(
+                    char not in "0123456789abcdef" for char in digest
+                )
+                or entry_type is None
+                or not OWNER_RE.fullmatch(owner)
+                or not OWNER_RE.fullmatch(group)
+                or isconfig not in ("0", "1")
+                or isdoc not in ("0", "1")
+                or not canonical_size(rdev_text)
+                or int(rdev_text) > 2**32 - 1
+            )
+            if not malformed:
+                size, rdev = int(size_text), int(rdev_text)
+                zero_digest = set(digest) == {"0"}
+                if entry_type == "f":
+                    malformed = (
+                        zero_digest or rdev != 0 or target != "X"
+                    )
+                elif entry_type == "l":
+                    malformed = (
+                        not zero_digest
+                        or rdev != 0
+                        or size != len(target.encode("utf-8"))
+                    )
+                elif entry_type in ("c", "b"):
+                    malformed = (
+                        not zero_digest
+                        or size != 0
+                        or rdev == 0
+                        or target != "X"
+                    )
+                else:  # d, p, s
+                    malformed = (
+                        not zero_digest
+                        or size != 0
+                        or rdev != 0
+                        or target != "X"
+                    )
+        if malformed:
             problems.append(f"payload row malformed: {line!r}")
             continue
         if fields[0] in seen:
@@ -721,6 +847,172 @@ def common_payload_rows(text):
     return rows, problems
 
 
+
+def framed_meta(fmt, text):
+    """(primary segment, evidence lines, problems) for deb/arch.
+
+    The extractor frames the primary metadata file (deb
+    control, arch .PKGINFO) behind a header line carrying
+    its byte length, mode, and sha256. The segment is
+    sliced out by length and digest-verified, so primary
+    content cannot forge, swallow, or collide with the
+    evidence lines after it, and an unframed or misframed
+    meta -- the old shape included -- is malformed in
+    either arm, or both.
+    """
+    header_re = {
+        "deb": r"Control-Meta: ([0-9]+) ([0-7]{4}) ([0-9a-f]{64})",
+        "arch": r"pkginfo = ([0-9]+) ([0-7]{4}) ([0-9a-f]{64})",
+    }[fmt]
+    first, separator, rest = text.partition("\n")
+    match = re.fullmatch(header_re, first)
+    if match is None or not separator:
+        return "", [], [
+            f"{fmt} meta identity framing header malformed: {first!r}"
+        ]
+    length_text, _mode, digest = match.groups()
+    if length_text != str(int(length_text)) or int(length_text) == 0:
+        return "", [], [
+            f"{fmt} meta identity framing length malformed: {first!r}"
+        ]
+    length = int(length_text)
+    rest_bytes = rest.encode("utf-8")
+    if length > len(rest_bytes):
+        return "", [], [
+            f"{fmt} meta identity framing length exceeds meta: "
+            f"{first!r}"
+        ]
+    segment_bytes = rest_bytes[:length]
+    if hashlib.sha256(segment_bytes).hexdigest() != digest:
+        return "", [], [
+            f"{fmt} meta identity framing digest mismatch: {first!r}"
+        ]
+    remainder = rest_bytes[length:]
+    if not segment_bytes.endswith(b"\n"):
+        if not remainder.startswith(b"\n"):
+            return "", [], [
+                f"{fmt} meta identity framing boundary malformed"
+            ]
+        remainder = remainder[1:]
+    try:
+        segment = segment_bytes.decode("utf-8")
+        extra = remainder.decode("utf-8")
+    except UnicodeDecodeError:
+        return "", [], [
+            f"{fmt} meta identity framing is not UTF-8 text"
+        ]
+    if extra and not extra.endswith("\n"):
+        return "", [], [
+            f"{fmt} meta identity framing evidence lines "
+            "lack a final newline"
+        ]
+    return segment, extra.splitlines(), []
+
+
+def deb_evidence_problems(extra):
+    """Evidence-line problems for the deb extra block.
+
+    Ar-Member lines (one per ar member, mode evidence)
+    precede Control-File lines (one per control member
+    but the framed control file itself, percent-encoded
+    name, mode, digest; `-` only for the root directory).
+    Each group is sorted by encoded name as the extractor
+    emits it; anything else is malformed evidence.
+    """
+    problems = []
+    ar_members = []
+    control_files = []
+    seen_control_file = False
+    for line in extra:
+        match = re.fullmatch(
+            r"Ar-Member: (\S+) ([0-7]{4})", line
+        )
+        if match is not None:
+            if seen_control_file:
+                problems.append(
+                    f"deb meta Ar-Member line after Control-File: "
+                    f"{line!r}"
+                )
+            ar_members.append(match.group(1))
+            continue
+        match = re.fullmatch(
+            r"Control-File: (\S+) ([0-7]{4}) ([0-9a-f]{64}|-)",
+            line,
+        )
+        if match is None:
+            problems.append(f"deb meta evidence line malformed: {line!r}")
+            continue
+        seen_control_file = True
+        name_token, _mode, digest = match.groups()
+        decoded = canonical_encoded_token(name_token)
+        if decoded is None or decoded == b"control":
+            problems.append(
+                f"deb meta Control-File name malformed: {line!r}"
+            )
+        if (digest == "-") != (name_token == "."):
+            problems.append(
+                f"deb meta Control-File digest malformed: {line!r}"
+            )
+        control_files.append(name_token)
+    kinds = []
+    for token in ar_members:
+        if token == "debian-binary":
+            kinds.append("debian-binary")
+        elif re.fullmatch(
+            r"control\.tar(\.(gz|xz|bz2|zst))?", token
+        ):
+            kinds.append("control")
+        elif re.fullmatch(r"data\.tar(\.(gz|xz|bz2|zst))?", token):
+            kinds.append("data")
+        else:
+            kinds.append("?")
+    if sorted(kinds) != ["control", "data", "debian-binary"]:
+        problems.append(
+            f"deb meta Ar-Member lines are not exactly "
+            f"debian-binary/control.tar.*/data.tar.*: {ar_members!r}"
+        )
+    if ar_members != sorted(ar_members):
+        problems.append("deb meta Ar-Member lines are not sorted")
+    if len(set(control_files)) != len(control_files):
+        problems.append("deb meta duplicate Control-File member")
+    if control_files != sorted(control_files):
+        problems.append("deb meta Control-File lines are not sorted")
+    return problems
+
+
+def arch_evidence_problems(extra):
+    """Evidence-line problems for the arch extra block.
+
+    At most one install-script line (mode and digest) and
+    one skipped-member line per .MTREE/.BUILDINFO (mode
+    only; their content is build-specific), sorted as the
+    extractor emits them.
+    """
+    problems = []
+    install_scripts = 0
+    skipped = []
+    for line in extra:
+        if re.fullmatch(
+            r"install-script = [0-7]{4} [0-9a-f]{64}", line
+        ):
+            install_scripts += 1
+            continue
+        match = re.fullmatch(
+            r"skipped-member = (\.MTREE|\.BUILDINFO) [0-7]{4}", line
+        )
+        if match is not None:
+            skipped.append(match.group(1))
+            continue
+        problems.append(f"arch meta evidence line malformed: {line!r}")
+    if install_scripts > 1:
+        problems.append("arch meta duplicate install-script")
+    if len(set(skipped)) != len(skipped):
+        problems.append("arch meta duplicate skipped-member")
+    if extra != sorted(extra):
+        problems.append("arch meta evidence lines are not sorted")
+    return problems
+
+
 def meta_identity_problems(fmt, name, text):
     """Identity problems for one binary's meta evidence.
 
@@ -728,6 +1020,10 @@ def meta_identity_problems(fmt, name, text):
     and match the package/version/arch the binary filename
     names: identical empty, duplicated, or other-package
     meta in both arms is malformed evidence, never parity.
+    Deb/arch identity is read from the framed primary
+    segment only, and the evidence lines after it are
+    validated totally, so a crafted member name or primary
+    line cannot masquerade as member evidence.
     """
     problems = []
     lines = text.splitlines()
@@ -754,14 +1050,25 @@ def meta_identity_problems(fmt, name, text):
                     f"rpm meta identity {key} is not {value!r}: {line!r}"
                 )
         return problems
+    if fmt in ("deb", "arch"):
+        segment, extra, framing = framed_meta(fmt, text)
+        if framing:
+            return framing
+        problems += (
+            deb_evidence_problems(extra)
+            if fmt == "deb"
+            else arch_evidence_problems(extra)
+        )
+        lines = segment.splitlines()
     if fmt == "deb":
         stem = name[: -len(".deb")]
         parts = stem.rsplit("_", 2)
         if len(parts) != 3 or not all(parts):
-            return [f"binary filename does not name a deb identity: {name!r}"]
+            return problems + [
+                f"binary filename does not name a deb identity: {name!r}"
+            ]
         package, version, arch = parts
         fields = {}
-        control_files = set()
         for line in lines:
             match = re.fullmatch(r"([A-Za-z][A-Za-z0-9-]*): ?(.*)", line)
             if match is None:
@@ -770,21 +1077,12 @@ def meta_identity_problems(fmt, name, text):
                 problems.append(f"deb meta line malformed: {line!r}")
                 continue
             key, value = match.groups()
-            if key == "Control-File":
-                digest_match = re.fullmatch(
-                    r"(\S+) ([0-9a-f]{64})", value
+            if key in ("Control-Meta", "Control-File", "Ar-Member"):
+                # Reserved evidence lines inside the primary
+                # segment are a forgery shape, not fields.
+                problems.append(
+                    f"deb meta reserved field {key!r} in control file"
                 )
-                if digest_match is None:
-                    problems.append(
-                        f"deb meta Control-File line malformed: {line!r}"
-                    )
-                elif digest_match.group(1) in control_files:
-                    problems.append(
-                        "deb meta duplicate Control-File "
-                        f"{digest_match.group(1)!r}"
-                    )
-                else:
-                    control_files.add(digest_match.group(1))
                 continue
             if key in fields:
                 problems.append(f"deb meta duplicate field {key!r}")
@@ -813,33 +1111,30 @@ def meta_identity_problems(fmt, name, text):
                 break
         parts = stem.rsplit("-", 3)
         if len(parts) != 4 or not all(parts):
-            return [
+            return problems + [
                 f"binary filename does not name an arch identity: {name!r}"
             ]
         package, version, release, arch = parts
         fields = {}
-        install_scripts = 0
         for line in lines:
+            if line.startswith(
+                ("pkginfo =", "install-script =", "skipped-member =")
+            ):
+                problems.append(
+                    f"arch meta reserved line in .PKGINFO: {line!r}"
+                )
+                continue
             match = re.fullmatch(r"([a-z][a-z0-9]*) = (.*)", line)
             if match is None:
                 problems.append(f"arch meta line malformed: {line!r}")
                 continue
             key, value = match.groups()
             value = value.strip()
-            if key == "install-script":
-                install_scripts += 1
-                if not re.fullmatch(r"[0-9a-f]{64}", value):
-                    problems.append(
-                        f"arch meta install-script malformed: {line!r}"
-                    )
-                continue
             if key in ("pkgname", "pkgver", "arch"):
                 if key in fields:
                     problems.append(f"arch meta duplicate field {key!r}")
                     continue
                 fields[key] = value
-        if install_scripts > 1:
-            problems.append("arch meta duplicate install-script")
         for key, value in (
             ("pkgname", package),
             ("pkgver", f"{version}-{release}"),
@@ -853,10 +1148,12 @@ def meta_identity_problems(fmt, name, text):
         return problems
     # flatpak: filename is <app-id>.flatpak; meta leads with
     # the imported ref and carries the app metadata name.
+    # The ref is the first line exactly: a ref line inside
+    # the metadata is a second ref, never the identity.
     app_id = name[: -len(".flatpak")]
     refs = [line[4:] for line in lines if line.startswith("ref=")]
     names = [line[5:] for line in lines if line.startswith("name=")]
-    if len(refs) != 1:
+    if len(refs) != 1 or not lines or not lines[0].startswith("ref="):
         problems.append(f"flatpak meta ref lines: {refs!r}")
     else:
         parts = refs[0].split("/")
@@ -866,7 +1163,12 @@ def meta_identity_problems(fmt, name, text):
             or parts[1] != app_id
             or not parts[2]
             or not parts[3]
-            or any(char.isspace() for char in refs[0])
+            or any(
+                char.isspace()
+                or ord(char) < 0x20
+                or ord(char) == 0x7F
+                for char in refs[0]
+            )
         ):
             problems.append(
                 f"flatpak meta ref does not name {app_id!r}: {refs[0]!r}"
@@ -879,7 +1181,28 @@ def meta_identity_problems(fmt, name, text):
 
 
 def normalized_meta(fmt, text):
-    """Meta text minus the format's build-specific lines."""
+    """Meta text minus the format's build-specific lines.
+
+    The deb/arch framing header reduces to its mode: its
+    length and digest cover the primary segment including
+    the build-specific lines dropped here (deb
+    Installed-Size, arch builddate/packager), so keeping
+    them would diff exactly what the drop allows. The
+    segment itself and the evidence lines compare as
+    written; a malformed header compares verbatim and
+    diffs through the identity problems.
+    """
+    if fmt in ("deb", "arch"):
+        first, separator, rest = text.partition("\n")
+        header_re = {
+            "deb": (r"Control-Meta: [0-9]+ ([0-7]{4}) [0-9a-f]{64}",
+                    "Control-Meta: {}"),
+            "arch": (r"pkginfo = [0-9]+ ([0-7]{4}) [0-9a-f]{64}",
+                     "pkginfo = {}"),
+        }[fmt]
+        match = re.fullmatch(header_re[0], first)
+        if match is not None and separator:
+            text = header_re[1].format(match.group(1)) + "\n" + rest
     drop = META_DROP_PREFIXES[fmt]
     return "\n".join(
         line

@@ -168,7 +168,9 @@ under `files/`, and per-binary `<fmt>/<name>.meta` /
 `.payload` evidence (`rpm`, `deb`, `arch`, or `flatpak` by
 filename suffix; `snapshot-extract.py` writes the non-rpm
 evidence and fails closed naming a missing tool or malformed
-member). One backend runs at a time; its report is read
+member). Only the directories the binary list needs are
+created; an empty format directory no binary needs is
+unlisted evidence and diffs. One backend runs at a time; its report is read
 before the next backend overwrites `dualrun/`.
 A rebuild after changing the engine needs a new source
 revision or a rebuild request; a package stuck in `signing`
@@ -279,7 +281,8 @@ minus build-specific lines (rpm buildhost/buildtime, deb
 `Installed-Size`, arch `builddate`/`packager`; identity --
 which must match the binary filename -- dependencies,
 scriptlets, changelog, maintainer-script and
-`.INSTALL` digests, flatpak ref and app metadata); payload
+`.INSTALL` modes and digests under the framed deb/arch
+meta encoding, flatpak ref and app metadata); payload
 paths, entry types, sizes, modes, per-file digests, link
 targets, and device numbers (mtimes and uids/gids dropped;
 container members the evidence cannot encode refuse

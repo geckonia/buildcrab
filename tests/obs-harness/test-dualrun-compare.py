@@ -10,6 +10,7 @@ malformed snapshots). Run by the obs-harness CI job before the
 stack stand-up; no OBS needed.
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -74,8 +75,13 @@ def write_snapshot(root, **overrides):
     }
     snap.update(overrides)
     root.mkdir(parents=True)
-    (root / "files").mkdir()
-    (root / "rpm").mkdir()
+    # Only the directories the binary list needs, as the
+    # driver writes them: an unneeded top-level directory
+    # is unlisted evidence the comparator diffs.
+    if snap["binaries"]:
+        (root / "files").mkdir()
+    if any(name.endswith(".rpm") for name in snap["binaries"]):
+        (root / "rpm").mkdir()
     (root / "result.json").write_text(json.dumps(snap["result"]))
     (root / "binaries.txt").write_text(
         "".join(f"{name}\n" for name in sorted(snap["binaries"]))
@@ -699,7 +705,6 @@ try:
     stock = write_snapshot(tmp / "fifo-files-stock", **unresolvable)
     engine = write_snapshot(tmp / "fifo-files-engine", **unresolvable)
     for snap in (stock, engine):
-        shutil.rmtree(snap / "files")
         os.mkfifo(snap / "files")
     _package, diffs = compare_mod.compare(stock, engine)
     assert any("files/ is not a directory" in d for d in diffs), diffs
@@ -817,6 +822,47 @@ FORMAT_PAYLOAD = (
 )
 
 
+def frame_deb(segment, extra=None):
+    """Framed deb meta as snapshot-extract.py writes it."""
+    if extra is None:
+        extra = [
+            "Ar-Member: control.tar.xz 0644",
+            "Ar-Member: data.tar.xz 0644",
+            "Ar-Member: debian-binary 0644",
+        ]
+    data = segment.encode()
+    header = (
+        f"Control-Meta: {len(data)} 0644 "
+        f"{hashlib.sha256(data).hexdigest()}"
+    )
+    return header + "\n" + segment + "".join(
+        line + "\n" for line in extra
+    )
+
+
+def frame_arch(segment, extra=()):
+    """Framed arch meta as snapshot-extract.py writes it."""
+    data = segment.encode()
+    header = (
+        f"pkginfo = {len(data)} 0644 "
+        f"{hashlib.sha256(data).hexdigest()}"
+    )
+    return header + "\n" + segment + "".join(
+        line + "\n" for line in extra
+    )
+
+
+def format_meta(fmt, size):
+    """Good framed meta for a format, build-specific line sized."""
+    _binary, template, _recipe, _wrote = FORMAT_CASES[fmt]
+    segment = template.format(size=size)
+    if fmt == "deb":
+        return frame_deb(segment)
+    if fmt == "arch":
+        return frame_arch(segment)
+    return segment
+
+
 def write_format_snapshot(root, fmt, meta=None, payload=None, log=None):
     binary, meta_template, recipe, wrote = FORMAT_CASES[fmt]
     binaries = ["_buildenv", "_statistics", binary]
@@ -832,9 +878,9 @@ def write_format_snapshot(root, fmt, meta=None, payload=None, log=None):
         ),
     )
     evidence = snap / fmt
-    evidence.mkdir()
+    evidence.mkdir(exist_ok=True)
     (evidence / f"{binary}.meta").write_text(
-        meta if meta is not None else meta_template.format(size=9)
+        meta if meta is not None else format_meta(fmt, 9)
     )
     (evidence / f"{binary}.payload").write_text(
         payload if payload is not None else FORMAT_PAYLOAD
@@ -850,7 +896,7 @@ try:
         engine = write_format_snapshot(
             tmp / f"{fmt}-engine",
             fmt,
-            meta=meta_template.format(size=10),
+            meta=format_meta(fmt, 10),
         )
         _package, diffs = compare_mod.compare(stock, engine)
         assert not diffs, (fmt, diffs)
@@ -858,9 +904,16 @@ try:
         engine = write_format_snapshot(
             tmp / f"{fmt}-meta-engine",
             fmt,
-            meta=meta_template.format(size=9).replace(
-                "buildcrab-hello", "buildcrab-other", 1
-            ).replace("org.buildcrab.Hello", "org.buildcrab.Other"),
+            meta=(
+                frame_deb(meta_template.format(size=9).replace(
+                    "buildcrab-hello", "buildcrab-other", 1))
+                if fmt == "deb" else
+                frame_arch(meta_template.format(size=9).replace(
+                    "buildcrab-hello", "buildcrab-other", 1))
+                if fmt == "arch" else
+                meta_template.format(size=9).replace(
+                    "org.buildcrab.Hello", "org.buildcrab.Other")
+            ),
         )
         _package, diffs = compare_mod.compare(stock, engine)
         assert any(f"{fmt} meta differs" in d for d in diffs), (fmt, diffs)
@@ -924,32 +977,92 @@ finally:
 # so those differences diff too.
 tmp = Path(tempfile.mkdtemp())
 try:
-    good_meta = {
+    good_segment = {
         fmt: template.format(size=9)
         for fmt, (_b, template, _r, _w) in FORMAT_CASES.items()
     }
+    good_meta = {fmt: format_meta(fmt, 9) for fmt in FORMAT_CASES}
+    ar_extra = [
+        "Ar-Member: control.tar.xz 0644",
+        "Ar-Member: data.tar.xz 0644",
+        "Ar-Member: debian-binary 0644",
+    ]
     bad_meta = {
         "deb": [
-            "Package: other\nVersion: 9\nArchitecture: all\n",
-            "Package:\nVersion:\nArchitecture:\n",
-            "Package: buildcrab-hello\nPackage: evil\n"
-            "Version: 1.0\nArchitecture: all\n",
-            "Package: buildcrab-hello\nVersion: 1.0\n",
-            "Package: buildcrab-hello\nVersion: 1.0\n"
-            "Architecture: amd64\n",
-            good_meta["deb"] + "Control-File: postinst nothex\n",
-            good_meta["deb"]
-            + "Control-File: postinst " + "a" * 64 + "\n"
-            + "Control-File: postinst " + "b" * 64 + "\n",
+            frame_deb("Package: other\nVersion: 9\nArchitecture: all\n"),
+            frame_deb("Package:\nVersion:\nArchitecture:\n"),
+            frame_deb(
+                "Package: buildcrab-hello\nPackage: evil\n"
+                "Version: 1.0\nArchitecture: all\n"
+            ),
+            frame_deb("Package: buildcrab-hello\nVersion: 1.0\n"),
+            frame_deb(
+                "Package: buildcrab-hello\nVersion: 1.0\n"
+                "Architecture: amd64\n"
+            ),
+            # Evidence lines: old unmoded shape, duplicate,
+            # unsorted, non-canonical name, reserved field in
+            # the segment, unframed meta, digest mismatch.
+            frame_deb(good_segment["deb"], ar_extra + [
+                "Control-File: postinst nothex",
+            ]),
+            frame_deb(good_segment["deb"], ar_extra + [
+                "Control-File: postinst 0644 " + "a" * 64,
+                "Control-File: postinst 0755 " + "b" * 64,
+            ]),
+            frame_deb(good_segment["deb"], ar_extra + [
+                "Control-File: prerm 0644 " + "a" * 64,
+                "Control-File: postinst 0644 " + "b" * 64,
+            ]),
+            frame_deb(good_segment["deb"], ar_extra + [
+                "Control-File: post%69nst 0644 " + "a" * 64,
+            ]),
+            frame_deb(good_segment["deb"], ar_extra + [
+                "Control-File: control 0644 " + "a" * 64,
+            ]),
+            frame_deb(
+                good_segment["deb"]
+                + "Control-File: postinst 0644 " + "a" * 64 + "\n"
+            ),
+            good_segment["deb"],
+            good_meta["deb"].replace(
+                hashlib.sha256(
+                    good_segment["deb"].encode()
+                ).hexdigest(),
+                "0" * 64,
+            ),
+            frame_deb(good_segment["deb"], [
+                "Ar-Member: debian-binary 0644",
+            ]),
         ],
         "arch": [
-            "pkgname = other\npkgver = 9-1\narch = any\n",
-            "pkgname = \npkgver = \narch = \n",
-            "pkgname = buildcrab-hello\npkgname = evil\n"
-            "pkgver = 1.0-1\narch = any\n",
-            "pkgname = buildcrab-hello\npkgver = 1.0-1\n",
-            "pkgname = buildcrab-hello\npkgver = 1.0-1\narch = x86_64\n",
-            good_meta["arch"] + "install-script = nothex\n",
+            frame_arch("pkgname = other\npkgver = 9-1\narch = any\n"),
+            frame_arch("pkgname = \npkgver = \narch = \n"),
+            frame_arch(
+                "pkgname = buildcrab-hello\npkgname = evil\n"
+                "pkgver = 1.0-1\narch = any\n"
+            ),
+            frame_arch("pkgname = buildcrab-hello\npkgver = 1.0-1\n"),
+            frame_arch(
+                "pkgname = buildcrab-hello\npkgver = 1.0-1\n"
+                "arch = x86_64\n"
+            ),
+            frame_arch(good_segment["arch"], [
+                "install-script = nothex",
+            ]),
+            frame_arch(good_segment["arch"], [
+                "install-script = 0644 " + "a" * 64,
+                "install-script = 0755 " + "b" * 64,
+            ]),
+            frame_arch(good_segment["arch"], [
+                "skipped-member = .MTREE 0644",
+                "skipped-member = .MTREE 0755",
+            ]),
+            frame_arch(
+                good_segment["arch"]
+                + "install-script = 0644 " + "a" * 64 + "\n"
+            ),
+            good_segment["arch"],
         ],
         "flatpak": [
             "ref=app/org.other.App/x86_64/master\n"
@@ -977,7 +1090,9 @@ try:
             assert any(
                 "meta identity" in d or "meta duplicate" in d
                 or "meta ref" in d or "Control-File" in d
-                or "install-script" in d
+                or "install-script" in d or "evidence line" in d
+                or "reserved" in d or "Ar-Member" in d
+                or "skipped-member" in d
                 for d in diffs
             ), (fmt, meta, diffs)
     bad_payloads = [
@@ -1044,6 +1159,43 @@ try:
         (snap / "deb" / "empty").mkdir()
     _package, diffs = compare_mod.compare(stock, engine)
     assert any("unlisted snapshot directory" in d for d in diffs), diffs
+    # An empty top-level format directory no binary needs
+    # diffs, in one arm or both: the driver creates only
+    # the directories the binary list names.
+    stock = write_format_snapshot(tmp / "topdir-stock", "deb")
+    engine = write_format_snapshot(tmp / "topdir-engine", "deb")
+    (engine / "arch").mkdir()
+    _package, diffs = compare_mod.compare(stock, engine)
+    assert any(
+        "unneeded snapshot directory 'arch/'" in d for d in diffs
+    ), diffs
+    (stock / "arch").mkdir()
+    (stock / "flatpak").mkdir()
+    (engine / "flatpak").mkdir()
+    _package, diffs = compare_mod.compare(stock, engine)
+    assert any(
+        "unneeded snapshot directory 'arch/'" in d for d in diffs
+    ), diffs
+    assert any(
+        "unneeded snapshot directory 'flatpak/'" in d for d in diffs
+    ), diffs
+    # Framed primary mode diffs through normalization: the
+    # header length/digest reduce away, the mode does not.
+    stock = write_format_snapshot(tmp / "mode-stock", "deb")
+    engine = write_format_snapshot(
+        tmp / "mode-engine", "deb",
+        meta=frame_deb(good_segment["deb"]).replace(
+            " 0644 " + hashlib.sha256(
+                good_segment["deb"].encode()
+            ).hexdigest(),
+            " 0755 " + hashlib.sha256(
+                good_segment["deb"].encode()
+            ).hexdigest(),
+            1,
+        ),
+    )
+    _package, diffs = compare_mod.compare(stock, engine)
+    assert any("deb meta differs" in d for d in diffs), diffs
     # Oversized evidence diffs instead of reading whole.
     stock = write_format_snapshot(tmp / "big-stock", "deb")
     engine = write_format_snapshot(tmp / "big-engine", "deb")
@@ -1081,6 +1233,41 @@ for name, overrides, text in (
         {"payload": "/../../etc/passwd 0 1766000000 " + "a" * 64
          + " 0100644 root root 0 0 0 X\n"},
         "payload row malformed",
+    ),
+    # Type-consistent rpm rows, same standard as the common
+    # shape: impossible mode, digest absent/zero on a
+    # regular file, nonzero digest or size on a directory,
+    # symlink size not the target length, device rdev
+    # zero, rdev on a regular file, garbage owner/group,
+    # non-canonical mode spelling.
+    *(
+        (f"rpm-payload-type-{index}", {"payload": row},
+         "payload row malformed")
+        for index, row in enumerate((
+            "/x 0 1766000000 " + "0" * 64
+            + " 0000000 root root 0 0 0 X\n",
+            "/x 0 1766000000 " + "a" * 64
+            + " 7777777 root root 0 0 0 X\n",
+            "/x 3 1766000000 0100644 root root 0 0 0 X\n",
+            "/x 3 1766000000 " + "0" * 64
+            + " 0100644 root root 0 0 0 X\n",
+            "/x 0 1766000000 " + "a" * 64
+            + " 040755 root root 0 0 0 X\n",
+            "/x 4096 1766000000 " + "0" * 64
+            + " 040755 root root 0 0 0 X\n",
+            "/x 0 1766000000 " + "0" * 64
+            + " 0120777 root root 0 0 0 /target\n",
+            "/x 0 1766000000 " + "0" * 64
+            + " 020666 root root 0 0 0 X\n",
+            "/x 3 1766000000 " + "a" * 64
+            + " 0100644 root root 0 0 5 X\n",
+            "/x 3 1766000000 " + "a" * 64
+            + " 0100644 !!! ??? 0 0 0 X\n",
+            "/x 0 1766000000 " + "0" * 64
+            + " 0040755 root root 0 0 0 X\n",
+            "/x 3 1766000000 " + "a" * 64
+            + " 0100644 root root 0 0 0 /target\n",
+        ))
     ),
 ):
     run_case(name, overrides, False, text, stock_overrides=overrides)

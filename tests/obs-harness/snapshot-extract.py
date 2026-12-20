@@ -6,15 +6,19 @@ Usage: snapshot-extract.py <binary> <meta-out> <payload-out>
 Format dispatch is by filename suffix, the same dispatch
 dualrun-compare.py applies to the snapshot layout:
 
-    .deb             ar archive; meta is the control file plus
-                     a digest line per other control member
-                     (maintainer scripts, conffiles, md5sums),
-                     payload rows from the data tar
-    .pkg.tar.zst     meta is .PKGINFO plus a digest line for
-    .pkg.tar.xz      .INSTALL when present, payload rows from
-    .pkg.tar.gz      the tar minus .PKGINFO/.MTREE/.BUILDINFO
+    .deb             ar archive; meta is the framed control
+                     file plus a mode/digest line per other
+                     control member (maintainer scripts,
+                     conffiles, md5sums) and a mode line per
+                     ar member, payload rows from the data tar
+    .pkg.tar.zst     meta is the framed .PKGINFO plus a
+    .pkg.tar.xz      mode/digest line for .INSTALL when
+    .pkg.tar.gz      present and a mode line per skipped
+                     .MTREE/.BUILDINFO member, payload rows
+                     from the tar minus the metadata members
                      (.MTREE carries mtimes, .BUILDINFO the
-                     build directory and date)
+                     build directory and date, so their
+                     content is not evidence; their mode is)
     .flatpak         bundle imported into a throwaway ostree
                      repository; meta is the ref plus the app
                      metadata file, payload rows from
@@ -30,6 +34,21 @@ duplicate payload paths refuse. Anything the extractor
 cannot encode in the evidence shape is a named refusal, so
 an artifact differing from stock in a member the evidence
 does not carry cannot compare clean.
+
+Meta encoding is total at the boundary, shared by deb and
+arch: the primary metadata file (control, .PKGINFO) is
+framed by a header line carrying its byte length, mode,
+and sha256, then its exact bytes (strict UTF-8; invalid
+bytes refuse instead of collapsing through replacement
+characters), then one evidence line per other member with
+its percent-encoded name, mode, and digest. The length
+and digest anchor the boundary, so a member name or a
+metadata line crafted to look like an evidence line
+cannot collide with a different artifact's meta: names
+with spaces or newlines percent-encode, and the primary
+content cannot forge the lines after it. Flatpak meta is
+the ref line plus the strict-UTF-8 app metadata; the
+metadata file's mode and digest ride its payload row.
 
 Payload rows are the common shape the comparator validates:
 `path type size mode digest [target]`, path absolute and
@@ -55,8 +74,10 @@ meta/payload pair. The binary is opened as a regular
 non-symlink file without blocking (a FIFO named .deb
 refuses, it does not hang the driver), decompression and
 read errors are named, subprocesses run with a timeout,
-and both output files are written to temporaries before
-either is replaced into place.
+and the evidence pair is replaced both-or-neither: both
+targets are preflighted, both temporaries are written
+before either replace, and a failure at the second
+replace rolls the first target back to its prior state.
 """
 
 import errno
@@ -115,6 +136,45 @@ def encode_field(text):
         else:
             out.append(f"%{byte:02X}")
     return "".join(out)
+
+
+def mode_text(info):
+    """Four octal permission digits for a tar member."""
+    return f"{info.mode & 0o7777:04o}"
+
+
+def decode_meta(data, context):
+    """Primary meta text: strict UTF-8, non-empty, or refusal.
+
+    Replacement decoding would collapse distinct invalid
+    byte sequences into identical meta; a metadata file
+    that is not UTF-8 text is evidence this shape cannot
+    carry, so it refuses by name.
+    """
+    if not data:
+        raise ExtractError(f"{context} is empty")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ExtractError(
+            f"{context} is not valid UTF-8: {error!r}"
+        ) from error
+
+
+def meta_evidence(header, primary, context, extra):
+    """Framed meta: header line, exact primary, evidence lines.
+
+    The header carries the primary byte length, mode, and
+    digest (built by the caller in the format's line
+    syntax); the comparator slices the primary back out by
+    length and verifies the digest, so primary content
+    cannot forge or swallow the evidence lines after it.
+    """
+    text = decode_meta(primary, context)
+    meta = header + "\n" + text
+    if not text.endswith("\n"):
+        meta += "\n"
+    return meta + "".join(line + "\n" for line in extra)
 
 
 def read_binary(path):
@@ -201,8 +261,15 @@ def normalize_payload_path(name, context):
     `//`, a NUL or control character -- refuses instead of
     encoding a path the comparator would have to guess at.
     """
-    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in name):
-        raise ExtractError(f"{context} path carries control characters: {name!r}")
+    if any(
+        ord(char) < 0x20 or ord(char) == 0x7F
+        or 0xD800 <= ord(char) <= 0xDFFF
+        for char in name
+    ):
+        raise ExtractError(
+            f"{context} path carries control or non-UTF-8 "
+            f"characters: {name!r}"
+        )
     stripped = name.strip("/")
     if not stripped:
         return "/"
@@ -246,6 +313,10 @@ def payload_rows(members, context):
             raise ExtractError(f"{context} duplicate payload path: {path!r}")
         seen.add(path)
         entry_type = TAR_TYPES.get(info.type)
+        if path == "/" and entry_type != "d":
+            raise ExtractError(
+                f"{context} root entry is not a directory: {name!r}"
+            )
         if entry_type is None:
             raise ExtractError(
                 f"{context} entry {path!r} has unsupported tar type "
@@ -267,6 +338,7 @@ def payload_rows(members, context):
                 )
             if any(
                 ord(char) < 0x20 or ord(char) == 0x7F
+                or 0xD800 <= ord(char) <= 0xDFFF
                 for char in info.linkname
             ):
                 raise ExtractError(
@@ -294,15 +366,18 @@ def payload_rows(members, context):
     return sorted(rows)
 
 
-def tar_members(tar, context, skip=()):
+def tar_members(tar, context):
     """(name, TarInfo, content|None) per member, total or refused.
 
-    Names lose the leading `./` tar spelling. Skipped names
-    (arch .MTREE/.BUILDINFO) must still be unique regular
-    files: a duplicate or symlinked skipped member is
-    container evidence, not an omission. Truncated or
-    corrupt compression surfaces as a named ExtractError,
-    never a traceback.
+    Names lose the leading `./` tar spelling; the root
+    entry (`./` or `.`) is kept as `.` so its type and
+    mode are evidence like any other member, never dropped
+    as scaffolding. Every regular member's content is read
+    and length-checked, including members the caller will
+    not encode (arch .MTREE/.BUILDINFO): a truncated
+    skipped member is container evidence, not an omission.
+    Truncated or corrupt compression surfaces as a named
+    ExtractError, never a traceback.
     """
     members = []
     seen = set()
@@ -317,17 +392,11 @@ def tar_members(tar, context, skip=()):
         name = info.name
         while name.startswith("./"):
             name = name[2:]
-        if not name:
-            continue
+        if name in ("", "."):
+            name = "."
         if name in seen:
             raise ExtractError(f"{context} duplicate tar member: {name!r}")
         seen.add(name)
-        if name in skip:
-            if not info.isfile():
-                raise ExtractError(
-                    f"{context} member {name!r} is not a regular file"
-                )
-            continue
         content = None
         if info.isfile():
             try:
@@ -347,7 +416,7 @@ def tar_members(tar, context, skip=()):
 
 
 def regular_member(members, name, context):
-    """The unique regular-file member `name`, or None.
+    """The unique regular-file member `name` as (info, bytes), or None.
 
     A present-but-non-regular member (symlinked control
     file, directory .PKGINFO) refuses by name: dropping it
@@ -363,8 +432,9 @@ def regular_member(members, name, context):
             raise ExtractError(
                 f"{context} member {name!r} is not a regular file"
             )
-        found = content or b""
+        found = (info, content or b"")
     return found
+
 
 
 def extract_deb(path):
@@ -385,6 +455,7 @@ def extract_deb(path):
             raise ExtractError(f"{path.name!r} ar member header malformed")
         try:
             name = header[0:16].decode("ascii").strip().rstrip("/")
+            mode_field = header[40:48].decode("ascii").strip()
             size_text = header[48:58].decode("ascii").strip()
         except UnicodeDecodeError as error:
             raise ExtractError(
@@ -394,12 +465,22 @@ def extract_deb(path):
             char not in "0123456789" for char in size_text
         ):
             raise ExtractError(f"{path.name!r} ar member size malformed")
+        if not mode_field or any(
+            char not in "01234567" for char in mode_field
+        ):
+            raise ExtractError(
+                f"{path.name!r} ar member {name!r} mode malformed: "
+                f"{mode_field!r}"
+            )
         size = int(size_text)
         if offset + 60 + size > len(data):
             raise ExtractError(f"{path.name!r} ar member {name!r} truncated")
         if name in members:
             raise ExtractError(f"{path.name!r} duplicate ar member: {name!r}")
-        members[name] = data[offset + 60:offset + 60 + size]
+        members[name] = (
+            int(mode_field, 8),
+            data[offset + 60:offset + 60 + size],
+        )
         order.append(name)
         offset += 60 + size + (size % 2)
         if offset > len(data):
@@ -426,10 +507,10 @@ def extract_deb(path):
             f"{path.name!r} ar members are not exactly "
             f"debian-binary/control.tar.*/data.tar.*: {order!r}"
         )
-    if members["debian-binary"] != b"2.0\n":
+    if members["debian-binary"][1] != b"2.0\n":
         raise ExtractError(
             f"{path.name!r} debian-binary is not 2.0: "
-            f"{members['debian-binary']!r}"
+            f"{members['debian-binary'][1]!r}"
         )
     control_name, data_name = control_names[0], data_names[0]
     for member_name in (control_name, data_name):
@@ -442,14 +523,28 @@ def extract_deb(path):
             )
     context = f"{path.name!r} control tar"
     control_members = tar_members(
-        open_tar(control_name, members[control_name]), context
+        open_tar(control_name, members[control_name][1]), context
     )
-    control_bytes = regular_member(control_members, "control", context)
-    if control_bytes is None:
+    control = regular_member(control_members, "control", context)
+    if control is None:
         raise ExtractError(f"{path.name!r} control tar lacks the control file")
-    extra = []
+    control_info, control_bytes = control
+    # Ar member modes are container evidence (uid/gid/mtime
+    # name the build user and clock, like payload rows).
+    extra = [
+        f"Ar-Member: {encode_field(name)} {members[name][0] & 0o7777:04o}"
+        for name in sorted(order)
+    ]
+    control_lines = []
     for name, info, content in control_members:
         if name == "control":
+            continue
+        if name == "." and info.isdir():
+            # The control tar root directory: mode evidence,
+            # no content digest.
+            control_lines.append(
+                f"Control-File: . {mode_text(info)} -"
+            )
             continue
         if not info.isfile():
             # A symlinked or device maintainer script is
@@ -459,14 +554,21 @@ def extract_deb(path):
                 f"{context} member {name!r} is not a regular file"
             )
         digest = hashlib.sha256(content or b"").hexdigest()
-        extra.append(f"Control-File: {name} {digest}")
-    control = control_bytes.decode("utf-8", "replace")
-    meta = control.rstrip("\n") + "\n" + "".join(
-        line + "\n" for line in sorted(extra)
+        control_lines.append(
+            f"Control-File: {encode_field(name)} "
+            f"{mode_text(info)} {digest}"
+        )
+    extra += sorted(control_lines)
+    header = (
+        f"Control-Meta: {len(control_bytes)} {mode_text(control_info)} "
+        f"{hashlib.sha256(control_bytes).hexdigest()}"
+    )
+    meta = meta_evidence(
+        header, control_bytes, f"{context} control file", extra
     )
     rows = payload_rows(
         tar_members(
-            open_tar(data_name, members[data_name]),
+            open_tar(data_name, members[data_name][1]),
             f"{path.name!r} data tar",
         ),
         f"{path.name!r} data tar",
@@ -474,50 +576,69 @@ def extract_deb(path):
     return meta, rows
 
 
+
 def extract_arch(path):
     context = f"{path.name!r}"
     members = tar_members(
-        open_tar(path.name, read_binary(path)),
-        context,
-        skip=(".MTREE", ".BUILDINFO"),
+        open_tar(path.name, read_binary(path)), context
     )
-    pkginfo_bytes = regular_member(members, ".PKGINFO", context)
-    if pkginfo_bytes is None:
+    pkginfo = regular_member(members, ".PKGINFO", context)
+    if pkginfo is None:
         raise ExtractError(f"{path.name!r} lacks .PKGINFO")
-    install_bytes = regular_member(members, ".INSTALL", context)
+    pkginfo_info, pkginfo_bytes = pkginfo
+    install = regular_member(members, ".INSTALL", context)
     extra = []
-    if install_bytes is not None:
+    if install is not None:
+        install_info, install_bytes = install
         digest = hashlib.sha256(install_bytes).hexdigest()
-        extra.append(f"install-script = {digest}")
-    payload = [
-        (name, info, content)
-        for name, info, content in members
-        if name not in (".PKGINFO", ".INSTALL")
-    ]
-    # Any other dotfile member (.CHANGELOG, a second metadata
-    # file) is package content the evidence does not carry;
-    # refuse rather than encoding it as payload or dropping
-    # it. Payload paths proper never start with a dot
-    # component at the archive root in this corpus shape.
-    for name, _info, _content in payload:
-        if name.startswith("."):
+        extra.append(
+            f"install-script = {mode_text(install_info)} {digest}"
+        )
+    payload = []
+    for name, info, content in members:
+        if name in (".PKGINFO", ".INSTALL"):
+            continue
+        if name in (".MTREE", ".BUILDINFO"):
+            # Content names mtimes and the build directory,
+            # so it is not evidence; the member must still be
+            # a unique regular file (tar_members read it) and
+            # its mode is evidence.
+            if not info.isfile():
+                raise ExtractError(
+                    f"{context} member {name!r} is not a regular file"
+                )
+            extra.append(f"skipped-member = {name} {mode_text(info)}")
+            continue
+        if name.startswith(".") and name != ".":
+            # Any other dotfile member (.CHANGELOG, a second
+            # metadata file) is package content the evidence
+            # does not carry; refuse rather than encoding it
+            # as payload or dropping it. The root entry `.`
+            # is payload, like any directory.
             raise ExtractError(
                 f"{path.name!r} carries unmodelled metadata member: {name!r}"
             )
-    pkginfo = pkginfo_bytes.decode("utf-8", "replace")
-    meta = pkginfo.rstrip("\n") + "\n" + "".join(
-        line + "\n" for line in sorted(extra)
+        payload.append((name, info, content))
+    header = (
+        f"pkginfo = {len(pkginfo_bytes)} {mode_text(pkginfo_info)} "
+        f"{hashlib.sha256(pkginfo_bytes).hexdigest()}"
+    )
+    meta = meta_evidence(
+        header, pkginfo_bytes, f"{context} .PKGINFO", sorted(extra)
     )
     return meta, payload_rows(payload, context)
 
 
 # ostree ls -R -C row: `<type><mode> uid gid size checksum
-# [dirmeta-checksum] path[ -> target]`, type one of -, d, l.
-# The path is the remainder of the line and may carry spaces;
-# a symlink target follows the one ` -> ` separator.
+# [dirmeta-checksum] path[ -> target]`, type one of -, d, l,
+# mode five octal digits (permission bits only). The path
+# is the remainder of the line and may carry spaces; a
+# symlink target follows the one ` -> ` separator. Numeric
+# fields are bounded digit counts: an unbounded digit run
+# is malformed evidence, not an int() crash.
 OSTREE_ROW = re.compile(
-    r"^([-dl])([0-7]+) ([0-9]+) ([0-9]+) ([0-9]+) "
-    r"([0-9a-f]{64}) (.*)$"
+    r"^([-dl])([0-7]{5}) ([0-9]{1,20}) ([0-9]{1,20}) "
+    r"([0-9]{1,20}) ([0-9a-f]{64}) (.*)$"
 )
 
 
@@ -530,13 +651,19 @@ def flatpak_rows(listing):
         match = OSTREE_ROW.match(line)
         if match is None:
             raise ExtractError(f"ostree ls row malformed: {line!r}")
-        type_char, mode_text, _uid, _gid, size_text, digest, rest = (
+        type_char, mode_digits, uid, gid, size_text, digest, rest = (
             match.groups()
         )
-        mode = int(mode_text, 8) & 0o7777
+        mode = int(mode_digits, 8)
         size = int(size_text)
-        if size > MAX_SIZE:
-            raise ExtractError(f"ostree ls row size out of range: {line!r}")
+        if (
+            mode > 0o7777
+            or size > MAX_SIZE
+            or any(
+                text != str(int(text)) for text in (uid, gid, size_text)
+            )
+        ):
+            raise ExtractError(f"ostree ls row malformed: {line!r}")
         entry_type = {"-": "f", "d": "d", "l": "l"}[type_char]
         target = None
         if entry_type == "d":
@@ -555,7 +682,9 @@ def flatpak_rows(listing):
                     f"ostree ls symlink row malformed: {line!r}"
                 )
             entry_path, target = rest.split(" -> ")
-            if not target:
+            if not target or any(
+                ord(char) < 0x20 or ord(char) == 0x7F for char in target
+            ):
                 raise ExtractError(
                     f"ostree ls symlink row malformed: {line!r}"
                 )
@@ -565,6 +694,10 @@ def flatpak_rows(listing):
         if not entry_path.startswith("/"):
             raise ExtractError(f"ostree ls row path not absolute: {line!r}")
         path = normalize_payload_path(entry_path, "ostree ls")
+        if path == "/" and entry_type != "d":
+            raise ExtractError(
+                f"ostree ls root entry is not a directory: {line!r}"
+            )
         if path in seen:
             raise ExtractError(f"ostree ls duplicate path: {path!r}")
         seen.add(path)
@@ -595,22 +728,46 @@ def extract_flatpak(path):
         repo = str(Path(tmp) / "repo")
         run_tool(["ostree", f"--repo={repo}", "init", "--mode=archive-z2"])
         run_tool(["flatpak", "build-import-bundle", repo, str(path)])
-        refs = run_tool(["ostree", f"--repo={repo}", "refs"]).decode(
-            "utf-8", "replace"
-        ).split()
-        if len(refs) != 1:
+        # Strict UTF-8 throughout: replacement decoding would
+        # collapse distinct invalid bytes in the ref, the
+        # metadata, or a payload path into identical meta.
+        refs_text = decode_meta(
+            run_tool(["ostree", f"--repo={repo}", "refs"]),
+            f"{path.name!r} imported refs",
+        )
+        refs = refs_text.split()
+        if len(refs) != 1 or any(
+            ord(char) < 0x20 or ord(char) == 0x7F for char in refs[0]
+        ):
             raise ExtractError(
                 f"{path.name!r} imported refs are not exactly one: {refs!r}"
             )
         ref = refs[0]
-        metadata = run_tool(
+        metadata_bytes = run_tool(
             ["ostree", f"--repo={repo}", "cat", ref, "/metadata"]
-        ).decode("utf-8", "replace")
-        listing = run_tool(
-            ["ostree", f"--repo={repo}", "ls", "-R", "-C", ref]
-        ).decode("utf-8", "replace")
-    meta = f"ref={ref}\n" + metadata.rstrip("\n") + "\n"
-    return meta, flatpak_rows(listing)
+        )
+        metadata = decode_meta(
+            metadata_bytes, f"{path.name!r} flatpak metadata"
+        )
+        listing = decode_meta(
+            run_tool(
+                ["ostree", f"--repo={repo}", "ls", "-R", "-C", ref]
+            ),
+            f"{path.name!r} ostree listing",
+        )
+    rows = flatpak_rows(listing)
+    if not any(row.startswith("/metadata f ") for row in rows):
+        # The metadata file's mode and digest ride its
+        # payload row; a listing without it leaves the meta
+        # content unanchored.
+        raise ExtractError(
+            f"{path.name!r} ostree listing lacks a regular "
+            "/metadata payload row"
+        )
+    meta = f"ref={ref}\n" + metadata
+    if not meta.endswith("\n"):
+        meta += "\n"
+    return meta, rows
 
 
 def extract(path):
@@ -629,27 +786,121 @@ def extract(path):
 def write_pair(meta_out, meta, payload_out, rows):
     """Write both evidence files or neither.
 
-    Both temporaries are written before either replace, so
-    a payload path in a missing directory cannot leave a
-    fresh meta beside a stale or absent payload. Write
-    failures are named errors, and temporaries are removed.
+    Both targets are preflighted (distinct paths, existing
+    parent directories, no directory/symlink/FIFO target)
+    and both temporaries are written before either replace,
+    so a payload path in a missing directory or naming a
+    directory cannot leave a fresh meta beside a stale or
+    absent payload. Existing targets are renamed aside
+    first; a failure at either replace rolls every target
+    back to its prior state (content restored, or absence
+    restored) and removes temporaries and backups. Every
+    failure is a named ExtractError.
     """
     payload = "".join(row + "\n" for row in rows)
+    targets = [(meta_out, meta), (payload_out, payload)]
+    resolved = [out.resolve() for out, _text in targets]
+    if resolved[0] == resolved[1]:
+        raise ExtractError(
+            f"evidence write failed: meta and payload outputs "
+            f"are the same path: {meta_out!r}"
+        )
+    existing = []
+    for out, _text in targets:
+        parent_info, parent_error = _lstat(out.parent)
+        if parent_error is not None or not stat.S_ISDIR(
+            parent_info.st_mode
+        ):
+            raise ExtractError(
+                f"evidence write failed: output directory "
+                f"{out.parent!r} is not an existing directory"
+            )
+        info, error = _lstat(out)
+        if error is not None:
+            if error.errno not in (errno.ENOENT, errno.ENOTDIR):
+                raise ExtractError(
+                    f"evidence write failed: {out!r}: {error!r}"
+                )
+            existing.append(False)
+        elif not stat.S_ISREG(info.st_mode):
+            raise ExtractError(
+                f"evidence write failed: output {out!r} exists "
+                "and is not a regular file"
+            )
+        else:
+            existing.append(True)
+    if all(existing):
+        first, second = (os.stat(out) for out, _text in targets)
+        if (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino):
+            raise ExtractError(
+                "evidence write failed: meta and payload outputs "
+                "are the same file"
+            )
     tmps = []
+    backups = [None, None]
+    replaced = [False, False]
     try:
-        for out, text in ((meta_out, meta), (payload_out, payload)):
-            tmp = out.with_name(out.name + ".tmp")
-            tmp.write_text(text)
-            tmps.append((tmp, out))
-        for tmp, out in tmps:
-            os.replace(tmp, out)
+        for out, text in targets:
+            fd, tmp_name = tempfile.mkstemp(
+                dir=out.parent, prefix=out.name + ".", suffix=".tmp"
+            )
+            tmps.append(Path(tmp_name))
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+        for index, (out, _text) in enumerate(targets):
+            if existing[index]:
+                fd, backup_name = tempfile.mkstemp(
+                    dir=out.parent, prefix=out.name + ".", suffix=".bak"
+                )
+                os.close(fd)
+                backups[index] = Path(backup_name)
+                os.replace(out, backups[index])
+        for index, (out, _text) in enumerate(targets):
+            os.replace(tmps[index], out)
+            replaced[index] = True
     except OSError as error:
-        for tmp, _out in tmps:
+        rollback_errors = []
+        for index, (out, _text) in enumerate(targets):
+            try:
+                if replaced[index] or backups[index] is not None:
+                    try:
+                        out.unlink()
+                    except FileNotFoundError:
+                        pass
+                if backups[index] is not None:
+                    os.replace(backups[index], out)
+                    backups[index] = None
+            except OSError as rollback_error:
+                rollback_errors.append(repr(rollback_error))
+        for tmp in tmps:
             try:
                 tmp.unlink()
             except OSError:
                 pass
-        raise ExtractError(f"evidence write failed: {error!r}") from error
+        for backup in backups:
+            if backup is not None:
+                try:
+                    backup.unlink()
+                except OSError:
+                    pass
+        detail = f"evidence write failed: {error!r}"
+        if rollback_errors:
+            detail += f"; rollback also failed: {rollback_errors!r}"
+        raise ExtractError(detail) from error
+    for backup in backups:
+        if backup is not None:
+            try:
+                backup.unlink()
+            except OSError:
+                pass
+
+
+def _lstat(path):
+    """(lstat result, None) or (None, OSError); never raises."""
+    try:
+        return os.lstat(path), None
+    except OSError as error:
+        return None, error
 
 
 def main(argv):

@@ -42,8 +42,11 @@ Nesting any of them inside the engine container duplicates
 isolation and needs privileges that defeat it. They fit the
 provider-owns-root execution mode: the engine skips root
 preparation and staging, and the provider tool owns the root.
-No wrapper is implemented or claimed; the prepared-root plan
-above is the implemented path.
+No wrapper is implemented, so deb, Arch, apk, and flatpak do not
+advertise provider-owns-root and their plans refuse it, naming
+the missing wrapper; the prepared-root plan above is the
+implemented path. Advertising the mode with the prepared-root
+plan would run it in a root nothing prepared or staged.
 
 ## Rejected
 
@@ -79,11 +82,22 @@ entry covers the synthetic one. Declaration names are unique
 pkgname, or source-input name with a different origin is
 refused rather than resolved first-wins, and the target
 architecture must be a concrete arch/distro token, not
-`any`/`all`/`noarch`. Build cwd: source root for deb (`.changes` lands in its
-parent), recipe directory for arch/apk. The prepared root is
+`any`/`all`/`noarch`. Step cwd: a step with no workdir runs at
+the root in every executor, and install argv is root-relative
+(deb `./deps/...`, Arch `deps/...`, rpm `--root .`); build cwd
+is the source root for deb (`.changes` lands in its parent) and
+the recipe directory for Arch/apk. The prepared root is
 a target-architecture root; cross-building is unsupported.
-Builds run as a non-root builder user (makepkg/abuild refuse
-root).
+Install steps run as root; builds run as a non-root builder
+user (makepkg/abuild refuse root).
+
+Executor deployment is an open blocker, not decided here: the
+binary runs steps in-root, the per-step container executor is
+library-only, and a root engine refuses build-user steps
+because it cannot clear supplementary groups (`setgroups`)
+before dropping identity. A claimed deb/Arch build needs one
+shape proven end to end — root install steps, then build-user
+build steps, in one plan.
 
 The parser crates pull a large transitive tree (alpm-srcinfo
 includes its PKGBUILD bridge, unused here); that is the price

@@ -318,9 +318,12 @@ pub(crate) fn test_request(
 
 /// Run plan steps through a container executor whose mount
 /// point is not expansion-safe, recording invocations. Backends
-/// whose argv/environment carry no root-relative path (deb,
-/// Arch, flatpak: relative argv, typed workdir) run unchanged;
-/// apk and rpm refuse in their own tests.
+/// whose argv/environment carry no root-relative path (deb and
+/// Arch always; flatpak with no resolved runtime/SDK
+/// dependency: relative argv, typed workdir) run unchanged;
+/// apk, rpm, and flatpak with a resolved pair (its pinned
+/// installation-directory environment) refuse in their own
+/// tests.
 #[cfg(test)]
 pub(crate) fn run_steps_under_expansion_unsafe_mount(
     steps: &[buildcrab_core::install::Step],

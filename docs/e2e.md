@@ -135,9 +135,14 @@ engine turns the pin red and the workaround comes out.
   is a comment the backend reads.
 - **Dependency installation.** Deb, Arch, and rpm plans carry
   install steps over staged `deps/...` files and the engine
-  executes them at the root; flatpak runtime/SDK installation is
-  unsupported and a plan with resolved dependencies refuses; apk
-  installs through `abuild -r` (see above). The corpus harness
+  executes them at the root; a flatpak plan installs exactly
+  the declared runtime/SDK pair staged as `.flatpak` bundles
+  into the root's `var/lib/flatpak` (every flatpak
+  installation directory pinned inside the root on the
+  install and builder steps, after uninstalling whatever
+  the system directory already held) and refuses any other
+  resolved dependency, RPM/tarball runtime unpack included;
+  apk installs through `abuild -r` (see above). The corpus harness
   runs no install step, so corpus images preinstall the declared
   dependencies and install argv is unit-tested, not corpus-proven.
   Arch `PKGDEST` is harness-set environment; the apk plan sets

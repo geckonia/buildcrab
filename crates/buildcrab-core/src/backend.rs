@@ -979,8 +979,10 @@ pub trait RecipeBackend: Send + Sync {
     fn recipe_patterns(&self) -> &'static [&'static str];
 
     /// Fixed recipe name the backend's build tool requires, if
-    /// any (`PKGBUILD`, `debian/control`, `APKBUILD`). Refused
-    /// at init when the request recipe is named differently.
+    /// any (`PKGBUILD`, `APKBUILD`). Refused at init when the
+    /// request recipe is named differently. Multi-form
+    /// backends return `None` and validate the form in
+    /// declare/plan.
     fn recipe_name(&self) -> Option<&'static str> {
         None
     }

@@ -753,10 +753,6 @@ impl RecipeBackend for DebBackend {
         &["debian/control", "*.dsc"]
     }
 
-    fn recipe_name(&self) -> Option<&'static str> {
-        Some("debian/control")
-    }
-
     fn supported_request_fields(&self) -> &'static [&'static str] {
         &["checks"]
     }
@@ -1274,6 +1270,31 @@ mod tests {
                 DebBackend::new()
                     .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
                     .is_ok(),
+                "{recipe}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn init_accepts_both_recipe_forms() {
+        // Multi-form backend: init must not refuse the .dsc
+        // form before declare/plan can classify it. Other
+        // names stay refused by declare/plan (covered by
+        // recipe_name_must_be_control_or_dsc).
+        use buildcrab_core::backend::validate_backend_init;
+        let control = "Source: hello\n\nPackage: hello\nArchitecture: amd64\n";
+        let (dir, mut request) = fixture(control);
+        for recipe in [
+            "debian/control",
+            "sub/debian/control",
+            "hello_1.0.dsc",
+            "sub/hello_1.0.dsc",
+        ] {
+            request = request.with_recipe(PathBuf::from(recipe)).unwrap();
+            assert_eq!(
+                validate_backend_init(&request, &DebBackend::new()).unwrap(),
+                ExecutionMode::EngineRoot,
                 "{recipe}"
             );
         }

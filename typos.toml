@@ -11,3 +11,5 @@ bc = "bc"
 bi = "bi"
 br = "br"
 bd = "bd"
+# POSIX open flag name (O_WRONLY).
+wronly = "wronly"

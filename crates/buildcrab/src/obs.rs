@@ -3870,6 +3870,9 @@ mod tests {
         assert!(!root.join(TOPDIR).join("same_result_marker").exists());
     }
 
+    // Layout rendering creates the .build.packages symlink;
+    // Windows symlink creation needs a privilege CI lacks.
+    #[cfg(unix)]
     #[test]
     fn statistics_second_run_replaces_block() {
         let dir = tempfile::tempdir().unwrap();
@@ -4352,6 +4355,9 @@ mod tests {
         assert!(x_marked.join(ENGINE_MARKER).is_file());
     }
 
+    // Layout rendering creates the .build.packages symlink;
+    // Windows symlink creation needs a privilege CI lacks.
+    #[cfg(unix)]
     #[test]
     fn statistics_cleared_on_init_and_layout_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -4440,6 +4446,9 @@ mod tests {
         );
     }
 
+    // Layout rendering creates the .build.packages symlink;
+    // Windows symlink creation needs a privilege CI lacks.
+    #[cfg(unix)]
     #[test]
     fn buildenv_omits_unset_incarnation() {
         let dir = tempfile::tempdir().unwrap();

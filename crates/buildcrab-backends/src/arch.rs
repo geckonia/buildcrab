@@ -345,8 +345,10 @@ impl RecipeBackend for ArchBackend {
         let mut build_step = Step::build("makepkg", BuildCommand::new("makepkg", args)?)
             .with_workdir(workdir(&recipe_dir)?);
         if let Some(jobs) = request.jobs() {
-            build_step =
-                build_step.with_env(BTreeMap::from([("MAKEFLAGS".into(), format!("-j{jobs}"))]));
+            build_step = build_step.with_env(BTreeMap::from([(
+                "MAKEFLAGS".into(),
+                format!("-j{jobs}").into(),
+            )]));
         }
         let spec = ArtifactSpec::new(
             "pkg.tar.zst",
@@ -492,6 +494,27 @@ mod tests {
             plan.build_steps()[0].effective_workdir().as_str(),
             "/SOURCES"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn steps_run_under_shell_unsafe_mount_point() {
+        // No step text carries a root-relative path: install
+        // argv is `deps/...`, the build workdir is typed, so a
+        // shell-unsafe mount point changes only the typed
+        // `--workdir`/`--mount` values.
+        let (dir, request) = fixture(true);
+        let plan = ArchBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let invocations = super::super::run_steps_under_shell_unsafe_mount(plan.build_steps());
+        assert_eq!(invocations.len(), 1);
+        let args = &invocations[0].args;
+        assert!(
+            args.contains(&"--workdir=/build root/SOURCES".to_owned()),
+            "{args:?}"
+        );
+        assert!(args.contains(&"makepkg".to_owned()), "{args:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

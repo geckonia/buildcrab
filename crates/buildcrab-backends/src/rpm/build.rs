@@ -6,6 +6,7 @@ use std::path::Path;
 
 use buildcrab_core::backend::{BackendError, BuildCommand};
 use buildcrab_core::contract::BuildRequest;
+use buildcrab_core::runner::{PosixPath, StepText};
 
 use crate::rpm::config::{RpmConfig, Stage};
 
@@ -70,7 +71,17 @@ pub(crate) fn validate_token(what: &str, value: &str) -> Result<(), BackendError
 /// `--define` pairs (caller data plus engine `_topdir`, plus
 /// `_smp_mflags` when jobs are set), `--with`/`--without` toggles,
 /// then the recipe path as given. The request distro identifier is
-/// not interpreted; distro macros arrive as config data.
+/// not interpreted; distro macros arrive as config data. A
+/// relative config topdir is root-relative: the `_topdir`
+/// define carries it as a root-relative path for the executor
+/// to resolve against the mount point or prepared root
+/// directory, so it is absolute in the executor namespace and
+/// never names the host layout root. An absolute topdir is
+/// caller data in the executor namespace and passes through.
+/// Topdir and buildroot must be shell-safe either way:
+/// `_topdir` and the buildroot expand into spec shell
+/// sections, and a relative topdir's resolved prefix is
+/// checked by the executor at resolution.
 pub fn rpmbuild_command(
     config: &RpmConfig,
     request: &BuildRequest,
@@ -92,6 +103,22 @@ pub fn rpmbuild_command_for_stage(
     validate_token("target architecture", request.arch())?;
     buildcrab_core::contract::validate_canonical_distro(request.distro().id())
         .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+    for (what, path) in [
+        ("topdir", Some(config.topdir())),
+        ("buildroot", config.buildroot()),
+    ] {
+        let Some(path) = path else { continue };
+        let Some(text) = path.to_str() else {
+            return Err(BackendError::InvalidRecipe(format!(
+                "{what} is not valid UTF-8"
+            )));
+        };
+        if !buildcrab_core::runner::shell_safe_path(text) {
+            return Err(BackendError::Unsupported(format!(
+                "{what} {text:?} is not shell-safe: it expands into spec shell sections"
+            )));
+        }
+    }
     let Some(recipe) = request.recipe().to_str() else {
         return Err(BackendError::InvalidRecipe(
             "recipe path is not valid UTF-8".into(),
@@ -109,37 +136,67 @@ pub fn rpmbuild_command_for_stage(
         macros.define("_smp_mflags", format!("-j{jobs}"))?;
     }
 
-    let mut args = vec![
-        stage.flag().to_owned(),
-        "--target".to_owned(),
-        request.arch().to_owned(),
+    let mut args: Vec<StepText> = vec![
+        stage.flag().into(),
+        "--target".into(),
+        request.arch().into(),
     ];
     if let Some(buildroot) = config.buildroot() {
-        args.push("--buildroot".to_owned());
-        args.push(buildroot.to_string_lossy().into_owned());
+        args.push("--buildroot".into());
+        args.push(buildroot.to_string_lossy().into_owned().into());
     }
-    args.extend(macros.define_args()?);
+    let mut define_args: Vec<StepText> = macros
+        .define_args()?
+        .into_iter()
+        .map(StepText::literal)
+        .collect();
+    if config.topdir().is_relative() {
+        // Replace the literal `_topdir <relative>` define with
+        // the same define carrying a root-relative path, in
+        // place, so argv order is unchanged.
+        let topdir = config.topdir();
+        let literal = format!(
+            "_topdir {}",
+            topdir.to_str().ok_or_else(|| {
+                BackendError::InvalidRecipe("topdir is not valid UTF-8".into())
+            })?
+        );
+        let root_path = if topdir.as_os_str() == "." {
+            PosixPath::root()
+        } else {
+            PosixPath::new(format!("/{}", buildcrab_core::backend::posix_path(topdir)?))
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?
+        };
+        let slot = define_args
+            .iter_mut()
+            .find(|arg| arg.as_literal() == Some(literal.as_str()))
+            .ok_or_else(|| {
+                BackendError::Unsupported("engine _topdir define is missing from macro argv".into())
+            })?;
+        *slot = StepText::literal_then_root_path("_topdir ", root_path);
+    }
+    args.extend(define_args);
     for feature in config.with() {
-        args.push("--with".to_owned());
-        args.push(feature.clone());
+        args.push("--with".into());
+        args.push(feature.clone().into());
     }
     for feature in config.without() {
-        args.push("--without".to_owned());
-        args.push(feature.clone());
+        args.push("--without".into());
+        args.push(feature.clone().into());
     }
     for (enabled, flag) in [
         (config.nodeps(), "--nodeps"),
         (config.nocheck(), "--nocheck"),
     ] {
         if enabled {
-            args.push(flag.to_owned());
+            args.push(flag.into());
         }
     }
     if let Some(flag) = config.verbosity().flag() {
-        args.push(flag.to_owned());
+        args.push(flag.into());
     }
-    args.push(buildcrab_core::backend::posix_path(Path::new(recipe))?);
-    BuildCommand::new("rpmbuild", args)
+    args.push(buildcrab_core::backend::posix_path(Path::new(recipe))?.into());
+    BuildCommand::new_typed("rpmbuild", args)
 }
 
 #[cfg(test)]
@@ -189,6 +246,33 @@ mod tests {
                 "demo.spec",
             ]
         );
+    }
+
+    #[test]
+    fn shell_unsafe_topdir_and_buildroot_refused() {
+        // `_topdir` and the buildroot expand into spec shell
+        // sections; a shell-unsafe literal refuses at command
+        // construction, relative or absolute. The resolved
+        // prefix of a relative topdir is the executor's check.
+        for topdir in [
+            "my topdir",
+            "/build root/topdir",
+            "topdir*",
+            "/build$HOME/topdir",
+        ] {
+            let config = RpmConfig::new(topdir).unwrap();
+            let error = rpmbuild_command(&config, &request()).unwrap_err();
+            assert!(
+                error.to_string().contains("shell-safe"),
+                "{topdir}: {error}"
+            );
+        }
+        let mut config = RpmConfig::default();
+        config
+            .set_buildroot(Some(std::path::PathBuf::from("/build root")))
+            .unwrap();
+        let error = rpmbuild_command(&config, &request()).unwrap_err();
+        assert!(error.to_string().contains("shell-safe"), "{error}");
     }
 
     #[test]
@@ -290,7 +374,9 @@ mod tests {
                 "--buildroot",
                 "/build/root",
                 "--define",
-                "_topdir topdir",
+                // Relative topdir is root-relative; the
+                // executor resolves it against the root.
+                "_topdir /topdir",
                 "--nodeps",
                 "--nocheck",
                 "--quiet",

@@ -454,16 +454,14 @@ impl RpmBackend {
             .clone()
             .with_recipe(recipe_destination)
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
-        // Staging destinations stay root-relative, but the
-        // rpmbuild _topdir macro must be absolute: rpmbuild cds
-        // into the build directory, where a relative _topdir
-        // breaks %{SOURCE0} expansion.
-        let mut build_config = config.clone();
-        build_config.set_topdir(request.root_layout().root().join(config.topdir()))?;
-        let build_step = Step::build(
-            "rpmbuild",
-            rpmbuild_command(&build_config, &staged_request)?,
-        );
+        // The _topdir macro must be absolute when rpmbuild
+        // runs — it cds into the build directory, where a
+        // relative _topdir breaks %{SOURCE0} expansion — but
+        // absolute in the executor namespace, not the host
+        // layout root. The config topdir stays root-relative
+        // here; the command carries it as a root-relative path
+        // for the executor to resolve.
+        let build_step = Step::build("rpmbuild", rpmbuild_command(&config, &staged_request)?);
 
         // Artifacts: exact expected paths only. A summary whose
         // expected names cannot be derived fails closed; no
@@ -1219,6 +1217,164 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap_err();
         assert!(error.to_string().contains("installonly"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn container_executor_resolves_topdir_under_mount_point() {
+        use std::sync::{Arc, Mutex};
+
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+        use buildcrab_core::install::StepExecutor;
+        use buildcrab_core::runner::{
+            BuildUser, ContainerEngine, ContainerExecutor, Invocation, ProcessError,
+            ProcessExecutor, ProcessOutcome, RootSpec,
+        };
+
+        // Host root and mount point differ: `_topdir` must
+        // address the topdir as the container sees it, or
+        // rpmbuild writes outside the collected tree.
+        let (dir, _) = plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let layout = RootLayout::new("/srv/root")
+            .unwrap()
+            .with_sources("TOPDIR/SOURCES")
+            .unwrap()
+            .with_build("TOPDIR/BUILD")
+            .unwrap()
+            .with_other("TOPDIR/OTHER")
+            .unwrap()
+            .with_rpms("TOPDIR/RPMS")
+            .unwrap()
+            .with_srpms("TOPDIR/SRPMS")
+            .unwrap();
+        let request = BuildRequest::new(
+            None,
+            "demo.spec",
+            dir.clone(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            layout,
+        )
+        .unwrap();
+        let built = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+
+        #[derive(Clone, Default)]
+        struct Recording(Arc<Mutex<Vec<Invocation>>>);
+        impl ProcessExecutor for Recording {
+            fn execute(
+                &mut self,
+                invocation: &Invocation,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<ProcessOutcome, ProcessError> {
+                self.0.lock().unwrap().push(invocation.clone());
+                Ok(ProcessOutcome::exited(0))
+            }
+        }
+        let recording = Recording::default();
+        let root = RootSpec::new(
+            PathBuf::from("/srv/root"),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/rpm:latest",
+            root,
+            Box::new(recording.clone()),
+        )
+        .unwrap();
+        executor.run_step(&built.build_steps()[0], None).unwrap();
+        let invocations = recording.0.lock().unwrap();
+        let args = &invocations[0].args;
+        assert!(
+            args.contains(&"_topdir /buildroot/TOPDIR".to_owned()),
+            "{args:?}"
+        );
+        // The bind mount source names the host root; no step
+        // argument may.
+        assert!(
+            !args.iter().any(|arg| arg.contains("_topdir /srv/root")),
+            "{args:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn container_executor_refuses_shell_unsafe_mount_point_for_topdir() {
+        use std::sync::{Arc, Mutex};
+
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+        use buildcrab_core::install::StepExecutor;
+        use buildcrab_core::runner::{
+            BuildUser, ContainerEngine, ContainerExecutor, Invocation, PosixPath, ProcessError,
+            ProcessExecutor, ProcessOutcome, RootSpec,
+        };
+
+        // `_topdir` expands into spec shell sections, so an
+        // unsafe mount point refuses before rpmbuild runs, the
+        // same shape as the apk signing environment.
+        let (dir, _) = plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let layout = RootLayout::new("/srv/root")
+            .unwrap()
+            .with_sources("TOPDIR/SOURCES")
+            .unwrap()
+            .with_build("TOPDIR/BUILD")
+            .unwrap()
+            .with_other("TOPDIR/OTHER")
+            .unwrap()
+            .with_rpms("TOPDIR/RPMS")
+            .unwrap()
+            .with_srpms("TOPDIR/SRPMS")
+            .unwrap();
+        let request = BuildRequest::new(
+            None,
+            "demo.spec",
+            dir.clone(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            layout,
+        )
+        .unwrap();
+        let built = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+
+        #[derive(Clone, Default)]
+        struct Recording(Arc<Mutex<Vec<Invocation>>>);
+        impl ProcessExecutor for Recording {
+            fn execute(
+                &mut self,
+                invocation: &Invocation,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<ProcessOutcome, ProcessError> {
+                self.0.lock().unwrap().push(invocation.clone());
+                Ok(ProcessOutcome::exited(0))
+            }
+        }
+        let recording = Recording::default();
+        let root = RootSpec::new(
+            PathBuf::from("/srv/root"),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap()
+        .with_mount_point(PosixPath::new("/build root").unwrap())
+        .unwrap();
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/rpm:latest",
+            root,
+            Box::new(recording.clone()),
+        )
+        .unwrap();
+        let error = executor
+            .run_step(&built.build_steps()[0], None)
+            .unwrap_err();
+        assert!(error.message.contains("shell-safe"), "{}", error.message);
+        assert!(recording.0.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

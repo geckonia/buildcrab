@@ -615,16 +615,11 @@ fn run_case(case: &Case) {
                 .expect("distro release"),
             None => DistroConfig::new(case.distro).expect("distro config"),
         },
-        // The rpm plan derives an absolute _topdir and the apk
-        // plan absolute REPODEST and keys-directory paths from
-        // the layout root; inside the container that root is the
-        // staged source tree.
-        RootLayout::new(if matches!(case.backend, "rpm" | "apk") {
-            PathBuf::from("/buildroot/home/abuild/src")
-        } else {
-            case_root.path.clone()
-        })
-        .expect("root layout"),
+        // The layout root is the host case root for every
+        // backend: plan argv and environment paths are
+        // root-relative and resolve at execution against the
+        // root as the step sees it, never the host root.
+        RootLayout::new(case_root.path.clone()).expect("root layout"),
     )
     .expect("build request");
     let registry = registry();
@@ -732,35 +727,39 @@ fn run_case(case: &Case) {
         }
     }
     relabel_root(&case_root.path);
-    let commands: Vec<StepRun> = plan
-        .build_steps()
-        .iter()
-        .map(|step| {
-            let mut env = case_env(case);
-            env.extend(
-                step.env
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
-            let mut args = step.command.args().to_vec();
-            if let Some(strip) = case.strip_plan_arg
-                && let Some(position) = args.iter().position(|arg| arg == strip)
-            {
-                args.remove(position);
-            }
-            StepRun {
-                command: BuildCommand::new(step.command.program(), args)
-                    .expect("plan step names a program"),
-                env,
-                // Plan workdirs are root-relative; the staged
-                // source tree is the harness root stand-in.
-                workdir: match &step.workdir {
-                    Some(workdir) => format!("/home/abuild/src{}", workdir.as_str()),
-                    None => "/home/abuild/src".into(),
-                },
-            }
-        })
-        .collect();
+    let commands: Vec<StepRun> =
+        plan.build_steps()
+            .iter()
+            .map(|step| {
+                let mut env = case_env(case);
+                // Root-relative step paths resolve against the
+                // staged source tree, the harness root stand-in
+                // inside the container.
+                env.extend(step.env.iter().map(|(key, value)| {
+                    (key.clone(), value.resolve("/buildroot/home/abuild/src"))
+                }));
+                let mut args = step
+                    .command
+                    .resolved_args("/buildroot/home/abuild/src")
+                    .expect("shell-safe root prefix");
+                if let Some(strip) = case.strip_plan_arg
+                    && let Some(position) = args.iter().position(|arg| arg == strip)
+                {
+                    args.remove(position);
+                }
+                StepRun {
+                    command: BuildCommand::new(step.command.program(), args)
+                        .expect("plan step names a program"),
+                    env,
+                    // Plan workdirs are root-relative; the staged
+                    // source tree is the harness root stand-in.
+                    workdir: match &step.workdir {
+                        Some(workdir) => format!("/home/abuild/src{}", workdir.as_str()),
+                        None => "/home/abuild/src".into(),
+                    },
+                }
+            })
+            .collect();
 
     let mut executor = LogExecutor { log: String::new() };
     let mut outcome = ProcessOutcome::exited(0);

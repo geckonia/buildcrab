@@ -91,7 +91,19 @@ architecture must be a concrete arch/distro token, not
 the root in every executor, and install argv is root-relative
 (deb `./deps/...`, Arch `deps/...`, rpm `--root .`); build cwd
 is the source root for deb (`.changes` lands in its parent) and
-the recipe directory for Arch/apk. The prepared root is
+the recipe directory for Arch/apk. Step argv and environment
+paths inside the root are root-relative (`StepText`): the
+executor resolves them against the root as the step sees it —
+container mount point or prepared root directory — never the
+host layout root, so apk `REPODEST`/`ABUILD_USERDIR`/`APK` and
+rpm `_topdir` name the collected tree when host root and mount
+point differ. A resolved root path must be shell-safe: those
+values are shell-split, sourced, or expanded into spec shell
+sections downstream, so the executor refuses a shell-unsafe
+mount point or prepared root directory before the step runs.
+deb, Arch, and flatpak steps carry no root-relative path
+(relative argv, typed workdir) and run under any mount point.
+The prepared root is
 a target-architecture root; cross-building is unsupported.
 Install steps run as root; builds run as a non-root builder
 user (makepkg/abuild refuse root).

@@ -1174,7 +1174,10 @@ modules:
         )
         .unwrap();
         let command = bundle(&manifest, "x86_64", None).unwrap();
-        assert_eq!(command.args().last().map(String::as_str), Some("stable"));
+        assert_eq!(
+            command.args().last().and_then(|arg| arg.as_literal()),
+            Some("stable")
+        );
         assert_eq!(
             bundle_file_name(&manifest, None).unwrap(),
             "org.example.App-0.flatpak"
@@ -1691,7 +1694,7 @@ modules:
                 .command
                 .args()
                 .last()
-                .map(String::as_str),
+                .and_then(|arg| arg.as_literal()),
             Some("SOURCES/flatpak.yaml")
         );
         assert_eq!(plan.build_steps()[1].command.program(), "flatpak");
@@ -1814,7 +1817,7 @@ modules:
                 .command
                 .args()
                 .last()
-                .map(String::as_str),
+                .and_then(|arg| arg.as_literal()),
             Some("SOURCES/sub/flatpak.yaml")
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1996,36 +1999,70 @@ modules:
         assert!(
             builder
                 .args()
-                .contains(&"--repo=usr/src/packages/BUILD/repo".to_owned()),
+                .iter()
+                .any(|arg| arg == "--repo=usr/src/packages/BUILD/repo"),
             "{:?}",
             builder.args()
         );
         assert!(
             builder
                 .args()
-                .contains(&"usr/src/packages/BUILD/build-dir".to_owned()),
+                .iter()
+                .any(|arg| arg == "usr/src/packages/BUILD/build-dir"),
             "{:?}",
             builder.args()
         );
         assert_eq!(
-            builder.args().last().map(String::as_str),
+            builder.args().last().and_then(|arg| arg.as_literal()),
             Some("usr/src/packages/SOURCES/flatpak.yaml")
         );
         let bundle = &built.build_steps()[1].command;
         assert!(
             bundle
                 .args()
-                .contains(&"usr/src/packages/BUILD/repo".to_owned()),
+                .iter()
+                .any(|arg| arg == "usr/src/packages/BUILD/repo"),
             "{:?}",
             bundle.args()
         );
         assert!(
             bundle
                 .args()
-                .contains(&"usr/src/packages/OTHER/org.example.App-1.2.flatpak".to_owned()),
+                .iter()
+                .any(|arg| arg == "usr/src/packages/OTHER/org.example.App-1.2.flatpak"),
             "{:?}",
             bundle.args()
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn steps_run_under_shell_unsafe_mount_point() {
+        // No step text carries a root-relative path: builder
+        // and bundle argv are layout-relative paths run at the
+        // typed root workdir, so a shell-unsafe mount point
+        // changes only the typed `--workdir`/`--mount` values.
+        let backend = FlatpakBackend::default();
+        let (dir, bound) = write_manifest("unsafe-mount", LOCAL_YAML, bound_request());
+        let built = plan(&backend, &bound).unwrap();
+        let invocations = super::super::run_steps_under_shell_unsafe_mount(built.build_steps());
+        assert_eq!(invocations.len(), 2);
+        for invocation in &invocations {
+            assert!(
+                invocation
+                    .args
+                    .contains(&"--workdir=/build root".to_owned()),
+                "{:?}",
+                invocation.args
+            );
+            // Typed bind targets name the mount point; no
+            // environment value carries it into a shell.
+            assert!(
+                !invocation.args.iter().any(|arg| arg.starts_with("--env=")),
+                "{:?}",
+                invocation.args
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

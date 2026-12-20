@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::Stage;
 use crate::backend::BuildCommand;
 use crate::metrics::{Metrics, Timer, stage_metric};
-use crate::runner::{PosixPath, RunAs, validate_env};
+use crate::runner::{PosixPath, RunAs, StepText, validate_env};
 
 /// Install phase. Phases run in declaration order: preparation,
 /// bulk install without scriptlets, the scriptlet pass, then
@@ -55,7 +55,10 @@ pub struct Step {
     pub phase: Option<InstallPhase>,
     pub command: BuildCommand,
     pub run_as: RunAs,
-    pub env: BTreeMap<String, String>,
+    /// Environment as planned: literal values and root-relative
+    /// paths the executor resolves against the root as the step
+    /// sees it. See [`StepText`].
+    pub env: BTreeMap<String, StepText>,
     /// Working directory inside the root. `None` is the root
     /// itself (`/`), never an executor default such as the
     /// build user's home: relative argv (staged `deps/...`
@@ -104,7 +107,7 @@ impl Step {
         self
     }
 
-    pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
+    pub fn with_env(mut self, env: BTreeMap<String, StepText>) -> Self {
         self.env = env;
         self
     }
@@ -167,7 +170,7 @@ impl InstallPlan {
             }
             previous = Some(phase);
             for (key, value) in &step.env {
-                validate_env(key, value).map_err(|error| PlanError::InvalidEnv {
+                validate_env(key, &value.resolve("")).map_err(|error| PlanError::InvalidEnv {
                     step_id: step.id.clone(),
                     detail: error.to_string(),
                 })?;
@@ -197,7 +200,7 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), PlanError> {
             return Err(PlanError::DuplicateStepId(step.id.clone()));
         }
         for (key, value) in &step.env {
-            validate_env(key, value).map_err(|error| PlanError::InvalidEnv {
+            validate_env(key, &value.resolve("")).map_err(|error| PlanError::InvalidEnv {
                 step_id: step.id.clone(),
                 detail: error.to_string(),
             })?;
@@ -700,7 +703,7 @@ mod tests {
         assert!(matches!(
             InstallPlan::new(vec![
                 step("bulk", InstallPhase::Bulk)
-                    .with_env(BTreeMap::from([("1BAD".to_owned(), "x".to_owned())])),
+                    .with_env(BTreeMap::from([("1BAD".to_owned(), "x".into())])),
             ]),
             Err(PlanError::InvalidEnv { .. })
         ));

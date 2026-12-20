@@ -2369,8 +2369,15 @@ impl BuildRequest {
 
     /// Set extra dependency names the caller placed files for.
     pub fn with_extra_packages(mut self, packages: Vec<String>) -> Result<Self, ContractError> {
+        let mut seen = std::collections::BTreeSet::new();
         for package in &packages {
             validate_token("extra_packages", package)?;
+            if !seen.insert(package.clone()) {
+                return Err(ContractError::InvalidField {
+                    field: "extra_packages",
+                    reason: "must not repeat an extra package",
+                });
+            }
         }
         self.extra_packages = packages;
         Ok(self)
@@ -3441,12 +3448,10 @@ impl TryFrom<RawBackendInfo> for BackendInfo {
     type Error = ContractError;
 
     fn try_from(raw: RawBackendInfo) -> Result<Self, ContractError> {
-        let mut info = BackendInfo::new(raw.id)?;
-        info = info.with_capabilities(raw.capabilities)?;
-        info.execution_modes = raw.execution_modes;
-        info.claimed = raw.claimed;
-        info.validate()?;
-        Ok(info)
+        BackendInfo::new(raw.id)?
+            .with_capabilities(raw.capabilities)?
+            .with_execution_modes(raw.execution_modes)?
+            .with_claimed(raw.claimed)
     }
 }
 
@@ -3527,16 +3532,25 @@ impl BackendInfo {
         Ok(())
     }
 
-    /// Set the supported execution modes.
-    pub fn with_execution_modes(mut self, modes: Vec<ExecutionMode>) -> Self {
+    /// Set the supported execution modes: non-empty and
+    /// duplicate-free, and still covering every claimed entry
+    /// already set.
+    pub fn with_execution_modes(
+        mut self,
+        modes: Vec<ExecutionMode>,
+    ) -> Result<Self, ContractError> {
         self.execution_modes = modes;
-        self
+        self.validate()?;
+        Ok(self)
     }
 
-    /// Set the claimed entries.
-    pub fn with_claimed(mut self, claimed: Vec<ClaimedEntry>) -> Self {
+    /// Set the claimed entries: each entry's format must name
+    /// this backend, its mode must be a declared execution mode
+    /// (set modes first), and entries must not repeat.
+    pub fn with_claimed(mut self, claimed: Vec<ClaimedEntry>) -> Result<Self, ContractError> {
         self.claimed = claimed;
-        self
+        self.validate()?;
+        Ok(self)
     }
 
     /// Backend id.
@@ -4384,6 +4398,7 @@ mod tests {
                     .with_capabilities(vec!["rpm-spec".into()])
                     .unwrap()
                     .with_execution_modes(vec![ExecutionMode::EngineRoot])
+                    .unwrap()
                     .with_claimed(vec![
                         ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot)
                             .unwrap()
@@ -4391,7 +4406,8 @@ mod tests {
                             .unwrap()
                             .with_arches(vec!["x86_64".into()])
                             .unwrap(),
-                    ]),
+                    ])
+                    .unwrap(),
             ],
         )
         .unwrap();
@@ -4429,6 +4445,65 @@ mod tests {
         // Omitting mode on the wire must not widen the claim.
         let wire = r#"{"format":"rpm","distro":"example"}"#;
         assert!(serde_json::from_str::<ClaimedEntry>(wire).is_err());
+    }
+
+    #[test]
+    fn backend_info_builders_validate_modes_and_claimed() {
+        // Empty and duplicate modes refuse.
+        assert!(
+            BackendInfo::new("rpm")
+                .unwrap()
+                .with_execution_modes(Vec::new())
+                .is_err()
+        );
+        assert!(
+            BackendInfo::new("rpm")
+                .unwrap()
+                .with_execution_modes(vec![ExecutionMode::EngineRoot, ExecutionMode::EngineRoot])
+                .is_err()
+        );
+        let entry =
+            |format: &str, mode: ExecutionMode| ClaimedEntry::new(format, "example", mode).unwrap();
+        // Claimed before modes, a foreign format, an undeclared
+        // mode, and a repeated entry all refuse in the builder.
+        assert!(
+            BackendInfo::new("rpm")
+                .unwrap()
+                .with_claimed(vec![entry("rpm", ExecutionMode::EngineRoot)])
+                .is_err()
+        );
+        let info = || {
+            BackendInfo::new("rpm")
+                .unwrap()
+                .with_execution_modes(vec![ExecutionMode::EngineRoot])
+                .unwrap()
+        };
+        assert!(
+            info()
+                .with_claimed(vec![entry("deb", ExecutionMode::EngineRoot)])
+                .is_err()
+        );
+        assert!(
+            info()
+                .with_claimed(vec![entry("rpm", ExecutionMode::ProviderOwnsRoot)])
+                .is_err()
+        );
+        assert!(
+            info()
+                .with_claimed(vec![
+                    entry("rpm", ExecutionMode::EngineRoot),
+                    entry("rpm", ExecutionMode::EngineRoot),
+                ])
+                .is_err()
+        );
+        // Narrowing modes below a claimed entry refuses too.
+        assert!(
+            info()
+                .with_claimed(vec![entry("rpm", ExecutionMode::EngineRoot)])
+                .unwrap()
+                .with_execution_modes(vec![ExecutionMode::ProviderOwnsRoot])
+                .is_err()
+        );
     }
 
     #[test]

@@ -637,13 +637,24 @@ fn run_case(case: &Case) {
             // sources directory, staging destinations, plan
             // directories and config files), all relative to the
             // step workdir here.
-            let staged_recipe = staged_src
-                .join(request.root_layout().sources())
-                .join(case.recipe);
-            if let Some(parent) = staged_recipe.parent() {
-                fs::create_dir_all(parent).expect("create staged recipe dir");
+            // The engine stages the whole source tree under the
+            // layout sources directory; module/spec inputs are
+            // addressed relative to it.
+            let layout_sources = staged_src.join(request.root_layout().sources());
+            let entries: Vec<PathBuf> = fs::read_dir(&staged_src)
+                .expect("read staged sources")
+                .map(|entry| entry.expect("staged entry").path())
+                .filter(|path| *path != layout_sources)
+                .collect();
+            for entry in entries {
+                let target = layout_sources.join(entry.file_name().expect("entry name"));
+                if entry.is_dir() {
+                    copy_fixture(&entry, &target);
+                } else {
+                    fs::create_dir_all(&layout_sources).expect("create layout sources");
+                    fs::copy(&entry, &target).expect("stage source tree entry");
+                }
             }
-            fs::copy(staged_src.join(case.recipe), &staged_recipe).expect("stage recipe");
             for directory in plan.directories() {
                 if directory.is_relative() {
                     fs::create_dir_all(staged_src.join(directory)).expect("create plan directory");

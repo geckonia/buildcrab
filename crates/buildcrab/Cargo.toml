@@ -26,15 +26,17 @@ gen = ["dep:clap_complete", "dep:clap_mangen"]
 [dependencies]
 buildcrab-backends = { version = "0.1.0", path = "../buildcrab-backends" }
 buildcrab-core = { version = "0.1.0", path = "../buildcrab-core" }
-serde = { version = "1", features = ["derive"] }
+serde = "1"
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = { version = "4", optional = true }
 clap_mangen = { version = "0.3", optional = true }
+tempfile = "3"
+time = { version = "0.3", features = ["formatting"] }
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process", "system"] }
 
 [lints]
 workspace = true
-
-
-[dev-dependencies]
-tempfile = "3"

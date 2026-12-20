@@ -8,6 +8,7 @@
 //! verdict. No other exit codes exist on this surface.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use buildcrab_core::backend::Registry;
@@ -16,11 +17,41 @@ use buildcrab_core::engine;
 
 use crate::executor::{DEFAULT_BUILD_GID, DEFAULT_BUILD_UID, RootExecutor};
 
+/// Write JSON atomically: a temporary file in the same directory,
+/// renamed over the target, so a reader never sees a truncated
+/// verdict and a failed write leaves the previous file intact.
+/// The rename replaces the target path itself; it never writes
+/// through a symlink at the target.
 fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> {
     let mut text = serde_json::to_string_pretty(value)
         .map_err(|error| format!("cannot serialize {}: {error}", path.display()))?;
     text.push('\n');
-    fs::write(path, text).map_err(|error| format!("cannot write {}: {error}", path.display()))
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    temp.write_all(text.as_bytes())
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    temp.persist(path)
+        .map_err(|error| format!("cannot write {}: {}", path.display(), error.error))?;
+    Ok(())
+}
+
+/// Write a stable refusal verdict for failures before the engine
+/// can run (registry construction, a caught panic). Best effort:
+/// the caller reports the failure on stderr either way.
+pub(crate) fn write_refusal_verdict(path: &Path, message: &str) {
+    let verdict = Verdict::stable_refusal(
+        engine::ENGINE_VERSION,
+        ErrorKind::Engine,
+        message.to_owned(),
+    );
+    if let Err(error) = write_json(path, &verdict) {
+        eprintln!("buildcrab: {error}");
+    }
 }
 
 /// `info <info.json>`: write discovery output, exit 0; an
@@ -152,6 +183,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(no_version["error_kind"], "invalid");
+    }
+
+    #[test]
+    fn write_json_replaces_atomically_without_following_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.json");
+        fs::write(&target, "previous").unwrap();
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("verdict.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            write_json(&link, &serde_json::json!({"outcome": "failure"})).unwrap();
+            // The link itself was replaced; its target is untouched.
+            assert_eq!(fs::read_to_string(&target).unwrap(), "previous");
+            assert!(
+                !fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            let value: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&link).unwrap()).unwrap();
+            assert_eq!(value["outcome"], "failure");
+        }
+        // No temporary files are left behind.
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
     }
 
     #[test]

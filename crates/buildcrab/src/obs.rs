@@ -23,6 +23,7 @@
 //! touched.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -36,6 +37,7 @@ use buildcrab_core::contract::{
     RetryHint, RootLayout, RootPreparation, Stage, StagingMode, Verdict,
 };
 use buildcrab_core::engine;
+use buildcrab_core::physical_path;
 
 use crate::executor::{DEFAULT_BUILD_GID, DEFAULT_BUILD_UID, RootExecutor};
 
@@ -740,6 +742,15 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
             "--clean and --no-init disagree; refusing instead of dropping one".to_owned(),
         ));
     }
+    if out.norootforbuild
+        && out
+            .uid
+            .is_some_and(|uid| uid != (DEFAULT_BUILD_UID, DEFAULT_BUILD_GID))
+    {
+        return Err(refuse(
+            "--norootforbuild and --uid disagree; refusing instead of dropping one".to_owned(),
+        ));
+    }
     let store_sources = [
         ("--sccache-uri", &out.sccache_uri),
         ("--sccache-archive", &out.sccache_archive),
@@ -767,7 +778,7 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
 }
 
 fn help_text(env: &Env) -> String {
-    let root = env.get("BUILD_ROOT").unwrap_or("/var/tmp/build-root");
+    let root = sanitize_log_field(env.get("BUILD_ROOT").unwrap_or("/var/tmp/build-root"));
     format!(
         "\nSome comments for build\n-----------------------\n\n\
          With build you can create binary packages. They will be built in a\n\
@@ -882,6 +893,62 @@ impl BuildType {
     }
 }
 
+/// Strip a `_service:<service>:` prefix from a source file name,
+/// preserving non-UTF-8 names byte for byte: staging a lossy
+/// rename would stage a different name than the caller's tree.
+fn strip_service_prefix_os(name: &OsStr) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = name.as_bytes();
+        if let Some(rest) = bytes.strip_prefix(b"_service:")
+            && let Some(colon) = rest.iter().position(|byte| *byte == b':')
+        {
+            let stripped = &rest[colon + 1..];
+            if !stripped.is_empty() {
+                return OsString::from_vec(stripped.to_vec());
+            }
+        }
+        name.to_owned()
+    }
+    #[cfg(not(unix))]
+    {
+        match name.to_str() {
+            Some(text) => OsString::from(strip_service_prefix(text)),
+            None => name.to_owned(),
+        }
+    }
+}
+
+/// Build type of a possibly non-UTF-8 recipe name: exact names
+/// are ASCII, so a non-UTF-8 name can only claim by extension.
+fn build_type_of_os(name: &OsStr) -> Option<BuildType> {
+    let stripped = strip_service_prefix_os(name);
+    if let Some(text) = stripped.to_str() {
+        return build_type_of(text);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = stripped.as_bytes();
+        let ends = |suffix: &[u8]| bytes.ends_with(suffix);
+        Some(match () {
+            _ if ends(b".spec") || ends(b".src.rpm") => BuildType::Spec,
+            _ if ends(b".dsc") => BuildType::Dsc,
+            _ if ends(b".kiwi") => BuildType::Kiwi,
+            _ if ends(b".productcompose") => BuildType::ProductCompose,
+            _ if bytes.starts_with(b"Dockerfile.") => BuildType::Docker,
+            _ if ends(b".livebuild") => BuildType::Other("livebuild"),
+            _ if bytes.starts_with(b"mkosi.") => BuildType::Other("mkosi"),
+            _ => return None,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Strip a `_service:<service>:` prefix from a source file name.
 fn strip_service_prefix(name: &str) -> &str {
     match name.strip_prefix("_service:") {
@@ -954,8 +1021,7 @@ fn resolve_recipe(args: &ObsArgs, env: &Env) -> Result<Recipe, String> {
             .map_err(|error| format!("cannot read {}: {error}", positional.display()))?;
         for entry in entries {
             let entry = entry.map_err(|error| format!("cannot read recipe directory: {error}"))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.path().is_file() && build_type_of(&name).is_some() {
+            if entry.path().is_file() && build_type_of_os(&entry.file_name()).is_some() {
                 candidates.push(entry.path());
             }
         }
@@ -987,10 +1053,8 @@ fn recipe_from_file(path: &Path) -> Result<Recipe, String> {
     if !path.is_file() {
         return Err(format!("recipe {} does not exist", path.display()));
     }
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let raw_name = path.file_name().map(OsStr::to_owned).unwrap_or_default();
+    let file_name = raw_name.to_string_lossy().into_owned();
     // debian/control: the source tree is the parent of debian/.
     if file_name == "control"
         && path
@@ -1010,17 +1074,21 @@ fn recipe_from_file(path: &Path) -> Result<Recipe, String> {
             sources,
         });
     }
-    let stripped = strip_service_prefix(&file_name);
-    let build_type = build_type_of(&file_name)
-        .ok_or_else(|| format!("I don't know how to build {file_name}"))?;
+    let stripped = strip_service_prefix_os(&raw_name);
+    let build_type = build_type_of_os(&raw_name).ok_or_else(|| {
+        format!(
+            "I don't know how to build {}",
+            sanitize_log_field(&stripped.to_string_lossy())
+        )
+    })?;
     let sources = path
         .parent()
         .map(Path::to_owned)
         .unwrap_or_else(|| PathBuf::from("/"));
     Ok(Recipe {
         build_type,
-        relative: PathBuf::from(stripped),
-        file_name: stripped.to_owned(),
+        relative: PathBuf::from(&stripped),
+        file_name: stripped.to_string_lossy().into_owned(),
         sources,
     })
 }
@@ -1042,10 +1110,9 @@ fn source_view(sources: &Path) -> Result<SourceView, String> {
         .map_err(|error| format!("cannot read source tree {}: {error}", sources.display()))?
         .collect::<Result<_, _>>()
         .map_err(|error| format!("cannot read source tree {}: {error}", sources.display()))?;
-    let needs_strip = entries.iter().any(|entry| {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        strip_service_prefix(&name) != name
-    });
+    let needs_strip = entries
+        .iter()
+        .any(|entry| strip_service_prefix_os(&entry.file_name()) != entry.file_name());
     if !needs_strip {
         return Ok(SourceView {
             path: sources.to_owned(),
@@ -1096,16 +1163,17 @@ fn copy_tree_stripped(from: &Path, to: &Path, top_level: bool) -> Result<(), Str
         fs::read_dir(from).map_err(|error| format!("cannot read {}: {error}", from.display()))?
     {
         let entry = entry.map_err(|error| format!("cannot read {}: {error}", from.display()))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry.file_name();
         let target_name = if top_level {
-            strip_service_prefix(&name)
+            strip_service_prefix_os(&name)
         } else {
-            &name
+            name.clone()
         };
-        let target = to.join(target_name);
+        let target = to.join(&target_name);
         if target.exists() {
             return Err(format!(
-                "source entry {name} collides with {} after _service: stripping; refusing",
+                "source entry {} collides with {} after _service: stripping; refusing",
+                name.to_string_lossy(),
                 target.display()
             ));
         }
@@ -1189,8 +1257,15 @@ fn resolve_distro(
         if candidate.is_file() {
             // The resolved file must stay inside the configdir,
             // symlink components included.
-            let canonical_dir = canonicalize_path(&configdir);
-            let canonical_candidate = canonicalize_path(&candidate);
+            let canonical_dir = physical_path(&configdir).map_err(|error| {
+                format!("cannot resolve configdir {}: {error}", configdir.display())
+            })?;
+            let canonical_candidate = physical_path(&candidate).map_err(|error| {
+                format!(
+                    "cannot resolve buildconfig {}: {error}",
+                    candidate.display()
+                )
+            })?;
             if canonical_candidate.parent() != Some(canonical_dir.as_path()) {
                 return Err(format!(
                     "unknown dist {dist:?}: buildconfig {} escapes the configdir; refusing",
@@ -1601,48 +1676,16 @@ fn raw_root_path(args: &ObsArgs, env: &Env) -> PathBuf {
     absolutize(env, Path::new(&root))
 }
 
-/// The build root, canonicalized: `.`/`..` resolved and symlinks
-/// in the existing prefix followed, so every layout, wipe, and
-/// log-overlap decision is made on the real path. A `..` in the
-/// given root therefore cannot redirect a wipe or layout write
-/// into a marked ancestor under a different name.
-fn root_path(args: &ObsArgs, env: &Env) -> PathBuf {
-    canonicalize_path(&raw_root_path(args, env))
-}
-
-/// Lexically normalize an absolute path, then canonicalize its
-/// longest existing prefix and re-append the rest.
-fn canonicalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir => normalized.push("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            Component::Normal(name) => normalized.push(name),
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-        }
-    }
-    let mut prefix = normalized.clone();
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        if let Ok(canonical) = fs::canonicalize(&prefix) {
-            let mut out = canonical;
-            for part in rest.iter().rev() {
-                out.push(part);
-            }
-            return out;
-        }
-        match prefix.file_name() {
-            Some(name) => {
-                rest.push(name.to_owned());
-                prefix.pop();
-            }
-            None => return normalized,
-        }
-    }
+/// The build root at its physical location, resolved with the
+/// shared core resolution: symlinks are followed before a later
+/// `..` applies, so `--root $x/link/../marked` names the marked
+/// directory beside the link target, and every layout, wipe,
+/// log, and overlap decision acts on that directory. Lexical
+/// normalization would name a different directory.
+fn root_path(args: &ObsArgs, env: &Env) -> Result<PathBuf, String> {
+    let raw = raw_root_path(args, env);
+    physical_path(&raw)
+        .map_err(|error| format!("cannot resolve build root {}: {error}", raw.display()))
 }
 
 /// Ownership of the build root at entry.
@@ -1964,10 +2007,18 @@ fn run_with_env(args: &[String], registry: &Registry, env: &Env) -> i32 {
 
 fn wipe(args: &ObsArgs, env: &Env) -> i32 {
     let raw = raw_root_path(args, env);
-    let root = canonicalize_path(&raw);
     let refuse = |message: String| {
-        eprintln!("{message}");
+        eprintln!("{}", sanitize_log_field(&message));
         1
+    };
+    let root = match physical_path(&raw) {
+        Ok(root) => root,
+        Err(error) => {
+            return refuse(format!(
+                "cannot resolve build root {}: {error}",
+                raw.display()
+            ));
+        }
     };
     if root.parent().is_none() {
         return refuse(format!("refusing to wipe {}", root.display()));
@@ -2040,8 +2091,14 @@ impl BuildContext {
         let recipe_name = sanitize_log_field(recipe_name);
         let host = sanitize_log_field(&self.host);
         let mut lines = vec![
-            format!("{prefix}Using BUILD_ROOT={}", self.root.display()),
-            format!("{prefix}Using BUILD_ARCH={}", self.arch),
+            format!(
+                "{prefix}Using BUILD_ROOT={}",
+                sanitize_log_field(&self.root.display().to_string())
+            ),
+            format!(
+                "{prefix}Using BUILD_ARCH={}",
+                sanitize_log_field(&self.arch)
+            ),
             prefix.to_string(),
             format!(
                 "{prefix}{host} started \"build {recipe_name}\" at {}.",
@@ -2070,13 +2127,14 @@ impl BuildContext {
                 sanitize_log_field(extra)
             ));
         }
-        // --uid wins over --norootforbuild; the log names the
-        // identity that actually builds.
+        // The log names the identity that actually builds;
+        // --norootforbuild with a disagreeing --uid refused at
+        // parse time, so the two never conflict here.
         let build_user = match args.uid {
             Some((uid, gid)) => format!("{uid}:{gid}"),
             None => "abuild".to_owned(),
         };
-        if args.norootforbuild && args.uid.is_none() {
+        if args.norootforbuild {
             lines.push(format!("{prefix}building as abuild (--norootforbuild)"));
         }
         lines.push(format!(
@@ -2088,9 +2146,25 @@ impl BuildContext {
 
 fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     let started = Instant::now();
-    let root = root_path(args, env);
+    let root = match root_path(args, env) {
+        Ok(root) => root,
+        Err(message) => {
+            eprintln!("{}", sanitize_log_field(&message));
+            return 1;
+        }
+    };
     let logfile = match &args.logfile {
-        Some(logfile) => canonicalize_path(&absolutize(env, Path::new(logfile))),
+        Some(logfile) => match physical_path(&absolutize(env, Path::new(logfile))) {
+            Ok(logfile) => logfile,
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    sanitize_log_field(&format!("cannot resolve logfile {logfile}: {error}"))
+                );
+                clear_statistics_if_marked(&root);
+                return 1;
+            }
+        },
         None => root.join(".build.log"),
     };
     let arch_raw = args
@@ -2114,6 +2188,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
         Ok(file) => file,
         Err(error) => {
             eprintln!("cannot create engine log staging file: {error}");
+            clear_statistics_if_marked(&root);
             return 1;
         }
     };
@@ -2134,7 +2209,13 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
         oldpackages: args
             .oldpackages
             .iter()
-            .map(|dir| absolutize(env, Path::new(dir)))
+            .map(|dir| {
+                let dir = absolutize(env, Path::new(dir));
+                // Physical location for layout reads; a
+                // resolution failure is refused in validation
+                // below before the root is touched.
+                physical_path(&dir).unwrap_or(dir)
+            })
             .collect(),
     };
     // Everything that can refuse at init is validated before the
@@ -2157,14 +2238,26 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             ),
         );
     }
-    if context.engine_logfile().starts_with(&root) {
-        return init_failure(
-            args,
-            &context,
-            "recipe",
-            None,
-            "temporary directory is inside the build root; refusing",
-        );
+    match physical_path(context.engine_logfile()) {
+        Ok(engine_log) if engine_log.starts_with(&root) => {
+            return init_failure(
+                args,
+                &context,
+                "recipe",
+                None,
+                "temporary directory is inside the build root; refusing",
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return init_failure(
+                args,
+                &context,
+                "recipe",
+                None,
+                &format!("cannot resolve engine log staging file: {error}"),
+            );
+        }
     }
     for component in arch_raw.split(':') {
         if let Err(message) = validate_bare_name("--arch/BUILD_ARCH", component) {
@@ -2207,6 +2300,32 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             Some(recipe.build_type),
             &format!("{flag} is only supported for the rpm backend; refusing"),
         );
+    }
+    // The source tree and the root must not overlap physically:
+    // layout writes would modify the caller's sources, or staged
+    // sources would land in the root being prepared. The engine
+    // refuses the same overlap; the adapter decides before it
+    // prepares the root.
+    match physical_path(&recipe.sources) {
+        Ok(sources) if sources.starts_with(&root) || root.starts_with(&sources) => {
+            return init_failure(
+                args,
+                &context,
+                &recipe.file_name,
+                Some(recipe.build_type),
+                "source tree overlaps the build root; refusing",
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return init_failure(
+                args,
+                &context,
+                &recipe.file_name,
+                Some(recipe.build_type),
+                &format!("cannot resolve source tree: {error}"),
+            );
+        }
     }
     let rpmlist = match &args.rpmlist {
         Some(rpmlist) => match parse_rpmlist(&absolutize(env, Path::new(rpmlist)), env) {
@@ -2259,17 +2378,29 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
                 ),
             );
         }
-        if canonicalize_path(&dir).starts_with(&root) {
-            return init_failure(
-                args,
-                &context,
-                &recipe.file_name,
-                Some(recipe.build_type),
-                &format!(
-                    "--oldpackages {} is inside the build root; refusing",
-                    dir.display()
-                ),
-            );
+        match physical_path(&dir) {
+            Ok(physical) if physical.starts_with(&root) => {
+                return init_failure(
+                    args,
+                    &context,
+                    &recipe.file_name,
+                    Some(recipe.build_type),
+                    &format!(
+                        "--oldpackages {} is inside the build root; refusing",
+                        dir.display()
+                    ),
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return init_failure(
+                    args,
+                    &context,
+                    &recipe.file_name,
+                    Some(recipe.build_type),
+                    &format!("cannot resolve --oldpackages {}: {error}", dir.display()),
+                );
+            }
         }
     }
     let view = match source_view(&recipe.sources) {
@@ -2284,14 +2415,28 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             );
         }
     };
-    if view.path.starts_with(&root) && view._temp.is_some() {
-        return init_failure(
-            args,
-            &context,
-            &recipe.file_name,
-            Some(recipe.build_type),
-            "temporary directory is inside the build root; refusing",
-        );
+    if view._temp.is_some() {
+        match physical_path(&view.path) {
+            Ok(view_path) if view_path.starts_with(&root) => {
+                return init_failure(
+                    args,
+                    &context,
+                    &recipe.file_name,
+                    Some(recipe.build_type),
+                    "temporary directory is inside the build root; refusing",
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return init_failure(
+                    args,
+                    &context,
+                    &recipe.file_name,
+                    Some(recipe.build_type),
+                    &format!("cannot resolve source view: {error}"),
+                );
+            }
+        }
     }
     let (request, _merged_oldpackages) =
         match build_request(args, env, &context, &recipe, &view, distro, rpmlist) {
@@ -2666,15 +2811,29 @@ fn finish(
     }
     match verdict {
         Some(verdict) => {
+            // The root was taken for this run: clear the
+            // previous statistics block before layout rendering,
+            // so a layout failure cannot leave stale timings
+            // readable as this run's. Layout writes a fresh
+            // block when --statistics was given.
+            if let Err(message) = clear_statistics(&context.root) {
+                eprintln!("{message}");
+            }
             if let Err(message) = write_layout(args, context, recipe, verdict) {
                 eprintln!("{message}");
             }
         }
         None => {
-            if context.root_state == RootState::Marked
-                && let Err(message) = clear_result_markers(&context.root)
-            {
-                eprintln!("{message}");
+            // Init refusal: clear previous result markers and
+            // statistics only inside a marked root; an unmarked
+            // root is untouched.
+            if context.root_state == RootState::Marked {
+                if let Err(message) = clear_result_markers(&context.root) {
+                    eprintln!("{message}");
+                }
+                if let Err(message) = clear_statistics(&context.root) {
+                    eprintln!("{message}");
+                }
             }
         }
     }
@@ -2824,7 +2983,12 @@ fn shell_quote(value: &str) -> String {
 }
 
 fn write_buildenv(args: &ObsArgs, root: &Path) -> Result<(), String> {
-    let mut text = format!("BUILD_INCARNATION={}\n", args.incarnation.unwrap_or(0));
+    // An incarnation is recorded only when the caller gave one;
+    // a fabricated 0 is indistinguishable from an explicit 0.
+    let mut text = String::new();
+    if let Some(incarnation) = args.incarnation {
+        text.push_str(&format!("BUILD_INCARNATION={incarnation}\n"));
+    }
     if let Some(disturl) = &args.disturl {
         text.push_str(&format!("BUILD_DISTURL={}\n", shell_quote(disturl)));
     }
@@ -2850,6 +3014,93 @@ const STATISTICS_KEYS: &[&str] = &[
     "TIME_total",
     "TIME_cpusteal",
 ];
+
+/// `_statistics` content with every managed timing line
+/// removed; other lines are preserved byte for byte.
+fn strip_statistics_block(existing: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for line in existing.split_inclusive(|byte| *byte == b'\n') {
+        let key = line
+            .split(|byte| *byte == b':')
+            .next()
+            .unwrap_or_default()
+            .trim_ascii();
+        if STATISTICS_KEYS
+            .iter()
+            .any(|managed| managed.as_bytes() == key)
+        {
+            continue;
+        }
+        out.extend_from_slice(line);
+        if !line.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+/// Clear stale statistics when the root is marked, for run
+/// outcomes that return before the verdict rendering in
+/// `finish` (unresolvable logfile, log staging failure).
+fn clear_statistics_if_marked(root: &Path) {
+    if marker_valid(root)
+        && let Err(message) = clear_statistics(root)
+    {
+        eprintln!("{message}");
+    }
+}
+
+/// Remove the previous managed `_statistics` block from an
+/// engine-owned root, preserving other lines. Nothing is
+/// created: an absent directory or file is already clear, a
+/// symlinked component refuses instead of being followed, and a
+/// symlinked `_statistics` itself is removed as a link.
+fn clear_statistics(root: &Path) -> Result<(), String> {
+    let mut current = root.to_owned();
+    for component in Path::new(TOPDIR).join("OTHER").components() {
+        let Component::Normal(name) = component else {
+            return Ok(());
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to write through symlinked path {}",
+                    current.display()
+                ));
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(format!("cannot stat {}: {error}", current.display()));
+            }
+        }
+    }
+    let path = current.join("_statistics");
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot stat {}: {error}", path.display())),
+        Ok(metadata) if metadata.file_type().is_symlink() => remove_file_no_follow(&path),
+        Ok(metadata) if metadata.is_dir() => Err(format!("{} is a directory", path.display())),
+        Ok(_) => {
+            let existing = fs::read(&path).map_err(|error| {
+                format!(
+                    "cannot read existing _statistics {}: {error}",
+                    path.display()
+                )
+            })?;
+            let remaining = strip_statistics_block(&existing);
+            if remaining.is_empty() {
+                remove_file_no_follow(&path)
+            } else if remaining != existing {
+                atomic_write_no_symlink(&path, &remaining)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
 
 /// Write measured `_statistics` timing lines, replacing the
 /// previous block. Stage times come from verdict timings:
@@ -2884,9 +3135,15 @@ fn write_statistics(context: &BuildContext, verdict: &Verdict) -> Result<(), Str
 
     let other = ensure_dir_no_symlink(&context.root, &Path::new(TOPDIR).join("OTHER"))?;
     let path = other.join("_statistics");
-    let existing = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+    if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(format!(
+            "refusing to write through symlinked path {}",
+            path.display()
+        ));
+    }
+    let existing = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => {
             return Err(format!(
                 "cannot read existing _statistics {}: {error}",
@@ -2894,18 +3151,11 @@ fn write_statistics(context: &BuildContext, verdict: &Verdict) -> Result<(), Str
             ));
         }
     };
-    let mut text = String::new();
-    for line in existing.lines() {
-        let key = line.split(':').next().unwrap_or_default();
-        if !STATISTICS_KEYS.contains(&key) {
-            text.push_str(line);
-            text.push('\n');
-        }
-    }
+    let mut text = strip_statistics_block(&existing);
     for (key, value) in lines {
-        text.push_str(&format!("{key}: {value}\n"));
+        text.extend_from_slice(format!("{key}: {value}\n").as_bytes());
     }
-    atomic_write_no_symlink(&path, text.as_bytes())
+    atomic_write_no_symlink(&path, &text)
 }
 
 fn write_log(
@@ -3011,8 +3261,23 @@ fn write_log(
         }
     }
     atomic_write_no_symlink(&context.logfile, text.as_bytes())?;
-    let (uid, gid) = args.uid.unwrap_or((DEFAULT_BUILD_UID, DEFAULT_BUILD_GID));
-    chown_paths(std::slice::from_ref(&context.logfile), uid, gid)
+    // Only a logfile inside the engine-owned root layout is
+    // chowned to the build user. An external --logfile and a log
+    // in an unmarked root keep their caller's ownership.
+    if logfile_owned(context) {
+        let (uid, gid) = args.uid.unwrap_or((DEFAULT_BUILD_UID, DEFAULT_BUILD_GID));
+        chown_paths(std::slice::from_ref(&context.logfile), uid, gid)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether the final logfile sits inside the engine-owned root:
+/// the root was marked, absent, or adoptable at entry (taken by
+/// the run or created for the log), never unmarked, and the
+/// physical logfile path is inside the physical root.
+fn logfile_owned(context: &BuildContext) -> bool {
+    context.root_state != RootState::Unmarked && context.logfile.starts_with(&context.root)
 }
 
 fn strip_timestamp_prefix(line: &str) -> &str {
@@ -4001,24 +4266,274 @@ mod tests {
         assert!(log.contains("real forged line"), "{log}");
     }
 
-    #[test]
-    fn norootforbuild_log_names_uid_when_uid_wins() {
-        let dir = tempfile::tempdir().unwrap();
-        let context = BuildContext {
-            root: dir.path().join("root"),
-            logfile: dir.path().join("build.log"),
+    fn test_context(root: PathBuf, logfile: PathBuf, root_state: RootState) -> BuildContext {
+        BuildContext {
+            root,
+            logfile,
             engine_log: tempfile::NamedTempFile::new().unwrap(),
             host: "host".to_owned(),
             arch: "x86_64".to_owned(),
             host_arch: "x86_64".to_owned(),
             started: Instant::now(),
-            root_state: RootState::Absent,
+            root_state,
             extra_warnings: Vec::new(),
             oldpackages: Vec::new(),
-        };
-        let args = parse_ok(&["--norootforbuild", "--uid", "1000:1000", "demo.spec"]);
+        }
+    }
+
+    #[test]
+    fn norootforbuild_and_uid_must_agree() {
+        let error = parse_err(&["--norootforbuild", "--uid", "1000:1000", "demo.spec"]);
+        assert!(
+            error.message.contains("--norootforbuild"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("--uid"), "{}", error.message);
+        // The abuild identity itself agrees with --norootforbuild.
+        let abuild = format!("{DEFAULT_BUILD_UID}:{DEFAULT_BUILD_GID}");
+        assert!(parse_ok(&["--norootforbuild", "--uid", &abuild, "demo.spec"]).norootforbuild);
+        let dir = tempfile::tempdir().unwrap();
+        let context = test_context(
+            dir.path().join("root"),
+            dir.path().join("build.log"),
+            RootState::Absent,
+        );
+        let args = parse_ok(&["--norootforbuild", "demo.spec"]);
         let header = context.header_lines(&args, "demo.spec").join("\n");
-        assert!(header.contains("(user 1000:1000)"), "{header}");
-        assert!(!header.contains("abuild"), "{header}");
+        assert!(header.contains("building as abuild"), "{header}");
+        assert!(header.contains("(user abuild)"), "{header}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_through_symlink_parent_names_physical_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let marked = |path: &Path| {
+            fs::create_dir_all(path.join(".build")).unwrap();
+            fs::write(path.join(ENGINE_MARKER), marker_content()).unwrap();
+        };
+        // $x/link -> $y/inner, so $x/link/../marked is $y/marked,
+        // not the lexical $x/marked. Both are marked roots.
+        let x_marked = dir.path().join("x/marked");
+        let y_marked = dir.path().join("y/marked");
+        marked(&x_marked);
+        marked(&y_marked);
+        fs::create_dir_all(dir.path().join("y/inner")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("y/inner"), dir.path().join("x/link")).unwrap();
+        let via_link = dir.path().join("x/link/../marked");
+        // Layout lands in the physical root only.
+        let recipe = write_recipe(dir.path());
+        let code = run_args(
+            &[
+                "--root",
+                via_link.to_str().unwrap(),
+                "--statistics",
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert!(y_marked.join(".build.log").is_file());
+        assert!(y_marked.join(TOPDIR).join("OTHER/_statistics").is_file());
+        assert!(!x_marked.join(".build.log").exists());
+        // Wipe removes the physical root only.
+        assert_eq!(
+            run_args(
+                &["--wipe", "--root", via_link.to_str().unwrap()],
+                dir.path()
+            ),
+            0
+        );
+        assert!(!y_marked.exists());
+        assert!(x_marked.join(ENGINE_MARKER).is_file());
+    }
+
+    #[test]
+    fn statistics_cleared_on_init_and_layout_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = write_recipe(dir.path());
+        let root = dir.path().join("root");
+        let statistics = root.join(TOPDIR).join("OTHER/_statistics");
+        let run_statistics = |recipe_arg: &str| {
+            run_args(
+                &["--root", root.to_str().unwrap(), "--statistics", recipe_arg],
+                dir.path(),
+            )
+        };
+        assert_eq!(run_statistics(recipe.to_str().unwrap()), 1);
+        assert!(
+            fs::read_to_string(&statistics)
+                .unwrap()
+                .contains("TIME_total:")
+        );
+        // Second run fails at init: no stale timing block remains.
+        assert_eq!(run_statistics("missing.spec"), 1);
+        assert!(
+            !statistics.exists() || !fs::read_to_string(&statistics).unwrap().contains("TIME_"),
+            "stale statistics survived init failure"
+        );
+        // A layout failure after a statistics run clears it too:
+        // .buildenv as a directory fails layout rendering.
+        assert_eq!(run_statistics(recipe.to_str().unwrap()), 1);
+        assert!(
+            fs::read_to_string(&statistics)
+                .unwrap()
+                .contains("TIME_total:")
+        );
+        fs::remove_file(root.join(".buildenv")).unwrap();
+        fs::create_dir_all(root.join(".buildenv")).unwrap();
+        assert_eq!(run_statistics(recipe.to_str().unwrap()), 1);
+        assert!(
+            !statistics.exists() || !fs::read_to_string(&statistics).unwrap().contains("TIME_"),
+            "stale statistics survived layout failure"
+        );
+        // An unresolvable logfile returns before verdict
+        // rendering and still clears the marked root.
+        fs::remove_dir_all(root.join(".buildenv")).unwrap();
+        assert_eq!(run_statistics(recipe.to_str().unwrap()), 1);
+        assert!(
+            fs::read_to_string(&statistics)
+                .unwrap()
+                .contains("TIME_total:")
+        );
+        #[cfg(unix)]
+        {
+            let loop_log = dir.path().join("loop.log");
+            std::os::unix::fs::symlink(&loop_log, &loop_log).unwrap();
+            assert_eq!(
+                run_args(
+                    &[
+                        "--root",
+                        root.to_str().unwrap(),
+                        "--logfile",
+                        loop_log.to_str().unwrap(),
+                        recipe.to_str().unwrap(),
+                    ],
+                    dir.path()
+                ),
+                1
+            );
+            assert!(
+                !statistics.exists() || !fs::read_to_string(&statistics).unwrap().contains("TIME_"),
+                "stale statistics survived logfile failure"
+            );
+        }
+        // An unmarked root is untouched, statistics included.
+        let unmarked = dir.path().join("unmarked");
+        let unmarked_statistics = unmarked.join(TOPDIR).join("OTHER/_statistics");
+        fs::create_dir_all(unmarked_statistics.parent().unwrap()).unwrap();
+        fs::write(&unmarked_statistics, "TIME_total: 9\n").unwrap();
+        assert_eq!(
+            run_args(
+                &["--root", unmarked.to_str().unwrap(), "missing.spec"],
+                dir.path()
+            ),
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(&unmarked_statistics).unwrap(),
+            "TIME_total: 9\n"
+        );
+    }
+
+    #[test]
+    fn buildenv_omits_unset_incarnation() {
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = write_recipe(dir.path());
+        let root = dir.path().join("root");
+        assert_eq!(
+            run_args(
+                &["--root", root.to_str().unwrap(), recipe.to_str().unwrap()],
+                dir.path()
+            ),
+            1
+        );
+        let buildenv = fs::read_to_string(root.join(".buildenv")).unwrap();
+        assert!(!buildenv.contains("BUILD_INCARNATION"), "{buildenv}");
+        assert_eq!(
+            run_args(
+                &[
+                    "--root",
+                    root.to_str().unwrap(),
+                    "--incarnation",
+                    "0",
+                    recipe.to_str().unwrap(),
+                ],
+                dir.path()
+            ),
+            1
+        );
+        let buildenv = fs::read_to_string(root.join(".buildenv")).unwrap();
+        assert!(buildenv.contains("BUILD_INCARNATION=0"), "{buildenv}");
+    }
+
+    #[test]
+    fn logfile_chown_only_inside_owned_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        for (logfile, state, owned) in [
+            (root.join(".build.log"), RootState::Marked, true),
+            (root.join(".build.log"), RootState::Absent, true),
+            (root.join(".build.log"), RootState::Unmarked, false),
+            (dir.path().join("external.log"), RootState::Marked, false),
+        ] {
+            let context = test_context(root.clone(), logfile, state);
+            assert_eq!(logfile_owned(&context), owned, "{state:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_view_preserves_non_utf8_names() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(sources.join("sub")).unwrap();
+        fs::write(sources.join("_service:obs_scm:demo.spec"), "Name: demo\n").unwrap();
+        let bad = OsString::from_vec(b"bad\xff.txt".to_vec());
+        let prefixed = OsString::from_vec(b"_service:x:bad\xff.txt".to_vec());
+        fs::write(sources.join(&prefixed), "prefixed").unwrap();
+        fs::write(sources.join("sub").join(&bad), "nested").unwrap();
+        let view = source_view(&sources).unwrap();
+        assert!(view.path.join("demo.spec").is_file());
+        assert_eq!(
+            fs::read_to_string(view.path.join(&bad)).unwrap(),
+            "prefixed"
+        );
+        assert_eq!(
+            fs::read_to_string(view.path.join("sub").join(&bad)).unwrap(),
+            "nested"
+        );
+        // A non-UTF-8 recipe name keeps its exact relative path.
+        let recipe_name = OsString::from_vec(b"d\xffemo.spec".to_vec());
+        fs::write(sources.join(&recipe_name), "Name: demo\n").unwrap();
+        let recipe = recipe_from_file(&sources.join(&recipe_name)).unwrap();
+        assert_eq!(recipe.relative, PathBuf::from(&recipe_name));
+        assert_eq!(recipe.build_type, BuildType::Spec);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_header_root_and_arch_cannot_forge_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root\nforged");
+        fs::create_dir_all(root.join(".build")).unwrap();
+        fs::write(root.join(ENGINE_MARKER), marker_content()).unwrap();
+        // BUILD_ARCH reaches the header before arch validation;
+        // --arch is already refused at parse time.
+        let mut env = env(dir.path());
+        env.vars
+            .insert("BUILD_ARCH".to_owned(), "x86_64\nforged".to_owned());
+        let args: Vec<String> = ["--root", root.to_str().unwrap(), "missing.spec"]
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect();
+        let code = run_with_env(&args, &registry().unwrap(), &env);
+        assert_eq!(code, 1);
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(!log.lines().any(|line| line == "forged"), "{log}");
+        assert!(log.contains("root forged"), "{log}");
+        assert!(log.contains("BUILD_ARCH=x86_64 forged"), "{log}");
     }
 }

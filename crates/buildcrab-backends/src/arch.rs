@@ -451,6 +451,43 @@ mod tests {
     }
 
     #[test]
+    fn install_steps_run_at_root_with_root_relative_argv() {
+        use buildcrab_core::contract::DependencyRef;
+        let (dir, request) = fixture(true);
+        let preinstall = DependencyRef::new("glibc")
+            .unwrap()
+            .with_preinstall(true)
+            .with_location("glibc.pkg.tar.zst")
+            .unwrap();
+        let bulk = DependencyRef::new("cmake")
+            .unwrap()
+            .with_location("cmake.pkg.tar.zst")
+            .unwrap();
+        let request = request.with_dependencies([preinstall, bulk].into_iter().collect());
+        let plan = ArchBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let steps = plan.install().steps();
+        assert_eq!(steps.len(), 2);
+        for (step, file) in steps
+            .iter()
+            .zip(["deps/0-glibc.pkg.tar.zst", "deps/1-cmake.pkg.tar.zst"])
+        {
+            assert_eq!(step.command.program(), "pacman");
+            assert_eq!(step.command.args(), ["-U", "--noconfirm", file]);
+            // `deps/...` only resolves from the root.
+            assert_eq!(step.workdir, None);
+            assert_eq!(step.effective_workdir().as_str(), "/");
+        }
+        // The build step names its directory explicitly.
+        assert_eq!(
+            plan.build_steps()[0].effective_workdir().as_str(),
+            "/SOURCES"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn declare_reads_srcinfo() {
         let (dir, request) = fixture(true);
         let declaration = ArchBackend::new().declare(&request).unwrap();

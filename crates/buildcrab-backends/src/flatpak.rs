@@ -1901,12 +1901,16 @@ modules:
         let request = bound_request().with_sources(dir.clone()).unwrap();
         let backend = FlatpakBackend::default();
         assert_eq!(backend.declare(&request).unwrap().outputs.len(), 1);
-        assert_eq!(
-            plan(&backend, &request).unwrap().build_steps()[0]
-                .command
-                .program(),
-            "flatpak-builder"
-        );
+        let built = plan(&backend, &request).unwrap();
+        assert_eq!(built.build_steps()[0].command.program(), "flatpak-builder");
+        // Both build steps carry root-relative argv
+        // (`build-dir`, `repo`, `OTHER/...`) and no workdir:
+        // they run at the root.
+        assert_eq!(built.build_steps().len(), 2);
+        for step in built.build_steps() {
+            assert_eq!(step.workdir, None);
+            assert_eq!(step.effective_workdir().as_str(), "/");
+        }
         let missing = request.with_recipe("flatpak.json").unwrap();
         assert!(backend.declare(&missing).is_err());
         let rendered = backend.metrics().render();

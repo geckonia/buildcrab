@@ -1,0 +1,14 @@
+pkgbase = buildcrab-extra
+	pkgdesc = Richer corpus package for the buildcrab OBS harness
+	pkgver = 1.0
+	pkgrel = 1
+	arch = any
+	license = MIT
+	install = buildcrab-extra.install
+	backup = etc/buildcrab-extra.conf
+	source = hello.txt
+	sha256sums = SKIP
+
+pkgname = buildcrab-extra
+
+pkgname = buildcrab-extra-data

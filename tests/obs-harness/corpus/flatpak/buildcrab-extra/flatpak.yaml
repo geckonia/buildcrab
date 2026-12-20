@@ -1,0 +1,21 @@
+#!BuildVersion: 1.0
+app-id: org.buildcrab.Extra
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: buildcrab-extra
+modules:
+  - name: buildcrab-extra
+    buildsystem: simple
+    build-commands:
+      - install -D -m 0755 hello.sh /app/bin/buildcrab-extra
+    sources:
+      - type: file
+        path: hello.sh
+  - name: buildcrab-extra-data
+    buildsystem: simple
+    build-commands:
+      - install -D -m 0644 data.txt /app/share/buildcrab-extra/data.txt
+    sources:
+      - type: file
+        path: data.txt

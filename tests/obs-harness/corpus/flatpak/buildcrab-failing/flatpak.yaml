@@ -1,0 +1,14 @@
+#!BuildVersion: 1.0
+app-id: org.buildcrab.Failing
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: buildcrab-failing
+modules:
+  - name: buildcrab-failing
+    buildsystem: simple
+    build-commands:
+      - echo buildcrab harness deliberate failure >&2; exit 1
+    sources:
+      - type: file
+        path: hello.sh

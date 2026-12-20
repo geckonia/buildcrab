@@ -1,0 +1,17 @@
+pkgname=buildcrab-failing
+pkgver=1.0
+pkgrel=1
+pkgdesc='Corpus package for the buildcrab OBS harness'
+arch=('any')
+license=('MIT')
+source=('hello.txt')
+sha256sums=('SKIP')
+
+build() {
+  echo "buildcrab harness deliberate failure" >&2
+  exit 1
+}
+
+package() {
+  install -D -m 0644 hello.txt "$pkgdir/usr/share/buildcrab-failing/hello.txt"
+}

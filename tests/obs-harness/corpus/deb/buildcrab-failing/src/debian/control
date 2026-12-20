@@ -1,0 +1,14 @@
+Source: buildcrab-failing
+Section: misc
+Priority: optional
+Maintainer: Buildcrab Harness <harness@example.invalid>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+
+Package: buildcrab-failing
+Architecture: all
+Depends: ${misc:Depends}
+Description: Corpus package for the buildcrab OBS harness
+ Smallest buildcrab-failing build that exercises scheduler dispatch,
+ the worker, and the build engine end to end.

@@ -142,10 +142,13 @@ engine turns the pin red and the workaround comes out.
   `REPODEST` and the signing environment itself.
 - **Step workdir and identity.** A step with no workdir runs at
   the root in every executor; install argv and the rpm/flatpak
-  build argv are root-relative. The harness honours step
-  workdir and environment but forces the build user for every
-  command, so root install steps followed by build-user build
-  steps are not corpus-proven.
+  build argv are root-relative, and root-relative step argv
+  and environment paths resolve against the root as the step
+  sees it. The harness honours step workdir and environment,
+  resolving root-relative paths against its staged source
+  tree stand-in, but forces the build user for every command,
+  so root install steps followed by build-user build steps
+  are not corpus-proven.
 - **Executor deployment.** The binary runs steps in-root
   (`RootExecutor`); the per-step container executor is
   library-only. The engine owns the identity drop: a step at a

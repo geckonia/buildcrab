@@ -18,6 +18,7 @@ use crate::contract::{
     BackendInfo, BuildRequest, ClaimedEntry, DependencyRef, ErrorKind, ExecutionMode, Stage,
 };
 use crate::install::{InstallPlan, Step, validate_steps};
+use crate::runner::StepText;
 
 /// A declared build input (recipe, source archive, patch, …).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,23 +82,35 @@ pub struct Declaration {
 /// separate fields, constructed through [`BuildCommand::new`], so a
 /// successful command always names a non-empty executable — neither
 /// an empty argv nor an empty program can be represented.
+/// Arguments are [`StepText`]: literal text passes through, and a
+/// root-relative path segment resolves against the root as the
+/// executor sees it (mount point or prepared root directory).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildCommand {
     program: String,
-    args: Vec<String>,
+    args: Vec<StepText>,
 }
 
 impl BuildCommand {
-    /// A command naming `program` with `args` passed verbatim (no
-    /// shell). An empty program is rejected.
+    /// A command naming `program` with literal `args` passed
+    /// verbatim (no shell). An empty program is rejected.
     pub fn new(program: impl Into<String>, args: Vec<String>) -> Result<Self, BackendError> {
+        Self::new_typed(program, args.into_iter().map(StepText::literal).collect())
+    }
+
+    /// A command whose arguments may carry root-relative paths
+    /// for the executor to resolve.
+    pub fn new_typed(
+        program: impl Into<String>,
+        args: Vec<StepText>,
+    ) -> Result<Self, BackendError> {
         let program = program.into();
         if program.is_empty() || program.chars().any(|c| c.is_control()) {
             return Err(BackendError::Unsupported(
                 "build command program must not be empty or carry control characters".into(),
             ));
         }
-        if args.iter().any(|arg| arg.contains('\0')) {
+        if args.iter().any(|arg| arg.contains("\0")) {
             return Err(BackendError::Unsupported(
                 "build command arguments must not contain NUL".into(),
             ));
@@ -107,9 +120,9 @@ impl BuildCommand {
 
     /// Copy with `arg` inserted before the existing arguments.
     pub fn with_leading_arg(&self, arg: impl Into<String>) -> Result<Self, BackendError> {
-        let mut args = vec![arg.into()];
+        let mut args = vec![StepText::literal(arg)];
         args.extend(self.args.iter().cloned());
-        Self::new(self.program.clone(), args)
+        Self::new_typed(self.program.clone(), args)
     }
 
     /// Executable to run inside the prepared root.
@@ -117,9 +130,23 @@ impl BuildCommand {
         &self.program
     }
 
-    /// Arguments, passed verbatim (no shell).
-    pub fn args(&self) -> &[String] {
+    /// Arguments as planned: literal text and root-relative
+    /// paths, unresolved.
+    pub fn args(&self) -> &[StepText] {
         &self.args
+    }
+
+    /// Arguments rendered against `root_prefix`, the root as
+    /// the executor sees it, refusing a resolved root path
+    /// that is not shell-safe. See [`StepText::resolve_checked`].
+    pub fn resolved_args(
+        &self,
+        root_prefix: &str,
+    ) -> Result<Vec<String>, crate::runner::RunnerError> {
+        self.args
+            .iter()
+            .map(|arg| arg.resolve_checked(root_prefix))
+            .collect()
     }
 }
 

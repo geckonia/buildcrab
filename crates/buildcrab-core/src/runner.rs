@@ -103,6 +103,165 @@ impl std::fmt::Display for PosixPath {
     }
 }
 
+/// Text a plan step carries in argv or environment: literal
+/// segments and root-relative paths. A root-relative path names
+/// a directory inside the prepared root (`/OTHER`,
+/// `/home/.config/abuild`); the executor resolves it against
+/// the root as the step sees it — the container mount point, or
+/// the prepared root directory itself for in-root execution —
+/// never against the host path the layout was planned with, so
+/// key generation, signing, and artifact collection name the
+/// same tree when host root and mount point differ. Literal
+/// text is caller/backend data in the executor namespace and
+/// passes through unchanged.
+///
+/// A resolved root path must be shell-safe
+/// ([`shell_safe_path`]): downstream tools shell-split, source,
+/// or glob values carrying it (`abuild` expands `$APK`
+/// unquoted, rpm expands `_topdir` into spec shell sections),
+/// so an executor refuses an unsafe resolved prefix — a custom
+/// mount point or prepared root directory the plan never saw —
+/// before running the step, instead of splitting the path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepText {
+    segments: Vec<StepTextSegment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StepTextSegment {
+    Literal(String),
+    RootPath(PosixPath),
+}
+
+impl StepText {
+    /// Literal text, passed through unchanged.
+    pub fn literal(text: impl Into<String>) -> Self {
+        Self {
+            segments: vec![StepTextSegment::Literal(text.into())],
+        }
+    }
+
+    /// A path inside the prepared root, resolved by the
+    /// executor at run time.
+    pub fn root_path(path: PosixPath) -> Self {
+        Self {
+            segments: vec![StepTextSegment::RootPath(path)],
+        }
+    }
+
+    /// Literal text followed by a root-relative path, for values
+    /// that embed a path (`apk --keys-dir <dir>`,
+    /// `_topdir <dir>`).
+    pub fn literal_then_root_path(literal: impl Into<String>, path: PosixPath) -> Self {
+        Self {
+            segments: vec![
+                StepTextSegment::Literal(literal.into()),
+                StepTextSegment::RootPath(path),
+            ],
+        }
+    }
+
+    /// Render against `root_prefix`: the root as the step sees
+    /// it, without a trailing slash (`/buildroot` in a
+    /// container, the prepared root directory in-root). An
+    /// empty prefix renders the root-relative form itself.
+    /// Rendering only; executors resolve through
+    /// [`StepText::resolve_checked`].
+    pub fn resolve(&self, root_prefix: &str) -> String {
+        let prefix = root_prefix.strip_suffix('/').unwrap_or(root_prefix);
+        let mut rendered = String::new();
+        for segment in &self.segments {
+            match segment {
+                StepTextSegment::Literal(text) => rendered.push_str(text),
+                StepTextSegment::RootPath(path) => {
+                    if path.as_str() == "/" {
+                        rendered.push_str(if prefix.is_empty() { "/" } else { prefix });
+                    } else {
+                        rendered.push_str(prefix);
+                        rendered.push_str(path.as_str());
+                    }
+                }
+            }
+        }
+        rendered
+    }
+
+    /// Render against `root_prefix`, refusing a resolved root
+    /// path that is not shell-safe. Literal segments pass
+    /// through: only the substituted path is checked, so
+    /// `apk --keys-dir <dir>` keeps its separating space while
+    /// a mount point or root directory carrying whitespace or
+    /// shell/glob characters refuses before the step runs.
+    pub fn resolve_checked(&self, root_prefix: &str) -> Result<String, RunnerError> {
+        let prefix = root_prefix.strip_suffix('/').unwrap_or(root_prefix);
+        for segment in &self.segments {
+            if let StepTextSegment::RootPath(path) = segment {
+                let resolved = if path.as_str() == "/" {
+                    if prefix.is_empty() { "/" } else { prefix }.to_owned()
+                } else {
+                    format!("{prefix}{path}")
+                };
+                if !shell_safe_path(&resolved) {
+                    return Err(RunnerError::ShellUnsafeRootPath(resolved));
+                }
+            }
+        }
+        Ok(self.resolve(root_prefix))
+    }
+
+    /// Whether this value carries a root-relative path the
+    /// executor must resolve.
+    pub fn has_root_path(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|segment| matches!(segment, StepTextSegment::RootPath(_)))
+    }
+
+    /// The literal text, when this value carries no
+    /// root-relative path.
+    pub fn as_literal(&self) -> Option<&str> {
+        match self.segments.as_slice() {
+            [StepTextSegment::Literal(text)] => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Whether the root-relative rendering contains `needle`.
+    pub fn contains(&self, needle: &str) -> bool {
+        self.resolve("").contains(needle)
+    }
+}
+
+impl From<String> for StepText {
+    fn from(text: String) -> Self {
+        Self::literal(text)
+    }
+}
+
+impl From<&str> for StepText {
+    fn from(text: &str) -> Self {
+        Self::literal(text)
+    }
+}
+
+impl PartialEq<str> for StepText {
+    fn eq(&self, other: &str) -> bool {
+        self.resolve("") == other
+    }
+}
+
+impl PartialEq<&str> for StepText {
+    fn eq(&self, other: &&str) -> bool {
+        self.resolve("") == *other
+    }
+}
+
+impl std::fmt::Display for StepText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.resolve(""))
+    }
+}
+
 /// The unprivileged user builds run as inside the root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildUser {
@@ -626,6 +785,38 @@ fn host_path_string(path: &Path) -> Result<String, RunnerError> {
     Ok(rendered)
 }
 
+/// Whether a path can be carried in step text downstream
+/// tools shell-split, source, or glob: no whitespace, control
+/// characters, or shell quoting, expansion, operator, or glob
+/// characters. Slashes and plain name characters pass.
+pub fn shell_safe_path(path: &str) -> bool {
+    !path.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '$'
+                    | '`'
+                    | '\\'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | ';'
+                    | '&'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '#'
+            )
+    })
+}
+
 /// Validate one environment entry for typed argv passing.
 pub fn validate_env(key: &str, value: &str) -> Result<(), RunnerError> {
     let mut chars = key.chars();
@@ -659,6 +850,7 @@ pub enum RunnerError {
     DuplicateMountTarget(String),
     InvalidEnvKey(String),
     InvalidEnvValue { key: String },
+    ShellUnsafeRootPath(String),
     InvalidLimit(&'static str),
     NonUtf8Path(PathBuf),
 }
@@ -694,6 +886,13 @@ impl std::fmt::Display for RunnerError {
             RunnerError::InvalidEnvKey(key) => write!(f, "invalid environment key {key:?}"),
             RunnerError::InvalidEnvValue { key } => {
                 write!(f, "invalid environment value for {key}")
+            }
+            RunnerError::ShellUnsafeRootPath(path) => {
+                write!(
+                    f,
+                    "root path {path:?} is not shell-safe: step text carrying \
+                     it is shell-split or sourced downstream"
+                )
             }
             RunnerError::InvalidLimit(what) => write!(f, "invalid resource limit: {what}"),
             RunnerError::NonUtf8Path(path) => write!(f, "path is not UTF-8: {}", path.display()),
@@ -1497,6 +1696,9 @@ pub struct ContainerSpec {
     pub root: RootSpec,
     pub command: BuildCommand,
     pub run_as: RunAs,
+    /// Environment in the container namespace, verbatim. Plan
+    /// step environment is [`StepText`] and resolves against
+    /// the mount point before it reaches a spec.
     pub env: BTreeMap<String, String>,
     /// Working directory inside the root; `None` is the root
     /// itself, the same rule as `Step::effective_workdir`.
@@ -1708,7 +1910,9 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
     }
     args.push(spec.image.clone());
     args.push(spec.command.program().to_owned());
-    args.extend(spec.command.args().iter().cloned());
+    // Root-relative argv paths resolve against the mount point:
+    // the root as the container sees it, not the host root.
+    args.extend(spec.command.resolved_args(spec.root.mount_point.as_str())?);
 
     Ok(Invocation {
         program: spec.engine.program().to_owned(),
@@ -2481,7 +2685,19 @@ impl StepExecutor for ContainerExecutor {
         timeout: Option<std::time::Duration>,
     ) -> Result<StepOutcome, ExecutorError> {
         let mut env = self.base_env.clone();
-        env.extend(step.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        // Root-relative step paths resolve against the mount
+        // point, never the host root the plan was made with. A
+        // mount point that is not shell-safe refuses here,
+        // before the step runs: the plan validated its layout,
+        // not the prefix this executor substitutes.
+        for (key, value) in &step.env {
+            let resolved = value
+                .resolve_checked(self.root.mount_point.as_str())
+                .map_err(|error| {
+                    ExecutorError::invocation(format!("step {:?}: {error}", step.id))
+                })?;
+            env.insert(key.clone(), resolved);
+        }
         let spec = ContainerSpec::new(
             self.engine,
             self.image.clone(),
@@ -2551,6 +2767,74 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn step_text_resolves_root_paths_against_executor_root() {
+        let other = StepText::root_path(PosixPath::new("/OTHER").unwrap());
+        assert_eq!(other.resolve(""), "/OTHER");
+        assert_eq!(other.resolve("/buildroot"), "/buildroot/OTHER");
+        assert_eq!(other.resolve("/srv/root"), "/srv/root/OTHER");
+        assert_eq!(other.resolve("/srv/root/"), "/srv/root/OTHER");
+        let root = StepText::root_path(PosixPath::root());
+        assert_eq!(root.resolve(""), "/");
+        assert_eq!(root.resolve("/buildroot"), "/buildroot");
+        let embedded = StepText::literal_then_root_path(
+            "apk --keys-dir ",
+            PosixPath::new("/home/.config/abuild").unwrap(),
+        );
+        assert_eq!(
+            embedded.resolve("/buildroot"),
+            "apk --keys-dir /buildroot/home/.config/abuild"
+        );
+        assert_eq!(StepText::literal("-j8").resolve("/buildroot"), "-j8");
+        assert_eq!(StepText::literal("-j8").as_literal(), Some("-j8"));
+        assert_eq!(other.as_literal(), None);
+    }
+
+    #[test]
+    fn step_text_checked_resolution_refuses_shell_unsafe_prefix() {
+        let embedded = StepText::literal_then_root_path(
+            "apk --keys-dir ",
+            PosixPath::new("/home/.config/abuild").unwrap(),
+        );
+        assert_eq!(
+            embedded.resolve_checked("/buildroot").unwrap(),
+            "apk --keys-dir /buildroot/home/.config/abuild"
+        );
+        // The literal separating space passes; an unsafe prefix
+        // or root-relative component refuses, naming the
+        // resolved path.
+        for prefix in [
+            "/build root",
+            "/build$HOME",
+            "/build*",
+            "/build?",
+            "/build[0]",
+            "/build;root",
+            "/build#root",
+            "/srv/my root",
+        ] {
+            let error = embedded.resolve_checked(prefix).unwrap_err();
+            assert!(
+                matches!(error, RunnerError::ShellUnsafeRootPath(_)),
+                "{prefix}: {error}"
+            );
+            assert!(error.to_string().contains("shell-safe"), "{error}");
+        }
+        let unsafe_path = StepText::root_path(PosixPath::new("/my dir").unwrap());
+        assert!(unsafe_path.resolve_checked("/buildroot").is_err());
+        assert!(unsafe_path.resolve_checked("").is_err());
+        // Literal text carries no substituted path and passes
+        // under any prefix.
+        assert_eq!(
+            StepText::literal("plain value")
+                .resolve_checked("/build root")
+                .unwrap(),
+            "plain value"
+        );
+        assert!(shell_safe_path("/buildroot/TOPDIR"));
+        assert!(!shell_safe_path("/build root"));
     }
 
     #[test]
@@ -3895,7 +4179,7 @@ mod tests {
                 InstallPhase::Bulk,
                 BuildCommand::new("install-tool", vec!["--bulk".to_owned()]).unwrap(),
             )
-            .with_env(BTreeMap::from([("STEP".to_owned(), "bulk".to_owned())]))
+            .with_env(BTreeMap::from([("STEP".to_owned(), "bulk".into())]))
             .with_workdir(PosixPath::new("/").unwrap()),
             Step::install(
                 "scriptlets",

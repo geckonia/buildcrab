@@ -175,6 +175,47 @@ impl StepExecutor for RootExecutor {
         // `None` is the root itself, per the core definition
         // every executor shares.
         let workdir = self.root.join(step.effective_workdir().relative());
+        // Root-relative argv and environment paths resolve
+        // against the prepared root directory: the root as
+        // this executor sees it, matching the container
+        // executor resolving against its mount point. A root
+        // directory that is not shell-safe refuses before the
+        // step runs, the same refusal a shell-unsafe mount
+        // point gets in the container executor.
+        // A non-UTF-8 root directory cannot be rendered into
+        // step text; refuse a root-relative step instead of
+        // lossy-rewriting the prefix onto a different tree.
+        // Literal steps carry no prefix and run unchanged.
+        let root_prefix = match self.root.to_str() {
+            Some(root) => root.strip_suffix('/').unwrap_or(root),
+            None => {
+                let carries_root_path = step
+                    .command
+                    .args()
+                    .iter()
+                    .chain(step.env.values())
+                    .any(|text| text.has_root_path());
+                if carries_root_path {
+                    return Err(ExecutorError::invocation(format!(
+                        "step {:?}: root directory is not valid UTF-8 and \
+                         cannot be carried in step text",
+                        step.id
+                    )));
+                }
+                ""
+            }
+        };
+        let args = step
+            .command
+            .resolved_args(root_prefix)
+            .map_err(|error| ExecutorError::invocation(format!("step {:?}: {error}", step.id)))?;
+        let mut resolved_env = Vec::new();
+        for (key, value) in &step.env {
+            let resolved = value.resolve_checked(root_prefix).map_err(|error| {
+                ExecutorError::invocation(format!("step {:?}: {error}", step.id))
+            })?;
+            resolved_env.push((key.clone(), resolved));
+        }
         // The step identity is set unconditionally: assuming an
         // identity the engine cannot take fails the spawn, never
         // silently downgrades the step to the engine identity.
@@ -210,7 +251,7 @@ impl StepExecutor for RootExecutor {
         if step.run_as == RunAs::BuildUser {
             env.insert("HOME".into(), self.home.clone().into_os_string());
         }
-        for (key, value) in &step.env {
+        for (key, value) in resolved_env {
             env.insert(key.into(), value.into());
         }
         // Exact identity (real and effective) runs directly;
@@ -227,7 +268,7 @@ impl StepExecutor for RootExecutor {
         let mut command;
         if same_identity {
             command = Command::new(step.command.program());
-            command.args(step.command.args()).env_clear().envs(&env);
+            command.args(&args).env_clear().envs(&env);
         } else {
             let Some(helper) = &self.helper else {
                 return Err(ExecutorError::unsupported(format!(
@@ -257,7 +298,7 @@ impl StepExecutor for RootExecutor {
                 command.arg(entry);
             }
             command.arg("--").arg(step.command.program());
-            command.args(step.command.args());
+            command.args(&args);
             // No step environment in the helper: it applies the
             // argv-carried environment after dropping identity.
             command.env_clear();
@@ -757,7 +798,7 @@ mod tests {
         let build_step =
             step("sh", &["-c", "echo step-ran"]).with_env(std::collections::BTreeMap::from([(
                 "LD_PRELOAD".to_owned(),
-                "/nonexistent/buildcrab-probe.so".to_owned(),
+                "/nonexistent/buildcrab-probe.so".into(),
             )]));
         let error = executor.run_step(&build_step, None).unwrap_err();
         assert_eq!(error.kind, ExecutorErrorKind::Unsupported, "{error}");
@@ -780,5 +821,108 @@ mod tests {
             !helper_env.contains("LD_PRELOAD"),
             "step env was live in the helper: {helper_env}"
         );
+    }
+
+    #[test]
+    fn root_relative_env_and_argv_resolve_against_root() {
+        use std::collections::BTreeMap;
+
+        use buildcrab_core::runner::{PosixPath, StepText};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut executor = executor(dir.path());
+        let step = Step::build(
+            "probe",
+            BuildCommand::new_typed(
+                "sh",
+                vec![
+                    "-c".into(),
+                    StepText::literal_then_root_path(
+                        "echo DEST=$DEST; echo ",
+                        PosixPath::new("/OTHER").unwrap(),
+                    ),
+                ],
+            )
+            .unwrap(),
+        )
+        .with_env(BTreeMap::from([(
+            "DEST".to_owned(),
+            StepText::root_path(PosixPath::new("/OTHER").unwrap()),
+        )]));
+        let outcome = executor.run_step(&step, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        let expected = format!("DEST={}/OTHER", dir.path().display());
+        assert!(outcome.output.contains(&expected), "{}", outcome.output);
+        assert!(
+            outcome
+                .output
+                .contains(&format!("{}/OTHER", dir.path().display())),
+            "{}",
+            outcome.output
+        );
+    }
+
+    #[test]
+    fn shell_unsafe_root_refuses_root_relative_step_before_spawn() {
+        use std::collections::BTreeMap;
+
+        use buildcrab_core::runner::{PosixPath, StepText};
+
+        // The in-root counterpart of a shell-unsafe mount
+        // point: the prepared root directory is the substituted
+        // prefix, so a root-relative step refuses before spawn
+        // instead of shell-splitting the resolved path.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("my root");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut executor = executor(&root);
+        let root_step = Step::build(
+            "probe",
+            BuildCommand::new("sh", vec!["-c".into(), "echo ran".into()]).unwrap(),
+        )
+        .with_env(BTreeMap::from([(
+            "DEST".to_owned(),
+            StepText::root_path(PosixPath::new("/OTHER").unwrap()),
+        )]));
+        let error = executor.run_step(&root_step, None).unwrap_err();
+        assert_eq!(
+            error.kind,
+            buildcrab_core::install::ExecutorErrorKind::Invocation
+        );
+        assert!(error.message.contains("shell-safe"), "{}", error.message);
+        // A step carrying no root-relative path is typed argv
+        // and runs under the same root.
+        let outcome = executor
+            .run_step(&step("sh", &["-c", "echo ran"]), None)
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+    }
+
+    #[test]
+    fn non_utf8_root_refuses_root_relative_step_before_spawn() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        use buildcrab_core::runner::{PosixPath, StepText};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(OsStr::from_bytes(b"root-\xff"));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut executor = executor(&root);
+        let step = Step::build(
+            "probe",
+            BuildCommand::new("sh", vec!["-c".into(), "echo ran".into()]).unwrap(),
+        )
+        .with_env(BTreeMap::from([(
+            "DEST".to_owned(),
+            StepText::root_path(PosixPath::new("/OTHER").unwrap()),
+        )]));
+        let error = executor.run_step(&step, None).unwrap_err();
+        assert_eq!(
+            error.kind,
+            buildcrab_core::install::ExecutorErrorKind::Invocation
+        );
+        assert!(error.message.contains("UTF-8"), "{}", error.message);
     }
 }

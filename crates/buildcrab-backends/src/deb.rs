@@ -584,6 +584,29 @@ mod tests {
     }
 
     #[test]
+    fn steps_run_under_shell_unsafe_mount_point() {
+        // No step text carries a root-relative path: install
+        // argv is `./deps/...`, the build workdir is typed, so
+        // a shell-unsafe mount point changes only the typed
+        // `--workdir`/`--mount` values, never a shell-split
+        // environment or argv value.
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let invocations = super::super::run_steps_under_shell_unsafe_mount(plan.build_steps());
+        assert_eq!(invocations.len(), 1);
+        let args = &invocations[0].args;
+        assert!(
+            args.contains(&"--workdir=/build root/SOURCES".to_owned()),
+            "{args:?}"
+        );
+        assert!(args.contains(&"dpkg-buildpackage".to_owned()), "{args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn provider_owns_root_not_advertised_and_refused() {
         assert_eq!(
             DebBackend::new().execution_modes(),

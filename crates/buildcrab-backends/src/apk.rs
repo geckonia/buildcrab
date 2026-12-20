@@ -24,6 +24,7 @@ use buildcrab_core::backend::{
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::Step;
+use buildcrab_core::runner::StepText;
 
 use super::{
     staged_recipe_dir, validate_distro_settings, validate_recipe_name, validate_request, workdir,
@@ -113,19 +114,28 @@ impl RecipeBackend for ApkBackend {
         // executor sets.
         let keys_dir = layout.home().join(".config/abuild");
         let keys_posix = buildcrab_core::backend::posix_path(&keys_dir)?;
-        // Environment paths are absolute under the layout root:
-        // steps run in the prepared root directory, not at the
-        // filesystem root, so a root-relative path with a
-        // leading slash would escape it.
-        let repodest = absolute_posix(&layout.other_dir())?;
-        let keys_absolute = absolute_posix(&layout.root().join(&keys_dir))?;
+        // Environment paths are root-relative: the executor
+        // resolves them against the root as the step sees it
+        // (container mount point or prepared root directory),
+        // never the host layout root, so keygen, `abuild`, and
+        // collection name the same tree when the two differ.
+        // The rendered values are shell-split and sourced by
+        // `abuild`, so the layout directories they carry must
+        // be shell-safe. The substituted prefix — container
+        // mount point or prepared root directory — is not the
+        // host layout root and is checked by the executor at
+        // resolution, before keygen runs.
+        validate_shell_safe(&other)?;
+        validate_shell_safe(&keys_dir)?;
+        let repodest = StepText::root_path(workdir(&other)?);
+        let keys_path = workdir(&keys_dir)?;
         let keygen_step = Step::build(
             "abuild-keygen",
             BuildCommand::new("abuild-keygen", vec!["-a".into(), "-n".into()])?,
         )
         .with_env(BTreeMap::from([(
             "ABUILD_USERDIR".into(),
-            keys_absolute.clone(),
+            StepText::root_path(keys_path.clone()),
         )]));
         let mut args = vec!["-r".into()];
         if request.checks() == Some(false) {
@@ -133,13 +143,19 @@ impl RecipeBackend for ApkBackend {
         }
         let mut env = BTreeMap::from([
             ("REPODEST".into(), repodest),
-            ("ABUILD_USERDIR".into(), keys_absolute.clone()),
+            (
+                "ABUILD_USERDIR".into(),
+                StepText::root_path(keys_path.clone()),
+            ),
             // `apk index` must trust the ephemeral public key to
             // index packages signed with it.
-            ("APK".into(), format!("apk --keys-dir {keys_absolute}")),
+            (
+                "APK".into(),
+                StepText::literal_then_root_path("apk --keys-dir ", keys_path),
+            ),
         ]);
         if let Some(jobs) = request.jobs() {
-            env.insert("MAKEFLAGS".into(), format!("-j{jobs}"));
+            env.insert("MAKEFLAGS".into(), format!("-j{jobs}").into());
         }
         let build_step = Step::build("abuild", BuildCommand::new("abuild", args)?)
             .with_workdir(workdir(&staged_recipe_dir(request))?)
@@ -182,53 +198,39 @@ impl RecipeBackend for ApkBackend {
     }
 }
 
-/// Absolute path in POSIX form for step environment. The `APK`
-/// value is shell-split and pathname-expanded by `abuild`, the
-/// generated `PACKAGER_PRIVKEY` line is sourced from
-/// `abuild.conf`, and the same directories name artifact glob
-/// patterns, so a path carrying whitespace, control characters,
-/// or shell quoting, expansion, or glob characters refuses
-/// instead of splitting, expanding, or matching a different
-/// directory.
-fn absolute_posix(path: &std::path::Path) -> Result<String, BackendError> {
-    if !path.is_absolute() {
-        return Err(BackendError::Unsupported(format!(
-            "apk root path {path:?} is not absolute"
-        )));
-    }
-    // Render component by component in POSIX form: the step
-    // environment addresses the prepared root in its own
-    // namespace, whatever separator the host path carries.
-    let mut parts = Vec::new();
+/// Refuse a layout directory that cannot be carried in the
+/// `abuild` environment. The `APK` value is shell-split and
+/// pathname-expanded by `abuild`, the generated
+/// `PACKAGER_PRIVKEY` line is sourced from `abuild.conf`, and
+/// the same directories name artifact glob patterns, so a
+/// directory that is not shell-safe refuses instead of
+/// splitting, expanding, or matching a different directory.
+/// The resolved prefix is checked by the executor; see
+/// `StepText::resolve_checked`.
+fn validate_shell_safe(path: &std::path::Path) -> Result<(), BackendError> {
+    let mut parts = 0;
     for component in path.components() {
         let std::path::Component::Normal(part) = component else {
             continue;
         };
         let Some(part) = part.to_str() else {
             return Err(BackendError::Unsupported(
-                "apk root path is not valid UTF-8".into(),
+                "apk layout directory is not valid UTF-8".into(),
             ));
         };
-        if part.chars().any(|c| {
-            c.is_whitespace()
-                || c.is_control()
-                || matches!(
-                    c,
-                    '"' | '\'' | '$' | '`' | '\\' | '*' | '?' | '[' | ']' | '{' | '}'
-                )
-        }) {
+        if !buildcrab_core::runner::shell_safe_path(part) {
             return Err(BackendError::Unsupported(format!(
-                "apk root path {path:?} cannot be carried in abuild environment"
+                "apk layout directory {path:?} cannot be carried in abuild environment"
             )));
         }
-        parts.push(part);
+        parts += 1;
     }
-    if parts.is_empty() {
+    if parts == 0 {
         return Err(BackendError::Unsupported(format!(
-            "apk root path {path:?} names no directory under the root"
+            "apk layout directory {path:?} names no directory under the root"
         )));
     }
-    Ok(format!("/{}", parts.join("/")))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -298,8 +300,11 @@ mod tests {
         assert_eq!(steps[0].command.program(), "abuild-keygen");
         assert_eq!(steps[0].command.args(), ["-a", "-n"]);
         assert_eq!(
-            steps[0].env.get("ABUILD_USERDIR").map(String::as_str),
-            Some("/build/root/home/.config/abuild")
+            steps[0]
+                .env
+                .get("ABUILD_USERDIR")
+                .map(|value| value.resolve("")),
+            Some("/home/.config/abuild".to_owned())
         );
         assert_eq!(steps[1].id, "abuild");
         assert_eq!(steps[1].command.program(), "abuild");
@@ -308,21 +313,24 @@ mod tests {
             steps[1].workdir.as_ref().map(|dir| dir.as_str()),
             Some("/SOURCES")
         );
-        // REPODEST and the keys directory are absolute paths under
-        // the layout root, never the filesystem root: the layout
-        // root is never `/`, so a leading-slash relative path
-        // would escape the prepared root.
+        // REPODEST and the keys directory are root-relative
+        // paths: the executor resolves them against the mount
+        // point or prepared root directory, never the host
+        // layout root the plan was made with.
         assert_eq!(
-            steps[1].env.get("REPODEST").map(String::as_str),
-            Some("/build/root/OTHER")
+            steps[1].env.get("REPODEST").map(|value| value.resolve("")),
+            Some("/OTHER".to_owned())
         );
         assert_eq!(
-            steps[1].env.get("ABUILD_USERDIR").map(String::as_str),
-            Some("/build/root/home/.config/abuild")
+            steps[1]
+                .env
+                .get("ABUILD_USERDIR")
+                .map(|value| value.resolve("")),
+            Some("/home/.config/abuild".to_owned())
         );
         assert_eq!(
-            steps[1].env.get("APK").map(String::as_str),
-            Some("apk --keys-dir /build/root/home/.config/abuild")
+            steps[1].env.get("APK").map(|value| value.resolve("")),
+            Some("apk --keys-dir /home/.config/abuild".to_owned())
         );
         assert!(
             built
@@ -392,12 +400,12 @@ mod tests {
         let built = plan(&request).unwrap();
         let steps = built.build_steps();
         assert_eq!(
-            steps[1].env.get("REPODEST").map(String::as_str),
-            Some("/build/root/out/apk")
+            steps[1].env.get("REPODEST").map(|value| value.resolve("")),
+            Some("/out/apk".to_owned())
         );
         assert_eq!(
-            steps[1].env.get("APK").map(String::as_str),
-            Some("apk --keys-dir /build/root/home/abuild/.config/abuild")
+            steps[1].env.get("APK").map(|value| value.resolve("")),
+            Some("apk --keys-dir /home/abuild/.config/abuild".to_owned())
         );
         let patterns: Vec<&str> = built
             .artifact_specs()
@@ -415,12 +423,16 @@ mod tests {
     }
 
     #[test]
-    fn plan_refuses_shell_unsafe_root_path() {
+    fn plan_refuses_shell_unsafe_layout_dirs_not_host_root() {
         use buildcrab_core::contract::{DistroConfig, RootLayout};
         // The APK keys-dir value is shell-split by abuild and the
         // generated PACKAGER_PRIVKEY line is sourced from
-        // abuild.conf, so a root path that cannot survive either
-        // refuses instead of building with a split or quoted path.
+        // abuild.conf, so a layout directory that cannot survive
+        // either refuses at plan time. The host layout root is
+        // not the substituted prefix — the executor resolves
+        // against its mount point or prepared root directory and
+        // refuses an unsafe prefix there — so an unsafe host
+        // root alone still plans.
         for segment in ["my root", "root$HOME", "root*", "root?", "root[0]"] {
             let root = super::super::test_root().join(segment);
             let request = BuildRequest::new(
@@ -432,22 +444,29 @@ mod tests {
                 RootLayout::new(root).unwrap(),
             )
             .unwrap();
-            assert!(plan(&request).is_err(), "{segment}");
+            assert!(plan(&request).is_ok(), "{segment}");
         }
-        let layout = RootLayout::new(super::super::test_root())
-            .unwrap()
-            .with_home("home*")
+        for layout in [
+            RootLayout::new(super::super::test_root())
+                .unwrap()
+                .with_home("home*")
+                .unwrap(),
+            RootLayout::new(super::super::test_root())
+                .unwrap()
+                .with_other("out dir")
+                .unwrap(),
+        ] {
+            let request = BuildRequest::new(
+                None,
+                "APKBUILD",
+                ".",
+                "x86_64",
+                DistroConfig::new("alpine").unwrap(),
+                layout,
+            )
             .unwrap();
-        let request = BuildRequest::new(
-            None,
-            "APKBUILD",
-            ".",
-            "x86_64",
-            DistroConfig::new("alpine").unwrap(),
-            layout,
-        )
-        .unwrap();
-        assert!(plan(&request).is_err());
+            assert!(plan(&request).is_err());
+        }
     }
 
     #[test]
@@ -474,5 +493,166 @@ mod tests {
             request = request.with_recipe(PathBuf::from(recipe)).unwrap();
             assert!(plan(&request).is_ok(), "{recipe}");
         }
+    }
+
+    #[test]
+    fn container_executor_resolves_signing_env_under_mount_point() {
+        use std::sync::{Arc, Mutex};
+
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+        use buildcrab_core::install::StepExecutor;
+        use buildcrab_core::runner::{
+            BuildUser, ContainerEngine, ContainerExecutor, Invocation, ProcessError,
+            ProcessExecutor, ProcessOutcome, RootSpec,
+        };
+
+        // Host root and mount point differ: the plan environment
+        // must address the root as the container sees it, or
+        // keygen, signing, and collection name different trees.
+        let request = BuildRequest::new(
+            None,
+            "APKBUILD",
+            ".",
+            "x86_64",
+            DistroConfig::new("alpine").unwrap(),
+            RootLayout::new("/srv/root").unwrap(),
+        )
+        .unwrap();
+        let built = plan(&request).unwrap();
+
+        #[derive(Clone, Default)]
+        struct Recording(Arc<Mutex<Vec<Invocation>>>);
+        impl ProcessExecutor for Recording {
+            fn execute(
+                &mut self,
+                invocation: &Invocation,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<ProcessOutcome, ProcessError> {
+                self.0.lock().unwrap().push(invocation.clone());
+                Ok(ProcessOutcome::exited(0))
+            }
+        }
+        let recording = Recording::default();
+        let root = RootSpec::new(
+            PathBuf::from("/srv/root"),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/alpine:latest",
+            root,
+            Box::new(recording.clone()),
+        )
+        .unwrap();
+        for step in built.build_steps() {
+            executor.run_step(step, None).unwrap();
+        }
+        let invocations = recording.0.lock().unwrap();
+        assert_eq!(invocations.len(), 2);
+        let env_args: Vec<&str> = invocations
+            .iter()
+            .flat_map(|invocation| invocation.args.iter().map(String::as_str))
+            .filter(|arg| arg.starts_with("--env="))
+            .collect();
+        assert!(
+            env_args.contains(&"--env=ABUILD_USERDIR=/buildroot/home/.config/abuild"),
+            "{env_args:?}"
+        );
+        assert!(
+            env_args.contains(&"--env=REPODEST=/buildroot/OTHER"),
+            "{env_args:?}"
+        );
+        assert!(
+            env_args.contains(&"--env=APK=apk --keys-dir /buildroot/home/.config/abuild"),
+            "{env_args:?}"
+        );
+        assert!(
+            !env_args.iter().any(|arg| arg.contains("/srv/root")),
+            "{env_args:?}"
+        );
+        // The collected tree is the same tree: artifact specs are
+        // root-relative under the directories the environment
+        // names inside the mount.
+        let patterns: Vec<&str> = built
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.pattern())
+            .collect();
+        assert_eq!(
+            patterns,
+            [
+                "OTHER/**/*.apk",
+                "OTHER/**/APKINDEX.tar.gz",
+                "home/.config/abuild/*.rsa.pub",
+            ]
+        );
+    }
+
+    #[test]
+    fn container_executor_refuses_shell_unsafe_mount_point_before_keygen() {
+        use std::sync::{Arc, Mutex};
+
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+        use buildcrab_core::install::StepExecutor;
+        use buildcrab_core::runner::{
+            BuildUser, ContainerEngine, ContainerExecutor, Invocation, PosixPath, ProcessError,
+            ProcessExecutor, ProcessOutcome, RootSpec,
+        };
+
+        // Safe host root, unsafe mount point: the prefix the
+        // executor substitutes into the shell-split `APK` value
+        // is the mount point, so both steps refuse before keygen
+        // runs instead of pointing apk at a split keys directory.
+        let request = BuildRequest::new(
+            None,
+            "APKBUILD",
+            ".",
+            "x86_64",
+            DistroConfig::new("alpine").unwrap(),
+            RootLayout::new("/srv/root").unwrap(),
+        )
+        .unwrap();
+        let built = plan(&request).unwrap();
+
+        #[derive(Clone, Default)]
+        struct Recording(Arc<Mutex<Vec<Invocation>>>);
+        impl ProcessExecutor for Recording {
+            fn execute(
+                &mut self,
+                invocation: &Invocation,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<ProcessOutcome, ProcessError> {
+                self.0.lock().unwrap().push(invocation.clone());
+                Ok(ProcessOutcome::exited(0))
+            }
+        }
+        let recording = Recording::default();
+        let root = RootSpec::new(
+            PathBuf::from("/srv/root"),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap()
+        .with_mount_point(PosixPath::new("/build root").unwrap())
+        .unwrap();
+        let mut executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/alpine:latest",
+            root,
+            Box::new(recording.clone()),
+        )
+        .unwrap();
+        for step in built.build_steps() {
+            let error = executor.run_step(step, None).unwrap_err();
+            assert!(
+                error.message.contains("shell-safe"),
+                "{}: {}",
+                step.id,
+                error.message
+            );
+        }
+        assert!(recording.0.lock().unwrap().is_empty());
     }
 }

@@ -308,6 +308,57 @@ pub(crate) fn test_request(
     .unwrap()
 }
 
+/// Run plan steps through a container executor whose mount
+/// point is not shell-safe, recording invocations. Backends
+/// whose argv/environment carry no root-relative path (deb,
+/// Arch, flatpak: relative argv, typed workdir) run unchanged;
+/// apk and rpm refuse in their own tests.
+#[cfg(test)]
+pub(crate) fn run_steps_under_shell_unsafe_mount(
+    steps: &[buildcrab_core::install::Step],
+) -> Vec<buildcrab_core::runner::Invocation> {
+    use std::sync::{Arc, Mutex};
+
+    use buildcrab_core::install::StepExecutor;
+    use buildcrab_core::runner::{
+        BuildUser, ContainerEngine, ContainerExecutor, Invocation, PosixPath, ProcessError,
+        ProcessExecutor, ProcessOutcome, RootSpec,
+    };
+
+    #[derive(Clone, Default)]
+    struct Recording(Arc<Mutex<Vec<Invocation>>>);
+    impl ProcessExecutor for Recording {
+        fn execute(
+            &mut self,
+            invocation: &Invocation,
+            _timeout: Option<std::time::Duration>,
+        ) -> Result<ProcessOutcome, ProcessError> {
+            self.0.lock().unwrap().push(invocation.clone());
+            Ok(ProcessOutcome::exited(0))
+        }
+    }
+    let recording = Recording::default();
+    let root = RootSpec::new(
+        PathBuf::from("/srv/root"),
+        "buildhost",
+        BuildUser::abuild(1000, 1000).unwrap(),
+    )
+    .unwrap()
+    .with_mount_point(PosixPath::new("/build root").unwrap())
+    .unwrap();
+    let mut executor = ContainerExecutor::new(
+        ContainerEngine::Podman,
+        "example.invalid/build:latest",
+        root,
+        Box::new(recording.clone()),
+    )
+    .unwrap();
+    for step in steps {
+        executor.run_step(step, None).unwrap();
+    }
+    recording.0.lock().unwrap().clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

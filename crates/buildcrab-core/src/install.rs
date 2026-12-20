@@ -136,6 +136,13 @@ impl InstallPlan {
             let Some(phase) = step.phase else {
                 return Err(PlanError::MissingPhase(step.id.clone()));
             };
+            if step.stage != phase.stage() {
+                return Err(PlanError::StagePhaseMismatch {
+                    step_id: step.id.clone(),
+                    stage: step.stage,
+                    phase,
+                });
+            }
             if let Some(previous) = previous
                 && phase < previous
             {
@@ -208,6 +215,12 @@ pub enum PlanError {
     },
     /// An install-plan step carries no install phase.
     MissingPhase(String),
+    /// An install-plan step's stage does not derive from its phase.
+    StagePhaseMismatch {
+        step_id: String,
+        stage: Stage,
+        phase: InstallPhase,
+    },
 }
 
 impl std::fmt::Display for PlanError {
@@ -231,6 +244,17 @@ impl std::fmt::Display for PlanError {
             PlanError::MissingPhase(step_id) => {
                 write!(f, "install step {step_id:?} carries no install phase")
             }
+            PlanError::StagePhaseMismatch {
+                step_id,
+                stage,
+                phase,
+            } => write!(
+                f,
+                "install step {step_id:?} is in stage {} but phase {} runs in stage {}",
+                stage.name(),
+                phase.name(),
+                phase.stage().name()
+            ),
         }
     }
 }
@@ -639,6 +663,16 @@ mod tests {
                     .with_env(BTreeMap::from([("1BAD".to_owned(), "x".to_owned())])),
             ]),
             Err(PlanError::InvalidEnv { .. })
+        ));
+    }
+
+    #[test]
+    fn plan_validation_rejects_stage_phase_mismatch() {
+        let mut mismatched = step("bulk", InstallPhase::Bulk);
+        mismatched.stage = Stage::Build;
+        assert!(matches!(
+            InstallPlan::new(vec![mismatched]),
+            Err(PlanError::StagePhaseMismatch { .. })
         ));
     }
 

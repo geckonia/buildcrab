@@ -1759,6 +1759,137 @@ pub trait ProcessExecutor {
 #[derive(Debug, Default)]
 pub struct SystemExecutor;
 
+/// Grace for pipe readers to reach EOF after the process exits or
+/// is killed, before the process group / container is killed and
+/// the readers are abandoned. A background grandchild holding a
+/// pipe must not hang the executor.
+const PIPE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A container run the executor can remove by name on timeout:
+/// the engine program plus the container name (injected when the
+/// invocation carries neither `--name` nor `--cidfile`).
+struct ContainerRun {
+    program: String,
+    name: String,
+}
+
+fn container_run(invocation: &Invocation) -> Option<(ContainerRun, Invocation)> {
+    let program_name = Path::new(&invocation.program)
+        .file_name()
+        .and_then(|name| name.to_str())?;
+    if !matches!(program_name, "podman" | "docker")
+        || invocation.args.first().map(String::as_str) != Some("run")
+    {
+        return None;
+    }
+    let mut name = None;
+    let mut cidfile = None;
+    let mut args = invocation.args.iter();
+    while let Some(arg) = args.next() {
+        if let Some(value) = arg.strip_prefix("--name=") {
+            name = Some(value.to_owned());
+        } else if arg == "--name" {
+            name = args.next().cloned();
+        } else if let Some(value) = arg.strip_prefix("--cidfile=") {
+            cidfile = Some(value.to_owned());
+        } else if arg == "--cidfile" {
+            cidfile = args.next().cloned();
+        }
+    }
+    if let Some(name) = name {
+        return Some((
+            ContainerRun {
+                program: invocation.program.clone(),
+                name,
+            },
+            invocation.clone(),
+        ));
+    }
+    if let Some(cidfile) = cidfile {
+        // The container id is read from the cidfile at kill time;
+        // encode that by carrying the cidfile path as the name
+        // with a marker prefix no container name can carry.
+        return Some((
+            ContainerRun {
+                program: invocation.program.clone(),
+                name: format!("\0cidfile:{cidfile}"),
+            },
+            invocation.clone(),
+        ));
+    }
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("buildcrab-{}-{unique}", std::process::id());
+    let mut args = vec!["run".to_owned(), format!("--name={name}")];
+    args.extend(invocation.args.iter().skip(1).cloned());
+    Some((
+        ContainerRun {
+            program: invocation.program.clone(),
+            name,
+        },
+        Invocation {
+            program: invocation.program.clone(),
+            args,
+        },
+    ))
+}
+
+impl ContainerRun {
+    /// Remove the container (`rm -f`), bounded: a hung engine
+    /// client is killed after the drain grace.
+    fn remove(&self) {
+        let name = match self.name.strip_prefix("\0cidfile:") {
+            Some(cidfile) => match std::fs::read_to_string(cidfile) {
+                Ok(id) if !id.trim().is_empty() => id.trim().to_owned(),
+                _ => return,
+            },
+            None => self.name.clone(),
+        };
+        let mut command = std::process::Command::new(&self.program);
+        command
+            .args(["rm", "-f", &name])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let Ok(mut child) = command.spawn() else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + PIPE_DRAIN_GRACE * 4;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+    }
+}
+
+/// Kill a whole process group on unix (the child is spawned as
+/// group leader), so background grandchildren die with the step.
+/// `unsafe_code` is forbidden workspace-wide, so the group signal
+/// goes through the `kill` utility instead of `libc::kill`.
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        let mut command = std::process::Command::new("kill");
+        command
+            .args(["-KILL", &format!("-{pid}")])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Ok(mut child) = command.spawn() {
+            let _ = child.wait();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
 impl ProcessExecutor for SystemExecutor {
     fn execute(
         &mut self,
@@ -1771,50 +1902,122 @@ impl ProcessExecutor for SystemExecutor {
             kind: error.kind(),
             message: error.to_string(),
         };
-        let mut child = invocation
-            .to_command()
+        let (container, invocation) = match container_run(invocation) {
+            Some((container, invocation)) => (Some(container), invocation),
+            None => (None, invocation.clone()),
+        };
+        let mut command = invocation.to_command();
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(process_error)?;
-        // Drain both pipes concurrently so a chatty process cannot
-        // deadlock on a full pipe buffer.
-        fn drain<R: Read + Send + 'static>(
-            pipe: Option<R>,
-        ) -> Option<std::thread::JoinHandle<Vec<u8>>> {
-            pipe.map(|mut pipe| {
-                std::thread::spawn(move || {
-                    let mut buffer = Vec::new();
-                    let _ = pipe.read_to_end(&mut buffer);
-                    buffer
-                })
-            })
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
         }
-        let readers: Vec<_> = [drain(child.stdout.take()), drain(child.stderr.take())]
-            .into_iter()
-            .flatten()
-            .collect();
-        let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
+        let mut child = command.spawn().map_err(process_error)?;
+        let pid = child.id();
+        // Drain both pipes concurrently in chunks so a chatty
+        // process cannot deadlock on a full pipe buffer, and the
+        // output collected so far survives a drain deadline.
+        enum Chunk {
+            Data(Vec<u8>),
+            Done,
+        }
+        let (sender, receiver) = std::sync::mpsc::channel::<Chunk>();
+        let mut readers = 0usize;
+        let pipes: [Option<Box<dyn Read + Send>>; 2] = [
+            child
+                .stdout
+                .take()
+                .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+        ];
+        for mut pipe in pipes.into_iter().flatten() {
+            readers += 1;
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            if sender.send(Chunk::Data(buffer[..read].to_vec())).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                let _ = sender.send(Chunk::Done);
+            });
+        }
+        drop(sender);
+        let mut output: Vec<u8> = Vec::new();
+        let mut readers_done = 0usize;
+        let collect = |receiver: &std::sync::mpsc::Receiver<Chunk>,
+                       output: &mut Vec<u8>,
+                       readers_done: &mut usize,
+                       wait: std::time::Duration|
+         -> bool {
+            // Returns true when every reader reached EOF.
+            let deadline = std::time::Instant::now() + wait;
+            loop {
+                if *readers_done >= readers {
+                    return true;
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                match receiver.recv_timeout(remaining) {
+                    Ok(Chunk::Data(chunk)) => output.extend_from_slice(&chunk),
+                    Ok(Chunk::Done) => *readers_done += 1,
+                    Err(_) => return *readers_done >= readers,
+                }
+            }
+        };
+        // A timeout too large to represent as an instant never
+        // expires; checked_add refuses the overflow panic.
+        let deadline = timeout.and_then(|timeout| std::time::Instant::now().checked_add(timeout));
         let mut timed_out = false;
         let status = loop {
+            // Keep draining while the process runs so output is
+            // collected as it is produced.
+            collect(
+                &receiver,
+                &mut output,
+                &mut readers_done,
+                std::time::Duration::from_millis(10),
+            );
             match child.try_wait().map_err(process_error)? {
                 Some(status) => break status,
                 None => {
                     if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                         timed_out = true;
+                        // Killing only the container client leaves
+                        // the container running; remove it, then
+                        // kill the client process group.
+                        if let Some(container) = &container {
+                            container.remove();
+                        }
+                        kill_process_group(pid);
                         let _ = child.kill();
                         break child.wait().map_err(process_error)?;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
         };
-        let mut output = Vec::new();
-        for reader in readers {
-            if let Ok(buffer) = reader.join() {
-                output.extend_from_slice(&buffer);
+        // Bounded drain: a step that exits (or was killed) leaving
+        // a background process holding the pipes gets the grace,
+        // then the group/container is killed and the drain is
+        // abandoned rather than hanging on read_to_end.
+        if !collect(&receiver, &mut output, &mut readers_done, PIPE_DRAIN_GRACE) {
+            if let Some(container) = &container {
+                container.remove();
             }
+            kill_process_group(pid);
+            collect(&receiver, &mut output, &mut readers_done, PIPE_DRAIN_GRACE);
         }
         #[cfg(unix)]
         let signal = {
@@ -3964,6 +4167,93 @@ mod tests {
                 PosixPath::new("/bin\\sh").unwrap(),
             )
             .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_executor_timeout_kills_background_grandchildren() {
+        let started = std::time::Instant::now();
+        let outcome = SystemExecutor
+            .execute(
+                &Invocation {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), "sleep 30 & echo started; wait".into()],
+                },
+                Some(std::time::Duration::from_millis(200)),
+            )
+            .unwrap();
+        assert!(outcome.timed_out);
+        assert!(outcome.output.contains("started"), "{outcome:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "executor hung on background grandchild pipes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_executor_step_exit_leaving_background_process_does_not_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("grandchild-ran");
+        let script = format!("(sleep 1; touch {}) & echo hi", marker.display());
+        let started = std::time::Instant::now();
+        let outcome = SystemExecutor
+            .execute(
+                &Invocation {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), script],
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(outcome.output.contains("hi"), "{outcome:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "executor hung on background grandchild pipes"
+        );
+        // The process group was killed, so the grandchild never
+        // reaches its touch.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(!marker.exists(), "background grandchild survived");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_executor_timeout_removes_named_container() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("podman.log");
+        let script = dir.path().join("podman");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {}\nif [ \"$1\" = run ]; then sleep 30; fi\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let outcome = SystemExecutor
+            .execute(
+                &Invocation {
+                    program: script.display().to_string(),
+                    args: vec!["run".into(), "--rm".into(), "image".into(), "true".into()],
+                },
+                Some(std::time::Duration::from_millis(200)),
+            )
+            .unwrap();
+        assert!(outcome.timed_out);
+        let log = std::fs::read_to_string(&log).unwrap();
+        let run_line = log.lines().next().unwrap_or_default();
+        let name = run_line
+            .split_whitespace()
+            .find_map(|arg| arg.strip_prefix("--name="))
+            .expect("container run carries an injected name");
+        assert!(
+            log.lines().any(|line| line == format!("rm -f {name}")),
+            "container was not removed by name: {log}"
         );
     }
 }

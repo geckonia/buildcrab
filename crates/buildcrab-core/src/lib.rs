@@ -11,6 +11,7 @@ pub mod contract;
 pub mod engine;
 pub mod install;
 pub mod metrics;
+pub(crate) mod paths;
 pub mod runner;
 
 pub use contract::Stage;

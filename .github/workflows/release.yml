@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/check-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+      - uses: geckonia/shared-ci-actions/check-version@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # shared-ci main
         id: version
         with:
           token: ${{ github.token }}
@@ -62,7 +62,7 @@ jobs:
       # release-package runs on macOS/Linux runners; the Windows leg
       # packages by hand into the same asset shape.
       - if: matrix.os != 'windows-latest'
-        uses: geckonia/shared-ci-actions/release-package@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+        uses: geckonia/shared-ci-actions/release-package@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # shared-ci main
         with:
           name: buildcrab
           version: ${{ needs.check-version.outputs.version }}
@@ -108,12 +108,12 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - uses: geckonia/shared-ci-actions/release-checksums@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+      - uses: geckonia/shared-ci-actions/release-checksums@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # shared-ci main
         with:
           expected-count: "4"
       # Signing is fail-closed with no opt-out: every non-signature
       # asset gets an .asc before anything publishes.
-      - uses: geckonia/shared-ci-actions/sign-artifacts@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+      - uses: geckonia/shared-ci-actions/sign-artifacts@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # shared-ci main
         with:
           private-key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
@@ -126,7 +126,7 @@ jobs:
       # Draft release: a visible release must not announce a version
       # crates.io does not have. The publish-release job below
       # undrafts it after crates.io publication.
-      - uses: geckonia/shared-ci-actions/release-publish@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+      - uses: geckonia/shared-ci-actions/release-publish@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # shared-ci main
         with:
           token: ${{ github.token }}
           tag: ${{ github.ref_name }}
@@ -146,7 +146,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - uses: geckonia/shared-ci-actions/crates-publish@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+      - uses: geckonia/shared-ci-actions/crates-publish@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # shared-ci main
         with:
           crates: |
             buildcrab-core
@@ -161,7 +161,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: geckonia/shared-ci-actions/release-publish@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+      - uses: geckonia/shared-ci-actions/release-publish@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # shared-ci main
         with:
           token: ${{ github.token }}
           tag: ${{ github.ref_name }}
@@ -190,7 +190,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - uses: geckonia/shared-ci-actions/post-release-bump@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+      - uses: geckonia/shared-ci-actions/post-release-bump@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # shared-ci main
         with:
           token: ${{ secrets.LOCKFILE_REFRESH_TOKEN }}
           released: ${{ needs.check-version.outputs.version }}

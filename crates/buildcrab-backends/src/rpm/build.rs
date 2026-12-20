@@ -78,10 +78,11 @@ pub(crate) fn validate_token(what: &str, value: &str) -> Result<(), BackendError
 /// directory, so it is absolute in the executor namespace and
 /// never names the host layout root. An absolute topdir is
 /// caller data in the executor namespace and passes through.
-/// Topdir and buildroot must be shell-safe either way:
-/// `_topdir` and the buildroot expand into spec shell
-/// sections, and a relative topdir's resolved prefix is
-/// checked by the executor at resolution.
+/// Topdir and buildroot must be expansion-safe either way:
+/// both are RPM macro bodies (`%` syntax in either expands
+/// before use) and expand into spec shell sections, and a
+/// relative topdir's resolved prefix is checked by the
+/// executor at resolution.
 pub fn rpmbuild_command(
     config: &RpmConfig,
     request: &BuildRequest,
@@ -113,9 +114,26 @@ pub fn rpmbuild_command_for_stage(
                 "{what} is not valid UTF-8"
             )));
         };
-        if !buildcrab_core::runner::shell_safe_path(text) {
+        // A relative topdir is root-relative, so check its
+        // complete rendering with the leading slash, never
+        // the raw relative text standalone: a first component
+        // starting with `~` resolves under the executor
+        // prefix as a plain name character. An absolute
+        // topdir and the buildroot are literal executor
+        // paths and are checked as given.
+        let checked = if what == "topdir" && path.is_relative() {
+            if text == "." {
+                "/".to_owned()
+            } else {
+                format!("/{}", buildcrab_core::backend::posix_path(path)?)
+            }
+        } else {
+            text.to_owned()
+        };
+        if !buildcrab_core::runner::expansion_safe_path(&checked) {
             return Err(BackendError::Unsupported(format!(
-                "{what} {text:?} is not shell-safe: it expands into spec shell sections"
+                "{what} {text:?} is not expansion-safe: it is an RPM macro \
+                 body and expands into spec shell sections"
             )));
         }
     }
@@ -249,9 +267,10 @@ mod tests {
     }
 
     #[test]
-    fn shell_unsafe_topdir_and_buildroot_refused() {
-        // `_topdir` and the buildroot expand into spec shell
-        // sections; a shell-unsafe literal refuses at command
+    fn expansion_unsafe_topdir_and_buildroot_refused() {
+        // `_topdir` and the buildroot are RPM macro bodies
+        // and expand into spec shell sections; an
+        // expansion-unsafe literal refuses at command
         // construction, relative or absolute. The resolved
         // prefix of a relative topdir is the executor's check.
         for topdir in [
@@ -259,20 +278,53 @@ mod tests {
             "/build root/topdir",
             "topdir*",
             "/build$HOME/topdir",
+            "top%nil",
+            "/build%nil/topdir",
+            "/build:~root/topdir",
         ] {
             let config = RpmConfig::new(topdir).unwrap();
             let error = rpmbuild_command(&config, &request()).unwrap_err();
             assert!(
-                error.to_string().contains("shell-safe"),
+                error.to_string().contains("expansion-safe"),
                 "{topdir}: {error}"
             );
         }
-        let mut config = RpmConfig::default();
-        config
-            .set_buildroot(Some(std::path::PathBuf::from("/build root")))
-            .unwrap();
-        let error = rpmbuild_command(&config, &request()).unwrap_err();
-        assert!(error.to_string().contains("shell-safe"), "{error}");
+        for buildroot in ["/build root", "/build%nil", "/build:~root"] {
+            let mut config = RpmConfig::default();
+            config
+                .set_buildroot(Some(std::path::PathBuf::from(buildroot)))
+                .unwrap();
+            let error = rpmbuild_command(&config, &request()).unwrap_err();
+            assert!(
+                error.to_string().contains("expansion-safe"),
+                "{buildroot}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn relative_tilde_topdir_is_root_relative() {
+        // A relative topdir is root-relative: it renders with
+        // a leading slash under the executor prefix, so a
+        // first component starting with `~` is a plain name
+        // character, never tilde expansion. Checking the raw
+        // relative text standalone would refuse it while
+        // accepting the nested spelling.
+        for (topdir, resolved) in [
+            ("~top", "_topdir /buildroot/~top"),
+            ("~/topdir", "_topdir /buildroot/~/topdir"),
+            ("out/~top", "_topdir /buildroot/out/~top"),
+        ] {
+            let config = RpmConfig::new(topdir).unwrap();
+            let command = rpmbuild_command(&config, &request()).unwrap();
+            assert!(
+                command
+                    .resolved_args("/buildroot")
+                    .unwrap()
+                    .contains(&resolved.to_owned()),
+                "{topdir}"
+            );
+        }
     }
 
     #[test]

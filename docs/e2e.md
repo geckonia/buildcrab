@@ -53,8 +53,10 @@ Per case, in order:
    The harness runs every command as the build user and runs no
    install step (see gaps).
 4. `artifacts::collect` collects the declared globs from the root.
-   Collected file names must match the declaration exactly (name
-   and version), and artifacts must be non-empty.
+   Collected file names must match the declaration: exact name
+   and version where the declaration is exact, wildcard name
+   for placeholder outputs (the apk public key). Artifacts
+   must be non-empty.
 5. Where the format has a metadata query tool, the artifact's own
    metadata (name, version, arch) is read back inside the container
    and must match the declaration.

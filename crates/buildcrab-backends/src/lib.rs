@@ -289,6 +289,14 @@ pub(crate) fn test_root() -> PathBuf {
     }
 }
 
+/// Engine-side bind source for recording executor tests. This
+/// is not the host layout root: `build_invocation` requires a
+/// leading `/` on every platform, including Windows.
+#[cfg(test)]
+pub(crate) fn test_engine_root() -> PathBuf {
+    PathBuf::from("/srv/root")
+}
+
 #[cfg(test)]
 pub(crate) fn test_request(
     recipe: &str,
@@ -309,13 +317,14 @@ pub(crate) fn test_request(
 }
 
 /// Run plan steps through a container executor whose mount
-/// point is not shell-safe, recording invocations. Backends
+/// point is not expansion-safe, recording invocations. Backends
 /// whose argv/environment carry no root-relative path (deb,
 /// Arch, flatpak: relative argv, typed workdir) run unchanged;
 /// apk and rpm refuse in their own tests.
 #[cfg(test)]
-pub(crate) fn run_steps_under_shell_unsafe_mount(
+pub(crate) fn run_steps_under_expansion_unsafe_mount(
     steps: &[buildcrab_core::install::Step],
+    mount: &str,
 ) -> Vec<buildcrab_core::runner::Invocation> {
     use std::sync::{Arc, Mutex};
 
@@ -339,12 +348,12 @@ pub(crate) fn run_steps_under_shell_unsafe_mount(
     }
     let recording = Recording::default();
     let root = RootSpec::new(
-        PathBuf::from("/srv/root"),
+        test_engine_root(),
         "buildhost",
         BuildUser::abuild(1000, 1000).unwrap(),
     )
     .unwrap()
-    .with_mount_point(PosixPath::new("/build root").unwrap())
+    .with_mount_point(PosixPath::new(mount).unwrap())
     .unwrap();
     let mut executor = ContainerExecutor::new(
         ContainerEngine::Podman,

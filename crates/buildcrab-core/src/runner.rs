@@ -115,13 +115,14 @@ impl std::fmt::Display for PosixPath {
 /// text is caller/backend data in the executor namespace and
 /// passes through unchanged.
 ///
-/// A resolved root path must be shell-safe
-/// ([`shell_safe_path`]): downstream tools shell-split, source,
-/// or glob values carrying it (`abuild` expands `$APK`
-/// unquoted, rpm expands `_topdir` into spec shell sections),
-/// so an executor refuses an unsafe resolved prefix — a custom
-/// mount point or prepared root directory the plan never saw —
-/// before running the step, instead of splitting the path.
+/// A resolved root path must be expansion-safe
+/// ([`expansion_safe_path`]): downstream tools shell-split,
+/// source, glob, or macro-expand values carrying it (`abuild`
+/// expands `$APK` unquoted, rpm expands the `_topdir` macro
+/// body and into spec shell sections), so an executor refuses
+/// an unsafe resolved prefix — a custom mount point or
+/// prepared root directory the plan never saw — before
+/// running the step, instead of rewriting the path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepText {
     segments: Vec<StepTextSegment>,
@@ -187,22 +188,30 @@ impl StepText {
     }
 
     /// Render against `root_prefix`, refusing a resolved root
-    /// path that is not shell-safe. Literal segments pass
-    /// through: only the substituted path is checked, so
+    /// path that is not expansion-safe, and refusing a
+    /// root-relative path under a prefix that is not absolute:
+    /// a relative prefix resolves against the step workdir and
+    /// an empty one at the filesystem root, neither of which
+    /// names the prepared root. Literal segments pass through:
+    /// only the substituted path is checked, so
     /// `apk --keys-dir <dir>` keeps its separating space while
     /// a mount point or root directory carrying whitespace or
-    /// shell/glob characters refuses before the step runs.
+    /// shell, glob, or macro characters refuses before the
+    /// step runs.
     pub fn resolve_checked(&self, root_prefix: &str) -> Result<String, RunnerError> {
         let prefix = root_prefix.strip_suffix('/').unwrap_or(root_prefix);
         for segment in &self.segments {
             if let StepTextSegment::RootPath(path) = segment {
+                if !root_prefix.starts_with('/') {
+                    return Err(RunnerError::NonAbsoluteRootPrefix(root_prefix.to_owned()));
+                }
                 let resolved = if path.as_str() == "/" {
                     if prefix.is_empty() { "/" } else { prefix }.to_owned()
                 } else {
                     format!("{prefix}{path}")
                 };
-                if !shell_safe_path(&resolved) {
-                    return Err(RunnerError::ShellUnsafeRootPath(resolved));
+                if !expansion_safe_path(&resolved) {
+                    return Err(RunnerError::ExpansionUnsafeRootPath(resolved));
                 }
             }
         }
@@ -786,35 +795,45 @@ fn host_path_string(path: &Path) -> Result<String, RunnerError> {
 }
 
 /// Whether a path can be carried in step text downstream
-/// tools shell-split, source, or glob: no whitespace, control
-/// characters, or shell quoting, expansion, operator, or glob
-/// characters. Slashes and plain name characters pass.
-pub fn shell_safe_path(path: &str) -> bool {
-    !path.chars().any(|c| {
-        c.is_whitespace()
-            || c.is_control()
-            || matches!(
-                c,
-                '"' | '\''
-                    | '$'
-                    | '`'
-                    | '\\'
-                    | '*'
-                    | '?'
-                    | '['
-                    | ']'
-                    | '{'
-                    | '}'
-                    | ';'
-                    | '&'
-                    | '|'
-                    | '<'
-                    | '>'
-                    | '('
-                    | ')'
-                    | '#'
-            )
-    })
+/// tools shell-split, source, glob, or macro-expand: no
+/// whitespace, control characters, or shell quoting,
+/// expansion, operator, or glob characters, and no `%` —
+/// RPM macro syntax (`%nil` in a `_topdir` body expands
+/// away, naming a different tree). A leading `~` or a
+/// `:~` sequence is shell tilde expansion in assignment
+/// contexts (`TOP=/build:~root/topdir` names
+/// `/build:/root/topdir`), so both refuse; a `~` elsewhere
+/// in an absolute path is a plain name character. Slashes
+/// and plain name characters pass.
+pub fn expansion_safe_path(path: &str) -> bool {
+    !path.starts_with('~')
+        && !path.contains(":~")
+        && !path.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '$'
+                        | '`'
+                        | '\\'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | ';'
+                        | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '#'
+                        | '%'
+                )
+        })
 }
 
 /// Validate one environment entry for typed argv passing.
@@ -850,7 +869,8 @@ pub enum RunnerError {
     DuplicateMountTarget(String),
     InvalidEnvKey(String),
     InvalidEnvValue { key: String },
-    ShellUnsafeRootPath(String),
+    ExpansionUnsafeRootPath(String),
+    NonAbsoluteRootPrefix(String),
     InvalidLimit(&'static str),
     NonUtf8Path(PathBuf),
 }
@@ -887,11 +907,19 @@ impl std::fmt::Display for RunnerError {
             RunnerError::InvalidEnvValue { key } => {
                 write!(f, "invalid environment value for {key}")
             }
-            RunnerError::ShellUnsafeRootPath(path) => {
+            RunnerError::ExpansionUnsafeRootPath(path) => {
                 write!(
                     f,
-                    "root path {path:?} is not shell-safe: step text carrying \
-                     it is shell-split or sourced downstream"
+                    "root path {path:?} is not expansion-safe: step text carrying \
+                     it is shell-split, sourced, globbed, or macro-expanded \
+                     downstream"
+                )
+            }
+            RunnerError::NonAbsoluteRootPrefix(prefix) => {
+                write!(
+                    f,
+                    "root prefix {prefix:?} is not absolute: root-relative \
+                     step text cannot be resolved against it"
                 )
             }
             RunnerError::InvalidLimit(what) => write!(f, "invalid resource limit: {what}"),
@@ -2687,7 +2715,7 @@ impl StepExecutor for ContainerExecutor {
         let mut env = self.base_env.clone();
         // Root-relative step paths resolve against the mount
         // point, never the host root the plan was made with. A
-        // mount point that is not shell-safe refuses here,
+        // mount point that is not expansion-safe refuses here,
         // before the step runs: the plan validated its layout,
         // not the prefix this executor substitutes.
         for (key, value) in &step.env {
@@ -2793,7 +2821,7 @@ mod tests {
     }
 
     #[test]
-    fn step_text_checked_resolution_refuses_shell_unsafe_prefix() {
+    fn step_text_checked_resolution_refuses_expansion_unsafe_prefix() {
         let embedded = StepText::literal_then_root_path(
             "apk --keys-dir ",
             PosixPath::new("/home/.config/abuild").unwrap(),
@@ -2813,18 +2841,38 @@ mod tests {
             "/build[0]",
             "/build;root",
             "/build#root",
+            "/build%nil",
+            "/build:~root",
             "/srv/my root",
         ] {
             let error = embedded.resolve_checked(prefix).unwrap_err();
             assert!(
-                matches!(error, RunnerError::ShellUnsafeRootPath(_)),
+                matches!(error, RunnerError::ExpansionUnsafeRootPath(_)),
                 "{prefix}: {error}"
             );
-            assert!(error.to_string().contains("shell-safe"), "{error}");
+            assert!(error.to_string().contains("expansion-safe"), "{error}");
         }
         let unsafe_path = StepText::root_path(PosixPath::new("/my dir").unwrap());
         assert!(unsafe_path.resolve_checked("/buildroot").is_err());
         assert!(unsafe_path.resolve_checked("").is_err());
+        // A relative or empty prefix resolves against the step
+        // workdir or the filesystem root, not the prepared
+        // root, so a root-relative path refuses under either.
+        let other = StepText::root_path(PosixPath::new("/OTHER").unwrap());
+        for prefix in ["root", ""] {
+            let error = other.resolve_checked(prefix).unwrap_err();
+            assert!(
+                matches!(error, RunnerError::NonAbsoluteRootPrefix(_)),
+                "{prefix:?}: {error}"
+            );
+            assert!(error.to_string().contains("not absolute"), "{error}");
+        }
+        assert_eq!(other.resolve_checked("/").unwrap(), "/OTHER");
+        // The root segment resolves to the prefix itself, so
+        // the prefix alone must be expansion-safe.
+        let root = StepText::root_path(PosixPath::root());
+        assert!(root.resolve_checked("/build%nil").is_err());
+        assert_eq!(root.resolve_checked("/buildroot").unwrap(), "/buildroot");
         // Literal text carries no substituted path and passes
         // under any prefix.
         assert_eq!(
@@ -2833,8 +2881,12 @@ mod tests {
                 .unwrap(),
             "plain value"
         );
-        assert!(shell_safe_path("/buildroot/TOPDIR"));
-        assert!(!shell_safe_path("/build root"));
+        assert!(expansion_safe_path("/buildroot/TOPDIR"));
+        assert!(expansion_safe_path("/buildroot/~cache"));
+        assert!(!expansion_safe_path("~/TOPDIR"));
+        assert!(!expansion_safe_path("/build:~root/TOPDIR"));
+        assert!(!expansion_safe_path("/build root"));
+        assert!(!expansion_safe_path("/build%nil/TOPDIR"));
     }
 
     #[test]

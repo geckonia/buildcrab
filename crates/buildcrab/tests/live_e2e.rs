@@ -741,7 +741,7 @@ fn run_case(case: &Case) {
                 let mut args = step
                     .command
                     .resolved_args("/buildroot/home/abuild/src")
-                    .expect("shell-safe root prefix");
+                    .expect("expansion-safe root prefix");
                 if let Some(strip) = case.strip_plan_arg
                     && let Some(position) = args.iter().position(|arg| arg == strip)
                 {

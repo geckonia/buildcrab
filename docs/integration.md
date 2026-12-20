@@ -98,7 +98,12 @@ marked incomplete); stage timings and counters; log location.
   capability, an unknown distro-config directive, and a config
   requiring an undeclared capability are refused at `init`,
   naming the unsupported thing. Nothing unsupported is silently
-  ignored or approximated.
+  ignored or approximated. A request field or dependency flag
+  no layer honours (for example `changelog`, `sccache_store`,
+  `preinstall_image`, or `metadata`) refuses naming the field,
+  before the claimed-entry check; on the OBS surface that
+  refusal happens before the build root is adopted, laid out,
+  or marked, so it deletes nothing.
 - **Claimed means proven.** A backend entry is claimed only
   when its dual-run corpus against obs-build is clean. Distro
   support is data-driven — config data plus declared backend

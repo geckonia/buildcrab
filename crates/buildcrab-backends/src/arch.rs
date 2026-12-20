@@ -27,8 +27,8 @@ use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 
 use super::{
     check_unique, recipe_path, staged_recipe_dir, validate_bare_filename,
-    validate_declared_source_url, validate_dependency_flag_combinations, validate_distro_settings,
-    validate_recipe_name, validate_request, workdir,
+    validate_declared_source_url, validate_distro_settings, validate_recipe_name, validate_request,
+    workdir,
 };
 
 /// The Arch backend.
@@ -56,6 +56,10 @@ impl RecipeBackend for ArchBackend {
 
     fn recipe_patterns(&self) -> &'static [&'static str] {
         &["PKGBUILD"]
+    }
+
+    fn recipe_name(&self) -> Option<&'static str> {
+        Some("PKGBUILD")
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
@@ -290,7 +294,6 @@ impl RecipeBackend for ArchBackend {
         // package; there is no scriptlet pass to defer to, so
         // `runscripts` is refused rather than claimed.
         validate_dependency_flags(request, &["preinstall", "noinstall"])?;
-        validate_dependency_flag_combinations(request)?;
         validate_distro_settings(request, &[])?;
         let declaration = self.declare(request)?;
 

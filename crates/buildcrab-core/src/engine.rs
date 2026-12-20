@@ -24,8 +24,7 @@ use crate::artifacts::{
 };
 use crate::backend::{
     BackendError, BuildPlan, InputSource, PlanContext, RecipeBackend, Registry, StagingSource,
-    dependency_staging_path, recipe_inside_sources, validate_dependency_flags,
-    validate_request_fields,
+    dependency_staging_path, recipe_inside_sources, validate_backend_init, validate_engine_fields,
 };
 use crate::contract::{
     ArtifactManifest, ArtifactRef, BuildRequest, ErrorKind, ExecutionMode, Info, MetricCounter,
@@ -968,60 +967,27 @@ fn validate_and_plan<'a>(
     registry: &'a Registry,
     state: &mut RunState,
 ) -> Result<(&'a dyn RecipeBackend, ExecutionMode, BuildPlan), Failure> {
-    // Engine-level fields no executor signature can honour yet.
-    for (field, set) in [
-        ("memory_bytes", request.memory_bytes().is_some()),
-        ("disk_bytes", request.disk_bytes().is_some()),
-        ("preinstall_image", request.preinstall_image().is_some()),
-        ("sccache_store", request.sccache_store().is_some()),
-        ("sccache_create_archive", request.sccache_create_archive()),
-        ("build_user", request.build_user().is_some()),
-    ] {
-        if set {
-            return Err(Failure::unsupported(format!(
-                "request field {field} is not supported by the engine"
-            )));
-        }
-    }
+    // Engine fields and paths refuse before backend selection,
+    // so an unselectable request cannot mask them.
+    validate_engine_fields(request).map_err(|error| Failure::unsupported(error.to_string()))?;
     validate_paths(request)?;
-
     let backend = select_backend(request, registry)?;
     state.backend = Some(backend.id().to_owned());
 
-    for capability in request.required_capabilities() {
-        if !backend.capabilities().contains(&capability.as_str()) {
-            return Err(Failure::unsupported(format!(
-                "backend {:?} does not declare required capability {capability:?}",
-                backend.id()
-            )));
+    // Refused fields, flags, capabilities, and settings name
+    // themselves before the claimed-entry check, so an unclaimed
+    // target cannot mask them.
+    let mode = validate_backend_init(request, backend).map_err(|error| match error {
+        BackendError::Unsupported(message) => Failure::unsupported(message),
+        BackendError::InvalidRecipe(message) => Failure::new(ErrorKind::Recipe, message),
+        BackendError::DuplicateBackend { id } => {
+            Failure::engine(format!("backend id {id:?} is registered more than once"))
         }
-    }
-    for key in request.distro().settings().keys() {
-        if !backend.distro_setting_keys().contains(&key.as_str()) {
-            return Err(Failure::unsupported(format!(
-                "backend {:?} does not understand distro setting {key:?}",
-                backend.id()
-            )));
-        }
-    }
-    let mode = request
-        .execution_mode()
-        .unwrap_or_else(|| backend.default_mode());
-    if !backend.execution_modes().contains(&mode) {
-        return Err(Failure::unsupported(format!(
-            "backend {:?} does not support execution mode {}",
-            backend.id(),
-            mode.name()
-        )));
-    }
-    if mode == ExecutionMode::ProviderOwnsRoot
-        && request.root_preparation() != RootPreparation::Init
-    {
-        return Err(Failure::unsupported(format!(
-            "root preparation {} cannot be honoured in provider-owns-root mode",
-            request.root_preparation().name()
-        )));
-    }
+        BackendError::AmbiguousBackend { recipe, backends } => Failure::invalid(format!(
+            "recipe {recipe:?} is claimed by backends {}; select one explicitly",
+            backends.join(", ")
+        )),
+    })?;
     if !backend
         .claimed()
         .iter()
@@ -1036,14 +1002,6 @@ fn validate_and_plan<'a>(
             mode.name()
         )));
     }
-
-    // Request fields and dependency flags are enforced for every
-    // backend against its declared support, whether or not the
-    // backend also checks them itself.
-    validate_request_fields(request, backend.supported_request_fields())
-        .map_err(|error| Failure::unsupported(error.to_string()))?;
-    validate_dependency_flags(request, backend.supported_dependency_flags())
-        .map_err(|error| Failure::unsupported(error.to_string()))?;
 
     let plan = backend
         .plan(&PlanContext::new(request, mode))
@@ -1995,7 +1953,8 @@ mod tests {
         Output, StagingEntry,
     };
     use crate::contract::{
-        DepSet, DependencyRef, DistroConfig, MaterializedInput, Outcome, RootLayout, StageOutcome,
+        BuildMetadata, BuildUserRef, DepSet, DependencyRef, DistroConfig, MaterializedInput,
+        Outcome, RootLayout, StageOutcome,
     };
     use crate::install::{InstallPhase, InstallPlan, Step, StepOutcome};
     use std::num::{NonZeroU32, NonZeroU64};
@@ -2021,6 +1980,8 @@ mod tests {
         extra_config: Vec<ConfigFile>,
         outputs: Option<Vec<Output>>,
         supported_fields: &'static [&'static str],
+        supported_flags: &'static [&'static str],
+        recipe_name: Option<&'static str>,
     }
 
     const CLAIMED: &[Claimed] = &[
@@ -2061,6 +2022,8 @@ mod tests {
                 extra_config: Vec::new(),
                 outputs: None,
                 supported_fields: &[],
+                supported_flags: &[],
+                recipe_name: None,
             }
         }
     }
@@ -2092,6 +2055,14 @@ mod tests {
 
         fn supported_request_fields(&self) -> &'static [&'static str] {
             self.supported_fields
+        }
+
+        fn supported_dependency_flags(&self) -> &'static [&'static str] {
+            self.supported_flags
+        }
+
+        fn recipe_name(&self) -> Option<&'static str> {
+            self.recipe_name
         }
 
         fn declare(&self, _request: &BuildRequest) -> Result<Declaration, BackendError> {
@@ -2984,6 +2955,207 @@ mod tests {
         let mut executor = make_executor(&fixture, Behavior::Success);
         let verdict = run(&request, &registry(backend), &mut executor);
         assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
+    }
+
+    #[test]
+    fn refused_fields_name_the_field_even_when_unclaimed() {
+        // Every field no layer honours refuses naming the field,
+        // before the claimed-entry check can mask it with an
+        // unclaimed-target diagnostic.
+        let fixture = make_fixture();
+        let base = fixture.request.clone();
+        let cases: Vec<(&str, BuildRequest)> = vec![
+            ("variant", base.clone().with_variant("flavor").unwrap()),
+            (
+                "concrete architecture",
+                base.clone().with_arch("any").unwrap(),
+            ),
+            ("release", base.clone().with_release("1").unwrap()),
+            ("changelog", base.clone().with_changelog("entry").unwrap()),
+            (
+                "sccache_store",
+                base.clone()
+                    .with_sccache_store(fixture.dir.path().join("cache.tar"))
+                    .unwrap(),
+            ),
+            (
+                "sccache_create_archive",
+                base.clone().with_sccache_create_archive(true),
+            ),
+            (
+                "preinstall_image",
+                base.clone()
+                    .with_preinstall_image(fixture.dir.path().join("image.tar"))
+                    .unwrap(),
+            ),
+            (
+                "defines",
+                base.clone().with_defines(vec!["foo bar".into()]).unwrap(),
+            ),
+            (
+                "with_features",
+                base.clone().with_with_features(vec!["foo".into()]).unwrap(),
+            ),
+            (
+                "without_features",
+                base.clone()
+                    .with_without_features(vec!["foo".into()])
+                    .unwrap(),
+            ),
+            ("checks", base.clone().with_checks(false)),
+            (
+                "metadata",
+                base.clone()
+                    .with_metadata(BuildMetadata::default().with_incarnation(3)),
+            ),
+            (
+                "memory_bytes",
+                base.clone()
+                    .with_memory_bytes(NonZeroU64::new(1024).unwrap()),
+            ),
+            (
+                "disk_bytes",
+                base.clone().with_disk_bytes(NonZeroU64::new(1024).unwrap()),
+            ),
+            (
+                "build_user",
+                base.clone()
+                    .with_build_user(BuildUserRef::new(1000, 1000).unwrap()),
+            ),
+            (
+                "changelog",
+                base.clone()
+                    .with_required_capabilities(vec!["changelog".into()])
+                    .unwrap(),
+            ),
+            (
+                "preinstall",
+                base.clone().with_dependencies(
+                    [DependencyRef::new("gcc").unwrap().with_preinstall(true)]
+                        .into_iter()
+                        .collect(),
+                ),
+            ),
+        ];
+        // The diagnostic must name the refused field itself: an
+        // unclaimed-target diagnostic also contains words like
+        // "release", so reject it explicitly or a row whose
+        // refusal regressed would still pass masked.
+        let check = |field: &str,
+                     flags: &'static [&'static str],
+                     recipe_name: Option<&'static str>,
+                     kind: ErrorKind,
+                     request: &BuildRequest| {
+            let mut backend = FakeBackend::new(Behavior::Success);
+            backend.claimed = &[];
+            backend.supported_flags = flags;
+            backend.recipe_name = recipe_name;
+            let mut executor = make_executor(&fixture, Behavior::Success);
+            let verdict = run(request, &registry(backend), &mut executor);
+            assert_eq!(verdict.outcome(), Outcome::Failure, "{field}: {verdict:?}");
+            assert_eq!(
+                verdict.error_kind().and_then(|kind| kind.known()),
+                Some(kind),
+                "{field}: {verdict:?}"
+            );
+            let diagnostic = verdict.diagnostic().unwrap_or_default();
+            assert!(
+                diagnostic.contains(field),
+                "{field}: diagnostic does not name the field: {diagnostic}"
+            );
+            assert!(
+                !diagnostic.contains("does not claim"),
+                "{field}: refusal masked by unclaimed-target diagnostic: {diagnostic}"
+            );
+            assert!(executor.ran.is_empty(), "{field}");
+            assert!(
+                !fixture.request.root_layout().root().exists(),
+                "{field}: root was created"
+            );
+        };
+        for (field, request) in cases {
+            check(field, &[], None, ErrorKind::Unsupported, &request);
+        }
+        // Contradictory flag combinations refuse at init even
+        // when the backend declares both flags supported.
+        for (field, dependency) in [
+            (
+                "noinstall and preinstall",
+                DependencyRef::new("gcc")
+                    .unwrap()
+                    .with_noinstall(true)
+                    .with_preinstall(true),
+            ),
+            (
+                "noinstall and runscripts",
+                DependencyRef::new("gcc")
+                    .unwrap()
+                    .with_noinstall(true)
+                    .with_runscripts(true),
+            ),
+        ] {
+            let request = base
+                .clone()
+                .with_dependencies([dependency].into_iter().collect());
+            check(
+                field,
+                &["preinstall", "runscripts", "noinstall"],
+                None,
+                ErrorKind::Unsupported,
+                &request,
+            );
+        }
+        // A fixed recipe name refuses at init the same way.
+        check("PKGBUILD", &[], Some("PKGBUILD"), ErrorKind::Recipe, &base);
+        // Extra-package validation refuses at init too: an extra
+        // package outside the resolved set, and one staged-only.
+        check(
+            "extra package",
+            &[],
+            None,
+            ErrorKind::Unsupported,
+            &base
+                .clone()
+                .with_extra_packages(vec!["gcc".into()])
+                .unwrap(),
+        );
+        check(
+            "extra package",
+            &["noinstall"],
+            None,
+            ErrorKind::Unsupported,
+            &base
+                .clone()
+                .with_dependencies(
+                    [DependencyRef::new("gcc").unwrap().with_noinstall(true)]
+                        .into_iter()
+                        .collect(),
+                )
+                .with_extra_packages(vec!["gcc".into()])
+                .unwrap(),
+        );
+    }
+
+    #[test]
+    fn engine_refused_field_refuses_even_when_backend_declares_support() {
+        let fixture = make_fixture();
+        let request = fixture
+            .request
+            .clone()
+            .with_sccache_store(fixture.dir.path().join("cache.tar"))
+            .unwrap();
+        let mut backend = FakeBackend::new(Behavior::Success);
+        backend.supported_fields = &["sccache_store"];
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(&request, &registry(backend), &mut executor);
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        let diagnostic = verdict.diagnostic().unwrap_or_default();
+        assert!(
+            diagnostic.contains("sccache_store")
+                && diagnostic.contains("not supported by the engine"),
+            "{diagnostic}"
+        );
+        assert!(executor.ran.is_empty());
     }
 
     #[test]

@@ -49,6 +49,10 @@ impl RecipeBackend for ApkBackend {
         &["APKBUILD"]
     }
 
+    fn recipe_name(&self) -> Option<&'static str> {
+        Some("APKBUILD")
+    }
+
     fn capabilities(&self) -> &'static [&'static str] {
         &["apk"]
     }

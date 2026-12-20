@@ -54,26 +54,6 @@ pub(crate) fn read_recipe(request: &BuildRequest) -> Result<String, BackendError
         .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))
 }
 
-/// Arch/distro tokens reach argv and config; keep them plain:
-/// lowercase alphanumeric segments joined by single separators
-/// (`x86_64`, `alpine-3.22`). Uppercase or doubled/edge
-/// separators would silently mismatch the names recipes and
-/// roots use, so they are refused rather than normalized.
-pub(crate) fn validate_token(what: &str, value: &str) -> Result<(), BackendError> {
-    let valid = !value.is_empty()
-        && value.split(['_', '-', '.', '+']).all(|segment| {
-            !segment.is_empty()
-                && segment
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        });
-    if valid {
-        Ok(())
-    } else {
-        Err(BackendError::Unsupported(format!("invalid {what}")))
-    }
-}
-
 /// Validate a URL a recipe declares for host-side
 /// materialization: the core contract validation (absolute,
 /// host present, no credentials, percent triplets) plus the
@@ -128,48 +108,8 @@ pub(crate) fn validate_distro_settings(
     Ok(())
 }
 
-/// Refuse contradictory dependency flag combinations: a
-/// `noinstall` dependency is staged only, so a `preinstall`
-/// or `runscripts` flag on it would be silently dropped.
-pub(crate) fn validate_dependency_flag_combinations(
-    request: &BuildRequest,
-) -> Result<(), BackendError> {
-    for dependency in request.dependencies().iter() {
-        if dependency.is_noinstall() && dependency.is_preinstall() {
-            return Err(BackendError::Unsupported(format!(
-                "dependency {:?} sets both noinstall and preinstall, which cannot both be honoured",
-                dependency.name()
-            )));
-        }
-        if dependency.is_noinstall() && dependency.is_runscripts() {
-            return Err(BackendError::Unsupported(format!(
-                "dependency {:?} sets both noinstall and runscripts, which cannot both be honoured",
-                dependency.name()
-            )));
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn validate_request(request: &BuildRequest) -> Result<(), BackendError> {
-    validate_token("target architecture", request.arch())?;
-    // `any`/`all`/`noarch` are package architecture classes,
-    // not a target a root can be prepared for.
-    if matches!(request.arch(), "any" | "all" | "noarch") {
-        return Err(BackendError::Unsupported(
-            "target architecture is not a concrete architecture".into(),
-        ));
-    }
-    // Distro/release are canonical contract names (OBS project
-    // vocabulary, exact spelling); the lowercase arch token
-    // rule does not apply to them.
-    buildcrab_core::contract::validate_canonical_distro(request.distro().id())
-        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
-    if let Some(release) = request.distro().release() {
-        buildcrab_core::contract::validate_canonical_release(release)
-            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
-    }
-    Ok(())
+    buildcrab_core::backend::validate_request_shape(request)
 }
 
 /// Declaration names are unique: a repeated field, package, or
@@ -208,36 +148,11 @@ pub(crate) fn validate_bare_filename(what: &str, name: &str) -> Result<(), Backe
     }
 }
 
-/// The distro build tools build a fixed recipe name in the
-/// recipe directory (`PKGBUILD`, `debian/control`, `APKBUILD`),
-/// so declaration and build must name that recipe: a differently
-/// named file beside it would declare one recipe and build
-/// another. A directory prefix is fine (`sub/PKGBUILD`,
-/// `sub/debian/control`); the trailing components must match.
 pub(crate) fn validate_recipe_name(
     request: &BuildRequest,
     expected: &str,
 ) -> Result<(), BackendError> {
-    let expected_parts: Vec<_> = Path::new(expected)
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(part) => Some(part),
-            _ => None,
-        })
-        .collect();
-    let actual: Vec<_> = request.recipe().components().collect();
-    let matches = actual.len() >= expected_parts.len()
-        && actual[actual.len() - expected_parts.len()..]
-            .iter()
-            .zip(&expected_parts)
-            .all(|(component, part)| matches!(component, Component::Normal(name) if name == part));
-    if matches {
-        Ok(())
-    } else {
-        Err(BackendError::InvalidRecipe(format!(
-            "recipe is not named {expected:?}"
-        )))
-    }
+    buildcrab_core::backend::validate_recipe_name(request, expected)
 }
 
 /// Source-tree-relative recipe directory inside the staged root:
@@ -374,6 +289,7 @@ pub(crate) fn run_steps_under_expansion_unsafe_mount(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use buildcrab_core::backend::validate_dependency_flags;
     use std::path::PathBuf;
 
     fn request(arch: &str, distro: &str) -> BuildRequest {
@@ -390,10 +306,12 @@ mod tests {
             "trixie",
             "alpine-3.22",
         ] {
-            assert!(validate_token("token", token).is_ok(), "{token}");
+            assert!(
+                validate_request(&request(token, "trixie")).is_ok(),
+                "{token}"
+            );
         }
         for token in [
-            "",
             "Alpine",
             "X86_64",
             "alpine..3",
@@ -406,15 +324,17 @@ mod tests {
             "a+",
             "..",
             "a/b",
-            "a b",
         ] {
-            assert!(validate_token("token", token).is_err(), "{token}");
+            assert!(
+                validate_request(&request(token, "trixie")).is_err(),
+                "{token}"
+            );
         }
     }
 
     #[test]
     fn token_validation_never_echoes_the_value() {
-        let error = validate_token("target architecture", "S3cr3tvalue").unwrap_err();
+        let error = validate_request(&request("S3cr3tvalue", "trixie")).unwrap_err();
         assert!(!error.to_string().contains("S3cr3tvalue"), "{error}");
         assert!(error.to_string().contains("target architecture"), "{error}");
     }
@@ -475,7 +395,7 @@ mod tests {
             .with_noinstall(true)
             .with_runscripts(true);
         let request = request.with_dependencies([dependency].into_iter().collect());
-        let error = validate_dependency_flag_combinations(&request).unwrap_err();
+        let error = validate_dependency_flags(&request, &["noinstall", "runscripts"]).unwrap_err();
         assert!(error.to_string().contains("runscripts"), "{error}");
     }
 

@@ -15,6 +15,7 @@
 //! is writable, including registry construction failure and a
 //! caught panic at the dispatch boundary; it never exits 101.
 
+pub(crate) mod changes;
 pub(crate) mod executor;
 pub(crate) mod json;
 pub(crate) mod obs;

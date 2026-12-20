@@ -11,6 +11,7 @@
 pub mod artifacts;
 pub mod build;
 pub mod buildconfig;
+pub mod changelog;
 pub mod config;
 pub mod failure;
 pub mod plan;
@@ -22,9 +23,10 @@ use std::sync::Arc;
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, Declaration, Dependency, FailureClassification, Input,
-    InputSource, Output, PlanContext, RecipeBackend, StagingEntry, StagingSource,
-    recipe_inside_sources, staged_dependencies, validate_dependency_flags, validate_request_fields,
+    BackendError, BuildCommand, BuildPlan, ConfigFile, Declaration, Dependency,
+    FailureClassification, Input, InputSource, Output, PlanContext, RecipeBackend, StagingEntry,
+    StagingSource, recipe_inside_sources, staged_dependencies, validate_dependency_flags,
+    validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ErrorKind, ExecutionMode, Stage as ContractStage};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
@@ -38,6 +40,7 @@ pub use artifacts::{
 };
 pub use build::{is_spec_recipe, rpmbuild_command, rpmbuild_command_for_stage};
 pub use buildconfig::{BuildConfig, SolverHints, Substitute, apply_buildconfig, parse_buildconfig};
+pub use changelog::stamp_changelog;
 pub use config::{BuildMode, MacroDefine, MacroSet, RpmConfig, Stage, Verbosity};
 pub use failure::{FailureKind, RpmbuildFailure, RpmbuildOutcome, classify_rpmbuild};
 pub use plan::{StagedInput, StagedKind, StagedReport, StagingPlan, TopdirLayout, staging_plan};
@@ -269,16 +272,7 @@ impl RpmBackend {
                 context.mode().name()
             )));
         }
-        validate_request_fields(
-            request,
-            &[
-                "defines",
-                "with_features",
-                "without_features",
-                "checks",
-                "release",
-            ],
-        )?;
+        validate_request_fields(request, self.supported_request_fields())?;
         // `installonly` has no differentiated install step;
         // it is refused rather than claimed.
         validate_dependency_flags(request, &["preinstall", "runscripts", "noinstall"])?;
@@ -451,7 +445,7 @@ impl RpmBackend {
         // recipe path is replaced by its staged destination.
         let staged_request = request
             .clone()
-            .with_recipe(recipe_destination)
+            .with_recipe(recipe_destination.clone())
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
         // The _topdir macro must be absolute when rpmbuild
         // runs — it cds into the build directory, where a
@@ -486,9 +480,33 @@ impl RpmBackend {
             );
         }
 
+        // A stamped changelog replaces the staged recipe with
+        // the same spec carrying the changelog section; the
+        // stamped spec must still parse to the same declaration,
+        // so stamping can never change what is built beyond the
+        // changelog itself.
+        let mut config_files = Vec::new();
+        if let Some(changelog) = request.changelog() {
+            let stamped = changelog::stamp_changelog(&source, changelog)?;
+            let stamped_summary = parse_spec(&stamped)?;
+            let stamped_declaration = self.declaration(request, &stamped_summary)?;
+            if stamped_declaration != declaration {
+                return Err(BackendError::Unsupported(
+                    "stamping the changelog changed the spec declaration; refusing".into(),
+                ));
+            }
+            staging.retain(|entry| entry.destination != recipe_destination);
+            config_files.push(ConfigFile {
+                path: recipe_destination.clone(),
+                contents: stamped,
+                mode: 0o644,
+            });
+        }
+
         let directories = TopdirLayout::from_config(&config).directories();
         let plan = BuildPlan::new(declaration, context.mode())
             .with_install(install)
+            .with_config_files(config_files)
             .with_staging(staging)
             .with_directories(directories)
             .with_build_steps(vec![build_step])
@@ -749,7 +767,7 @@ impl RecipeBackend for RpmBackend {
     }
 
     fn capabilities(&self) -> &'static [&'static str] {
-        &["rpm-spec"]
+        &["rpm-spec", "changelog"]
     }
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
@@ -763,6 +781,7 @@ impl RecipeBackend for RpmBackend {
             "without_features",
             "checks",
             "release",
+            "changelog",
         ]
     }
 
@@ -898,6 +917,53 @@ mod tests {
             std::fs::write(dir.join("demo.spec"), spec).unwrap();
             assert!(RpmBackend::new().declare(&request).is_err(), "{spec}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_stamps_changelog_onto_the_staged_spec() {
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-rpm-changelog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: demo-1.tar.gz\n\n%changelog\n* Mon Jan 01 2024 old@example.com\n- old entry\n",
+        )
+        .unwrap();
+        let request = request()
+            .with_sources(dir.clone())
+            .unwrap()
+            .with_changelog("* Mon Dec  1 2025 a@example.com\n- fix thing\n")
+            .unwrap();
+        assert!(RpmBackend::new().capabilities().contains(&"changelog"));
+        let plan = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        // The stamped spec is a config file at the recipe
+        // destination; no staging entry also claims it.
+        assert_eq!(plan.config_files().len(), 1);
+        let stamped = &plan.config_files()[0];
+        assert!(
+            stamped.path.ends_with("SPECS/demo.spec"),
+            "{:?}",
+            stamped.path
+        );
+        assert!(
+            stamped.contents.contains("- fix thing"),
+            "{}",
+            stamped.contents
+        );
+        assert!(
+            !stamped.contents.contains("old entry"),
+            "{}",
+            stamped.contents
+        );
+        assert!(
+            plan.staging()
+                .iter()
+                .all(|entry| entry.destination != stamped.path)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

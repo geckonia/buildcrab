@@ -99,7 +99,7 @@ marked incomplete); stage timings and counters; log location.
   requiring an undeclared capability are refused at `init`,
   naming the unsupported thing. Nothing unsupported is silently
   ignored or approximated. A request field or dependency flag
-  no layer honours (for example `changelog`, `sccache_store`,
+  no layer honours (for example `sccache_store`,
   `preinstall_image`, or `metadata`) refuses naming the field,
   before the claimed-entry check; on the OBS surface that
   refusal happens before the build root is adopted, laid out,

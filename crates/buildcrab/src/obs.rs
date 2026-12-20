@@ -2,10 +2,15 @@
 //! edge. Thin adapter: parse argv into one typed request, call the
 //! engine, render the verdict as exit code 0-4, TOPDIR root layout,
 //! timestamped log, and `_statistics`. No solving, fetching,
-//! signing, scheduling, VM, shell, or kill semantics live here:
-//! flags for unsupported isolation or caller-owned work refuse at
-//! init naming the flag; inert VM plumbing is accepted, ignored,
-//! and logged by name.
+//! signing, scheduling, VM, or shell semantics live here: flags
+//! for unsupported isolation or caller-owned work refuse at init
+//! naming the flag; inert VM plumbing is accepted, ignored, and
+//! logged by name. `--changelog` stamps the recipe's SUSE
+//! `.changes` onto the spec through the rpm backend. The
+//! lifecycle verbs are marker-safe: `--wipe` removes only a
+//! marked root with no build processes running in it, `--kill`
+//! signals only processes tied to a marked root, and `--sysrq`
+//! refuses — container isolation has no VM kernel to sysrq.
 //!
 //! Root ownership: a root is engine-owned when it carries a
 //! valid engine marker, is absent, or is empty apart from a
@@ -2437,7 +2442,10 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     }
     let (request, _merged_oldpackages) =
         match build_request(args, env, &context, &recipe, &view, distro, rpmlist) {
-            Ok(request) => request,
+            Ok((request, merged, warnings)) => {
+                context.extra_warnings.extend(warnings);
+                (request, merged)
+            }
             Err(message) => {
                 return init_failure(
                     args,
@@ -2584,6 +2592,141 @@ fn prepare_root(context: &BuildContext, recipe: &Recipe) -> Result<(), String> {
     clear_result_markers(root)
 }
 
+/// The converted `.changes` text for an rpm recipe under
+/// `--changelog`, or `None` when no `.changes` sits beside the
+/// recipe. Selection is exact-stem first (`demo.spec` ->
+/// `demo.changes`), then a single `.changes` in the recipe
+/// directory; several non-exact candidates refuse as ambiguous
+/// instead of guessing. The distro macros decide the stock
+/// email-only heading form (SLE: `suse_version` without
+/// `is_opensuse`/`fullname_in_changelog`); a
+/// `changelogfulltimestamps` buildflag refuses naming it, as
+/// full-timestamp headings are not modelled.
+fn changelog_from_changes(
+    recipe: &Recipe,
+    view: &SourceView,
+    distro: &DistroConfig,
+    warnings: &mut Vec<String>,
+) -> Result<Option<String>, String> {
+    if distro.settings().get("buildflags").is_some_and(|flags| {
+        flags
+            .iter()
+            .any(|flag| flag.split(':').next() == Some("changelogfulltimestamps"))
+    }) {
+        return Err(
+            "buildflag changelogfulltimestamps is not supported; refusing              instead of stamping a different changelog heading form"
+                .to_owned(),
+        );
+    }
+    let recipe_dir = match recipe.relative.parent() {
+        Some(parent) => view.path.join(parent),
+        None => view.path.clone(),
+    };
+    let file_name = recipe
+        .relative
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = file_name
+        .strip_suffix(".src.rpm")
+        .or_else(|| file_name.strip_suffix(".spec"))
+        .unwrap_or(&file_name);
+    let exact = recipe_dir.join(format!("{stem}.changes"));
+    if exact.exists() && !exact.is_file() {
+        return Err(format!(
+            "{} is not a regular file; refusing",
+            exact
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ));
+    }
+    let changes_path = if exact.is_file() {
+        exact
+    } else {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let entries = fs::read_dir(&recipe_dir)
+            .map_err(|error| format!("cannot read {}: {error}", recipe_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("cannot read recipe directory: {error}"))?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(".changes"))
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                candidates.push(entry.path());
+            }
+        }
+        candidates.sort();
+        match candidates.as_slice() {
+            [] => {
+                warnings.push(format!(
+                    "WARNING: --changelog given but no .changes file beside {}; building without a stamped changelog",
+                    recipe.file_name
+                ));
+                return Ok(None);
+            }
+            [one] => one.clone(),
+            many => {
+                return Err(format!(
+                    "ambiguous .changes for {}: {}; refusing instead of guessing",
+                    recipe.file_name,
+                    many.iter()
+                        .map(|path| {
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+    };
+    let text = fs::read_to_string(&changes_path).map_err(|error| {
+        format!(
+            "cannot read .changes {} as UTF-8 text: {error}; refusing",
+            changes_path.display()
+        )
+    })?;
+    let email_only = {
+        let mut defined: Vec<String> = Vec::new();
+        if let Some(macros) = distro.settings().get("macros") {
+            for line in macros {
+                let line = line.trim_start();
+                let rest = match line
+                    .strip_prefix("%global")
+                    .or_else(|| line.strip_prefix("%define"))
+                {
+                    Some(rest) => rest.trim_start(),
+                    None => line.strip_prefix('%').unwrap_or(line),
+                };
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    defined.push(name);
+                }
+            }
+        }
+        defined.iter().any(|name| name == "suse_version")
+            && !defined.iter().any(|name| name == "is_opensuse")
+            && !defined.iter().any(|name| name == "fullname_in_changelog")
+    };
+    let converted = crate::changes::convert_suse_changes(&text, email_only).map_err(|error| {
+        format!(
+            "{}: {error}",
+            changes_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        )
+    })?;
+    Ok(Some(converted))
+}
+
 fn build_request(
     args: &ObsArgs,
     env: &Env,
@@ -2592,7 +2735,7 @@ fn build_request(
     view: &SourceView,
     distro: DistroConfig,
     rpmlist: Option<Rpmlist>,
-) -> Result<(BuildRequest, Option<tempfile::TempDir>), String> {
+) -> Result<(BuildRequest, Option<tempfile::TempDir>, Vec<String>), String> {
     let layout = RootLayout::new(context.root.clone())
         .and_then(|layout| layout.with_sources(format!("{TOPDIR}/SOURCES")))
         .and_then(|layout| layout.with_build(format!("{TOPDIR}/BUILD")))
@@ -2602,6 +2745,19 @@ fn build_request(
         .and_then(|layout| layout.with_home("home/abuild"))
         .map_err(|error| error.to_string())?;
     let backend = recipe.build_type.backend().expect("checked by caller");
+    // `--changelog`: the rpm backend stamps the recipe's SUSE
+    // `.changes` onto the spec. The converted text travels as
+    // the request changelog field plus the required capability,
+    // so a backend that does not declare it refuses at init
+    // naming it. No `.changes` beside the recipe is the stock
+    // no-changelog build, logged as a warning; a malformed or
+    // ambiguous `.changes` refuses here, before the root is
+    // adopted, laid out, or marked.
+    let mut warnings: Vec<String> = Vec::new();
+    let mut changelog_text: Option<String> = None;
+    if args.changelog && backend == "rpm" {
+        changelog_text = changelog_from_changes(recipe, view, &distro, &mut warnings)?;
+    }
     let mut request = BuildRequest::new(
         Some(backend.to_owned()),
         recipe.relative.clone(),
@@ -2681,7 +2837,7 @@ fn build_request(
     // backend declares the capability, naming it. No request field
     // carries these yet, so nothing is silently dropped.
     let mut capabilities: Vec<String> = Vec::new();
-    if args.changelog {
+    if args.changelog && (backend != "rpm" || changelog_text.is_some()) {
         capabilities.push("changelog".to_owned());
     }
     if args.debuginfo || env.build_debug()? {
@@ -2719,6 +2875,11 @@ fn build_request(
     if let Some(release) = &args.release {
         request = request
             .with_release(release.clone())
+            .map_err(|error| error.to_string())?;
+    }
+    if let Some(changelog) = changelog_text {
+        request = request
+            .with_changelog(changelog)
             .map_err(|error| error.to_string())?;
     }
     if args.sccache {
@@ -2784,7 +2945,7 @@ fn build_request(
     request = request
         .with_log_path(context.engine_logfile().to_owned())
         .map_err(|error| error.to_string())?;
-    Ok((request, merged_oldpackages))
+    Ok((request, merged_oldpackages, warnings))
 }
 
 fn merge_oldpackages(args: &ObsArgs, env: &Env) -> Result<(PathBuf, tempfile::TempDir), String> {
@@ -4105,7 +4266,6 @@ mod tests {
         // adapter init, before --clean adoption can delete the
         // unmarked root or the layout is created.
         let cases: Vec<(&str, Vec<&str>)> = vec![
-            ("changelog", vec!["--changelog"]),
             ("sccache", vec!["--sccache"]),
             ("sccache_store", vec!["--sccache-uri", "/cache.tar"]),
             ("metadata", vec!["--incarnation", "3"]),

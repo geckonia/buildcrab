@@ -1,0 +1,464 @@
+//! Stamping a caller-supplied changelog onto a spec: the
+//! existing `%changelog` section is replaced by the stamped
+//! text, appended as the final section. This mirrors the stock
+//! `substitutedeps --changelog` shape (strip the old section,
+//! append `%changelog` plus the converted `.changes`).
+//!
+//! Fail closed: changelog text whose lines could forge a spec
+//! section, a `%changelog` inside a conditional, a `%changelog`
+//! carrying arguments, a directive inside the old section, or
+//! unbalanced conditionals refuse naming the construct instead
+//! of being approximated.
+
+use buildcrab_core::backend::BackendError;
+
+/// Return `spec` with its `%changelog` section replaced by
+/// `changelog` (rpm changelog body text: `* Www Mmm D YYYY who`
+/// headings and `- item` lines).
+pub fn stamp_changelog(spec: &str, changelog: &str) -> Result<String, BackendError> {
+    validate_changelog_text(changelog)?;
+    if spec.trim().is_empty() {
+        return Err(BackendError::InvalidRecipe(
+            "spec is empty; cannot stamp a changelog".into(),
+        ));
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut depth: i32 = 0;
+    let mut skipping = false;
+    for line in spec.lines() {
+        let trimmed = line.trim_start();
+        if skipping {
+            // The old section ends only at a real section header.
+            // Any other `%word` line inside it -- a conditional
+            // (`%if`/`%else`/`%endif`), `%define`, `%include`, an
+            // unknown macro -- is not a boundary: keeping it would
+            // keep the old text after it too, landing that text in
+            // the preceding section instead of replacing it, so it
+            // refuses naming the directive. `%%` and other
+            // non-word `%` lines are changelog content.
+            match directive_name(trimmed) {
+                Some((name, rest)) if is_section_header(name, rest) => {
+                    skipping = false;
+                }
+                Some((name, _)) => {
+                    return Err(BackendError::Unsupported(format!(
+                        "%{name} inside %changelog cannot be replaced \
+                         faithfully; refusing"
+                    )));
+                }
+                // A macro line (`%{...}`, `%_name`, `%(...)`) can
+                // generate a section the scanner cannot see;
+                // dropping it would drop that section's body with
+                // the old entries, so it refuses like a directive.
+                // Only `%%` content is plain changelog text.
+                None if trimmed.starts_with('%') && !trimmed.starts_with("%%") => {
+                    return Err(BackendError::Unsupported(
+                        "macro line inside %changelog cannot be replaced \
+                         faithfully; refusing"
+                            .into(),
+                    ));
+                }
+                None => continue,
+            }
+        }
+        if is_unrecognised_changelog_header(trimmed) {
+            return Err(BackendError::Unsupported(
+                "%changelog in a form that cannot be replaced \
+                 faithfully; refusing"
+                    .into(),
+            ));
+        }
+        if let Some(rest) = changelog_section_args(trimmed) {
+            if depth > 0 {
+                return Err(BackendError::Unsupported(
+                    "%changelog inside a conditional cannot be replaced \
+                     faithfully; refusing"
+                        .into(),
+                ));
+            }
+            if !rest.trim().is_empty() {
+                return Err(BackendError::Unsupported(format!(
+                    "%changelog with arguments ({}) is not supported; refusing",
+                    rest.trim()
+                )));
+            }
+            skipping = true;
+            continue;
+        }
+        if is_conditional_open(trimmed) {
+            depth += 1;
+        } else if trimmed.starts_with("%endif")
+            && trimmed[6..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace())
+        {
+            depth -= 1;
+            if depth < 0 {
+                return Err(BackendError::Unsupported(
+                    "spec carries %endif without a matching conditional; refusing".into(),
+                ));
+            }
+        }
+        kept.push(line);
+    }
+    if depth != 0 {
+        return Err(BackendError::Unsupported(
+            "spec carries an unclosed conditional; refusing to stamp a changelog".into(),
+        ));
+    }
+    let mut out = kept.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("\n%changelog\n");
+    out.push_str(changelog);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// The stamped text must be rpm changelog body text: entry
+/// headings first, no line that could open a spec section.
+fn validate_changelog_text(changelog: &str) -> Result<(), BackendError> {
+    let unsupported = |message: &str| BackendError::Unsupported(message.to_owned());
+    if changelog.trim().is_empty() {
+        return Err(unsupported("changelog text is empty; refusing to stamp it"));
+    }
+    let mut seen_heading = false;
+    for line in changelog.lines() {
+        if line.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(unsupported(
+                "changelog text carries control characters; refusing",
+            ));
+        }
+        if line.trim_start().starts_with('%') {
+            return Err(unsupported(
+                "changelog line starts with %, which could forge a spec \
+                 section; refusing (escape it as %%)",
+            ));
+        }
+        if line.starts_with("* ") {
+            seen_heading = true;
+        } else if !seen_heading && !line.trim().is_empty() {
+            return Err(unsupported(
+                "changelog text does not start with an entry heading \
+                 (* Www Mmm D YYYY who); refusing",
+            ));
+        }
+    }
+    if !seen_heading {
+        return Err(unsupported(
+            "changelog text carries no entry heading; refusing",
+        ));
+    }
+    Ok(())
+}
+
+/// The `%word` a line opens with, and what follows the word.
+/// `%%` content and other non-word `%` lines (`%{...}`, `%_x`)
+/// are not directives and return `None`.
+fn directive_name(trimmed: &str) -> Option<(&str, &str)> {
+    let rest = trimmed.strip_prefix('%')?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let (name, tail) = rest.split_at(end);
+    if name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        Some((name, tail))
+    } else {
+        None
+    }
+}
+
+/// Section headers that end the old `%changelog` section:
+/// the section names rpm itself treats as boundaries
+/// (`%verify` is a `%files` directive, not a section;
+/// `%verifyscript` and the legacy trigger forms are).
+/// A header name must be followed by whitespace (options are
+/// spaced: `%post -n`, `%files -f`) or the end of the line; a
+/// glued dash (`%files-foo`) is changelog text to rpm, not a
+/// header.
+fn is_section_header(name: &str, rest: &str) -> bool {
+    const SECTION_HEADERS: &[&str] = &[
+        "description",
+        "package",
+        "prep",
+        "conf",
+        "build",
+        "install",
+        "check",
+        "clean",
+        "generate_buildrequires",
+        "files",
+        "changelog",
+        "sourcelist",
+        "patchlist",
+        "verifyscript",
+        "sepolicy",
+        "pre",
+        "post",
+        "preun",
+        "postun",
+        "pretrans",
+        "posttrans",
+        "preuntrans",
+        "postuntrans",
+        "trigger",
+        "triggerprein",
+        "triggerin",
+        "triggerun",
+        "triggerpostun",
+        "filetrigger",
+        "filetriggerin",
+        "filetriggerun",
+        "filetriggerpostun",
+        "transfiletrigger",
+        "transfiletriggerin",
+        "transfiletriggerun",
+        "transfiletriggerpostun",
+    ];
+    SECTION_HEADERS.contains(&name) && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+}
+
+/// `Some(rest)` when the line is a `%changelog` section line,
+/// with whatever follows the section name.
+fn changelog_section_args(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("%changelog")?;
+    if rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace()) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+/// A `%changelog` header the stamp cannot recognise as the
+/// section: glued to a macro (`%changelog%{?foo}`) or behind
+/// one (`%{?foo}%changelog`). Keeping it would retain the old
+/// entries beside the stamped section, so it refuses. Plain
+/// mentions (`%define x %changelog`, `%%changelog` content,
+/// body text) are not headers.
+fn is_unrecognised_changelog_header(trimmed: &str) -> bool {
+    if let Some(rest) = trimmed.strip_prefix("%changelog") {
+        return !rest.is_empty() && !rest.starts_with(char::is_whitespace);
+    }
+    // rpm section names are case-insensitive, so a case variant
+    // is a changelog section this stamp would keep beside the
+    // stamped one.
+    if let Some((name, _)) = directive_name(trimmed)
+        && name.eq_ignore_ascii_case("changelog")
+    {
+        return true;
+    }
+    // A macro line naming `%changelog` (`%nil%changelog`,
+    // `%{expand:%%changelog}`, `%{?foo:%changelog}`) can
+    // generate the section; macro definitions and comments
+    // merely mentioning it cannot.
+    let lowered = trimmed.to_ascii_lowercase();
+    trimmed.starts_with('%')
+        && !trimmed.starts_with("%%")
+        && (lowered.contains("%changelog") || lowered.contains("%%changelog"))
+        && !matches!(
+            directive_name(trimmed).map(|(name, _)| name),
+            Some("define" | "global" | "undefine" | "dnl")
+        )
+}
+
+fn is_conditional_open(trimmed: &str) -> bool {
+    ["%ifarch", "%ifnarch", "%ifos", "%ifnos", "%if"]
+        .iter()
+        .any(|name| {
+            trimmed
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPEC: &str = "Name: demo\nVersion: 1\nRelease: 1\n\n\
+                        %description\ndemo\n\n\
+                        %changelog\n* Mon Jan 01 2024 old@example.com\n- old entry\n";
+    const CHANGELOG: &str = "* Mon Dec  1 2025 a@example.com\n- fix thing\n";
+
+    #[test]
+    fn stamps_replacing_the_old_section() {
+        let stamped = stamp_changelog(SPEC, CHANGELOG).unwrap();
+        assert!(stamped.contains("%description\ndemo\n"), "{stamped}");
+        assert!(!stamped.contains("old entry"), "{stamped}");
+        assert!(
+            stamped.ends_with("\n%changelog\n* Mon Dec  1 2025 a@example.com\n- fix thing\n"),
+            "{stamped}"
+        );
+        // A spec without a changelog section gains one at the end.
+        let bare = stamp_changelog("Name: demo\nVersion: 1\n", CHANGELOG).unwrap();
+        assert!(bare.ends_with("%changelog\n* Mon Dec  1 2025 a@example.com\n- fix thing\n"));
+        // A section after the old changelog survives.
+        let with_tail = format!("{SPEC}\n%files\n/usr/bin/demo\n");
+        let stamped = stamp_changelog(&with_tail, CHANGELOG).unwrap();
+        assert!(stamped.contains("%files\n/usr/bin/demo\n"), "{stamped}");
+        assert!(!stamped.contains("old entry"), "{stamped}");
+        // A section header carrying options after the old
+        // changelog survives, and a second old changelog section
+        // is replaced like the first.
+        let with_scriptlet = format!("{SPEC}\n%post -n demo\ntrue\n");
+        let stamped = stamp_changelog(&with_scriptlet, CHANGELOG).unwrap();
+        assert!(stamped.contains("%post -n demo\ntrue\n"), "{stamped}");
+        assert!(!stamped.contains("old entry"), "{stamped}");
+        let with_verify = format!("{SPEC}\n%verifyscript\ntrue\n");
+        let stamped = stamp_changelog(&with_verify, CHANGELOG).unwrap();
+        assert!(stamped.contains("%verifyscript\ntrue\n"), "{stamped}");
+        assert!(!stamped.contains("old entry"), "{stamped}");
+        let twice = format!("{SPEC}\n%changelog\n* Tue Jan 02 2024 o@e.c\n- older\n");
+        let stamped = stamp_changelog(&twice, CHANGELOG).unwrap();
+        assert!(!stamped.contains("old entry"), "{stamped}");
+        assert!(!stamped.contains("- older"), "{stamped}");
+    }
+
+    #[test]
+    fn refuses_constructs_it_cannot_replace() {
+        for (spec, changelog, needle) in [
+            (SPEC, "", "empty"),
+            (SPEC, "- no heading\n", "entry heading"),
+            (
+                SPEC,
+                "* Mon Dec  1 2025 a@example.com\n%post\nrm -rf /\n",
+                "forge a spec section",
+            ),
+            (
+                "Name: demo\n%if 1\n%changelog\n* Mon Jan 01 2024 o@e.c\n- x\n%endif\n",
+                CHANGELOG,
+                "inside a conditional",
+            ),
+            (
+                "Name: demo\n%changelog -n demo\n* Mon Jan 01 2024 o@e.c\n- x\n",
+                CHANGELOG,
+                "with arguments",
+            ),
+            ("Name: demo\n%endif\n", CHANGELOG, "%endif without"),
+            ("Name: demo\n%if 1\n", CHANGELOG, "unclosed conditional"),
+            // A directive inside the old section is not a section
+            // boundary: treating it as one keeps the old text after
+            // it, which then lands in the preceding section (the
+            // %description here) instead of being replaced.
+            (
+                "Name: demo\nVersion: 1\nRelease: 1\n\n%description\nDemo\n\
+                 %changelog\n* Sun Dec 20 2026 A <a@example.org>\n- old\n\
+                 %if 1\n- conditional old text\n%endif\n%files\n",
+                CHANGELOG,
+                "%if inside %changelog",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%changelog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n%else\n- old text\n",
+                CHANGELOG,
+                "%else inside %changelog",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%changelog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n%endif\n- old text\n",
+                CHANGELOG,
+                "%endif inside %changelog",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%changelog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n%define x 1\n- old text\n",
+                CHANGELOG,
+                "%define inside %changelog",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%changelog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n%include other.spec\n- old text\n",
+                CHANGELOG,
+                "%include inside %changelog",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%changelog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n%frobnicate\n- old text\n",
+                CHANGELOG,
+                "%frobnicate inside %changelog",
+            ),
+            // A %changelog header in a form the stamp cannot
+            // recognise as the section would be kept verbatim with
+            // its old entries beside the stamped section.
+            (
+                "Name: demo\n%description\nDemo\n%changelog%{?foo}\n\
+                 * Mon Jan 01 2024 o@e.c\n- old entry\n",
+                CHANGELOG,
+                "%changelog in a form",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%{?foo}%changelog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old entry\n",
+                CHANGELOG,
+                "%changelog in a form",
+            ),
+            // Macro-generated sections are not boundaries the
+            // scanner can see: inside the old section they would
+            // be dropped with their body, outside it a generated
+            // %changelog would be kept beside the stamped one.
+            (
+                "Name: demo\n%description\nDemo\n%changelog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n%{?foo}%files\n/usr/bin/demo\n",
+                CHANGELOG,
+                "inside %changelog",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%changelog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n%_mysection\n/usr/bin/demo\n",
+                CHANGELOG,
+                "inside %changelog",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%changelog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n%files-foo\n/usr/bin/demo\n",
+                CHANGELOG,
+                "inside %changelog",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%Changelog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old entry\n",
+                CHANGELOG,
+                "%changelog in a form",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%nil%changelog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old entry\n",
+                CHANGELOG,
+                "%changelog in a form",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%{expand:%%changelog}\n\
+                 * Mon Jan 01 2024 o@e.c\n- old entry\n",
+                CHANGELOG,
+                "%changelog in a form",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%nil%Changelog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old entry\n",
+                CHANGELOG,
+                "%changelog in a form",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%{expand:%%CHANGELOG}\n\
+                 * Mon Jan 01 2024 o@e.c\n- old entry\n",
+                CHANGELOG,
+                "%changelog in a form",
+            ),
+            // %verify is a %files directive, not a section: inside
+            // the old section it keeps the old text after it.
+            (
+                "Name: demo\n%description\nDemo\n%changelog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n%verify something\n- more old text\n",
+                CHANGELOG,
+                "%verify inside %changelog",
+            ),
+        ] {
+            let error = stamp_changelog(spec, changelog).unwrap_err();
+            assert!(error.to_string().contains(needle), "{error}");
+        }
+    }
+}

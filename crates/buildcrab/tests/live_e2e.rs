@@ -53,6 +53,9 @@ struct Case {
     /// Target architecture and distro identifiers for the request.
     arch: &'static str,
     distro: &'static str,
+    /// Distro release for the request, when the backend binds
+    /// one (flatpak: the manifest runtime version).
+    distro_release: Option<&'static str>,
     /// Preparation argv run inside the root before the backend
     /// command (engine-side staging a backend declares it needs,
     /// e.g. the apk ephemeral signing key).
@@ -95,6 +98,7 @@ const RPM_HELLO: Case = Case {
     recipe: "buildcrab-e2e-hello.spec",
     arch: "x86_64",
     distro: "opensuse-tumbleweed",
+    distro_release: None,
     prep_steps: &[],
     command_override: None,
     env: HOME_ENV,
@@ -135,6 +139,7 @@ const DEB_HELLO: Case = Case {
     recipe: "debian/control",
     arch: "amd64",
     distro: "ubuntu-24.04",
+    distro_release: None,
     prep_steps: &[],
     command_override: None,
     env: HOME_ENV,
@@ -175,6 +180,7 @@ const ARCH_HELLO: Case = Case {
     recipe: "PKGBUILD",
     arch: "x86_64",
     distro: "archlinux",
+    distro_release: None,
     prep_steps: &[],
     command_override: None,
     env: &[
@@ -215,6 +221,7 @@ const APK_HELLO: Case = Case {
     recipe: "APKBUILD",
     arch: "x86_64",
     distro: "alpine-3.22",
+    distro_release: None,
     prep_steps: APK_PREP,
     command_override: Some(APK_OVERRIDE),
     env: &[
@@ -271,7 +278,10 @@ const FLATPAK_HELLO: Case = Case {
     image: "localhost/buildcrab-e2e-flatpak:latest",
     recipe: "flatpak.yaml",
     arch: "x86_64",
-    distro: "freedesktop-24.08",
+    // The flatpak plan binds distro/release to the manifest
+    // runtime and runtime version.
+    distro: "org.freedesktop.Platform",
+    distro_release: Some("24.08"),
     prep_steps: &[],
     command_override: None,
     env: HOME_ENV,
@@ -283,7 +293,7 @@ const FLATPAK_HELLO: Case = Case {
     metadata: None,
     metadata_expect: &[],
     broken: false,
-    log_marker: "Exporting org.buildcrab.E2eHello to repo",
+    log_marker: "Exporting org.buildcrab.E2eHello to ",
 };
 
 const FLATPAK_BROKEN: Case = Case {
@@ -576,7 +586,13 @@ fn run_case(case: &Case) {
         case.recipe,
         staged_src.clone(),
         case.arch,
-        DistroConfig::new(case.distro).expect("distro config"),
+        match case.distro_release {
+            Some(release) => DistroConfig::new(case.distro)
+                .expect("distro config")
+                .with_release(release)
+                .expect("distro release"),
+            None => DistroConfig::new(case.distro).expect("distro config"),
+        },
         // The rpm plan derives an absolute _topdir from the
         // layout root; inside the container that root is the
         // step workdir.
@@ -621,11 +637,6 @@ fn run_case(case: &Case) {
 
     if case.backend == "rpm" {
         stage_rpm_topdir(&case_root.path, &request);
-    }
-    if case.backend == "flatpak" {
-        // Declared bundle directory; flatpak build-bundle does
-        // not create it.
-        fs::create_dir_all(staged_src.join("OTHER")).expect("create OTHER dir");
     }
     relabel_root(&case_root.path);
 

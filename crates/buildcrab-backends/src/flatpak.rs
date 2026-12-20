@@ -4,16 +4,20 @@
 //! The backend never builds anything itself. It declares the
 //! runtime and SDK as build dependencies, the manifest and its
 //! archive/local sources as inputs, and one unsigned `.flatpak`
-//! bundle under `OTHER/` as the only output. Signing is not
-//! supported: no `--gpg-sign` or `--gpg-keys` argument is ever
-//! constructed, and the bundle is unsigned.
+//! bundle under the root layout other directory as the only
+//! output. Signing is not supported: no `--gpg-sign` or
+//! `--gpg-keys` argument is ever constructed, and the bundle is
+//! unsigned.
 //!
 //! The build command assumes the prepared root already holds the
 //! runtime/SDK refs and the manifest sources as local files, and
-//! passes `--disable-download`: a source that is not local fails
-//! the build instead of being fetched inside the root. Rewriting
-//! archive URLs to local files and unpacking runtime/SDK tarballs
-//! are engine preparation steps, not part of this module.
+//! passes `--disable-download`. A plan therefore binds the
+//! manifest runtime, SDK, and runtime version to the request
+//! distro and release, and refuses archive/file URL sources:
+//! the delegated manifest still names the URL, and no offline
+//! rewrite of it to a local file is proven. Unpacking
+//! runtime/SDK tarballs is an engine preparation step, not part
+//! of this module.
 //!
 //! The build plan carries both steps in order: the
 //! `flatpak-builder` invocation, then `flatpak build-bundle`.
@@ -33,8 +37,7 @@ use std::sync::Arc;
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
-    PlanContext, RecipeBackend, StagingEntry, StagingSource, inside_sources,
-    validate_dependency_flags, validate_request_fields,
+    PlanContext, RecipeBackend, inside_sources, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::Step;
@@ -44,18 +47,17 @@ pub use manifest::{Manifest, ManifestFormat, Module, Source, parse_manifest};
 
 use super::{validate_declared_source_url, validate_distro_settings};
 
-/// Build directory flatpak-builder writes the application tree to,
-/// relative to the prepared root.
+/// Build directory name under the root layout build directory:
+/// flatpak-builder writes the application tree there.
 pub const BUILD_DIR: &str = "build-dir";
-/// OSTree repository flatpak-builder exports to and the bundle is
-/// created from, relative to the prepared root.
+/// OSTree repository name under the root layout build directory:
+/// flatpak-builder exports to it and the bundle is created from
+/// it.
 pub const REPO_DIR: &str = "repo";
-/// Directory the bundle artifact is declared under.
-pub const OUTPUT_DIR: &str = "OTHER";
 /// Runtime repository recorded in the unsigned bundle.
 pub const RUNTIME_REPO_URL: &str = "https://dl.flathub.org/repo/flathub.flatpakrepo";
 /// Longest file-name component in bytes (`NAME_MAX`); a bundle
-/// name over it cannot be created under `OTHER/`.
+/// name over it cannot be created under the other directory.
 const NAME_MAX: usize = 255;
 
 /// The flatpak backend. Detection claims exactly the manifest
@@ -95,55 +97,51 @@ impl FlatpakBackend {
                     .into(),
             ));
         }
-        if request.root_layout().other() != Path::new(OUTPUT_DIR) {
-            return Err(BackendError::Unsupported(format!(
-                "flatpak bundle output is fixed under {OUTPUT_DIR}; \
-                 the root layout other directory cannot be honoured"
-            )));
-        }
         let manifest = load_manifest(request)?;
         let declaration = declaration(&manifest, request)?;
+        validate_runtime_binding(&manifest, request)?;
+        validate_offline_sources(&manifest, request.arch())?;
         let recipe = validated_recipe(request)?;
         // The engine stages the source tree under the layout
-        // sources directory; build steps run at the root so
-        // BUILD_DIR, REPO_DIR, and OTHER are root-relative.
+        // sources directory; build steps run at the root, so the
+        // manifest, build, repo, and bundle paths are all
+        // layout-derived root-relative paths. An OBS layout
+        // (TOPDIR sources/build/other) plans the bundle under
+        // TOPDIR/OTHER, not a fixed root-level OTHER.
         let manifest_path = request.root_layout().sources().join(&recipe);
-        let recipe_dir = manifest_path
-            .parent()
-            .map(Path::to_owned)
-            .unwrap_or_default();
-        // Materialized archive sources stage beside the manifest
-        // at their validated dest/dest-filename (the URL file
-        // name when neither is set); --disable-download keeps
-        // the build offline.
-        let mut staging = Vec::new();
-        let mut source_index = 0;
-        for module in &manifest.modules {
-            collect_staging(
-                module,
-                request.arch(),
-                &recipe_dir,
-                &mut source_index,
-                &mut staging,
-            )?;
-        }
-        let builder = builder_command(&manifest, request.arch(), &manifest_path)?;
+        let paths = LayoutPaths::from_layout(request.root_layout())?;
+        let builder = builder_command(
+            &manifest,
+            request.arch(),
+            &manifest_path,
+            &paths.build_dir,
+            &paths.repo_dir,
+        )?;
         let builder = match request.jobs() {
             Some(jobs) => builder.with_leading_arg(format!("--jobs={jobs}"))?,
             None => builder,
         };
-        let bundle = bundle_command(&manifest, request.arch(), request.release())?;
+        let bundle = bundle_command(
+            &manifest,
+            request.arch(),
+            request.release(),
+            &paths.repo_dir,
+            &paths.other_dir,
+        )?;
         let spec = ArtifactSpec::new(
             "flatpak-bundle",
             format!(
-                "{OUTPUT_DIR}/{}",
+                "{}/{}",
+                paths.other_posix,
                 bundle_file_name(&manifest, request.release())?
             ),
         )
         .map_err(|error| BackendError::Unsupported(error.to_string()))?;
         let plan = BuildPlan::new(declaration, context.mode())
-            .with_staging(staging)
-            .with_directories(vec![PathBuf::from(OUTPUT_DIR)])
+            .with_directories(vec![
+                paths.other_dir.clone(),
+                request.root_layout().build().to_owned(),
+            ])
             .with_build_steps(vec![
                 Step::build("flatpak-builder", builder),
                 Step::build("flatpak-bundle", bundle),
@@ -271,8 +269,8 @@ fn load_manifest(request: &BuildRequest) -> Result<Manifest, BackendError> {
 
 /// Declaration for a parsed manifest: runtime/SDK build
 /// dependencies, manifest and source inputs, one unsigned bundle
-/// output under `OTHER/`. Local inputs are declared under the
-/// manifest's parent directory: flatpak-builder resolves them
+/// output under the root layout other directory. Local inputs
+/// are declared under the manifest's parent directory: flatpak-builder resolves them
 /// relative to the manifest, so a nested manifest's inputs name
 /// the files beside it, in source-tree-relative form. Recipe
 /// containment is lexical here:
@@ -317,7 +315,8 @@ pub fn declaration(
         ],
         outputs: vec![Output {
             name: format!(
-                "{OUTPUT_DIR}/{}",
+                "{}/{}",
+                validate_argv_dir("other directory", request.root_layout().other())?,
                 bundle_file_name(manifest, request.release())?
             ),
             kind: "flatpak-bundle".into(),
@@ -454,81 +453,6 @@ fn collect_sources(
                 name: format!("source:{index}"),
                 source: input_source,
             });
-        }
-    }
-    Ok(())
-}
-
-/// Staging entries for materialized URL sources, in the same
-/// traversal order `collect_sources` declares them, so labels
-/// match the declaration input names. The destination is the
-/// validated `dest` directory and `dest-filename` when set,
-/// else the URL file name.
-fn collect_staging(
-    module: &Module,
-    arch: &str,
-    recipe_dir: &Path,
-    source_index: &mut usize,
-    staging: &mut Vec<StagingEntry>,
-) -> Result<(), BackendError> {
-    if !module.is_active(arch) {
-        return Ok(());
-    }
-    for nested in &module.modules {
-        collect_staging(nested, arch, recipe_dir, source_index, staging)?;
-    }
-    for source in &module.sources {
-        if !source.is_active(arch) {
-            continue;
-        }
-        match source.kind.as_str() {
-            "archive" | "file" => {
-                let input_source = archive_input(module, source, Path::new(""))?;
-                if let InputSource::Url(url) = input_source {
-                    let mut destination = recipe_dir.to_owned();
-                    if let Some(dest) = &source.dest {
-                        destination = join_validated(&destination, Path::new(dest));
-                    }
-                    match &source.dest_filename {
-                        Some(dest_filename) => {
-                            destination = join_validated(&destination, Path::new(dest_filename));
-                        }
-                        None => {
-                            let name = url::Url::parse(&url)
-                                .ok()
-                                .and_then(|parsed| {
-                                    parsed
-                                        .path_segments()
-                                        .and_then(|mut segments| segments.next_back())
-                                        .map(str::to_owned)
-                                })
-                                .filter(|name| !name.is_empty())
-                                .ok_or_else(|| {
-                                    BackendError::Unsupported(
-                                        "declared flatpak source URL names no file".into(),
-                                    )
-                                })?;
-                            super::validate_bare_filename("flatpak source URL file name", &name)?;
-                            destination.push(name);
-                        }
-                    }
-                    staging.push(StagingEntry {
-                        label: format!("source:{source_index}"),
-                        source: StagingSource::Materialized(url),
-                        destination,
-                    });
-                }
-                *source_index += 1;
-            }
-            "patch" => {
-                *source_index += patch_inputs(module, source, Path::new(""))?.len();
-            }
-            other => {
-                return Err(BackendError::Unsupported(format!(
-                    "flatpak module {:?}: source type {other:?} is not supported",
-                    module.name
-                )));
-            }
         }
     }
     Ok(())
@@ -685,6 +609,170 @@ fn classify_url(module: &Module, value: &str, base: &Path) -> Result<InputSource
     }
 }
 
+/// Layout-derived paths a plan builds in: the bundle under the
+/// layout other directory, the flatpak-builder build directory
+/// and OSTree repo under the layout build directory.
+struct LayoutPaths {
+    other_dir: PathBuf,
+    other_posix: String,
+    build_dir: PathBuf,
+    repo_dir: PathBuf,
+}
+
+impl LayoutPaths {
+    fn from_layout(layout: &buildcrab_core::contract::RootLayout) -> Result<Self, BackendError> {
+        let other_dir = layout.other().to_owned();
+        let other_posix = validate_argv_dir("other directory", &other_dir)?;
+        let build_dir = layout.build().join(BUILD_DIR);
+        validate_argv_dir("build directory", &build_dir)?;
+        let repo_dir = layout.build().join(REPO_DIR);
+        validate_argv_dir("repo directory", &repo_dir)?;
+        // flatpak-builder --force-clean wipes the build
+        // directory, and the other directory is collected as
+        // artifacts: sources, build, repo, and other must be
+        // disjoint, or the build deletes its inputs/output or
+        // pollutes the collected directory.
+        let dirs: [(&str, &Path); 4] = [
+            ("sources directory", layout.sources()),
+            ("build directory", &build_dir),
+            ("repo directory", &repo_dir),
+            ("other directory", &other_dir),
+        ];
+        for (index, (what, dir)) in dirs.iter().enumerate() {
+            for (earlier_what, earlier) in &dirs[..index] {
+                if dir.starts_with(earlier) || earlier.starts_with(dir) {
+                    return Err(BackendError::Unsupported(format!(
+                        "flatpak {what} overlaps the {earlier_what} in the \
+                         root layout"
+                    )));
+                }
+            }
+        }
+        // The remaining layout directories are engine-owned; the
+        // force-cleaned build directory, the OSTree repo the
+        // builder exports to, and the collected other directory
+        // must not contain or be contained by them.
+        for (what, dir) in [
+            ("home directory", layout.home()),
+            ("rpms directory", layout.rpms()),
+            ("srpms directory", layout.srpms()),
+        ] {
+            for (earlier_what, earlier) in [
+                ("build directory", &build_dir),
+                ("repo directory", &repo_dir),
+                ("other directory", &other_dir),
+            ] {
+                if dir.starts_with(earlier) || earlier.starts_with(dir) {
+                    return Err(BackendError::Unsupported(format!(
+                        "flatpak {what} overlaps the {earlier_what} in the \
+                         root layout"
+                    )));
+                }
+            }
+        }
+        Ok(Self {
+            other_dir,
+            other_posix,
+            build_dir,
+            repo_dir,
+        })
+    }
+}
+
+/// A layout directory as a root-relative POSIX argv path. The
+/// layout is caller data: an option-shaped first component would
+/// reach flatpak-builder as a flag, and glob characters in the
+/// other directory would turn the artifact spec pattern into a
+/// different match than the declared bundle path.
+fn validate_argv_dir(what: &str, path: &Path) -> Result<String, BackendError> {
+    let posix = buildcrab_core::backend::posix_path(path)?;
+    if posix.is_empty()
+        || posix.starts_with('-')
+        || posix.contains(['*', '?', '[', ']', '{', '}', '\\'])
+    {
+        return Err(BackendError::Unsupported(format!(
+            "flatpak {what} is not a plain root-relative directory"
+        )));
+    }
+    Ok(posix)
+}
+
+/// Bind the manifest runtime, SDK, and runtime version to the
+/// request distro and release. The plan has no step that
+/// installs the runtime/SDK into the root, so it may only plan
+/// against a root prepared for exactly this runtime: the distro
+/// id is the manifest runtime id, the distro release is the
+/// runtime version, and the SDK is the runtime's `Sdk`
+/// counterpart (`org.example.Platform` / `org.example.Sdk`).
+/// Anything else is unsupported rather than a build against
+/// whatever runtime the root happens to hold. Declaration is
+/// not bound: it is how the solver learns the dependencies.
+fn validate_runtime_binding(
+    manifest: &Manifest,
+    request: &BuildRequest,
+) -> Result<(), BackendError> {
+    let counterpart = manifest
+        .runtime
+        .strip_suffix(".Platform")
+        .map(|prefix| format!("{prefix}.Sdk"));
+    let bound = counterpart.as_deref() == Some(manifest.sdk.as_str())
+        && request.distro().id() == manifest.runtime
+        && request.distro().release() == Some(manifest.runtime_version.as_str());
+    if bound {
+        Ok(())
+    } else {
+        Err(BackendError::Unsupported(format!(
+            "flatpak runtime/SDK {}/{} version {} is not bound to the \
+             request distro/release; the distro id must be the runtime \
+             id, the distro release the runtime version, and the SDK \
+             the runtime Sdk counterpart",
+            manifest.runtime, manifest.sdk, manifest.runtime_version
+        )))
+    }
+}
+
+/// Refuse active archive/file URL sources in a build plan. The
+/// manifest is delegated verbatim and the builder runs
+/// `--disable-download`, so a URL source would need a proven
+/// offline rewrite of the manifest URL to a local file; staging
+/// a materialized file beside the manifest is not that proof.
+/// Declaration still declares the URL input for host-side
+/// materialization. Inactive modules and sources are not built
+/// and do not block the plan.
+fn validate_offline_sources(manifest: &Manifest, arch: &str) -> Result<(), BackendError> {
+    fn check_module(module: &Module, arch: &str) -> Result<(), BackendError> {
+        if !module.is_active(arch) {
+            return Ok(());
+        }
+        for nested in &module.modules {
+            check_module(nested, arch)?;
+        }
+        for source in &module.sources {
+            if !source.is_active(arch) {
+                continue;
+            }
+            if matches!(source.kind.as_str(), "archive" | "file")
+                && matches!(
+                    archive_input(module, source, Path::new(""))?,
+                    InputSource::Url(_)
+                )
+            {
+                return Err(BackendError::Unsupported(format!(
+                    "flatpak module {:?}: {} source URL is not supported \
+                     offline; no proven rewrite of the manifest URL to \
+                     a local file",
+                    module.name, source.kind
+                )));
+            }
+        }
+        Ok(())
+    }
+    for module in &manifest.modules {
+        check_module(module, arch)?;
+    }
+    Ok(())
+}
+
 /// Bundle file name: `<app-id>-<build-version>[-<release>].flatpak`.
 pub fn bundle_file_name(
     manifest: &Manifest,
@@ -711,7 +799,8 @@ pub fn bundle_file_name(
             ));
         }
     };
-    // The bundle is one file-name component under `OTHER/`; the
+    // The bundle is one file-name component under the other
+    // directory; the
     // final name, suffix included, must be creatable.
     if name.len() > NAME_MAX {
         return Err(BackendError::InvalidRecipe(format!(
@@ -722,19 +811,28 @@ pub fn bundle_file_name(
     Ok(name)
 }
 
-/// Delegated `flatpak-builder` argv for a source-tree-relative
-/// manifest path. `--disable-download` keeps
-/// the build offline; `--disable-rofiles-fuse` drops the FUSE
-/// cache mount, which container roots commonly cannot provide.
-/// No signing argument is constructed.
+/// Delegated `flatpak-builder` argv for a root-relative manifest
+/// path, building in `build_dir` and exporting to `repo_dir`
+/// (both root-relative, layout-derived by the caller).
+/// `--disable-download` keeps the build offline, so active
+/// archive/file URL sources are refused: no offline rewrite of
+/// the manifest URL to a local file is proven.
+/// `--disable-rofiles-fuse` drops the FUSE cache mount, which
+/// container roots commonly cannot provide. No signing argument
+/// is constructed.
 pub fn builder_command(
     manifest: &Manifest,
     arch: &str,
     manifest_path: &Path,
+    build_dir: &Path,
+    repo_dir: &Path,
 ) -> Result<BuildCommand, BackendError> {
     validate_arch(arch)?;
     manifest::validate_manifest(manifest)?;
     validate_manifest_paths(manifest, arch)?;
+    validate_offline_sources(manifest, arch)?;
+    let build_dir = validate_argv_dir("build directory", build_dir)?;
+    let repo_dir = validate_argv_dir("repo directory", repo_dir)?;
     let Some(raw) = manifest_path.to_str() else {
         return Err(BackendError::Unsupported(
             "flatpak manifest path is not valid UTF-8".into(),
@@ -777,32 +875,37 @@ pub fn builder_command(
             "--force-clean".into(),
             "--disable-download".into(),
             "--disable-rofiles-fuse".into(),
-            format!("--repo={REPO_DIR}"),
-            BUILD_DIR.into(),
+            format!("--repo={repo_dir}"),
+            build_dir,
             manifest_path.to_owned(),
         ],
     )
 }
 
 /// Delegated `flatpak build-bundle` argv for the unsigned bundle
-/// declared under `OTHER/`. No `--gpg-keys` argument is
-/// constructed; the bundle is unsigned.
+/// declared under `other_dir`, created from `repo_dir` (both
+/// root-relative, layout-derived by the caller). No `--gpg-keys`
+/// argument is constructed; the bundle is unsigned.
 pub fn bundle_command(
     manifest: &Manifest,
     arch: &str,
     release: Option<&str>,
+    repo_dir: &Path,
+    other_dir: &Path,
 ) -> Result<BuildCommand, BackendError> {
     validate_arch(arch)?;
     manifest::validate_manifest(manifest)?;
     validate_manifest_paths(manifest, arch)?;
+    let repo_dir = validate_argv_dir("repo directory", repo_dir)?;
+    let other_dir = validate_argv_dir("other directory", other_dir)?;
     BuildCommand::new(
         "flatpak",
         vec![
             "build-bundle".into(),
             format!("--arch={arch}"),
             format!("--runtime-repo={RUNTIME_REPO_URL}"),
-            REPO_DIR.into(),
-            format!("{OUTPUT_DIR}/{}", bundle_file_name(manifest, release)?),
+            repo_dir,
+            format!("{other_dir}/{}", bundle_file_name(manifest, release)?),
             manifest.app_id.clone(),
             manifest.effective_branch().to_owned(),
         ],
@@ -858,6 +961,81 @@ modules:
 
     fn plan(backend: &FlatpakBackend, request: &BuildRequest) -> Result<BuildPlan, BackendError> {
         backend.plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+    }
+
+    const LOCAL_YAML: &str = r#"#!BuildVersion: 1.2
+app-id: org.example.App
+runtime: org.example.Platform
+sdk: org.example.Sdk
+runtime-version: '1'
+command: app
+modules:
+- name: app
+  buildsystem: simple
+  build-commands: ["install -D hello.txt /app/hello.txt"]
+  sources:
+  - type: file
+    path: hello.txt
+"#;
+
+    fn bound_distro() -> buildcrab_core::contract::DistroConfig {
+        buildcrab_core::contract::DistroConfig::new("org.example.Platform")
+            .unwrap()
+            .with_release("1")
+            .unwrap()
+    }
+
+    fn bound_request() -> BuildRequest {
+        request().with_distro(bound_distro())
+    }
+
+    fn write_manifest(
+        label: &str,
+        content: &str,
+        request: BuildRequest,
+    ) -> (std::path::PathBuf, BuildRequest) {
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-flatpak-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("flatpak.yaml"), content).unwrap();
+        let request = request.with_sources(dir.clone()).unwrap();
+        (dir, request)
+    }
+
+    fn local_manifest() -> Manifest {
+        parse_manifest(ManifestFormat::Yaml, LOCAL_YAML).unwrap()
+    }
+
+    fn builder(
+        manifest: &Manifest,
+        arch: &str,
+        manifest_path: &Path,
+    ) -> Result<BuildCommand, BackendError> {
+        builder_command(
+            manifest,
+            arch,
+            manifest_path,
+            Path::new("BUILD/build-dir"),
+            Path::new("BUILD/repo"),
+        )
+    }
+
+    fn bundle(
+        manifest: &Manifest,
+        arch: &str,
+        release: Option<&str>,
+    ) -> Result<BuildCommand, BackendError> {
+        bundle_command(
+            manifest,
+            arch,
+            release,
+            Path::new("BUILD/repo"),
+            Path::new("OTHER"),
+        )
     }
 
     #[test]
@@ -929,18 +1107,18 @@ modules:
 
     #[test]
     fn builder_argv_is_delegated_offline_and_unsigned() {
-        let command = builder_command(&manifest(), "x86_64", Path::new("flatpak.yaml")).unwrap();
+        let command = builder(&local_manifest(), "x86_64", Path::new("flatpak.yaml")).unwrap();
         assert_eq!(command.program(), "flatpak-builder");
         assert_eq!(
             command.args(),
             [
                 "--arch=x86_64",
-                "--default-branch=3.38.2",
+                "--default-branch=1.2",
                 "--force-clean",
                 "--disable-download",
                 "--disable-rofiles-fuse",
-                "--repo=repo",
-                "build-dir",
+                "--repo=BUILD/repo",
+                "BUILD/build-dir",
                 "flatpak.yaml",
             ]
         );
@@ -949,7 +1127,7 @@ modules:
 
     #[test]
     fn bundle_argv_is_unsigned_with_release_suffix() {
-        let command = bundle_command(&manifest(), "aarch64", Some("1")).unwrap();
+        let command = bundle(&manifest(), "aarch64", Some("1")).unwrap();
         assert_eq!(command.program(), "flatpak");
         assert_eq!(
             command.args(),
@@ -957,14 +1135,14 @@ modules:
                 "build-bundle",
                 "--arch=aarch64",
                 "--runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo",
-                "repo",
+                "BUILD/repo",
                 "OTHER/org.gnome.Mahjongg-3.38.2-1.flatpak",
                 "org.gnome.Mahjongg",
                 "3.38.2",
             ]
         );
         assert!(!command.args().iter().any(|arg| arg.contains("gpg")));
-        assert!(bundle_command(&manifest(), "x86_64", Some("../1")).is_err());
+        assert!(bundle(&manifest(), "x86_64", Some("../1")).is_err());
     }
 
     #[test]
@@ -975,7 +1153,7 @@ modules:
              runtime-version: '1'\nsdk: org.example.Sdk\nbranch: stable\n",
         )
         .unwrap();
-        let command = bundle_command(&manifest, "x86_64", None).unwrap();
+        let command = bundle(&manifest, "x86_64", None).unwrap();
         assert_eq!(command.args().last().map(String::as_str), Some("stable"));
         assert_eq!(
             bundle_file_name(&manifest, None).unwrap(),
@@ -1049,8 +1227,8 @@ modules:
 
     #[test]
     fn empty_arch_fails_loudly() {
-        assert!(builder_command(&manifest(), "", Path::new("flatpak.yaml")).is_err());
-        assert!(bundle_command(&manifest(), "x86 64", None).is_err());
+        assert!(builder(&manifest(), "", Path::new("flatpak.yaml")).is_err());
+        assert!(bundle(&manifest(), "x86 64", None).is_err());
         let request = request().with_arch("x86-64").unwrap();
         assert!(declaration(&manifest(), &request).is_err());
     }
@@ -1155,21 +1333,21 @@ modules:
         let mut invalid = manifest();
         invalid.app_id = "org.App".into();
         assert!(declaration(&invalid, &request()).is_err());
-        assert!(bundle_command(&invalid, "x86_64", None).is_err());
+        assert!(bundle(&invalid, "x86_64", None).is_err());
 
         let mut invalid = manifest();
         invalid.branch = Some("stable/test".into());
-        assert!(bundle_command(&invalid, "x86_64", None).is_err());
+        assert!(bundle(&invalid, "x86_64", None).is_err());
 
         let mut invalid = manifest();
         invalid.build_version = "../1".into();
-        assert!(builder_command(&invalid, "x86_64", Path::new("flatpak.yaml")).is_err());
-        assert!(bundle_command(&invalid, "x86_64", None).is_err());
+        assert!(builder(&invalid, "x86_64", Path::new("flatpak.yaml")).is_err());
+        assert!(bundle(&invalid, "x86_64", None).is_err());
 
         let mut invalid = manifest();
         invalid.metadata = Some("../evil".into());
-        assert!(builder_command(&invalid, "x86_64", Path::new("flatpak.yaml")).is_err());
-        assert!(bundle_command(&invalid, "x86_64", None).is_err());
+        assert!(builder(&invalid, "x86_64", Path::new("flatpak.yaml")).is_err());
+        assert!(bundle(&invalid, "x86_64", None).is_err());
     }
 
     #[test]
@@ -1233,10 +1411,10 @@ modules:
     fn invalid_arch_and_long_id_fail_loudly() {
         for arch in ["..", ".", "x86_64.", ".x86_64", "x86-64", "a.b", ""] {
             assert!(
-                builder_command(&manifest(), arch, Path::new("flatpak.yaml")).is_err(),
+                builder(&manifest(), arch, Path::new("flatpak.yaml")).is_err(),
                 "{arch}"
             );
-            assert!(bundle_command(&manifest(), arch, None).is_err(), "{arch}");
+            assert!(bundle(&manifest(), arch, None).is_err(), "{arch}");
         }
         let long_id = format!("org.example.{}", "a".repeat(244));
         assert_eq!(long_id.len(), 256);
@@ -1309,7 +1487,7 @@ modules:
     fn builder_manifest_path_cannot_be_an_option() {
         for path in ["--gpg-sign=key.yaml", "--repo=/tmp/evil.yaml", "--help", ""] {
             assert!(
-                builder_command(&manifest(), "x86_64", Path::new(path)).is_err(),
+                builder(&local_manifest(), "x86_64", Path::new(path)).is_err(),
                 "{path}"
             );
         }
@@ -1411,7 +1589,7 @@ modules:
             "flatpak.yaml/.",
         ] {
             assert!(
-                builder_command(&manifest(), "x86_64", Path::new(path)).is_err(),
+                builder(&local_manifest(), "x86_64", Path::new(path)).is_err(),
                 "{path}"
             );
         }
@@ -1475,8 +1653,8 @@ modules:
         }
         // An absolute recipe inside the tree works and is declared
         // and delegated by its relative path.
-        std::fs::write(src.join("flatpak.yaml"), YAML).unwrap();
-        let request = request()
+        std::fs::write(src.join("flatpak.yaml"), LOCAL_YAML).unwrap();
+        let request = bound_request()
             .with_recipe(src.join("flatpak.yaml"))
             .unwrap()
             .with_sources(src.clone())
@@ -1591,7 +1769,7 @@ modules:
         .unwrap();
         std::fs::write(sub.join("app.metadata"), "metadata\n").unwrap();
         std::fs::write(sub.join("fix.patch"), "patch\n").unwrap();
-        let request = request()
+        let request = bound_request()
             .with_recipe("sub/flatpak.yaml")
             .unwrap()
             .with_sources(dir.clone())
@@ -1642,7 +1820,7 @@ modules:
         let manifest = parse(&long_id);
         assert!(bundle_file_name(&manifest, None).is_err());
         assert!(declaration(&manifest, &request()).is_err());
-        assert!(bundle_command(&manifest, "x86_64", None).is_err());
+        assert!(bundle(&manifest, "x86_64", None).is_err());
         // Exactly 255 bytes total is writable; one byte more is
         // not, from the id, the release, or the build version.
         let edge_id = format!("org.example.{}", "a".repeat(233));
@@ -1670,7 +1848,7 @@ modules:
     }
 
     #[test]
-    fn declared_output_and_staging_honour_release_and_dest() {
+    fn declared_output_honours_release_and_archive_url_refuses_plan() {
         let dir =
             std::env::temp_dir().join(format!("buildcrab-flatpak-dest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1684,7 +1862,7 @@ modules:
              \x20   dest: vendor\n    dest-filename: renamed.tar.gz\n",
         )
         .unwrap();
-        let request = request()
+        let request = bound_request()
             .with_sources(dir.clone())
             .unwrap()
             .with_release("2")
@@ -1695,16 +1873,13 @@ modules:
             declaration.outputs[0].name,
             "OTHER/org.example.App-0-2.flatpak"
         );
-        let built = plan(&backend, &request).unwrap();
-        assert_eq!(built.staging().len(), 1);
-        assert_eq!(
-            built.staging()[0].destination,
-            PathBuf::from("SOURCES/vendor/renamed.tar.gz")
-        );
-        assert_eq!(
-            built.artifact_specs()[0].pattern(),
-            "OTHER/org.example.App-0-2.flatpak"
-        );
+        // The archive URL source has no proven offline rewrite,
+        // dest/dest-filename notwithstanding: the plan refuses
+        // instead of staging the materialized file beside the
+        // manifest and planning a download.
+        let err = plan(&backend, &request).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("offline"), "{err}");
         // Resolved runtime/SDK dependencies have no install
         // step to honour them; the plan refuses naming them.
         let dependency = buildcrab_core::contract::DependencyRef::new("org.example.Sdk-v1")
@@ -1722,8 +1897,8 @@ modules:
         let dir =
             std::env::temp_dir().join(format!("buildcrab-flatpak-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("flatpak.yaml"), YAML).unwrap();
-        let request = request().with_sources(dir.clone()).unwrap();
+        std::fs::write(dir.join("flatpak.yaml"), LOCAL_YAML).unwrap();
+        let request = bound_request().with_sources(dir.clone()).unwrap();
         let backend = FlatpakBackend::default();
         assert_eq!(backend.declare(&request).unwrap().outputs.len(), 1);
         assert_eq!(
@@ -1748,5 +1923,380 @@ modules:
             "{rendered}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn obs_topdir_layout_plans_with_layout_derived_paths() {
+        let layout = buildcrab_core::contract::RootLayout::new(crate::test_root())
+            .unwrap()
+            .with_sources("usr/src/packages/SOURCES")
+            .unwrap()
+            .with_build("usr/src/packages/BUILD")
+            .unwrap()
+            .with_other("usr/src/packages/OTHER")
+            .unwrap()
+            .with_rpms("usr/src/packages/RPMS")
+            .unwrap()
+            .with_srpms("usr/src/packages/SRPMS")
+            .unwrap()
+            .with_home("home/abuild")
+            .unwrap();
+        let request =
+            BuildRequest::new(None, "flatpak.yaml", ".", "x86_64", bound_distro(), layout).unwrap();
+        let (dir, request) = write_manifest("obs-layout", LOCAL_YAML, request);
+        let backend = FlatpakBackend::default();
+        let declaration = backend.declare(&request).unwrap();
+        assert_eq!(
+            declaration.outputs[0].name,
+            "usr/src/packages/OTHER/org.example.App-1.2.flatpak"
+        );
+        let built = plan(&backend, &request).unwrap();
+        assert_eq!(
+            built.artifact_specs()[0].pattern(),
+            "usr/src/packages/OTHER/org.example.App-1.2.flatpak"
+        );
+        assert!(
+            built
+                .directories()
+                .contains(&PathBuf::from("usr/src/packages/OTHER")),
+            "{:?}",
+            built.directories()
+        );
+        assert!(
+            built
+                .directories()
+                .contains(&PathBuf::from("usr/src/packages/BUILD")),
+            "{:?}",
+            built.directories()
+        );
+        let builder = &built.build_steps()[0].command;
+        assert!(
+            builder
+                .args()
+                .contains(&"--repo=usr/src/packages/BUILD/repo".to_owned()),
+            "{:?}",
+            builder.args()
+        );
+        assert!(
+            builder
+                .args()
+                .contains(&"usr/src/packages/BUILD/build-dir".to_owned()),
+            "{:?}",
+            builder.args()
+        );
+        assert_eq!(
+            builder.args().last().map(String::as_str),
+            Some("usr/src/packages/SOURCES/flatpak.yaml")
+        );
+        let bundle = &built.build_steps()[1].command;
+        assert!(
+            bundle
+                .args()
+                .contains(&"usr/src/packages/BUILD/repo".to_owned()),
+            "{:?}",
+            bundle.args()
+        );
+        assert!(
+            bundle
+                .args()
+                .contains(&"usr/src/packages/OTHER/org.example.App-1.2.flatpak".to_owned()),
+            "{:?}",
+            bundle.args()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plan_binds_runtime_sdk_and_version_to_distro_release() {
+        let backend = FlatpakBackend::default();
+        // Bound: distro id is the manifest runtime, distro
+        // release is the runtime version, SDK is the runtime's
+        // Sdk counterpart.
+        let (dir, bound) = write_manifest("bound", LOCAL_YAML, bound_request());
+        assert!(plan(&backend, &bound).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Declaration stays unbound: it is how the solver learns
+        // the runtime/SDK dependencies for a target.
+        let (dir, unbound) = write_manifest("unbound-declare", LOCAL_YAML, request());
+        let declaration = backend.declare(&unbound).unwrap();
+        assert_eq!(declaration.dependencies.len(), 2);
+        let err = plan(&backend, &unbound).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        for (label, distro) in [
+            (
+                "wrong-runtime",
+                buildcrab_core::contract::DistroConfig::new("org.other.Platform")
+                    .unwrap()
+                    .with_release("1")
+                    .unwrap(),
+            ),
+            (
+                "no-release",
+                buildcrab_core::contract::DistroConfig::new("org.example.Platform").unwrap(),
+            ),
+            (
+                "wrong-release",
+                buildcrab_core::contract::DistroConfig::new("org.example.Platform")
+                    .unwrap()
+                    .with_release("2")
+                    .unwrap(),
+            ),
+            (
+                "case",
+                buildcrab_core::contract::DistroConfig::new("org.example.platform")
+                    .unwrap()
+                    .with_release("1")
+                    .unwrap(),
+            ),
+        ] {
+            let (dir, request) = write_manifest(label, LOCAL_YAML, request().with_distro(distro));
+            let err = plan(&backend, &request).unwrap_err();
+            assert!(
+                matches!(err, BackendError::Unsupported(_)),
+                "{label}: {err}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // A non-counterpart SDK cannot be bound to the runtime
+        // distro, however the distro itself is named.
+        for (label, content) in [
+            (
+                "sdk-other-namespace",
+                LOCAL_YAML.replace("org.example.Sdk", "org.other.Sdk"),
+            ),
+            (
+                "sdk-not-sdk",
+                LOCAL_YAML.replace("org.example.Sdk", "org.example.Runtime"),
+            ),
+            (
+                "runtime-not-platform",
+                LOCAL_YAML.replace("org.example.Platform", "org.example.Runtime"),
+            ),
+        ] {
+            let (dir, request) = write_manifest(label, &content, bound_request());
+            let err = plan(&backend, &request).unwrap_err();
+            assert!(
+                matches!(err, BackendError::Unsupported(_)),
+                "{label}: {err}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn archive_url_source_fails_closed_in_plan() {
+        let backend = FlatpakBackend::default();
+        // The delegated manifest still names the https URL and
+        // the builder runs --disable-download; staging a
+        // materialized file beside the manifest is not a proven
+        // offline rewrite, so the plan refuses instead of
+        // planning a download or a missing-source build.
+        for (label, extra) in [
+            (
+                "archive-url",
+                "  - type: archive\n    url: https://example.org/app.tar.gz\n",
+            ),
+            (
+                "file-url",
+                "  - type: file\n    url: https://example.org/app.txt\n",
+            ),
+            (
+                "archive-url-and-path",
+                "  - type: archive\n    url: https://example.org/app.tar.gz\n    path: app.tar.gz\n",
+            ),
+        ] {
+            let content = LOCAL_YAML.replace("  - type: file\n    path: hello.txt\n", extra);
+            let (dir, request) = write_manifest(label, &content, bound_request());
+            // Declaration still declares the URL input for
+            // host-side materialization.
+            let declaration = backend.declare(&request).unwrap();
+            assert!(
+                declaration
+                    .inputs
+                    .iter()
+                    .any(|input| matches!(input.source, InputSource::Url(_))),
+                "{label}: {:?}",
+                declaration.inputs
+            );
+            let err = plan(&backend, &request).unwrap_err();
+            assert!(
+                matches!(err, BackendError::Unsupported(_)),
+                "{label}: {err}"
+            );
+            assert!(err.to_string().contains("offline"), "{label}: {err}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // Nested active module URL sources refuse the same way;
+        // inactive ones are not built and do not block the plan.
+        let nested = LOCAL_YAML.replace(
+            "  - type: file\n    path: hello.txt\n",
+            "  - type: file\n    path: hello.txt\n  modules:\n  - name: lib\n    sources:\n    - type: archive\n      url: https://example.org/lib.tar.gz\n",
+        );
+        let (dir, request) = write_manifest("nested-url", &nested, bound_request());
+        assert!(matches!(
+            plan(&backend, &request),
+            Err(BackendError::Unsupported(_))
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let inactive = LOCAL_YAML.replace(
+            "  - type: file\n    path: hello.txt\n",
+            "  - type: file\n    path: hello.txt\n  - type: archive\n    only-arches: [aarch64]\n    url: https://example.org/arm.tar.gz\n",
+        )
+            + "- name: off\n  disabled: true\n  sources:\n  - type: archive\n    url: https://example.org/off.tar.gz\n";
+        let (dir, request) = write_manifest("inactive-url", &inactive, bound_request());
+        assert!(plan(&backend, &request).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn argv_layout_paths_and_builder_url_sources_fail_closed() {
+        // Direct argv construction carries the same refusals as
+        // the plan: URL sources offline, and layout paths that
+        // are absolute, escaping, option-shaped, or glob-shaped.
+        let err = builder(&manifest(), "x86_64", Path::new("flatpak.yaml")).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("offline"), "{err}");
+        for bad in [
+            "/absolute/build-dir",
+            "../build-dir",
+            "-evil/build-dir",
+            "BUILD/*",
+            "",
+        ] {
+            assert!(
+                builder_command(
+                    &local_manifest(),
+                    "x86_64",
+                    Path::new("flatpak.yaml"),
+                    Path::new(bad),
+                    Path::new("BUILD/repo"),
+                )
+                .is_err(),
+                "{bad}"
+            );
+            assert!(
+                bundle_command(
+                    &local_manifest(),
+                    "x86_64",
+                    None,
+                    Path::new("BUILD/repo"),
+                    Path::new(bad),
+                )
+                .is_err(),
+                "{bad}"
+            );
+        }
+        // A backslash is a separator on Windows, where the same
+        // spelling is a plain two-component path; on unix it is
+        // one component carrying a backslash and refuses.
+        #[cfg(unix)]
+        assert!(
+            builder_command(
+                &local_manifest(),
+                "x86_64",
+                Path::new("flatpak.yaml"),
+                Path::new("BUILD\\repo"),
+                Path::new("BUILD/repo"),
+            )
+            .is_err()
+        );
+        // A glob-shaped layout other directory refuses at
+        // declaration, before it can become an artifact pattern
+        // matching a different path than the declared bundle.
+        let layout = buildcrab_core::contract::RootLayout::new(crate::test_root())
+            .unwrap()
+            .with_other("OTHER*")
+            .unwrap();
+        let request =
+            BuildRequest::new(None, "flatpak.yaml", ".", "x86_64", bound_distro(), layout).unwrap();
+        assert!(matches!(
+            declaration(&local_manifest(), &request),
+            Err(BackendError::Unsupported(_))
+        ));
+    }
+    #[test]
+    fn overlapping_layout_directories_refuse_plan() {
+        // --force-clean wipes the build directory and the other
+        // directory is collected: any overlap among sources,
+        // build, repo, and other would delete inputs/output or
+        // pollute the collected artifacts.
+        let backend = FlatpakBackend::default();
+        for (label, sources, build, other) in [
+            (
+                "other-in-build-dir",
+                "SOURCES",
+                "BUILD",
+                "BUILD/build-dir/OTHER",
+            ),
+            ("other-is-repo", "SOURCES", "BUILD", "BUILD/repo"),
+            ("build-in-other", "SOURCES", "OTHER/BUILD", "OTHER"),
+            (
+                "sources-in-build-dir",
+                "BUILD/build-dir/SOURCES",
+                "BUILD",
+                "OTHER",
+            ),
+            ("other-in-sources", "SOURCES", "BUILD", "SOURCES/OTHER"),
+        ] {
+            let layout = buildcrab_core::contract::RootLayout::new(crate::test_root())
+                .unwrap()
+                .with_sources(sources)
+                .unwrap()
+                .with_build(build)
+                .unwrap()
+                .with_other(other)
+                .unwrap();
+            let request =
+                BuildRequest::new(None, "flatpak.yaml", ".", "x86_64", bound_distro(), layout)
+                    .unwrap();
+            let (dir, request) = write_manifest(label, LOCAL_YAML, request);
+            let err = plan(&backend, &request).unwrap_err();
+            assert!(
+                matches!(err, BackendError::Unsupported(_)),
+                "{label}: {err}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // The engine-owned home/rpms/srpms directories must also
+        // stay clear of every directory the plan writes or
+        // collects: the force-cleaned build directory, the
+        // OSTree repo the builder exports to, and the collected
+        // other directory.
+        for (engine_dir, target) in [
+            ("home", "BUILD/build-dir/home"),
+            ("home", "BUILD/repo"),
+            ("home", "OTHER/home"),
+            ("rpms", "BUILD/build-dir/RPMS"),
+            ("rpms", "BUILD/repo/RPMS"),
+            ("rpms", "OTHER/RPMS"),
+            ("srpms", "BUILD/build-dir/SRPMS"),
+            ("srpms", "BUILD/repo"),
+            ("srpms", "OTHER/SRPMS"),
+        ] {
+            let layout = buildcrab_core::contract::RootLayout::new(crate::test_root())
+                .unwrap()
+                .with_sources("SOURCES")
+                .unwrap()
+                .with_build("BUILD")
+                .unwrap()
+                .with_other("OTHER")
+                .unwrap();
+            let layout = match engine_dir {
+                "home" => layout.with_home(target).unwrap(),
+                "rpms" => layout.with_rpms(target).unwrap(),
+                _ => layout.with_srpms(target).unwrap(),
+            };
+            let request =
+                BuildRequest::new(None, "flatpak.yaml", ".", "x86_64", bound_distro(), layout)
+                    .unwrap();
+            let label = format!("{engine_dir}-overlap-{}", target.replace('/', "-"));
+            let (dir, request) = write_manifest(&label, LOCAL_YAML, request);
+            let err = plan(&backend, &request).unwrap_err();
+            assert!(
+                matches!(err, BackendError::Unsupported(_)),
+                "{label}: {err}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

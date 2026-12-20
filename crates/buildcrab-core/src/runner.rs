@@ -1765,23 +1765,43 @@ pub struct SystemExecutor;
 /// pipe must not hang the executor.
 const PIPE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// A container run the executor can remove by name on timeout:
-/// the engine program plus the container name (injected when the
-/// invocation carries neither `--name` nor `--cidfile`).
+/// A container run the executor can remove on timeout. Cleanup
+/// identity is the runtime-written container id in a cidfile:
+/// the caller's `--cidfile` when the invocation carries one
+/// before the image, otherwise an injected `--cidfile` pointing
+/// at a fresh path only this run owns. Identity never depends
+/// on parsing `--name` out of the argv, so runtime options the
+/// scanner cannot classify cannot make cleanup target a name
+/// the container never had. A caller `--name` found before the
+/// image is only a fallback for a cidfile the runtime has not
+/// written yet.
+#[derive(Debug)]
 struct ContainerRun {
     program: String,
-    name: String,
+    cidfile: String,
+    owned_cidfile: bool,
+    fallback_name: Option<String>,
+}
+
+impl Drop for ContainerRun {
+    fn drop(&mut self) {
+        if self.owned_cidfile {
+            let _ = std::fs::remove_file(&self.cidfile);
+        }
+    }
 }
 
 /// Long `podman run` / `docker run` options that take a value.
-/// The runtime section ends at the first positional (the image);
-/// knowing which options consume the next token is what keeps a
-/// value, the image, and the container command apart. An unknown
-/// option without `=` stops the scan: whether it takes a value
-/// is unknowable here, and stopping can only lose a later caller
-/// `--name` (the injected name then stands, or the duplicate
-/// fails the run), never let a value or a token after the image
-/// name the container to remove.
+/// The tables exist only to locate a caller `--cidfile` (and
+/// fallback `--name`) in the runtime section before the image;
+/// they are not the cleanup mechanism, and an option missing
+/// from them must not leak a container. An unknown option
+/// without `=` stops the scan (whether it takes a value is
+/// unknowable here): a later `--name` is then simply not found,
+/// which the injected cidfile makes harmless, while a later
+/// `--cidfile` could override the injected one (last wins), so
+/// that one ambiguous shape is refused naming it. Tokens after
+/// the image are the container command and never identity.
 const RUN_VALUE_OPTIONS: &[&str] = &[
     "add-host",
     "annotation",
@@ -1932,13 +1952,18 @@ const RUN_BOOL_OPTIONS: &[&str] = &[
     "version",
 ];
 
-/// The `--name` / `--cidfile` in the runtime section of a
-/// `run` argv: options before the image positional only, with
-/// `--` ending the section and value-taking options consuming
-/// their value even when it looks like an option. Tokens after
-/// the image are the container command; a `--name=` there names
-/// nothing the executor may remove.
-fn runtime_name_cidfile(args: &[String]) -> (Option<String>, Option<String>) {
+/// What the runtime-section scan found: caller `--name` /
+/// `--cidfile` before the image positional (`--` ends the
+/// section, value-taking options consume their value even when
+/// it looks like an option), plus where the scan stopped at an
+/// option it cannot classify, if it did.
+struct RuntimeScan {
+    name: Option<String>,
+    cidfile: Option<String>,
+    unknown_stop: Option<usize>,
+}
+
+fn runtime_scan(args: &[String]) -> RuntimeScan {
     let mut name = None;
     let mut cidfile = None;
     let mut index = 1;
@@ -1961,7 +1986,13 @@ fn runtime_name_cidfile(args: &[String]) -> (Option<String>, Option<String>) {
                     value
                 }
                 None if RUN_BOOL_OPTIONS.contains(&option) => None,
-                None => break,
+                None => {
+                    return RuntimeScan {
+                        name,
+                        cidfile,
+                        unknown_stop: Some(index - 1),
+                    };
+                }
             };
             match option {
                 "name" => name = value,
@@ -1973,8 +2004,8 @@ fn runtime_name_cidfile(args: &[String]) -> (Option<String>, Option<String>) {
         // Short cluster: value-taking letters consume the rest
         // of the token or the next token; boolean letters
         // (`-ditP`) continue the cluster. An unknown letter
-        // stops the scan: whether it takes a value is unknowable
-        // here, and stopping can only lose a later `--name`.
+        // stops the scan: whether it takes a value is
+        // unknowable here.
         let cluster = arg[1..].split('=').next().unwrap_or_default();
         let mut stop = false;
         for (offset, letter) in cluster.char_indices() {
@@ -1990,70 +2021,118 @@ fn runtime_name_cidfile(args: &[String]) -> (Option<String>, Option<String>) {
             }
         }
         if stop {
-            break;
+            return RuntimeScan {
+                name,
+                cidfile,
+                unknown_stop: Some(index - 1),
+            };
         }
     }
-    (name, cidfile)
+    RuntimeScan {
+        name,
+        cidfile,
+        unknown_stop: None,
+    }
 }
 
-fn container_run(invocation: &Invocation) -> Option<(ContainerRun, Invocation)> {
-    let program_name = Path::new(&invocation.program)
+fn container_run(
+    invocation: &Invocation,
+) -> Result<Option<(ContainerRun, Invocation)>, ProcessError> {
+    let Some(program_name) = Path::new(&invocation.program)
         .file_name()
-        .and_then(|name| name.to_str())?;
+        .and_then(|name| name.to_str())
+    else {
+        return Ok(None);
+    };
     if !matches!(program_name, "podman" | "docker")
         || invocation.args.first().map(String::as_str) != Some("run")
     {
-        return None;
+        return Ok(None);
     }
-    let (name, cidfile) = runtime_name_cidfile(&invocation.args);
-    if let Some(name) = name {
-        return Some((
+    let scan = runtime_scan(&invocation.args);
+    if let Some(stop) = scan.unknown_stop {
+        // A --cidfile past an unclassifiable option might be a
+        // runtime option overriding the injected cidfile (last
+        // wins) or a command token; the two cannot be told
+        // apart, so refuse naming it rather than risk cleanup
+        // reading a cidfile the runtime never wrote.
+        if invocation.args[stop..]
+            .iter()
+            .any(|arg| arg == "--cidfile" || arg.starts_with("--cidfile="))
+        {
+            return Err(ProcessError {
+                kind: std::io::ErrorKind::Unsupported,
+                message: format!(
+                    "container run carries a --cidfile after option {:?}, which buildcrab cannot classify; refusing rather than guess the cleanup identity",
+                    invocation.args[stop]
+                ),
+            });
+        }
+    }
+    if let Some(cidfile) = scan.cidfile {
+        if cidfile.is_empty() {
+            return Err(ProcessError {
+                kind: std::io::ErrorKind::Unsupported,
+                message: "container run carries an empty --cidfile; refusing rather than guess the cleanup identity".into(),
+            });
+        }
+        // The caller's cidfile is the cleanup identity, read
+        // only; nothing is injected.
+        return Ok(Some((
             ContainerRun {
                 program: invocation.program.clone(),
-                name,
+                cidfile,
+                owned_cidfile: false,
+                fallback_name: scan.name,
             },
             invocation.clone(),
-        ));
+        )));
     }
-    if let Some(cidfile) = cidfile {
-        // The container id is read from the cidfile at kill time;
-        // encode that by carrying the cidfile path as the name
-        // with a marker prefix no container name can carry.
-        return Some((
-            ContainerRun {
-                program: invocation.program.clone(),
-                name: format!("\0cidfile:{cidfile}"),
-            },
-            invocation.clone(),
-        ));
-    }
+    // Inject a cidfile at a fresh path the runtime creates:
+    // both podman and docker write the container id there
+    // whatever --name or unclassified options follow.
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let name = format!("buildcrab-{}-{unique}", std::process::id());
-    let mut args = vec!["run".to_owned(), format!("--name={name}")];
+    let cidfile = loop {
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let path = std::env::temp_dir().join(format!(
+            "buildcrab-cidfile-{}-{nanos}-{unique}",
+            std::process::id()
+        ));
+        if !path.exists() {
+            break path.display().to_string();
+        }
+    };
+    let mut args = vec!["run".to_owned(), format!("--cidfile={cidfile}")];
     args.extend(invocation.args.iter().skip(1).cloned());
-    Some((
+    Ok(Some((
         ContainerRun {
             program: invocation.program.clone(),
-            name,
+            cidfile,
+            owned_cidfile: true,
+            fallback_name: scan.name,
         },
         Invocation {
             program: invocation.program.clone(),
             args,
         },
-    ))
+    )))
 }
 
 impl ContainerRun {
     /// Remove the container (`rm -f`), bounded: a hung engine
     /// client is killed after the drain grace.
     fn remove(&self) {
-        let name = match self.name.strip_prefix("\0cidfile:") {
-            Some(cidfile) => match std::fs::read_to_string(cidfile) {
-                Ok(id) if !id.trim().is_empty() => id.trim().to_owned(),
-                _ => return,
-            },
-            None => self.name.clone(),
+        let id = std::fs::read_to_string(&self.cidfile)
+            .ok()
+            .map(|contents| contents.trim().to_owned())
+            .filter(|contents| !contents.is_empty())
+            .or_else(|| self.fallback_name.clone());
+        let Some(name) = id else {
+            return;
         };
         let mut command = std::process::Command::new(&self.program);
         command
@@ -2112,7 +2191,7 @@ impl ProcessExecutor for SystemExecutor {
             kind: error.kind(),
             message: error.to_string(),
         };
-        let (container, invocation) = match container_run(invocation) {
+        let (container, invocation) = match container_run(invocation)? {
             Some((container, invocation)) => (Some(container), invocation),
             None => (None, invocation.clone()),
         };
@@ -4470,9 +4549,11 @@ mod tests {
         assert!(!marker.exists(), "background grandchild survived");
     }
 
+    /// Fake podman: logs argv, writes its container id to the
+    /// last `--cidfile=` it is given (last wins, like the real
+    /// runtime), then hangs so the executor times out.
     #[cfg(unix)]
-    #[test]
-    fn system_executor_timeout_removes_named_container() {
+    fn fake_podman_timeout_log(args: &[&str]) -> String {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("podman.log");
@@ -4480,8 +4561,8 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\necho \"$@\" >> {}\nif [ \"$1\" = run ]; then sleep 30; fi\n",
-                log.display()
+                "#!/bin/sh\necho \"$@\" >> {log}\nif [ \"$1\" = run ]; then for arg in \"$@\"; do case \"$arg\" in --cidfile=*) printf real-id > \"${{arg#--cidfile=}}\" ;; esac; done; sleep 30; fi\n",
+                log = log.display()
             ),
         )
         .unwrap();
@@ -4490,29 +4571,47 @@ mod tests {
             .execute(
                 &Invocation {
                     program: script.display().to_string(),
-                    args: vec!["run".into(), "--rm".into(), "image".into(), "true".into()],
+                    args: args.iter().map(|arg| (*arg).to_owned()).collect(),
                 },
                 Some(std::time::Duration::from_millis(200)),
             )
             .unwrap();
         assert!(outcome.timed_out);
-        let log = std::fs::read_to_string(&log).unwrap();
-        let run_line = log.lines().next().unwrap_or_default();
-        let name = run_line
-            .split_whitespace()
-            .find_map(|arg| arg.strip_prefix("--name="))
-            .expect("container run carries an injected name");
-        assert!(
-            log.lines().any(|line| line == format!("rm -f {name}")),
-            "container was not removed by name: {log}"
-        );
+        std::fs::read_to_string(&log).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_executor_timeout_removes_container_by_cidfile() {
+        // -q is not in the scanner's tables and --name=mine sits
+        // behind it: cleanup must still target the real
+        // container, by the id the runtime wrote to the
+        // injected cidfile, never a guessed name.
+        for args in [
+            vec!["run", "-q", "--name=mine", "image", "true"],
+            vec!["run", "--quiet", "--name=mine", "image", "true"],
+            vec!["run", "--frobnicate", "--name=mine", "image", "true"],
+            vec!["run", "--rm", "image", "true"],
+        ] {
+            let log = fake_podman_timeout_log(&args);
+            let run_line = log.lines().next().unwrap_or_default();
+            assert!(run_line.contains("--cidfile="), "{args:?}: {log}");
+            assert!(
+                log.lines().any(|line| line == "rm -f real-id"),
+                "{args:?}: container not removed by cidfile id: {log}"
+            );
+            assert!(
+                !log.lines().any(|line| line == "rm -f mine"),
+                "{args:?}: cleanup targeted the caller name over the cidfile id: {log}"
+            );
+        }
     }
 
     #[test]
-    fn container_name_after_image_is_ignored() {
+    fn container_identity_after_image_is_ignored() {
         // A step argument naming another container must not
         // hijack timeout cleanup: the executor injects its own
-        // name and removes that.
+        // cidfile and removes by the id written there.
         for args in [
             vec!["run", "--rm", "image", "tool", "--name=other"],
             vec!["run", "--rm", "image", "tool", "--cidfile=/tmp/other"],
@@ -4524,20 +4623,24 @@ mod tests {
                 program: "podman".into(),
                 args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             };
-            let (container, rewritten) = container_run(&invocation).unwrap();
-            assert_ne!(container.name, "other", "{args:?}");
+            let (container, rewritten) = container_run(&invocation).unwrap().unwrap();
+            assert_ne!(container.cidfile, "/tmp/other", "{args:?}");
+            assert!(container.owned_cidfile, "{args:?}");
+            assert_eq!(container.fallback_name, None, "{args:?}");
             assert!(
                 rewritten
                     .args
                     .iter()
-                    .any(|arg| arg == &format!("--name={}", container.name)),
+                    .any(|arg| arg == &format!("--cidfile={}", container.cidfile)),
                 "{args:?}: {rewritten:?}"
             );
         }
     }
 
     #[test]
-    fn container_name_before_image_is_honoured() {
+    fn container_caller_name_and_cidfile_are_honoured() {
+        // Caller name before the image: preserved, kept only as
+        // fallback; the injected cidfile is the identity.
         for (args, expected) in [
             (vec!["run", "--name=mine", "image", "--name=other"], "mine"),
             (vec!["run", "--name", "mine", "image", "true"], "mine"),
@@ -4550,22 +4653,64 @@ mod tests {
                 program: "docker".into(),
                 args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             };
-            let (container, rewritten) = container_run(&invocation).unwrap();
-            assert_eq!(container.name, expected, "{args:?}");
-            assert_eq!(rewritten.args, invocation.args, "{args:?}");
+            let (container, rewritten) = container_run(&invocation).unwrap().unwrap();
+            assert_eq!(
+                container.fallback_name.as_deref(),
+                Some(expected),
+                "{args:?}"
+            );
+            assert!(container.owned_cidfile, "{args:?}");
+            assert_eq!(rewritten.args[0], "run", "{args:?}");
+            assert_eq!(
+                rewritten.args[1],
+                format!("--cidfile={}", container.cidfile),
+                "{args:?}"
+            );
+            assert_eq!(rewritten.args[2..], invocation.args[1..], "{args:?}");
         }
-        // A cidfile before the image is honoured the same way.
+        // Caller cidfile before the image: used read-only,
+        // nothing injected, argv untouched.
         let invocation = Invocation {
             program: "podman".into(),
             args: vec![
                 "run".into(),
+                "--name=mine".into(),
                 "--cidfile=/tmp/mine.cid".into(),
                 "image".into(),
                 "--name=other".into(),
             ],
         };
-        let (container, rewritten) = container_run(&invocation).unwrap();
-        assert_eq!(container.name, "\0cidfile:/tmp/mine.cid");
+        let (container, rewritten) = container_run(&invocation).unwrap().unwrap();
+        assert_eq!(container.cidfile, "/tmp/mine.cid");
+        assert!(!container.owned_cidfile);
+        assert_eq!(container.fallback_name.as_deref(), Some("mine"));
         assert_eq!(rewritten.args, invocation.args);
+    }
+
+    #[test]
+    fn container_cidfile_after_unknown_option_refuses() {
+        // A --cidfile the scan cannot reach might override the
+        // injected one; refuse naming it instead of leaking.
+        for args in [
+            vec!["run", "-q", "--cidfile=/tmp/mine.cid", "image", "true"],
+            vec!["run", "--frobnicate", "--cidfile", "/tmp/mine.cid", "image"],
+            vec![
+                "run",
+                "--cidfile=/tmp/first.cid",
+                "--frobnicate",
+                "--cidfile=/tmp/second.cid",
+                "image",
+            ],
+        ] {
+            let invocation = Invocation {
+                program: "podman".into(),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            };
+            let Err(error) = container_run(&invocation) else {
+                panic!("{args:?}: must refuse");
+            };
+            assert_eq!(error.kind, std::io::ErrorKind::Unsupported, "{args:?}");
+            assert!(error.message.contains("--cidfile"), "{args:?}: {error}");
+        }
     }
 }

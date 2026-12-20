@@ -454,7 +454,16 @@ impl RpmBackend {
             .clone()
             .with_recipe(recipe_destination)
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
-        let build_step = Step::build("rpmbuild", rpmbuild_command(&config, &staged_request)?);
+        // Staging destinations stay root-relative, but the
+        // rpmbuild _topdir macro must be absolute: rpmbuild cds
+        // into the build directory, where a relative _topdir
+        // breaks %{SOURCE0} expansion.
+        let mut build_config = config.clone();
+        build_config.set_topdir(request.root_layout().root().join(config.topdir()))?;
+        let build_step = Step::build(
+            "rpmbuild",
+            rpmbuild_command(&build_config, &staged_request)?,
+        );
 
         // Artifacts: exact expected paths only. A summary whose
         // expected names cannot be derived fails closed; no

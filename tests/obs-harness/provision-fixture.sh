@@ -98,8 +98,8 @@ case "$FIXTURE_BACKEND" in
         FIXTURE_CONF="${FIXTURE_CONF:-$SCRIPT_DIR/corpus/$FIXTURE_BACKEND.conf}"
         ;;
 esac
-if [ ! -s "$FIXTURE_CONF" ]; then
-    echo "fixture config for backend $FIXTURE_BACKEND not found or empty: $FIXTURE_CONF" >&2
+if [ ! -f "$FIXTURE_CONF" ] || [ ! -s "$FIXTURE_CONF" ]; then
+    echo "fixture config for backend $FIXTURE_BACKEND not found or empty or not a regular file: $FIXTURE_CONF" >&2
     exit 1
 fi
 case "$DOD_URL" in
@@ -110,15 +110,23 @@ case "$DOD_URL" in
         ;;
 esac
 # The URL is interpolated into the project XML attribute:
-# quotes, angle brackets, ampersands, spaces, and control
-# characters (a newline above all) would break or forge
-# the document.
+# quotes, angle brackets, ampersands, spaces, backslashes,
+# and control characters (a newline above all, but every
+# C0/DEL control) would break or forge the document. The
+# allowlist is the URL character set a repository URL
+# needs; anything outside it refuses, and the control
+# check is explicit so no control spelling slips a
+# character class.
 case "$DOD_URL" in
-    *['"<> &']*|*$'\n'*|*$'\r'*|*$'\t'*)
+    *[!A-Za-z0-9:/?#@!$*+,._~%=-]*)
         echo "DOD_URL must not contain quotes, angle brackets, ampersands, spaces, or control characters: got '$DOD_URL'" >&2
         exit 1
         ;;
 esac
+if LC_ALL=C grep -q '[[:cntrl:]]' < <(printf '%s' "$DOD_URL"); then
+    echo "DOD_URL must not contain quotes, angle brackets, ampersands, spaces, or control characters: got '$DOD_URL'" >&2
+    exit 1
+fi
 FIXTURE_TIER="${FIXTURE_TIER:-smoke}"
 PACKAGES=()
 if ! tier_packages "$FIXTURE_BACKEND" "$FIXTURE_TIER"; then
@@ -136,14 +144,11 @@ POLL_TIMEOUT_SECONDS="${FIXTURE_POLL_TIMEOUT_SECONDS:-900}"
 DOD_RECHECK_TIMEOUT_SECONDS="${FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS:-1200}"
 for timeout_name in FIXTURE_POLL_TIMEOUT_SECONDS \
     FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS; do
-    case "${!timeout_name:-}" in
-        ''|*[!0-9]*|0)
-            if [ -n "${!timeout_name:-}" ]; then
-                echo "$timeout_name must be a positive integer: got '${!timeout_name}'" >&2
-                exit 1
-            fi
-            ;;
-    esac
+    if [ -n "${!timeout_name:-}" ] \
+        && ! canonical_timeout "${!timeout_name}"; then
+        echo "$timeout_name must be a positive integer: got '${!timeout_name}'" >&2
+        exit 1
+    fi
 done
 # Every corpus file the upload loop would send must exist
 # before the project is created: a missing file detected

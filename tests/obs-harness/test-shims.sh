@@ -909,6 +909,47 @@ if python3 "$tmp/arch-drift/check-srcinfo.py" >"$tmp/drift.out" 2>&1; then
 fi
 grep -q "pkgver drift" "$tmp/drift.out" \
     || fail_test "check-srcinfo .SRCINFO drift does not name the field"
+# The whole PKGBUILD is read, as makepkg sources it: an
+# assignment after the first function overrides the header
+# and drifts against a stale .SRCINFO; a depends override
+# inside package() is per-package metadata the .SRCINFO
+# section must carry; the same assignment in build()
+# refuses by name instead of passing unread.
+cp -R "$HARNESS_DIR/corpus/arch/buildcrab-hello" "$tmp/arch-drift/"
+printf 'pkgver=9.9\n' >> "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted pkgver assignment after package()"
+fi
+grep -q "pkgver drift" "$tmp/drift.out" \
+    || fail_test "check-srcinfo after-function drift unnamed"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+sed -i "s/^package() {/package() {\n  depends=('buildcrab-extra-dep')/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted package() depends .SRCINFO omits"
+fi
+grep -q "depends drift" "$tmp/drift.out" \
+    || fail_test "check-srcinfo package() depends drift unnamed"
+printf '\tdepends = buildcrab-extra-dep\n' \
+    >> "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo refused modelled package() depends: $(cat "$tmp/drift.out")"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+printf 'build() {\n  depends=(evil)\n}\n' \
+    >> "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted depends assignment in build()"
+fi
+grep -q "depends assignment inside build" "$tmp/drift.out" \
+    || fail_test "check-srcinfo build() refusal unnamed"
 # Corpus package arguments are names, never paths.
 if python3 "$HARNESS_DIR/corpus/deb/make-dsc.py" --check ../arch \
     >"$tmp/drift.out" 2>&1; then
@@ -995,6 +1036,57 @@ fi
 grep -q "FIXTURE_POLL_TIMEOUT_SECONDS must be a positive integer" \
     "$tmp/prov.out" \
     || fail_test "provision-fixture timeout refusal unnamed"
+# Canonical timeout spellings only: leading-zero, zero,
+# and unbounded digit runs refuse at preflight in the
+# provisioner and the driver, never collapse or wrap a
+# deadline mid-run.
+for timeout_value in 00 08 0 999999999999999999999 86401; do
+    if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=deb \
+        FIXTURE_POLL_TIMEOUT_SECONDS="$timeout_value" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        >"$tmp/prov.out" 2>&1; then
+        fail_test "provision-fixture accepted timeout $timeout_value"
+    fi
+    grep -q "must be a positive integer" "$tmp/prov.out" \
+        || fail_test "provision-fixture timeout $timeout_value refusal unnamed: $(cat "$tmp/prov.out")"
+    if WAIT_TIMEOUT_SECONDS="$timeout_value" \
+        bash "$HARNESS_DIR/run-harness.sh" smoke rpm \
+        >"$tmp/prov.out" 2>&1; then
+        fail_test "run-harness accepted WAIT_TIMEOUT_SECONDS=$timeout_value"
+    fi
+    grep -q "WAIT_TIMEOUT_SECONDS must be a positive integer" \
+        "$tmp/prov.out" \
+        || fail_test "run-harness timeout $timeout_value refusal unnamed: $(cat "$tmp/prov.out")"
+done
+if WAIT_POLL_SECONDS=0 bash "$HARNESS_DIR/run-harness.sh" \
+    smoke rpm >"$tmp/prov.out" 2>&1; then
+    fail_test "run-harness accepted WAIT_POLL_SECONDS=0"
+fi
+grep -q "WAIT_POLL_SECONDS must be a positive integer" "$tmp/prov.out" \
+    || fail_test "run-harness poll refusal unnamed"
+# Every control character refuses in DOD_URL, not only
+# newline/carriage-return/tab; a directory is not a
+# fixture config.
+for ctrl in '\001' '\037' '\177'; do
+    if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=deb \
+        DOD_URL="$(printf 'https://example.invalid/deb%bian' "$ctrl")" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        >"$tmp/prov.out" 2>&1; then
+        fail_test "provision-fixture accepted DOD_URL control $ctrl"
+    fi
+    grep -q "DOD_URL must not contain" "$tmp/prov.out" \
+        || fail_test "provision-fixture DOD_URL control refusal unnamed"
+done
+mkdir -p "$tmp/conf-dir"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb FIXTURE_CONF="$tmp/conf-dir" \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/prov.out" 2>&1; then
+    fail_test "provision-fixture accepted a directory fixture config"
+fi
+grep -q "not a regular file" "$tmp/prov.out" \
+    || fail_test "provision-fixture directory-config refusal unnamed"
 mkdir -p "$tmp/prov-tree/corpus"
 cp "$HARNESS_DIR/provision-fixture.sh" "$HARNESS_DIR/corpus.sh" \
     "$tmp/prov-tree/"

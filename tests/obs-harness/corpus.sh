@@ -148,6 +148,19 @@ corpus_expected_result() {
     esac
 }
 
+# canonical_timeout <value>: a positive integer in
+# canonical spelling, bounded to a day. Leading-zero
+# spellings (00, 08) are octal or arithmetic errors in
+# deadline computation, and an unbounded digit run wraps
+# SECONDS arithmetic; both refuse at preflight instead of
+# collapsing or wrapping the deadline mid-run.
+canonical_timeout() {
+    case "$1" in
+        ''|*[!0-9]*|0*) return 1 ;;
+    esac
+    [ "${#1}" -le 5 ] && [ "$1" -le 86400 ]
+}
+
 # The dependency no repository provides, named identically in
 # every backend's unresolvable recipe so the scheduler-side
 # control asserts the same diagnostic in each format. For

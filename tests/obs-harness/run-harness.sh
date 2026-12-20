@@ -104,18 +104,12 @@ REPO="standard"
 ARCH="${FIXTURE_ARCH:-x86_64}"
 WAIT_TIMEOUT_SECONDS="${WAIT_TIMEOUT_SECONDS:-2700}"
 WAIT_POLL_SECONDS="${WAIT_POLL_SECONDS:-15}"
-case "$WAIT_TIMEOUT_SECONDS" in
-    ''|*[!0-9]*)
-        echo "WAIT_TIMEOUT_SECONDS must be a positive integer: got '$WAIT_TIMEOUT_SECONDS'" >&2
+for timeout_name in WAIT_TIMEOUT_SECONDS WAIT_POLL_SECONDS; do
+    if ! canonical_timeout "${!timeout_name}"; then
+        echo "$timeout_name must be a positive integer: got '${!timeout_name}'" >&2
         exit 1
-        ;;
-esac
-case "$WAIT_POLL_SECONDS" in
-    ''|*[!0-9]*|0)
-        echo "WAIT_POLL_SECONDS must be a positive integer: got '$WAIT_POLL_SECONDS'" >&2
-        exit 1
-        ;;
-esac
+    fi
+done
 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-buildcrab-stage2}"
 COMPOSE="${COMPOSE:-podman compose}"
 ENGINE="${ENGINE:-$(basename "${COMPOSE%% *}")}"
@@ -615,8 +609,12 @@ snapshot_package() {
     local dir="$HARNESS_DIR/dualrun/$arm/$pkg"
     local binaries="" binaries_ok=true log_ok=true name
     rm -rf "$dir" || return 1
-    mkdir -p "$dir/files" "$dir/rpm" "$dir/deb" "$dir/arch" \
-        "$dir/flatpak" || return 1
+    # Only the snapshot directory itself up front: files/
+    # and the format directory are created per listed
+    # binary below, so an unresolvable package carries no
+    # subdirectories and a deb snapshot no empty arch/ --
+    # the comparator diffs a directory no binary needs.
+    mkdir -p "$dir" || return 1
     if ! binaries="$(curl -fsS "${auth[@]}" \
         "$BASE_URL/build/$PROJECT/$REPO/$ARCH/$pkg" 2>/dev/null \
         | obs_xml binaries 2>/dev/null)"; then

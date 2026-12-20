@@ -279,6 +279,30 @@ if unshare -rm true 2>/dev/null; then
         || fail_test "mknod bind symbolic mode mismatch not announced"
 fi
 
+# Buildinfo resolution evidence: only a complete buildinfo
+# document with bdeps and no error element resolves; a
+# truncated prefix containing a bdep must not.
+sed -n '/^buildinfo_resolved() {/,/^}/p' \
+    "$HARNESS_DIR/provision-fixture.sh" > "$tmp/buildinfo-resolved.sh"
+# shellcheck disable=SC1091
+. "$tmp/buildinfo-resolved.sh"
+printf '%s' '<buildinfo><bdep name="gcc"/></buildinfo>' > "$tmp/bi-ok"
+[ "$(buildinfo_resolved "$tmp/bi-ok")" = "1" ] \
+    || fail_test "complete buildinfo did not resolve"
+printf '%s' '<buildinfo><bdep name="gcc"/>' > "$tmp/bi-truncated"
+if buildinfo_resolved "$tmp/bi-truncated" >/dev/null; then
+    fail_test "truncated buildinfo resolved"
+fi
+printf '%s' '<buildinfo><bdep name="gcc"/><error>missing</error></buildinfo>' \
+    > "$tmp/bi-error"
+if buildinfo_resolved "$tmp/bi-error" >/dev/null; then
+    fail_test "buildinfo with error element resolved"
+fi
+printf '%s' '<buildinfo/>' > "$tmp/bi-empty"
+if buildinfo_resolved "$tmp/bi-empty" >/dev/null; then
+    fail_test "buildinfo without bdeps resolved"
+fi
+
 # Driver checks: stub stand-up.sh and curl, run the real
 # run-harness.sh smoke tier. The stub OBS always reports a stale
 # succeeded result; only a rebuild that records a newer
@@ -287,7 +311,9 @@ fi
 # Modes: happy, unchanged, fresh-failed, wrong-spec,
 # pre-rebuild, stale-stock, stale-capture, empty-history,
 # snapshot-fail-{stock,capture}, snapshot-garbage-capture,
-# snapshot-malformed-stock, snapshot-bare-capture, and
+# snapshot-truncated-capture, snapshot-truncated-entry-stock,
+# snapshot-malformed-stock, snapshot-bare-capture,
+# result-truncated-stock, binaries-truncated-stock, and
 # captures-snapshot-fail: a failed snapshot (transport,
 # non-history body, unparsable or bare entry, unreadable
 # captures dir) must fail before that arm's rebuild request,
@@ -325,7 +351,7 @@ case "\$url" in
         echo "\$n" > "$dir/rebuilds"
         case "$mode" in
             stale-stock) ;;
-            stale-capture)
+            stale-capture|snapshot-truncated-capture)
                 if [ "\$n" -eq 1 ]; then
                     echo 200 > "$dir/jobend"
                 fi
@@ -362,6 +388,14 @@ case "\$url" in
                 echo 'error <jobhistlist unavailable'
                 exit 0
                 ;;
+            snapshot-truncated-capture:3)
+                echo '<jobhistlist>'
+                exit 0
+                ;;
+            snapshot-truncated-entry-stock:1)
+                echo "<jobhistlist><jobhist package='buildcrab-hello' endtime='100' code='succeeded'/>"
+                exit 0
+                ;;
             snapshot-bare-capture:3)
                 echo '<jobhistlist><jobhist/></jobhistlist>'
                 exit 0
@@ -384,11 +418,19 @@ case "\$url" in
         echo "<?xml version=\"1.0\" encoding=\"UTF-8\"?><jobhistlist><jobhist package='buildcrab-hello' endtime='\$(cat "$dir/jobend")' code='\$jcode'/></jobhistlist>"
         ;;
     *_result)
-        echo '<resultlist><result><status package="buildcrab-hello" code="succeeded"/></result></resultlist>'
+        if [ "$mode" = "result-truncated-stock" ]; then
+            echo '<resultlist><result><status package="buildcrab-hello" code="succeeded"/>'
+        else
+            echo '<resultlist><result><status package="buildcrab-hello" code="succeeded"/></result></resultlist>'
+        fi
         ;;
     *_log) echo "build log" ;;
     *)
-        echo '<binarylist><binary filename="_buildenv"/><binary filename="_statistics"/><binary filename="x.rpm"/></binarylist>'
+        if [ "$mode" = "binaries-truncated-stock" ]; then
+            echo '<binarylist><binary filename="_buildenv"/><binary filename="_statistics"/><binary filename="x.rpm"/>'
+        else
+            echo '<binarylist><binary filename="_buildenv"/><binary filename="_statistics"/><binary filename="x.rpm"/></binarylist>'
+        fi
         ;;
 esac
 EOF
@@ -416,7 +458,7 @@ EOF
     # no rebuild at all for the stock arm, only the stock
     # rebuild for the capture arm.
     case "$mode" in
-        snapshot-*-stock)
+        snapshot-*-stock|result-*-stock)
             [ "$(cat "$dir/rebuilds")" -eq 0 ] \
                 || fail_test "driver case $mode requested a rebuild after a failed snapshot"
             ;;
@@ -445,6 +487,10 @@ run_driver_case empty-history pass "smoke tier passed"
 run_driver_case snapshot-fail-stock fail "job-history snapshot failed"
 run_driver_case snapshot-fail-capture fail "job-history snapshot failed"
 run_driver_case snapshot-garbage-capture fail "job-history snapshot failed"
+run_driver_case snapshot-truncated-capture fail "job-history snapshot failed"
+run_driver_case snapshot-truncated-entry-stock fail "job-history snapshot failed"
+run_driver_case result-truncated-stock fail "has no build result"
+run_driver_case binaries-truncated-stock fail "binaries"
 run_driver_case snapshot-malformed-stock fail "job-history snapshot failed"
 run_driver_case snapshot-bare-capture fail "job-history snapshot failed"
 run_driver_case captures-snapshot-fail fail "capture snapshot failed"

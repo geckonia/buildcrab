@@ -34,7 +34,7 @@ pub use rpm::RpmBackend;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-use buildcrab_core::backend::BackendError;
+use buildcrab_core::backend::{BackendError, recipe_inside_sources};
 use buildcrab_core::contract::BuildRequest;
 
 /// Recipe path resolved against the source tree.
@@ -47,10 +47,9 @@ pub(crate) fn recipe_path(request: &BuildRequest) -> PathBuf {
 }
 
 pub(crate) fn read_recipe(request: &BuildRequest) -> Result<String, BackendError> {
-    let path = recipe_path(request);
-    std::fs::read_to_string(&path).map_err(|error| {
-        BackendError::InvalidRecipe(format!("cannot read recipe {}: {error}", path.display()))
-    })
+    let path = recipe_inside_sources(request)?;
+    std::fs::read_to_string(&path)
+        .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))
 }
 
 /// Arch/distro tokens reach argv and config; keep them plain:
@@ -69,10 +68,85 @@ pub(crate) fn validate_token(what: &str, value: &str) -> Result<(), BackendError
     if valid {
         Ok(())
     } else {
+        Err(BackendError::Unsupported(format!("invalid {what}")))
+    }
+}
+
+/// Validate a URL a recipe declares for host-side
+/// materialization: the core contract validation (absolute,
+/// host present, no credentials, percent triplets) plus the
+/// backend's scheme list. The value is never named in the
+/// error: a refused URL may carry credentials. Only the
+/// construct and, for a scheme refusal, the parsed scheme
+/// (a plain token) are named.
+pub(crate) fn validate_declared_source_url(
+    what: &str,
+    value: &str,
+    schemes: &[&str],
+) -> Result<(), BackendError> {
+    // Backslash and an empty authority are forms URL parsing
+    // silently rewrites onto a different URL than declared.
+    let authority = value
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default());
+    if value.contains('\\') || authority.is_none_or(str::is_empty) {
+        return Err(BackendError::Unsupported(format!(
+            "{what} URL is not a valid declared URL"
+        )));
+    }
+    buildcrab_core::contract::validate_declared_url(value).map_err(|_| {
+        BackendError::Unsupported(format!("{what} URL is not a valid declared URL"))
+    })?;
+    let scheme = url::Url::parse(value)
+        .map(|parsed| parsed.scheme().to_owned())
+        .unwrap_or_default();
+    if schemes.contains(&scheme.as_str()) {
+        Ok(())
+    } else {
         Err(BackendError::Unsupported(format!(
-            "invalid {what}: {value:?}"
+            "{what} URL scheme {scheme:?} is not supported"
         )))
     }
+}
+
+/// Refuse distro settings the backend does not apply, naming
+/// the key. A setting the plan cannot honour is never dropped
+/// unverified, whether or not the engine already checked it.
+pub(crate) fn validate_distro_settings(
+    request: &BuildRequest,
+    applied: &[&str],
+) -> Result<(), BackendError> {
+    for key in request.distro().settings().keys() {
+        if !applied.contains(&key.as_str()) {
+            return Err(BackendError::Unsupported(format!(
+                "distro setting {key:?} is not supported by this backend"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse contradictory dependency flag combinations: a
+/// `noinstall` dependency is staged only, so a `preinstall`
+/// or `runscripts` flag on it would be silently dropped.
+pub(crate) fn validate_dependency_flag_combinations(
+    request: &BuildRequest,
+) -> Result<(), BackendError> {
+    for dependency in request.dependencies().iter() {
+        if dependency.is_noinstall() && dependency.is_preinstall() {
+            return Err(BackendError::Unsupported(format!(
+                "dependency {:?} sets both noinstall and preinstall, which cannot both be honoured",
+                dependency.name()
+            )));
+        }
+        if dependency.is_noinstall() && dependency.is_runscripts() {
+            return Err(BackendError::Unsupported(format!(
+                "dependency {:?} sets both noinstall and runscripts, which cannot both be honoured",
+                dependency.name()
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_request(request: &BuildRequest) -> Result<(), BackendError> {
@@ -80,10 +154,9 @@ pub(crate) fn validate_request(request: &BuildRequest) -> Result<(), BackendErro
     // `any`/`all`/`noarch` are package architecture classes,
     // not a target a root can be prepared for.
     if matches!(request.arch(), "any" | "all" | "noarch") {
-        return Err(BackendError::Unsupported(format!(
-            "target architecture {:?} is not a concrete architecture",
-            request.arch()
-        )));
+        return Err(BackendError::Unsupported(
+            "target architecture is not a concrete architecture".into(),
+        ));
     }
     validate_token("target distro", request.distro().id())?;
     if let Some(release) = request.distro().release() {
@@ -103,9 +176,7 @@ pub(crate) fn check_unique(
     if seen.insert(name.to_owned()) {
         Ok(())
     } else {
-        Err(BackendError::InvalidRecipe(format!(
-            "{what}: duplicate {name:?}"
-        )))
+        Err(BackendError::InvalidRecipe(format!("{what}: duplicate")))
     }
 }
 
@@ -123,7 +194,7 @@ pub(crate) fn validate_bare_filename(what: &str, name: &str) -> Result<(), Backe
         || matches!(name, "." | "..")
     {
         Err(BackendError::InvalidRecipe(format!(
-            "{what} is not a bare filename: {name:?}"
+            "{what} is not a bare filename"
         )))
     } else {
         Ok(())
@@ -157,8 +228,7 @@ pub(crate) fn validate_recipe_name(
         Ok(())
     } else {
         Err(BackendError::InvalidRecipe(format!(
-            "recipe {:?} is not named {expected:?}",
-            request.recipe()
+            "recipe is not named {expected:?}"
         )))
     }
 }
@@ -168,22 +238,37 @@ pub(crate) fn validate_recipe_name(
 /// directory, so build steps work there.
 pub(crate) fn staged_recipe_dir(request: &BuildRequest) -> PathBuf {
     let sources = request.root_layout().sources();
-    match request.recipe().parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => sources.join(parent),
+    // An absolute recipe inside an absolute source tree stages by
+    // its source-tree-relative directory; one that cannot be
+    // reduced lexically keeps its absolute parent, which the
+    // root-relative path validation then refuses.
+    let recipe = request.recipe();
+    let relative = if recipe.is_absolute() {
+        recipe.strip_prefix(request.sources()).unwrap_or(recipe)
+    } else {
+        recipe
+    };
+    match relative.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            let mut dir = sources.to_owned();
+            for component in parent.components() {
+                match component {
+                    Component::Normal(part) => dir.push(part),
+                    Component::CurDir => {}
+                    _ => return sources.join(parent),
+                }
+            }
+            dir
+        }
         _ => sources.to_owned(),
     }
 }
 
 /// Posix workdir for a root-relative directory.
 pub(crate) fn workdir(directory: &Path) -> Result<buildcrab_core::runner::PosixPath, BackendError> {
-    if directory.to_str().is_none() {
-        return Err(BackendError::Unsupported(format!(
-            "staged directory {directory:?} is not UTF-8"
-        )));
-    }
     buildcrab_core::runner::PosixPath::new(format!(
         "/{}",
-        buildcrab_core::backend::posix_path(directory)
+        buildcrab_core::backend::posix_path(directory)?
     ))
     .map_err(|error| BackendError::Unsupported(error.to_string()))
 }
@@ -258,6 +343,13 @@ mod tests {
     }
 
     #[test]
+    fn token_validation_never_echoes_the_value() {
+        let error = validate_token("target architecture", "S3cr3tvalue").unwrap_err();
+        assert!(!error.to_string().contains("S3cr3tvalue"), "{error}");
+        assert!(error.to_string().contains("target architecture"), "{error}");
+    }
+
+    #[test]
     fn bare_filenames_reject_paths_and_option_like_names() {
         for name in ["fix.patch", ".SRCINFO", "hello_1.0-1_amd64.deb"] {
             assert!(validate_bare_filename("name", name).is_ok(), "{name}");
@@ -268,6 +360,53 @@ mod tests {
         ] {
             assert!(validate_bare_filename("name", name).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn declared_source_url_validation_never_echoes_credentials() {
+        assert!(
+            validate_declared_source_url("source", "https://example.org/a.tar.gz", &["https"])
+                .is_ok()
+        );
+        for url in [
+            "https://user:secret@example.org/a.tar.gz",
+            "https://@example.org/a.tar.gz",
+            "https:///a.tar.gz",
+            "https://example.org\\a.tar.gz",
+            "https://example.org/%{name}.tar.gz",
+        ] {
+            let error = validate_declared_source_url("source", url, &["https"]).unwrap_err();
+            let message = error.to_string();
+            assert!(!message.contains("secret"), "{message}");
+            assert!(!message.contains("user"), "{message}");
+            assert!(message.contains("source"), "{message}");
+        }
+        let error =
+            validate_declared_source_url("source", "ftp://example.org/a.tar.gz", &["https"])
+                .unwrap_err();
+        assert!(error.to_string().contains("ftp"), "{error}");
+    }
+
+    #[test]
+    fn distro_settings_and_flag_combinations_fail_closed() {
+        use buildcrab_core::contract::{DependencyRef, DistroConfig};
+        let request = request("amd64", "trixie").with_distro(
+            DistroConfig::new("trixie")
+                .unwrap()
+                .with_setting("prefer", vec!["gcc".into()])
+                .unwrap(),
+        );
+        let error = validate_distro_settings(&request, &[]).unwrap_err();
+        assert!(error.to_string().contains("prefer"), "{error}");
+        assert!(validate_distro_settings(&request, &["prefer"]).is_ok());
+
+        let dependency = DependencyRef::new("gcc")
+            .unwrap()
+            .with_noinstall(true)
+            .with_runscripts(true);
+        let request = request.with_dependencies([dependency].into_iter().collect());
+        let error = validate_dependency_flag_combinations(&request).unwrap_err();
+        assert!(error.to_string().contains("runscripts"), "{error}");
     }
 
     #[test]

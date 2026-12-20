@@ -22,18 +22,18 @@ impl ManifestFormat {
     /// Format for a manifest path: `.yaml`/`.yml` or `.json`.
     /// Any other extension is unsupported.
     pub fn from_path(path: &Path) -> Result<Self, BackendError> {
+        // A missing or non-UTF-8 extension is unsupported, like
+        // any other extension; it is never defaulted to a format.
         let extension = path
             .extension()
             .and_then(|ext| ext.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        match extension.as_str() {
-            "yaml" | "yml" => Ok(Self::Yaml),
-            "json" => Ok(Self::Json),
-            _ => Err(BackendError::Unsupported(format!(
-                "flatpak manifest {}: extension must be .yaml, .yml, or .json",
-                path.display()
-            ))),
+            .map(str::to_ascii_lowercase);
+        match extension.as_deref() {
+            Some("yaml" | "yml") => Ok(Self::Yaml),
+            Some("json") => Ok(Self::Json),
+            _ => Err(BackendError::Unsupported(
+                "flatpak manifest: extension must be .yaml, .yml, or .json".into(),
+            )),
         }
     }
 }
@@ -122,13 +122,32 @@ impl Source {
 /// in JSON manifests as well as YAML ones.
 pub fn parse_manifest(format: ManifestFormat, content: &str) -> Result<Manifest, BackendError> {
     let (build_version, body) = extract_build_version(content)?;
+    // Parser error text is never carried: serde errors embed
+    // the offending value verbatim (an invalid type names the
+    // string it saw), and a manifest value can carry
+    // credentials. Format and position name the construct.
     let raw: RawManifest = match format {
-        ManifestFormat::Yaml => yaml_serde::from_str(&body)
-            .map_err(|err| BackendError::InvalidRecipe(format!("flatpak manifest: {err}")))?,
-        ManifestFormat::Json => serde_json::from_str(&body)
-            .map_err(|err| BackendError::InvalidRecipe(format!("flatpak manifest: {err}")))?,
+        ManifestFormat::Yaml => yaml_serde::from_str(&body).map_err(|err| {
+            let location = err
+                .location()
+                .map(|location| (location.line(), location.column()));
+            manifest_parse_error("YAML", location)
+        })?,
+        ManifestFormat::Json => serde_json::from_str(&body).map_err(|err| {
+            let location = (err.line() > 0).then(|| (err.line(), err.column()));
+            manifest_parse_error("JSON", location)
+        })?,
     };
     raw.into_manifest(build_version)
+}
+
+fn manifest_parse_error(format: &str, location: Option<(usize, usize)>) -> BackendError {
+    match location {
+        Some((line, column)) => BackendError::InvalidRecipe(format!(
+            "flatpak manifest: invalid {format} at line {line}, column {column}"
+        )),
+        None => BackendError::InvalidRecipe(format!("flatpak manifest: invalid {format}")),
+    }
 }
 
 /// Read the `#!BuildVersion:` comment from the leading comment
@@ -164,9 +183,9 @@ fn extract_build_version(content: &str) -> Result<(String, String), BackendError
                 || value.ends_with('.')
                 || value.contains("..")
             {
-                return Err(BackendError::InvalidRecipe(format!(
-                    "flatpak manifest: invalid BuildVersion {value:?}"
-                )));
+                return Err(BackendError::InvalidRecipe(
+                    "flatpak manifest: invalid BuildVersion".into(),
+                ));
             }
             if version.is_some() {
                 return Err(BackendError::InvalidRecipe(
@@ -174,6 +193,10 @@ fn extract_build_version(content: &str) -> Result<(String, String), BackendError
                 ));
             }
             version = Some(value.to_owned());
+            // A blank line stands in for the removed comment so
+            // parser error line numbers still name manifest
+            // lines.
+            body.push('\n');
         } else {
             body.push_str(segment);
             if !segment.ends_with('\n') {
@@ -275,9 +298,9 @@ impl RawManifest {
 
         let app_id = match (self.app_id, self.id) {
             (Some(app_id), Some(id)) if app_id != id => {
-                return Err(BackendError::InvalidRecipe(format!(
-                    "flatpak manifest: app-id {app_id:?} and id {id:?} differ"
-                )));
+                return Err(BackendError::InvalidRecipe(
+                    "flatpak manifest: app-id and id differ".into(),
+                ));
             }
             (Some(app_id), _) | (None, Some(app_id)) => app_id,
             (None, None) => {
@@ -301,7 +324,12 @@ impl RawManifest {
                         .into(),
                 ));
             }
-            _ => {
+            Some(_) => {
+                return Err(BackendError::InvalidRecipe(
+                    "flatpak manifest: invalid runtime-version".into(),
+                ));
+            }
+            None => {
                 return Err(BackendError::InvalidRecipe(
                     "flatpak manifest: missing runtime-version".into(),
                 ));
@@ -377,7 +405,7 @@ pub(crate) fn validate_id(key: &str, value: &str) -> Result<(), BackendError> {
         Ok(())
     } else {
         Err(BackendError::InvalidRecipe(format!(
-            "flatpak manifest: invalid {key} {value:?}"
+            "flatpak manifest: invalid {key}"
         )))
     }
 }
@@ -398,7 +426,7 @@ pub(crate) fn validate_branch(key: &str, branch: &str) -> Result<(), BackendErro
         Ok(())
     } else {
         Err(BackendError::InvalidRecipe(format!(
-            "flatpak manifest: invalid {key} {branch:?}"
+            "flatpak manifest: invalid {key}"
         )))
     }
 }
@@ -434,13 +462,18 @@ fn validate_relative(what: &str, path: &Path, directory: bool) -> Result<(), Bac
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => valid = false,
         }
     }
-    if let Some(text) = path.to_str() {
-        let bytes = text.as_bytes();
-        let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-        valid &= !text.contains('\\')
-            && !text.contains('\0')
-            && !drive
-            && (directory || (!text.ends_with('/') && !text.ends_with("/.")));
+    match path.to_str() {
+        Some(text) => {
+            let bytes = text.as_bytes();
+            let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+            valid &= !text.contains('\\')
+                && !text.contains('\0')
+                && !drive
+                && (directory || (!text.ends_with('/') && !text.ends_with("/.")));
+        }
+        // A non-UTF-8 path cannot be checked for the spellings
+        // above; it fails closed instead of skipping them.
+        None => valid = false,
     }
     let named = if directory {
         has_normal || has_cur_dir
@@ -451,7 +484,7 @@ fn validate_relative(what: &str, path: &Path, directory: bool) -> Result<(), Bac
         Ok(())
     } else {
         Err(BackendError::InvalidRecipe(format!(
-            "flatpak manifest: {what} {path:?} must be a nonempty \
+            "flatpak manifest: {what} must be a nonempty \
              source-tree-relative path"
         )))
     }
@@ -497,8 +530,9 @@ impl<'de> Deserialize<'de> for VersionScalar {
                     .map_err(|_| serde::de::Error::custom("runtime-version out of range"))
             }
 
-            fn visit_f64<E>(self, value: f64) -> Result<VersionScalar, E> {
-                let _ = value;
+            fn visit_f64<E>(self, _value: f64) -> Result<VersionScalar, E> {
+                // Kept distinct from a string/integer so the
+                // caller refuses it; the value is not carried.
                 Ok(VersionScalar::Float)
             }
         }
@@ -516,9 +550,9 @@ enum RawModuleEntry {
 impl RawModuleEntry {
     fn into_module(self) -> Result<Module, BackendError> {
         match self {
-            RawModuleEntry::External(path) => Err(BackendError::Unsupported(format!(
-                "flatpak manifest: external module file {path:?} is not supported"
-            ))),
+            RawModuleEntry::External(_path) => Err(BackendError::Unsupported(
+                "flatpak manifest: external module file is not supported".into(),
+            )),
             RawModuleEntry::Inline(module) => module.into_module(),
         }
     }
@@ -560,19 +594,19 @@ impl RawModule {
         let mut sources = Vec::with_capacity(self.sources.len());
         for entry in self.sources {
             let source = match entry {
-                RawSourceEntry::External(path) => {
-                    return Err(BackendError::Unsupported(format!(
-                        "flatpak manifest: external source file {path:?} is not supported"
-                    )));
+                RawSourceEntry::External(_path) => {
+                    return Err(BackendError::Unsupported(
+                        "flatpak manifest: external source file is not supported".into(),
+                    ));
                 }
                 RawSourceEntry::Inline(source) => source,
             };
             let kind = match source.kind {
                 Some(kind) if !kind.trim().is_empty() => kind,
                 _ => {
-                    return Err(BackendError::InvalidRecipe(format!(
-                        "flatpak manifest: module {name:?} has a source without a type"
-                    )));
+                    return Err(BackendError::InvalidRecipe(
+                        "flatpak manifest: module has a source without a type".into(),
+                    ));
                 }
             };
             sources.push(Source {
@@ -855,6 +889,63 @@ modules:
             ManifestFormat::from_path(Path::new("flatpak.toml")),
             Err(BackendError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn parse_errors_never_echo_manifest_values() {
+        // A serde type error names the string it saw; only the
+        // format and position may be carried.
+        let err = yaml(
+            "app-id: org.example.App\nruntime: org.example.Platform\n\
+             runtime-version: '1'\nsdk: org.example.Sdk\n\
+             build-runtime: s3cr3tvalue\n",
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(!message.contains("s3cr3tvalue"), "{message}");
+        assert!(message.contains("invalid YAML at line 5"), "{message}");
+        let err = parse_manifest(ManifestFormat::Json, "{\"build-runtime\": \"s3cr3tvalue\"}")
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(!message.contains("s3cr3tvalue"), "{message}");
+        assert!(message.contains("invalid JSON at line 1"), "{message}");
+        let err = yaml("app-id: [s3cr3tvalue\n").unwrap_err();
+        assert!(!err.to_string().contains("s3cr3tvalue"), "{err}");
+        // The removed BuildVersion comment still counts as a
+        // line, so positions name manifest lines.
+        let err = yaml("#!BuildVersion: 1.0\napp-id: [unclosed\n").unwrap_err();
+        assert!(err.to_string().contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn manifest_errors_never_echo_values() {
+        for content in [
+            "app-id: https://user:s3cr3tvalue@example.org\n\
+             runtime: org.example.Platform\nruntime-version: '1'\nsdk: org.example.Sdk\n",
+            "app-id: org.example.App\nid: org.s3cr3tvalue.App\n\
+             runtime: org.example.Platform\nruntime-version: '1'\nsdk: org.example.Sdk\n",
+            "app-id: org.example.App\nruntime: org.example.Platform\n\
+             runtime-version: '1'\nsdk: org.example.Sdk\nbranch: s3cr3tvalue/test\n",
+            "app-id: org.example.App\nruntime: org.example.Platform\n\
+             runtime-version: '1'\nsdk: org.example.Sdk\nmodules: [s3cr3tvalue.json]\n",
+            "#!BuildVersion: s3cr3tvalue\napp-id: org.example.App\n",
+        ] {
+            let err = yaml(content).unwrap_err();
+            assert!(!err.to_string().contains("s3cr3tvalue"), "{err}");
+        }
+        let err = ManifestFormat::from_path(Path::new("s3cr3tvalue.toml")).unwrap_err();
+        assert!(!err.to_string().contains("s3cr3tvalue"), "{err}");
+        let err = validate_source_path("source path", Path::new("../s3cr3tvalue")).unwrap_err();
+        assert!(!err.to_string().contains("s3cr3tvalue"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_source_path_fails_closed() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(OsStr::from_bytes(b"dir/\xff.tar"));
+        assert!(validate_source_path("source path", path).is_err());
     }
 
     #[test]

@@ -17,16 +17,16 @@ fn validate_macro_name(name: &str) -> Result<(), BackendError> {
     if valid {
         Ok(())
     } else {
-        Err(BackendError::InvalidRecipe(format!(
-            "invalid macro name: {name:?}"
-        )))
+        Err(BackendError::InvalidRecipe("invalid macro name".into()))
     }
 }
 
 fn validate_single_line(what: &str, value: &str) -> Result<(), BackendError> {
     if value.chars().any(|c| c.is_control()) {
+        // The value is never echoed: a macro value can carry
+        // credentials.
         Err(BackendError::InvalidRecipe(format!(
-            "{what} must be a single line: {value:?}"
+            "{what} must be a single line"
         )))
     } else {
         Ok(())
@@ -114,7 +114,9 @@ fn classify_verbatim(line: &str) -> VerbatimKind {
         None => (rest, ""),
     };
     let define = |name_opts: &str, value: &str, eager: bool| {
-        let name = name_opts.split('(').next().unwrap_or_default();
+        let name = name_opts
+            .split_once('(')
+            .map_or(name_opts, |(name, _opts)| name);
         // A parametric name carries a closed option list;
         // `rpmbuild` rejects an unterminated one.
         if validate_macro_name(name).is_err()
@@ -136,6 +138,9 @@ fn classify_verbatim(line: &str) -> VerbatimKind {
         }
     };
     match head {
+        // `%dnl` comments out the rest of the line in a macro
+        // file; it is not a definition of a macro named `dnl`.
+        "dnl" => VerbatimKind::Comment,
         "define" | "global" => {
             let (name_opts, value) = match tail.split_once(|c: char| c.is_whitespace()) {
                 Some((name_opts, value)) => (name_opts, value.trim()),
@@ -221,7 +226,11 @@ impl MacroSet {
     }
 
     /// Effective value of a macro: the last entry defining it,
-    /// unless a later `%undefine` removed it.
+    /// unless a later `%undefine` removed it. Verbatim
+    /// directives (`%include`, conditionals) are not evaluated
+    /// here: they stay in the rendered macro file for `rpmbuild`
+    /// and are refused by [`MacroSet::define_args`], so a value
+    /// only they define is not reported.
     pub fn get(&self, name: &str) -> Option<&str> {
         let mut value = None;
         for entry in &self.entries {
@@ -308,18 +317,20 @@ impl MacroSet {
                 } if !line.contains('(') => {
                     let mut define = MacroDefine::new(name, value).map_err(|_| {
                         BackendError::InvalidRecipe(format!(
-                            "rpmmacros line {line_number}: invalid macro definition: {trimmed:?}"
+                            "rpmmacros line {line_number}: invalid macro definition"
                         ))
                     })?;
                     define.eager = eager;
                     set.entries.push(MacroEntry::Define(define));
                 }
-                VerbatimKind::Define { .. } | VerbatimKind::Undefine(_) => {
+                VerbatimKind::Define { .. } | VerbatimKind::Undefine(_) | VerbatimKind::Comment => {
                     set.verbatim_line(line)?;
                 }
-                _ => {
+                VerbatimKind::Other => {
+                    // Line number only: the line itself can carry
+                    // a credential-bearing macro value.
                     return Err(BackendError::InvalidRecipe(format!(
-                        "rpmmacros line {line_number}: not a macro definition: {trimmed:?}"
+                        "rpmmacros line {line_number}: not a macro definition"
                     )));
                 }
             }
@@ -394,9 +405,9 @@ impl MacroSet {
                     ),
                     VerbatimKind::Undefine(name) => put(name, Pending::Undefine),
                     VerbatimKind::Other => {
-                        return Err(BackendError::Unsupported(format!(
-                            "verbatim macro line cannot be passed to rpmbuild as --define: {line:?}"
-                        )));
+                        return Err(BackendError::Unsupported(
+                            "verbatim macro line cannot be passed to rpmbuild as --define".into(),
+                        ));
                     }
                 },
             }
@@ -425,7 +436,11 @@ impl MacroSet {
 /// Body of a verbatim definition line, as a slice of the line.
 fn verbatim_value(line: &str) -> &str {
     let trimmed = line.trim();
-    let rest = trimmed.strip_prefix('%').unwrap_or(trimmed);
+    // Only called for a definition line, which starts with `%`;
+    // anything else has no definition body.
+    let Some(rest) = trimmed.strip_prefix('%') else {
+        return "";
+    };
     let (head, tail) = match rest.split_once(|c: char| c.is_whitespace()) {
         Some((head, tail)) => (head, tail.trim()),
         None => (rest, ""),
@@ -555,14 +570,11 @@ impl Verbosity {
 fn validate_path(what: &str, path: &Path) -> Result<(), BackendError> {
     let Some(text) = path.to_str() else {
         return Err(BackendError::InvalidRecipe(format!(
-            "{what} is not valid UTF-8: {}",
-            path.display()
+            "{what} is not valid UTF-8"
         )));
     };
     if text.is_empty() || text.starts_with('-') || text.chars().any(|c| c.is_control()) {
-        return Err(BackendError::InvalidRecipe(format!(
-            "invalid {what}: {text:?}"
-        )));
+        return Err(BackendError::InvalidRecipe(format!("invalid {what}")));
     }
     Ok(())
 }
@@ -752,7 +764,13 @@ impl RpmConfig {
             ));
         }
         let mut macros = self.macros.clone();
-        macros.define("_topdir", self.topdir.to_string_lossy().into_owned())?;
+        // `validate_path` already holds the topdir to UTF-8;
+        // fail closed rather than lossy-rewriting it here.
+        let topdir = self
+            .topdir
+            .to_str()
+            .ok_or_else(|| BackendError::InvalidRecipe("topdir is not valid UTF-8".into()))?;
+        macros.define("_topdir", topdir)?;
         Ok(macros)
     }
 }
@@ -787,6 +805,37 @@ mod tests {
         assert_eq!(MacroSet::parse_rpmmacros(&rendered).unwrap(), set);
         assert!(MacroSet::parse_rpmmacros("not a macro\n").is_err());
         assert!(MacroSet::parse_rpmmacros("%define good(x v\n").is_err());
+    }
+
+    #[test]
+    fn macro_errors_never_echo_values() {
+        for error in [
+            MacroDefine::new("good", "s3cr3tvalue\nsecond").unwrap_err(),
+            MacroDefine::new("s3cr3tvalue!", "x").unwrap_err(),
+            MacroSet::parse_rpmmacros("s3cr3tvalue line\n").unwrap_err(),
+            MacroSet::parse_rpmmacros("%define good(x s3cr3tvalue\n").unwrap_err(),
+            RpmConfig::new("-s3cr3tvalue").unwrap_err(),
+        ] {
+            assert!(!error.to_string().contains("s3cr3tvalue"), "{error}");
+        }
+        let error = MacroSet::parse_rpmmacros("s3cr3tvalue line\n").unwrap_err();
+        assert!(error.to_string().contains("line 1"), "{error}");
+        let mut set = MacroSet::new();
+        set.verbatim_line("%ifarch s3cr3tvalue").unwrap();
+        let error = set.define_args().unwrap_err();
+        assert!(!error.to_string().contains("s3cr3tvalue"), "{error}");
+    }
+
+    #[test]
+    fn dnl_is_a_comment_not_a_define() {
+        let set =
+            MacroSet::parse_rpmmacros("%dnl %define flavor secret\n%flavor plain\n%dnl trailing\n")
+                .unwrap();
+        assert_eq!(set.get("flavor"), Some("plain"));
+        assert_eq!(set.get("dnl"), None);
+        assert_eq!(set.define_args().unwrap(), ["--define", "flavor plain"]);
+        let rendered = set.render_rpmmacros();
+        assert_eq!(MacroSet::parse_rpmmacros(&rendered).unwrap(), set);
     }
 
     #[test]

@@ -20,37 +20,35 @@ pub fn is_spec_recipe(file_name: &str) -> bool {
 }
 
 /// Validate a recipe path for this backend. The whole path is
-/// one argv token, so a leading `-` anywhere in its first
-/// component would reach `rpmbuild` as an option; `./-demo.spec`
-/// and absolute paths are safe.
+/// one argv token, so a leading `-` in its first component would
+/// reach `rpmbuild` as an option. The contract refuses
+/// current-directory components, so a leading-dash file name has
+/// no safe relative spelling and is refused.
 pub fn validate_recipe_path(recipe: &Path) -> Result<(), BackendError> {
     let Some(recipe_str) = recipe.to_str() else {
-        return Err(BackendError::InvalidRecipe(format!(
-            "recipe path is not valid UTF-8: {}",
-            recipe.display()
-        )));
+        return Err(BackendError::InvalidRecipe(
+            "recipe path is not valid UTF-8".into(),
+        ));
     };
     if recipe_str.chars().any(|c| c.is_control()) {
-        return Err(BackendError::InvalidRecipe(format!(
-            "recipe path contains control characters: {recipe_str:?}"
-        )));
+        return Err(BackendError::InvalidRecipe(
+            "recipe path contains control characters".into(),
+        ));
     }
     if recipe_str.starts_with('-') {
-        return Err(BackendError::InvalidRecipe(format!(
-            "recipe path must not start with '-': {recipe_str:?}"
-        )));
+        return Err(BackendError::InvalidRecipe(
+            "recipe path must not start with '-'".into(),
+        ));
     }
     let Some(file_name) = recipe.file_name().and_then(|name| name.to_str()) else {
-        return Err(BackendError::InvalidRecipe(format!(
-            "recipe path has no UTF-8 file name: {}",
-            recipe.display()
-        )));
+        return Err(BackendError::InvalidRecipe(
+            "recipe path has no UTF-8 file name".into(),
+        ));
     };
     if !is_spec_recipe(file_name) {
-        return Err(BackendError::InvalidRecipe(format!(
-            "recipe is not a .spec file: {}",
-            recipe.display()
-        )));
+        return Err(BackendError::InvalidRecipe(
+            "recipe is not a .spec file".into(),
+        ));
     }
     Ok(())
 }
@@ -62,9 +60,7 @@ pub(crate) fn validate_token(what: &str, value: &str) -> Result<(), BackendError
     if valid {
         Ok(())
     } else {
-        Err(BackendError::Unsupported(format!(
-            "invalid {what}: {value:?}"
-        )))
+        Err(BackendError::Unsupported(format!("invalid {what}")))
     }
 }
 
@@ -96,10 +92,9 @@ pub fn rpmbuild_command_for_stage(
     validate_token("target architecture", request.arch())?;
     validate_token("target distro", request.distro().id())?;
     let Some(recipe) = request.recipe().to_str() else {
-        return Err(BackendError::InvalidRecipe(format!(
-            "recipe path is not valid UTF-8: {}",
-            request.recipe().display()
-        )));
+        return Err(BackendError::InvalidRecipe(
+            "recipe path is not valid UTF-8".into(),
+        ));
     };
 
     let mut macros = config.effective_macros()?;
@@ -142,7 +137,7 @@ pub fn rpmbuild_command_for_stage(
     if let Some(flag) = config.verbosity().flag() {
         args.push(flag.to_owned());
     }
-    args.push(buildcrab_core::backend::posix_path(Path::new(recipe)));
+    args.push(buildcrab_core::backend::posix_path(Path::new(recipe))?);
     BuildCommand::new("rpmbuild", args)
 }
 
@@ -254,9 +249,16 @@ mod tests {
         assert!(!is_spec_recipe("demo.spec.in"));
         assert!(!is_spec_recipe("dir/demo.spec"));
         assert!(!is_spec_recipe("dir\\demo.spec"));
-        // A leading-dash file name behind ./ is a safe argv token.
-        let request = request().with_recipe("./-demo.spec").unwrap();
-        assert!(rpmbuild_command(&RpmConfig::default(), &request).is_ok());
+        // A leading-dash file name has no safe spelling: the
+        // contract refuses the `./` form, and the bare form would
+        // reach rpmbuild as an option.
+        assert!(request().with_recipe("./-demo.spec").is_err());
+        let request = request().with_recipe("-demo.spec").unwrap();
+        assert!(rpmbuild_command(&RpmConfig::default(), &request).is_err());
+        // The argv recipe is the staged in-root path; an absolute
+        // host path is refused rather than rendered into the root.
+        let absolute = request.clone().with_recipe("/elsewhere/demo.spec").unwrap();
+        assert!(rpmbuild_command(&RpmConfig::default(), &absolute).is_err());
     }
 
     #[test]

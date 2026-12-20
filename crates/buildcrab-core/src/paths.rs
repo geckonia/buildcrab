@@ -17,7 +17,7 @@ const MAX_SYMLINK_DEPTH: usize = 40;
 /// with symlinks in the existing prefix resolved and `..` applied
 /// to the physical parent. A nonexistent tail is appended to the
 /// resolved existing ancestor.
-pub(crate) fn physical_path(path: &Path) -> io::Result<PathBuf> {
+pub fn physical_path(path: &Path) -> io::Result<PathBuf> {
     physical_path_at_depth(path, 0)
 }
 

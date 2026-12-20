@@ -15,3 +15,4 @@ pub(crate) mod paths;
 pub mod runner;
 
 pub use contract::Stage;
+pub use paths::physical_path;

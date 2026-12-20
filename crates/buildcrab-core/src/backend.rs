@@ -583,22 +583,37 @@ pub fn posix_path(path: &Path) -> Result<String, BackendError> {
 /// directory all escape. The engine runs this before planning;
 /// backends call it before reading the recipe in `declare`.
 pub fn recipe_inside_sources(request: &BuildRequest) -> Result<PathBuf, BackendError> {
+    inside_sources(request, request.recipe(), "recipe")
+}
+
+/// Resolve a path naming a file in the source tree (relative to
+/// the tree, or absolute) to the physical file it names and
+/// refuse one that escapes the tree, symlinked components and
+/// `..` through them included. Metadata files a backend reads
+/// beside the recipe (`.SRCINFO`, control, manifest) go through
+/// the same containment as the recipe itself: a symlinked
+/// metadata file pointing outside the tree is never read.
+pub fn inside_sources(
+    request: &BuildRequest,
+    path: &Path,
+    what: &str,
+) -> Result<PathBuf, BackendError> {
     let sources = crate::paths::physical_path(request.sources()).map_err(|error| {
         BackendError::Unsupported(format!("cannot resolve source tree: {error}"))
     })?;
-    let joined = if request.recipe().is_absolute() {
-        request.recipe().to_owned()
+    let joined = if path.is_absolute() {
+        path.to_owned()
     } else {
-        request.sources().join(request.recipe())
+        request.sources().join(path)
     };
-    let recipe = crate::paths::physical_path(&joined)
-        .map_err(|error| BackendError::Unsupported(format!("cannot resolve recipe: {error}")))?;
-    if !crate::paths::is_within(&recipe, &sources) {
-        return Err(BackendError::Unsupported(
-            "recipe resolves outside the source tree".into(),
-        ));
+    let resolved = crate::paths::physical_path(&joined)
+        .map_err(|error| BackendError::Unsupported(format!("cannot resolve {what}: {error}")))?;
+    if !crate::paths::is_within(&resolved, &sources) {
+        return Err(BackendError::Unsupported(format!(
+            "{what} resolves outside the source tree"
+        )));
     }
-    Ok(recipe)
+    Ok(resolved)
 }
 
 pub fn dependency_staging_path(index: usize, dependency: &DependencyRef) -> PathBuf {
@@ -677,13 +692,37 @@ pub fn validate_request_fields(
         }
     }
     // Extra packages are dependency names the caller placed files
-    // for; one outside the resolved set cannot be installed.
+    // for; one outside the resolved set cannot be installed, and
+    // one whose dependency is staged-only (`noinstall`) or
+    // VM-image-only (`vminstall`) would never be installed into
+    // the root either: refuse the combination naming both flags
+    // instead of silently dropping the extra-packs request.
+    let mut seen_extra = std::collections::BTreeSet::new();
     for extra in request.extra_packages() {
-        if !request
-            .dependencies()
-            .iter()
-            .any(|dependency| dependency.name() == extra)
-        {
+        if !seen_extra.insert(extra.as_str()) {
+            return Err(BackendError::Unsupported(format!(
+                "extra package {extra:?} is named more than once"
+            )));
+        }
+        let mut found = false;
+        for dependency in request.dependencies().iter() {
+            if dependency.name() != extra {
+                continue;
+            }
+            found = true;
+            for (flag, set) in [
+                ("noinstall", dependency.is_noinstall()),
+                ("vminstall", dependency.is_vminstall()),
+            ] {
+                if set {
+                    return Err(BackendError::Unsupported(format!(
+                        "extra package {extra:?} sets {flag}, which cannot both be honoured: \
+                         an extra package is installed, a {flag} dependency is not"
+                    )));
+                }
+            }
+        }
+        if !found {
             return Err(BackendError::Unsupported(format!(
                 "extra package {extra:?} is not in the resolved dependency set"
             )));
@@ -845,10 +884,8 @@ pub trait RecipeBackend: Send + Sync {
                         .collect(),
                 )
             })
-            .map(|info| {
-                info.with_execution_modes(self.execution_modes().to_vec())
-                    .with_claimed(claimed)
-            })
+            .and_then(|info| info.with_execution_modes(self.execution_modes().to_vec()))
+            .and_then(|info| info.with_claimed(claimed))
             .map_err(|error| BackendError::Unsupported(error.to_string()))
     }
 }
@@ -1086,6 +1123,41 @@ mod tests {
             "{error}"
         );
         assert!(!error.to_string().contains("secret-token"), "{error}");
+    }
+
+    #[test]
+    fn extra_package_on_noinstall_or_vminstall_dependency_refuses() {
+        use crate::contract::DependencyRef;
+        for (flag, dependency) in [
+            (
+                "noinstall",
+                DependencyRef::new("gcc").unwrap().with_noinstall(true),
+            ),
+            (
+                "vminstall",
+                DependencyRef::new("gcc").unwrap().with_vminstall(true),
+            ),
+        ] {
+            let request = request()
+                .with_dependencies([dependency].into_iter().collect())
+                .with_extra_packages(vec!["gcc".into()])
+                .unwrap();
+            let error = validate_request_fields(&request, &[]).unwrap_err();
+            assert!(error.to_string().contains("extra package"), "{error}");
+            assert!(error.to_string().contains(flag), "{error}");
+        }
+        // An installable extra package passes; a repeated extra
+        // name refuses in the builder.
+        let request = request()
+            .with_dependencies([DependencyRef::new("gcc").unwrap()].into_iter().collect())
+            .with_extra_packages(vec!["gcc".into()])
+            .unwrap();
+        assert!(validate_request_fields(&request, &[]).is_ok());
+        assert!(
+            request
+                .with_extra_packages(vec!["gcc".into(), "gcc".into()])
+                .is_err()
+        );
     }
 
     #[test]

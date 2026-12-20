@@ -27,7 +27,7 @@ use buildcrab_backends::{ApkBackend, ArchBackend, DebBackend, FlatpakBackend, Rp
 use buildcrab_core::Stage;
 use buildcrab_core::artifacts::{self, ArtifactSpec};
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, InputSource, PlanContext, RecipeBackend, Registry,
+    BackendError, BuildCommand, InputSource, PlanContext, RecipeBackend, Registry, StagingSource,
 };
 use buildcrab_core::contract::{BuildRequest, DistroConfig, ExecutionMode, RootLayout};
 use buildcrab_core::metrics::Metrics;
@@ -632,6 +632,61 @@ fn run_case(case: &Case) {
             let plan = backend
                 .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
                 .expect("backend plan");
+            // Stand in for engine root preparation: plan steps
+            // address the staged layout (recipe under the layout
+            // sources directory, staging destinations, plan
+            // directories and config files), all relative to the
+            // step workdir here.
+            let staged_recipe = staged_src
+                .join(request.root_layout().sources())
+                .join(case.recipe);
+            if let Some(parent) = staged_recipe.parent() {
+                fs::create_dir_all(parent).expect("create staged recipe dir");
+            }
+            fs::copy(staged_src.join(case.recipe), &staged_recipe).expect("stage recipe");
+            for directory in plan.directories() {
+                if directory.is_relative() {
+                    fs::create_dir_all(staged_src.join(directory)).expect("create plan directory");
+                }
+            }
+            for entry in plan.staging() {
+                let destination = staged_src.join(&entry.destination);
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent).expect("create staging dir");
+                }
+                match &entry.source {
+                    StagingSource::File(source) => {
+                        let source = if source.is_absolute() {
+                            source.clone()
+                        } else {
+                            staged_src.join(source)
+                        };
+                        if source != destination {
+                            fs::copy(&source, &destination).expect("stage plan entry");
+                        }
+                    }
+                    StagingSource::Materialized(url) => {
+                        let input = request
+                            .materialized_inputs()
+                            .iter()
+                            .find(|input| input.url() == url)
+                            .unwrap_or_else(|| {
+                                panic!("no materialized input for staging {}", entry.label)
+                            });
+                        fs::copy(input.file(), &destination).expect("stage materialized entry");
+                    }
+                }
+            }
+            for file in plan.config_files() {
+                if file.path.is_relative() {
+                    let destination = staged_src.join(&file.path);
+                    if let Some(parent) = destination.parent() {
+                        fs::create_dir_all(parent).expect("create config dir");
+                    }
+                    fs::write(&destination, &file.contents).expect("write plan config file");
+                }
+            }
+            relabel_root(&case_root.path);
             commands.extend(plan.build_steps().iter().map(|step| step.command.clone()));
         }
     }

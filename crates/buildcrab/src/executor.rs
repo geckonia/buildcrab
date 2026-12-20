@@ -171,7 +171,7 @@ impl StepExecutor for RootExecutor {
             // safe setgroups available, refuse naming the limit.
             if rustix::process::geteuid().as_raw() == 0 && uid != 0 {
                 return Err(ExecutorError::invocation(format!(
-                    "step {:?} runs as build user {uid}:{gid}; clearing \
+                    "step {:?} runs as the build user; clearing \
                      supplementary groups before dropping from root is not \
                      available to this executor, refusing instead of \
                      retaining root's groups",

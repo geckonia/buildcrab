@@ -904,6 +904,77 @@ mod tests {
     }
 
     #[test]
+    fn install_steps_run_at_root_with_root_relative_argv() {
+        use buildcrab_core::contract::DependencyRef;
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-rpm-install-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: demo-1.tar.gz\nBuildRequires: gcc\n",
+        )
+        .unwrap();
+        let preinstall = DependencyRef::new("gcc")
+            .unwrap()
+            .with_preinstall(true)
+            .with_location("gcc.rpm")
+            .unwrap();
+        let scriptlets = DependencyRef::new("glibc")
+            .unwrap()
+            .with_runscripts(true)
+            .with_location("glibc.rpm")
+            .unwrap();
+        let request = request()
+            .with_sources(dir.clone())
+            .unwrap()
+            .with_dependencies([preinstall, scriptlets].into_iter().collect());
+        let plan = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let steps = plan.install().steps();
+        assert_eq!(steps.len(), 3);
+        let expected: [&[&str]; 3] = [
+            &[
+                "--root",
+                ".",
+                "--install",
+                "--nodeps",
+                "--noscripts",
+                "deps/0-gcc.rpm",
+            ],
+            &[
+                "--root",
+                ".",
+                "--install",
+                "--nodeps",
+                "--noscripts",
+                "deps/1-glibc.rpm",
+            ],
+            &[
+                "--root",
+                ".",
+                "--install",
+                "--nodeps",
+                "--replacepkgs",
+                "deps/1-glibc.rpm",
+            ],
+        ];
+        for (step, args) in steps.iter().zip(expected) {
+            assert_eq!(step.command.program(), "rpm");
+            assert_eq!(step.command.args(), args);
+            // `--root .` and `deps/...` only name the prepared
+            // root from the root itself.
+            assert_eq!(step.workdir, None);
+            assert_eq!(step.effective_workdir().as_str(), "/");
+        }
+        // The build step's staged recipe path is root-relative.
+        assert_eq!(plan.build_steps()[0].workdir, None);
+        assert_eq!(plan.build_steps()[0].effective_workdir().as_str(), "/");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unsafe_inputs_and_arch_fail_closed() {
         for source in [
             "../escape.tar.gz",

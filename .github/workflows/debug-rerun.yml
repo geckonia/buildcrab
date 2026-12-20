@@ -23,7 +23,7 @@ jobs:
       && github.event.workflow_run.name != 'debug-rerun' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: geckonia/shared-ci-actions/debug-rerun@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+      - uses: geckonia/shared-ci-actions/debug-rerun@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # shared-ci main
         with:
           token: ${{ github.token }}
           repository: ${{ github.repository }}

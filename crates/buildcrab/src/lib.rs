@@ -289,7 +289,8 @@ mod tests {
         assert!(path.is_file());
     }
 
-    #[cfg(unix)]
+    // APFS rejects non-UTF-8 names outright; see obs tests.
+    #[cfg(target_os = "linux")]
     #[test]
     fn json_surface_accepts_non_utf8_paths_and_writes_verdict() {
         use std::os::unix::ffi::OsStringExt;

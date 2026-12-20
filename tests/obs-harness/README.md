@@ -21,19 +21,44 @@ expose them. Lifecycle calls delegate the same way: an engine
 that refuses `--kill` or `--wipe` is recorded refusing, never
 masked by the stock engine.
 
-No rpm entry is claimed, so the engine refuses rpm builds at
-init and the comparison fails on the current engine. The
-assertions are the claim gate; they are not weakened to pass
-on an unclaimed format, and every package is attempted so all
-differences report together.
+No entry is claimed for any backend, so the engine refuses
+builds at init. The comparison assertions are the claim gate;
+they are not weakened to pass on an unclaimed format, and
+every package is attempted so all differences report together.
+
+Backends: rpm (the original corpus), deb, arch, and flatpak,
+selected as `run-harness.sh <tier> <backend>` and provisioned
+into one OBS project each (`buildcrab:stage2` for rpm,
+`buildcrab:stage2-<backend>` for the rest) with the same
+package names. The corpus, tiers, projects, recipes, and
+upload files are single-sourced in `corpus.sh`. Apk is parked
+(setuid abuild-apk against no-new-privileges) and refused by
+name everywhere a backend is taken; it has no corpus, no CI
+leg, and no claim path until that blocker moves.
+
+The deb/arch/flatpak legs are prep, not proof: their
+repository shapes (download-on-demand repotype deb against
+Debian trixie, repotype arch against Arch core, flatpak
+against the Tumbleweed rpm repository carrying the runtime
+packages) and project configs (`corpus/<backend>.conf`,
+`Type: dsc`/`arch`/`flatpak`) follow the OBS user guide and
+have not yet run against a live instance. A wrong shape
+fails as a stock baseline failure with the evidence in the
+report, never as a silent pass; no live proof is claimed
+here. Promotion per backend is the same gate as rpm: the
+full-tier dual-run clean on a local box, then the claimed
+entry added in the same change that reads the report. No
+claimed entry is added by the harness itself.
 
 ## CI
 
 `.github/workflows/obs-harness.yml` runs the smoke tier as a
-mandatory job on every pull request, push to main, and manual
-dispatch: three tiny packages (`buildcrab-hello`,
-`buildcrab-failing`, `buildcrab-unresolvable` -- the success,
-failure, and no-dispatch shapes) dual-run, stock arm then
+mandatory matrix job (rpm, deb, arch, flatpak; one leg's
+differences never cancel the others) on every pull request,
+push to main, and manual dispatch: three tiny packages
+(`buildcrab-hello`, `buildcrab-failing`,
+`buildcrab-unresolvable` -- the success, failure, and
+no-dispatch shapes) per backend dual-run, stock arm then
 engine arm, compared. That proves harness wiring and
 comparison in minutes; CI never runs the full corpus.
 
@@ -45,7 +70,11 @@ warm between runs:
 ```sh
 GEECTL_DIR=/path/to/geectl \
 HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
-  bash tests/obs-harness/run-harness.sh full
+  bash tests/obs-harness/run-harness.sh full rpm
+# deb/arch/flatpak full tiers, one backend at a time:
+GEECTL_DIR=/path/to/geectl \
+HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
+  bash tests/obs-harness/run-harness.sh full deb
 ```
 
 Both tiers write `dualrun/dualrun-report.txt` (per-package
@@ -134,7 +163,12 @@ redacted whole-record, so multiline values cannot leak),
 `duration-s`. Snapshots land in
 `tests/obs-harness/dualrun/<arm>/<package>/` (gitignored):
 `result.json`, `binaries.txt`, `log.txt`, downloaded binaries
-under `files/`, and per-rpm `rpm/<name>.meta` / `.payload`.
+under `files/`, and per-binary `<fmt>/<name>.meta` /
+`.payload` evidence (`rpm`, `deb`, `arch`, or `flatpak` by
+filename suffix; `snapshot-extract.py` writes the non-rpm
+evidence and fails closed naming a missing tool or malformed
+member). One backend runs at a time; its report is read
+before the next backend overwrites `dualrun/`.
 A rebuild after changing the engine needs a new source
 revision or a rebuild request; a package stuck in `signing`
 ignores rebuild requests.
@@ -197,25 +231,52 @@ backend restart.
 
 ## Corpus
 
-Smallest first, same instance and project config, sequential
-arms (stock, then engine) at the same srcmd5:
+Smallest first, same instance and project config per backend,
+sequential arms (stock, then engine) at the same srcmd5.
+Package names repeat across backends; recipes live flat for
+rpm (`<package>.spec`) and under `corpus/<backend>/<package>/`
+for the rest.
 
-1. `buildcrab-hello` — smoke + full tiers, both arms.
-2. `buildcrab-c` — C compile with subpackage and debuginfo.
-3. `buildcrab-python` — noarch Python with scriptlets.
-4. `buildcrab-failing` — smoke + full tiers; `%build` exits 1,
-   failure shape.
-5. `buildcrab-unresolvable` — smoke + full tiers;
-   scheduler-side control, no dispatch.
-6. A small real Factory package, once 1-5 are clean.
+1. `buildcrab-hello` — smoke + full tiers, every backend.
+2. `buildcrab-c` — rpm full; C compile with subpackage and
+   debuginfo.
+3. `buildcrab-python` — rpm full; noarch Python with
+   scriptlets.
+4. `buildcrab-extra` — deb/arch/flatpak full; the richer
+   shape per format (deb split package with postinst and
+   conffile, arch split package with install hooks and a
+   backup conffile, flatpak two modules).
+5. `buildcrab-failing` — smoke + full tiers, every backend;
+   the build step exits 1, failure shape.
+6. `buildcrab-unresolvable` — smoke + full tiers, every
+   backend; scheduler-side control, no dispatch. The missing
+   dependency is `buildcrab-nonexistent-dependency` in each
+   format's own spelling (spec BuildRequires, .dsc
+   Build-Depends, PKGBUILD makedepends, flatpak runtime).
+7. A small real package per backend, once 1-6 are clean.
+
+Upload forms: rpm `.spec`; deb `.dsc` plus its single native
+tarball (the form both stock OBS and the buildcrab deb
+backend model; orig/debian/component tarballs and
+`debian.tar.*` overlays are not modelled and not in the
+corpus -- the checked-in pair is regenerated deterministically
+from `corpus/deb/<package>/src/` by `corpus/deb/make-dsc.py`,
+and `--check` in CI catches a stale pair); arch `PKGBUILD`
+plus `.SRCINFO` and sources; flatpak `flatpak.yaml` plus its
+file sources. Arch and flatpak recipes share one name across
+packages, so capture correlation also checks the recorded
+recipe content names the package.
 
 Per package, the comparison asserts: result code, job code,
 and recorded exit code (0 and 2 are the same success); the
 binary list exactly, including SRPM, debuginfo, `_buildenv`,
-`_statistics`, and any `OTHER` entries; rpm metadata minus
-buildhost/buildtime (identity, dependencies, scriptlets,
-changelog); payload paths, sizes, modes, and per-file digests
-(mtimes dropped); non-rpm artifact content by digest
+`_statistics`, and any `OTHER` entries; package metadata
+minus build-specific lines (rpm buildhost/buildtime, deb
+`Installed-Size`, arch `builddate`/`packager`; identity,
+dependencies, scriptlets, changelog, maintainer-script and
+`.INSTALL` digests, flatpak ref and app metadata); payload
+paths, sizes, modes, and per-file digests (mtimes and
+uids/gids dropped); other artifact content by digest
 (`_buildenv` by presence, `_statistics` by XML shape with the
 total time required; binaries predating the arm's rebuild
 request are stale evidence and diff, except on an unchanged

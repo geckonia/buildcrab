@@ -414,12 +414,15 @@ fi
 exit 0
 EOF
     chmod +x "$dir/bin/buildcrab-stub"
-    # rpm stub: metadata/payload evidence is the file content, so
-    # identical downloads compare clean and a content change
-    # diffs as metadata.
+    # rpm stub: metadata/payload evidence is the file content
+    # behind a NAME identity line (the real query format leads
+    # with it and the comparator requires it), so identical
+    # downloads compare clean and a content change diffs as
+    # metadata.
     cat > "$dir/bin/rpm" <<'EOF'
 #!/usr/bin/env bash
 for last; do :; done
+echo "NAME buildcrab-stub"
 cat "$last"
 EOF
     chmod +x "$dir/bin/rpm"
@@ -809,5 +812,87 @@ run_driver_case unresolvable-suffix fail "expected unresolvable with buildinfo n
 run_driver_case unresolvable-dependent fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-extra-error fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-needed-by pass "dual-run clean" full
+
+
+# Backend dimension: corpus.sh single-sources backend x tier
+# lists, projects, recipes, and upload files; apk is parked
+# and refused by name by corpus, driver, and provisioner.
+(
+    # shellcheck disable=SC1091 # corpus.sh under test
+    . "$HARNESS_DIR/corpus.sh"
+    [ "$(backend_status rpm)" = ok ]
+    [ "$(backend_status deb)" = ok ]
+    [ "$(backend_status arch)" = ok ]
+    [ "$(backend_status flatpak)" = ok ]
+    [ "$(backend_status apk)" = parked ]
+    [ "$(backend_status bogus)" = unknown ]
+    tier_packages rpm smoke
+    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ]
+    tier_packages rpm full
+    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-c buildcrab-python buildcrab-failing buildcrab-unresolvable" ]
+    for backend in deb arch flatpak; do
+        tier_packages "$backend" smoke
+        [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ]
+        tier_packages "$backend" full
+        [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-extra buildcrab-failing buildcrab-unresolvable" ]
+        [ "$(backend_project "$backend")" = "buildcrab:stage2-$backend" ]
+        # Every upload file the provisioner would send exists.
+        for pkg in "${PACKAGES[@]}"; do
+            FILES=()
+            package_files "$backend" "$pkg"
+            for file in "${FILES[@]}"; do
+                [ -f "$HARNESS_DIR/corpus/$backend/$pkg/$file" ] || {
+                    echo "corpus file missing: $backend/$pkg/$file" >&2
+                    exit 1
+                }
+            done
+        done
+        [ -f "$HARNESS_DIR/corpus/$backend.conf" ]
+    done
+    [ "$(backend_project rpm)" = "buildcrab:stage2" ]
+    [ "$(backend_recipe rpm buildcrab-hello)" = "buildcrab-hello.spec" ]
+    [ "$(backend_recipe deb buildcrab-hello)" = "buildcrab-hello_1.0.dsc" ]
+    [ "$(backend_recipe arch buildcrab-hello)" = "PKGBUILD" ]
+    [ "$(backend_recipe flatpak buildcrab-hello)" = "flatpak.yaml" ]
+    ! tier_packages apk smoke
+    ! tier_packages rpm bogus
+    [ "$(corpus_expected_result buildcrab-extra)" = succeeded ]
+    [ "$(corpus_expected_result buildcrab-unresolvable)" = unresolvable ]
+) || fail_test "corpus backend dimension checks failed"
+# The checked-in deb .dsc/tarball pairs match their source trees.
+python3 "$HARNESS_DIR/corpus/deb/make-dsc.py" --check \
+    || fail_test "deb corpus .dsc pairs are stale"
+# Apk refusal reaches the driver and provisioner entry points,
+# before any OBS or engine work.
+if bash "$HARNESS_DIR/run-harness.sh" smoke apk >"$tmp/apk-driver.out" 2>&1; then
+    fail_test "run-harness accepted the parked apk backend"
+fi
+grep -q "parked" "$tmp/apk-driver.out" \
+    || fail_test "run-harness apk refusal does not name the park"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=apk bash "$HARNESS_DIR/provision-fixture.sh" \
+    >"$tmp/apk-provision.out" 2>&1; then
+    fail_test "provision-fixture accepted the parked apk backend"
+fi
+grep -q "parked" "$tmp/apk-provision.out" \
+    || fail_test "provision-fixture apk refusal does not name the park"
+# The evidence extractor fails closed on garbage and on an
+# unsupported suffix, writing no partial pair.
+printf 'junk' > "$tmp/junk.deb"
+if python3 "$HARNESS_DIR/snapshot-extract.py" "$tmp/junk.deb" \
+    "$tmp/junk.meta" "$tmp/junk.payload" 2>"$tmp/junk.err"; then
+    fail_test "snapshot-extract accepted a garbage .deb"
+fi
+[ ! -e "$tmp/junk.meta" ] && [ ! -e "$tmp/junk.payload" ] \
+    || fail_test "snapshot-extract wrote partial evidence for a garbage .deb"
+grep -q "not an ar archive" "$tmp/junk.err" \
+    || fail_test "snapshot-extract garbage error does not name the shape"
+printf 'junk' > "$tmp/junk.apk"
+if python3 "$HARNESS_DIR/snapshot-extract.py" "$tmp/junk.apk" \
+    "$tmp/junk.meta" "$tmp/junk.payload" 2>"$tmp/junk2.err"; then
+    fail_test "snapshot-extract accepted an unsupported suffix"
+fi
+grep -q "unsupported binary format" "$tmp/junk2.err" \
+    || fail_test "snapshot-extract suffix error does not name the format"
 
 echo "shim tests passed"

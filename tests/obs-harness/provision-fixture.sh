@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Create the buildcrab stage 2 fixture on the local OBS instance:
-# project buildcrab:stage2 with a download-on-demand Tumbleweed
-# repository, the Tumbleweed build config as _config, and the
-# corpus packages for the tier (FIXTURE_TIER=smoke, the default,
-# is hello/failing/unresolvable; full adds the C and Python
-# corpus packages). Shape follows geectl's
+# one project per backend (FIXTURE_BACKEND=rpm, the default, is
+# buildcrab:stage2; deb/arch/flatpak are buildcrab:stage2-<backend>)
+# with a download-on-demand repository for that backend, the
+# backend build config as _config, and the corpus packages for
+# the tier (FIXTURE_TIER=smoke, the default, is
+# hello/failing/unresolvable; full adds the richer corpus
+# packages). Apk is parked and refused by name. The deb/arch/
+# flatpak repository and config shapes follow the OBS user
+# guide and are not yet proven against a live instance; a
+# wrong shape fails as a stock baseline failure, never as a
+# silent pass. Shape follows geectl's
 # tests/local_build_e2e/provision-fixture.sh; the difference is
 # that here the scheduler dispatches to a real worker instead of
 # the package being built locally.
@@ -25,10 +31,23 @@ set -euo pipefail
 
 : "${GEECTL_LIVE_URL:?GEECTL_LIVE_URL must be set}"
 : "${BACKEND_CONTAINER:?BACKEND_CONTAINER must be set}"
-: "${TUMBLEWEED_CONF:?TUMBLEWEED_CONF must be set}"
 BASE_URL="$GEECTL_LIVE_URL"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT="buildcrab:stage2"
+# shellcheck disable=SC1091 # corpus.sh beside this script
+. "$SCRIPT_DIR/corpus.sh"
+FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
+case "$(backend_status "$FIXTURE_BACKEND")" in
+    ok) ;;
+    parked)
+        echo "FIXTURE_BACKEND=apk is parked (setuid abuild-apk vs no-new-privileges); refusing" >&2
+        exit 1
+        ;;
+    *)
+        echo "FIXTURE_BACKEND must be rpm, deb, arch, or flatpak: got '$FIXTURE_BACKEND'" >&2
+        exit 1
+        ;;
+esac
+PROJECT="$(backend_project "$FIXTURE_BACKEND")"
 REPO="standard"
 PACKAGE="buildcrab-hello"
 ENGINE="${ENGINE:-podman}"
@@ -39,13 +58,50 @@ case "$ENGINE" in
         exit 1
         ;;
 esac
-# The download-on-demand base URL. The default is the public
-# redirector; CI overrides it with the content CDN, which serves
-# the same repository directly: from a GitHub runner the
-# redirector picks a mirror whose connection times out, and the
-# metadata fetch never lands. Content is checksum-verified by
-# bs_dodup either way.
-DOD_URL="${DOD_URL:-https://download.opensuse.org/tumbleweed/repo/oss/}"
+# The download-on-demand repository per backend: repotype and
+# default URL. Rpm and flatpak build against Tumbleweed
+# (flatpak runtime packages are rpms); deb against Debian
+# trixie main in the <baseurl>/<dist>/<components> form the
+# OBS guide documents for repotype deb; arch against the Arch
+# core repository. The rpm/flatpak default is the public
+# redirector; CI overrides it with the content CDN, which
+# serves the same repository directly: from a GitHub runner
+# the redirector picks a mirror whose connection times out,
+# and the metadata fetch never lands. Content is
+# checksum-verified by bs_dodup either way. The deb/arch
+# shapes are unproven live (see README).
+case "$FIXTURE_BACKEND" in
+    rpm|flatpak)
+        REPOTYPE="rpmmd"
+        DOD_URL="${DOD_URL:-https://download.opensuse.org/tumbleweed/repo/oss/}"
+        ;;
+    deb)
+        REPOTYPE="deb"
+        DOD_URL="${DOD_URL:-https://deb.debian.org/debian/trixie/main}"
+        ;;
+    arch)
+        REPOTYPE="arch"
+        DOD_URL="${DOD_URL:-https://geo.mirror.pkgbuild.com/core/os/x86_64/}"
+        ;;
+esac
+# The project _config: the maintained Tumbleweed config for
+# rpm, the in-tree shape-only config for the other backends.
+# FIXTURE_CONF overrides either; a missing config fails
+# closed naming the piece instead of provisioning a project
+# the scheduler cannot build.
+case "$FIXTURE_BACKEND" in
+    rpm)
+        : "${TUMBLEWEED_CONF:?TUMBLEWEED_CONF must be set for the rpm backend}"
+        FIXTURE_CONF="${FIXTURE_CONF:-$TUMBLEWEED_CONF}"
+        ;;
+    *)
+        FIXTURE_CONF="${FIXTURE_CONF:-$SCRIPT_DIR/corpus/$FIXTURE_BACKEND.conf}"
+        ;;
+esac
+if [ ! -f "$FIXTURE_CONF" ]; then
+    echo "fixture config for backend $FIXTURE_BACKEND not found: $FIXTURE_CONF" >&2
+    exit 1
+fi
 case "$DOD_URL" in
     https://*/*) ;;
     *)
@@ -61,9 +117,7 @@ case "$DOD_URL" in
 esac
 FIXTURE_TIER="${FIXTURE_TIER:-smoke}"
 PACKAGES=()
-# shellcheck disable=SC1091 # corpus.sh beside this script
-. "$SCRIPT_DIR/corpus.sh"
-if ! tier_packages "$FIXTURE_TIER"; then
+if ! tier_packages "$FIXTURE_BACKEND" "$FIXTURE_TIER"; then
     echo "FIXTURE_TIER must be smoke or full: got '$FIXTURE_TIER'" >&2
     exit 1
 fi
@@ -99,7 +153,7 @@ curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml'
     <disable/>
   </publish>
   <repository name="$REPO">
-    <download arch="$ARCH" url="$DOD_URL" repotype="rpmmd"/>
+    <download arch="$ARCH" url="$DOD_URL" repotype="$REPOTYPE"/>
     <arch>$ARCH</arch>
   </repository>
 </project>
@@ -107,7 +161,7 @@ XML
 
 echo "Uploading fixture project config ..."
 curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
-    --data-binary @"$TUMBLEWEED_CONF" "$BASE_URL/source/$PROJECT/_config"
+    --data-binary @"$FIXTURE_CONF" "$BASE_URL/source/$PROJECT/_config"
 
 for pkg in "${PACKAGES[@]}"; do
     echo "Creating fixture package $pkg ..."
@@ -115,16 +169,29 @@ for pkg in "${PACKAGES[@]}"; do
         --data-binary @- "$BASE_URL/source/$PROJECT/$pkg/_meta" <<XML
 <package name="$pkg" project="$PROJECT"><title>buildcrab harness corpus package</title><description>Corpus package for the buildcrab OBS harness.</description></package>
 XML
-    curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
-        --data-binary @"$SCRIPT_DIR/$pkg.spec" \
-        "$BASE_URL/source/$PROJECT/$pkg/$pkg.spec"
+    FILES=()
+    package_files "$FIXTURE_BACKEND" "$pkg"
+    for file in "${FILES[@]}"; do
+        if [ "$FIXTURE_BACKEND" = rpm ]; then
+            path="$SCRIPT_DIR/$file"
+        else
+            path="$SCRIPT_DIR/corpus/$FIXTURE_BACKEND/$pkg/$file"
+        fi
+        if [ ! -f "$path" ]; then
+            echo "corpus file missing for $FIXTURE_BACKEND/$pkg: $path" >&2
+            exit 1
+        fi
+        curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
+            --data-binary @"$path" \
+            "$BASE_URL/source/$PROJECT/$pkg/$file"
+    done
 done
 
 echo "Waiting for the download-on-demand daemon to recheck $PROJECT/$REPO ..."
 deadline=$((SECONDS + DOD_RECHECK_TIMEOUT_SECONDS))
 while true; do
     printf '%s\n' "$PROJECT/$REPO" | "$ENGINE" exec -i "$BACKEND_CONTAINER" \
-        tee /srv/obs/dods/buildcrab-stage2.recheck >/dev/null 2>&1 || true
+        tee "/srv/obs/dods/${PROJECT//:/-}.recheck" >/dev/null 2>&1 || true
     # bs_dodup only rescans its directory on startup or when
     # .changed appears; on a fixture rerun the scheduler does not
     # rewrite the doddata entry, so touch it here.
@@ -208,7 +275,7 @@ while true; do
         # a recheck so one transient fetch failure recovers here
         # instead of leaving the repository unresolvable.
         printf '%s\n' "$PROJECT/$REPO" | "$ENGINE" exec -i "$BACKEND_CONTAINER" \
-            tee /srv/obs/dods/buildcrab-stage2.recheck >/dev/null 2>&1 || true
+            tee "/srv/obs/dods/${PROJECT//:/-}.recheck" >/dev/null 2>&1 || true
         "$ENGINE" exec "$BACKEND_CONTAINER" touch /srv/obs/dods/.changed >/dev/null 2>&1 || true
     fi
     sleep 10

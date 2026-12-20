@@ -3,15 +3,19 @@
 # dispatch, bs_worker, engine invocation, result collection).
 #
 # CI runs the smoke tier only (every pull request, push to
-# main, and manual dispatch): three tiny packages (hello,
-# failing, unresolvable) dual-run, stock arm then buildcrab
-# engine arm, compared -- harness wiring and comparison proof
-# in minutes. The full corpus dual-run is local promotion
+# main, and manual dispatch), as a matrix over backends
+# (rpm, deb, arch, flatpak): three tiny packages (hello,
+# failing, unresolvable) per backend dual-run, stock arm
+# then buildcrab engine arm, compared -- harness wiring and
+# comparison proof in minutes. Apk is parked and has no
+# matrix leg. The full corpus dual-run is local promotion
 # evidence, run on demand or nightly on a local box with warm
-# caches (run-harness.sh full); CI never runs it. Neither tier
-# is opt-in: a tier that cannot run fails, it never skips.
+# caches (run-harness.sh full <backend>); CI never runs it.
+# Neither tier is opt-in: a tier that cannot run fails, it
+# never skips.
 #
-# No rpm entry is claimed, so the engine arm refuses at init.
+# No entry is claimed for any backend, so the engine arm
+# refuses at init.
 # The comparison assertions are the claim gate; they are not
 # weakened to pass on an unclaimed format. Snapshots and
 # captures upload as artifacts either way, so the exact
@@ -51,6 +55,12 @@ concurrency:
 
 jobs:
   obs-harness:
+    strategy:
+      # One backend's differences must not cancel the others:
+      # the report artifact per leg is the promotion evidence.
+      fail-fast: false
+      matrix:
+        backend: [rpm, deb, arch, flatpak]
     runs-on: ubuntu-latest
     # Provision (image pulls, frontend build, OBS bootstrap),
     # download-on-demand fetch, the engine binary build, and the
@@ -75,19 +85,31 @@ jobs:
           bash tests/obs-harness/test-shims.sh
           python3 tests/obs-harness/test-dualrun-compare.py
           shellcheck tests/obs-harness/*.sh
+          python3 tests/obs-harness/corpus/deb/make-dsc.py --check
       # The driver builds the engine binary from this tree with
       # cargo and queries downloaded rpms with rpm; neither is
       # on the runner by default in the form needed.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - name: Install rpm
+      # Snapshot evidence tools per backend: rpm queries,
+      # zstd for .pkg.tar.zst (and zstd-compressed .deb
+      # members), flatpak+ostree for bundle import.
+      - name: Install evidence tools
         run: |
-          if ! command -v rpm >/dev/null; then
+          case "${{ matrix.backend }}" in
+            rpm) pkgs="rpm" ;;
+            deb|arch) pkgs="zstd" ;;
+            flatpak) pkgs="flatpak ostree" ;;
+          esac
+          missing=()
+          for pkg in $pkgs; do
+            command -v "$pkg" >/dev/null || missing+=("$pkg")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
             sudo apt-get update
-            sudo apt-get install -y rpm
+            sudo apt-get install -y "${missing[@]}"
           fi
-          rpm --version
       # The live fixture is geectl's; pin the commit so the stack
       # cannot move under this job. Bump deliberately, the same
       # way action pins move.
@@ -119,8 +141,10 @@ jobs:
           # download.opensuse.org redirector sends runner egress
           # to a mirror whose connection times out, so the
           # download-on-demand metadata fetch never lands.
-          DOD_URL: https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/
-        run: bash tests/obs-harness/run-harness.sh smoke
+          # Only the rpm/flatpak legs build against Tumbleweed;
+          # deb/arch take their provisioner defaults.
+          DOD_URL: ${{ (matrix.backend == 'rpm' || matrix.backend == 'flatpak') && 'https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/' || '' }}
+        run: bash tests/obs-harness/run-harness.sh smoke ${{ matrix.backend }}
       - name: Collect harness diagnostics
         if: failure()
         run: |
@@ -129,7 +153,10 @@ jobs:
             echo "--- $svc ---"
             docker logs --tail 100 "buildcrab-stage2-$svc-1" 2>&1 || true
           done
-          curl -sS -u Admin:opensuse http://127.0.0.1:3000/build/buildcrab:stage2/_result || true
+          for proj in buildcrab:stage2 buildcrab:stage2-deb buildcrab:stage2-arch buildcrab:stage2-flatpak; do
+            curl -sS -u Admin:opensuse "http://127.0.0.1:3000/build/$proj/_result" || true
+            echo
+          done
           echo "--- bs_dodup ---"
           docker exec buildcrab-stage2-backend-1 sh -c 'ls -la /srv/obs/dods/.failed/ 2>&1; cat /srv/obs/dods/.failed/* 2>/dev/null; tail -60 /srv/obs/log/bs_dodup.log 2>&1; df -h /srv/obs 2>&1' || true
       - name: List captures and snapshots
@@ -144,7 +171,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: obs-harness-captures
+          name: obs-harness-captures-${{ matrix.backend }}
           path: |
             tests/obs-harness/captures
             tests/obs-harness/dualrun

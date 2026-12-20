@@ -32,6 +32,9 @@
 #   FIXTURE_TIER=full bash stand-up.sh
 #     (whole corpus; the default smoke tier is
 #     hello/failing/unresolvable)
+#   FIXTURE_BACKEND=deb bash stand-up.sh
+#     (deb/arch/flatpak corpus project instead of rpm; apk is
+#     parked and refused by the provisioner)
 #
 # State (OBS checkout, captures) lives under HARNESS_STATE.
 # The instance is loopback-only on FRONTEND_PORT (default 3000)
@@ -138,11 +141,12 @@ fi
 
 echo "Creating fixture project ..."
 ENGINE="$ENGINE" \
+FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}" \
 FIXTURE_TIER="${FIXTURE_TIER:-smoke}" \
 GEECTL_LIVE_URL="$BASE_URL" \
 BACKEND_CONTAINER="$BACKEND_CONTAINER" \
 TUMBLEWEED_CONF="${TUMBLEWEED_CONF:-$GEECTL_DIR/tests/local_build_e2e/tumbleweed.conf}" \
     bash "$HARNESS_DIR/provision-fixture.sh"
 
-echo "Harness is up: $BASE_URL (project buildcrab:stage2, worker $WORKER_CONTAINER)"
+echo "Harness is up: $BASE_URL (backend ${FIXTURE_BACKEND:-rpm}, worker $WORKER_CONTAINER)"
 echo "Build result: curl -u Admin:opensuse $BASE_URL/build/buildcrab:stage2/_result"

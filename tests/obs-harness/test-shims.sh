@@ -321,7 +321,7 @@ fi
 # Job-history lookups in order: stock snapshot, stock wait
 # poll, capture snapshot, capture wait poll.
 run_driver_case() {
-    local mode="$1" want_exit="$2" want_text="$3"
+    local mode="$1" want_exit="$2" want_text="$3" tier="${4:-smoke}"
     local dir="$tmp/driver-$mode"
     mkdir -p "$dir/harness/captures" "$dir/bin"
     cp "$HARNESS_DIR/run-harness.sh" "$dir/harness/"
@@ -361,10 +361,15 @@ case "\$url" in
                 ;;
         esac
         if [ "\$n" -ge 2 ]; then
-            case "$mode" in
-                wrong-spec) recipe=buildcrab-c.spec ;;
-                pre-rebuild) recipe= ;;
-                *) recipe=buildcrab-hello.spec ;;
+            recipe=
+            case "\$url" in
+                *package=buildcrab-hello*)
+                    case "$mode" in
+                        wrong-spec) recipe=buildcrab-c.spec ;;
+                        pre-rebuild) recipe= ;;
+                        *) recipe=buildcrab-hello.spec ;;
+                    esac
+                    ;;
             esac
             if [ -n "\$recipe" ]; then
                 mkdir -p "$dir/harness/captures/new1/inputs"
@@ -410,19 +415,37 @@ case "\$url" in
             echo '<jobhistlist/>'
             exit 0
         fi
-        case "$mode" in
-            unchanged) jcode=unchanged ;;
-            fresh-failed) jcode=failed ;;
+        pkg=\${url##*package=}
+        pkg=\${pkg%%&*}
+        case "$mode:\$pkg" in
+            unchanged:*) jcode=unchanged ;;
+            fresh-failed:*|*:buildcrab-failing) jcode=failed ;;
             *) jcode=succeeded ;;
         esac
-        echo "<?xml version=\"1.0\" encoding=\"UTF-8\"?><jobhistlist><jobhist package='buildcrab-hello' endtime='\$(cat "$dir/jobend")' code='\$jcode'/></jobhistlist>"
+        echo "<?xml version=\"1.0\" encoding=\"UTF-8\"?><jobhistlist><jobhist package='\$pkg' endtime='\$(cat "$dir/jobend")' code='\$jcode'/></jobhistlist>"
         ;;
     *_result)
         if [ "$mode" = "result-truncated-stock" ]; then
             echo '<resultlist><result><status package="buildcrab-hello" code="succeeded"/>'
         else
-            echo '<resultlist><result><status package="buildcrab-hello" code="succeeded"/></result></resultlist>'
+            echo '<resultlist><result><status package="buildcrab-hello" code="succeeded"/><status package="buildcrab-c" code="succeeded"/><status package="buildcrab-python" code="succeeded"/><status package="buildcrab-failing" code="failed"/><status package="buildcrab-unresolvable" code="unresolvable"/></result></resultlist>'
         fi
+        ;;
+    *_buildinfo)
+        case "$mode" in
+            unresolvable-truncated)
+                echo '<buildinfo><error>nothing provides buildcrab-nonexistent-dependency'
+                ;;
+            unresolvable-unrelated)
+                echo '<buildinfo><error>nothing provides some-other-dependency</error></buildinfo>'
+                ;;
+            unresolvable-outside-error)
+                echo '<buildinfo><bdep name="buildcrab-nonexistent-dependency"/><error>nothing provides some-other-dependency</error></buildinfo>'
+                ;;
+            *)
+                echo '<buildinfo><error>nothing provides buildcrab-nonexistent-dependency</error></buildinfo>'
+                ;;
+        esac
         ;;
     *_log) echo "build log" ;;
     *)
@@ -439,7 +462,7 @@ EOF
     PATH="$dir/bin:$PATH" BUILD_ENGINE=/harness/capture-shim.sh \
         COMPOSE="true compose" WAIT_TIMEOUT_SECONDS=3 \
         WAIT_POLL_SECONDS=1 \
-        bash "$dir/harness/run-harness.sh" smoke > "$dir/out" 2>&1
+        bash "$dir/harness/run-harness.sh" "$tier" > "$dir/out" 2>&1
     local code=$?
     set -e
     if [ "$want_exit" = "pass" ] && [ "$code" -ne 0 ]; then
@@ -494,5 +517,13 @@ run_driver_case binaries-truncated-stock fail "binaries"
 run_driver_case snapshot-malformed-stock fail "job-history snapshot failed"
 run_driver_case snapshot-bare-capture fail "job-history snapshot failed"
 run_driver_case captures-snapshot-fail fail "capture snapshot failed"
+# Full tier: the unresolvable proof is a complete buildinfo
+# document whose error field names the missing dependency. A
+# truncated body, an unrelated error, or the dependency named
+# outside the error field is not that evidence.
+run_driver_case full-happy pass "full tier passed" full
+run_driver_case unresolvable-truncated fail "expected unresolvable with buildinfo naming" full
+run_driver_case unresolvable-unrelated fail "expected unresolvable with buildinfo naming" full
+run_driver_case unresolvable-outside-error fail "expected unresolvable with buildinfo naming" full
 
 echo "shim tests passed"

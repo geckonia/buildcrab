@@ -86,7 +86,8 @@ fail() {
 }
 
 obs_xml() {
-    # $1 = mode, $2 = package (result-code/latest-job modes);
+    # $1 = mode, $2 = package (result-code/latest-job modes)
+    # or expected dependency (buildinfo-error mode);
     # XML on stdin, extracted value on stdout. Parses the
     # complete document with a real XML parser and validates
     # the root and every entry it reads: a truncated or
@@ -149,6 +150,15 @@ elif mode == "binaries":
     if not any(name.endswith(".rpm") for name in names):
         sys.exit(1)
     print("\n".join(names))
+elif mode == "buildinfo-error":
+    if root.tag != "buildinfo":
+        sys.exit(1)
+    for error in root.iter("error"):
+        if package in "".join(error.itertext()):
+            print(package)
+            break
+    else:
+        sys.exit(1)
 else:
     sys.exit(1)
 PYEOF
@@ -274,7 +284,10 @@ wait_unresolvable() {
     # is no job-history entry to gate on. The fresh proof is the
     # scheduler recomputing buildinfo on request and still
     # reporting the missing dependency, plus the result code,
-    # after a rebuild request.
+    # after a rebuild request. The buildinfo body must parse
+    # as a complete document with the dependency in its error
+    # field (obs_xml): a truncated body naming it is not
+    # evidence the scheduler recomputed the expected failure.
     local pkg="buildcrab-unresolvable" code body mismatches=0
     local deadline=$((SECONDS + WAIT_TIMEOUT_SECONDS))
     wait_result_present "$pkg"
@@ -284,13 +297,12 @@ wait_unresolvable() {
         body="$(curl -sS "${auth[@]}" \
             "$BASE_URL/build/$PROJECT/$REPO/$ARCH/$pkg/_buildinfo" \
             2>/dev/null)" || body=""
-        if [ "$code" = unresolvable ]; then
-            case "$body" in
-                *buildcrab-nonexistent-dependency*)
-                    echo "$pkg: unresolvable (buildinfo names the missing dependency)"
-                    return 0
-                    ;;
-            esac
+        if [ "$code" = unresolvable ] \
+            && printf '%s' "$body" \
+                | obs_xml buildinfo-error \
+                    buildcrab-nonexistent-dependency >/dev/null 2>&1; then
+            echo "$pkg: unresolvable (buildinfo names the missing dependency)"
+            return 0
         fi
         case "$code" in
             succeeded|failed|broken|disabled|excluded)

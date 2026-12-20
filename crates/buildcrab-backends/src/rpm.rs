@@ -9,6 +9,7 @@
 //! [`BackendError::Unsupported`] naming the construct.
 
 pub mod artifacts;
+pub mod baselibs;
 pub mod build;
 pub mod buildconfig;
 pub mod changelog;
@@ -38,6 +39,7 @@ pub use artifacts::{
     ArtifactKind, ArtifactReport, ExpectedArtifact, FoundArtifact, RpmFileName, discover_artifacts,
     expected_artifacts, parse_rpm_file_name, scan_artifacts,
 };
+pub use baselibs::{validate_baselibs_internal, validate_baselibs_internal_recipe};
 pub use build::{is_spec_recipe, rpmbuild_command, rpmbuild_command_for_stage};
 pub use buildconfig::{BuildConfig, SolverHints, Substitute, apply_buildconfig, parse_buildconfig};
 pub use changelog::{escape_changelog_percent, stamp_changelog};
@@ -349,6 +351,13 @@ impl RpmBackend {
         let source = std::fs::read_to_string(&path)
             .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
         let summary = parse_spec(&source)?;
+        // Internal baselibs generation is honoured only as the
+        // stock no-op: a baselibs.conf naming a built package
+        // refuses naming it, never builds without the baselibs
+        // packages stock would create.
+        if request.baselibs_internal() {
+            baselibs::validate_baselibs_internal(request.sources(), request.recipe(), &summary)?;
+        }
         let declaration = self.declaration(request, &summary)?;
 
         // Staging from the topdir plan; a macro-bearing
@@ -767,7 +776,7 @@ impl RecipeBackend for RpmBackend {
     }
 
     fn capabilities(&self) -> &'static [&'static str] {
-        &["rpm-spec", "changelog"]
+        &["rpm-spec", "changelog", "baselibs-internal"]
     }
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
@@ -782,6 +791,7 @@ impl RecipeBackend for RpmBackend {
             "checks",
             "release",
             "changelog",
+            "baselibs_internal",
         ]
     }
 

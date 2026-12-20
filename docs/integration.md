@@ -31,7 +31,13 @@ One engine, two caller surfaces:
   the spec through the rpm backend (no `.changes` builds
   without a stamp, logged; a malformed or ambiguous one
   refuses at init; other backends refuse the capability
-  naming it). Lifecycle verbs are marker-safe: `--wipe`
+  naming it). `--baselibs-internal`, also passed
+  unconditionally, is honoured through the rpm backend as the
+  stock no-op it is when no `baselibs.conf` beside the recipe
+  names a built package; a naming config refuses at init
+  naming it, as baselibs generation is not honoured yet, and
+  `--baselibs` and other backends refuse naming the
+  capability. Lifecycle verbs are marker-safe: `--wipe`
   removes only a marked root with no build processes running
   in it, `--kill` signals only processes tied to a marked
   root, and `--sysrq` refuses — container isolation has no VM

@@ -6,8 +6,12 @@
 //! for unsupported isolation or caller-owned work refuse at init
 //! naming the flag; inert VM plumbing is accepted, ignored, and
 //! logged by name. `--changelog` stamps the recipe's SUSE
-//! `.changes` onto the spec through the rpm backend. The
-//! lifecycle verbs are marker-safe: `--wipe` removes only a
+//! `.changes` onto the spec through the rpm backend.
+//! `--baselibs-internal` is honoured as the stock no-op it is
+//! for a recipe whose `baselibs.conf` names no built package;
+//! a naming config refuses at init, as generation is not
+//! honoured yet, and `--baselibs` refuses naming the
+//! capability. The lifecycle verbs are marker-safe: `--wipe` removes only a
 //! marked root with no build processes running in it, `--kill`
 //! signals only processes tied to a marked root, and `--sysrq`
 //! refuses — container isolation has no VM kernel to sysrq.
@@ -49,6 +53,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use buildcrab_backends::rpm::buildconfig::parse_buildconfig;
+use buildcrab_backends::rpm::validate_baselibs_internal_recipe;
 use buildcrab_core::backend::{Registry, validate_backend_init};
 use buildcrab_core::contract::{
     BuildMetadata, BuildRequest, BuildUserRef, DepSet, DependencyRef, DistroConfig, Outcome,
@@ -869,7 +874,14 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
             ("--stage", out.stage.is_some()),
             ("--buildtool-opt", !out.buildtool_opts.is_empty()),
             ("--debuginfo", out.debuginfo),
-            ("--baselibs", out.baselibs.is_some()),
+            (
+                if out.baselibs == Some("baselibs-internal") {
+                    "--baselibs-internal"
+                } else {
+                    "--baselibs"
+                },
+                out.baselibs.is_some(),
+            ),
             ("--checks/--no-checks", out.checks.is_some()),
             ("--sccache", out.sccache || out.sccache_create_archive),
             ("--oldpackages", !out.oldpackages.is_empty()),
@@ -921,6 +933,10 @@ fn help_text(env: &Env) -> String {
          \x20             Linux only; refuses elsewhere.\n\n\
          \x20 --sysrq C   Refused: container isolation has no VM kernel.\n\n\
          \x20 --changelog Stamp the recipe .changes file onto the spec.\n\n\
+         \x20 --baselibs-internal\n\
+         \x20             Accepted where stock baselibs generation\n\
+         \x20             creates nothing; a baselibs.conf naming a\n\
+         \x20             built package refuses.\n\n\
          \x20 --no-init   Skip initialization of build root and start with build\n\
          \x20             immediately. Given twice, also skip TOPDIR init.\n\n\
          \x20 --no-checks Do not run checks (postbuild and %check)\n\n\
@@ -3155,6 +3171,11 @@ fn build_request(
         capabilities.push("debuginfo".to_owned());
     }
     if let Some(baselibs) = args.baselibs {
+        // `--baselibs-internal` travels as the request field
+        // plus the capability, so the rpm backend honours the
+        // stock no-op and refuses generation; `--baselibs`
+        // carries the capability alone and refuses naming it,
+        // as no backend declares it.
         capabilities.push(baselibs.to_owned());
     }
     if args.target.is_some() {
@@ -3192,6 +3213,18 @@ fn build_request(
         request = request
             .with_changelog(changelog)
             .map_err(|error| error.to_string())?;
+    }
+    if args.baselibs == Some("baselibs-internal") {
+        request = request.with_baselibs_internal(true);
+        // Generation-triggering baselibs.conf refuses here,
+        // before the root is adopted, laid out, or marked; the
+        // backend plan re-checks the same rule for the JSON
+        // surface. Other backends refuse the field and the
+        // capability at init validation.
+        if backend == "rpm" {
+            validate_baselibs_internal_recipe(&view.path, &recipe.relative)
+                .map_err(|error| error.to_string())?;
+        }
     }
     if args.sccache {
         if let Some(store) = args.sccache_store() {
@@ -3949,6 +3982,15 @@ mod tests {
         assert_eq!(parsed.extra_packs, ["extra1", "extra2"]);
         assert_eq!(parsed.no_init, 2);
         assert_eq!(parsed.recipes, ["demo.spec"]);
+        // Baselibs forms are one stock setting: last flag wins.
+        assert_eq!(
+            parse_ok(&["--baselibs", "--baselibs-internal", "demo.spec"]).baselibs,
+            Some("baselibs-internal")
+        );
+        assert_eq!(
+            parse_ok(&["--baselibs-internal", "--baselibs", "demo.spec"]).baselibs,
+            Some("baselibs")
+        );
     }
 
     #[test]
@@ -4340,7 +4382,7 @@ mod tests {
         let sources = dir.join("sources");
         fs::create_dir_all(&sources).unwrap();
         let recipe = sources.join("demo.spec");
-        fs::write(&recipe, "Name: demo\nVersion: 1\n").unwrap();
+        fs::write(&recipe, "Name: demo\nVersion: 1\nRelease: 1\n").unwrap();
         recipe
     }
 
@@ -4931,6 +4973,104 @@ mod tests {
     }
 
     #[test]
+    fn baselibs_internal_without_naming_conf_adopts_under_clean() {
+        // bs_worker passes --clean --changelog
+        // --baselibs-internal unconditionally: with no
+        // baselibs.conf naming a built package the stock run
+        // creates nothing, init validation passes, the stock
+        // root is adopted, and the build refuses only as
+        // unclaimed. A config naming another package is the
+        // same no-op.
+        for conf in [None, Some("other\n")] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("keep"), "stock").unwrap();
+            let recipe = write_recipe(dir.path());
+            if let Some(conf) = conf {
+                fs::write(recipe.with_file_name("baselibs.conf"), conf).unwrap();
+            }
+            let code = run_args(
+                &[
+                    "--clean",
+                    "--changelog",
+                    "--baselibs-internal",
+                    "--root",
+                    root.to_str().unwrap(),
+                    recipe.to_str().unwrap(),
+                ],
+                dir.path(),
+            );
+            assert_eq!(code, 1, "{conf:?}");
+            assert!(root.join(ENGINE_MARKER).is_file(), "{conf:?}");
+            assert!(!root.join("keep").exists(), "{conf:?}");
+            let log = fs::read_to_string(root.join(".build.log")).unwrap();
+            assert!(!log.contains("baselibs"), "{conf:?}: {log}");
+            assert!(log.contains("does not claim"), "{conf:?}: {log}");
+        }
+    }
+
+    #[test]
+    fn baselibs_internal_naming_conf_refuses_before_adoption() {
+        // A baselibs.conf naming the built package would make
+        // stock create baselibs packages; generation is not
+        // honoured, so init refuses naming it and --clean
+        // deletes nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let recipe = write_recipe(dir.path());
+        fs::write(recipe.with_file_name("baselibs.conf"), "demo\n").unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--baselibs-internal",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "stock");
+        assert!(!root.join(ENGINE_MARKER).exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("baselibs.conf"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
+    }
+
+    #[test]
+    fn baselibs_internal_for_deb_refuses_naming_the_capability() {
+        // Only the rpm backend declares baselibs-internal; a
+        // deb build under it refuses at init naming it, before
+        // --clean adoption deletes anything.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        let recipe = sources.join("demo.dsc");
+        fs::write(&recipe, "Format: 3.0 (quilt)\nSource: demo\n").unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--baselibs-internal",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "stock");
+        assert!(!root.join(ENGINE_MARKER).exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("baselibs"), "{log}");
+    }
+
+    #[test]
     fn lifecycle_combinations_refuse() {
         for args in [
             vec!["--wipe", "--kill"],
@@ -4944,6 +5084,11 @@ mod tests {
             let exit = parse_err(&args);
             assert_eq!(exit.code, 1, "{args:?}");
         }
+        assert!(
+            parse_err(&["--kill", "--baselibs-internal"])
+                .message
+                .contains("--baselibs-internal")
+        );
         // bs_worker lifecycle shapes parse: root plus inert VM
         // plumbing only.
         parse_ok(&["--root", "/r", "--vm-type", "docker", "--kill"]);

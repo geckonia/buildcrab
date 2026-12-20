@@ -1985,6 +1985,11 @@ pub struct BuildRequest {
     /// Changelog text the caller stamps on the build.
     #[serde(skip_serializing_if = "Option::is_none")]
     changelog: Option<String>,
+    /// Internal baselibs generation requested: the backend
+    /// honours it only where stock generation would produce
+    /// nothing, and refuses where it would produce packages.
+    #[serde(skip_serializing_if = "is_false")]
+    baselibs_internal: bool,
     /// Compiler-cache store archive, caller-side file path. A
     /// network store is not representable: the engine never fetches.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2071,6 +2076,8 @@ struct RawBuildRequest {
     #[serde(default)]
     changelog: Option<String>,
     #[serde(default)]
+    baselibs_internal: bool,
+    #[serde(default)]
     sccache_store: Option<PathBuf>,
     #[serde(default)]
     sccache_create_archive: bool,
@@ -2138,6 +2145,7 @@ impl TryFrom<RawBuildRequest> for BuildRequest {
         if let Some(changelog) = raw.changelog {
             request = request.with_changelog(changelog)?;
         }
+        request.baselibs_internal = raw.baselibs_internal;
         if let Some(sccache_store) = raw.sccache_store {
             request = request.with_sccache_store(sccache_store)?;
         }
@@ -2216,6 +2224,7 @@ impl BuildRequest {
             root_preparation: RootPreparation::default(),
             release: None,
             changelog: None,
+            baselibs_internal: false,
             sccache_store: None,
             sccache_create_archive: false,
             oldpackages_dir: None,
@@ -2368,6 +2377,12 @@ impl BuildRequest {
         validate_multiline("changelog", &changelog)?;
         self.changelog = Some(changelog);
         Ok(self)
+    }
+
+    /// Request internal baselibs generation.
+    pub fn with_baselibs_internal(mut self, baselibs_internal: bool) -> Self {
+        self.baselibs_internal = baselibs_internal;
+        self
     }
 
     /// Set the compiler-cache store archive path.
@@ -2596,6 +2611,11 @@ impl BuildRequest {
     /// Changelog text stamped on the build, when declared.
     pub fn changelog(&self) -> Option<&str> {
         self.changelog.as_deref()
+    }
+
+    /// Whether internal baselibs generation was requested.
+    pub fn baselibs_internal(&self) -> bool {
+        self.baselibs_internal
     }
 
     /// Compiler-cache store archive, when declared.
@@ -4511,6 +4531,7 @@ mod tests {
             .unwrap()
             .with_changelog("* change\n- fix")
             .unwrap()
+            .with_baselibs_internal(true)
             .with_sccache_store("cache/sccache.tar")
             .unwrap()
             .with_preinstall_image("images/preinstall.tar")

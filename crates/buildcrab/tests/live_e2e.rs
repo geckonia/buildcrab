@@ -22,19 +22,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use buildcrab_backends::rpm::RpmConfig;
 use buildcrab_backends::{ApkBackend, ArchBackend, DebBackend, FlatpakBackend, RpmBackend};
 use buildcrab_core::Stage;
 use buildcrab_core::artifacts::{self, ArtifactSpec};
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildRequest, InputSource, RecipeBackend, Registry,
+    BackendError, BuildCommand, InputSource, PlanContext, RecipeBackend, Registry,
 };
+use buildcrab_core::contract::{BuildRequest, DistroConfig, ExecutionMode, RootLayout};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{
     BuildUser, ContainerEngine, ContainerSpec, Invocation, PosixPath, ProcessError,
     ProcessExecutor, ProcessOutcome, RootSpec, RunAs, prepare_root, run_container,
 };
-use buildcrab_backends::flatpak::{ManifestFormat, bundle_command, parse_manifest};
-use buildcrab_backends::rpm::RpmConfig;
 
 /// One corpus case: a recipe fixture plus the declared result the
 /// backend build must produce.
@@ -355,7 +355,11 @@ struct LogExecutor {
 }
 
 impl ProcessExecutor for LogExecutor {
-    fn execute(&mut self, invocation: &Invocation) -> Result<ProcessOutcome, ProcessError> {
+    fn execute(
+        &mut self,
+        invocation: &Invocation,
+        _timeout: Option<std::time::Duration>,
+    ) -> Result<ProcessOutcome, ProcessError> {
         let output = invocation
             .to_command()
             .output()
@@ -363,8 +367,12 @@ impl ProcessExecutor for LogExecutor {
                 kind: error.kind(),
                 message: error.to_string(),
             })?;
-        self.log.push_str(&String::from_utf8_lossy(&output.stdout));
-        self.log.push_str(&String::from_utf8_lossy(&output.stderr));
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        self.log.push_str(&combined);
         #[cfg(unix)]
         let signal = {
             use std::os::unix::process::ExitStatusExt;
@@ -375,6 +383,8 @@ impl ProcessExecutor for LogExecutor {
         Ok(ProcessOutcome {
             exit_code: output.status.code(),
             signal,
+            output: combined,
+            timed_out: false,
         })
     }
 }
@@ -473,7 +483,7 @@ fn stage_rpm_topdir(case_root: &Path, request: &BuildRequest) {
     let config = RpmConfig::new("/buildroot/home/abuild/out").expect("rpm config");
     let backend = RpmBackend::with_config(config);
     let summary = buildcrab_backends::rpm::parse_spec(
-        &fs::read_to_string(request.sources.join(&request.recipe)).expect("read spec"),
+        &fs::read_to_string(request.sources().join(request.recipe())).expect("read spec"),
     )
     .expect("parse spec");
     let plan = backend
@@ -502,7 +512,7 @@ fn stage_rpm_topdir(case_root: &Path, request: &BuildRequest) {
             let origin = if origin.is_absolute() {
                 origin.clone()
             } else {
-                request.sources.join(origin)
+                request.sources().join(origin)
             };
             if let Some(parent) = destination.parent() {
                 fs::create_dir_all(parent).expect("create staging dir");
@@ -561,12 +571,15 @@ fn run_case(case: &Case) {
     copy_fixture(&corpus_dir().join(case.fixture), &staged_src);
     fs::create_dir_all(home.join("out")).expect("create out dir");
 
-    let request = BuildRequest {
-        recipe: PathBuf::from(case.recipe),
-        sources: staged_src.clone(),
-        arch: case.arch.to_owned(),
-        distro: case.distro.to_owned(),
-    };
+    let request = BuildRequest::new(
+        None,
+        case.recipe,
+        staged_src.clone(),
+        case.arch,
+        DistroConfig::new(case.distro).expect("distro config"),
+        RootLayout::new(case_root.path.clone()).expect("root layout"),
+    )
+    .expect("build request");
     let registry = registry();
     let detected = registry
         .detect(case.recipe)
@@ -616,20 +629,10 @@ fn run_case(case: &Case) {
     match case.command_override {
         Some(steps) => commands.extend(steps.iter().map(|argv| argv_command(argv))),
         None => {
-            commands.push(
-                backend
-                    .build_command(&request)
-                    .expect("backend build command"),
-            );
-            if case.backend == "flatpak" {
-                // The trait carries one command; the bundle step is
-                // the caller's second invocation.
-                let content =
-                    fs::read_to_string(staged_src.join(case.recipe)).expect("read manifest");
-                let manifest =
-                    parse_manifest(ManifestFormat::Yaml, &content).expect("parse manifest");
-                commands.push(bundle_command(&manifest, case.arch, None).expect("bundle command"));
-            }
+            let plan = backend
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .expect("backend plan");
+            commands.extend(plan.build_steps().iter().map(|step| step.command.clone()));
         }
     }
 

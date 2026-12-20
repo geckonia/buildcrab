@@ -1633,6 +1633,12 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
         args.push(format!("--pids-limit={pids}"));
     }
     let (uid, gid) = spec.run_as.uid_gid(&spec.root.user);
+    // Numeric user only, and no `--group-add` is ever emitted
+    // (caller extra args carrying it are refused): the step's
+    // supplementary groups are the runtime's numeric-user
+    // default, the primary gid alone. The empty-supplementary
+    // guarantee is the in-root executor's engine-owned drop,
+    // not this shape's.
     if spec.engine == ContainerEngine::Podman && spec.run_as == RunAs::BuildUser {
         args.push(format!("--userns=keep-id:uid={uid},gid={gid}"));
     }

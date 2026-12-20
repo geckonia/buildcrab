@@ -912,3 +912,91 @@ fn flatpak_hello_builds() {
 fn flatpak_broken_fails_closed() {
     run_case(&FLATPAK_BROKEN);
 }
+
+/// Engine-owned identity drop, proven against the real binary:
+/// a root process carrying supplementary groups drops to the
+/// build user with empty supplementary groups, and a rootless
+/// user namespace whose gid_map setup denies `setgroups`
+/// refuses Unsupported naming the construct instead of running
+/// the step with inherited groups. Mandatory in the smoke
+/// tier; `sudo` and `unshare` absence is a failure, not a skip.
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn engine_setgroups_drop_and_denial() {
+    let binary = env!("CARGO_BIN_EXE_buildcrab");
+    let dir = std::env::temp_dir().join(format!("buildcrab-e2e-setgroups-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create setgroups e2e dir");
+    let report = dir.join("report");
+    fs::write(&report, "").expect("create report file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&report, fs::Permissions::from_mode(0o666))
+            .expect("report writable by the helper identities");
+    }
+    // Root with supplementary groups 0 and 1234, through the
+    // helper to uid/gid 399: Groups: must be empty.
+    let drop = Command::new("sudo")
+        .args([
+            "-n",
+            "python3",
+            "-c",
+            "import os,sys; os.setgroups([0,1234]); os.execv(sys.argv[1], sys.argv[1:])",
+            binary,
+            "--buildcrab-exec-as",
+            "399",
+            "399",
+        ])
+        .arg(&report)
+        .args([
+            "1",
+            "PATH=/usr/bin:/bin",
+            "--",
+            "sh",
+            "-c",
+            "id -u; id -g; grep '^Groups:' /proc/self/status",
+        ])
+        .output()
+        .expect("run sudo identity drop");
+    let drop_out = String::from_utf8_lossy(&drop.stdout).into_owned();
+    assert!(
+        drop.status.success(),
+        "root drop failed: {drop_out}{}",
+        String::from_utf8_lossy(&drop.stderr)
+    );
+    let lines: Vec<&str> = drop_out.lines().collect();
+    assert_eq!(lines[0], "399", "{drop_out}");
+    assert_eq!(lines[1], "399", "{drop_out}");
+    assert_eq!(lines[2].trim_end(), "Groups:", "{drop_out}");
+    assert_eq!(fs::read_to_string(&report).unwrap(), "");
+
+    // Rootless user namespace: setgroups is denied by the
+    // gid_map setup, so the helper refuses Unsupported naming
+    // setgroups and the step never runs.
+    fs::write(&report, "").expect("reset report file");
+    let denied = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            binary,
+            "--buildcrab-exec-as",
+            "399",
+            "399",
+        ])
+        .arg(&report)
+        .args(["1", "PATH=/usr/bin:/bin", "--", "sh", "-c", "echo step-ran"])
+        .output()
+        .expect("run unshare identity drop");
+    assert_eq!(denied.status.code(), Some(125), "{denied:?}");
+    assert!(
+        !String::from_utf8_lossy(&denied.stdout).contains("step-ran"),
+        "denied step ran: {denied:?}"
+    );
+    let report_text = fs::read_to_string(&report).unwrap();
+    assert!(
+        report_text.starts_with("unsupported\tunsupported: setgroups([]) denied"),
+        "{report_text}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

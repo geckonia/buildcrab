@@ -305,6 +305,10 @@ pub enum ExecutorErrorKind {
     Spawn,
     /// The invocation for the step could not be constructed.
     Invocation,
+    /// The step identity cannot be assumed in this environment
+    /// (for example supplementary groups cannot be cleared);
+    /// refused fail-closed, never run with inherited identity.
+    Unsupported,
     Other,
 }
 
@@ -325,6 +329,13 @@ impl ExecutorError {
     pub fn invocation(message: String) -> Self {
         Self {
             kind: ExecutorErrorKind::Invocation,
+            message,
+        }
+    }
+
+    pub fn unsupported(message: String) -> Self {
+        Self {
+            kind: ExecutorErrorKind::Unsupported,
             message,
         }
     }

@@ -2,7 +2,9 @@
 //! generator so man pages and completions cannot drift from the CLI.
 //!
 //! Dispatch: a first argv token of `info` or `run` selects the JSON
-//! surface; anything else is the OBS-compat surface (obs-build argv
+//! surface; the hidden `--buildcrab-exec-as` token is the
+//! executor's identity-drop helper re-executing this binary;
+//! anything else is the OBS-compat surface (obs-build argv
 //! verbatim, no subcommand token). The clap definition below covers
 //! the JSON surface for man pages and completions; OBS-compat argv
 //! is parsed by the quarantined parser in [`obs`], never by clap.
@@ -167,6 +169,11 @@ fn dispatch(args: &[OsString]) -> Surface {
 /// the process exit code. Paths on the JSON surface may be
 /// non-UTF-8.
 pub fn run_cli_os(args: &[OsString]) -> i32 {
+    // The identity-drop helper re-executes this binary; it is
+    // not a caller surface and never reaches the registry.
+    if let Some(code) = executor::run_exec_helper(args) {
+        return code;
+    }
     // Resolve the verdict path before dispatch so even a panic
     // inside dispatch can write the promised verdict.
     let verdict_path = match args.first().map(OsString::as_os_str) {

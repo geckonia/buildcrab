@@ -254,7 +254,8 @@ assert_bumped() {
   backends_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"buildcrab-backends"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
   if [ "$manifest" != "$version" ] || [ "$floor" != "$version" ] \
     || [ "$backends_floor" != "$version" ] || [ "$core_floor" != "$version" ] \
-    || [ "$core_locked" != "$version" ] || [ "$backends_locked" != "$version" ]; then
+    || [ "$locked" != "$version" ] || [ "$core_locked" != "$version" ] \
+    || [ "$backends_locked" != "$version" ]; then
     echo "FAIL: bumped versions wrong (Cargo.toml=$manifest floors=$floor/$backends_floor/$core_floor Cargo.lock=$locked/$backends_locked/$core_locked, expected $version)" >&2
     failures=1
     return

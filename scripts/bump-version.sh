@@ -410,9 +410,9 @@ locked=$(lock_version buildcrab)
 core_locked=$(lock_version buildcrab-core)
 backends_locked=$(lock_version buildcrab-backends)
 if [ "$manifest" != "$new" ] || [ "$floor" != "$new" ] \
-  || [ "$backends_floor" != "$new" ] || [ "$locked" != "$new" ] \
-  || [ "$core_floor" != "$new" ] || [ "$locked" != "$new" ] \
-  || [ "$core_locked" != "$new" ] || [ "$backends_locked" != "$new" ]; then
+  || [ "$backends_floor" != "$new" ] || [ "$core_floor" != "$new" ] \
+  || [ "$locked" != "$new" ] || [ "$core_locked" != "$new" ] \
+  || [ "$backends_locked" != "$new" ]; then
   echo "version mismatch after bump: Cargo.toml=$manifest floors=$floor/$backends_floor/$core_floor Cargo.lock=$locked/$backends_locked/$core_locked (expected $new)" >&2
   exit 1
 fi

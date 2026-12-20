@@ -5,12 +5,23 @@
 //! regular file, and returns a manifest sorted by path. Collection
 //! assumes a quiescent root: the build has finished and nothing
 //! mutates the tree while it is collected.
+//!
+//! A reused root can hold a previous run's artifacts matching the
+//! same globs. The engine snapshots matching files before the
+//! build steps and collects fresh: a file unchanged since the
+//! snapshot (same path, size, hash, mtime, and inode) is stale
+//! and neither enters the manifest nor satisfies a required spec,
+//! for glob and exact-path specs alike. A build that rewrites an
+//! artifact, even byte-identically, changes its mtime or inode
+//! and counts as produced.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use globset::{GlobBuilder, GlobMatcher};
 use serde::Serialize;
@@ -518,6 +529,63 @@ fn io(path: &Path, source: std::io::Error) -> ArtifactError {
     }
 }
 
+/// Identity of one artifact-matching file at snapshot time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArtifactIdentity {
+    size: u64,
+    sha256: String,
+    modified: Option<SystemTime>,
+    inode: Option<(u64, u64)>,
+}
+
+fn artifact_identity(root: &Path, artifact: &Artifact) -> ArtifactIdentity {
+    let metadata = std::fs::metadata(root.join(&artifact.path)).ok();
+    #[cfg(unix)]
+    let inode = metadata.as_ref().map(|metadata| {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    });
+    #[cfg(not(unix))]
+    let inode = None;
+    ArtifactIdentity {
+        size: artifact.size,
+        sha256: artifact.sha256.clone(),
+        modified: metadata.and_then(|metadata| metadata.modified().ok()),
+        inode,
+    }
+}
+
+/// Artifact-matching files present before the build steps, by
+/// root-relative path. Collection against a snapshot excludes
+/// files unchanged since it was taken.
+#[derive(Debug, Clone, Default)]
+pub struct ArtifactSnapshot {
+    entries: BTreeMap<String, ArtifactIdentity>,
+}
+
+impl ArtifactSnapshot {
+    fn is_stale(&self, root: &Path, artifact: &Artifact) -> bool {
+        self.entries
+            .get(&artifact.path)
+            .is_some_and(|identity| *identity == artifact_identity(root, artifact))
+    }
+}
+
+/// Snapshot the files `specs` match under `root` before the
+/// build steps run. A root that does not exist yet, or a walk
+/// that fails partway, snapshots what was collected; the
+/// post-build collection reports the walk failure itself.
+pub fn snapshot_artifacts(root: &Path, specs: &[ArtifactSpec]) -> ArtifactSnapshot {
+    let (manifest, _error) = collect_inner(root, "snapshot", specs, None);
+    ArtifactSnapshot {
+        entries: manifest
+            .artifacts
+            .iter()
+            .map(|artifact| (artifact.path.clone(), artifact_identity(root, artifact)))
+            .collect(),
+    }
+}
+
 /// Collect the artifacts `specs` declare under `root` for `backend`.
 ///
 /// Records `stage.artifacts` timing, one `artifacts.collected` per
@@ -547,6 +615,30 @@ pub fn collect_partial(
     specs: &[ArtifactSpec],
     metrics: &Arc<Metrics>,
 ) -> (Manifest, Option<ArtifactError>) {
+    collect_partial_snapshot(root, backend, specs, metrics, None)
+}
+
+/// Collect artifacts produced since `snapshot` was taken,
+/// retaining the partial set collected before a failure. Files
+/// unchanged since the snapshot are stale: they neither enter
+/// the manifest nor satisfy a required spec.
+pub fn collect_partial_fresh(
+    root: &Path,
+    backend: &str,
+    specs: &[ArtifactSpec],
+    metrics: &Arc<Metrics>,
+    snapshot: &ArtifactSnapshot,
+) -> (Manifest, Option<ArtifactError>) {
+    collect_partial_snapshot(root, backend, specs, metrics, Some(snapshot))
+}
+
+fn collect_partial_snapshot(
+    root: &Path,
+    backend: &str,
+    specs: &[ArtifactSpec],
+    metrics: &Arc<Metrics>,
+    snapshot: Option<&ArtifactSnapshot>,
+) -> (Manifest, Option<ArtifactError>) {
     let _timer = metrics.timer("stage.artifacts");
     if let Err(error) = validate_backend(backend) {
         metrics.increment("artifacts.error.invalid_backend");
@@ -559,7 +651,7 @@ pub fn collect_partial(
             Some(error),
         );
     }
-    let (manifest, error) = collect_inner(root, backend, specs);
+    let (manifest, error) = collect_inner(root, backend, specs, snapshot);
     for _ in &manifest.artifacts {
         metrics.increment("artifacts.collected");
     }
@@ -588,6 +680,7 @@ fn collect_inner(
     root: &Path,
     backend: &str,
     specs: &[ArtifactSpec],
+    snapshot: Option<&ArtifactSnapshot>,
 ) -> (Manifest, Option<ArtifactError>) {
     let empty = |error| {
         (
@@ -646,6 +739,7 @@ fn collect_inner(
                     &relative,
                     specs,
                     &matched,
+                    snapshot,
                     &mut match_counts,
                     &mut artifacts,
                 )
@@ -660,10 +754,14 @@ fn collect_inner(
                     Some(&first) => {
                         match hash_file(&canonical_root, &relative, specs[first].kind()) {
                             Ok(artifact) => {
-                                for &index in &matched {
-                                    match_counts[index] += 1;
+                                if !snapshot.is_some_and(|snapshot| {
+                                    snapshot.is_stale(&canonical_root, &artifact)
+                                }) {
+                                    for &index in &matched {
+                                        match_counts[index] += 1;
+                                    }
+                                    artifacts.push(artifact);
                                 }
-                                artifacts.push(artifact);
                                 Ok(())
                             }
                             Err(error) => Err(error),
@@ -731,6 +829,7 @@ fn collect_symlink(
     relative: &Path,
     specs: &[ArtifactSpec],
     matched: &[usize],
+    snapshot: Option<&ArtifactSnapshot>,
     match_counts: &mut [usize],
     artifacts: &mut Vec<Artifact>,
 ) -> Result<(), ArtifactError> {
@@ -760,14 +859,13 @@ fn collect_symlink(
             path: relative.to_owned(),
         });
     }
-    for &index in matched {
-        match_counts[index] += 1;
+    let artifact = hash_file(canonical_root, relative, specs[matched[0]].kind())?;
+    if !snapshot.is_some_and(|snapshot| snapshot.is_stale(canonical_root, &artifact)) {
+        for &index in matched {
+            match_counts[index] += 1;
+        }
+        artifacts.push(artifact);
     }
-    artifacts.push(hash_file(
-        canonical_root,
-        relative,
-        specs[matched[0]].kind(),
-    )?);
     Ok(())
 }
 
@@ -928,6 +1026,42 @@ mod tests {
         );
         assert_eq!(manifest.artifacts.len(), 1);
         assert_eq!(manifest.artifacts[0].kind, "rpm");
+    }
+
+    #[test]
+    fn snapshot_excludes_stale_and_counts_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "OTHER/pkg.deb", b"same");
+        let specs = [spec("deb", "OTHER/*.deb")];
+        let snapshot = snapshot_artifacts(dir.path(), &specs);
+        // Unchanged since the snapshot: stale, required spec
+        // matches nothing fresh.
+        let (manifest, error) =
+            collect_partial_fresh(dir.path(), "demo", &specs, &Metrics::new(), &snapshot);
+        assert!(matches!(error, Some(ArtifactError::NoMatch { .. })));
+        assert!(manifest.artifacts.is_empty());
+        // An optional spec with only a stale match collects
+        // nothing and passes.
+        let optional = [spec("deb", "OTHER/*.deb").optional()];
+        let snapshot = snapshot_artifacts(dir.path(), &optional);
+        let (manifest, error) =
+            collect_partial_fresh(dir.path(), "demo", &optional, &Metrics::new(), &snapshot);
+        assert!(error.is_none(), "{error:?}");
+        assert!(manifest.artifacts.is_empty());
+        // Rewritten with identical bytes but a new mtime counts
+        // as produced this run.
+        let snapshot = snapshot_artifacts(dir.path(), &specs);
+        let file = std::fs::File::options()
+            .write(true)
+            .open(dir.path().join("OTHER/pkg.deb"))
+            .unwrap();
+        file.set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        drop(file);
+        let (manifest, error) =
+            collect_partial_fresh(dir.path(), "demo", &specs, &Metrics::new(), &snapshot);
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(paths(&manifest), ["OTHER/pkg.deb"]);
     }
 
     #[test]

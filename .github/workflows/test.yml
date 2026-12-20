@@ -21,14 +21,22 @@ jobs:
           persist-credentials: false
       - run: bash scripts/bump-version-stale-check-test.sh
       - run: bash scripts/e2e-live-test.sh
+      # The bench leg runs here, on the runner and cache the
+      # clippy --all-targets leg already warmed: benchmarks
+      # compile in CI, and absolute timings on shared runners
+      # are informational, so the leg gates on building, not
+      # running. Fail-fast inside the shared check set: a
+      # failing fmt, clippy, or test leg stops the job before
+      # the bench leg, and the job is red either way.
       - uses: geckonia/shared-ci-actions/rust-checks@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           toolchain: stable
           components: rustfmt,clippy
           cache: "true"
-          checks: fmt,clippy,test
+          checks: fmt,clippy,test,bench
           clippy-args: "--all-targets --features gen --locked -- -D warnings"
           test-args: "--locked"
+          bench-args: "--locked --workspace --no-run"
           gen-bin: buildcrab-gen
 
   rust-beta:
@@ -109,17 +117,3 @@ jobs:
         with:
           audit: "true"
 
-  rust-bench:
-    # Benchmarks compile in CI; absolute timings on shared runners
-    # are informational, so this gates on building, not running.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-checks@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
-        with:
-          toolchain: stable
-          cache: "true"
-          checks: bench
-          bench-args: "--locked --workspace --no-run"

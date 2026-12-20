@@ -44,10 +44,13 @@ Per case, in order:
 2. The recipe is detected through the core registry with every
    backend registered, and `declare` must name the expected output
    (apk declaration is unsupported by design and asserted as such).
-3. The backend's `build_command` argv runs inside the container
+3. The backend plan's build-step argv runs inside the container
    through `run_container` (typed argv, no shell, no network);
    output is captured to `out/build.log`. The rpm case also stages
-   the topdir from the backend's staging plan.
+   the topdir from the backend's staging plan. The harness runs
+   every command at `/buildroot/home/abuild/src` as the build
+   user: it does not honour step workdir, environment, or
+   run-as, and it does not run install steps (see gaps).
 4. `artifacts::collect` collects the declared globs from the root.
    Collected file names must match the declaration exactly (name
    and version), and artifacts must be non-empty.
@@ -65,9 +68,10 @@ One derived image per backend, built from
 `crates/buildcrab/tests/e2e-corpus/<backend>/Containerfile` when
 absent and cached as `localhost/buildcrab-e2e-<backend>:latest`.
 The base is the format's home distribution; the image adds only the
-official builder and the build dependencies the corpus declares
-(the engine dependency-install step is not wired to the backends
-yet, so the image preinstalls them). `BUILDCRAB_E2E_IMAGE_<BACKEND>`
+official builder and the build dependencies the corpus declares.
+Install plans exist for deb, Arch, and rpm and the engine executes
+them, but the harness does not drive install steps, so the image
+preinstalls the dependencies. `BUILDCRAB_E2E_IMAGE_<BACKEND>`
 overrides the image for a run (the override is used as-is, never
 rebuilt).
 
@@ -117,28 +121,48 @@ engine turns the pin red and the workaround comes out.
   the flatpak cases fail locally on such a host at the bwrap step.
   The plan carries both steps (`flatpak-builder`, then
   `flatpak build-bundle`) and the harness runs the plan build
-  steps. `flatpak build-bundle` does not create the bundle
-  directory, so the plan declares the layout other directory
-  (`OTHER/` in the corpus layout) in its directories and the
-  harness creates the plan directories before running the steps.
+  steps at its forced workdir. `flatpak build-bundle` does not
+  create the bundle directory, so the plan declares the layout
+  other directory (`OTHER/` in the corpus layout) in its
+  directories and the harness creates the plan directories
+  before running the steps.
 - **flatpak JSON BuildVersion.** A `#!BuildVersion:` line in a
   JSON manifest is `Unsupported`: `flatpak-builder` rejects it
   as a parse error. The corpus manifest is YAML, where the line
   is a comment the backend reads.
-- **Dependency installation.** Backends declare dependencies
-  (deb `build-essential`/`debhelper-compat`, arch `base-devel`,
-  flatpak runtime/SDK), but no engine step installs them into the
-  root yet; corpus images preinstall them. Arch `PKGDEST` and apk
-  `REPODEST` are likewise harness-set environment, not engine
-  configuration.
+- **Dependency installation.** Deb, Arch, and rpm plans carry
+  install steps over staged `deps/...` files and the engine
+  executes them at the root; flatpak runtime/SDK installation is
+  unsupported and a plan with resolved dependencies refuses; apk
+  installs through `abuild -r` (see above). The corpus harness
+  runs no install step, so corpus images preinstall the declared
+  dependencies and install argv is unit-tested, not corpus-proven.
+  Arch `PKGDEST` is harness-set environment; the apk plan sets
+  `REPODEST` under the layout other directory, and the harness
+  override sets its own.
+- **Step workdir and identity.** A step with no workdir runs at
+  the root in every executor; install argv and the rpm/flatpak
+  build argv are root-relative. The harness forces one workdir
+  and the build user for every command, so neither the root
+  rule nor root install steps followed by build-user build steps
+  are corpus-proven.
+- **Executor deployment (blocker, undecided).** The binary runs
+  steps in-root (`RootExecutor`); the per-step container executor
+  is library-only. A root engine cannot drop to the build user
+  without clearing supplementary groups, and no safe `setgroups`
+  is available to it, so it refuses build-user steps instead of
+  retaining root's groups. Which executor shape a claimed
+  deb/Arch build runs under is not decided; no corpus case
+  proves a full install-then-build plan under either shape.
 
 ## Seams
 
-The harness driving code is a temporary orchestrator stand-in: no
-engine pipeline or verdict type exists yet, so it wires
-detect/declare/stage/build/collect itself. Assertions target
-outcomes only (exit, log marker, collected artifact names,
-artifact metadata), never argv or trait shape. When the engine
-pipeline lands, the stand-in is replaced by that entry point and
-assertions move to its verdict; the corpus, images, and expected
+The harness driving code is a temporary orchestrator stand-in: the
+engine pipeline and verdict exist (`buildcrab-core::engine`), but
+the harness wires detect/declare/stage/build/collect itself and
+does not drive install steps, step workdir, or step identity.
+Assertions target outcomes only (exit, log marker, collected
+artifact names, artifact metadata), never argv or trait shape.
+Replacing the stand-in with the engine entry point moves
+assertions to its verdict; the corpus, images, and expected
 outcomes stay.

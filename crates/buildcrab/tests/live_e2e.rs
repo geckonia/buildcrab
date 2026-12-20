@@ -11,7 +11,7 @@
 //!
 //! Cases drive the real backends through the core registry:
 //! detection by recipe name, `declare` for the declared outputs, and
-//! `build_command` for the builder argv run inside the root. Where a
+//! the plan's build-step argv run inside the root. Where a
 //! backend command cannot run under the runner's isolation today,
 //! the case says so explicitly and pins the failure instead of
 //! silently substituting another command (see the apk cases).
@@ -60,8 +60,8 @@ struct Case {
     /// command (engine-side staging a backend declares it needs,
     /// e.g. the apk ephemeral signing key).
     prep_steps: &'static [&'static [&'static str]],
-    /// Builder argv override. `None` runs the backend's
-    /// `build_command`. An override is only for a backend command
+    /// Builder argv override. `None` runs the backend plan's
+    /// build steps. An override is only for a backend command
     /// that cannot run under the runner today; the gap is pinned by
     /// its own case and documented in `docs/e2e.md`.
     command_override: Option<&'static [&'static [&'static str]]>,
@@ -561,12 +561,13 @@ fn argv_command(argv: &[&str]) -> BuildCommand {
 }
 
 /// Drive one case and assert its outcome. The driving half is a
-/// temporary orchestrator stand-in: there is no engine pipeline or
-/// verdict type yet, so this wires detect/declare/stage/build/
-/// collect itself. Assertions target outcomes only (exit, log
-/// marker, collected artifact names, artifact metadata), never
-/// argv or trait shape, so the stand-in swaps for the engine
-/// pipeline and its verdict without rewriting the corpus.
+/// temporary orchestrator stand-in: it wires detect/declare/stage/
+/// build/collect itself instead of driving the engine pipeline,
+/// and runs no install step. Assertions target outcomes only
+/// (exit, log marker, collected artifact names, artifact
+/// metadata), never argv or trait shape, so the stand-in swaps
+/// for the engine pipeline and its verdict without rewriting
+/// the corpus.
 fn run_case(case: &Case) {
     require_podman();
     let image = ensure_image(case);

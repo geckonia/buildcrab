@@ -19,12 +19,14 @@ Exit 0 when every pair is current (or was regenerated),
 
 import hashlib
 import io
+import re
 import sys
 import tarfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 VERSION = "1.0"
+PACKAGE_RE = re.compile(r"buildcrab-[a-z0-9-]+")
 
 
 def tarball_bytes(src):
@@ -50,6 +52,15 @@ def tarball_bytes(src):
             elif info.isfile():
                 info.mode = 0o755 if info.mode & 0o111 else 0o644
             info.pax_headers = {}
+            info.linkname = ""
+            if not (info.isdir() or info.isfile()):
+                # A symlink/fifo/device in the source tree has
+                # no deterministic corpus form; refuse by name
+                # instead of embedding its link target or mode.
+                raise ValueError(
+                    f"source entry is not a regular file or "
+                    f"directory: {path}"
+                )
             if info.isfile():
                 with open(path, "rb") as handle:
                     tar.addfile(info, handle)
@@ -117,6 +128,10 @@ def dsc_text(package, src, tarball):
 def process(package, check):
     directory = HERE / package
     src = directory / "src"
+    if directory.is_symlink() or src.is_symlink():
+        print(f"make-dsc: {package}: corpus path is a symlink",
+              file=sys.stderr)
+        return False
     if not src.is_dir():
         print(f"make-dsc: {package}: no src/ tree", file=sys.stderr)
         return False
@@ -153,13 +168,25 @@ def process(package, check):
 
 
 def main(argv):
-    check = "--check" in argv
-    packages = [arg for arg in argv[1:] if arg != "--check"]
+    check = False
+    packages = []
+    for arg in argv[1:]:
+        if arg == "--check":
+            check = True
+        elif arg.startswith("-") or not PACKAGE_RE.fullmatch(arg):
+            # Package names are path components under corpus/deb;
+            # anything but a corpus name could write the pair
+            # outside the tree in regenerate mode.
+            print(f"make-dsc: not a corpus package name: {arg!r}",
+                  file=sys.stderr)
+            return 1
+        else:
+            packages.append(arg)
     if not packages:
         packages = sorted(
             path.name
             for path in HERE.glob("buildcrab-*")
-            if path.is_dir()
+            if path.is_dir() and not path.is_symlink()
         )
     if not packages:
         print("make-dsc: no deb corpus packages found", file=sys.stderr)

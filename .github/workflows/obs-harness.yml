@@ -87,6 +87,7 @@ jobs:
           python3 tests/obs-harness/test-snapshot-extract.py
           shellcheck tests/obs-harness/*.sh
           python3 tests/obs-harness/corpus/deb/make-dsc.py --check
+          python3 tests/obs-harness/corpus/arch/check-srcinfo.py --check
       # The driver builds the engine binary from this tree with
       # cargo and queries downloaded rpms with rpm; neither is
       # on the runner by default in the form needed.

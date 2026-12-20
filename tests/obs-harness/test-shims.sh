@@ -884,6 +884,42 @@ run_driver_case unresolvable-needed-by pass "dual-run clean" full
 # The checked-in deb .dsc/tarball pairs match their source trees.
 python3 "$HARNESS_DIR/corpus/deb/make-dsc.py" --check \
     || fail_test "deb corpus .dsc pairs are stale"
+# The arch PKGBUILD/.SRCINFO pairs agree: the scheduler reads
+# deps/arch from .SRCINFO, the build reads PKGBUILD, and a
+# drifted pair provisions a different corpus than reviewed.
+python3 "$HARNESS_DIR/corpus/arch/check-srcinfo.py" --check \
+    || fail_test "arch corpus PKGBUILD/.SRCINFO pairs drifted"
+# Drift in either direction is caught by name, on a copy.
+mkdir -p "$tmp/arch-drift"
+cp "$HARNESS_DIR/corpus/arch/check-srcinfo.py" "$tmp/arch-drift/"
+cp -R "$HARNESS_DIR/corpus/arch/buildcrab-unresolvable" "$tmp/arch-drift/"
+sed -i "s/buildcrab-nonexistent-dependency/other-dep/" \
+    "$tmp/arch-drift/buildcrab-unresolvable/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted PKGBUILD makedepends drift"
+fi
+grep -q "makedepends drift" "$tmp/drift.out" \
+    || fail_test "check-srcinfo drift does not name the field"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-unresolvable/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-unresolvable/PKGBUILD"
+sed -i "s/pkgver = 1.0/pkgver = 2.0/" \
+    "$tmp/arch-drift/buildcrab-unresolvable/.SRCINFO"
+if python3 "$tmp/arch-drift/check-srcinfo.py" >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted .SRCINFO pkgver drift"
+fi
+grep -q "pkgver drift" "$tmp/drift.out" \
+    || fail_test "check-srcinfo .SRCINFO drift does not name the field"
+# Corpus package arguments are names, never paths.
+if python3 "$HARNESS_DIR/corpus/deb/make-dsc.py" --check ../arch \
+    >"$tmp/drift.out" 2>&1; then
+    fail_test "make-dsc accepted a path as a package name"
+fi
+grep -q "not a corpus package name" "$tmp/drift.out" \
+    || fail_test "make-dsc path refusal unnamed"
+if python3 "$HARNESS_DIR/corpus/arch/check-srcinfo.py" ../deb \
+    >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted a path as a package name"
+fi
 # Apk refusal reaches the driver and provisioner entry points,
 # before any OBS or engine work.
 if bash "$HARNESS_DIR/run-harness.sh" smoke apk >"$tmp/apk-driver.out" 2>&1; then

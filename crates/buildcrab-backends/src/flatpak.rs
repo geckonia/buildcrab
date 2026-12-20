@@ -2037,31 +2037,32 @@ modules:
     }
 
     #[test]
-    fn steps_run_under_shell_unsafe_mount_point() {
+    fn steps_run_under_expansion_unsafe_mount_point() {
         // No step text carries a root-relative path: builder
         // and bundle argv are layout-relative paths run at the
-        // typed root workdir, so a shell-unsafe mount point
+        // typed root workdir, so an expansion-unsafe mount point
         // changes only the typed `--workdir`/`--mount` values.
         let backend = FlatpakBackend::default();
         let (dir, bound) = write_manifest("unsafe-mount", LOCAL_YAML, bound_request());
         let built = plan(&backend, &bound).unwrap();
-        let invocations = super::super::run_steps_under_shell_unsafe_mount(built.build_steps());
-        assert_eq!(invocations.len(), 2);
-        for invocation in &invocations {
-            assert!(
-                invocation
-                    .args
-                    .contains(&"--workdir=/build root".to_owned()),
-                "{:?}",
-                invocation.args
-            );
-            // Typed bind targets name the mount point; no
-            // environment value carries it into a shell.
-            assert!(
-                !invocation.args.iter().any(|arg| arg.starts_with("--env=")),
-                "{:?}",
-                invocation.args
-            );
+        for mount in ["/build root", "/build%nil"] {
+            let invocations =
+                super::super::run_steps_under_expansion_unsafe_mount(built.build_steps(), mount);
+            assert_eq!(invocations.len(), 2, "{mount}");
+            for invocation in &invocations {
+                assert!(
+                    invocation.args.contains(&format!("--workdir={mount}")),
+                    "{mount}: {:?}",
+                    invocation.args
+                );
+                // Typed bind targets name the mount point; no
+                // environment value carries it into a shell.
+                assert!(
+                    !invocation.args.iter().any(|arg| arg.starts_with("--env=")),
+                    "{mount}: {:?}",
+                    invocation.args
+                );
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

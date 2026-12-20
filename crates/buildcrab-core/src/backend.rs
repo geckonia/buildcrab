@@ -138,7 +138,7 @@ impl BuildCommand {
 
     /// Arguments rendered against `root_prefix`, the root as
     /// the executor sees it, refusing a resolved root path
-    /// that is not shell-safe. See [`StepText::resolve_checked`].
+    /// that is not expansion-safe. See [`StepText::resolve_checked`].
     pub fn resolved_args(
         &self,
         root_prefix: &str,

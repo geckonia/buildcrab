@@ -97,12 +97,16 @@ executor resolves them against the root as the step sees it —
 container mount point or prepared root directory — never the
 host layout root, so apk `REPODEST`/`ABUILD_USERDIR`/`APK` and
 rpm `_topdir` name the collected tree when host root and mount
-point differ. A resolved root path must be shell-safe: those
-values are shell-split, sourced, or expanded into spec shell
-sections downstream, so the executor refuses a shell-unsafe
-mount point or prepared root directory before the step runs.
+point differ. A resolved root path must be expansion-safe: those
+values are shell-split, sourced, globbed, or macro-expanded
+downstream (rpm expands the `_topdir` macro body, so `%` syntax
+in a mount point would name a different tree), so the executor
+refuses an expansion-unsafe mount point, or an
+expansion-unsafe or non-absolute prepared root directory,
+before the step runs.
 deb, Arch, and flatpak steps carry no root-relative path
-(relative argv, typed workdir) and run under any mount point.
+(relative argv, typed workdir) and run under any
+otherwise-valid mount point, expansion-unsafe ones included.
 The prepared root is
 a target-architecture root; cross-building is unsupported.
 Install steps run as root; builds run as a non-root builder

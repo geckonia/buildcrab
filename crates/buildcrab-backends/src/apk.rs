@@ -121,14 +121,15 @@ impl RecipeBackend for ApkBackend {
         // collection name the same tree when the two differ.
         // The rendered values are shell-split and sourced by
         // `abuild`, so the layout directories they carry must
-        // be shell-safe. The substituted prefix — container
+        // be expansion-safe. The substituted prefix — container
         // mount point or prepared root directory — is not the
         // host layout root and is checked by the executor at
         // resolution, before keygen runs.
-        validate_shell_safe(&other)?;
-        validate_shell_safe(&keys_dir)?;
-        let repodest = StepText::root_path(workdir(&other)?);
+        let repodest_path = workdir(&other)?;
         let keys_path = workdir(&keys_dir)?;
+        validate_expansion_safe(&other, repodest_path.as_str())?;
+        validate_expansion_safe(&keys_dir, keys_path.as_str())?;
+        let repodest = StepText::root_path(repodest_path);
         let keygen_step = Step::build(
             "abuild-keygen",
             BuildCommand::new("abuild-keygen", vec!["-a".into(), "-n".into()])?,
@@ -203,34 +204,28 @@ impl RecipeBackend for ApkBackend {
 /// pathname-expanded by `abuild`, the generated
 /// `PACKAGER_PRIVKEY` line is sourced from `abuild.conf`, and
 /// the same directories name artifact glob patterns, so a
-/// directory that is not shell-safe refuses instead of
+/// directory that is not expansion-safe refuses instead of
 /// splitting, expanding, or matching a different directory.
 /// The resolved prefix is checked by the executor; see
 /// `StepText::resolve_checked`.
-fn validate_shell_safe(path: &std::path::Path) -> Result<(), BackendError> {
-    let mut parts = 0;
-    for component in path.components() {
-        let std::path::Component::Normal(part) = component else {
-            continue;
-        };
-        let Some(part) = part.to_str() else {
-            return Err(BackendError::Unsupported(
-                "apk layout directory is not valid UTF-8".into(),
-            ));
-        };
-        if !buildcrab_core::runner::shell_safe_path(part) {
-            return Err(BackendError::Unsupported(format!(
-                "apk layout directory {path:?} cannot be carried in abuild environment"
-            )));
-        }
-        parts += 1;
+fn validate_expansion_safe(
+    path: &std::path::Path,
+    root_relative: &str,
+) -> Result<(), BackendError> {
+    // Check the complete root-relative rendering, leading
+    // slash included, never component by component: a `~`
+    // inside the path is a plain name character, and only a
+    // leading `~` or a `:~` sequence expands. Checking each
+    // component as a standalone path would refuse a safe
+    // nested directory such as `out/~cache` that the checked
+    // resolver accepts once the executor prefix is in front.
+    if buildcrab_core::runner::expansion_safe_path(root_relative) {
+        Ok(())
+    } else {
+        Err(BackendError::Unsupported(format!(
+            "apk layout directory {path:?} cannot be carried in abuild environment"
+        )))
     }
-    if parts == 0 {
-        return Err(BackendError::Unsupported(format!(
-            "apk layout directory {path:?} names no directory under the root"
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -384,9 +379,9 @@ mod tests {
         use buildcrab_core::contract::{DistroConfig, RootLayout};
         let layout = RootLayout::new(super::super::test_root())
             .unwrap()
-            .with_other("out/apk")
+            .with_other("out/~cache")
             .unwrap()
-            .with_home("home/abuild")
+            .with_home("home/~abuild")
             .unwrap();
         let request = BuildRequest::new(
             None,
@@ -401,11 +396,11 @@ mod tests {
         let steps = built.build_steps();
         assert_eq!(
             steps[1].env.get("REPODEST").map(|value| value.resolve("")),
-            Some("/out/apk".to_owned())
+            Some("/out/~cache".to_owned())
         );
         assert_eq!(
             steps[1].env.get("APK").map(|value| value.resolve("")),
-            Some("apk --keys-dir /home/abuild/.config/abuild".to_owned())
+            Some("apk --keys-dir /home/~abuild/.config/abuild".to_owned())
         );
         let patterns: Vec<&str> = built
             .artifact_specs()
@@ -415,15 +410,15 @@ mod tests {
         assert_eq!(
             patterns,
             [
-                "out/apk/**/*.apk",
-                "out/apk/**/APKINDEX.tar.gz",
-                "home/abuild/.config/abuild/*.rsa.pub",
+                "out/~cache/**/*.apk",
+                "out/~cache/**/APKINDEX.tar.gz",
+                "home/~abuild/.config/abuild/*.rsa.pub",
             ]
         );
     }
 
     #[test]
-    fn plan_refuses_shell_unsafe_layout_dirs_not_host_root() {
+    fn plan_refuses_expansion_unsafe_layout_dirs_not_host_root() {
         use buildcrab_core::contract::{DistroConfig, RootLayout};
         // The APK keys-dir value is shell-split by abuild and the
         // generated PACKAGER_PRIVKEY line is sourced from
@@ -433,7 +428,14 @@ mod tests {
         // against its mount point or prepared root directory and
         // refuses an unsafe prefix there — so an unsafe host
         // root alone still plans.
-        for segment in ["my root", "root$HOME", "root*", "root?", "root[0]"] {
+        for segment in [
+            "my root",
+            "root$HOME",
+            "root*",
+            "root?",
+            "root[0]",
+            "root%nil",
+        ] {
             let root = super::super::test_root().join(segment);
             let request = BuildRequest::new(
                 None,
@@ -455,6 +457,10 @@ mod tests {
                 .unwrap()
                 .with_other("out dir")
                 .unwrap(),
+            RootLayout::new(super::super::test_root())
+                .unwrap()
+                .with_other("out%nil")
+                .unwrap(),
         ] {
             let request = BuildRequest::new(
                 None,
@@ -467,6 +473,55 @@ mod tests {
             .unwrap();
             assert!(plan(&request).is_err());
         }
+    }
+
+    #[test]
+    fn plan_accepts_tilde_as_plain_name_character() {
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+        // A `~` that is not at the start of the resolved
+        // assignment value and does not follow a colon is a
+        // plain name character: the root-relative rendering
+        // carries a leading slash, so even a first layout
+        // component starting with `~` resolves under the
+        // executor prefix, never as tilde expansion.
+        let request = BuildRequest::new(
+            None,
+            "APKBUILD",
+            ".",
+            "x86_64",
+            DistroConfig::new("alpine").unwrap(),
+            RootLayout::new(super::super::test_root())
+                .unwrap()
+                .with_other("~cache")
+                .unwrap()
+                .with_home("~abuild")
+                .unwrap(),
+        )
+        .unwrap();
+        let built = plan(&request).unwrap();
+        assert_eq!(
+            built.build_steps()[1]
+                .env
+                .get("APK")
+                .map(|value| value.resolve("")),
+            Some("apk --keys-dir /~abuild/.config/abuild".to_owned())
+        );
+        // A colon cannot be carried in the root-relative
+        // rendering at all, so a `:~` layout directory
+        // refuses instead of tilde-expanding.
+        let request = BuildRequest::new(
+            None,
+            "APKBUILD",
+            ".",
+            "x86_64",
+            DistroConfig::new("alpine").unwrap(),
+            RootLayout::new(super::super::test_root())
+                .unwrap()
+                .with_other("out/:~cache")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(plan(&request).is_err());
     }
 
     #[test]
@@ -506,7 +561,8 @@ mod tests {
             ProcessExecutor, ProcessOutcome, RootSpec,
         };
 
-        // Host root and mount point differ: the plan environment
+        // Host layout root, engine bind source, and mount point
+        // differ: the plan environment
         // must address the root as the container sees it, or
         // keygen, signing, and collection name different trees.
         let request = BuildRequest::new(
@@ -515,7 +571,7 @@ mod tests {
             ".",
             "x86_64",
             DistroConfig::new("alpine").unwrap(),
-            RootLayout::new("/srv/root").unwrap(),
+            RootLayout::new(super::super::test_root()).unwrap(),
         )
         .unwrap();
         let built = plan(&request).unwrap();
@@ -534,7 +590,7 @@ mod tests {
         }
         let recording = Recording::default();
         let root = RootSpec::new(
-            PathBuf::from("/srv/root"),
+            super::super::test_engine_root(),
             "buildhost",
             BuildUser::abuild(1000, 1000).unwrap(),
         )
@@ -569,7 +625,17 @@ mod tests {
             "{env_args:?}"
         );
         assert!(
-            !env_args.iter().any(|arg| arg.contains("/srv/root")),
+            invocations.iter().all(|invocation| invocation
+                .args
+                .contains(&"--mount=type=bind,source=/srv/root,target=/buildroot".to_owned())),
+            "{invocations:?}"
+        );
+        let host_root = super::super::test_root().display().to_string();
+        let engine_root = super::super::test_engine_root().display().to_string();
+        assert!(
+            !env_args
+                .iter()
+                .any(|arg| arg.contains(&host_root) || arg.contains(&engine_root)),
             "{env_args:?}"
         );
         // The collected tree is the same tree: artifact specs are
@@ -591,7 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn container_executor_refuses_shell_unsafe_mount_point_before_keygen() {
+    fn container_executor_refuses_expansion_unsafe_mount_point_before_keygen() {
         use std::sync::{Arc, Mutex};
 
         use buildcrab_core::contract::{DistroConfig, RootLayout};
@@ -601,7 +667,8 @@ mod tests {
             ProcessExecutor, ProcessOutcome, RootSpec,
         };
 
-        // Safe host root, unsafe mount point: the prefix the
+        // Safe host layout and engine roots, unsafe mount point:
+        // the prefix the
         // executor substitutes into the shell-split `APK` value
         // is the mount point, so both steps refuse before keygen
         // runs instead of pointing apk at a split keys directory.
@@ -611,7 +678,7 @@ mod tests {
             ".",
             "x86_64",
             DistroConfig::new("alpine").unwrap(),
-            RootLayout::new("/srv/root").unwrap(),
+            RootLayout::new(super::super::test_root()).unwrap(),
         )
         .unwrap();
         let built = plan(&request).unwrap();
@@ -628,31 +695,33 @@ mod tests {
                 Ok(ProcessOutcome::exited(0))
             }
         }
-        let recording = Recording::default();
-        let root = RootSpec::new(
-            PathBuf::from("/srv/root"),
-            "buildhost",
-            BuildUser::abuild(1000, 1000).unwrap(),
-        )
-        .unwrap()
-        .with_mount_point(PosixPath::new("/build root").unwrap())
-        .unwrap();
-        let mut executor = ContainerExecutor::new(
-            ContainerEngine::Podman,
-            "example.invalid/alpine:latest",
-            root,
-            Box::new(recording.clone()),
-        )
-        .unwrap();
-        for step in built.build_steps() {
-            let error = executor.run_step(step, None).unwrap_err();
-            assert!(
-                error.message.contains("shell-safe"),
-                "{}: {}",
-                step.id,
-                error.message
-            );
+        for mount in ["/build root", "/build%nil"] {
+            let recording = Recording::default();
+            let root = RootSpec::new(
+                super::super::test_engine_root(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap()
+            .with_mount_point(PosixPath::new(mount).unwrap())
+            .unwrap();
+            let mut executor = ContainerExecutor::new(
+                ContainerEngine::Podman,
+                "example.invalid/alpine:latest",
+                root,
+                Box::new(recording.clone()),
+            )
+            .unwrap();
+            for step in built.build_steps() {
+                let error = executor.run_step(step, None).unwrap_err();
+                assert!(
+                    error.message.contains("expansion-safe"),
+                    "{mount} {}: {}",
+                    step.id,
+                    error.message
+                );
+            }
+            assert!(recording.0.lock().unwrap().is_empty(), "{mount}");
         }
-        assert!(recording.0.lock().unwrap().is_empty());
     }
 }

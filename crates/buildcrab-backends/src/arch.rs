@@ -498,23 +498,26 @@ mod tests {
     }
 
     #[test]
-    fn steps_run_under_shell_unsafe_mount_point() {
+    fn steps_run_under_expansion_unsafe_mount_point() {
         // No step text carries a root-relative path: install
         // argv is `deps/...`, the build workdir is typed, so a
-        // shell-unsafe mount point changes only the typed
+        // expansion-unsafe mount point changes only the typed
         // `--workdir`/`--mount` values.
         let (dir, request) = fixture(true);
         let plan = ArchBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        let invocations = super::super::run_steps_under_shell_unsafe_mount(plan.build_steps());
-        assert_eq!(invocations.len(), 1);
-        let args = &invocations[0].args;
-        assert!(
-            args.contains(&"--workdir=/build root/SOURCES".to_owned()),
-            "{args:?}"
-        );
-        assert!(args.contains(&"makepkg".to_owned()), "{args:?}");
+        for mount in ["/build root", "/build%nil"] {
+            let invocations =
+                super::super::run_steps_under_expansion_unsafe_mount(plan.build_steps(), mount);
+            assert_eq!(invocations.len(), 1, "{mount}");
+            let args = &invocations[0].args;
+            assert!(
+                args.contains(&format!("--workdir={mount}/SOURCES")),
+                "{mount}: {args:?}"
+            );
+            assert!(args.contains(&"makepkg".to_owned()), "{mount}: {args:?}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

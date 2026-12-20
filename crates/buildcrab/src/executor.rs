@@ -172,6 +172,29 @@ impl StepExecutor for RootExecutor {
         step: &Step,
         timeout: Option<Duration>,
     ) -> Result<StepOutcome, ExecutorError> {
+        // The step identity is set unconditionally: assuming an
+        // identity the engine cannot take fails the spawn, never
+        // silently downgrades the step to the engine identity.
+        // The platform refusal comes first, so every step on a
+        // platform without identity switching refuses as
+        // Unsupported, root-relative or literal.
+        let (uid, gid) = match step.run_as {
+            RunAs::Root => (0, 0),
+            RunAs::BuildUser => (self.build_uid, self.build_gid),
+        };
+        #[cfg(not(unix))]
+        {
+            let _ = (uid, gid);
+            return Err(ExecutorError::unsupported(format!(
+                "unsupported: step {:?} runs as {}; identity switching is not \
+                 supported on this platform",
+                step.id,
+                match step.run_as {
+                    RunAs::Root => "root",
+                    RunAs::BuildUser => "the build user",
+                }
+            )));
+        }
         // `None` is the root itself, per the core definition
         // every executor shares.
         let workdir = self.root.join(step.effective_workdir().relative());
@@ -179,9 +202,10 @@ impl StepExecutor for RootExecutor {
         // against the prepared root directory: the root as
         // this executor sees it, matching the container
         // executor resolving against its mount point. A root
-        // directory that is not shell-safe refuses before the
-        // step runs, the same refusal a shell-unsafe mount
-        // point gets in the container executor.
+        // directory that is not expansion-safe, or not
+        // absolute, refuses before the step runs, the same
+        // refusal an expansion-unsafe mount point gets in the
+        // container executor.
         // A non-UTF-8 root directory cannot be rendered into
         // step text; refuse a root-relative step instead of
         // lossy-rewriting the prefix onto a different tree.
@@ -215,26 +239,6 @@ impl StepExecutor for RootExecutor {
                 ExecutorError::invocation(format!("step {:?}: {error}", step.id))
             })?;
             resolved_env.push((key.clone(), resolved));
-        }
-        // The step identity is set unconditionally: assuming an
-        // identity the engine cannot take fails the spawn, never
-        // silently downgrades the step to the engine identity.
-        let (uid, gid) = match step.run_as {
-            RunAs::Root => (0, 0),
-            RunAs::BuildUser => (self.build_uid, self.build_gid),
-        };
-        #[cfg(not(unix))]
-        {
-            let _ = (uid, gid);
-            return Err(ExecutorError::unsupported(format!(
-                "unsupported: step {:?} runs as {}; identity switching is not \
-                 supported on this platform",
-                step.id,
-                match step.run_as {
-                    RunAs::Root => "root",
-                    RunAs::BuildUser => "the build user",
-                }
-            )));
         }
         // Step environment, applied to the step program only.
         // On the helper path it travels as argv data and is set
@@ -863,39 +867,47 @@ mod tests {
     }
 
     #[test]
-    fn shell_unsafe_root_refuses_root_relative_step_before_spawn() {
+    fn expansion_unsafe_root_refuses_root_relative_step_before_spawn() {
         use std::collections::BTreeMap;
 
         use buildcrab_core::runner::{PosixPath, StepText};
 
-        // The in-root counterpart of a shell-unsafe mount
-        // point: the prepared root directory is the substituted
-        // prefix, so a root-relative step refuses before spawn
-        // instead of shell-splitting the resolved path.
+        // The in-root counterpart of an expansion-unsafe
+        // mount point: the prepared root directory is the
+        // substituted prefix, so a root-relative step refuses
+        // before spawn instead of shell-splitting or
+        // macro-expanding the resolved path.
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("my root");
-        std::fs::create_dir_all(&root).unwrap();
-        let mut executor = executor(&root);
-        let root_step = Step::build(
-            "probe",
-            BuildCommand::new("sh", vec!["-c".into(), "echo ran".into()]).unwrap(),
-        )
-        .with_env(BTreeMap::from([(
-            "DEST".to_owned(),
-            StepText::root_path(PosixPath::new("/OTHER").unwrap()),
-        )]));
-        let error = executor.run_step(&root_step, None).unwrap_err();
-        assert_eq!(
-            error.kind,
-            buildcrab_core::install::ExecutorErrorKind::Invocation
-        );
-        assert!(error.message.contains("shell-safe"), "{}", error.message);
-        // A step carrying no root-relative path is typed argv
-        // and runs under the same root.
-        let outcome = executor
-            .run_step(&step("sh", &["-c", "echo ran"]), None)
-            .unwrap();
-        assert_eq!(outcome.exit_code, Some(0), "{}", outcome.output);
+        for segment in ["my root", "root%nil", "root:~root"] {
+            let root = dir.path().join(segment);
+            std::fs::create_dir_all(&root).unwrap();
+            let mut executor = executor(&root);
+            let root_step = Step::build(
+                "probe",
+                BuildCommand::new("sh", vec!["-c".into(), "echo ran".into()]).unwrap(),
+            )
+            .with_env(BTreeMap::from([(
+                "DEST".to_owned(),
+                StepText::root_path(PosixPath::new("/OTHER").unwrap()),
+            )]));
+            let error = executor.run_step(&root_step, None).unwrap_err();
+            assert_eq!(
+                error.kind,
+                buildcrab_core::install::ExecutorErrorKind::Invocation,
+                "{segment}"
+            );
+            assert!(
+                error.message.contains("expansion-safe"),
+                "{segment}: {}",
+                error.message
+            );
+            // A step carrying no root-relative path is typed
+            // argv and runs under the same root.
+            let outcome = executor
+                .run_step(&step("sh", &["-c", "echo ran"]), None)
+                .unwrap();
+            assert_eq!(outcome.exit_code, Some(0), "{segment}: {}", outcome.output);
+        }
     }
 
     #[test]
@@ -924,5 +936,45 @@ mod tests {
             buildcrab_core::install::ExecutorErrorKind::Invocation
         );
         assert!(error.message.contains("UTF-8"), "{}", error.message);
+    }
+
+    #[test]
+    fn relative_or_empty_root_refuses_root_relative_step_before_spawn() {
+        use std::collections::BTreeMap;
+
+        use buildcrab_core::runner::{PosixPath, StepText};
+
+        // A relative root prefix resolves against the step
+        // workdir (`root/SOURCES/root/OTHER`) and an empty one
+        // at the filesystem root (`/OTHER`); neither names the
+        // prepared root, so the step refuses before spawn.
+        for root in ["root", ""] {
+            let mut executor = RootExecutor::new(
+                PathBuf::from(root),
+                PathBuf::from("home/abuild"),
+                current_id("-u"),
+                current_id("-g"),
+            );
+            let step = Step::build(
+                "probe",
+                BuildCommand::new("sh", vec!["-c".into(), "echo ran".into()]).unwrap(),
+            )
+            .with_workdir(PosixPath::new("/SOURCES").unwrap())
+            .with_env(BTreeMap::from([(
+                "DEST".to_owned(),
+                StepText::root_path(PosixPath::new("/OTHER").unwrap()),
+            )]));
+            let error = executor.run_step(&step, None).unwrap_err();
+            assert_eq!(
+                error.kind,
+                buildcrab_core::install::ExecutorErrorKind::Invocation,
+                "{root:?}"
+            );
+            assert!(
+                error.message.contains("not absolute"),
+                "{root:?}: {}",
+                error.message
+            );
+        }
     }
 }

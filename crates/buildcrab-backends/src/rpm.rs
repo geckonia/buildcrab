@@ -1231,11 +1231,12 @@ mod tests {
             ProcessExecutor, ProcessOutcome, RootSpec,
         };
 
-        // Host root and mount point differ: `_topdir` must
+        // Host layout root, engine bind source, and mount point
+        // differ: `_topdir` must
         // address the topdir as the container sees it, or
         // rpmbuild writes outside the collected tree.
         let (dir, _) = plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
-        let layout = RootLayout::new("/srv/root")
+        let layout = RootLayout::new(crate::test_root())
             .unwrap()
             .with_sources("TOPDIR/SOURCES")
             .unwrap()
@@ -1274,7 +1275,7 @@ mod tests {
         }
         let recording = Recording::default();
         let root = RootSpec::new(
-            PathBuf::from("/srv/root"),
+            crate::test_engine_root(),
             "buildhost",
             BuildUser::abuild(1000, 1000).unwrap(),
         )
@@ -1293,17 +1294,24 @@ mod tests {
             args.contains(&"_topdir /buildroot/TOPDIR".to_owned()),
             "{args:?}"
         );
-        // The bind mount source names the host root; no step
-        // argument may.
         assert!(
-            !args.iter().any(|arg| arg.contains("_topdir /srv/root")),
+            args.contains(&"--mount=type=bind,source=/srv/root,target=/buildroot".to_owned()),
             "{args:?}"
         );
+        // The bind mount source names the engine root; no step
+        // argument may name either root prefix.
+        for root in [crate::test_root(), crate::test_engine_root()] {
+            let leaked_topdir = format!("_topdir {}", root.display());
+            assert!(
+                !args.iter().any(|arg| arg.contains(&leaked_topdir)),
+                "{args:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn container_executor_refuses_shell_unsafe_mount_point_for_topdir() {
+    fn container_executor_refuses_expansion_unsafe_mount_point_for_topdir() {
         use std::sync::{Arc, Mutex};
 
         use buildcrab_core::contract::{DistroConfig, RootLayout};
@@ -1317,7 +1325,7 @@ mod tests {
         // unsafe mount point refuses before rpmbuild runs, the
         // same shape as the apk signing environment.
         let (dir, _) = plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
-        let layout = RootLayout::new("/srv/root")
+        let layout = RootLayout::new(crate::test_root())
             .unwrap()
             .with_sources("TOPDIR/SOURCES")
             .unwrap()
@@ -1354,27 +1362,110 @@ mod tests {
                 Ok(ProcessOutcome::exited(0))
             }
         }
-        let recording = Recording::default();
-        let root = RootSpec::new(
-            PathBuf::from("/srv/root"),
-            "buildhost",
-            BuildUser::abuild(1000, 1000).unwrap(),
+        // `/build%nil` is shell-safe text but RPM macro
+        // syntax: `_topdir /build%nil/TOPDIR` expands to
+        // `/build/TOPDIR`, outside the mount, so it refuses
+        // the same way a whitespace mount point does.
+        for mount in ["/build root", "/build%nil"] {
+            let recording = Recording::default();
+            let root = RootSpec::new(
+                crate::test_engine_root(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap()
+            .with_mount_point(PosixPath::new(mount).unwrap())
+            .unwrap();
+            let mut executor = ContainerExecutor::new(
+                ContainerEngine::Podman,
+                "example.invalid/rpm:latest",
+                root,
+                Box::new(recording.clone()),
+            )
+            .unwrap();
+            let error = executor
+                .run_step(&built.build_steps()[0], None)
+                .unwrap_err();
+            assert!(
+                error.message.contains("expansion-safe"),
+                "{mount}: {}",
+                error.message
+            );
+            assert!(recording.0.lock().unwrap().is_empty(), "{mount}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plan_accepts_tilde_layout_topdir() {
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+
+        // The layout topdir is root-relative, so a first
+        // component starting with `~` renders under the
+        // executor prefix as a plain name character.
+        let (dir, _) = plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let layout = RootLayout::new(crate::test_root())
+            .unwrap()
+            .with_sources("~top/SOURCES")
+            .unwrap()
+            .with_build("~top/BUILD")
+            .unwrap()
+            .with_other("~top/OTHER")
+            .unwrap()
+            .with_rpms("~top/RPMS")
+            .unwrap()
+            .with_srpms("~top/SRPMS")
+            .unwrap();
+        let request = BuildRequest::new(
+            None,
+            "demo.spec",
+            dir.clone(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            layout,
         )
-        .unwrap()
-        .with_mount_point(PosixPath::new("/build root").unwrap())
         .unwrap();
-        let mut executor = ContainerExecutor::new(
-            ContainerEngine::Podman,
-            "example.invalid/rpm:latest",
-            root,
-            Box::new(recording.clone()),
+        assert!(
+            RpmBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .is_ok()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plan_refuses_macro_syntax_in_layout_topdir() {
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+
+        // The layout topdir becomes the `_topdir` macro body;
+        // `%nil` in it would expand away before rpmbuild uses
+        // the path, so planning refuses it.
+        let (dir, _) = plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let layout = RootLayout::new(crate::test_root())
+            .unwrap()
+            .with_sources("TOP%nil/SOURCES")
+            .unwrap()
+            .with_build("TOP%nil/BUILD")
+            .unwrap()
+            .with_other("TOP%nil/OTHER")
+            .unwrap()
+            .with_rpms("TOP%nil/RPMS")
+            .unwrap()
+            .with_srpms("TOP%nil/SRPMS")
+            .unwrap();
+        let request = BuildRequest::new(
+            None,
+            "demo.spec",
+            dir.clone(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            layout,
         )
         .unwrap();
-        let error = executor
-            .run_step(&built.build_steps()[0], None)
+        let error = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap_err();
-        assert!(error.message.contains("shell-safe"), "{}", error.message);
-        assert!(recording.0.lock().unwrap().is_empty());
+        assert!(error.to_string().contains("expansion-safe"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

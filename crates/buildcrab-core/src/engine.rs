@@ -77,14 +77,18 @@ pub fn run(
         state.log(format!("reason {reason}"));
     }
 
+    // Snapshot artifact-matching files before any partial
+    // collection can run: a reused root's previous outputs are
+    // stale, and a prepare_root failure collects a partial
+    // manifest too, so the snapshot must precede it. Refreshed
+    // after preparation so staged files matching an artifact
+    // glob are stale for later stages as well.
+    state.artifact_snapshot =
+        snapshot_artifacts(request.root_layout().root(), plan.artifact_specs());
     if let Err(failure) = prepare_root(request, mode, &plan, &mut state) {
         state.collect_partial(request, backend.id(), &plan);
         return state.finish_failure(request, Stage::Init, failure, None);
     }
-    // Artifact-matching files already in the root (a reused
-    // root's previous outputs, staged source files matching an
-    // artifact glob) are stale: snapshot them so collection
-    // counts only what this run's steps produce.
     state.artifact_snapshot =
         snapshot_artifacts(request.root_layout().root(), plan.artifact_specs());
     state.add_duration(Stage::Init, state.started.elapsed());
@@ -2413,6 +2417,33 @@ mod tests {
         );
         assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
         assert_eq!(verdict.manifest().artifacts().len(), 1);
+    }
+
+    #[test]
+    fn prepare_failure_partial_manifest_excludes_stale_artifacts() {
+        // A reused root carrying a previous run's output, then
+        // preparation fails (staging a missing file): the
+        // partial manifest must not list the stale output as
+        // this run's.
+        let fixture = make_fixture();
+        let root = fixture.request.root_layout().root().to_owned();
+        fs::create_dir_all(root.join("OTHER")).unwrap();
+        fs::write(root.join("OTHER/pkg.fake"), b"stale").unwrap();
+        let mut backend = FakeBackend::new(Behavior::Success);
+        backend.extra_staging = vec![StagingEntry {
+            label: "missing".into(),
+            source: StagingSource::File(PathBuf::from("missing.txt")),
+            destination: PathBuf::from("SOURCES/missing.txt"),
+        }];
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(&fixture.request, &registry(backend), &mut executor);
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert_eq!(verdict.stage().known(), Some(Stage::Init));
+        assert!(
+            verdict.manifest().artifacts().is_empty(),
+            "stale artifact entered the partial manifest: {verdict:?}"
+        );
+        assert!(executor.ran.is_empty());
     }
 
     #[test]

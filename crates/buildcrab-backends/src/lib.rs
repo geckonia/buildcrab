@@ -160,9 +160,14 @@ pub(crate) fn validate_request(request: &BuildRequest) -> Result<(), BackendErro
             "target architecture is not a concrete architecture".into(),
         ));
     }
-    validate_token("target distro", request.distro().id())?;
+    // Distro/release are canonical contract names (OBS project
+    // vocabulary, exact spelling); the lowercase arch token
+    // rule does not apply to them.
+    buildcrab_core::contract::validate_canonical_distro(request.distro().id())
+        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
     if let Some(release) = request.distro().release() {
-        validate_token("target distro release", release)?;
+        buildcrab_core::contract::validate_canonical_release(release)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
     }
     Ok(())
 }

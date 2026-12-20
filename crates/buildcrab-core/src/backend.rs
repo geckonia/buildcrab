@@ -150,7 +150,12 @@ impl<'a> PlanContext<'a> {
 }
 
 /// One claimed entry as static backend data; converted to the
-/// contract [`ClaimedEntry`] for info output.
+/// contract [`ClaimedEntry`] for info output. `distro` and
+/// `release` are canonical
+/// ([`crate::contract::validate_canonical_distro`], OBS project
+/// vocabulary preferred) and match the request target by exact
+/// string; a non-canonical entry fails info conversion as
+/// [`BackendError::Unsupported`] and never matches a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Claimed {
     pub format: &'static str,

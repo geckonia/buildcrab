@@ -90,7 +90,8 @@ pub fn rpmbuild_command_for_stage(
     let config = &staged;
     validate_recipe_path(request.recipe())?;
     validate_token("target architecture", request.arch())?;
-    validate_token("target distro", request.distro().id())?;
+    buildcrab_core::contract::validate_canonical_distro(request.distro().id())
+        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
     let Some(recipe) = request.recipe().to_str() else {
         return Err(BackendError::InvalidRecipe(
             "recipe path is not valid UTF-8".into(),

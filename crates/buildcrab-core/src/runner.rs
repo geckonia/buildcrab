@@ -1773,6 +1773,229 @@ struct ContainerRun {
     name: String,
 }
 
+/// Long `podman run` / `docker run` options that take a value.
+/// The runtime section ends at the first positional (the image);
+/// knowing which options consume the next token is what keeps a
+/// value, the image, and the container command apart. An unknown
+/// option without `=` stops the scan: whether it takes a value
+/// is unknowable here, and stopping can only lose a later caller
+/// `--name` (the injected name then stands, or the duplicate
+/// fails the run), never let a value or a token after the image
+/// name the container to remove.
+const RUN_VALUE_OPTIONS: &[&str] = &[
+    "add-host",
+    "annotation",
+    "arch",
+    "attach",
+    "authfile",
+    "blkio-weight",
+    "blkio-weight-device",
+    "cap-add",
+    "cap-drop",
+    "cgroup-conf",
+    "cgroup-parent",
+    "cgroupns",
+    "cgroups",
+    "cidfile",
+    "conmon-pidfile",
+    "cpu-count",
+    "cpu-percent",
+    "cpu-period",
+    "cpu-quota",
+    "cpu-rt-period",
+    "cpu-rt-runtime",
+    "cpu-shares",
+    "cpus",
+    "cpuset-cpus",
+    "cpuset-mems",
+    "detach-keys",
+    "device",
+    "device-cgroup-rule",
+    "device-read-bps",
+    "device-read-iops",
+    "device-write-bps",
+    "device-write-iops",
+    "dns",
+    "dns-option",
+    "dns-search",
+    "entrypoint",
+    "env",
+    "env-file",
+    "expose",
+    "gidmap",
+    "gpus",
+    "group-add",
+    "health-cmd",
+    "health-interval",
+    "health-max-log-count",
+    "health-max-log-size",
+    "health-on-failure",
+    "health-retries",
+    "health-start-period",
+    "health-startup-cmd",
+    "health-startup-interval",
+    "health-startup-retries",
+    "health-startup-success",
+    "health-startup-timeout",
+    "health-timeout",
+    "hostname",
+    "image-volume",
+    "io-maxbandwidth",
+    "io-maxiops",
+    "ip",
+    "ip6",
+    "ipc",
+    "isolation",
+    "kernel-memory",
+    "label",
+    "label-file",
+    "link",
+    "link-local-ip",
+    "log-driver",
+    "log-opt",
+    "mac-address",
+    "memory",
+    "memory-reservation",
+    "memory-swap",
+    "memory-swappiness",
+    "mount",
+    "name",
+    "net",
+    "network",
+    "network-alias",
+    "oom-score-adj",
+    "os",
+    "passwd-entry",
+    "personality",
+    "pid",
+    "pids-limit",
+    "platform",
+    "pod",
+    "pod-id-file",
+    "publish",
+    "pull",
+    "requires",
+    "restart",
+    "retry",
+    "retry-delay",
+    "runtime",
+    "runtime-flag",
+    "sdnotify",
+    "secret",
+    "security-opt",
+    "shm-size",
+    "shm-size-systemd",
+    "stop-signal",
+    "stop-timeout",
+    "storage-opt",
+    "subgidname",
+    "subuidname",
+    "sysctl",
+    "systemd",
+    "time",
+    "timeout",
+    "tmpfs",
+    "tz",
+    "uidmap",
+    "ulimit",
+    "umask",
+    "unsetenv",
+    "user",
+    "userns",
+    "uts",
+    "variant",
+    "volume",
+    "volumes-from",
+    "workdir",
+];
+
+/// Long `run` options that take no value.
+const RUN_BOOL_OPTIONS: &[&str] = &[
+    "detach",
+    "help",
+    "http-proxy",
+    "init",
+    "interactive",
+    "no-healthcheck",
+    "oom-kill-disable",
+    "privileged",
+    "publish-all",
+    "read-only",
+    "read-only-tmpfs",
+    "replace",
+    "rm",
+    "rmi",
+    "sig-proxy",
+    "tls-verify",
+    "tty",
+    "unsetenv-all",
+    "version",
+];
+
+/// The `--name` / `--cidfile` in the runtime section of a
+/// `run` argv: options before the image positional only, with
+/// `--` ending the section and value-taking options consuming
+/// their value even when it looks like an option. Tokens after
+/// the image are the container command; a `--name=` there names
+/// nothing the executor may remove.
+fn runtime_name_cidfile(args: &[String]) -> (Option<String>, Option<String>) {
+    let mut name = None;
+    let mut cidfile = None;
+    let mut index = 1;
+    while index < args.len() {
+        let arg = &args[index];
+        index += 1;
+        if arg == "--" || !arg.starts_with('-') || arg == "-" {
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (option, inline) = match long.split_once('=') {
+                Some((option, value)) => (option, Some(value.to_owned())),
+                None => (long, None),
+            };
+            let value = match inline {
+                Some(value) => Some(value),
+                None if RUN_VALUE_OPTIONS.contains(&option) => {
+                    let value = args.get(index).cloned();
+                    index += 1;
+                    value
+                }
+                None if RUN_BOOL_OPTIONS.contains(&option) => None,
+                None => break,
+            };
+            match option {
+                "name" => name = value,
+                "cidfile" => cidfile = value,
+                _ => {}
+            }
+            continue;
+        }
+        // Short cluster: value-taking letters consume the rest
+        // of the token or the next token; boolean letters
+        // (`-ditP`) continue the cluster. An unknown letter
+        // stops the scan: whether it takes a value is unknowable
+        // here, and stopping can only lose a later `--name`.
+        let cluster = arg[1..].split('=').next().unwrap_or_default();
+        let mut stop = false;
+        for (offset, letter) in cluster.char_indices() {
+            if "acehlmpuvw".contains(letter) {
+                if offset + letter.len_utf8() == cluster.len() && !arg.contains('=') {
+                    index += 1;
+                }
+                break;
+            }
+            if !"ditP".contains(letter) {
+                stop = true;
+                break;
+            }
+        }
+        if stop {
+            break;
+        }
+    }
+    (name, cidfile)
+}
+
 fn container_run(invocation: &Invocation) -> Option<(ContainerRun, Invocation)> {
     let program_name = Path::new(&invocation.program)
         .file_name()
@@ -1782,20 +2005,7 @@ fn container_run(invocation: &Invocation) -> Option<(ContainerRun, Invocation)> 
     {
         return None;
     }
-    let mut name = None;
-    let mut cidfile = None;
-    let mut args = invocation.args.iter();
-    while let Some(arg) = args.next() {
-        if let Some(value) = arg.strip_prefix("--name=") {
-            name = Some(value.to_owned());
-        } else if arg == "--name" {
-            name = args.next().cloned();
-        } else if let Some(value) = arg.strip_prefix("--cidfile=") {
-            cidfile = Some(value.to_owned());
-        } else if arg == "--cidfile" {
-            cidfile = args.next().cloned();
-        }
-    }
+    let (name, cidfile) = runtime_name_cidfile(&invocation.args);
     if let Some(name) = name {
         return Some((
             ContainerRun {
@@ -1923,11 +2133,12 @@ impl ProcessExecutor for SystemExecutor {
         // output collected so far survives a drain deadline.
         enum Chunk {
             Data(Vec<u8>),
+            ReadError(String),
             Done,
         }
         let (sender, receiver) = std::sync::mpsc::channel::<Chunk>();
         let mut readers = 0usize;
-        let pipes: [Option<Box<dyn Read + Send>>; 2] = [
+        let mut pipes: [Option<Box<dyn Read + Send>>; 2] = [
             child
                 .stdout
                 .take()
@@ -1937,18 +2148,30 @@ impl ProcessExecutor for SystemExecutor {
                 .take()
                 .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
         ];
-        for mut pipe in pipes.into_iter().flatten() {
+        for (name, mut pipe) in [("stdout", pipes[0].take()), ("stderr", pipes[1].take())]
+            .into_iter()
+            .filter_map(|(name, pipe)| pipe.map(|pipe| (name, pipe)))
+        {
             readers += 1;
             let sender = sender.clone();
             std::thread::spawn(move || {
                 let mut buffer = [0u8; 8192];
                 loop {
                     match pipe.read(&mut buffer) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
                         Ok(read) => {
                             if sender.send(Chunk::Data(buffer[..read].to_vec())).is_err() {
                                 return;
                             }
+                        }
+                        // A read error is output loss, recorded in
+                        // the step output like the adapter
+                        // executor records it, never silent EOF.
+                        Err(error) => {
+                            let _ = sender.send(Chunk::ReadError(format!(
+                                "\n[buildcrab: reading step {name} failed: {error}]\n"
+                            )));
+                            return;
                         }
                     }
                 }
@@ -1972,6 +2195,10 @@ impl ProcessExecutor for SystemExecutor {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 match receiver.recv_timeout(remaining) {
                     Ok(Chunk::Data(chunk)) => output.extend_from_slice(&chunk),
+                    Ok(Chunk::ReadError(message)) => {
+                        output.extend_from_slice(message.as_bytes());
+                        *readers_done += 1;
+                    }
                     Ok(Chunk::Done) => *readers_done += 1,
                     Err(_) => return *readers_done >= readers,
                 }
@@ -1990,9 +2217,9 @@ impl ProcessExecutor for SystemExecutor {
                 &mut readers_done,
                 std::time::Duration::from_millis(10),
             );
-            match child.try_wait().map_err(process_error)? {
-                Some(status) => break status,
-                None => {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
                     if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                         timed_out = true;
                         // Killing only the container client leaves
@@ -2003,8 +2230,32 @@ impl ProcessExecutor for SystemExecutor {
                         }
                         kill_process_group(pid);
                         let _ = child.kill();
-                        break child.wait().map_err(process_error)?;
+                        match child.wait() {
+                            Ok(status) => break status,
+                            Err(error) => {
+                                collect(
+                                    &receiver,
+                                    &mut output,
+                                    &mut readers_done,
+                                    PIPE_DRAIN_GRACE,
+                                );
+                                return Err(process_error(error));
+                            }
+                        }
                     }
+                }
+                Err(error) => {
+                    // The child state is unknowable; remove the
+                    // container, kill the group, and reap before
+                    // reporting, never leaving either running.
+                    if let Some(container) = &container {
+                        container.remove();
+                    }
+                    kill_process_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    collect(&receiver, &mut output, &mut readers_done, PIPE_DRAIN_GRACE);
+                    return Err(process_error(error));
                 }
             }
         };
@@ -4255,5 +4506,66 @@ mod tests {
             log.lines().any(|line| line == format!("rm -f {name}")),
             "container was not removed by name: {log}"
         );
+    }
+
+    #[test]
+    fn container_name_after_image_is_ignored() {
+        // A step argument naming another container must not
+        // hijack timeout cleanup: the executor injects its own
+        // name and removes that.
+        for args in [
+            vec!["run", "--rm", "image", "tool", "--name=other"],
+            vec!["run", "--rm", "image", "tool", "--cidfile=/tmp/other"],
+            vec!["run", "--rm", "--", "image", "--name=other"],
+            vec!["run", "--env", "--name=other", "image", "true"],
+            vec!["run", "-e", "--name=other", "image", "true"],
+        ] {
+            let invocation = Invocation {
+                program: "podman".into(),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            };
+            let (container, rewritten) = container_run(&invocation).unwrap();
+            assert_ne!(container.name, "other", "{args:?}");
+            assert!(
+                rewritten
+                    .args
+                    .iter()
+                    .any(|arg| arg == &format!("--name={}", container.name)),
+                "{args:?}: {rewritten:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_name_before_image_is_honoured() {
+        for (args, expected) in [
+            (vec!["run", "--name=mine", "image", "--name=other"], "mine"),
+            (vec!["run", "--name", "mine", "image", "true"], "mine"),
+            (
+                vec!["run", "--env=K=V", "--name=mine", "image", "true"],
+                "mine",
+            ),
+        ] {
+            let invocation = Invocation {
+                program: "docker".into(),
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            };
+            let (container, rewritten) = container_run(&invocation).unwrap();
+            assert_eq!(container.name, expected, "{args:?}");
+            assert_eq!(rewritten.args, invocation.args, "{args:?}");
+        }
+        // A cidfile before the image is honoured the same way.
+        let invocation = Invocation {
+            program: "podman".into(),
+            args: vec![
+                "run".into(),
+                "--cidfile=/tmp/mine.cid".into(),
+                "image".into(),
+                "--name=other".into(),
+            ],
+        };
+        let (container, rewritten) = container_run(&invocation).unwrap();
+        assert_eq!(container.name, "\0cidfile:/tmp/mine.cid");
+        assert_eq!(rewritten.args, invocation.args);
     }
 }

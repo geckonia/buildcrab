@@ -647,10 +647,18 @@ snapshot_package() {
                 continue
                 ;;
         esac
+        # Only the binary's own format directory: empty
+        # directories in the other format dirs are unlisted
+        # evidence the comparator diffs.
+        case "$name" in
+            *.rpm) fmt=rpm ;;
+            *.deb) fmt=deb ;;
+            *.pkg.tar.zst|*.pkg.tar.xz|*.pkg.tar.gz) fmt=arch ;;
+            *.flatpak) fmt=flatpak ;;
+            *) fmt="" ;;
+        esac
         mkdir -p "$dir/files/$(dirname "$name")" \
-            "$dir/rpm/$(dirname "$name")" "$dir/deb/$(dirname "$name")" \
-            "$dir/arch/$(dirname "$name")" \
-            "$dir/flatpak/$(dirname "$name")" \
+            ${fmt:+"$dir/$fmt/$(dirname "$name")"} \
             || { echo "$arm/$pkg: cannot create snapshot dirs for $name" >&2; continue; }
         # A listed binary that does not download, or an rpm
         # query that fails on it, is missing evidence for this

@@ -1,6 +1,6 @@
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 
-//! Identity-drop helper probes against the built binary.
+//! Linux identity-drop helper probes against the built binary.
 //!
 //! These live in an integration test so Cargo builds the
 //! matching `buildcrab` binary and names it through

@@ -1048,6 +1048,8 @@ fn flatpak_broken_fails_closed() {
 /// refuses Unsupported naming the construct instead of running
 /// the step with inherited groups. Mandatory in the smoke
 /// tier; `sudo` and `unshare` absence is a failure, not a skip.
+/// Linux-only, like the identity drop it proves.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
 fn engine_setgroups_drop_and_denial() {

@@ -32,7 +32,10 @@
 //! the step never runs with inherited supplementary groups or
 //! a downgraded identity. A step already at the engine's exact
 //! identity runs directly and keeps that identity's groups,
-//! which are the correct groups for it.
+//! which are the correct groups for it. Identity switching is
+//! Linux-only: on other Unix platforms a differing identity
+//! refuses as Unsupported, and on non-Unix platforms every
+//! step refuses as Unsupported.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -69,6 +72,8 @@ pub struct RootExecutor {
     build_uid: u32,
     build_gid: u32,
     /// This binary, re-executed as the identity-drop helper.
+    /// Linux-only, like the identity drop itself.
+    #[cfg(target_os = "linux")]
     helper: Option<PathBuf>,
 }
 
@@ -81,6 +86,7 @@ impl RootExecutor {
             home,
             build_uid,
             build_gid,
+            #[cfg(target_os = "linux")]
             helper: std::env::current_exe().ok(),
         }
     }
@@ -89,7 +95,7 @@ impl RootExecutor {
     /// the current executable. Crate-private: production
     /// surfaces always re-execute this binary; tests name the
     /// built binary explicitly.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn with_helper_program(mut self, helper: PathBuf) -> Self {
         self.helper = Some(helper);
         self
@@ -268,45 +274,60 @@ impl StepExecutor for RootExecutor {
             && rustix::process::getegid().as_raw() == gid;
         #[cfg(not(unix))]
         let same_identity = true;
+        #[cfg(target_os = "linux")]
         let mut denial_file: Option<tempfile::NamedTempFile> = None;
         let mut command;
         if same_identity {
             command = Command::new(step.command.program());
             command.args(&args).env_clear().envs(&env);
         } else {
-            let Some(helper) = &self.helper else {
+            #[cfg(not(target_os = "linux"))]
+            {
                 return Err(ExecutorError::unsupported(format!(
-                    "unsupported: step {:?} runs as {uid}:{gid}; the engine \
-                     cannot locate its own binary for the setgroups identity \
-                     drop, refusing instead of inheriting supplementary groups",
+                    "unsupported: step {:?} runs as {uid}:{gid}; identity \
+                     switching (setgroups/setgid/setuid) is not supported \
+                     on this platform, refusing instead of inheriting \
+                     supplementary groups or a downgraded identity",
                     step.id
                 )));
-            };
-            let denial = tempfile::NamedTempFile::new().map_err(|error| {
-                ExecutorError::other(format!(
-                    "cannot create identity-drop report file for step {:?}: {error}",
-                    step.id
-                ))
-            })?;
-            command = Command::new(helper);
-            command
-                .arg(EXEC_AS_TOKEN)
-                .arg(uid.to_string())
-                .arg(gid.to_string())
-                .arg(denial.path())
-                .arg(env.len().to_string());
-            for (key, value) in &env {
-                let mut entry = key.clone();
-                entry.push("=");
-                entry.push(value);
-                command.arg(entry);
             }
-            command.arg("--").arg(step.command.program());
-            command.args(&args);
-            // No step environment in the helper: it applies the
-            // argv-carried environment after dropping identity.
-            command.env_clear();
-            denial_file = Some(denial);
+            #[cfg(target_os = "linux")]
+            {
+                let Some(helper) = &self.helper else {
+                    return Err(ExecutorError::unsupported(format!(
+                        "unsupported: step {:?} runs as {uid}:{gid}; the engine \
+                         cannot locate its own binary for the setgroups \
+                         identity drop, refusing instead of inheriting \
+                         supplementary groups",
+                        step.id
+                    )));
+                };
+                let denial = tempfile::NamedTempFile::new().map_err(|error| {
+                    ExecutorError::other(format!(
+                        "cannot create identity-drop report file for step {:?}: {error}",
+                        step.id
+                    ))
+                })?;
+                command = Command::new(helper);
+                command
+                    .arg(EXEC_AS_TOKEN)
+                    .arg(uid.to_string())
+                    .arg(gid.to_string())
+                    .arg(denial.path())
+                    .arg(env.len().to_string());
+                for (key, value) in &env {
+                    let mut entry = key.clone();
+                    entry.push("=");
+                    entry.push(value);
+                    command.arg(entry);
+                }
+                command.arg("--").arg(step.command.program());
+                command.args(&args);
+                // No step environment in the helper: it applies the
+                // argv-carried environment after dropping identity.
+                command.env_clear();
+                denial_file = Some(denial);
+            }
         }
         command
             .current_dir(&workdir)
@@ -391,6 +412,7 @@ impl StepExecutor for RootExecutor {
         // the drop so the dropped identity needs no write
         // permission on it. That is an executor refusal, never
         // a step outcome with the helper's exit code.
+        #[cfg(target_os = "linux")]
         if let Some(denial) = &denial_file {
             let report = std::fs::read_to_string(denial.path()).unwrap_or_default();
             if let Some((kind, message)) = report.split_once('\t') {
@@ -460,23 +482,27 @@ fn collect_late(
 /// report file (opened before the drop) as
 /// `<kind>\t<message>` and exits 125, so the executor reports
 /// a refusal instead of a step outcome. Returns `None` when
-/// `args` does not select the helper.
+/// `args` does not select the helper. The drop is Linux-only;
+/// elsewhere the token refuses with exit 125.
 pub(crate) fn run_exec_helper(args: &[OsString]) -> Option<i32> {
     if args.first().map(OsString::as_os_str) != Some(std::ffi::OsStr::new(EXEC_AS_TOKEN)) {
         return None;
     }
-    #[cfg(not(unix))]
-    {
-        eprintln!("unsupported: identity switching is not supported on this platform");
-        return Some(125);
-    }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         Some(exec_helper(&args[1..]))
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!(
+            "unsupported: identity switching (setgroups/setgid/setuid) \
+             is not supported on this platform"
+        );
+        Some(125)
+    }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn exec_helper(args: &[OsString]) -> i32 {
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
@@ -550,7 +576,7 @@ fn exec_helper(args: &[OsString]) -> i32 {
 /// `setgid`, then `setuid`, then verify supplementary groups
 /// are empty and real/effective uid/gid are the target. Every
 /// denial names its construct; nothing is inherited silently.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn drop_identity(uid: u32, gid: u32) -> Result<(), String> {
     use nix::unistd::{Gid, Uid};
     nix::unistd::setgroups(&[]).map_err(|error| {
@@ -766,6 +792,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn identity_change_refusal_is_unsupported_and_step_env_stays_argv() {
         // The executor side of the identity drop: a differing
@@ -825,6 +852,36 @@ mod tests {
             !helper_env.contains("LD_PRELOAD"),
             "step env was live in the helper: {helper_env}"
         );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn identity_change_refuses_unsupported_off_linux() {
+        let dir = tempfile::tempdir().unwrap();
+        let (uid, gid) = (current_id("-u") + 1, current_id("-g") + 1);
+        let mut executor = RootExecutor::new(
+            dir.path().to_owned(),
+            dir.path().join("home/abuild"),
+            uid,
+            gid,
+        );
+        let error = executor
+            .run_step(&step("sh", &["-c", "echo step-ran"]), None)
+            .unwrap_err();
+        assert_eq!(error.kind, ExecutorErrorKind::Unsupported, "{error}");
+        assert!(
+            error.message.contains("identity switching")
+                && error.message.contains("not supported on this platform"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn exec_helper_token_refuses_off_linux() {
+        assert_eq!(run_exec_helper(&[OsString::from(EXEC_AS_TOKEN)]), Some(125));
+        assert_eq!(run_exec_helper(&[OsString::from("run")]), None);
     }
 
     #[test]
@@ -918,9 +975,11 @@ mod tests {
 
         use buildcrab_core::runner::{PosixPath, StepText};
 
+        // The refusal is on the root path value, before spawn;
+        // the directory is not created (APFS rejects non-UTF-8
+        // names outright).
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join(OsStr::from_bytes(b"root-\xff"));
-        std::fs::create_dir_all(&root).unwrap();
         let mut executor = executor(&root);
         let step = Step::build(
             "probe",

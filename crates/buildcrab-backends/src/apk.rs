@@ -50,10 +50,7 @@ impl RecipeBackend for ApkBackend {
     }
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
-        &[
-            ExecutionMode::DeclarationLess,
-            ExecutionMode::ProviderOwnsRoot,
-        ]
+        &[ExecutionMode::DeclarationLess]
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
@@ -76,10 +73,17 @@ impl RecipeBackend for ApkBackend {
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
         let request = context.request();
+        if context.mode() == ExecutionMode::ProviderOwnsRoot {
+            return Err(BackendError::Unsupported(
+                "provider-owns-root is not implemented for apk: no abuild rootbld \
+                 wrapper owns root preparation; declaration-less only"
+                    .into(),
+            ));
+        }
         if context.mode() == ExecutionMode::EngineRoot {
             return Err(BackendError::Unsupported(
                 "apk has no static declaration; engine-root mode cannot install its \
-                 dependencies — declaration-less or provider-owns-root only"
+                 dependencies — declaration-less only"
                     .into(),
             ));
         }
@@ -116,9 +120,8 @@ impl RecipeBackend for ApkBackend {
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
         // APKBUILD is not parsed, so the package name is unknown
         // before the build: the output name is a placeholder for
-        // it and matching is by kind alone, in declaration-less
-        // and provider-owns-root mode alike. The index spec
-        // stays optional and undeclared.
+        // it and matching is by kind alone. The index spec stays
+        // optional and undeclared.
         let declaration = Declaration {
             inputs: Vec::new(),
             dependencies: Vec::new(),
@@ -162,13 +165,18 @@ mod tests {
         assert_eq!(built.build_steps()[0].command.program(), "abuild");
         assert_eq!(built.artifact_specs()[0].kind(), "apk");
         assert!(built.declaration().outputs[0].name_is_placeholder);
-        // Provider-owns-root carries the same placeholder: the
-        // package name is equally unknowable before the build.
-        let provider = ApkBackend::new()
+        // Provider-owns-root is not advertised: no abuild
+        // rootbld wrapper owns root preparation, so the plan
+        // refuses instead of running in an unprepared root.
+        assert_eq!(
+            ApkBackend::new().execution_modes(),
+            [ExecutionMode::DeclarationLess]
+        );
+        let error = ApkBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
-            .unwrap();
-        assert_eq!(provider.mode(), ExecutionMode::ProviderOwnsRoot);
-        assert!(provider.declaration().outputs[0].name_is_placeholder);
+            .unwrap_err();
+        assert!(error.to_string().contains("provider-owns-root"), "{error}");
+        assert!(error.to_string().contains("rootbld"), "{error}");
         // Engine-root cannot honour a declaration-less recipe.
         assert!(
             ApkBackend::new()

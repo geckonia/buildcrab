@@ -14,9 +14,11 @@
 //! (unshare/schroot), Arch devtools `makechrootpkg`/`archbuild`
 //! (systemd-nspawn, root), Alpine `abuild rootbld`
 //! (bubblewrap) — own root preparation themselves and need
-//! privileges or nested namespaces inside a container. They are
-//! a provider-owns-root execution mode, not a build command;
-//! nesting them in the engine container is unsupported. See
+//! privileges or nested namespaces inside a container. No
+//! wrapper is implemented, so no backend advertises
+//! provider-owns-root: that mode skips engine root preparation
+//! and staging, and the prepared-root plan would run in a root
+//! nothing prepared. Plans in that mode refuse. See
 //! `docs/backends-deb-arch-apk.md`.
 
 pub mod apk;

@@ -78,6 +78,13 @@ impl FlatpakBackend {
 
     fn plan_inner(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
         let request = context.request();
+        if context.mode() == ExecutionMode::ProviderOwnsRoot {
+            return Err(BackendError::Unsupported(
+                "provider-owns-root is not implemented for flatpak: no wrapper \
+                 owns root preparation and runtime/SDK staging; engine-root only"
+                    .into(),
+            ));
+        }
         if context.mode() == ExecutionMode::DeclarationLess {
             return Err(BackendError::Unsupported(
                 "flatpak declaration is static; declaration-less mode is not supported".into(),
@@ -189,7 +196,7 @@ impl RecipeBackend for FlatpakBackend {
     }
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
-        &[ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot]
+        &[ExecutionMode::EngineRoot]
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
@@ -1058,6 +1065,19 @@ modules:
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn provider_owns_root_not_advertised_and_refused() {
+        let backend = FlatpakBackend::default();
+        assert_eq!(backend.execution_modes(), [ExecutionMode::EngineRoot]);
+        let error = backend
+            .plan(&PlanContext::new(
+                &request(),
+                ExecutionMode::ProviderOwnsRoot,
+            ))
+            .unwrap_err();
+        assert!(error.to_string().contains("provider-owns-root"), "{error}");
     }
 
     #[test]

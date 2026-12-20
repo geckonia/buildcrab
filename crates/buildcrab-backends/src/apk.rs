@@ -187,10 +187,15 @@ mod tests {
             let bad = request.clone().with_arch(arch).unwrap();
             assert!(plan(&bad).is_err(), "{arch}");
         }
-        let bad = request
-            .clone()
-            .with_distro(buildcrab_core::contract::DistroConfig::new("Alpine").unwrap());
-        assert!(plan(&bad).is_err());
+        // Canonical OBS-vocabulary spelling plans; claiming is
+        // the engine's exact-string gate, not the plan's.
+        let canonical = request.clone().with_distro(
+            buildcrab_core::contract::DistroConfig::new("Alpine")
+                .unwrap()
+                .with_release("3.22")
+                .unwrap(),
+        );
+        assert!(plan(&canonical).is_ok());
     }
 
     #[test]

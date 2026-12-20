@@ -1301,11 +1301,10 @@ fn resolve_distro(
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let config = parse_buildconfig(text)
             .map_err(|error| format!("buildconfig {}: {error}", file.display()))?;
-        if let Some(release) = &config.release {
-            distro = distro
-                .with_release(release.clone())
-                .map_err(|error| error.to_string())?;
-        }
+        // Buildconfig `Release:` is an rpm release macro
+        // template (`1.<CI_CNT>`), not the canonical distro
+        // release; it travels as the `release` distro setting
+        // below, never as `DistroConfig::release`.
         let settings = buildconfig_settings(&config)
             .map_err(|message| format!("buildconfig {}: {message}", file.display()))?;
         if build_type != BuildType::Spec && !settings.is_empty() {

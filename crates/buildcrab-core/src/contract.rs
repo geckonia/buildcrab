@@ -1,6 +1,9 @@
 //! Typed build contract shared by the engine, backends, and callers.
 //!
-//! Distro identifiers, release strings, architecture names, version
+//! Distro identifiers and release strings carry one canonical
+//! form (see [`validate_canonical_distro`]): claimed entries and
+//! request targets match by exact string, with no case folding,
+//! aliasing, or normalization. Architecture names, version
 //! constraints, and artifact kinds are opaque strings owned by the
 //! backend or distro config, not enums in the core. Distro config is
 //! data: keys and values the core does not model round-trip
@@ -112,6 +115,66 @@ fn validate_text(field: &'static str, value: &str) -> Result<(), ContractError> 
         });
     }
     Ok(())
+}
+
+/// Canonical distro identifier form: ASCII alphanumeric
+/// segments joined by single separators (`.`, `-`, `_`, `+`,
+/// `:`), starting and ending alphanumeric, at most 128 bytes.
+/// The preferred vocabulary is the OBS project name, with the
+/// release carried separately when the project name embeds it:
+/// `openSUSE:Factory` (no release), `openSUSE:Leap` with
+/// release `16.0`, `Debian` with release `12`. A flatpak
+/// runtime id (`org.freedesktop.Platform`, release `24.08`) and
+/// a plain dist name (`tumbleweed`) are the same form. Matching
+/// is exact-string: `opensuse:factory` is a different target
+/// from `openSUSE:Factory`, never an alias, and a non-canonical
+/// spelling refuses instead of being normalized.
+pub fn validate_canonical_distro(value: &str) -> Result<(), ContractError> {
+    validate_canonical_name("distro", value, true)
+}
+
+/// Canonical release form: [`validate_canonical_distro`]
+/// without the `:` separator (`16.0`, `SP7`, `24.08`). A
+/// buildconfig `Release:` macro template is not a distro
+/// release; it travels as distro setting data, not here.
+pub fn validate_canonical_release(value: &str) -> Result<(), ContractError> {
+    validate_canonical_name("release", value, false)
+}
+
+fn validate_canonical_name(
+    field: &'static str,
+    value: &str,
+    allow_colon: bool,
+) -> Result<(), ContractError> {
+    if value.is_empty() {
+        return Err(ContractError::EmptyField { field });
+    }
+    let separator = |c: char| matches!(c, '.' | '-' | '_' | '+') || (allow_colon && c == ':');
+    let canonical = value.len() <= 128
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || separator(c))
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && !value
+            .chars()
+            .zip(value.chars().skip(1))
+            .any(|(a, b)| separator(a) && separator(b));
+    if canonical {
+        Ok(())
+    } else {
+        Err(ContractError::InvalidField {
+            field,
+            reason: "must be in canonical form: ASCII alphanumeric segments \
+                     joined by single separators, exact spelling, no normalization",
+        })
+    }
 }
 
 fn validate_setting_value(value: &str) -> Result<(), ContractError> {
@@ -1444,8 +1507,11 @@ impl DepSet {
 
 /// Distro configuration as data.
 ///
-/// The identifier and release are opaque strings; the core parses
-/// neither as a version. Settings are unmodelled key/value data:
+/// The identifier and release are in canonical form
+/// ([`validate_canonical_distro`],
+/// [`validate_canonical_release`]); the core parses neither as
+/// a version and never normalizes a spelling. Settings are
+/// unmodelled key/value data:
 /// unknown keys, empty values, and value order within a key
 /// round-trip unchanged. A config shape the core does not model
 /// remains representable through settings.
@@ -1488,7 +1554,7 @@ impl DistroConfig {
     /// A distro config with no release and no settings.
     pub fn new(id: impl Into<String>) -> Result<Self, ContractError> {
         let id = id.into();
-        validate_token("id", &id)?;
+        validate_canonical_distro(&id)?;
         Ok(DistroConfig {
             id,
             release: None,
@@ -1496,10 +1562,10 @@ impl DistroConfig {
         })
     }
 
-    /// Attach the opaque release string, verbatim.
+    /// Attach the canonical release string, verbatim.
     pub fn with_release(mut self, release: impl Into<String>) -> Result<Self, ContractError> {
         let release = release.into();
-        validate_text("release", &release)?;
+        validate_canonical_release(&release)?;
         self.release = Some(release);
         Ok(self)
     }
@@ -1520,12 +1586,12 @@ impl DistroConfig {
         Ok(self)
     }
 
-    /// Distro identifier, opaque to the core.
+    /// Distro identifier, canonical form.
     pub fn id(&self) -> &str {
         &self.id
     }
 
-    /// Opaque release string, when declared.
+    /// Canonical release string, when declared.
     pub fn release(&self) -> Option<&str> {
         self.release.as_deref()
     }
@@ -3286,7 +3352,9 @@ impl Verdict {
 }
 
 /// One claimed backend entry: a distro/release/arch/mode
-/// combination proven by the dual-run corpus. A declared but
+/// combination proven by the dual-run corpus. Distro and
+/// release are canonical ([`validate_canonical_distro`]) and
+/// match the request target by exact string. A declared but
 /// unclaimed entry is refused as a build target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "RawClaimedEntry")]
@@ -3337,7 +3405,7 @@ impl ClaimedEntry {
         let format = format.into();
         validate_token("format", &format)?;
         let distro = distro.into();
-        validate_token("distro", &distro)?;
+        validate_canonical_distro(&distro)?;
         Ok(ClaimedEntry {
             format,
             distro,
@@ -3347,10 +3415,10 @@ impl ClaimedEntry {
         })
     }
 
-    /// Narrow the claim to one opaque release string.
+    /// Narrow the claim to one canonical release string.
     pub fn with_release(mut self, release: impl Into<String>) -> Result<Self, ContractError> {
         let release = release.into();
-        validate_text("release", &release)?;
+        validate_canonical_release(&release)?;
         self.release = Some(release);
         Ok(self)
     }
@@ -3397,7 +3465,7 @@ impl ClaimedEntry {
         &self.format
     }
 
-    /// Claimed distro identifier, opaque.
+    /// Claimed distro identifier, canonical form.
     pub fn distro(&self) -> &str {
         &self.distro
     }
@@ -3912,6 +3980,95 @@ mod tests {
         assert!(serde_json::from_str::<DistroConfig>(json).is_err());
         let json = r#"{"id":"legacy","surprise":true}"#;
         assert!(serde_json::from_str::<DistroConfig>(json).is_err());
+    }
+
+    #[test]
+    fn distro_and_release_names_are_canonical() {
+        // Canonical spellings: OBS project vocabulary, the
+        // flatpak runtime id, and plain dist names.
+        for (distro, release) in [
+            ("openSUSE:Factory", None),
+            ("openSUSE:Leap", Some("16.0")),
+            ("SUSE:SLE-15", Some("SP7")),
+            ("Debian", Some("12")),
+            ("Ubuntu", Some("24.04")),
+            ("Alpine", Some("3.22")),
+            ("org.freedesktop.Platform", Some("24.08")),
+            ("tumbleweed", None),
+        ] {
+            let mut config = DistroConfig::new(distro).unwrap();
+            if let Some(release) = release {
+                config = config.with_release(release).unwrap();
+            }
+            let json = serde_json::to_string(&config).unwrap();
+            assert_eq!(serde_json::from_str::<DistroConfig>(&json).unwrap(), config);
+            let mut entry = ClaimedEntry::new("rpm", distro, ExecutionMode::EngineRoot).unwrap();
+            if let Some(release) = release {
+                entry = entry.with_release(release).unwrap();
+            }
+            assert!(entry.matches("rpm", distro, release, "x86_64", ExecutionMode::EngineRoot));
+        }
+        // Non-canonical forms refuse on construction and on the
+        // wire; nothing is normalized into a canonical spelling.
+        for distro in [
+            "openSUSE::Factory",
+            "openSUSE: Factory",
+            ":Factory",
+            "Factory:",
+            "openSUSE/Factory",
+            "-openSUSE",
+            "openSUSE-",
+            "openSUSE..Factory",
+            "openSUSE.-Factory",
+            "open SUSE",
+            "openSUSE\nFactory",
+            "süße",
+        ] {
+            assert!(DistroConfig::new(distro).is_err(), "{distro:?}");
+            assert!(
+                ClaimedEntry::new("rpm", distro, ExecutionMode::EngineRoot).is_err(),
+                "{distro:?}"
+            );
+            let json = format!(r#"{{"id":{distro:?}}}"#);
+            assert!(
+                serde_json::from_str::<DistroConfig>(&json).is_err(),
+                "{json}"
+            );
+        }
+        for release in [
+            "16.0 ",
+            " 16.0",
+            "Leap 16.0",
+            "16..0",
+            "16.",
+            ".16",
+            "1.<CI_CNT>",
+        ] {
+            assert!(
+                DistroConfig::new("openSUSE:Leap")
+                    .unwrap()
+                    .with_release(release)
+                    .is_err(),
+                "{release:?}"
+            );
+            assert!(
+                ClaimedEntry::new("rpm", "openSUSE:Leap", ExecutionMode::EngineRoot)
+                    .unwrap()
+                    .with_release(release)
+                    .is_err(),
+                "{release:?}"
+            );
+        }
+        // Exact-string match: a different spelling of the same
+        // distro is a different target, never an alias.
+        let entry =
+            ClaimedEntry::new("rpm", "openSUSE:Factory", ExecutionMode::EngineRoot).unwrap();
+        for distro in ["opensuse:factory", "openSUSE:factory", "opensuse-factory"] {
+            assert!(
+                !entry.matches("rpm", distro, None, "x86_64", ExecutionMode::EngineRoot),
+                "{distro}"
+            );
+        }
     }
 
     #[test]

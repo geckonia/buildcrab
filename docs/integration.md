@@ -104,6 +104,25 @@ marked incomplete); stage timings and counters; log location.
   support is data-driven — config data plus declared backend
   capabilities, never code branches keyed by distro or release
   name.
+- **Canonical distro/release names.** Distro and release use
+  one canonical form: ASCII alphanumeric segments joined by
+  single separators (`.`, `-`, `_`, `+`, and `:` in the distro
+  only), starting and ending alphanumeric. The preferred
+  vocabulary is the OBS project name, with the release carried
+  separately when the project name embeds it: `openSUSE:Factory`
+  (no release), `openSUSE:Leap` / `16.0`, `SUSE:SLE-15` / `SP7`,
+  `Debian` / `12`, `Ubuntu` / `24.04`, `Fedora` / `41`,
+  `Alpine` / `3.22`, `Arch` (no release). A flatpak target
+  names its runtime id and version in the same fields
+  (`org.freedesktop.Platform` / `24.08`). Claimed entries match
+  the request target by exact string: no case folding, aliasing,
+  or normalization — `opensuse:factory` is a different, unclaimed
+  target, and a non-canonical spelling (`openSUSE::Factory`,
+  `Leap 16.0`) is refused at construction and on the wire. Each
+  caller surface must send the claimed spelling; a surface that
+  names the same distro differently needs its own claimed entry,
+  proven the same way. A buildconfig `Release:` macro template
+  is not a distro release and travels as distro setting data.
 - **The engine never fetches.** Dependency solving, download,
   and URL materialization are caller-side, before the
   network-disabled build. A backend never fetches from inside

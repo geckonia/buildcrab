@@ -532,7 +532,8 @@ pub(crate) fn validate_declaration(
     build::validate_recipe_path(request.recipe())?;
     recipe_inside_sources(request)?;
     build::validate_token("target architecture", request.arch())?;
-    build::validate_token("target distro", request.distro().id())?;
+    buildcrab_core::contract::validate_canonical_distro(request.distro().id())
+        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
     if !summary.warnings.is_empty() {
         return Err(BackendError::InvalidRecipe(format!(
             "spec parser warnings: {}",

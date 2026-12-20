@@ -16,12 +16,16 @@ artifact return. No shell recipe is parsed or evaluated.
 |---|---|---|---|
 | deb | `debian/control` via `deb822-lossless` crate (Apache-2.0) | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes` | `*.deb` required, `*.changes`/`*.dsc` optional beside the source root |
 | arch | `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) | `makepkg --noconfirm --log --holdver` | `*.pkg.tar.zst` beside the staged recipe |
-| apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | `abuild -r` (sources recipe, installs makedepends, indexes) | `OTHER/**/*.apk` + optional `APKINDEX.tar.gz` |
+| apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | `abuild-keygen -a -n`, then `abuild -r` (sources recipe, installs makedepends, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
 
 Apk uses declaration-less mode: the engine prepares the root,
 skips dependency installation, and `abuild -r` installs
-makedepends inside it. Its network policy and root shape are not
-corpus-proven, so apk remains unclaimed.
+makedepends inside it. The plan generates the ephemeral signing
+key in the root before `abuild`, sets `REPODEST` to the layout
+other directory under the root and `APK` to a keys directory
+holding the public key, and declares the packages, the index,
+and the public key as required outputs. Its network policy and
+root shape are not corpus-proven, so apk remains unclaimed.
 
 ## Official clean-room wrappers
 
@@ -64,12 +68,13 @@ plan would run it in a root nothing prepared or staged.
 
 ## Signing
 
-Keys never enter the build root. Deb builds unsigned;
+Long-lived signing keys never enter the build root. Deb
+builds unsigned;
 `.changes`/`.dsc` signing is the caller's step outside. Arch
 signing is detached, post-build. `abuild` requires a key to
-sign packages and index: use an ephemeral per-build key
-generated inside the root, return its public key with the
-artifacts, and re-sign with the real key after return. A
+sign packages and index: the plan generates an ephemeral
+per-build key inside the root, returns its public key with the
+artifacts, and re-signing with the real key is after return. A
 long-lived packager key is never injected.
 
 Dependency declarations carry the plain package name plus the

@@ -151,10 +151,22 @@ elif mode == "binaries":
         sys.exit(1)
     print("\n".join(names))
 elif mode == "buildinfo-error":
-    if root.tag != "buildinfo":
+    if root.tag != "buildinfo" or not package:
         sys.exit(1)
+    # The expected capability must be the exact missing
+    # capability in the scheduler diagnostic, not an occurrence
+    # anywhere in the error: a substring match also accepts a
+    # different dependency sharing the name as a prefix
+    # ("nothing provides <dep>-devel") and the dependent
+    # package ("nothing provides libfoo needed by <dep>").
+    # Anything outside this diagnostic shape fails closed.
+    diagnostic = re.compile(
+        r"nothing provides " + re.escape(package)
+        + r"(?: needed by \S.*)?"
+    )
     for error in root.iter("error"):
-        if package in "".join(error.itertext()):
+        text = " ".join("".join(error.itertext()).split())
+        if diagnostic.fullmatch(text):
             print(package)
             break
     else:
@@ -285,9 +297,11 @@ wait_unresolvable() {
     # scheduler recomputing buildinfo on request and still
     # reporting the missing dependency, plus the result code,
     # after a rebuild request. The buildinfo body must parse
-    # as a complete document with the dependency in its error
-    # field (obs_xml): a truncated body naming it is not
-    # evidence the scheduler recomputed the expected failure.
+    # as a complete document whose error field names the exact
+    # missing capability (obs_xml): a truncated body, or one
+    # naming a different dependency or the dependent package,
+    # is not evidence the scheduler recomputed the expected
+    # failure.
     local pkg="buildcrab-unresolvable" code body mismatches=0
     local deadline=$((SECONDS + WAIT_TIMEOUT_SECONDS))
     wait_result_present "$pkg"

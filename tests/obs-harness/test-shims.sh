@@ -442,6 +442,15 @@ case "\$url" in
             unresolvable-outside-error)
                 echo '<buildinfo><bdep name="buildcrab-nonexistent-dependency"/><error>nothing provides some-other-dependency</error></buildinfo>'
                 ;;
+            unresolvable-suffix)
+                echo '<buildinfo><error>nothing provides buildcrab-nonexistent-dependency-devel</error></buildinfo>'
+                ;;
+            unresolvable-dependent)
+                echo '<buildinfo><error>nothing provides libfoo needed by buildcrab-nonexistent-dependency</error></buildinfo>'
+                ;;
+            unresolvable-needed-by)
+                echo '<buildinfo><error>nothing provides buildcrab-nonexistent-dependency needed by buildcrab-unresolvable</error></buildinfo>'
+                ;;
             *)
                 echo '<buildinfo><error>nothing provides buildcrab-nonexistent-dependency</error></buildinfo>'
                 ;;
@@ -518,12 +527,19 @@ run_driver_case snapshot-malformed-stock fail "job-history snapshot failed"
 run_driver_case snapshot-bare-capture fail "job-history snapshot failed"
 run_driver_case captures-snapshot-fail fail "capture snapshot failed"
 # Full tier: the unresolvable proof is a complete buildinfo
-# document whose error field names the missing dependency. A
-# truncated body, an unrelated error, or the dependency named
-# outside the error field is not that evidence.
+# document whose error field names the exact missing
+# capability. A truncated body, an unrelated error, the
+# dependency named outside the error field, a different
+# dependency sharing its name as a prefix, or the dependency
+# named as the dependent package is not that evidence. The
+# scheduler's "needed by" form naming it as the missing
+# capability is.
 run_driver_case full-happy pass "full tier passed" full
 run_driver_case unresolvable-truncated fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-unrelated fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-outside-error fail "expected unresolvable with buildinfo naming" full
+run_driver_case unresolvable-suffix fail "expected unresolvable with buildinfo naming" full
+run_driver_case unresolvable-dependent fail "expected unresolvable with buildinfo naming" full
+run_driver_case unresolvable-needed-by pass "full tier passed" full
 
 echo "shim tests passed"

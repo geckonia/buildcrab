@@ -165,6 +165,7 @@ version = "9.9.9"
 EOF
   printf '.TH buildcrab 1 "" "buildcrab 9.9.9"\n' > "$dir/man/buildcrab.1"
   printf '.TH buildcrab-info 1 "" "buildcrab-info 9.9.9"\n' > "$dir/man/buildcrab-info.1"
+  printf '.TH buildcrab-run 1 "" "buildcrab-run 9.9.9"\n' > "$dir/man/buildcrab-run.1"
   printf '# buildcrab completions\n' > "$dir/completions/buildcrab.bash"
   printf '# buildcrab completions\n' > "$dir/completions/_buildcrab"
   printf '# buildcrab completions\n' > "$dir/completions/buildcrab.fish"
@@ -266,7 +267,8 @@ assert_bumped() {
     return
   fi
   if ! grep -F -q "\"buildcrab $version\"" "$dir/man/buildcrab.1" \
-    || ! grep -F -q "\"buildcrab-info $version\"" "$dir/man/buildcrab-info.1"; then
+    || ! grep -F -q "\"buildcrab-info $version\"" "$dir/man/buildcrab-info.1" \
+    || ! grep -F -q "\"buildcrab-run $version\"" "$dir/man/buildcrab-run.1"; then
     echo "FAIL: man pages do not stamp $version" >&2
     failures=1
     return

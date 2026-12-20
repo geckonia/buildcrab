@@ -29,7 +29,7 @@ use buildcrab_core::artifacts::{self, ArtifactSpec};
 use buildcrab_core::backend::{
     BackendError, BuildCommand, InputSource, PlanContext, RecipeBackend, Registry, StagingSource,
 };
-use buildcrab_core::contract::{BuildRequest, DistroConfig, ExecutionMode, RootLayout};
+use buildcrab_core::contract::{BuildRequest, DistroConfig, RootLayout};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{
     BuildUser, ContainerEngine, ContainerSpec, Invocation, PosixPath, ProcessError,
@@ -648,8 +648,10 @@ fn run_case(case: &Case) {
     match case.command_override {
         Some(steps) => commands.extend(steps.iter().map(|argv| argv_command(argv))),
         None => {
+            // Each backend plans in its default mode: apk is
+            // declaration-less and refuses engine-root.
             let plan = backend
-                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .plan(&PlanContext::new(&request, backend.default_mode()))
                 .expect("backend plan");
             // Stand in for engine root preparation: plan steps
             // address the staged layout (recipe under the layout

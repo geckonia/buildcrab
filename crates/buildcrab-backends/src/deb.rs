@@ -341,11 +341,18 @@ impl RecipeBackend for DebBackend {
     }
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
-        &[ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot]
+        &[ExecutionMode::EngineRoot]
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
         let request = context.request();
+        if context.mode() == ExecutionMode::ProviderOwnsRoot {
+            return Err(BackendError::Unsupported(
+                "provider-owns-root is not implemented for deb: no sbuild wrapper \
+                 owns root preparation; engine-root only"
+                    .into(),
+            ));
+        }
         if context.mode() == ExecutionMode::DeclarationLess {
             return Err(BackendError::Unsupported(
                 "deb declaration is static; declaration-less mode is not supported".into(),
@@ -573,6 +580,22 @@ mod tests {
             plan.build_steps()[0].effective_workdir().as_str(),
             "/SOURCES"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn provider_owns_root_not_advertised_and_refused() {
+        assert_eq!(
+            DebBackend::new().execution_modes(),
+            [ExecutionMode::EngineRoot]
+        );
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        let error = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("provider-owns-root"), "{error}");
+        assert!(error.to_string().contains("sbuild"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

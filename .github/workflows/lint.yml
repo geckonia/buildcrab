@@ -1,0 +1,38 @@
+name: lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # One job for actionlint, typos, narration, and
+      # dependency-review; the shared lint action runs every
+      # check and fails naming each failed one. Dependency
+      # review runs on pull request events only.
+      - uses: geckonia/shared-ci-actions/lint@0860d3aa1de7183e2bda79be973095c05d026814 # shared-ci main
+        with:
+          checks: actionlint,typos,narration,dependency-review
+          narration-scan: both
+          narration-base: ${{ github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || 'HEAD^' }}
+          narration-allowlist-file: .narration-allowlist
+          dependency-review-fail-on-severity: low
+          dependency-review-comment-summary-in-pr: never
+          # Mirrors deny.toml.
+          dependency-review-allow-licenses: 'Apache-2.0, MIT, Unicode-3.0'
+          # rust-cache is CI-only; colored MPL-2.0 exception mirrors deny.toml.
+          dependency-review-allow-dependencies-licenses: 'pkg:githubactions/swatinem/rust-cache, pkg:cargo/colored'

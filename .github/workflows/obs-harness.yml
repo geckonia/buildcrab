@@ -84,6 +84,7 @@ jobs:
         run: |
           bash tests/obs-harness/test-shims.sh
           python3 tests/obs-harness/test-dualrun-compare.py
+          python3 tests/obs-harness/test-snapshot-extract.py
           shellcheck tests/obs-harness/*.sh
           python3 tests/obs-harness/corpus/deb/make-dsc.py --check
       # The driver builds the engine binary from this tree with

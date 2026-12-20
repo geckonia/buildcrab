@@ -44,7 +44,8 @@ LOG = """\
 """
 PAYLOAD = (
     "/usr/share/doc/buildcrab-hello/README 24 1766000000 "
-    "abc123 0100644 root root 0 0 0 X\n"
+    + "a" * 64
+    + " 0100644 root root 0 0 0 X\n"
 )
 
 
@@ -67,7 +68,7 @@ def write_snapshot(root, **overrides):
             '<time unit="s">6</time></total></times>'
             "<info><workerid>w1</workerid></info></buildstatistics>\n"
         ),
-        "meta": "NAME buildcrab-hello\nVERSION 1.0\n",
+        "meta": "NAME buildcrab-hello\nVERSION 1.0\nRELEASE 1\nARCH noarch\n",
         "payload": PAYLOAD,
         "other": {},
     }
@@ -95,7 +96,10 @@ def write_snapshot(root, **overrides):
     for name in snap["binaries"]:
         (root / "files" / name).write_text(content_of(name))
         if name.endswith(".rpm"):
-            (root / "rpm" / f"{name}.meta").write_text(snap["meta"])
+            meta = snap["meta"]
+            if name.endswith(".src.rpm"):
+                meta = meta.replace("ARCH noarch", "ARCH src")
+            (root / "rpm" / f"{name}.meta").write_text(meta)
             (root / "rpm" / f"{name}.payload").write_text(snap["payload"])
     return root
 
@@ -196,10 +200,10 @@ run_case(
     False,
     "_statistics shape differs",
 )
-run_case("metadata", {"meta": "NAME other\n"}, False, "rpm meta differs")
+run_case("metadata", {"meta": "NAME other\nVERSION 1.0\nRELEASE 1\nARCH noarch\n"}, False, "rpm meta differs")
 run_case(
     "payload-digest",
-    {"payload": PAYLOAD.replace("abc123", "def456")},
+    {"payload": PAYLOAD.replace("a" * 64, "b" * 64)},
     False,
     "rpm payload differs",
 )
@@ -689,7 +693,7 @@ try:
         payload=PAYLOAD.replace("1766000000", "\u00b3"),
     )
     _package, diffs = compare_mod.compare(stock, engine)
-    assert any("rpm payload differs" in d for d in diffs), diffs
+    assert any("payload row malformed" in d for d in diffs), diffs
     # A non-directory files/ with no binaries listed is still
     # malformed evidence, never a clean unresolvable shape.
     stock = write_snapshot(tmp / "fifo-files-stock", **unresolvable)
@@ -783,14 +787,15 @@ FORMAT_CASES = {
     "deb": (
         "buildcrab-hello_1.0_all.deb",
         "Package: buildcrab-hello\nVersion: 1.0\n"
-        "Architecture: all\nInstalled-Size: {size}\n",
+        "Architecture: all\nInstalled-Size: {size}\n"
+        "Description: corpus\n",
         "buildcrab-hello_1.0.dsc",
         "dpkg-deb: building package 'buildcrab-hello' "
         "in '../buildcrab-hello_1.0_all.deb'.",
     ),
     "arch": (
         "buildcrab-hello-1.0-1-any.pkg.tar.zst",
-        "pkgname = buildcrab-hello\npkgver = 1.0-1\n"
+        "pkgname = buildcrab-hello\npkgver = 1.0-1\narch = any\n"
         "builddate = {size}\npackager = Builder {size}\n",
         "PKGBUILD",
         "==> Finished making: buildcrab-hello 1.0-1 (date)",
@@ -805,9 +810,10 @@ FORMAT_CASES = {
     ),
 }
 FORMAT_PAYLOAD = (
-    "/usr/share/buildcrab-hello/hello.txt 24 0644 "
+    "/usr/share/buildcrab-hello d 0 0755 -\n"
+    "/usr/share/buildcrab-hello/hello.txt f 24 0644 "
     + "a" * 64
-    + "\n/usr/share/buildcrab-hello 0 0755 -\n"
+    + "\n"
 )
 
 
@@ -886,7 +892,9 @@ try:
         )
         _package, diffs = compare_mod.compare(empty_stock, empty_engine)
         assert any(f"{fmt} meta empty" in d for d in diffs), (fmt, diffs)
-        assert any(f"{fmt} meta lacks" in d for d in diffs), (fmt, diffs)
+        assert any(
+            "meta identity" in d or "meta ref" in d for d in diffs
+        ), (fmt, diffs)
         # Missing payload evidence diffs.
         missing = write_format_snapshot(tmp / f"{fmt}-missing-engine", fmt)
         (missing / fmt / f"{binary}.payload").unlink()
@@ -908,6 +916,174 @@ try:
         assert any(f"{fmt} payload missing" in d for d in diffs), (fmt, diffs)
 finally:
     shutil.rmtree(tmp)
+
+# Meta identity and payload shape are total: identical
+# other-package, empty-value, or duplicate identity meta and
+# identical malformed payload rows in BOTH arms diff, never
+# pass as parity. Payload rows encode type/rdev/link kind,
+# so those differences diff too.
+tmp = Path(tempfile.mkdtemp())
+try:
+    good_meta = {
+        fmt: template.format(size=9)
+        for fmt, (_b, template, _r, _w) in FORMAT_CASES.items()
+    }
+    bad_meta = {
+        "deb": [
+            "Package: other\nVersion: 9\nArchitecture: all\n",
+            "Package:\nVersion:\nArchitecture:\n",
+            "Package: buildcrab-hello\nPackage: evil\n"
+            "Version: 1.0\nArchitecture: all\n",
+            "Package: buildcrab-hello\nVersion: 1.0\n",
+            "Package: buildcrab-hello\nVersion: 1.0\n"
+            "Architecture: amd64\n",
+            good_meta["deb"] + "Control-File: postinst nothex\n",
+            good_meta["deb"]
+            + "Control-File: postinst " + "a" * 64 + "\n"
+            + "Control-File: postinst " + "b" * 64 + "\n",
+        ],
+        "arch": [
+            "pkgname = other\npkgver = 9-1\narch = any\n",
+            "pkgname = \npkgver = \narch = \n",
+            "pkgname = buildcrab-hello\npkgname = evil\n"
+            "pkgver = 1.0-1\narch = any\n",
+            "pkgname = buildcrab-hello\npkgver = 1.0-1\n",
+            "pkgname = buildcrab-hello\npkgver = 1.0-1\narch = x86_64\n",
+            good_meta["arch"] + "install-script = nothex\n",
+        ],
+        "flatpak": [
+            "ref=app/org.other.App/x86_64/master\n"
+            "[Application]\nname=org.other.App\n",
+            "ref=\n[Application]\nname=\n",
+            "ref=app/org.buildcrab.Hello/x86_64/master\n"
+            "ref=app/org.evil.App/x86_64/master\n"
+            "[Application]\nname=org.buildcrab.Hello\n",
+            "[Application]\nname=org.buildcrab.Hello\n",
+            "ref=app/org.buildcrab.Hello/x86_64/master\n"
+            "[Application]\nname=org.buildcrab.Hello\n"
+            "name=org.evil.App\n",
+        ],
+    }
+    for fmt, metas in bad_meta.items():
+        for index, meta in enumerate(metas):
+            stock = write_format_snapshot(
+                tmp / f"{fmt}-badmeta-stock{index}", fmt, meta=meta
+            )
+            engine = write_format_snapshot(
+                tmp / f"{fmt}-badmeta-engine{index}", fmt, meta=meta
+            )
+            _package, diffs = compare_mod.compare(stock, engine)
+            assert diffs, (fmt, meta)
+            assert any(
+                "meta identity" in d or "meta duplicate" in d
+                or "meta ref" in d or "Control-File" in d
+                or "install-script" in d
+                for d in diffs
+            ), (fmt, meta, diffs)
+    bad_payloads = [
+        "",                                            # empty payload
+        "/../../etc/passwd f 0 0644 " + "a" * 64 + "\n",
+        "//etc/shadow f 0 0000 " + "a" * 64 + "\n",
+        "/./x d 0 7777777 -\n",                       # dot + huge mode
+        "/x f 99999999999999999999 0644 -\n",         # 20-digit, no digest
+        "/x f 3 0644 -\n",                            # file without digest
+        "/x d 0 0755 " + "a" * 64 + "\n",             # dir with digest
+        "/x d 5 0755 -\n",                            # dir with size
+        "/x l 0 0777 -\n",                            # symlink no target
+        "/x h 0 0644 -\n",                            # hardlink no target
+        "/x c 0 0666 -\n",                            # device no rdev
+        "/x c 0 0666 - 1\n",                          # rdev not major,minor
+        "/x q 0 0644 -\n",                            # unknown type
+        "/x f 03 0644 " + "a" * 64 + "\n",            # leading-zero size
+        "/x f 3 644 " + "a" * 64 + "\n",              # mode not four digits
+        "/a%2fb f 3 0644 " + "a" * 64 + "\n",         # lowercase escape
+        "/%41 f 3 0644 " + "a" * 64 + "\n",           # unnecessary escape
+        "/x f 3 0644 " + "a" * 64 + " extra\n",       # file with target
+        "/b f 3 0644 " + "a" * 64 + "\n"
+        "/a f 3 0644 " + "a" * 64 + "\n",             # unsorted
+        "/x f 3 0644 " + "a" * 64 + "\n"
+        "/x f 3 0644 " + "a" * 64 + "\n",             # duplicate path
+        "/x 3 0644 " + "a" * 64 + "\n",               # old untyped shape
+    ]
+    for fmt in FORMAT_CASES:
+        for index, payload in enumerate(bad_payloads):
+            stock = write_format_snapshot(
+                tmp / f"{fmt}-badpay-stock{index}", fmt, payload=payload
+            )
+            engine = write_format_snapshot(
+                tmp / f"{fmt}-badpay-engine{index}", fmt, payload=payload
+            )
+            _package, diffs = compare_mod.compare(stock, engine)
+            assert any(
+                "payload row malformed" in d
+                or "payload is empty" in d
+                or "payload duplicate" in d
+                or "payload rows are not sorted" in d
+                for d in diffs
+            ), (fmt, payload, diffs)
+    # Type, rdev, and link-kind differences diff between arms.
+    for index, (stock_payload, engine_payload) in enumerate((
+        ("/x d 0 0755 -\n", "/x p 0 0755 -\n"),
+        ("/x c 0 0666 - 1,3\n", "/x c 0 0666 - 1,5\n"),
+        ("/x l 0 0777 - /target\n", "/x h 0 0777 - /target\n"),
+        ("/x%20y f 3 0644 " + "a" * 64 + "\n",
+         "/z%20y f 3 0644 " + "a" * 64 + "\n"),
+    )):
+        stock = write_format_snapshot(
+            tmp / f"type-stock{index}", "deb", payload=stock_payload
+        )
+        engine = write_format_snapshot(
+            tmp / f"type-engine{index}", "deb", payload=engine_payload
+        )
+        _package, diffs = compare_mod.compare(stock, engine)
+        assert any("deb payload differs" in d for d in diffs), diffs
+    # An empty unlisted directory inside a format dir diffs.
+    stock = write_format_snapshot(tmp / "emptydir-stock", "deb")
+    engine = write_format_snapshot(tmp / "emptydir-engine", "deb")
+    for snap in (stock, engine):
+        (snap / "deb" / "empty").mkdir()
+    _package, diffs = compare_mod.compare(stock, engine)
+    assert any("unlisted snapshot directory" in d for d in diffs), diffs
+    # Oversized evidence diffs instead of reading whole.
+    stock = write_format_snapshot(tmp / "big-stock", "deb")
+    engine = write_format_snapshot(tmp / "big-engine", "deb")
+    saved_cap = compare_mod.MAX_EVIDENCE_BYTES
+    compare_mod.MAX_EVIDENCE_BYTES = 10
+    try:
+        _package, diffs = compare_mod.compare(stock, engine)
+    finally:
+        compare_mod.MAX_EVIDENCE_BYTES = saved_cap
+    assert any("exceeds" in d for d in diffs), diffs
+finally:
+    shutil.rmtree(tmp)
+
+# Rpm identity/payload siblings: other-package NAME, empty
+# payload, and garbage payload rows in both arms diff.
+for name, overrides, text in (
+    (
+        "rpm-meta-other",
+        {"meta": "NAME other\nVERSION 9\nRELEASE 1\nARCH noarch\n"},
+        "rpm meta identity NAME",
+    ),
+    (
+        "rpm-meta-empty-values",
+        {"meta": "NAME \nVERSION \nRELEASE \nARCH \n"},
+        "rpm meta identity",
+    ),
+    ("rpm-payload-empty", {"payload": ""}, "payload is empty"),
+    (
+        "rpm-payload-garbage",
+        {"payload": "garbage row here\n"},
+        "payload row malformed",
+    ),
+    (
+        "rpm-payload-traversal",
+        {"payload": "/../../etc/passwd 0 1766000000 " + "a" * 64
+         + " 0100644 root root 0 0 0 X\n"},
+        "payload row malformed",
+    ),
+):
+    run_case(name, overrides, False, text, stock_overrides=overrides)
 
 print("dualrun compare tests passed")
 sys.exit(0)

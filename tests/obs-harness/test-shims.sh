@@ -414,16 +414,38 @@ fi
 exit 0
 EOF
     chmod +x "$dir/bin/buildcrab-stub"
-    # rpm stub: metadata/payload evidence is the file content
-    # behind a NAME identity line (the real query format leads
-    # with it and the comparator requires it), so identical
-    # downloads compare clean and a content change diffs as
-    # metadata.
+    # rpm stub: metadata evidence is the identity block the
+    # real query format leads with (parsed from the binary
+    # filename, as the comparator requires it to match)
+    # plus the file content, and payload evidence is one
+    # valid --dump row, so identical downloads compare clean
+    # and a content change diffs as metadata.
     cat > "$dir/bin/rpm" <<'EOF'
 #!/usr/bin/env bash
 for last; do :; done
-echo "NAME buildcrab-stub"
-cat "$last"
+base="$(basename "$last")"
+stem="${base%.rpm}"
+arch="${stem##*.}"
+rest="${stem%.*}"
+release="${rest##*-}"
+rest="${rest%-*}"
+version="${rest##*-}"
+name="${rest%-*}"
+case " $* " in
+    *" --dump "*)
+        printf '/usr/share/%s/hello.txt 3 1766000000 %s 0100644 root root 0 0 0 X\n' \
+            "$name" \
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ;;
+    *" --queryformat "*)
+        printf 'NAME %s\nVERSION %s\nRELEASE %s\nARCH %s\n' \
+            "$name" "$version" "$release" "$arch"
+        cat "$last"
+        ;;
+    *)
+        cat "$last"
+        ;;
+esac
 EOF
     chmod +x "$dir/bin/rpm"
     cat > "$dir/bin/curl" <<EOF
@@ -876,23 +898,10 @@ if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
 fi
 grep -q "parked" "$tmp/apk-provision.out" \
     || fail_test "provision-fixture apk refusal does not name the park"
-# The evidence extractor fails closed on garbage and on an
-# unsupported suffix, writing no partial pair.
-printf 'junk' > "$tmp/junk.deb"
-if python3 "$HARNESS_DIR/snapshot-extract.py" "$tmp/junk.deb" \
-    "$tmp/junk.meta" "$tmp/junk.payload" 2>"$tmp/junk.err"; then
-    fail_test "snapshot-extract accepted a garbage .deb"
-fi
-[ ! -e "$tmp/junk.meta" ] && [ ! -e "$tmp/junk.payload" ] \
-    || fail_test "snapshot-extract wrote partial evidence for a garbage .deb"
-grep -q "not an ar archive" "$tmp/junk.err" \
-    || fail_test "snapshot-extract garbage error does not name the shape"
-printf 'junk' > "$tmp/junk.apk"
-if python3 "$HARNESS_DIR/snapshot-extract.py" "$tmp/junk.apk" \
-    "$tmp/junk.meta" "$tmp/junk.payload" 2>"$tmp/junk2.err"; then
-    fail_test "snapshot-extract accepted an unsupported suffix"
-fi
-grep -q "unsupported binary format" "$tmp/junk2.err" \
-    || fail_test "snapshot-extract suffix error does not name the format"
+# The evidence extractor fails closed on fabricated
+# binaries: container-member validation, payload type
+# encoding, and the named-error/no-partial-pair contract.
+python3 "$HARNESS_DIR/test-snapshot-extract.py" \
+    || fail_test "snapshot-extract fabricated-binary checks failed"
 
 echo "shim tests passed"

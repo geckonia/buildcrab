@@ -203,11 +203,29 @@ fn validate_root_path(path: &Path) -> Result<(), ContractError> {
             reason: "must not contain parent or current-directory components",
         });
     }
+    if path.parent().is_none()
+        || !path
+            .components()
+            .any(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(ContractError::InvalidPath {
+            field: "root",
+            path: path.to_owned(),
+            reason: "must not be the filesystem root",
+        });
+    }
     Ok(())
 }
 
 fn validate_recipe_path(path: &Path) -> Result<(), ContractError> {
-    validate_path_text("recipe", path)?;
+    let text = validate_path_text("recipe", path)?;
+    if has_current_dir_segment(text) {
+        return Err(ContractError::InvalidPath {
+            field: "recipe",
+            path: path.to_owned(),
+            reason: "must not contain current-directory components",
+        });
+    }
     if path
         .components()
         .any(|component| matches!(component, Component::ParentDir))
@@ -2666,6 +2684,23 @@ impl ArtifactManifest {
                 });
             }
         }
+        if self.complete && self.artifacts.is_empty() {
+            return Err(ContractError::InvalidField {
+                field: "artifacts",
+                reason: "a complete manifest must name at least one artifact",
+            });
+        }
+        if self.complete
+            && self
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.sha256().is_none() || artifact.size_bytes().is_none())
+        {
+            return Err(ContractError::InvalidField {
+                field: "artifacts",
+                reason: "a complete manifest records size and sha256 for every artifact",
+            });
+        }
         Ok(())
     }
 
@@ -2720,6 +2755,12 @@ impl MetricCounter {
     ) -> Result<Self, ContractError> {
         let name = name.into();
         validate_token("counters", &name)?;
+        if max_ms > total_ms || (count == 0 && (total_ms != 0 || max_ms != 0)) {
+            return Err(ContractError::InvalidField {
+                field: "counters",
+                reason: "max_ms must not exceed total_ms, and a zero count carries no duration",
+            });
+        }
         Ok(MetricCounter {
             name,
             count,
@@ -2931,27 +2972,59 @@ impl Verdict {
     /// The stable-shape refusal for a request this engine cannot
     /// speak to: only the fields every contract version shares, so
     /// a caller that cannot speak this version can still parse it.
+    /// The value goes through the same validation as every other
+    /// verdict: an engine version that is not a token and a
+    /// diagnostic that is empty or carries control characters are
+    /// replaced with representable values rather than bypassing
+    /// validation.
     pub fn stable_refusal(
         engine_version: impl Into<String>,
         error_kind: ErrorKind,
         diagnostic: impl Into<String>,
     ) -> Self {
-        Verdict {
+        let engine_version = engine_version.into();
+        let engine_version = if validate_token("engine_version", &engine_version).is_ok() {
+            engine_version
+        } else {
+            "unknown".to_owned()
+        };
+        let diagnostic: String = diagnostic
+            .into()
+            .chars()
+            .map(|c| {
+                if c.is_control() && !matches!(c, '\t' | '\n') {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let diagnostic = diagnostic.trim();
+        let diagnostic = if diagnostic.is_empty() {
+            "build failed".to_owned()
+        } else {
+            diagnostic.to_owned()
+        };
+        let verdict = Verdict {
             contract_version: BuildRequest::CONTRACT_VERSION,
             supported_contract_versions: BuildRequest::SUPPORTED_CONTRACT_VERSIONS,
-            engine_version: engine_version.into(),
+            engine_version,
             backend: None,
             outcome: Outcome::Failure,
             unchanged: false,
             retry: RetryHint::None,
             stage: Stage::Init.into(),
             error_kind: Some(error_kind.into()),
-            diagnostic: Some(diagnostic.into()),
+            diagnostic: Some(diagnostic),
             manifest: ArtifactManifest::empty_incomplete(),
             stages: Vec::new(),
             counters: Vec::new(),
             log_path: None,
-        }
+        };
+        verdict
+            .validate()
+            .expect("sanitized stable refusal is a valid verdict");
+        verdict
     }
 
     /// Mark a success verdict unchanged against the previous
@@ -2976,6 +3049,15 @@ impl Verdict {
                 reason: "must be positive",
             });
         }
+        if !self
+            .supported_contract_versions
+            .contains(self.contract_version)
+        {
+            return Err(ContractError::InvalidField {
+                field: "supported_contract_versions",
+                reason: "must contain the verdict contract_version",
+            });
+        }
         validate_token("engine_version", &self.engine_version)?;
         if let Some(backend) = &self.backend {
             validate_token("backend", backend)?;
@@ -2985,6 +3067,35 @@ impl Verdict {
         }
         if let Some(log_path) = &self.log_path {
             validate_path_text("log_path", log_path)?;
+        }
+        let mut counter_names = std::collections::BTreeSet::new();
+        for counter in &self.counters {
+            if !counter_names.insert(counter.name().to_owned()) {
+                return Err(ContractError::InvalidField {
+                    field: "counters",
+                    reason: "must not repeat a counter name",
+                });
+            }
+        }
+        let mut stage_names = std::collections::BTreeSet::new();
+        for result in &self.stages {
+            if !stage_names.insert(result.stage().as_str().to_owned()) {
+                return Err(ContractError::InvalidField {
+                    field: "stages",
+                    reason: "must not repeat a stage",
+                });
+            }
+        }
+        let known_stages: Vec<Stage> = self
+            .stages
+            .iter()
+            .filter_map(|result| result.stage().known())
+            .collect();
+        if known_stages.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(ContractError::InvalidField {
+                field: "stages",
+                reason: "known stages must be in execution order",
+            });
         }
         let invalid = |reason: &'static str| ContractError::InvalidField {
             field: "outcome",
@@ -3006,6 +3117,24 @@ impl Verdict {
                 if self.retry != RetryHint::None {
                     return Err(invalid("success verdict must not carry a retry hint"));
                 }
+                if self
+                    .stages
+                    .iter()
+                    .any(|result| result.outcome() == StageOutcome::Failed)
+                {
+                    return Err(invalid("success verdict must not carry a failed stage"));
+                }
+                for required in [Stage::Init, Stage::Build, Stage::Artifacts] {
+                    let succeeded = self.stages.iter().any(|result| {
+                        result.stage().known() == Some(required)
+                            && result.outcome() == StageOutcome::Succeeded
+                    });
+                    if !succeeded {
+                        return Err(invalid(
+                            "success verdict stages must record init, build, and artifacts succeeded",
+                        ));
+                    }
+                }
             }
             Outcome::Failure => {
                 if self.unchanged {
@@ -3021,6 +3150,51 @@ impl Verdict {
                     return Err(invalid(
                         "failure verdict manifest is the partial set, marked incomplete",
                     ));
+                }
+                if self.retry != RetryHint::None
+                    && !matches!(
+                        self.error_kind.as_ref().and_then(|kind| kind.known()),
+                        Some(ErrorKind::Engine | ErrorKind::Caller)
+                    )
+                {
+                    return Err(invalid(
+                        "only engine and caller failures carry a retry hint",
+                    ));
+                }
+                if !self.stages.is_empty() {
+                    let failed: Vec<&StageResult> = self
+                        .stages
+                        .iter()
+                        .filter(|result| result.outcome() == StageOutcome::Failed)
+                        .collect();
+                    if failed.len() != 1 {
+                        return Err(invalid(
+                            "failure verdict stages must record exactly one failed stage",
+                        ));
+                    }
+                    if failed[0].stage().as_str() != self.stage.as_str() {
+                        return Err(invalid(
+                            "failure verdict stage must name the failed stage result",
+                        ));
+                    }
+                    if let Some(failed_stage) = self.stage.known() {
+                        for result in &self.stages {
+                            if let Some(stage) = result.stage().known() {
+                                if stage > failed_stage && result.outcome() != StageOutcome::Skipped
+                                {
+                                    return Err(invalid(
+                                        "stages after the failed stage must be skipped",
+                                    ));
+                                }
+                                if stage < failed_stage && result.outcome() == StageOutcome::Failed
+                                {
+                                    return Err(invalid(
+                                        "stages before the failed stage must not fail",
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3127,7 +3301,8 @@ struct RawClaimedEntry {
     release: Option<String>,
     #[serde(default)]
     arches: Vec<String>,
-    #[serde(default)]
+    // No default: omitting the mode must not widen the claim to
+    // the default execution mode.
     mode: ExecutionMode,
 }
 
@@ -3175,22 +3350,33 @@ impl ClaimedEntry {
 
     /// Narrow the claim to these architectures; empty claims any.
     pub fn with_arches(mut self, arches: Vec<String>) -> Result<Self, ContractError> {
+        let mut seen = std::collections::BTreeSet::new();
         for arch in &arches {
             validate_token("arches", arch)?;
+            if !seen.insert(arch.clone()) {
+                return Err(ContractError::InvalidField {
+                    field: "arches",
+                    reason: "must not repeat an architecture",
+                });
+            }
         }
         self.arches = arches;
         Ok(self)
     }
 
-    /// Whether this entry claims the given target.
+    /// Whether this entry claims the given target. `format` is
+    /// the claiming backend's id; an entry for another format
+    /// never matches.
     pub fn matches(
         &self,
+        format: &str,
         distro: &str,
         release: Option<&str>,
         arch: &str,
         mode: ExecutionMode,
     ) -> bool {
-        self.distro == distro
+        self.format == format
+            && self.distro == distro
             && self.mode == mode
             && self
                 .release
@@ -3259,6 +3445,7 @@ impl TryFrom<RawBackendInfo> for BackendInfo {
         info = info.with_capabilities(raw.capabilities)?;
         info.execution_modes = raw.execution_modes;
         info.claimed = raw.claimed;
+        info.validate()?;
         Ok(info)
     }
 }
@@ -3278,11 +3465,66 @@ impl BackendInfo {
 
     /// Set the declared capability names.
     pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Result<Self, ContractError> {
+        let mut seen = std::collections::BTreeSet::new();
         for capability in &capabilities {
             validate_token("capabilities", capability)?;
+            if !seen.insert(capability.clone()) {
+                return Err(ContractError::InvalidField {
+                    field: "capabilities",
+                    reason: "must not repeat a capability",
+                });
+            }
         }
         self.capabilities = capabilities;
         Ok(self)
+    }
+
+    fn validate(&self) -> Result<(), ContractError> {
+        validate_token("id", &self.id)?;
+        if self.execution_modes.is_empty() {
+            return Err(ContractError::InvalidField {
+                field: "execution_modes",
+                reason: "a backend must declare at least one execution mode",
+            });
+        }
+        let mut modes = std::collections::BTreeSet::new();
+        for mode in &self.execution_modes {
+            if !modes.insert(*mode) {
+                return Err(ContractError::InvalidField {
+                    field: "execution_modes",
+                    reason: "must not repeat an execution mode",
+                });
+            }
+        }
+        let mut claimed = std::collections::BTreeSet::new();
+        for entry in &self.claimed {
+            if entry.format() != self.id {
+                return Err(ContractError::InvalidField {
+                    field: "claimed",
+                    reason: "claimed entry format must name this backend",
+                });
+            }
+            if !self.execution_modes.contains(&entry.mode()) {
+                return Err(ContractError::InvalidField {
+                    field: "claimed",
+                    reason: "claimed entry mode is not a declared execution mode",
+                });
+            }
+            let key = (
+                entry.format().to_owned(),
+                entry.distro().to_owned(),
+                entry.release().map(str::to_owned),
+                entry.arches().to_vec(),
+                entry.mode(),
+            );
+            if !claimed.insert(key) {
+                return Err(ContractError::InvalidField {
+                    field: "claimed",
+                    reason: "must not repeat a claimed entry",
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Set the supported execution modes.
@@ -3370,6 +3612,7 @@ impl Info {
         validate_token("engine_version", &self.engine_version)?;
         let mut seen = std::collections::BTreeSet::new();
         for backend in &self.backends {
+            backend.validate()?;
             if !seen.insert(backend.id().to_owned()) {
                 return Err(ContractError::InvalidField {
                     field: "backends",
@@ -3945,10 +4188,10 @@ mod tests {
             "0.1.0",
             Some("rpm".into()),
             manifest,
-            vec![StageResult::succeeded(
-                Stage::Artifacts,
-                Duration::from_millis(1),
-            )],
+            Stage::ALL
+                .into_iter()
+                .map(|stage| StageResult::succeeded(stage, Duration::from_millis(1)))
+                .collect(),
             vec![MetricCounter::new("builds.rpm.ok", 1, 0, 0).unwrap()],
             Some(PathBuf::from("build.log")),
         )
@@ -3977,7 +4220,26 @@ mod tests {
 
     #[test]
     fn verdict_invariants_reject_contradictions() {
-        let complete = ArtifactManifest::new(vec![], true).unwrap();
+        // A complete manifest is never empty and always digested.
+        assert!(ArtifactManifest::new(vec![], true).is_err());
+        assert!(
+            ArtifactManifest::new(
+                vec![ArtifactRef::new("rpm", "RPMS/demo.rpm").unwrap()],
+                true,
+            )
+            .is_err()
+        );
+        let complete = ArtifactManifest::new(
+            vec![
+                ArtifactRef::new("rpm", "RPMS/demo.rpm")
+                    .unwrap()
+                    .with_size_bytes(1)
+                    .with_sha256("a".repeat(64))
+                    .unwrap(),
+            ],
+            true,
+        )
+        .unwrap();
         assert!(
             Verdict::failure(
                 "0.1.0",
@@ -4136,13 +4398,138 @@ mod tests {
         let json = serde_json::to_string(&info).unwrap();
         assert_eq!(serde_json::from_str::<Info>(&json).unwrap(), info);
         let claimed = &info.backends()[0].claimed()[0];
-        assert!(claimed.matches("example", Some("1"), "x86_64", ExecutionMode::EngineRoot));
-        assert!(!claimed.matches("example", Some("2"), "x86_64", ExecutionMode::EngineRoot));
+        assert!(claimed.matches(
+            "rpm",
+            "example",
+            Some("1"),
+            "x86_64",
+            ExecutionMode::EngineRoot
+        ));
         assert!(!claimed.matches(
+            "deb",
+            "example",
+            Some("1"),
+            "x86_64",
+            ExecutionMode::EngineRoot
+        ));
+        assert!(!claimed.matches(
+            "rpm",
+            "example",
+            Some("2"),
+            "x86_64",
+            ExecutionMode::EngineRoot
+        ));
+        assert!(!claimed.matches(
+            "rpm",
             "example",
             Some("1"),
             "x86_64",
             ExecutionMode::ProviderOwnsRoot
         ));
+        // Omitting mode on the wire must not widen the claim.
+        let wire = r#"{"format":"rpm","distro":"example"}"#;
+        assert!(serde_json::from_str::<ClaimedEntry>(wire).is_err());
+    }
+
+    #[test]
+    fn verdict_stages_and_retry_hint_are_validated() {
+        let manifest = ArtifactManifest::new(
+            vec![
+                ArtifactRef::new("rpm", "RPMS/demo.rpm")
+                    .unwrap()
+                    .with_size_bytes(1)
+                    .with_sha256("a".repeat(64))
+                    .unwrap(),
+            ],
+            true,
+        )
+        .unwrap();
+        let all_succeeded: Vec<StageResult> = Stage::ALL
+            .into_iter()
+            .map(|stage| StageResult::succeeded(stage, Duration::ZERO))
+            .collect();
+        // Success with no stages, a failed stage, or a duplicate
+        // stage is refused.
+        for stages in [
+            Vec::new(),
+            vec![
+                StageResult::succeeded(Stage::Init, Duration::ZERO),
+                StageResult::failed(Stage::Build, Duration::ZERO, Some(1), "boom").unwrap(),
+                StageResult::succeeded(Stage::Artifacts, Duration::ZERO),
+            ],
+            vec![
+                StageResult::succeeded(Stage::Init, Duration::ZERO),
+                StageResult::succeeded(Stage::Init, Duration::ZERO),
+                StageResult::succeeded(Stage::Build, Duration::ZERO),
+                StageResult::succeeded(Stage::Artifacts, Duration::ZERO),
+            ],
+        ] {
+            assert!(
+                Verdict::success("0.1.0", None, manifest.clone(), stages, vec![], None).is_err()
+            );
+        }
+        assert!(
+            Verdict::success("0.1.0", None, manifest.clone(), all_succeeded, vec![], None).is_ok()
+        );
+        // A retry hint on a recipe or unsupported failure is refused;
+        // engine and caller failures may carry one.
+        for kind in [ErrorKind::Recipe, ErrorKind::Unsupported] {
+            let failure = Verdict::failure(
+                "0.1.0",
+                None,
+                Stage::Build,
+                kind,
+                "failed",
+                ArtifactManifest::empty_incomplete(),
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap();
+            assert!(failure.with_retry(RetryHint::Retry).is_err());
+        }
+        let failure = Verdict::failure(
+            "0.1.0",
+            None,
+            Stage::Build,
+            ErrorKind::Engine,
+            "failed",
+            ArtifactManifest::empty_incomplete(),
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert!(failure.with_retry(RetryHint::Retry).is_ok());
+        // Failure stages must name exactly the failed stage.
+        assert!(
+            Verdict::failure(
+                "0.1.0",
+                None,
+                Stage::Build,
+                ErrorKind::Recipe,
+                "failed",
+                ArtifactManifest::empty_incomplete(),
+                vec![StageResult::succeeded(Stage::Build, Duration::ZERO)],
+                vec![],
+                None,
+            )
+            .is_err()
+        );
+        // The stable refusal is validated like every verdict.
+        let refusal = Verdict::stable_refusal("not a token", ErrorKind::Engine, "");
+        assert_eq!(refusal.engine_version(), "unknown");
+        assert_eq!(refusal.diagnostic(), Some("build failed"));
+        let reparsed: Verdict =
+            serde_json::from_str(&serde_json::to_string(&refusal).unwrap()).unwrap();
+        assert_eq!(reparsed, refusal);
+    }
+
+    #[test]
+    fn root_layout_refuses_filesystem_root() {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        assert!(RootLayout::new(root).is_err());
+        let wire = serde_json::json!({ "root": root });
+        assert!(serde_json::from_value::<RootLayout>(wire).is_err());
     }
 }

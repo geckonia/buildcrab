@@ -29,8 +29,8 @@ pub struct Counter {
 
 impl Counter {
     fn record(&mut self, duration: Duration) {
-        self.count += 1;
-        self.total += duration;
+        self.count = self.count.saturating_add(1);
+        self.total = self.total.saturating_add(duration);
         self.max = self.max.max(duration);
     }
 }

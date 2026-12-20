@@ -25,9 +25,17 @@ One engine, two caller surfaces:
   obs-build worker contract — argv, root layout, log shape,
   `_statistics`, exit semantics 0-4 — and is not versioned by the
   scheme below. Deleted isolation and caller-owned work (VM
-  types, shell, kill, fetching, signing) refuse at init naming
-  the flag; inert VM plumbing is accepted, ignored, and logged
-  by name.
+  types, shell, fetching, signing) refuse at init naming the
+  flag; inert VM plumbing is accepted, ignored, and logged by
+  name. `--changelog` stamps the recipe's SUSE `.changes` onto
+  the spec through the rpm backend (no `.changes` builds
+  without a stamp, logged; a malformed or ambiguous one
+  refuses at init; other backends refuse the capability
+  naming it). Lifecycle verbs are marker-safe: `--wipe`
+  removes only a marked root with no build processes running
+  in it, `--kill` signals only processes tied to a marked
+  root, and `--sysrq` refuses — container isolation has no VM
+  kernel.
 
 Both surfaces drive the same engine and report the same stage
 vocabulary: `init`, `install`, `scriptlet`, `build`, `artifacts`.

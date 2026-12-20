@@ -228,6 +228,8 @@ pub struct ObsArgs {
     oldpackages: Vec<String>,
     staging: StagingMode,
     wipe: bool,
+    kill: bool,
+    sysrq: Option<String>,
     memory_bytes: Option<u64>,
     /// `--vm-disk-size` and `--vm-swap-size` are stored
     /// independently and added after parsing, so flag order
@@ -312,15 +314,13 @@ fn refused_flag(name: &str) -> Option<&'static str> {
         | "vm-server"
         | "vm-region"
         | "vm-openstack-flavor"
-        | "openstack-flavor"
-        | "sysrq" => {
+        | "openstack-flavor" => {
             "VM isolation is not supported; isolation is the container/Pod the caller runs"
         }
         // Interactive and lifecycle verbs with no engine consumer.
         "shell" | "shell-cmd" | "shell-after-fail" => {
             "an interactive shell inside the worker engine is not supported"
         }
-        "kill" => "the caller kills the container/Pod; there is no kill verb",
         // Caller-owned work the engine never does.
         "repo" | "repository" | "rpms" | "obs" | "list-state" | "liststate" => {
             "dependency solving and fetching are caller-owned; pass --rpmlist with placed files"
@@ -701,6 +701,19 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                 no_value(&inline)?;
                 out.wipe = true;
             }
+            "kill" => {
+                no_value(&inline)?;
+                out.kill = true;
+            }
+            "sysrq" => {
+                let value = take_value(&mut index)?;
+                if value.chars().count() != 1 {
+                    return Err(refuse(
+                        "--sysrq argument must be a single character".to_owned(),
+                    ));
+                }
+                out.sysrq = Some(value);
+            }
             "verbose" => {
                 let value = take_value(&mut index)?;
                 match value.as_str() {
@@ -799,6 +812,82 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
         ));
     }
     out.disk_bytes()?;
+    // Lifecycle verbs act on the root alone: a second verb, a
+    // recipe, or any build flag beside one refuses naming the
+    // combination instead of silently dropping it. Inert VM
+    // plumbing (`--vm-type=docker`, `--vm-disk`, ...) stays
+    // accepted, as bs_worker passes it with lifecycle calls.
+    let lifecycle: Vec<&str> = [
+        ("--wipe", out.wipe),
+        ("--kill", out.kill),
+        ("--sysrq", out.sysrq.is_some()),
+    ]
+    .iter()
+    .filter(|(_, set)| *set)
+    .map(|(flag, _)| *flag)
+    .collect();
+    if lifecycle.len() > 1 {
+        return Err(refuse(format!(
+            "{} disagree; refusing instead of dropping one",
+            lifecycle.join(" and ")
+        )));
+    }
+    if let [verb] = lifecycle.as_slice() {
+        let build_flags: Vec<&str> = [
+            ("a recipe", !out.recipes.is_empty()),
+            ("--clean", out.clean),
+            ("--no-init", out.no_init > 0),
+            ("--changelog", out.changelog),
+            ("--rpmlist", out.rpmlist.is_some()),
+            ("--dist", out.dist.is_some()),
+            ("--configdir", out.configdir.is_some()),
+            ("--arch", out.arch.is_some()),
+            ("--hostarch", out.hostarch.is_some()),
+            ("--logfile", out.logfile.is_some()),
+            ("--no-timestamps", out.no_timestamps),
+            ("--statistics", out.statistics),
+            ("--norootforbuild", out.norootforbuild),
+            ("--uid", out.uid.is_some()),
+            ("--release", out.release.is_some()),
+            ("--buildflavor", out.flavor.is_some()),
+            ("--obs-package", out.obs_package.is_some()),
+            ("--disturl", out.disturl.is_some()),
+            ("--incarnation", out.incarnation.is_some()),
+            ("--buildtime", out.buildtime.is_some()),
+            ("--vcs", out.vcs.is_some()),
+            ("--reason", out.reason.is_some()),
+            ("--jobs", out.jobs.is_some()),
+            ("--threads", out.threads.is_some()),
+            ("--define", !out.defines.is_empty()),
+            ("--with", !out.with_features.is_empty()),
+            ("--without", !out.without_features.is_empty()),
+            ("--extra-packs", !out.extra_packs.is_empty()),
+            ("--target", out.target.is_some()),
+            ("--stage", out.stage.is_some()),
+            ("--buildtool-opt", !out.buildtool_opts.is_empty()),
+            ("--debuginfo", out.debuginfo),
+            ("--baselibs", out.baselibs.is_some()),
+            ("--checks/--no-checks", out.checks.is_some()),
+            ("--sccache", out.sccache || out.sccache_create_archive),
+            ("--oldpackages", !out.oldpackages.is_empty()),
+            (
+                "--copy-sources-asis/--linksources",
+                out.staging != StagingMode::Copy,
+            ),
+            ("--vm-memory", out.memory_bytes.is_some()),
+            ("--vm-disk-size/--vm-swap-size", out.disk_bytes()?.is_some()),
+        ]
+        .iter()
+        .filter(|(_, set)| *set)
+        .map(|(flag, _)| *flag)
+        .collect();
+        if !build_flags.is_empty() {
+            return Err(refuse(format!(
+                "{verb} with {} disagree; refusing instead of dropping one",
+                build_flags.join(", ")
+            )));
+        }
+    }
     Ok(out)
 }
 
@@ -820,7 +909,13 @@ fn help_text(env: &Env) -> String {
          Known Parameters:\n\n\
          \x20 --help      You already got it :)\n\n\
          \x20 --clean     Delete old build root before initializing it\n\n\
-         \x20 --wipe      Completely removes build environment and exits.\n\n\
+         \x20 --wipe      Completely removes build environment and exits.\n\
+         \x20             Only a root this engine created (valid marker)\n\
+         \x20             is removed, and only with no build running in it.\n\n\
+         \x20 --kill      Kill the build running in the build root and exit.\n\
+         \x20             Only processes tied to a marked root are signalled.\n\n\
+         \x20 --sysrq C   Refused: container isolation has no VM kernel.\n\n\
+         \x20 --changelog Stamp the recipe .changes file onto the spec.\n\n\
          \x20 --no-init   Skip initialization of build root and start with build\n\
          \x20             immediately. Given twice, also skip TOPDIR init.\n\n\
          \x20 --no-checks Do not run checks (postbuild and %check)\n\n\
@@ -837,8 +932,8 @@ fn help_text(env: &Env) -> String {
          \x20             Write OTHER/_statistics timing lines.\n\n\
          \x20 --norootforbuild\n\
          \x20             Force building with user 'abuild'.\n\n\
-         VM isolation, --shell, and --kill do not exist: isolation is the\n\
-         container/Pod the caller runs, and the caller stops it.\n\n\
+         VM isolation and --shell do not exist: isolation is the\n\
+         container/Pod the caller runs.\n\n\
          Remember to have fun!\n"
     )
 }
@@ -2001,55 +2096,235 @@ fn run_with_env(args: &[String], registry: &Registry, env: &Env) -> i32 {
     if parsed.wipe {
         return wipe(&parsed, env);
     }
+    if parsed.kill {
+        return kill(&parsed, env);
+    }
+    if parsed.sysrq.is_some() {
+        return sysrq(&parsed);
+    }
     build(&parsed, registry, env)
 }
 
-fn wipe(args: &ObsArgs, env: &Env) -> i32 {
+/// The marked root a lifecycle verb may act on, or the refusal
+/// message. The named root itself must not be a symlink, even
+/// though the canonical path would resolve it: lifecycle verbs
+/// act on the directory the caller named, proven engine-owned
+/// by its marker content. The check reads the name as named, so
+/// a trailing separator or dot component cannot hide the link.
+/// Nothing is created, deleted, or signalled on refusal.
+fn marked_lifecycle_root(args: &ObsArgs, env: &Env, verb: &str) -> Result<PathBuf, String> {
     let raw = raw_root_path(args, env);
-    let refuse = |message: String| {
-        eprintln!("{}", sanitize_log_field(&message));
-        1
-    };
-    let root = match physical_path(&raw) {
-        Ok(root) => root,
-        Err(error) => {
-            return refuse(format!(
-                "cannot resolve build root {}: {error}",
-                raw.display()
-            ));
-        }
-    };
+    let root = physical_path(&raw)
+        .map_err(|error| format!("cannot resolve build root {}: {error}", raw.display()))?;
     if root.parent().is_none() {
-        return refuse(format!("refusing to wipe {}", root.display()));
+        return Err(format!("refusing to {verb} {}", root.display()));
     }
-    // The named root itself must not be a symlink, even though
-    // the canonical path would resolve it: wipe acts on the
-    // directory the caller named, proven by its marker content.
-    // The check reads the name as named, so a trailing
-    // separator or dot component cannot hide the link.
     match named_symlink_metadata(&raw) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            return refuse(format!(
-                "refusing to wipe symlinked build root {}",
+            return Err(format!(
+                "refusing to {verb} symlinked build root {}",
                 raw.display()
             ));
         }
         Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return refuse(format!("build root {} is not a directory", raw.display())),
+        Ok(_) => return Err(format!("build root {} is not a directory", raw.display())),
         Err(error) => {
-            return refuse(format!("refusing to wipe {}: {error}", raw.display()));
+            return Err(format!("refusing to {verb} {}: {error}", raw.display()));
         }
     }
     if !marker_valid(&root) {
-        return refuse(format!(
-            "refusing to wipe {}: no valid engine marker ({ENGINE_MARKER})",
+        return Err(format!(
+            "refusing to {verb} {}: no valid engine marker ({ENGINE_MARKER})",
             root.display()
+        ));
+    }
+    Ok(root)
+}
+
+fn lifecycle_refusal(message: String) -> i32 {
+    eprintln!("{}", sanitize_log_field(&message));
+    1
+}
+
+fn wipe(args: &ObsArgs, env: &Env) -> i32 {
+    let root = match marked_lifecycle_root(args, env, "wipe") {
+        Ok(root) => root,
+        Err(message) => return lifecycle_refusal(message),
+    };
+    // A root with build processes still tied to it is not
+    // wiped from under them; the caller kills first.
+    let running = tied_processes(&root);
+    if !running.is_empty() {
+        return lifecycle_refusal(format!(
+            "refusing to wipe {}: {} build process(es) still running in it; \
+             pass --kill first",
+            root.display(),
+            running.len()
         ));
     }
     match fs::remove_dir_all(&root) {
         Ok(()) => 0,
-        Err(error) => refuse(format!("cannot wipe {}: {error}", root.display())),
+        Err(error) => lifecycle_refusal(format!("cannot wipe {}: {error}", root.display())),
     }
+}
+
+/// `--kill`: signal only processes tied to the marked root
+/// (working directory, chroot root, or executable inside it —
+/// the executor runs steps with the root as working directory),
+/// never an arbitrary pid. This process and its ancestors are
+/// never signalled: the caller chain is not the build. A marked
+/// root with nothing running is already killed and exits 0, as
+/// the stock `killchroot` does; an unmarked or absent root
+/// refuses, so a mistyped root cannot kill anything.
+fn kill(args: &ObsArgs, env: &Env) -> i32 {
+    let root = match marked_lifecycle_root(args, env, "kill") {
+        Ok(root) => root,
+        Err(message) => return lifecycle_refusal(message),
+    };
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        lifecycle_refusal(
+            "--kill is not supported on this platform: no process table to verify \
+             build processes against the marked root"
+                .to_owned(),
+        )
+    }
+    #[cfg(unix)]
+    {
+        let mut failures: Vec<String> = Vec::new();
+        for pid in tied_processes(&root) {
+            // Re-verify the tie immediately before signalling,
+            // so a pid reused since the scan is not signalled
+            // on stale evidence.
+            if !process_tied_to_root(pid, &root) {
+                continue;
+            }
+            let Some(raw_pid) = rustix::process::Pid::from_raw(pid as i32) else {
+                continue;
+            };
+            match rustix::process::kill_process(raw_pid, rustix::process::Signal::KILL) {
+                Ok(()) => {
+                    let _ = rustix::process::kill_process(raw_pid, rustix::process::Signal::CONT);
+                }
+                Err(error) if error == rustix::io::Errno::SRCH => {}
+                Err(error) => failures.push(format!("cannot kill process {pid}: {error}")),
+            }
+        }
+        if !failures.is_empty() {
+            return lifecycle_refusal(failures.join("; "));
+        }
+        // Bounded wait for the killed processes to actually go;
+        // one still tied to the root afterwards (uninterruptible
+        // sleep) is a failure the caller must see, not a success.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let remaining = tied_processes(&root);
+            if remaining.is_empty() {
+                return 0;
+            }
+            if Instant::now() >= deadline {
+                return lifecycle_refusal(format!(
+                    "could not kill build in {}: {} process(es) still running",
+                    root.display(),
+                    remaining.len()
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+/// `--sysrq`: there is no VM kernel under container isolation,
+/// so the verb refuses naming that, before the root is touched.
+/// bs_worker only sends sysrq for VM types, which this engine
+/// refuses at parse time in the same argv.
+fn sysrq(args: &ObsArgs) -> i32 {
+    let key = args.sysrq.as_deref().unwrap_or_default();
+    lifecycle_refusal(format!(
+        "--sysrq {key} is not supported: can not send a sysrq to container \
+         builds; isolation is the container/Pod the caller runs"
+    ))
+}
+
+/// Processes tied to `root`: working directory, chroot root, or
+/// executable inside it. This process and its ancestors are
+/// excluded. A process whose links cannot be read is not
+/// proven tied and is never included — signalling requires
+/// positive evidence. Zombies are dead and excluded.
+#[cfg(unix)]
+fn tied_processes(root: &Path) -> Vec<u32> {
+    let excluded = self_and_ancestors();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut tied = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if excluded.contains(&pid) || process_is_zombie(pid) {
+            continue;
+        }
+        if process_tied_to_root(pid, root) {
+            tied.push(pid);
+        }
+    }
+    tied.sort_unstable();
+    tied
+}
+
+#[cfg(not(unix))]
+fn tied_processes(_root: &Path) -> Vec<u32> {
+    Vec::new()
+}
+
+#[cfg(unix)]
+fn process_tied_to_root(pid: u32, root: &Path) -> bool {
+    ["cwd", "root", "exe"].iter().any(|link| {
+        fs::read_link(format!("/proc/{pid}/{link}"))
+            .is_ok_and(|target| target == root || target.starts_with(root))
+    })
+}
+
+#[cfg(unix)]
+fn process_is_zombie(pid: u32) -> bool {
+    // /proc/<pid>/stat: pid (comm) state ppid ...; comm may
+    // carry spaces and parentheses, so the state is the first
+    // field after the final ')'.
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(')')
+                .map(|(_, rest)| rest.trim_start().starts_with('Z'))
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn self_and_ancestors() -> std::collections::BTreeSet<u32> {
+    let mut excluded = std::collections::BTreeSet::new();
+    let mut pid = std::process::id();
+    loop {
+        if !excluded.insert(pid) || pid <= 1 {
+            break;
+        }
+        let parent = fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let (_, rest) = stat.rsplit_once(')')?;
+                rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+            });
+        match parent {
+            Some(parent) if parent != 0 => pid = parent,
+            _ => break,
+        }
+    }
+    excluded
 }
 
 struct BuildContext {
@@ -3671,7 +3946,6 @@ mod tests {
             vec!["--kvm"],
             vec!["--shell"],
             vec!["--shell-cmd", "id"],
-            vec!["--kill"],
             vec!["--repo", "https://example.invalid/repo"],
             vec!["--rpms", "/rpms"],
             vec!["--obs", "https://example.invalid"],
@@ -4476,6 +4750,218 @@ mod tests {
             );
             assert!(root2.exists());
         }
+    }
+
+    #[test]
+    fn changelog_stamps_changes_and_adopts_under_clean() {
+        // bs_worker passes --clean --changelog unconditionally:
+        // with a .changes beside the spec the capability is
+        // honoured, init validation passes, the stock root is
+        // adopted, and the build then refuses only as unclaimed.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let recipe = write_recipe(dir.path());
+        fs::write(
+            recipe.with_file_name("demo.changes"),
+            "-------------------------------------------------------------------\n\
+             Mon Dec  1 10:00:00 UTC 2025 - a@example.com\n\n- fix thing\n",
+        )
+        .unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--changelog",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert!(root.join(ENGINE_MARKER).is_file());
+        assert!(!root.join("keep").exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(!log.contains("capability"), "{log}");
+        assert!(log.contains("does not claim"), "{log}");
+    }
+
+    #[test]
+    fn changelog_malformed_changes_refuses_before_adoption() {
+        // A .changes outside the accepted grammar refuses at
+        // init naming it; --clean deletes nothing, no marker.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let recipe = write_recipe(dir.path());
+        fs::write(recipe.with_file_name("demo.changes"), "not a changelog\n").unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--changelog",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "stock");
+        assert!(!root.join(ENGINE_MARKER).exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("demo.changes"), "{log}");
+    }
+
+    #[test]
+    fn changelog_without_changes_warns_and_builds() {
+        // No .changes beside the recipe is the stock
+        // no-changelog build: accepted, warned in the log.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let recipe = write_recipe(dir.path());
+        let code = run_args(
+            &[
+                "--clean",
+                "--changelog",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert!(root.join(ENGINE_MARKER).is_file());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("no .changes file beside demo.spec"), "{log}");
+    }
+
+    #[test]
+    fn changelog_for_deb_refuses_naming_the_capability() {
+        // Only the rpm backend declares the changelog capability;
+        // a deb build under --changelog refuses at init naming
+        // it, before --clean adoption deletes anything.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        let recipe = sources.join("demo.dsc");
+        fs::write(&recipe, "Format: 3.0 (quilt)\nSource: demo\n").unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--changelog",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "stock");
+        assert!(!root.join(ENGINE_MARKER).exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("changelog"), "{log}");
+    }
+
+    #[test]
+    fn lifecycle_combinations_refuse() {
+        for args in [
+            vec!["--wipe", "--kill"],
+            vec!["--kill", "--clean"],
+            vec!["--wipe", "demo.spec"],
+            vec!["--kill", "--changelog"],
+            vec!["--sysrq"],
+            vec!["--sysrq", "ab"],
+            vec!["--sysrq=s", "--root", "/r", "demo.spec"],
+        ] {
+            let exit = parse_err(&args);
+            assert_eq!(exit.code, 1, "{args:?}");
+        }
+        // bs_worker lifecycle shapes parse: root plus inert VM
+        // plumbing only.
+        parse_ok(&["--root", "/r", "--vm-type", "docker", "--kill"]);
+        parse_ok(&["--root", "/r", "--vm-disk", "/disk", "--wipe"]);
+        parse_ok(&["--root", "/r", "--sysrq", "s"]);
+    }
+
+    #[test]
+    fn kill_and_sysrq_are_marker_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        // Unmarked root: kill refuses, nothing signalled.
+        let unmarked = dir.path().join("unmarked");
+        fs::create_dir_all(&unmarked).unwrap();
+        assert_eq!(
+            run_args(
+                &["--kill", "--root", unmarked.to_str().unwrap()],
+                dir.path()
+            ),
+            1
+        );
+        // Marked root with nothing running: already killed.
+        let root = marked_root(dir.path());
+        assert_eq!(
+            run_args(&["--kill", "--root", root.to_str().unwrap()], dir.path()),
+            0
+        );
+        // Sysrq refuses before touching the root.
+        assert_eq!(
+            run_args(
+                &["--sysrq", "s", "--root", root.to_str().unwrap()],
+                dir.path()
+            ),
+            1
+        );
+        assert!(root.join(ENGINE_MARKER).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_signals_only_processes_tied_to_the_marked_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = marked_root(dir.path());
+        let mut tied = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(&root)
+            .spawn()
+            .unwrap();
+        let mut untied = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(dir.path())
+            .spawn()
+            .unwrap();
+        // Wipe refuses while the tied process runs.
+        let wipe_code = run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path());
+        let kill_code = run_args(
+            &[
+                "--kill",
+                "--vm-type",
+                "docker",
+                "--root",
+                root.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        let tied_status = tied.wait().unwrap();
+        let untied_alive = untied.try_wait().unwrap().is_none();
+        let _ = untied.kill();
+        let _ = untied.wait();
+        assert_eq!(wipe_code, 1);
+        assert!(root.exists());
+        assert_eq!(kill_code, 0);
+        assert!(!tied_status.success(), "{tied_status}");
+        assert!(untied_alive, "untied process was signalled");
+        // After the kill, wipe removes the marked root.
+        assert_eq!(
+            run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
+            0
+        );
+        assert!(!root.exists());
     }
 
     #[test]

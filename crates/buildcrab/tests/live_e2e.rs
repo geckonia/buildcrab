@@ -1043,8 +1043,8 @@ fn flatpak_broken_fails_closed() {
 
 /// Engine-owned identity drop, proven against the real binary:
 /// a root process carrying supplementary groups drops to the
-/// build user with empty supplementary groups, and a rootless
-/// user namespace whose gid_map setup denies `setgroups`
+/// build user with empty supplementary groups, and an
+/// unmapped user namespace, where `setgroups` is denied,
 /// refuses Unsupported naming the construct instead of running
 /// the step with inherited groups. Mandatory in the smoke
 /// tier; `sudo` and `unshare` absence is a failure, not a skip.
@@ -1101,19 +1101,16 @@ fn engine_setgroups_drop_and_denial() {
     assert_eq!(lines[2].trim_end(), "Groups:", "{drop_out}");
     assert_eq!(fs::read_to_string(&report).unwrap(), "");
 
-    // Rootless user namespace: setgroups is denied by the
-    // gid_map setup, so the helper refuses Unsupported naming
-    // setgroups and the step never runs.
+    // Unmapped user namespace: no uid/gid mapping is written
+    // (restricted runners deny the uid_map write before the
+    // helper runs), and setgroups is denied in that namespace,
+    // so the helper refuses Unsupported naming setgroups and
+    // the step never runs. The refusal stays mandatory: a
+    // namespace that cannot be created at all fails this test
+    // instead of skipping the denial proof.
     fs::write(&report, "").expect("reset report file");
     let denied = Command::new("unshare")
-        .args([
-            "--user",
-            "--map-root-user",
-            binary,
-            "--buildcrab-exec-as",
-            "399",
-            "399",
-        ])
+        .args(["--user", binary, "--buildcrab-exec-as", "399", "399"])
         .arg(&report)
         .args(["1", "PATH=/usr/bin:/bin", "--", "sh", "-c", "echo step-ran"])
         .output()

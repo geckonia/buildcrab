@@ -33,7 +33,7 @@ use std::sync::Arc;
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
-    PlanContext, RecipeBackend, StagingEntry, StagingSource, recipe_inside_sources,
+    PlanContext, RecipeBackend, StagingEntry, StagingSource, inside_sources,
     validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
@@ -257,20 +257,15 @@ fn validated_recipe(request: &BuildRequest) -> Result<PathBuf, BackendError> {
 /// reading, so a symlinked recipe cannot pull a manifest from
 /// outside the tree.
 fn load_manifest(request: &BuildRequest) -> Result<Manifest, BackendError> {
-    recipe_inside_sources(request)?;
-    let path = request.sources().join(validated_recipe(request)?);
-    let format = ManifestFormat::from_path(&path)?;
-    let io_error = |err: std::io::Error| {
+    let recipe = validated_recipe(request)?;
+    let format = ManifestFormat::from_path(&recipe)?;
+    // Physical containment before reading, shared with every
+    // backend metadata read: a symlinked manifest cannot pull
+    // content from outside the source tree.
+    let path = inside_sources(request, &recipe, "flatpak recipe")?;
+    let content = std::fs::read_to_string(&path).map_err(|err| {
         BackendError::InvalidRecipe(format!("cannot read flatpak manifest: {err}"))
-    };
-    let canonical_sources = request.sources().canonicalize().map_err(io_error)?;
-    let canonical_path = path.canonicalize().map_err(io_error)?;
-    if !canonical_path.starts_with(&canonical_sources) {
-        return Err(BackendError::InvalidRecipe(
-            "flatpak recipe is outside the source tree".into(),
-        ));
-    }
-    let content = std::fs::read_to_string(&canonical_path).map_err(io_error)?;
+    })?;
     parse_manifest(format, &content)
 }
 

@@ -772,5 +772,142 @@ try:
 finally:
     shutil.rmtree(tmp)
 
+
+# Format dispatch: fabricated deb/arch/flatpak snapshots.
+# Build-specific meta lines (deb Installed-Size, arch
+# builddate/packager) may differ; identity, payload paths/
+# sizes/modes/digests, and the log markers may not. Malformed
+# meta/payload evidence diffs in either arm or both, never
+# passes and never crashes or hangs.
+FORMAT_CASES = {
+    "deb": (
+        "buildcrab-hello_1.0_all.deb",
+        "Package: buildcrab-hello\nVersion: 1.0\n"
+        "Architecture: all\nInstalled-Size: {size}\n",
+        "buildcrab-hello_1.0.dsc",
+        "dpkg-deb: building package 'buildcrab-hello' "
+        "in '../buildcrab-hello_1.0_all.deb'.",
+    ),
+    "arch": (
+        "buildcrab-hello-1.0-1-any.pkg.tar.zst",
+        "pkgname = buildcrab-hello\npkgver = 1.0-1\n"
+        "builddate = {size}\npackager = Builder {size}\n",
+        "PKGBUILD",
+        "==> Finished making: buildcrab-hello 1.0-1 (date)",
+    ),
+    "flatpak": (
+        "org.buildcrab.Hello.flatpak",
+        "ref=app/org.buildcrab.Hello/x86_64/master\n"
+        "[Application]\nname=org.buildcrab.Hello\n"
+        "runtime=org.freedesktop.Platform/x86_64/24.08\n",
+        "flatpak.yaml",
+        "Exporting org.buildcrab.Hello",
+    ),
+}
+FORMAT_PAYLOAD = (
+    "/usr/share/buildcrab-hello/hello.txt 24 0644 "
+    + "a" * 64
+    + "\n/usr/share/buildcrab-hello 0 0755 -\n"
+)
+
+
+def write_format_snapshot(root, fmt, meta=None, payload=None, log=None):
+    binary, meta_template, recipe, wrote = FORMAT_CASES[fmt]
+    binaries = ["_buildenv", "_statistics", binary]
+    snap = write_snapshot(
+        root,
+        binaries=binaries,
+        log=log
+        or (
+            f'[    0s] started "build {recipe}" at now\n'
+            f"[    1s] ----- building {recipe} (user abuild)\n"
+            f"[    5s] {wrote}\n"
+            f'[    6s] finished "build {recipe}" at now\n'
+        ),
+    )
+    evidence = snap / fmt
+    evidence.mkdir()
+    (evidence / f"{binary}.meta").write_text(
+        meta if meta is not None else meta_template.format(size=9)
+    )
+    (evidence / f"{binary}.payload").write_text(
+        payload if payload is not None else FORMAT_PAYLOAD
+    )
+    return snap
+
+
+tmp = Path(tempfile.mkdtemp())
+try:
+    for fmt, (binary, meta_template, _recipe, _wrote) in FORMAT_CASES.items():
+        # Clean pair: only build-specific meta lines differ.
+        stock = write_format_snapshot(tmp / f"{fmt}-stock", fmt)
+        engine = write_format_snapshot(
+            tmp / f"{fmt}-engine",
+            fmt,
+            meta=meta_template.format(size=10),
+        )
+        _package, diffs = compare_mod.compare(stock, engine)
+        assert not diffs, (fmt, diffs)
+        # Meta identity difference diffs.
+        engine = write_format_snapshot(
+            tmp / f"{fmt}-meta-engine",
+            fmt,
+            meta=meta_template.format(size=9).replace(
+                "buildcrab-hello", "buildcrab-other", 1
+            ).replace("org.buildcrab.Hello", "org.buildcrab.Other"),
+        )
+        _package, diffs = compare_mod.compare(stock, engine)
+        assert any(f"{fmt} meta differs" in d for d in diffs), (fmt, diffs)
+        # Payload digest difference diffs.
+        engine = write_format_snapshot(
+            tmp / f"{fmt}-payload-engine",
+            fmt,
+            payload=FORMAT_PAYLOAD.replace("a" * 64, "b" * 64),
+        )
+        _package, diffs = compare_mod.compare(stock, engine)
+        assert any(f"{fmt} payload differs" in d for d in diffs), (fmt, diffs)
+        # Malformed payload row in both arms diffs, attributed:
+        # a unicode-digit size is not ASCII evidence.
+        bad_payload = FORMAT_PAYLOAD.replace(" 24 ", " \u00b2 ")
+        bad_stock = write_format_snapshot(
+            tmp / f"{fmt}-bad-stock", fmt, payload=bad_payload
+        )
+        bad_engine = write_format_snapshot(
+            tmp / f"{fmt}-bad-engine", fmt, payload=bad_payload
+        )
+        _package, diffs = compare_mod.compare(bad_stock, bad_engine)
+        assert any("payload row malformed" in d for d in diffs), (fmt, diffs)
+        # Empty meta in both arms is malformed, never parity.
+        empty_stock = write_format_snapshot(
+            tmp / f"{fmt}-empty-stock", fmt, meta=""
+        )
+        empty_engine = write_format_snapshot(
+            tmp / f"{fmt}-empty-engine", fmt, meta=""
+        )
+        _package, diffs = compare_mod.compare(empty_stock, empty_engine)
+        assert any(f"{fmt} meta empty" in d for d in diffs), (fmt, diffs)
+        assert any(f"{fmt} meta lacks" in d for d in diffs), (fmt, diffs)
+        # Missing payload evidence diffs.
+        missing = write_format_snapshot(tmp / f"{fmt}-missing-engine", fmt)
+        (missing / fmt / f"{binary}.payload").unlink()
+        _package, diffs = compare_mod.compare(stock, missing)
+        assert any(f"{fmt} payload missing" in d for d in diffs), (fmt, diffs)
+        # Unlisted evidence under the format directory diffs.
+        extra = write_format_snapshot(tmp / f"{fmt}-extra-engine", fmt)
+        (extra / fmt / "junk").write_text("junk\n")
+        _package, diffs = compare_mod.compare(stock, extra)
+        assert any(f"unlisted snapshot file '{fmt}/junk'" in d for d in diffs), (
+            fmt,
+            diffs,
+        )
+        # A FIFO payload diffs instead of hanging the comparator.
+        fifo = write_format_snapshot(tmp / f"{fmt}-fifo-engine", fmt)
+        (fifo / fmt / f"{binary}.payload").unlink()
+        os.mkfifo(fifo / fmt / f"{binary}.payload")
+        _package, diffs = compare_mod.compare(stock, fifo)
+        assert any(f"{fmt} payload missing" in d for d in diffs), (fmt, diffs)
+finally:
+    shutil.rmtree(tmp)
+
 print("dualrun compare tests passed")
 sys.exit(0)

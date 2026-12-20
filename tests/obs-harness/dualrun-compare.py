@@ -11,9 +11,16 @@ A snapshot directory (written by run-harness.sh) holds:
     binaries.tsv    filename, size, mtime per listed binary
     log.txt         build log (empty when the API has none)
     files/<name>    every downloaded binary, by listed filename
-    rpm/<name>.meta     `rpm -qp` metadata, buildhost/buildtime
-                        already excluded by the query format
-    rpm/<name>.payload  `rpm -qp --dump` output
+    <fmt>/<name>.meta     package metadata for the binary's
+    <fmt>/<name>.payload  format (rpm/deb/arch/flatpak, by
+                        filename suffix; snapshot-extract.py
+                        writes the non-rpm evidence, the rpm
+                        query format excludes buildhost/
+                        buildtime). Payload rows are paths,
+                        sizes, modes, and per-file digests;
+                        build-specific metadata lines
+                        (deb Installed-Size, arch builddate/
+                        packager) are dropped here.
 
 The comparison is exact after the normalizations the dual-run
 contract allows: exit 0 and 2 are the same success (unchanged),
@@ -74,6 +81,44 @@ CLAIMABLE_RESULTS = {"succeeded", "failed", "unresolvable"}
 EPOCH_MIN = 1577836800
 EPOCH_MAX = 4102444800
 SUCCESS_JOBS = {"succeeded", "unchanged"}
+
+# Binary format dispatch by filename suffix. Each format's
+# evidence lives under a snapshot subdirectory of the same
+# name; a binary whose suffix names no format compares by
+# content digest, like any other artifact.
+FORMAT_SUFFIXES = (
+    (".rpm", "rpm"),
+    (".deb", "deb"),
+    (".pkg.tar.zst", "arch"),
+    (".pkg.tar.xz", "arch"),
+    (".pkg.tar.gz", "arch"),
+    (".flatpak", "flatpak"),
+)
+FORMATS = ("rpm", "deb", "arch", "flatpak")
+# Metadata lines naming the build, not the package, dropped
+# before comparison per format.
+META_DROP_PREFIXES = {
+    "rpm": (),
+    "deb": ("Installed-Size:",),
+    "arch": ("builddate =", "packager ="),
+    "flatpak": (),
+}
+# Identity lines a format's meta must carry: identical empty
+# or garbage meta in both arms is malformed evidence, never
+# parity.
+META_IDENTITY_PREFIXES = {
+    "rpm": ("NAME ",),
+    "deb": ("Package:", "Version:"),
+    "arch": ("pkgname =", "pkgver ="),
+    "flatpak": ("name=",),
+}
+
+
+def binary_format(name):
+    for suffix, fmt in FORMAT_SUFFIXES:
+        if name.endswith(suffix):
+            return fmt
+    return None
 
 
 RESULT_FIELDS = {
@@ -327,9 +372,9 @@ def load_snapshot(path):
     # a snapshot cannot carry extra output past the comparison.
     expected_files = {f"files/{name}" for name in snap["binaries"]}
     expected_files |= {
-        f"rpm/{name}.{kind}"
+        f"{binary_format(name)}/{name}.{kind}"
         for name in snap["binaries"]
-        if name.endswith(".rpm")
+        if binary_format(name) is not None
         for kind in ("meta", "payload")
     }
     info, error = safe_lstat(snap["dir"])
@@ -353,15 +398,20 @@ def load_snapshot(path):
                     "binaries.tsv",
                     "log.txt",
                     "files",
-                    "rpm",
-                ):
+                ) + FORMATS:
                     problems.append(f"unlisted snapshot entry {entry.name!r}")
-    for sub in ("files", "rpm"):
+    for sub in ("files",) + FORMATS:
         base = snap["dir"] / sub
         info, error = safe_lstat(base)
         if error is not None:
             if error.errno in (errno.ENOENT, errno.ENOTDIR):
-                if snap["binaries"]:
+                # Only evidence the binary list names is required:
+                # files/ for any binary, a format directory only
+                # when a binary of that format is listed.
+                needed = bool(snap["binaries"]) if sub == "files" else any(
+                    binary_format(name) == sub for name in snap["binaries"]
+                )
+                if needed:
                     problems.append(f"{sub}/ is missing")
             else:
                 problems.append(f"{sub}/ is unreadable: {error!r}")
@@ -471,32 +521,107 @@ def payload_rows(text):
     return rows
 
 
+def common_payload_rows(text):
+    """(rows, problems) for the deb/arch/flatpak row shape.
+
+    Rows are `path size mode digest [target]` as
+    snapshot-extract.py writes them. A row that does not parse
+    -- unicode-digit size, non-octal mode, short digest -- is
+    malformed evidence reported as a problem, never compared
+    verbatim into a pass and never an int() crash. Duplicate
+    paths are malformed too: one path, one row.
+    """
+    rows = []
+    problems = []
+    seen = set()
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        fields = line.split()
+        if (
+            len(fields) not in (4, 5)
+            or not fields[0].startswith("/")
+            or not is_ascii_digits(fields[1])
+            or len(fields[1]) > 20
+            or not fields[2]
+            or any(char not in "01234567" for char in fields[2])
+            or len(fields[2]) > 7
+            or not (
+                fields[3] == "-"
+                or (
+                    len(fields[3]) == 64
+                    and all(char in "0123456789abcdef" for char in fields[3])
+                )
+            )
+        ):
+            problems.append(f"payload row malformed: {line!r}")
+            continue
+        if fields[0] in seen:
+            problems.append(f"payload duplicate path: {fields[0]!r}")
+            continue
+        seen.add(fields[0])
+        rows.append(" ".join(fields))
+    return rows, problems
+
+
+def normalized_meta(fmt, text):
+    """Meta text minus the format's build-specific lines."""
+    drop = META_DROP_PREFIXES[fmt]
+    return "\n".join(
+        line
+        for line in text.splitlines()
+        if not any(line.startswith(prefix) for prefix in drop)
+    )
+
+
 def log_markers(text, package):
-    """Canonical stage markers in order, timestamps stripped."""
-    spec = f"{package}.spec"
+    """Canonical stage markers in order, timestamps stripped.
+
+    The recipe name differs per backend (spec, .dsc, PKGBUILD,
+    flatpak.yaml); an init refusal logs the generic recipe
+    name before the recipe is resolved, and both spellings are
+    the marker. Artifact markers cover each format's own
+    completion line (rpm Wrote:, dpkg-deb building package,
+    makepkg Finished making, flatpak Exporting).
+    """
+    recipes = (
+        f"{package}.spec",
+        f"{package}_1.0.dsc",
+        "PKGBUILD",
+        "flatpak.yaml",
+        "recipe",
+    )
     markers = []
     for raw in text.splitlines():
         # Strip the obs-build "[  123s] " elapsed prefix.
         line = re.sub(r"^\[\s*[0-9]+s\]\s?", "", raw)
-        # An init refusal logs the generic recipe name before
-        # the spec is resolved; both spellings are the marker.
-        if f'started "build {spec}"' in line or 'started "build recipe"' in line:
-            markers.append("started")
-        elif f'finished "build {spec}"' in line or 'finished "build recipe"' in line:
-            markers.append("finished")
-        elif f'failed "build {spec}"' in line or 'failed "build recipe"' in line:
-            markers.append("failed")
-        elif f"----- building {spec}" in line or "----- building recipe" in line:
-            markers.append("building")
-        else:
-            section = re.search(r"Executing\((%[a-z]+)\):", line)
-            wrote = re.search(r"^Wrote:\s+(\S+)$", line.strip())
-            if section:
-                markers.append(f"section {section.group(1)}")
-            elif wrote:
-                markers.append(f"wrote {Path(wrote.group(1)).name}")
-            elif "RPM build errors:" in line:
-                markers.append("rpm-build-errors")
+        stage = None
+        for recipe in recipes:
+            for verb in ("started", "finished", "failed"):
+                if f'{verb} "build {recipe}"' in line:
+                    stage = verb
+            if f"----- building {recipe}" in line:
+                stage = "building"
+        if stage:
+            markers.append(stage)
+            continue
+        section = re.search(r"Executing\((%[a-z]+)\):", line)
+        wrote = re.search(r"^Wrote:\s+(\S+)$", line.strip())
+        deb = re.search(r"dpkg-deb: building package '([^']+)'", line)
+        arch = re.search(r"Finished making:\s+(\S+)", line)
+        flatpak = re.search(r"^Exporting\s+(\S+)", line.strip())
+        if section:
+            markers.append(f"section {section.group(1)}")
+        elif wrote:
+            markers.append(f"wrote {Path(wrote.group(1)).name}")
+        elif deb:
+            markers.append(f"wrote {deb.group(1)}")
+        elif arch:
+            markers.append(f"wrote {arch.group(1)}")
+        elif flatpak:
+            markers.append(f"wrote {flatpak.group(1)}")
+        elif "RPM build errors:" in line:
+            markers.append("rpm-build-errors")
     return markers
 
 
@@ -679,33 +804,59 @@ def compare(stock_dir, engine_dir):
                 )
         if name in PRESENCE_ONLY or name in SHAPE_ONLY:
             continue
-        if name.endswith(".rpm"):
+        fmt = binary_format(name)
+        if fmt is not None:
             for kind in ("meta", "payload"):
                 texts = {}
                 for label, snap in (("stock", stock), ("engine", engine)):
-                    path = snap["dir"] / "rpm" / f"{name}.{kind}"
+                    path = snap["dir"] / fmt / f"{name}.{kind}"
                     try:
                         texts[label] = read_regular_text(path)
                     except (OSError, ValueError):
                         texts[label] = None
                         if name in snap["binaries"]:
                             diffs.append(
-                                f"{label} rpm {kind} missing for {name!r}"
+                                f"{label} {fmt} {kind} missing for {name!r}"
                             )
                 if kind == "meta":
                     for label in ("stock", "engine"):
-                        if texts[label] is not None and not texts[label].strip():
-                            diffs.append(f"{label} rpm meta empty for {name!r}")
+                        if texts[label] is None:
+                            continue
+                        if not texts[label].strip():
+                            diffs.append(
+                                f"{label} {fmt} meta empty for {name!r}"
+                            )
+                        for prefix in META_IDENTITY_PREFIXES[fmt]:
+                            if not any(
+                                line.startswith(prefix)
+                                for line in texts[label].splitlines()
+                            ):
+                                diffs.append(
+                                    f"{label} {fmt} meta lacks "
+                                    f"{prefix!r} for {name!r}"
+                                )
                 if texts["stock"] is None or texts["engine"] is None:
                     continue
-                if kind == "payload":
+                if kind == "payload" and fmt == "rpm":
                     same = payload_rows(texts["stock"]) == payload_rows(
                         texts["engine"]
                     )
+                elif kind == "payload":
+                    parsed = {}
+                    for label in ("stock", "engine"):
+                        rows, problems = common_payload_rows(texts[label])
+                        parsed[label] = rows
+                        for problem in problems:
+                            diffs.append(
+                                f"{label} {fmt} {problem} for {name!r}"
+                            )
+                    same = parsed["stock"] == parsed["engine"]
                 else:
-                    same = texts["stock"] == texts["engine"]
+                    same = normalized_meta(
+                        fmt, texts["stock"]
+                    ) == normalized_meta(fmt, texts["engine"])
                 if not same:
-                    diffs.append(f"rpm {kind} differs for {name!r}")
+                    diffs.append(f"{fmt} {kind} differs for {name!r}")
         else:
             digests = {}
             for label, snap in (("stock", stock), ("engine", engine)):

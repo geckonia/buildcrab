@@ -44,13 +44,14 @@ Per case, in order:
 2. The recipe is detected through the core registry with every
    backend registered, and `declare` must name the expected output
    (apk declaration is unsupported by design and asserted as such).
-3. The backend plan's build-step argv runs inside the container
-   through `run_container` (typed argv, no shell, no network);
-   output is captured to `out/build.log`. The rpm case also stages
-   the topdir from the backend's staging plan. The harness runs
-   every command at `/buildroot/home/abuild/src` as the build
-   user: it does not honour step workdir, environment, or
-   run-as, and it does not run install steps (see gaps).
+3. The backend plan's build steps run inside the container
+   through `run_container` (typed argv, no shell, no network),
+   with the step environment and workdir; output is captured to
+   `out/build.log`. The rpm case also stages the topdir from the
+   backend's staging plan. The apk corpus cases remove the `-r`
+   dependency-install flag, for the reason in the gaps below.
+   The harness runs every command as the build user and runs no
+   install step (see gaps).
 4. `artifacts::collect` collects the declared globs from the root.
    Collected file names must match the declaration exactly (name
    and version), and artifacts must be non-empty.
@@ -138,14 +139,13 @@ engine turns the pin red and the workaround comes out.
   runs no install step, so corpus images preinstall the declared
   dependencies and install argv is unit-tested, not corpus-proven.
   Arch `PKGDEST` is harness-set environment; the apk plan sets
-  `REPODEST` under the layout other directory, and the harness
-  override sets its own.
+  `REPODEST` and the signing environment itself.
 - **Step workdir and identity.** A step with no workdir runs at
   the root in every executor; install argv and the rpm/flatpak
-  build argv are root-relative. The harness forces one workdir
-  and the build user for every command, so neither the root
-  rule nor root install steps followed by build-user build steps
-  are corpus-proven.
+  build argv are root-relative. The harness honours step
+  workdir and environment but forces the build user for every
+  command, so root install steps followed by build-user build
+  steps are not corpus-proven.
 - **Executor deployment.** The binary runs steps in-root
   (`RootExecutor`); the per-step container executor is
   library-only. The engine owns the identity drop: a step at a
@@ -166,7 +166,7 @@ engine turns the pin red and the workaround comes out.
 The harness driving code is a temporary orchestrator stand-in: the
 engine pipeline and verdict exist (`buildcrab-core::engine`), but
 the harness wires detect/declare/stage/build/collect itself and
-does not drive install steps, step workdir, or step identity.
+does not drive install steps or step identity.
 Assertions target outcomes only (exit, log marker, collected
 artifact names, artifact metadata), never argv or trait shape.
 Replacing the stand-in with the engine entry point moves

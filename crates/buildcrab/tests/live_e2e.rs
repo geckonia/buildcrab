@@ -11,10 +11,10 @@
 //!
 //! Cases drive the real backends through the core registry:
 //! detection by recipe name, `declare` for the declared outputs, and
-//! the plan's build-step argv run inside the root. Where a
-//! backend command cannot run under the runner's isolation today,
-//! the case says so explicitly and pins the failure instead of
-//! silently substituting another command (see the apk cases).
+//! the backend plan's build steps run inside the root. Where a
+//! backend plan cannot run under the runner's isolation, the case
+//! says so explicitly and pins the failure instead of silently
+//! substituting another command (see the apk cases).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -56,15 +56,12 @@ struct Case {
     /// Distro release for the request, when the backend binds
     /// one (flatpak: the manifest runtime version).
     distro_release: Option<&'static str>,
-    /// Preparation argv run inside the root before the backend
-    /// command (engine-side staging a backend declares it needs,
-    /// e.g. the apk ephemeral signing key).
-    prep_steps: &'static [&'static [&'static str]],
-    /// Builder argv override. `None` runs the backend plan's
-    /// build steps. An override is only for a backend command
-    /// that cannot run under the runner today; the gap is pinned by
-    /// its own case and documented in `docs/e2e.md`.
-    command_override: Option<&'static [&'static [&'static str]]>,
+    /// One argv entry removed from the plan steps before they
+    /// run, for a step flag the runner cannot honour (apk `-r`
+    /// dependency installation through the setuid helper; the
+    /// gap case runs the plan without the removal and pins the
+    /// failure). `None` runs the plan as declared.
+    strip_plan_arg: Option<&'static str>,
     /// Extra environment for the builder steps.
     env: &'static [(&'static str, &'static str)],
     /// Declared output name from `declare`, or `None` when the
@@ -74,12 +71,15 @@ struct Case {
     /// Artifact specs (kind, glob relative to the prepared root)
     /// collected after the build.
     artifact_specs: &'static [(&'static str, &'static str)],
-    /// Exact artifact file names the build must return, sorted.
+    /// Artifact file names the build must return. An entry with
+    /// a `*` matches the variable part of a name (the ephemeral
+    /// apk public key carries a generation timestamp).
     artifact_names: &'static [&'static str],
-    /// Optional metadata query run inside the container against the
-    /// first collected artifact; `{artifact}` is replaced with the
-    /// artifact's path inside the container. The log must then
-    /// contain every string in `metadata_expect`.
+    /// Optional metadata query run inside the container against
+    /// the primary package artifact (the first artifact spec's
+    /// kind); `{artifact}` is replaced with the artifact's path
+    /// inside the container. The log must then contain every
+    /// string in `metadata_expect`.
     metadata: Option<&'static [&'static str]>,
     metadata_expect: &'static [&'static str],
     /// `true` when the recipe is broken: the builder
@@ -99,8 +99,7 @@ const RPM_HELLO: Case = Case {
     arch: "x86_64",
     distro: "opensuse-tumbleweed",
     distro_release: None,
-    prep_steps: &[],
-    command_override: None,
+    strip_plan_arg: None,
     env: HOME_ENV,
     declared_output: Some("buildcrab-e2e-hello"),
     artifact_specs: &[
@@ -140,12 +139,12 @@ const DEB_HELLO: Case = Case {
     arch: "amd64",
     distro: "ubuntu-24.04",
     distro_release: None,
-    prep_steps: &[],
-    command_override: None,
+    strip_plan_arg: None,
     env: HOME_ENV,
     declared_output: Some("buildcrab-e2e-hello"),
-    // dpkg-buildpackage writes beside the source tree, not into out/.
-    artifact_specs: &[("deb", "home/abuild/*.deb")],
+    // dpkg-buildpackage runs in the staged source root and writes
+    // beside it, not into out/.
+    artifact_specs: &[("deb", "home/abuild/src/*.deb")],
     artifact_names: &["buildcrab-e2e-hello_1.2.3_all.deb"],
     metadata: Some(&[
         "dpkg-deb",
@@ -181,8 +180,7 @@ const ARCH_HELLO: Case = Case {
     arch: "x86_64",
     distro: "archlinux",
     distro_release: None,
-    prep_steps: &[],
-    command_override: None,
+    strip_plan_arg: None,
     env: &[
         ("HOME", "/buildroot/home/abuild"),
         ("PKGDEST", "/buildroot/home/abuild/out"),
@@ -205,15 +203,14 @@ const ARCH_BROKEN: Case = Case {
     ..ARCH_HELLO
 };
 
-const APK_PREP: &[&[&str]] = &[&["abuild-keygen", "-a", "-n"]];
-// The backend command is `abuild -r`: dependency installation goes
-// through the setuid `abuild-apk` helper, which the runner's
-// `no-new-privileges` and missing supplementary groups block today
-// (pinned by `apk_backend_command_gap`). The corpus cases run plain
-// `abuild` with build deps preinstalled in the image instead, and
-// say so rather than claiming the backend argv ran.
-const APK_OVERRIDE: &[&[&str]] = &[&["abuild"]];
-
+// The backend plan is keygen then `abuild -r`: dependency
+// installation goes through the setuid `abuild-apk` helper, which
+// the runner's `no-new-privileges` and missing supplementary
+// groups block. The corpus cases run the plan steps with `-r`
+// removed and build deps preinstalled in the image, so the
+// keygen, signing environment, index, and public key are the
+// plan's own; `apk_backend_command_gap` runs the plan as
+// declared and pins the failure.
 const APK_HELLO: Case = Case {
     backend: "apk",
     fixture: "apk/hello",
@@ -222,22 +219,25 @@ const APK_HELLO: Case = Case {
     arch: "x86_64",
     distro: "alpine-3.22",
     distro_release: None,
-    prep_steps: APK_PREP,
-    command_override: Some(APK_OVERRIDE),
-    env: &[
-        ("HOME", "/buildroot/home/abuild"),
-        ("REPODEST", "/buildroot/home/abuild/out"),
-        // The ephemeral signing key's public half lives beside the
-        // private key; apk index must trust it to index the .apk.
+    strip_plan_arg: Some("-r"),
+    env: HOME_ENV,
+    declared_output: None,
+    // The plan writes packages and index under OTHER/ and the
+    // ephemeral public key under the layout home, all required.
+    // Harness paths carry the staged source tree prefix.
+    artifact_specs: &[
+        ("apk", "home/abuild/src/OTHER/**/*.apk"),
+        ("apk-index", "home/abuild/src/OTHER/**/APKINDEX.tar.gz"),
         (
-            "APK",
-            "apk --keys-dir /buildroot/home/abuild/.config/abuild",
+            "apk-public-key",
+            "home/abuild/src/home/.config/abuild/*.rsa.pub",
         ),
     ],
-    declared_output: None,
-    // abuild writes $REPODEST/<repo>/<arch>/*.apk.
-    artifact_specs: &[("apk", "home/abuild/out/**/*.apk")],
-    artifact_names: &["buildcrab-e2e-hello-1.2.3-r0.apk"],
+    artifact_names: &[
+        "buildcrab-e2e-hello-1.2.3-r0.apk",
+        "APKINDEX.tar.gz",
+        "*.rsa.pub",
+    ],
     metadata: Some(&["tar", "-xzOf", "{artifact}", ".PKGINFO"]),
     metadata_expect: &["pkgname = buildcrab-e2e-hello", "pkgver = 1.2.3-r0"],
     broken: false,
@@ -246,6 +246,12 @@ const APK_HELLO: Case = Case {
 
 const APK_BROKEN: Case = Case {
     fixture: "apk/broken",
+    // The keygen step still produces the public key; the
+    // zero-artifact assertion scopes to package and index.
+    artifact_specs: &[
+        ("apk", "home/abuild/src/OTHER/**/*.apk"),
+        ("apk-index", "home/abuild/src/OTHER/**/APKINDEX.tar.gz"),
+    ],
     metadata: None,
     metadata_expect: &[],
     broken: true,
@@ -253,12 +259,12 @@ const APK_BROKEN: Case = Case {
     ..APK_HELLO
 };
 
-/// The apk backend command itself, which fails under the
-/// runner today: `abuild -r` needs the setuid `abuild-apk` helper
-/// and `abuild` group membership. When the engine grows either,
-/// this case goes red and the override above comes out.
+/// The apk backend plan as declared, which fails under the
+/// runner: `abuild -r` needs the setuid `abuild-apk` helper and
+/// `abuild` group membership.
 const APK_BACKEND_GAP: Case = Case {
-    command_override: None,
+    strip_plan_arg: None,
+    artifact_specs: &[("apk", "home/abuild/src/OTHER/**/*.apk")],
     metadata: None,
     metadata_expect: &[],
     broken: true,
@@ -282,8 +288,7 @@ const FLATPAK_HELLO: Case = Case {
     // runtime and runtime version.
     distro: "org.freedesktop.Platform",
     distro_release: Some("24.08"),
-    prep_steps: &[],
-    command_override: None,
+    strip_plan_arg: None,
     env: HOME_ENV,
     declared_output: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
     // The backend declares the bundle under OTHER/ relative to the
@@ -536,20 +541,36 @@ fn run_step(
     image: &str,
     root: &RootSpec,
     command: BuildCommand,
-    env: &[(&str, &str)],
+    env: &[(String, String)],
+    workdir: &str,
     executor: &mut LogExecutor,
     metrics: &std::sync::Arc<Metrics>,
 ) -> ProcessOutcome {
-    let env: BTreeMap<String, String> = env
-        .iter()
-        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-        .collect();
+    let env: BTreeMap<String, String> = env.iter().cloned().collect();
     let spec = ContainerSpec::new(ContainerEngine::Podman, image, root.clone(), command)
         .expect("container spec")
         .with_run_as(RunAs::BuildUser)
         .with_env(env)
-        .with_workdir(PosixPath::new("/home/abuild/src").expect("workdir"));
+        .with_workdir(PosixPath::new(workdir).expect("workdir"));
     run_container(&spec, Stage::Build, executor, metrics).expect("run container")
+}
+
+/// One command to run in the root, with its environment and
+/// container workdir. Prep and override commands carry the case
+/// environment at the staged source tree; plan steps carry the
+/// case environment merged with the step environment, at the
+/// step workdir under the staged source tree.
+struct StepRun {
+    command: BuildCommand,
+    env: Vec<(String, String)>,
+    workdir: String,
+}
+
+fn case_env(case: &Case) -> Vec<(String, String)> {
+    case.env
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
 }
 
 fn argv_command(argv: &[&str]) -> BuildCommand {
@@ -594,10 +615,11 @@ fn run_case(case: &Case) {
                 .expect("distro release"),
             None => DistroConfig::new(case.distro).expect("distro config"),
         },
-        // The rpm plan derives an absolute _topdir from the
-        // layout root; inside the container that root is the
-        // step workdir.
-        RootLayout::new(if case.backend == "rpm" {
+        // The rpm plan derives an absolute _topdir and the apk
+        // plan absolute REPODEST and keys-directory paths from
+        // the layout root; inside the container that root is the
+        // staged source tree.
+        RootLayout::new(if matches!(case.backend, "rpm" | "apk") {
             PathBuf::from("/buildroot/home/abuild/src")
         } else {
             case_root.path.clone()
@@ -641,94 +663,123 @@ fn run_case(case: &Case) {
     }
     relabel_root(&case_root.path);
 
-    let mut commands: Vec<BuildCommand> = case
-        .prep_steps
-        .iter()
-        .map(|argv| argv_command(argv))
+    // Each backend plans in its default mode: apk is
+    // declaration-less and refuses engine-root.
+    let plan = backend
+        .plan(&PlanContext::new(&request, backend.default_mode()))
+        .expect("backend plan");
+    // Stand in for engine root preparation: plan steps
+    // address the staged layout (recipe under the layout
+    // sources directory, staging destinations, plan
+    // directories and config files), all relative to the
+    // step workdir here.
+    // The engine stages the whole source tree under the
+    // layout sources directory; module/spec inputs are
+    // addressed relative to it.
+    let layout_sources = staged_src.join(request.root_layout().sources());
+    let entries: Vec<PathBuf> = fs::read_dir(&staged_src)
+        .expect("read staged sources")
+        .map(|entry| entry.expect("staged entry").path())
+        .filter(|path| *path != layout_sources)
         .collect();
-    match case.command_override {
-        Some(steps) => commands.extend(steps.iter().map(|argv| argv_command(argv))),
-        None => {
-            // Each backend plans in its default mode: apk is
-            // declaration-less and refuses engine-root.
-            let plan = backend
-                .plan(&PlanContext::new(&request, backend.default_mode()))
-                .expect("backend plan");
-            // Stand in for engine root preparation: plan steps
-            // address the staged layout (recipe under the layout
-            // sources directory, staging destinations, plan
-            // directories and config files), all relative to the
-            // step workdir here.
-            // The engine stages the whole source tree under the
-            // layout sources directory; module/spec inputs are
-            // addressed relative to it.
-            let layout_sources = staged_src.join(request.root_layout().sources());
-            let entries: Vec<PathBuf> = fs::read_dir(&staged_src)
-                .expect("read staged sources")
-                .map(|entry| entry.expect("staged entry").path())
-                .filter(|path| *path != layout_sources)
-                .collect();
-            for entry in entries {
-                let target = layout_sources.join(entry.file_name().expect("entry name"));
-                if entry.is_dir() {
-                    copy_fixture(&entry, &target);
-                } else {
-                    fs::create_dir_all(&layout_sources).expect("create layout sources");
-                    fs::copy(&entry, &target).expect("stage source tree entry");
-                }
-            }
-            for directory in plan.directories() {
-                if directory.is_relative() {
-                    fs::create_dir_all(staged_src.join(directory)).expect("create plan directory");
-                }
-            }
-            for entry in plan.staging() {
-                let destination = staged_src.join(&entry.destination);
-                if let Some(parent) = destination.parent() {
-                    fs::create_dir_all(parent).expect("create staging dir");
-                }
-                match &entry.source {
-                    StagingSource::File(source) => {
-                        let source = if source.is_absolute() {
-                            source.clone()
-                        } else {
-                            staged_src.join(source)
-                        };
-                        if source != destination {
-                            fs::copy(&source, &destination).expect("stage plan entry");
-                        }
-                    }
-                    StagingSource::Materialized(url) => {
-                        let input = request
-                            .materialized_inputs()
-                            .iter()
-                            .find(|input| input.url() == url)
-                            .unwrap_or_else(|| {
-                                panic!("no materialized input for staging {}", entry.label)
-                            });
-                        fs::copy(input.file(), &destination).expect("stage materialized entry");
-                    }
-                }
-            }
-            for file in plan.config_files() {
-                if file.path.is_relative() {
-                    let destination = staged_src.join(&file.path);
-                    if let Some(parent) = destination.parent() {
-                        fs::create_dir_all(parent).expect("create config dir");
-                    }
-                    fs::write(&destination, &file.contents).expect("write plan config file");
-                }
-            }
-            relabel_root(&case_root.path);
-            commands.extend(plan.build_steps().iter().map(|step| step.command.clone()));
+    for entry in entries {
+        let target = layout_sources.join(entry.file_name().expect("entry name"));
+        if entry.is_dir() {
+            copy_fixture(&entry, &target);
+        } else {
+            fs::create_dir_all(&layout_sources).expect("create layout sources");
+            fs::copy(&entry, &target).expect("stage source tree entry");
         }
     }
+    for directory in plan.directories() {
+        if directory.is_relative() {
+            fs::create_dir_all(staged_src.join(directory)).expect("create plan directory");
+        }
+    }
+    for entry in plan.staging() {
+        let destination = staged_src.join(&entry.destination);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).expect("create staging dir");
+        }
+        match &entry.source {
+            StagingSource::File(source) => {
+                let source = if source.is_absolute() {
+                    source.clone()
+                } else {
+                    staged_src.join(source)
+                };
+                if source != destination {
+                    fs::copy(&source, &destination).expect("stage plan entry");
+                }
+            }
+            StagingSource::Materialized(url) => {
+                let input = request
+                    .materialized_inputs()
+                    .iter()
+                    .find(|input| input.url() == url)
+                    .unwrap_or_else(|| panic!("no materialized input for staging {}", entry.label));
+                fs::copy(input.file(), &destination).expect("stage materialized entry");
+            }
+        }
+    }
+    for file in plan.config_files() {
+        if file.path.is_relative() {
+            let destination = staged_src.join(&file.path);
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent).expect("create config dir");
+            }
+            fs::write(&destination, &file.contents).expect("write plan config file");
+        }
+    }
+    relabel_root(&case_root.path);
+    let commands: Vec<StepRun> = plan
+        .build_steps()
+        .iter()
+        .map(|step| {
+            let mut env = case_env(case);
+            env.extend(
+                step.env
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+            let mut args = step.command.args().to_vec();
+            if let Some(strip) = case.strip_plan_arg
+                && let Some(position) = args.iter().position(|arg| arg == strip)
+            {
+                args.remove(position);
+            }
+            StepRun {
+                command: BuildCommand::new(step.command.program(), args)
+                    .expect("plan step names a program"),
+                env,
+                // Plan workdirs are root-relative; the staged
+                // source tree is the harness root stand-in.
+                workdir: match &step.workdir {
+                    Some(workdir) => format!("/home/abuild/src{}", workdir.as_str()),
+                    None => "/home/abuild/src".into(),
+                },
+            }
+        })
+        .collect();
 
     let mut executor = LogExecutor { log: String::new() };
     let mut outcome = ProcessOutcome::exited(0);
-    for command in commands {
-        eprintln!("run: {} {:?}", command.program(), command.args());
-        outcome = run_step(&image, &root, command, case.env, &mut executor, &metrics);
+    for step in commands {
+        eprintln!(
+            "run: {} {:?} in {}",
+            step.command.program(),
+            step.command.args(),
+            step.workdir
+        );
+        outcome = run_step(
+            &image,
+            &root,
+            step.command,
+            &step.env,
+            &step.workdir,
+            &mut executor,
+            &metrics,
+        );
         if !outcome.success() {
             break;
         }
@@ -801,9 +852,10 @@ fn run_case(case: &Case) {
         })
         .collect();
     names.sort_unstable();
-    assert_eq!(
-        names, case.artifact_names,
-        "collected artifacts must match the declaration"
+    assert!(
+        artifact_names_match(&names, case.artifact_names),
+        "collected artifacts {names:?} must match {:?}",
+        case.artifact_names
     );
     assert!(
         manifest.artifacts.iter().all(|artifact| artifact.size > 0),
@@ -812,7 +864,14 @@ fn run_case(case: &Case) {
     eprintln!("manifest: {}", manifest.to_json());
 
     if let Some(metadata) = case.metadata {
-        let artifact_in_container = format!("/buildroot/{}", manifest.artifacts[0].path);
+        // The metadata query reads the primary package artifact,
+        // not whichever artifact sorts first by path.
+        let primary = manifest
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == case.artifact_specs[0].0)
+            .expect("primary artifact collected");
+        let artifact_in_container = format!("/buildroot/{}", primary.path);
         let argv: Vec<&str> = metadata
             .iter()
             .map(|arg| {
@@ -829,6 +888,7 @@ fn run_case(case: &Case) {
             &root,
             argv_command(&argv),
             &[],
+            "/home/abuild/src",
             &mut query,
             &metrics,
         );
@@ -845,6 +905,58 @@ fn run_case(case: &Case) {
             );
         }
     }
+}
+
+/// Whether collected file names match the expected names, each
+/// expected entry matching a distinct collected name. An entry
+/// with a single `*` matches any middle part, for names carrying
+/// a variable component such as a generation timestamp.
+fn artifact_names_match(collected: &[&str], expected: &[&str]) -> bool {
+    fn matches(name: &str, pattern: &str) -> bool {
+        match pattern.split_once('*') {
+            None => name == pattern,
+            Some((prefix, suffix)) => {
+                name.len() >= prefix.len() + suffix.len()
+                    && name.starts_with(prefix)
+                    && name.ends_with(suffix)
+            }
+        }
+    }
+    fn assign(collected: &[&str], expected: &[&str], used: &mut [bool]) -> bool {
+        let Some((pattern, rest)) = expected.split_first() else {
+            return used.iter().all(|taken| *taken);
+        };
+        for (index, name) in collected.iter().enumerate() {
+            if !used[index] && matches(name, pattern) {
+                used[index] = true;
+                if assign(collected, rest, used) {
+                    return true;
+                }
+                used[index] = false;
+            }
+        }
+        false
+    }
+    collected.len() == expected.len()
+        && assign(collected, expected, &mut vec![false; collected.len()])
+}
+
+#[test]
+fn artifact_names_match_exact_and_wildcard() {
+    assert!(artifact_names_match(
+        &["a.apk", "APKINDEX.tar.gz", "x-1.rsa.pub"],
+        &["a.apk", "APKINDEX.tar.gz", "*.rsa.pub"]
+    ));
+    assert!(!artifact_names_match(&["a.apk"], &["a.apk", "*.rsa.pub"]));
+    assert!(!artifact_names_match(
+        &["a.apk", "b.rsa"],
+        &["a.apk", "*.rsa.pub"]
+    ));
+    assert!(!artifact_names_match(
+        &["a.apk", "a.apk"],
+        &["a.apk", "*.rsa.pub"]
+    ));
+    assert!(artifact_names_match(&[], &[]));
 }
 
 #[test]

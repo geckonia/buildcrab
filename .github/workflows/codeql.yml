@@ -1,35 +1,130 @@
+# The rust scan skips a documentation-only PR behind its gate
+# job, which carries the required check name; the actions scan
+# runs on every event so code scanning still reports there.
+
 name: CodeQL
 
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
   schedule:
     - cron: "0 5 * * 1"
 
 permissions:
   contents: read
 
+# A newer PR run cancels the superseded run on the same ref.
+# Push and scheduled runs get a per-run group, so they never
+# cancel or queue behind another run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: >-
+    ${{ github.workflow }}-${{ github.ref }}-${{
+    github.event_name == 'pull_request' && 'pr' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  analyze:
-    name: Analyze (${{ matrix.language }}, none)
+  changes:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      security-events: write
-    strategy:
-      fail-fast: false
-      matrix:
-        language: [rust, actions]
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/codeql@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+          fetch-depth: 0
+      - id: filter
+        uses: geckonia/shared-ci-actions/paths-filter@f1d7e4f87a1317df5e3b0c37891723f3b2bb1f8f # v3.0.0
         with:
-          language: ${{ matrix.language }}
+          # Known documentation files only. A directory name
+          # alone never classifies: src/docs/mod.rs is source and
+          # must scan, so no **/docs/** pattern here.
+          ignore-patterns: |
+            *.md
+            *.rst
+            LICENSE
+            LICENSE.md
+            LICENSE.txt
+            LICENSE-*.md
+            LICENSE-*.txt
+            LICENSE-MIT
+            LICENSE-APACHE
+            LICENSE-BSD
+            LICENSE-GPL
+            LICENSE-LGPL
+            LICENSE-MPL
+            LICENSE-ISC
+            COPYING
+            COPYING.md
+            COPYING.txt
+            COPYING.LESSER
+            NOTICE
+            NOTICE.md
+            NOTICE.txt
+            .github/ISSUE_TEMPLATE/*.yml
+            .github/ISSUE_TEMPLATE/*.yaml
+            .github/PULL_REQUEST_TEMPLATE
+
+  scan-rust:
+    name: CodeQL scan (rust, none)
+    needs: changes
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' ||
+      needs.changes.outputs.code != 'false')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: geckonia/shared-ci-actions/codeql@f1d7e4f87a1317df5e3b0c37891723f3b2bb1f8f # v3.0.0
+        with:
+          language: rust
           build-mode: none
+          queries: security-and-quality
+
+  scan-actions:
+    name: CodeQL scan (actions, none)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: geckonia/shared-ci-actions/codeql@f1d7e4f87a1317df5e3b0c37891723f3b2bb1f8f # v3.0.0
+        with:
+          language: actions
+          build-mode: none
+          queries: security-and-quality
+
+  # The required status checks. A skipped scan passes its gate;
+  # a failed or cancelled scan fails it.
+  gate-rust:
+    name: Analyze (rust, none)
+    needs: scan-rust
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: geckonia/shared-ci-actions/gate@f1d7e4f87a1317df5e3b0c37891723f3b2bb1f8f # v3.0.0
+        with:
+          results: ${{ needs.scan-rust.result }}
+
+  gate-actions:
+    name: Analyze (actions, none)
+    needs: scan-actions
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: geckonia/shared-ci-actions/gate@f1d7e4f87a1317df5e3b0c37891723f3b2bb1f8f # v3.0.0
+        with:
+          results: ${{ needs.scan-actions.result }}

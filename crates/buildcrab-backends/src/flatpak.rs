@@ -9,17 +9,26 @@
 //! `--gpg-keys` argument is ever constructed, and the bundle is
 //! unsigned.
 //!
-//! The build command assumes the prepared root already holds the
-//! runtime/SDK refs and the manifest sources as local files, and
-//! passes `--disable-download`. A plan therefore binds the
+//! The build command passes `--disable-download` and needs the
+//! manifest sources as local files. A plan therefore binds the
 //! manifest runtime, SDK, and runtime version to the request
 //! distro and release, and refuses archive/file URL sources:
 //! the delegated manifest still names the URL, and no offline
-//! rewrite of it to a local file is proven. Unpacking
-//! runtime/SDK tarballs is an engine preparation step, not part
-//! of this module.
+//! rewrite of it to a local file is proven. Resolved runtime/SDK
+//! dependencies staged as `.flatpak` bundles install offline
+//! into the prepared root's flatpak system directory
+//! (`var/lib/flatpak`); the install and builder steps pin
+//! every flatpak installation directory inside the root
+//! (`FLATPAK_SYSTEM_DIR`, `FLATPAK_USER_DIR`,
+//! `FLATPAK_CONFIG_DIR`), so no pre-held copy in a user or
+//! extra system installation shadows the staged refs. Any
+//! other resolved dependency —
+//! an undeclared name, a missing runtime or SDK, an RPM or
+//! tarball location — refuses naming the construct. With no
+//! resolved dependencies the prepared root must already hold
+//! the refs, as before.
 //!
-//! The build plan carries both steps in order: the
+//! The build plan carries both build steps in order: the
 //! `flatpak-builder` invocation, then `flatpak build-bundle`.
 //! No shell chaining is constructed here.
 //!
@@ -31,17 +40,20 @@
 
 pub mod manifest;
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
-    PlanContext, RecipeBackend, inside_sources, validate_dependency_flags, validate_request_fields,
+    PlanContext, RecipeBackend, inside_sources, staged_dependencies, validate_dependency_flags,
+    validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
-use buildcrab_core::install::Step;
+use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::metrics::Metrics;
+use buildcrab_core::runner::{PosixPath, StepText};
 
 pub use manifest::{Manifest, ManifestFormat, Module, Source, parse_manifest};
 
@@ -56,6 +68,25 @@ pub const BUILD_DIR: &str = "build-dir";
 pub const REPO_DIR: &str = "repo";
 /// Runtime repository recorded in the unsigned bundle.
 pub const RUNTIME_REPO_URL: &str = "https://dl.flathub.org/repo/flathub.flatpakrepo";
+/// Flatpak system directory inside the prepared root: resolved
+/// runtime/SDK bundles install there and the builder step
+/// reads the refs from there, never from the container image's
+/// own system installation.
+pub const SYSTEM_DIR: &str = "var/lib/flatpak";
+/// Flatpak per-user directory inside the prepared root,
+/// pinned on the install and builder steps and cleaned
+/// before the staged pair installs: flatpak searches the
+/// user installation before the system one, so an unpinned
+/// or pre-held user directory could shadow the staged refs
+/// with a copy from the root or image home.
+pub const USER_DIR: &str = "var/lib/flatpak-user";
+/// Flatpak configuration directory inside the prepared root,
+/// pinned on the install and builder steps with its
+/// `installations.d` removed before the staged pair
+/// installs: extra system installations are declared there,
+/// and one with priority could shadow the staged refs in
+/// the system directory.
+pub const CONFIG_DIR: &str = "var/lib/flatpak-config";
 /// Longest file-name component in bytes (`NAME_MAX`); a bundle
 /// name over it cannot be created under the other directory.
 const NAME_MAX: usize = 255;
@@ -93,17 +124,6 @@ impl FlatpakBackend {
         validate_request_fields(request, &["release"])?;
         validate_dependency_flags(request, &[])?;
         validate_distro_settings(request, &[])?;
-        // The plan has no step that installs the declared
-        // runtime/SDK dependencies into the root; staging them
-        // under deps/ with nothing consuming them would build
-        // against whatever the root already holds.
-        if !request.dependencies().is_empty() {
-            return Err(BackendError::Unsupported(
-                "flatpak runtime/SDK dependency install is not supported; \
-                 resolved dependencies cannot be installed into the root"
-                    .into(),
-            ));
-        }
         let manifest = load_manifest(request)?;
         let declaration = declaration(&manifest, request)?;
         validate_runtime_binding(&manifest, request)?;
@@ -135,6 +155,18 @@ impl FlatpakBackend {
             &paths.repo_dir,
             &paths.other_dir,
         )?;
+        let install = runtime_install_plan(&manifest, request, &paths)?;
+        let mut directories = vec![
+            paths.other_dir.clone(),
+            request.root_layout().build().to_owned(),
+        ];
+        let builder_step = Step::build("flatpak-builder", builder);
+        let builder_step = if install.is_some() {
+            directories.extend([SYSTEM_DIR, USER_DIR, CONFIG_DIR].map(PathBuf::from));
+            builder_step.with_env(installation_env())
+        } else {
+            builder_step
+        };
         let spec = ArtifactSpec::new(
             "flatpak-bundle",
             format!(
@@ -145,14 +177,11 @@ impl FlatpakBackend {
         )
         .map_err(|error| BackendError::Unsupported(error.to_string()))?;
         let plan = BuildPlan::new(declaration, context.mode())
-            .with_directories(vec![
-                paths.other_dir.clone(),
-                request.root_layout().build().to_owned(),
-            ])
-            .with_build_steps(vec![
-                Step::build("flatpak-builder", builder),
-                Step::build("flatpak-bundle", bundle),
-            ])
+            .with_install(install.unwrap_or_else(|| {
+                InstallPlan::new(Vec::new()).expect("empty install plan is valid")
+            }))
+            .with_directories(directories)
+            .with_build_steps(vec![builder_step, Step::build("flatpak-bundle", bundle)])
             .with_artifact_specs(vec![spec]);
         plan.validate()?;
         Ok(plan)
@@ -704,10 +733,226 @@ fn validate_argv_dir(what: &str, path: &Path) -> Result<String, BackendError> {
     Ok(posix)
 }
 
+/// Environment pinning every flatpak installation directory
+/// inside the prepared root: the system directory the staged
+/// bundles install into, plus the user and configuration
+/// directories the clean steps empty, so no user or extra
+/// system installation can shadow the staged refs at builder
+/// lookup. The values are
+/// root-relative paths: the executor resolves them against
+/// the root as the step sees it (container mount point or
+/// prepared root directory), never the host layout root, and
+/// refuses an expansion-unsafe resolved prefix before the
+/// step runs.
+fn installation_env() -> BTreeMap<String, StepText> {
+    [
+        ("FLATPAK_SYSTEM_DIR", SYSTEM_DIR),
+        ("FLATPAK_USER_DIR", USER_DIR),
+        ("FLATPAK_CONFIG_DIR", CONFIG_DIR),
+    ]
+    .into_iter()
+    .map(|(key, dir)| {
+        (
+            key.into(),
+            StepText::root_path(
+                PosixPath::new(format!("/{dir}")).expect("installation directory is a plain path"),
+            ),
+        )
+    })
+    .collect()
+}
+
+/// Install plan for the resolved runtime/SDK dependencies, or
+/// `None` when none are resolved and the prepared root must
+/// already hold the refs. Exactly the declared pair installs,
+/// staged as `.flatpak` bundles under `deps/`, runtime before
+/// SDK: clean steps first uninstall every ref the root's
+/// system and user directories already hold and remove any
+/// extra-installation configuration, so the staged pair is
+/// the only content the builder can find. `flatpak install
+/// --bundle` is offline and the bundle itself carries the ref
+/// it installs, so a bundle for another ref installs under
+/// that other ref and the builder lookup for the declared
+/// ref then fails instead of building against the wrong
+/// runtime/SDK. `--reinstall` replaces any pre-held copy of
+/// the ref the clean step left: plain install ignores an
+/// already-installed ref, so the builder would use whatever
+/// commit the root already held instead of the staged one.
+/// `--no-deps` and `--no-related` keep the install from
+/// fetching the runtime dependency or related extensions
+/// from a remote. An undeclared, duplicated, missing, or
+/// non-bundle dependency refuses naming the construct: staging
+/// it under `deps/` with nothing consuming it would build
+/// against whatever runtime the root already holds.
+fn runtime_install_plan(
+    manifest: &Manifest,
+    request: &BuildRequest,
+    paths: &LayoutPaths,
+) -> Result<Option<InstallPlan>, BackendError> {
+    if request.dependencies().is_empty() {
+        return Ok(None);
+    }
+    // The pinned installation directories are written by the
+    // install steps and read by the builder: they must not
+    // overlap the directories the builder force-cleans,
+    // exports to, collects from, or reads sources from.
+    for pinned in [SYSTEM_DIR, USER_DIR, CONFIG_DIR] {
+        let pinned_dir = Path::new(pinned);
+        for (what, dir) in [
+            ("sources directory", request.root_layout().sources()),
+            ("build directory", paths.build_dir.as_path()),
+            ("repo directory", paths.repo_dir.as_path()),
+            ("other directory", paths.other_dir.as_path()),
+            ("home directory", request.root_layout().home()),
+            ("rpms directory", request.root_layout().rpms()),
+            ("srpms directory", request.root_layout().srpms()),
+        ] {
+            if pinned_dir.starts_with(dir) || dir.starts_with(pinned_dir) {
+                return Err(BackendError::Unsupported(format!(
+                    "flatpak installation directory {pinned} overlaps the \
+                     {what} in the root layout"
+                )));
+            }
+        }
+    }
+    let expected = [
+        (
+            "install-runtime",
+            manifest.runtime.as_str(),
+            format!("{}-v{}", manifest.runtime, manifest.runtime_version),
+        ),
+        (
+            "install-sdk",
+            manifest.sdk.as_str(),
+            format!("{}-v{}", manifest.sdk, manifest.runtime_version),
+        ),
+    ];
+    let staged = staged_dependencies(request)?;
+    let mut files: [Option<String>; 2] = [None, None];
+    for (_, dependency, path) in &staged {
+        let Some(index) = expected
+            .iter()
+            .position(|(_, _, name)| name == dependency.name())
+        else {
+            return Err(BackendError::Unsupported(format!(
+                "flatpak dependency {:?} is not the declared runtime/SDK \
+                 pair {}/{} version {}; only that pair installs",
+                dependency.name(),
+                manifest.runtime,
+                manifest.sdk,
+                manifest.runtime_version
+            )));
+        };
+        if files[index].is_some() {
+            return Err(BackendError::Unsupported(format!(
+                "flatpak runtime/SDK dependency {:?} is resolved more than once",
+                dependency.name()
+            )));
+        }
+        let bundle = dependency
+            .location()
+            .and_then(|location| location.file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".flatpak"));
+        if !bundle {
+            return Err(BackendError::Unsupported(format!(
+                "flatpak runtime/SDK dependency {:?} is not staged as a \
+                 .flatpak bundle; RPM/tarball runtime unpack is not supported",
+                dependency.name()
+            )));
+        }
+        files[index] = Some(buildcrab_core::backend::posix_path(path)?);
+    }
+    // Clean first: every ref the system and user directories
+    // already hold goes, and any extra-installation
+    // configuration with it, so a wrong-ref bundle cannot
+    // leave a pre-held declared ref for the builder to find
+    // and no sibling installation can shadow the staged pair.
+    // Uninstalling from an empty installation succeeds.
+    let mut steps = vec![
+        Step::install(
+            "clean-system",
+            InstallPhase::Bulk,
+            BuildCommand::new(
+                "flatpak",
+                vec![
+                    "uninstall".into(),
+                    "--system".into(),
+                    "--all".into(),
+                    "--noninteractive".into(),
+                    "--assumeyes".into(),
+                ],
+            )?,
+        )
+        .with_env(installation_env()),
+        Step::install(
+            "clean-user",
+            InstallPhase::Bulk,
+            BuildCommand::new(
+                "flatpak",
+                vec![
+                    "uninstall".into(),
+                    "--user".into(),
+                    "--all".into(),
+                    "--noninteractive".into(),
+                    "--assumeyes".into(),
+                ],
+            )?,
+        )
+        .with_env(installation_env()),
+        Step::install(
+            "clean-config",
+            InstallPhase::Bulk,
+            BuildCommand::new(
+                "rm",
+                vec!["-rf".into(), format!("{CONFIG_DIR}/installations.d")],
+            )?,
+        )
+        .with_env(installation_env()),
+    ];
+    for ((id, ref_id, _), file) in expected.iter().zip(files) {
+        let Some(file) = file else {
+            return Err(BackendError::Unsupported(format!(
+                "flatpak runtime/SDK dependency runtime/{}/{}/{} is not \
+                 resolved; both the runtime and the SDK bundle install \
+                 or neither does",
+                ref_id,
+                request.arch(),
+                manifest.runtime_version
+            )));
+        };
+        steps.push(
+            Step::install(
+                *id,
+                InstallPhase::Bulk,
+                BuildCommand::new(
+                    "flatpak",
+                    vec![
+                        "install".into(),
+                        "--system".into(),
+                        "--bundle".into(),
+                        "--reinstall".into(),
+                        "--noninteractive".into(),
+                        "--assumeyes".into(),
+                        "--no-deps".into(),
+                        "--no-related".into(),
+                        format!("--arch={}", request.arch()),
+                        file,
+                    ],
+                )?,
+            )
+            .with_env(installation_env()),
+        );
+    }
+    Ok(Some(InstallPlan::new(steps).map_err(|error| {
+        BackendError::Unsupported(error.to_string())
+    })?))
+}
+
 /// Bind the manifest runtime, SDK, and runtime version to the
-/// request distro and release. The plan has no step that
-/// installs the runtime/SDK into the root, so it may only plan
-/// against a root prepared for exactly this runtime: the distro
+/// request distro and release. The plan may only build against
+/// exactly this runtime — installed from the staged bundles
+/// or already held by the prepared root: the distro
 /// id is the manifest runtime id, the distro release is the
 /// runtime version, and the SDK is the runtime's `Sdk`
 /// counterpart (`org.example.Platform` / `org.example.Sdk`).
@@ -1903,15 +2148,21 @@ modules:
         let err = plan(&backend, &request).unwrap_err();
         assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
         assert!(err.to_string().contains("offline"), "{err}");
-        // Resolved runtime/SDK dependencies have no install
-        // step to honour them; the plan refuses naming them.
+        // A lone SDK dependency without its runtime bundle
+        // refuses naming the missing runtime ref.
+        std::fs::write(dir.join("flatpak.yaml"), LOCAL_YAML).unwrap();
         let dependency = buildcrab_core::contract::DependencyRef::new("org.example.Sdk-v1")
             .unwrap()
             .with_location("sdk.flatpak")
             .unwrap();
         let with_deps = request.with_dependencies([dependency].into_iter().collect());
         let error = plan(&backend, &with_deps).unwrap_err();
-        assert!(error.to_string().contains("runtime/SDK"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("runtime/org.example.Platform/x86_64/1"),
+            "{error}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2038,10 +2289,14 @@ modules:
 
     #[test]
     fn steps_run_under_expansion_unsafe_mount_point() {
-        // No step text carries a root-relative path: builder
+        // No resolved runtime/SDK dependency in this plan, so
+        // no step text carries a root-relative path: builder
         // and bundle argv are layout-relative paths run at the
         // typed root workdir, so an expansion-unsafe mount point
         // changes only the typed `--workdir`/`--mount` values.
+        // A resolved pair adds pinned installation-directory
+        // root-path environment and refuses such a mount point
+        // instead.
         let backend = FlatpakBackend::default();
         let (dir, bound) = write_manifest("unsafe-mount", LOCAL_YAML, bound_request());
         let built = plan(&backend, &bound).unwrap();
@@ -2064,6 +2319,320 @@ modules:
                 );
             }
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolved_pair_refuses_expansion_unsafe_mount_point() {
+        use std::sync::{Arc, Mutex};
+
+        use buildcrab_core::install::StepExecutor;
+        use buildcrab_core::runner::{
+            BuildUser, ContainerEngine, ContainerExecutor, Invocation, PosixPath, ProcessError,
+            ProcessExecutor, ProcessOutcome, RootSpec,
+        };
+
+        // A resolved runtime/SDK pair puts the root-relative
+        // pinned installation directories on the install and
+        // builder steps, so an expansion-unsafe mount point
+        // refuses before any of them runs instead of naming a
+        // split or macro-expanded installation directory.
+        let backend = FlatpakBackend::default();
+        let (dir, request) = write_manifest("unsafe-mount-deps", LOCAL_YAML, bound_request());
+        let request = request.with_dependencies(
+            [
+                dependency("org.example.Platform-v1", Some("platform.flatpak")),
+                dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let built = plan(&backend, &request).unwrap();
+
+        #[derive(Clone, Default)]
+        struct Recording(Arc<Mutex<Vec<Invocation>>>);
+        impl ProcessExecutor for Recording {
+            fn execute(
+                &mut self,
+                invocation: &Invocation,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<ProcessOutcome, ProcessError> {
+                self.0.lock().unwrap().push(invocation.clone());
+                Ok(ProcessOutcome::exited(0))
+            }
+        }
+        for mount in ["/build root", "/build%nil"] {
+            let recording = Recording::default();
+            let root = RootSpec::new(
+                super::super::test_engine_root(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap()
+            .with_mount_point(PosixPath::new(mount).unwrap())
+            .unwrap();
+            let mut executor = ContainerExecutor::new(
+                ContainerEngine::Podman,
+                "example.invalid/build:latest",
+                root,
+                Box::new(recording.clone()),
+            )
+            .unwrap();
+            for step in built
+                .install()
+                .steps()
+                .iter()
+                .chain(std::iter::once(&built.build_steps()[0]))
+            {
+                let error = executor.run_step(step, None).unwrap_err();
+                assert!(
+                    error.message.contains("expansion-safe"),
+                    "{mount} {}: {}",
+                    step.id,
+                    error.message
+                );
+            }
+            assert!(recording.0.lock().unwrap().is_empty(), "{mount}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn dependency(name: &str, location: Option<&str>) -> buildcrab_core::contract::DependencyRef {
+        let dependency = buildcrab_core::contract::DependencyRef::new(name).unwrap();
+        match location {
+            Some(location) => dependency.with_location(location).unwrap(),
+            None => dependency,
+        }
+    }
+
+    #[test]
+    fn plan_installs_runtime_sdk_bundles_into_root_system_dir() {
+        // Resolved runtime/SDK bundles install offline into the
+        // prepared root's flatpak system directory, runtime
+        // before SDK whatever the resolved order, and the
+        // builder step names that same directory: the build
+        // uses the staged refs, never whatever runtime the
+        // container image happens to hold.
+        let backend = FlatpakBackend::default();
+        let (dir, request) = write_manifest("bundle-install", LOCAL_YAML, bound_request());
+        let request = request.with_dependencies(
+            [
+                dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+                dependency("org.example.Platform-v1", Some("platform.flatpak")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let built = plan(&backend, &request).unwrap();
+        let steps = built.install().steps();
+        assert_eq!(steps.len(), 5);
+        // Clean first: no pre-held ref or extra-installation
+        // configuration survives into the build, in the system
+        // directory or any sibling installation.
+        for (step, id, program, args) in [
+            (
+                &steps[0],
+                "clean-system",
+                "flatpak",
+                vec![
+                    "uninstall",
+                    "--system",
+                    "--all",
+                    "--noninteractive",
+                    "--assumeyes",
+                ],
+            ),
+            (
+                &steps[1],
+                "clean-user",
+                "flatpak",
+                vec![
+                    "uninstall",
+                    "--user",
+                    "--all",
+                    "--noninteractive",
+                    "--assumeyes",
+                ],
+            ),
+            (
+                &steps[2],
+                "clean-config",
+                "rm",
+                vec!["-rf", "var/lib/flatpak-config/installations.d"],
+            ),
+        ] {
+            assert_eq!(step.id, id);
+            assert_eq!(step.command.program(), program);
+            assert_eq!(step.command.args(), args);
+            assert_eq!(step.run_as, buildcrab_core::runner::RunAs::Root);
+            assert_eq!(step.env, installation_env());
+        }
+        for (step, id, file) in [
+            (&steps[3], "install-runtime", "deps/1-platform.flatpak"),
+            (&steps[4], "install-sdk", "deps/0-sdk.flatpak"),
+        ] {
+            assert_eq!(step.id, id);
+            assert_eq!(step.command.program(), "flatpak");
+            assert_eq!(
+                step.command.args(),
+                [
+                    "install",
+                    "--system",
+                    "--bundle",
+                    "--reinstall",
+                    "--noninteractive",
+                    "--assumeyes",
+                    "--no-deps",
+                    "--no-related",
+                    "--arch=x86_64",
+                    file,
+                ]
+            );
+            assert_eq!(step.workdir, None);
+            assert_eq!(step.effective_workdir().as_str(), "/");
+            // System installation initialization is root's:
+            // a build-user install cannot open the fresh
+            // system repository.
+            assert_eq!(step.run_as, buildcrab_core::runner::RunAs::Root);
+            assert_eq!(step.env, installation_env());
+        }
+        // Every installation directory is pinned inside the
+        // root: no user or extra system installation can
+        // shadow the staged refs at builder lookup.
+        assert_eq!(
+            installation_env()
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.resolve("/buildroot")))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "FLATPAK_CONFIG_DIR",
+                    "/buildroot/var/lib/flatpak-config".into()
+                ),
+                ("FLATPAK_SYSTEM_DIR", "/buildroot/var/lib/flatpak".into()),
+                ("FLATPAK_USER_DIR", "/buildroot/var/lib/flatpak-user".into()),
+            ]
+        );
+        for pinned in [
+            "var/lib/flatpak",
+            "var/lib/flatpak-user",
+            "var/lib/flatpak-config",
+        ] {
+            assert!(
+                built
+                    .directories()
+                    .iter()
+                    .any(|dir| dir == Path::new(pinned)),
+                "{pinned}: {:?}",
+                built.directories()
+            );
+        }
+        assert_eq!(built.build_steps()[0].env, installation_env());
+        assert!(built.build_steps()[1].env.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // No resolved dependencies: no install step and no
+        // installation-directory override, so a root prepared with
+        // the refs already installed plans as before.
+        let (dir, request) = write_manifest("no-deps", LOCAL_YAML, bound_request());
+        let built = plan(&backend, &request).unwrap();
+        assert!(built.install().is_empty());
+        assert!(built.build_steps()[0].env.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plan_refuses_undeclared_or_non_bundle_runtime_dependencies() {
+        // Only the declared runtime/SDK pair, staged as
+        // `.flatpak` bundles, installs. Anything else refuses
+        // naming the construct instead of building against
+        // whatever the root already holds.
+        let backend = FlatpakBackend::default();
+        for (label, dependencies, needle) in [
+            (
+                "missing-runtime",
+                vec![dependency("org.example.Sdk-v1", Some("sdk.flatpak"))],
+                "runtime/org.example.Platform/x86_64/1",
+            ),
+            (
+                "missing-sdk",
+                vec![dependency(
+                    "org.example.Platform-v1",
+                    Some("platform.flatpak"),
+                )],
+                "runtime/org.example.Sdk/x86_64/1",
+            ),
+            (
+                "extra",
+                vec![
+                    dependency("org.example.Platform-v1", Some("platform.flatpak")),
+                    dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+                    dependency("gcc", Some("gcc.flatpak")),
+                ],
+                "gcc",
+            ),
+            (
+                "rpm-tarball",
+                vec![
+                    dependency("org.example.Platform-v1", Some("platform.rpm")),
+                    dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+                ],
+                ".flatpak bundle",
+            ),
+            (
+                "duplicate",
+                vec![
+                    dependency("org.example.Platform-v1", Some("platform.flatpak")),
+                    dependency("org.example.Platform-v1", Some("other.flatpak")),
+                    dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+                ],
+                "more than once",
+            ),
+            (
+                "no-location",
+                vec![
+                    dependency("org.example.Platform-v1", None),
+                    dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+                ],
+                "never fetches",
+            ),
+        ] {
+            let (dir, request) = write_manifest(label, LOCAL_YAML, bound_request());
+            let request = request.with_dependencies(dependencies.into_iter().collect());
+            let err = plan(&backend, &request).unwrap_err();
+            assert!(
+                matches!(err, BackendError::Unsupported(_)),
+                "{label}: {err}"
+            );
+            assert!(err.to_string().contains(needle), "{label}: {err}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn plan_refuses_system_dir_overlapping_layout() {
+        // The install steps write the system directory and the
+        // builder reads it: a layout placing the collected
+        // other directory inside it would collect the installed
+        // runtime as artifacts.
+        let backend = FlatpakBackend::default();
+        let layout = buildcrab_core::contract::RootLayout::new(crate::test_root())
+            .unwrap()
+            .with_other("var/lib/flatpak/OTHER")
+            .unwrap();
+        let request =
+            BuildRequest::new(None, "flatpak.yaml", ".", "x86_64", bound_distro(), layout).unwrap();
+        let (dir, request) = write_manifest("system-overlap", LOCAL_YAML, request);
+        let request = request.with_dependencies(
+            [
+                dependency("org.example.Platform-v1", Some("platform.flatpak")),
+                dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let err = plan(&backend, &request).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("overlaps"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

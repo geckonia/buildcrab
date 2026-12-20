@@ -7,9 +7,14 @@
 //! init naming the flag; inert VM plumbing is accepted, ignored,
 //! and logged by name.
 //!
-//! Root ownership: a root is engine-owned only when it carries a
+//! Root ownership: a root is engine-owned when it carries a
 //! valid engine marker, is absent, or is empty apart from a
-//! previous `.build.log`. Init refusals never create the layout,
+//! previous `.build.log`. An unmarked root with other content
+//! (a stock-built worker root) is refused, except under
+//! `--clean`: the caller ordering the old root deleted before
+//! init adopts it, once every init validation has passed, and
+//! the adopted root is then marked engine-owned. `--wipe`
+//! stays marker-only. Init refusals never create the layout,
 //! plant the marker, or delete anything in the root; they write
 //! the log only, and clear previous result markers only inside a
 //! marked root. Layout writes refuse symlinked components instead
@@ -37,7 +42,7 @@ use buildcrab_core::contract::{
     RetryHint, RootLayout, RootPreparation, Stage, StagingMode, Verdict,
 };
 use buildcrab_core::engine;
-use buildcrab_core::physical_path;
+use buildcrab_core::{named_symlink_metadata, physical_path};
 
 use crate::executor::{DEFAULT_BUILD_GID, DEFAULT_BUILD_UID, RootExecutor};
 
@@ -1697,7 +1702,11 @@ fn root_path(args: &ObsArgs, env: &Env) -> Result<PathBuf, String> {
         .map_err(|error| format!("cannot resolve build root {}: {error}", raw.display()))
 }
 
-/// Ownership of the build root at entry.
+/// Ownership of the build root. Recorded at entry and
+/// updated as the run takes the root: `--clean` adoption
+/// deletes an unmarked root (absent), then `prepare_root`
+/// marks it engine-owned. Downstream log/layout handling
+/// keys off the current state, never the entry state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RootState {
     /// Does not exist yet.
@@ -2006,7 +2015,9 @@ fn wipe(args: &ObsArgs, env: &Env) -> i32 {
     // The named root itself must not be a symlink, even though
     // the canonical path would resolve it: wipe acts on the
     // directory the caller named, proven by its marker content.
-    match fs::symlink_metadata(&raw) {
+    // The check reads the name as named, so a trailing
+    // separator or dot component cannot hide the link.
+    match named_symlink_metadata(&raw) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return refuse(format!(
                 "refusing to wipe symlinked build root {}",
@@ -2205,7 +2216,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     if let Some(message) = root_error {
         return init_failure(args, &context, "recipe", None, &message);
     }
-    if context.root_state == RootState::Unmarked {
+    if context.root_state == RootState::Unmarked && !args.clean {
         return init_failure(
             args,
             &context,
@@ -2213,7 +2224,8 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             None,
             &format!(
                 "build root {} exists and was not created by this engine \
-                 (no valid engine marker); refusing to modify it",
+                 (no valid engine marker); refusing to modify it \
+                 (pass --clean to delete and adopt it)",
                 root.display()
             ),
         );
@@ -2431,9 +2443,30 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
                 );
             }
         };
-    // Proceeding to the engine run: take the root (absent,
+    // Proceeding to the engine run: adopt an unmarked root
+    // under --clean (every init validation above has passed,
+    // so a refusal never deletes), then take the root (absent,
     // adoptable, or marked), plant or validate the marker, and
     // clear previous result markers before the outcome is known.
+    if context.root_state == RootState::Unmarked {
+        match adopt_unmarked_root(&root, &raw_root_path(args, env)) {
+            // The stock root is deleted; what remains is an
+            // absent root the engine is about to take. Only a
+            // successful adoption flips the state: a refused
+            // adoption keeps unmarked handling (log only,
+            // nothing created in the root).
+            Ok(()) => context.root_state = RootState::Absent,
+            Err(message) => {
+                return init_failure(
+                    args,
+                    &context,
+                    &recipe.file_name,
+                    Some(recipe.build_type),
+                    &message,
+                );
+            }
+        }
+    }
     if let Err(message) = prepare_root(&context, &recipe) {
         return init_failure(
             args,
@@ -2443,10 +2476,48 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             &message,
         );
     }
+    // The root is marked engine-owned now, whatever it was
+    // at entry (absent, adoptable, adopted, or marked).
+    context.root_state = RootState::Marked;
     let (uid, gid) = args.uid.unwrap_or((DEFAULT_BUILD_UID, DEFAULT_BUILD_GID));
     let mut executor = RootExecutor::new(root.clone(), root.join("home/abuild"), uid, gid);
     let verdict = engine::run(&request, registry, &mut executor);
     finish(args, &context, &recipe, Some(&verdict), None)
+}
+
+/// Adopt an unmarked root under `--clean`: delete the old
+/// root the caller ordered deleted. The named root must not
+/// be a symlink (adoption acts on the directory the caller
+/// named, not its target) and must have a parent, so `/` and
+/// a symlinked stock root refuse instead of being deleted.
+fn adopt_unmarked_root(root: &Path, raw: &Path) -> Result<(), String> {
+    if root.parent().is_none() {
+        return Err(format!("refusing to clean {}", root.display()));
+    }
+    for named in [raw, root] {
+        // As named, never as spelled: `link/` and `link/.`
+        // must refuse exactly like `link`.
+        match named_symlink_metadata(named) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to clean symlinked build root {}",
+                    named.display()
+                ));
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(format!("build root {} is not a directory", named.display()));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot stat build root {}: {error}",
+                    named.display()
+                ));
+            }
+        }
+    }
+    fs::remove_dir_all(root)
+        .map_err(|error| format!("cannot clean build root {}: {error}", root.display()))
 }
 
 /// Take ownership of the root for an engine run: create it when
@@ -3253,9 +3324,10 @@ fn write_log(
 }
 
 /// Whether the final logfile sits inside the engine-owned root:
-/// the root was marked, absent, or adoptable at entry (taken by
-/// the run or created for the log), never unmarked, and the
-/// physical logfile path is inside the physical root.
+/// the root is marked, absent, or adoptable (taken by the run,
+/// adopted under `--clean`, or created for the log), never
+/// unmarked, and the physical logfile path is inside the
+/// physical root.
 fn logfile_owned(context: &BuildContext) -> bool {
     context.root_state != RootState::Unmarked && context.logfile.starts_with(&context.root)
 }
@@ -3929,6 +4001,140 @@ mod tests {
             1
         );
         assert!(root.join(".build.packages/keep").exists());
+    }
+
+    #[test]
+    fn clean_adopts_unmarked_worker_root() {
+        // A stock-built worker root has no engine marker;
+        // --clean is the caller ordering the old root deleted
+        // before init, so the engine adopts it instead of
+        // refusing. The build itself still refuses unclaimed.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("usr/src/packages")).unwrap();
+        fs::write(root.join("usr/src/packages/stock"), "stock").unwrap();
+        fs::write(root.join(".buildenv"), "stock").unwrap();
+        fs::create_dir_all(root.join("logs")).unwrap();
+        fs::write(root.join("logs/build.log"), "stock").unwrap();
+        let recipe = write_recipe(dir.path());
+        let logfile = root.join("logs/build.log");
+        let code = run_args(
+            &[
+                "--clean",
+                "--root",
+                root.to_str().unwrap(),
+                "--logfile",
+                logfile.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        // Adoption deleted logs/ with the stock root; the
+        // adopted root is engine-owned, so the log parent is
+        // recreated and the final log written there.
+        let log = fs::read_to_string(&logfile).unwrap();
+        assert_ne!(log, "stock");
+        assert!(!root.join("usr/src/packages/stock").exists());
+        // .buildenv is regenerated by the run; the stock
+        // content is gone either way.
+        assert_ne!(
+            fs::read_to_string(root.join(".buildenv")).unwrap_or_default(),
+            "stock"
+        );
+        assert!(root.join(ENGINE_MARKER).is_file());
+        // The adopted root is engine-owned now: wipe works.
+        assert_eq!(
+            run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
+            0
+        );
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn clean_init_refusal_deletes_nothing() {
+        // Adoption happens only once every init validation has
+        // passed; a refusal before that deletes nothing and
+        // plants no marker, --clean notwithstanding.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "keep").unwrap();
+        let code = run_args(
+            &["--clean", "--root", root.to_str().unwrap(), "missing.spec"],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "keep");
+        assert!(!root.join(ENGINE_MARKER).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_refuses_symlinked_unmarked_root() {
+        // Every spelling of the named link refuses: trailing
+        // separators and final dot components must not turn the
+        // symlink check into a check of its target.
+        for suffix in ["", "/", "//", "/.", "/./", "/./."] {
+            let dir = tempfile::tempdir().unwrap();
+            let stock = dir.path().join("stock");
+            fs::create_dir_all(&stock).unwrap();
+            fs::write(stock.join("keep"), "keep").unwrap();
+            let link = dir.path().join("root");
+            std::os::unix::fs::symlink(&stock, &link).unwrap();
+            let root = format!("{}{suffix}", link.display());
+            let recipe = write_recipe(dir.path());
+            let logfile = stock.join("logs/build.log");
+            let code = run_args(
+                &[
+                    "--clean",
+                    "--root",
+                    &root,
+                    "--logfile",
+                    logfile.to_str().unwrap(),
+                    recipe.to_str().unwrap(),
+                ],
+                dir.path(),
+            );
+            assert_eq!(code, 1, "root spelling {root}");
+            assert_eq!(
+                fs::read_to_string(stock.join("keep")).unwrap(),
+                "keep",
+                "root spelling {root}"
+            );
+            assert!(!stock.join(ENGINE_MARKER).exists(), "root spelling {root}");
+            // Adoption refused: the root stays unmarked, so the
+            // log parent is not created inside it.
+            assert!(!stock.join("logs").exists(), "root spelling {root}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wipe_refuses_symlinked_root_spellings() {
+        // Wipe acts on the directory the caller named, proven
+        // by its marker; a symlinked name refuses in every
+        // spelling, trailing separators and final dot
+        // components included.
+        for suffix in ["", "/", "//", "/.", "/./", "/./."] {
+            let dir = tempfile::tempdir().unwrap();
+            let marked = marked_root(dir.path());
+            fs::write(marked.join("keep"), "keep").unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&marked, &link).unwrap();
+            let root = format!("{}{suffix}", link.display());
+            assert_eq!(
+                run_args(&["--wipe", "--root", &root], dir.path()),
+                1,
+                "root spelling {root}"
+            );
+            assert_eq!(
+                fs::read_to_string(marked.join("keep")).unwrap(),
+                "keep",
+                "root spelling {root}"
+            );
+            assert!(marked.join(ENGINE_MARKER).exists(), "root spelling {root}");
+        }
     }
 
     #[test]

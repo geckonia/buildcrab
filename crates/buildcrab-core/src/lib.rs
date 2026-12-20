@@ -15,4 +15,4 @@ pub(crate) mod paths;
 pub mod runner;
 
 pub use contract::Stage;
-pub use paths::physical_path;
+pub use paths::{named_symlink_metadata, physical_path};

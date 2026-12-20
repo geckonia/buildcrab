@@ -81,6 +81,24 @@ fn resolve_existing_component(current: PathBuf, depth: usize) -> io::Result<Path
     }
 }
 
+/// Metadata of `path` as named: the final component is never
+/// followed, even when the spelling ends in separators or dot
+/// components (`link/`, `link/.`), which make
+/// `fs::symlink_metadata` follow a final directory link on
+/// Unix. Rebuilding from components drops exactly that
+/// trailing spelling; intermediate components keep their
+/// physical meaning, so `link/../root` still names the
+/// directory beside the link target. Guards that refuse a
+/// symlinked named root check through this, never through
+/// `fs::symlink_metadata` on the caller's spelling.
+pub fn named_symlink_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let mut named = PathBuf::new();
+    for component in path.components() {
+        named.push(component.as_os_str());
+    }
+    fs::symlink_metadata(named)
+}
+
 /// Whether two physical paths name the same location or one
 /// contains the other.
 pub(crate) fn overlaps(a: &Path, b: &Path) -> bool {
@@ -103,6 +121,39 @@ mod tests {
         assert_eq!(
             resolved,
             dir.path().canonicalize().unwrap().join("no/such/dir")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_metadata_never_follows_final_link_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for suffix in ["", "/", "//", "/.", "/./", "/./."] {
+            let named = PathBuf::from(format!("{}{suffix}", link.display()));
+            let metadata = named_symlink_metadata(&named).unwrap();
+            assert!(
+                metadata.file_type().is_symlink(),
+                "spelling {named:?} followed the link"
+            );
+        }
+        // A real directory keeps its identity in every spelling,
+        // and a final `..` still names the physical parent.
+        for suffix in ["", "/", "/."] {
+            let named = PathBuf::from(format!("{}{suffix}", target.display()));
+            let metadata = named_symlink_metadata(&named).unwrap();
+            assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+        }
+        let parent = named_symlink_metadata(&link.join("..")).unwrap();
+        assert!(parent.is_dir() && !parent.file_type().is_symlink());
+        // Absence stays absence in every spelling.
+        let absent = PathBuf::from(format!("{}/", dir.path().join("gone").display()));
+        assert_eq!(
+            named_symlink_metadata(&absent).unwrap_err().kind(),
+            io::ErrorKind::NotFound
         );
     }
 

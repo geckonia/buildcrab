@@ -1551,7 +1551,7 @@ fn ensure_root(request: &BuildRequest) -> Result<PathBuf, Failure> {
         ));
     }
     if request.root_preparation() == RootPreparation::Clean {
-        match fs::symlink_metadata(root) {
+        match crate::paths::named_symlink_metadata(root) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(Failure::invalid(format!(
                     "refusing to clean symlinked build root {}",
@@ -2607,6 +2607,64 @@ mod tests {
         );
         assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
         assert!(!root.join("stale.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_root_preparation_refuses_symlinked_root_spellings() {
+        // Clean deletes the root content, so a symlinked root
+        // refuses in every spelling the contract accepts:
+        // trailing separators must not turn the symlink check
+        // into a check of its target. (Final dot components
+        // are refused by root validation itself.)
+        for suffix in ["", "/", "//"] {
+            let fixture = make_fixture();
+            let dir = fixture.dir.path();
+            let target = dir.join("target");
+            fs::create_dir_all(&target).unwrap();
+            fs::write(target.join("keep"), "keep").unwrap();
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let root = PathBuf::from(format!("{}{suffix}", link.display()));
+            let request = BuildRequest::new(
+                None,
+                "pkg.fake",
+                dir.join("sources"),
+                "x86_64",
+                DistroConfig::new("example").unwrap(),
+                RootLayout::new(root).unwrap(),
+            )
+            .unwrap()
+            .with_materialized_inputs(vec![
+                MaterializedInput::new(URL, dir.join("input.txt")).unwrap(),
+            ])
+            .unwrap()
+            .with_root_preparation(RootPreparation::Clean);
+            let mut executor = make_executor(&fixture, Behavior::Success);
+            let verdict = run(
+                &request,
+                &registry(FakeBackend::new(Behavior::Success)),
+                &mut executor,
+            );
+            assert_eq!(
+                verdict.outcome(),
+                Outcome::Failure,
+                "{suffix:?} {verdict:?}"
+            );
+            assert!(
+                verdict
+                    .diagnostic()
+                    .unwrap()
+                    .contains("refusing to clean symlinked build root"),
+                "{suffix:?} {verdict:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(target.join("keep")).unwrap(),
+                "keep",
+                "root suffix {suffix:?}"
+            );
+            assert!(executor.ran.is_empty(), "root suffix {suffix:?}");
+        }
     }
 
     #[test]

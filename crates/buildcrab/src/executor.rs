@@ -132,6 +132,9 @@ fn collect_reader(
 }
 
 impl StepExecutor for RootExecutor {
+    // Non-unix refuses every step below; the execution body is
+    // unreachable there by construction.
+    #[cfg_attr(not(unix), allow(unreachable_code, unused_variables))]
     fn run_step(
         &mut self,
         step: &Step,

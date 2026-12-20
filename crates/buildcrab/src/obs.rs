@@ -3651,8 +3651,11 @@ mod tests {
         let code = run_with_env(&args, &registry().unwrap(), &env(dir.path()));
         assert_eq!(code, 1);
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        // The log names the physical root (macOS tempdirs sit
+        // behind a /var symlink).
+        let physical = root.canonicalize().unwrap();
         assert!(
-            log.contains(&format!("Using BUILD_ROOT={}", root.display())),
+            log.contains(&format!("Using BUILD_ROOT={}", physical.display())),
             "{log}"
         );
         assert!(log.contains("Using BUILD_ARCH=x86_64"), "{log}");
@@ -4483,7 +4486,9 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    // APFS rejects non-UTF-8 names outright; the preserved-name
+    // behaviour is a Linux filesystem property.
+    #[cfg(target_os = "linux")]
     #[test]
     fn source_view_preserves_non_utf8_names() {
         use std::os::unix::ffi::OsStringExt;

@@ -140,10 +140,9 @@ impl StepExecutor for RootExecutor {
         step: &Step,
         timeout: Option<Duration>,
     ) -> Result<StepOutcome, ExecutorError> {
-        let workdir = match &step.workdir {
-            Some(workdir) => self.root.join(workdir.relative()),
-            None => self.root.clone(),
-        };
+        // `None` is the root itself, per the core definition
+        // every executor shares.
+        let workdir = self.root.join(step.effective_workdir().relative());
         // The step identity is set unconditionally: assuming an
         // identity the engine cannot take fails the spawn, never
         // silently downgrades the step to the engine identity.
@@ -370,6 +369,29 @@ mod tests {
             outcome
                 .output
                 .contains(&dir.path().canonicalize().unwrap().display().to_string())
+        );
+    }
+
+    #[test]
+    fn runs_step_in_explicit_workdir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("home/abuild/src")).unwrap();
+        let mut executor = executor(dir.path());
+        let step = step("sh", &["-c", "pwd"])
+            .with_workdir(buildcrab_core::runner::PosixPath::new("/home/abuild/src").unwrap());
+        let outcome = executor.run_step(&step, None).unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(
+            outcome.output.contains(
+                &dir.path()
+                    .join("home/abuild/src")
+                    .canonicalize()
+                    .unwrap()
+                    .display()
+                    .to_string()
+            ),
+            "{}",
+            outcome.output
         );
     }
 

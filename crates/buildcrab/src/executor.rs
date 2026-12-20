@@ -284,22 +284,30 @@ impl StepExecutor for RootExecutor {
             #[cfg(not(target_os = "linux"))]
             {
                 return Err(ExecutorError::unsupported(format!(
-                    "unsupported: step {:?} runs as {uid}:{gid}; identity \
+                    "unsupported: step {:?} runs as {}; identity \
                      switching (setgroups/setgid/setuid) is not supported \
                      on this platform, refusing instead of inheriting \
                      supplementary groups or a downgraded identity",
-                    step.id
+                    step.id,
+                    match step.run_as {
+                        RunAs::Root => "root",
+                        RunAs::BuildUser => "the build user",
+                    }
                 )));
             }
             #[cfg(target_os = "linux")]
             {
                 let Some(helper) = &self.helper else {
                     return Err(ExecutorError::unsupported(format!(
-                        "unsupported: step {:?} runs as {uid}:{gid}; the engine \
+                        "unsupported: step {:?} runs as {}; the engine \
                          cannot locate its own binary for the setgroups \
                          identity drop, refusing instead of inheriting \
                          supplementary groups",
-                        step.id
+                        step.id,
+                        match step.run_as {
+                            RunAs::Root => "root",
+                            RunAs::BuildUser => "the build user",
+                        }
                     )));
                 };
                 let denial = tempfile::NamedTempFile::new().map_err(|error| {

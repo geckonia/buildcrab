@@ -32,6 +32,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
+      - name: user namespaces
+        # The setgroups e2e case runs a rootless user namespace;
+        # the runner image restricts unprivileged user namespaces
+        # through AppArmor, which denies the uid_map write.
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: podman
         run: |
           if ! command -v podman >/dev/null; then
@@ -63,6 +71,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
+      - name: user namespaces
+        # The setgroups e2e case runs a rootless user namespace;
+        # the runner image restricts unprivileged user namespaces
+        # through AppArmor, which denies the uid_map write.
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: podman
         run: |
           if ! command -v podman >/dev/null; then

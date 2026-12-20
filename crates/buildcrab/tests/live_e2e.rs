@@ -100,8 +100,8 @@ const RPM_HELLO: Case = Case {
     env: HOME_ENV,
     declared_output: Some("buildcrab-e2e-hello"),
     artifact_specs: &[
-        ("rpm", "home/abuild/out/RPMS/**/*.rpm"),
-        ("srpm", "home/abuild/out/SRPMS/*.src.rpm"),
+        ("rpm", "home/abuild/src/RPMS/**/*.rpm"),
+        ("srpm", "home/abuild/src/SRPMS/*.src.rpm"),
     ],
     artifact_names: &[
         "buildcrab-e2e-hello-1.2.3-1.noarch.rpm",
@@ -577,7 +577,15 @@ fn run_case(case: &Case) {
         staged_src.clone(),
         case.arch,
         DistroConfig::new(case.distro).expect("distro config"),
-        RootLayout::new(case_root.path.clone()).expect("root layout"),
+        // The rpm plan derives an absolute _topdir from the
+        // layout root; inside the container that root is the
+        // step workdir.
+        RootLayout::new(if case.backend == "rpm" {
+            PathBuf::from("/buildroot/home/abuild/src")
+        } else {
+            case_root.path.clone()
+        })
+        .expect("root layout"),
     )
     .expect("build request");
     let registry = registry();

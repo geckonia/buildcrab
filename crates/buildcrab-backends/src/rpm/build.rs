@@ -65,6 +65,28 @@ pub(crate) fn validate_token(what: &str, value: &str) -> Result<(), BackendError
     }
 }
 
+/// Whether an executor-namespace path spelling is absolute.
+/// Host `Path` semantics must not classify these paths: on
+/// Windows `/build/topdir` is rooted but not absolute, so
+/// `is_relative()` would send it down the root-relative
+/// branch. The leading `/` is the absolute spelling.
+fn executor_absolute(text: &str) -> bool {
+    text.starts_with('/')
+}
+
+/// Whether an executor-namespace path spelling is host-shaped:
+/// a drive prefix (`C:/…`, `C:root`) or a leading `//` or
+/// backslash UNC/rooted spelling names a host location, not
+/// an in-root path, on every host. Only the drive colon
+/// refuses; a colon later in the path is a plain name
+/// character.
+fn host_shaped(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.starts_with("//")
+        || text.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
 /// Build the `rpmbuild` command run inside the prepared root.
 ///
 /// Argument order is deterministic: stage, `--target`, `--buildroot`, macro
@@ -82,7 +104,11 @@ pub(crate) fn validate_token(what: &str, value: &str) -> Result<(), BackendError
 /// both are RPM macro bodies (`%` syntax in either expands
 /// before use) and expand into spec shell sections, and a
 /// relative topdir's resolved prefix is checked by the
-/// executor at resolution.
+/// executor at resolution. Topdir and buildroot name paths
+/// in the executor namespace, not on the host: an absolute
+/// spelling starts with `/` on every host, and a host-shaped
+/// spelling (drive, UNC, backslash-rooted) is refused rather
+/// than rendered into the root.
 pub fn rpmbuild_command(
     config: &RpmConfig,
     request: &BuildRequest,
@@ -114,6 +140,12 @@ pub fn rpmbuild_command_for_stage(
                 "{what} is not valid UTF-8"
             )));
         };
+        if host_shaped(text) {
+            return Err(BackendError::Unsupported(format!(
+                "{what} is host-shaped (drive, UNC, or backslash-rooted); \
+                 it names an executor-namespace path, not a host path"
+            )));
+        }
         // A relative topdir is root-relative, so check its
         // complete rendering with the leading slash, never
         // the raw relative text standalone: a first component
@@ -121,7 +153,7 @@ pub fn rpmbuild_command_for_stage(
         // prefix as a plain name character. An absolute
         // topdir and the buildroot are literal executor
         // paths and are checked as given.
-        let checked = if what == "topdir" && path.is_relative() {
+        let checked = if what == "topdir" && !executor_absolute(text) {
             if text == "." {
                 "/".to_owned()
             } else {
@@ -168,7 +200,7 @@ pub fn rpmbuild_command_for_stage(
         .into_iter()
         .map(StepText::literal)
         .collect();
-    if config.topdir().is_relative() {
+    if !config.topdir().to_str().is_some_and(executor_absolute) {
         // Replace the literal `_topdir <relative>` define with
         // the same define carrying a root-relative path, in
         // place, so argv order is unchanged.
@@ -300,6 +332,50 @@ mod tests {
                 "{buildroot}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn host_shaped_topdir_and_buildroot_refused() {
+        // Topdir and buildroot are executor-namespace paths:
+        // drive, UNC, and backslash-rooted spellings name host
+        // locations, not in-root paths, and refuse on every
+        // host instead of rendering into argv.
+        for topdir in [
+            r"C:\build\topdir",
+            "C:/build/topdir",
+            r"\build\topdir",
+            r"\\server\share\topdir",
+            "//server/share/topdir",
+        ] {
+            let config = RpmConfig::new(topdir).unwrap();
+            assert!(rpmbuild_command(&config, &request()).is_err(), "{topdir}");
+        }
+        for buildroot in [
+            r"C:\build\root",
+            "C:/build/root",
+            "C:root",
+            r"\build\root",
+            r"\\server\share\root",
+            "//server/share/root",
+        ] {
+            let mut config = RpmConfig::default();
+            config
+                .set_buildroot(Some(std::path::PathBuf::from(buildroot)))
+                .unwrap();
+            assert!(
+                rpmbuild_command(&config, &request()).is_err(),
+                "{buildroot}"
+            );
+        }
+        // Only the drive colon refuses: a colon later in an
+        // absolute executor path is a plain name character.
+        let config = RpmConfig::new("/build:topdir").unwrap();
+        assert!(rpmbuild_command(&config, &request()).is_ok());
+        let mut config = RpmConfig::default();
+        config
+            .set_buildroot(Some(std::path::PathBuf::from("/build:root")))
+            .unwrap();
+        assert!(rpmbuild_command(&config, &request()).is_ok());
     }
 
     #[test]

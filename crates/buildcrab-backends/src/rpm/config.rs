@@ -615,7 +615,11 @@ impl Default for RpmConfig {
 
 impl RpmConfig {
     /// Config with the engine topdir (`TOPDIR/{SOURCES,RPMS,…}`
-    /// layout root inside the prepared build root).
+    /// layout root inside the prepared build root). The topdir
+    /// is an executor-namespace path: a leading `/` is absolute
+    /// inside the root on every host, a relative spelling is
+    /// root-relative, and host-shaped spellings (drive, UNC,
+    /// backslash-rooted) refuse at command construction.
     pub fn new(topdir: impl Into<PathBuf>) -> Result<Self, BackendError> {
         let topdir = topdir.into();
         validate_path("topdir", &topdir)?;
@@ -629,6 +633,8 @@ impl RpmConfig {
         &self.topdir
     }
 
+    /// Set the executor-namespace topdir; see [`RpmConfig::new`]
+    /// for the spelling contract.
     pub fn set_topdir(&mut self, topdir: impl Into<PathBuf>) -> Result<&mut Self, BackendError> {
         let topdir = topdir.into();
         validate_path("topdir", &topdir)?;
@@ -737,6 +743,9 @@ impl RpmConfig {
         self.buildroot.as_deref()
     }
 
+    /// Set the executor-namespace buildroot: a leading `/` is
+    /// absolute inside the root on every host, and host-shaped
+    /// spellings refuse at command construction.
     pub fn set_buildroot(&mut self, buildroot: Option<PathBuf>) -> Result<&mut Self, BackendError> {
         if let Some(buildroot) = &buildroot {
             validate_path("buildroot", buildroot)?;

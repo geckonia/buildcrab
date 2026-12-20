@@ -37,6 +37,10 @@ url = "2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process", "system"] }
+# Safe setgroups/setgid/setuid/getgroups wrappers for the
+# engine-owned identity drop; rustix exposes no setters and
+# unsafe_code is forbidden workspace-wide.
+nix = { version = "0.32", default-features = false, features = ["user"] }
 
 [lints]
 workspace = true

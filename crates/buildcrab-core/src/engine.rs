@@ -839,13 +839,23 @@ fn classify_step_error(
         } => StepFailure {
             stage,
             exit_code: None,
-            failure: Failure::engine(format!(
-                "step {step_id:?} could not run at stage {}: {error}",
-                stage.name()
-            ))
+            failure: Failure::new(
+                match error.kind {
+                    ExecutorErrorKind::Unsupported => ErrorKind::Unsupported,
+                    ExecutorErrorKind::Spawn
+                    | ExecutorErrorKind::Invocation
+                    | ExecutorErrorKind::Other => ErrorKind::Engine,
+                },
+                format!(
+                    "step {step_id:?} could not run at stage {}: {error}",
+                    stage.name()
+                ),
+            )
             .with_retry(match error.kind {
                 ExecutorErrorKind::Spawn => RetryHint::Retry,
-                ExecutorErrorKind::Invocation | ExecutorErrorKind::Other => RetryHint::None,
+                ExecutorErrorKind::Invocation
+                | ExecutorErrorKind::Unsupported
+                | ExecutorErrorKind::Other => RetryHint::None,
             }),
         },
     }
@@ -2000,6 +2010,7 @@ mod tests {
         BuildTimesOut,
         BuildProducesNothing,
         PartialArtifacts,
+        ExecutorUnsupported,
     }
 
     struct FakeBackend {
@@ -2204,6 +2215,11 @@ mod tests {
                     ..StepOutcome::default()
                 }),
                 ("build", Behavior::BuildProducesNothing) => Ok(StepOutcome::exited(0)),
+                ("build", Behavior::ExecutorUnsupported) => {
+                    Err(crate::install::ExecutorError::unsupported(
+                        "unsupported: setgroups([]) denied".into(),
+                    ))
+                }
                 ("build", Behavior::BuildTimesOut) => Ok(StepOutcome {
                     exit_code: None,
                     output: String::new(),
@@ -2496,6 +2512,27 @@ mod tests {
             Some(ErrorKind::Caller)
         );
         assert_eq!(verdict.retry(), RetryHint::Retry);
+    }
+
+    #[test]
+    fn executor_unsupported_is_unsupported_verdict_not_engine() {
+        let fixture = make_fixture();
+        let mut executor = make_executor(&fixture, Behavior::ExecutorUnsupported);
+        let verdict = run(
+            &fixture.request,
+            &registry(FakeBackend::new(Behavior::ExecutorUnsupported)),
+            &mut executor,
+        );
+        assert_eq!(verdict.stage().known(), Some(Stage::Build));
+        assert_eq!(
+            verdict.error_kind().and_then(|kind| kind.known()),
+            Some(ErrorKind::Unsupported)
+        );
+        assert_eq!(verdict.retry(), RetryHint::None);
+        assert!(
+            verdict.diagnostic().unwrap().contains("setgroups"),
+            "{verdict:?}"
+        );
     }
 
     #[test]

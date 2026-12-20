@@ -13,15 +13,29 @@
 //! survive the step unnoticed: reader failures and truncation are
 //! recorded in the step output, never discarded silently.
 //!
-//! Supplementary groups: the standard library's `groups` setter
-//! is unstable and `unsafe_code` is forbidden in this workspace,
-//! so there is no safe way to clear supplementary groups before
-//! dropping from root to the build user. A root engine therefore
-//! refuses build-user steps naming that limitation instead of
-//! running them with root's supplementary groups retained. Root
-//! steps and same-identity steps keep the caller's groups, which
-//! are the correct groups for that identity.
+//! Identity: the engine owns the drop, never the container
+//! runtime. A step whose identity differs from the engine's
+//! (real and effective uid/gid) runs through this binary
+//! re-executed as a helper (`--buildcrab-exec-as`), which runs
+//! `setgroups([])`, `setgid`, `setuid` through the `nix`
+//! library, verifies `getgroups` is empty and real/effective
+//! uid/gid are the target, then execs the step program. The
+//! standard library's `groups` setter is unstable and
+//! `unsafe_code` is forbidden in this workspace, so the helper
+//! process is the safe sequence point: step environment reaches
+//! it as argv data, applied only after the drop, so no step
+//! environment (loader variables included) is ever live in a
+//! root helper. Any denied step of the sequence — including a
+//! rootless user namespace whose gid_map setup denies
+//! `setgroups` — refuses as
+//! [`buildcrab_core::install::ExecutorErrorKind::Unsupported`] naming the construct;
+//! the step never runs with inherited supplementary groups or
+//! a downgraded identity. A step already at the engine's exact
+//! identity runs directly and keeps that identity's groups,
+//! which are the correct groups for it.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -42,6 +56,11 @@ const READER_GRACE: Duration = Duration::from_millis(500);
 /// Bound on joining output readers after a kill.
 const READER_JOIN_BOUND: Duration = Duration::from_secs(2);
 
+/// Hidden first argv token selecting the identity-drop helper
+/// in this binary. Not a caller surface: the OBS-compat parser
+/// refuses it as an unknown option in every other position.
+pub(crate) const EXEC_AS_TOKEN: &str = "--buildcrab-exec-as";
+
 /// Runs plan steps as processes inside the prepared root.
 #[derive(Debug)]
 pub struct RootExecutor {
@@ -49,6 +68,8 @@ pub struct RootExecutor {
     home: PathBuf,
     build_uid: u32,
     build_gid: u32,
+    /// This binary, re-executed as the identity-drop helper.
+    helper: Option<PathBuf>,
 }
 
 impl RootExecutor {
@@ -60,7 +81,18 @@ impl RootExecutor {
             home,
             build_uid,
             build_gid,
+            helper: std::env::current_exe().ok(),
         }
+    }
+
+    /// Point the identity-drop helper at `helper` instead of
+    /// the current executable. Crate-private: production
+    /// surfaces always re-execute this binary; tests name the
+    /// built binary explicitly.
+    #[cfg(test)]
+    pub(crate) fn with_helper_program(mut self, helper: PathBuf) -> Self {
+        self.helper = Some(helper);
+        self
     }
 }
 
@@ -153,9 +185,9 @@ impl StepExecutor for RootExecutor {
         #[cfg(not(unix))]
         {
             let _ = (uid, gid);
-            return Err(ExecutorError::invocation(format!(
-                "step {:?} runs as {}; identity switching is not supported \
-                 on this platform",
+            return Err(ExecutorError::unsupported(format!(
+                "unsupported: step {:?} runs as {}; identity switching is not \
+                 supported on this platform",
                 step.id,
                 match step.run_as {
                     RunAs::Root => "root",
@@ -163,47 +195,83 @@ impl StepExecutor for RootExecutor {
                 }
             )));
         }
+        // Step environment, applied to the step program only.
+        // On the helper path it travels as argv data and is set
+        // after the identity drop, never in the helper process.
+        let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
+        env.insert(
+            "PATH".into(),
+            std::env::var_os("PATH").unwrap_or_else(|| {
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
+            }),
+        );
+        // HOME is the build user's home; root steps do not
+        // inherit it. A step may still set HOME explicitly.
+        if step.run_as == RunAs::BuildUser {
+            env.insert("HOME".into(), self.home.clone().into_os_string());
+        }
+        for (key, value) in &step.env {
+            env.insert(key.into(), value.into());
+        }
+        // Exact identity (real and effective) runs directly;
+        // anything else goes through the drop helper, which
+        // clears supplementary groups before assuming it.
         #[cfg(unix)]
-        {
-            // Dropping from root to the build user without clearing
-            // supplementary groups would retain group 0; with no
-            // safe setgroups available, refuse naming the limit.
-            if rustix::process::geteuid().as_raw() == 0 && uid != 0 {
-                return Err(ExecutorError::invocation(format!(
-                    "step {:?} runs as the build user; clearing \
-                     supplementary groups before dropping from root is not \
-                     available to this executor, refusing instead of \
-                     retaining root's groups",
+        let same_identity = rustix::process::getuid().as_raw() == uid
+            && rustix::process::geteuid().as_raw() == uid
+            && rustix::process::getgid().as_raw() == gid
+            && rustix::process::getegid().as_raw() == gid;
+        #[cfg(not(unix))]
+        let same_identity = true;
+        let mut denial_file: Option<tempfile::NamedTempFile> = None;
+        let mut command;
+        if same_identity {
+            command = Command::new(step.command.program());
+            command.args(step.command.args()).env_clear().envs(&env);
+        } else {
+            let Some(helper) = &self.helper else {
+                return Err(ExecutorError::unsupported(format!(
+                    "unsupported: step {:?} runs as {uid}:{gid}; the engine \
+                     cannot locate its own binary for the setgroups identity \
+                     drop, refusing instead of inheriting supplementary groups",
                     step.id
                 )));
+            };
+            let denial = tempfile::NamedTempFile::new().map_err(|error| {
+                ExecutorError::other(format!(
+                    "cannot create identity-drop report file for step {:?}: {error}",
+                    step.id
+                ))
+            })?;
+            command = Command::new(helper);
+            command
+                .arg(EXEC_AS_TOKEN)
+                .arg(uid.to_string())
+                .arg(gid.to_string())
+                .arg(denial.path())
+                .arg(env.len().to_string());
+            for (key, value) in &env {
+                let mut entry = key.clone();
+                entry.push("=");
+                entry.push(value);
+                command.arg(entry);
             }
+            command.arg("--").arg(step.command.program());
+            command.args(step.command.args());
+            // No step environment in the helper: it applies the
+            // argv-carried environment after dropping identity.
+            command.env_clear();
+            denial_file = Some(denial);
         }
-        let mut command = Command::new(step.command.program());
         command
-            .args(step.command.args())
             .current_dir(&workdir)
-            .env_clear()
-            .env(
-                "PATH",
-                std::env::var_os("PATH").unwrap_or_else(|| {
-                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
-                }),
-            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // HOME is the build user's home; root steps do not inherit
-        // it. A step may still set HOME explicitly in its env.
-        if step.run_as == RunAs::BuildUser {
-            command.env("HOME", &self.home);
-        }
-        for (key, value) in &step.env {
-            command.env(key, value);
-        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            command.uid(uid).gid(gid).process_group(0);
+            command.process_group(0);
         }
         let mut child = command.spawn().map_err(|error| {
             ExecutorError::spawn(format!(
@@ -273,6 +341,21 @@ impl StepExecutor for RootExecutor {
                 collect_late(&err_reader, "stderr", bound, &mut output);
             }
         }
+        // The drop helper reports a denied identity sequence or
+        // a failed exec through its report file, opened before
+        // the drop so the dropped identity needs no write
+        // permission on it. That is an executor refusal, never
+        // a step outcome with the helper's exit code.
+        if let Some(denial) = &denial_file {
+            let report = std::fs::read_to_string(denial.path()).unwrap_or_default();
+            if let Some((kind, message)) = report.split_once('\t') {
+                let message = message.trim_end().to_owned();
+                return Err(match kind {
+                    "unsupported" => ExecutorError::unsupported(message),
+                    _ => ExecutorError::spawn(message),
+                });
+            }
+        }
         #[cfg(unix)]
         let signal = {
             use std::os::unix::process::ExitStatusExt;
@@ -323,10 +406,159 @@ fn collect_late(
     }
 }
 
+/// Identity-drop helper entry: this binary re-executed by
+/// [`RootExecutor`] as `--buildcrab-exec-as <uid> <gid>
+/// <report-file> <env-count> <KEY=VALUE>... -- <program>
+/// [args...]`. Runs the drop sequence, applies the carried
+/// environment, and execs the program; it never returns on
+/// success. A denied sequence or failed exec is written to the
+/// report file (opened before the drop) as
+/// `<kind>\t<message>` and exits 125, so the executor reports
+/// a refusal instead of a step outcome. Returns `None` when
+/// `args` does not select the helper.
+pub(crate) fn run_exec_helper(args: &[OsString]) -> Option<i32> {
+    if args.first().map(OsString::as_os_str) != Some(std::ffi::OsStr::new(EXEC_AS_TOKEN)) {
+        return None;
+    }
+    #[cfg(not(unix))]
+    {
+        eprintln!("unsupported: identity switching is not supported on this platform");
+        return Some(125);
+    }
+    #[cfg(unix)]
+    {
+        Some(exec_helper(&args[1..]))
+    }
+}
+
+#[cfg(unix)]
+fn exec_helper(args: &[OsString]) -> i32 {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+
+    let parse_id = |arg: Option<&OsString>| {
+        arg.and_then(|arg| arg.to_str())
+            .and_then(|arg| arg.parse::<u32>().ok())
+    };
+    let (Some(uid), Some(gid), Some(report_path), Some(env_count)) = (
+        parse_id(args.first()),
+        parse_id(args.get(1)),
+        args.get(2),
+        parse_id(args.get(3)).map(|count| count as usize),
+    ) else {
+        eprintln!("unsupported: malformed {EXEC_AS_TOKEN} invocation");
+        return 125;
+    };
+    let Some(env_entries) = args.get(4..4 + env_count) else {
+        eprintln!("unsupported: malformed {EXEC_AS_TOKEN} environment");
+        return 125;
+    };
+    let Some(rest) = args.get(4 + env_count..) else {
+        eprintln!("unsupported: malformed {EXEC_AS_TOKEN} program");
+        return 125;
+    };
+    let (Some(separator), Some(program)) = (rest.first(), rest.get(1)) else {
+        eprintln!("unsupported: malformed {EXEC_AS_TOKEN} program");
+        return 125;
+    };
+    if separator != "--" || program.is_empty() {
+        eprintln!("unsupported: malformed {EXEC_AS_TOKEN} program");
+        return 125;
+    }
+    // Open the report before dropping: the descriptor stays
+    // writable after the drop and closes on exec
+    // (`O_CLOEXEC`), so the step program cannot forge a report.
+    let mut report = match std::fs::OpenOptions::new().append(true).open(report_path) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("cannot open identity-drop report file: {error}");
+            return 125;
+        }
+    };
+    if let Err(message) = drop_identity(uid, gid) {
+        let _ = writeln!(report, "unsupported\t{message}");
+        return 125;
+    }
+    let mut command = Command::new(program);
+    command.args(&rest[2..]).env_clear();
+    for entry in env_entries {
+        let bytes = entry.as_os_str().as_bytes();
+        let Some(split) = bytes.iter().position(|byte| *byte == b'=') else {
+            let _ = writeln!(
+                report,
+                "unsupported\tunsupported: malformed step environment entry"
+            );
+            return 125;
+        };
+        command.env(
+            std::ffi::OsStr::from_bytes(&bytes[..split]),
+            std::ffi::OsStr::from_bytes(&bytes[split + 1..]),
+        );
+    }
+    let error = command.exec();
+    let _ = writeln!(report, "spawn\tcannot run {program:?}: {error}");
+    125
+}
+
+/// The engine-owned identity drop: `setgroups([])`, then
+/// `setgid`, then `setuid`, then verify supplementary groups
+/// are empty and real/effective uid/gid are the target. Every
+/// denial names its construct; nothing is inherited silently.
+#[cfg(unix)]
+fn drop_identity(uid: u32, gid: u32) -> Result<(), String> {
+    use nix::unistd::{Gid, Uid};
+    nix::unistd::setgroups(&[]).map_err(|error| {
+        format!(
+            "unsupported: setgroups([]) denied before dropping to {uid}:{gid}: \
+             {error}; refusing instead of inheriting supplementary groups \
+             (a rootless user namespace gid_map setup or a missing \
+             CAP_SETGID denies this)"
+        )
+    })?;
+    nix::unistd::setgid(Gid::from_raw(gid)).map_err(|error| {
+        format!(
+            "unsupported: setgid({gid}) denied dropping to {uid}:{gid}: {error}; \
+             refusing instead of running with the engine group"
+        )
+    })?;
+    nix::unistd::setuid(Uid::from_raw(uid)).map_err(|error| {
+        format!(
+            "unsupported: setuid({uid}) denied dropping to {uid}:{gid}: {error}; \
+             refusing instead of running with the engine user"
+        )
+    })?;
+    let groups = nix::unistd::getgroups().map_err(|error| {
+        format!(
+            "unsupported: getgroups() verification failed after dropping to \
+             {uid}:{gid}: {error}; refusing unverified identity"
+        )
+    })?;
+    let actual = (
+        nix::unistd::getuid().as_raw(),
+        nix::unistd::geteuid().as_raw(),
+        nix::unistd::getgid().as_raw(),
+        nix::unistd::getegid().as_raw(),
+    );
+    if !groups.is_empty() || actual != (uid, uid, gid, gid) {
+        return Err(format!(
+            "unsupported: identity verification after setgroups/setgid/setuid \
+             to {uid}:{gid} found uid/euid/gid/egid {actual:?} and \
+             supplementary groups {:?}; refusing",
+            groups
+                .iter()
+                .map(|group| group.as_raw())
+                .collect::<Vec<_>>()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use buildcrab_core::backend::BuildCommand;
+    use buildcrab_core::install::ExecutorErrorKind;
 
     fn current_id(flag: &str) -> u32 {
         let output = std::process::Command::new("id").arg(flag).output().unwrap();
@@ -490,29 +722,63 @@ mod tests {
     }
 
     #[test]
-    fn identity_downgrade_is_refused() {
+    fn identity_change_refusal_is_unsupported_and_step_env_stays_argv() {
+        // The executor side of the identity drop: a differing
+        // identity runs through the helper with step env as
+        // argv data (never live in the helper process), and a
+        // helper refusal report maps to Unsupported naming the
+        // construct. The real binary's drop itself is proven
+        // in tests/executor_helper.rs, where Cargo builds the
+        // matching binary for the test.
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("fake-helper.sh");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > helper-argv.txt\n\
+             env > helper-env.txt\n\
+             printf 'unsupported\\tunsupported: setgroups([]) denied probe\\n' > \"$4\"\n\
+             exit 125\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // An identity differing from the test process, so the
+        // helper path is taken on every runner.
+        let (uid, gid) = (current_id("-u") + 1, current_id("-g") + 1);
         let mut executor = RootExecutor::new(
             dir.path().to_owned(),
             dir.path().join("home/abuild"),
-            DEFAULT_BUILD_UID,
-            DEFAULT_BUILD_GID,
-        );
-        let build_step = Step::build("probe", BuildCommand::new("true", Vec::new()).unwrap());
+            uid,
+            gid,
+        )
+        .with_helper_program(helper);
+        let build_step =
+            step("sh", &["-c", "echo step-ran"]).with_env(std::collections::BTreeMap::from([(
+                "LD_PRELOAD".to_owned(),
+                "/nonexistent/buildcrab-probe.so".to_owned(),
+            )]));
         let error = executor.run_step(&build_step, None).unwrap_err();
-        if current_id("-u") == 0 {
-            // As root the refusal names the supplementary-groups
-            // limitation; the step never runs with group 0 retained.
-            assert!(
-                error.message.contains("supplementary groups"),
-                "{}",
-                error.message
-            );
-        } else {
-            assert_eq!(
-                error.kind,
-                buildcrab_core::install::ExecutorErrorKind::Spawn
-            );
-        }
+        assert_eq!(error.kind, ExecutorErrorKind::Unsupported, "{error}");
+        assert!(error.message.contains("setgroups"), "{}", error.message);
+        let argv = std::fs::read_to_string(dir.path().join("helper-argv.txt")).unwrap();
+        let lines: Vec<&str> = argv.lines().collect();
+        assert_eq!(lines[0], EXEC_AS_TOKEN);
+        assert_eq!(lines[1], uid.to_string());
+        assert_eq!(lines[2], gid.to_string());
+        // lines[3] is the report file, lines[4] the env count.
+        let env_count: usize = lines[4].parse().unwrap();
+        let env_entries = &lines[5..5 + env_count];
+        assert!(
+            env_entries.contains(&"LD_PRELOAD=/nonexistent/buildcrab-probe.so"),
+            "{argv}"
+        );
+        assert_eq!(&lines[5 + env_count..], ["--", "sh", "-c", "echo step-ran"]);
+        let helper_env = std::fs::read_to_string(dir.path().join("helper-env.txt")).unwrap();
+        assert!(
+            !helper_env.contains("LD_PRELOAD"),
+            "step env was live in the helper: {helper_env}"
+        );
     }
 }

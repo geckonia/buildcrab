@@ -26,7 +26,7 @@ before anything runs: an unknown, partial or duplicated name
 fails closed, so a renamed test cannot silently drop a
 backend from the smoke gate.
 
-Requirements: podman on `PATH`; network access the first time each
+Requirements: podman, `sudo`, and `unshare` on `PATH`; network access the first time each
 backend image is prepared. Builds themselves run with
 `--network=none`, as the `abuild` user (uid/gid 1000) in the prepared
 root, which is bind-mounted at `/buildroot`. Sources are staged at
@@ -146,14 +146,20 @@ engine turns the pin red and the workaround comes out.
   and the build user for every command, so neither the root
   rule nor root install steps followed by build-user build steps
   are corpus-proven.
-- **Executor deployment (blocker, undecided).** The binary runs
-  steps in-root (`RootExecutor`); the per-step container executor
-  is library-only. A root engine cannot drop to the build user
-  without clearing supplementary groups, and no safe `setgroups`
-  is available to it, so it refuses build-user steps instead of
-  retaining root's groups. Which executor shape a claimed
-  deb/Arch build runs under is not decided; no corpus case
-  proves a full install-then-build plan under either shape.
+- **Executor deployment.** The binary runs steps in-root
+  (`RootExecutor`); the per-step container executor is
+  library-only. The engine owns the identity drop: a step at a
+  different identity re-executes the binary as a helper running
+  `setgroups([])`, `setgid`, `setuid`, verifying empty
+  supplementary groups and the target uid/gid before exec; a
+  denied sequence (rootless user namespace gid_map deny
+  included) refuses Unsupported naming the construct, never
+  inheriting groups. `engine_setgroups_drop_and_denial` proves
+  both paths in the smoke tier. The container shape instead
+  carries the runtime's numeric-user supplementary default
+  (primary gid alone, no `--group-add` ever emitted). No
+  corpus case yet proves a full install-then-build plan under
+  either executor shape.
 
 ## Seams
 

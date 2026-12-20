@@ -212,7 +212,8 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names.len(), 2, "{names:?}");
+        // The symlink half above is unix-only.
+        assert_eq!(names.len(), if cfg!(unix) { 2 } else { 1 }, "{names:?}");
     }
 
     #[test]

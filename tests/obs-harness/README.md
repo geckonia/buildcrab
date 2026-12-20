@@ -162,7 +162,8 @@ redacted whole-record, so multiline values cannot leak),
 `.build.meta`, recipe), `root-listing`, `exit-code`,
 `duration-s`. Snapshots land in
 `tests/obs-harness/dualrun/<arm>/<package>/` (gitignored):
-`result.json`, `binaries.txt`, `log.txt`, downloaded binaries
+`result.json`, `binaries.txt`, `binaries.tsv` (size and mtime
+per listed binary), `log.txt`, downloaded binaries
 under `files/`, and per-binary `<fmt>/<name>.meta` /
 `.payload` evidence (`rpm`, `deb`, `arch`, or `flatpak` by
 filename suffix; `snapshot-extract.py` writes the non-rpm
@@ -262,7 +263,10 @@ backend model; orig/debian/component tarballs and
 corpus -- the checked-in pair is regenerated deterministically
 from `corpus/deb/<package>/src/` by `corpus/deb/make-dsc.py`,
 and `--check` in CI catches a stale pair); arch `PKGBUILD`
-plus `.SRCINFO` and sources; flatpak `flatpak.yaml` plus its
+plus `.SRCINFO` and sources (the pair is drift-checked by
+`corpus/arch/check-srcinfo.py` in CI, since the scheduler
+reads deps/arch from `.SRCINFO` and the build reads the
+`PKGBUILD`); flatpak `flatpak.yaml` plus its
 file sources. Arch and flatpak recipes share one name across
 packages, so capture correlation also checks the recorded
 recipe content names the package.
@@ -272,11 +276,15 @@ and recorded exit code (0 and 2 are the same success); the
 binary list exactly, including SRPM, debuginfo, `_buildenv`,
 `_statistics`, and any `OTHER` entries; package metadata
 minus build-specific lines (rpm buildhost/buildtime, deb
-`Installed-Size`, arch `builddate`/`packager`; identity,
-dependencies, scriptlets, changelog, maintainer-script and
+`Installed-Size`, arch `builddate`/`packager`; identity --
+which must match the binary filename -- dependencies,
+scriptlets, changelog, maintainer-script and
 `.INSTALL` digests, flatpak ref and app metadata); payload
-paths, sizes, modes, and per-file digests (mtimes and
-uids/gids dropped); other artifact content by digest
+paths, entry types, sizes, modes, per-file digests, link
+targets, and device numbers (mtimes and uids/gids dropped;
+container members the evidence cannot encode refuse
+extraction instead of dropping silently); other artifact
+content by digest
 (`_buildenv` by presence, `_statistics` by XML shape with the
 total time required; binaries predating the arm's rebuild
 request are stale evidence and diff, except on an unchanged
@@ -287,6 +295,8 @@ in both arms, and the unresolvable package must not dispatch
 in either. The stock arm also asserts the corpus baseline
 shape (SRPM/`_buildenv`/`_statistics` on success, debuginfo and
 devel for `buildcrab-c`, the deliberate failure in the failing
-log), so a broken baseline fails as a baseline, not as an
-engine difference. A malformed or incomplete snapshot diffs;
+log, and per backend the format artifact itself -- SRPM,
+`.deb`, `.pkg.tar.*`, or `.flatpak`, plus the split
+subpackage for deb/arch `buildcrab-extra`), so a broken
+baseline fails as a baseline, not as an engine difference. A malformed or incomplete snapshot diffs;
 missing evidence never passes.

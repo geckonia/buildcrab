@@ -31,8 +31,9 @@
 # invocation's argv and exit code verbatim, because the OBS API
 # exposes neither. After each package reaches a terminal result
 # the driver snapshots the OBS-visible evidence (result, job
-# code, recorded exit, binary list, downloaded binaries, rpm
-# metadata minus buildhost/buildtime, payload dump, log) under
+# code, recorded exit, binary list with sizes/mtimes,
+# downloaded binaries, per-format metadata and payload
+# evidence, log) under
 # dualrun/<arm>/<package>/, and dualrun-compare.py asserts the
 # two arms agree. The stock arm additionally asserts the corpus
 # baseline shape, so a broken baseline fails as a baseline, not
@@ -47,7 +48,7 @@
 # and the corpus continues; only failures before any package
 # evidence exists (engine binary, tooling) abort the run.
 #
-# No format is claimed, so the engine refuses rpm builds at
+# No format is claimed, so the engine refuses builds at
 # init. The comparison assertions are the claim gate; they are
 # not weakened to pass on an unclaimed format.
 #

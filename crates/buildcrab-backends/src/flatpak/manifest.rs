@@ -118,10 +118,13 @@ impl Source {
 /// Parse manifest `content` in `format`.
 ///
 /// The `#!BuildVersion: <version>` comment is an OBS extension, not
-/// flatpak manifest syntax; it is read and removed before parsing,
-/// in JSON manifests as well as YAML ones.
+/// flatpak manifest syntax. In YAML it is a comment and is read and
+/// removed before parsing. In JSON it is unsupported:
+/// flatpak-builder parses a JSON manifest as JSON and rejects the
+/// line, so accepting it here would declare a bundle the builder
+/// cannot build.
 pub fn parse_manifest(format: ManifestFormat, content: &str) -> Result<Manifest, BackendError> {
-    let (build_version, body) = extract_build_version(content)?;
+    let (build_version, body) = extract_build_version(format, content)?;
     // Parser error text is never carried: serde errors embed
     // the offending value verbatim (an invalid type names the
     // string it saw), and a manifest value can carry
@@ -156,7 +159,10 @@ fn manifest_parse_error(format: &str, location: Option<(usize, usize)>) -> Backe
 /// after manifest content starts is content, not a declaration;
 /// root anchor/tag property lines are not scanned, so a version
 /// comment after one is not recognised.
-fn extract_build_version(content: &str) -> Result<(String, String), BackendError> {
+fn extract_build_version(
+    format: ManifestFormat,
+    content: &str,
+) -> Result<(String, String), BackendError> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut version: Option<String> = None;
     let mut body = String::with_capacity(content.len());
@@ -173,6 +179,13 @@ fn extract_build_version(content: &str) -> Result<(String, String), BackendError
                 || trimmed.starts_with("---\t"))
         {
             leading = false;
+        }
+        if leading && format == ManifestFormat::Json && trimmed.starts_with("#!BuildVersion:") {
+            return Err(BackendError::Unsupported(
+                "flatpak manifest: #!BuildVersion comment in a JSON manifest \
+                 is not supported; flatpak-builder rejects it"
+                    .into(),
+            ));
         }
         if leading && let Some(rest) = line.strip_prefix("#!BuildVersion:") {
             let value = rest.trim();
@@ -705,22 +718,46 @@ modules:
     }
 
     #[test]
-    fn parses_json_manifest_with_build_version_comment() {
+    fn json_build_version_comment_is_unsupported() {
+        // flatpak-builder parses JSON manifests as JSON, where a
+        // `#!BuildVersion:` line is a parse error; accepting it
+        // here would declare a bundle the builder cannot build.
+        let body = "{\"app-id\": \"org.gnome.Chess\", \
+                    \"runtime\": \"org.gnome.Platform\", \
+                    \"runtime-version\": \"3.36\", \
+                    \"sdk\": \"org.gnome.Sdk\"}";
+        for prefix in [
+            "#!BuildVersion: 3.36.2\n",
+            "\n#!BuildVersion: 3.36.2\n",
+            "\u{feff}#!BuildVersion: 3.36.2\r\n",
+            "#!BuildVersion: not-a-version\n",
+            "  #!BuildVersion: 3.36.2\n",
+            "# comment\n#!BuildVersion: 3.36.2\n",
+            "#!BuildVersion: 1.0\n#!BuildVersion: 2.0\n",
+        ] {
+            let err = parse_manifest(ManifestFormat::Json, &format!("{prefix}{body}")).unwrap_err();
+            assert!(
+                matches!(err, BackendError::Unsupported(_)),
+                "{prefix:?}: {err}"
+            );
+            assert!(err.to_string().contains("BuildVersion"), "{err}");
+        }
+        // Without the comment the same JSON manifest parses, with
+        // the default build version; the text inside a string
+        // value is content, not a declaration.
+        let manifest = parse_manifest(ManifestFormat::Json, body).unwrap();
+        assert_eq!(manifest.app_id, "org.gnome.Chess");
+        assert_eq!(manifest.build_version, "0");
         let manifest = parse_manifest(
             ManifestFormat::Json,
-            "#!BuildVersion: 3.36.2\n{\n\
-             \"app-id\": \"org.gnome.Chess\",\n\
-             \"runtime\": \"org.gnome.Platform\",\n\
-             \"runtime-version\": \"3.36\",\n\
-             \"sdk\": \"org.gnome.Sdk\",\n\
-             \"modules\": [{\"name\": \"gnome-chess\", \"sources\": [\
-             {\"type\": \"archive\", \"url\": \"https://example.org/chess.tar.xz\"},\
-             {\"type\": \"patch\", \"path\": \"fix.patch\"}]}]\n}",
+            "{\"app-id\": \"org.gnome.Chess\", \
+              \"runtime\": \"org.gnome.Platform\", \
+              \"runtime-version\": \"3.36\", \
+              \"sdk\": \"org.gnome.Sdk\", \
+              \"command\": \"#!BuildVersion: 9.9\"}",
         )
         .unwrap();
-        assert_eq!(manifest.app_id, "org.gnome.Chess");
-        assert_eq!(manifest.build_version, "3.36.2");
-        assert_eq!(manifest.modules[0].sources.len(), 2);
+        assert_eq!(manifest.build_version, "0");
     }
 
     #[test]

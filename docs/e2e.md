@@ -115,14 +115,16 @@ engine turns the pin red and the workaround comes out.
   SELinux-enforcing host bwrap cannot mount proc and only a
   privileged container works, which the runner has no mode for, so
   the flatpak cases fail locally on such a host at the bwrap step.
-  The bundle step is also a second command the backend trait does
-  not carry, so the harness invokes `bundle_command` itself, and
-  `flatpak build-bundle` does not create the declared `OTHER/`
-  directory, so the harness stages it.
-- **flatpak JSON BuildVersion.** The backend accepts a
-  `#!BuildVersion:` line in a JSON manifest; `flatpak-builder`
-  rejects it as a parse error. The corpus manifest is YAML, where
-  the line is a comment.
+  The plan carries both steps (`flatpak-builder`, then
+  `flatpak build-bundle`) and the harness runs the plan build
+  steps. `flatpak build-bundle` does not create the bundle
+  directory, so the plan declares the layout other directory
+  (`OTHER/` in the corpus layout) in its directories and the
+  harness creates the plan directories before running the steps.
+- **flatpak JSON BuildVersion.** A `#!BuildVersion:` line in a
+  JSON manifest is `Unsupported`: `flatpak-builder` rejects it
+  as a parse error. The corpus manifest is YAML, where the line
+  is a comment the backend reads.
 - **Dependency installation.** Backends declare dependencies
   (deb `build-essential`/`debhelper-compat`, arch `base-devel`,
   flatpak runtime/SDK), but no engine step installs them into the

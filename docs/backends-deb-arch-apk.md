@@ -14,9 +14,22 @@ artifact return. No shell recipe is parsed or evaluated.
 
 | | Declaration | Build in prepared root | Artifacts |
 |---|---|---|---|
-| deb | `debian/control` via `deb822-lossless` crate (Apache-2.0) | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes` | `*.deb` required, `*.changes`/`*.dsc` optional beside the source root |
+| deb | `debian/control` or `.dsc` via `deb822-lossless` crate (Apache-2.0) | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes`; `.dsc` first extracts with `dpkg-source --extract` | `*.deb` required, `*.changes`/`*.dsc` optional beside the source root |
 | arch | `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) | `makepkg --noconfirm --log --holdver` | `*.pkg.tar.zst` beside the staged recipe |
 | apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | `abuild-keygen -a -n`, then `abuild -r` (sources recipe, installs makedepends, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
+
+The deb `.dsc` form is the narrow native core: `Format:
+3.0 (native)`, one tarball beside the `.dsc` named as
+dpkg-source names it (`<source>_<version>.tar.*`, epoch
+dropped), outputs from `Package-List`, dependencies from the
+same build-dependency fields as `debian/control`. The tarball
+is opaque to declaration; `dpkg-source --extract` verifies its
+checksums and unpacks it into a fresh directory under the
+layout build directory, and `dpkg-buildpackage` builds there.
+Quilt and other multi-file formats, PGP-signed `.dsc` files, a
+`.dsc` without `Package-List`, and sibling `debian.tar.*` /
+`debian.obscpio` overlays are `Unsupported` naming the
+construct, never approximated.
 
 Apk uses declaration-less mode: the engine prepares the root,
 skips dependency installation, and `abuild -r` installs
@@ -90,7 +103,8 @@ architecture must be a concrete arch/distro token, not
 `any`/`all`/`noarch`. Step cwd: a step with no workdir runs at
 the root in every executor, and install argv is root-relative
 (deb `./deps/...`, Arch `deps/...`, rpm `--root .`); build cwd
-is the source root for deb (`.changes` lands in its parent) and
+is the source root for deb (the extracted tree for the
+`.dsc` form; `.changes` lands in its parent) and
 the recipe directory for Arch/apk. Step argv and environment
 paths inside the root are root-relative (`StepText`): the
 executor resolves them against the root as the step sees it —
@@ -107,13 +121,16 @@ in a mount point would name a different tree), so the executor
 refuses an expansion-unsafe mount point, or an
 expansion-unsafe or non-absolute prepared root directory,
 before the step runs.
-deb and Arch steps carry no root-relative path (relative
-argv, typed workdir) and run under any otherwise-valid mount
-point, expansion-unsafe ones included; flatpak steps do the
-same only with no resolved runtime/SDK dependency, since a
-resolved pair puts the flatpak installation directories on
-the install and builder steps and an expansion-unsafe mount
-point then refuses before those steps run.
+Arch and `debian/control` deb steps carry no root-relative
+path (relative argv, typed workdir) and run under any
+otherwise-valid mount point, expansion-unsafe ones included;
+the `.dsc` extraction step carries root-relative paths and
+refuses an expansion-unsafe mount point like apk and rpm.
+Flatpak steps run under any otherwise-valid mount point only
+with no resolved runtime/SDK dependency, since a resolved
+pair puts the flatpak installation directories on the install
+and builder steps and an expansion-unsafe mount point then
+refuses before those steps run.
 The prepared root is
 a target-architecture root; cross-building is unsupported.
 Install steps run as root; builds run as a non-root builder

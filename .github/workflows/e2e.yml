@@ -43,6 +43,7 @@ jobs:
           scripts/e2e-live.sh
           rpm_hello_builds
           deb_hello_builds
+          deb_dsc_hello_builds
           arch_hello_builds
           apk_hello_builds
           flatpak_hello_builds

@@ -971,9 +971,14 @@ case "$BACKEND" in
         command -v rpm >/dev/null \
             || fail "rpm not found; snapshot metadata queries need it"
         ;;
-    arch)
+    deb|arch)
+        # Deb evidence shells to zstd for .tar.zst control/data
+        # members (the Debian default compression) exactly as
+        # arch does for .pkg.tar.zst: a missing tool is a
+        # tooling abort before package evidence, never a
+        # comparator diff after both arms ran.
         command -v zstd >/dev/null \
-            || fail "zstd not found; .pkg.tar.zst evidence extraction needs it"
+            || fail "zstd not found; zstd-compressed $BACKEND evidence extraction needs it"
         ;;
     flatpak)
         command -v flatpak >/dev/null \

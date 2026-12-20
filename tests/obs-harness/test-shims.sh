@@ -898,6 +898,81 @@ if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
 fi
 grep -q "parked" "$tmp/apk-provision.out" \
     || fail_test "provision-fixture apk refusal does not name the park"
+# Stand-up refuses apk, a bogus backend, and a bogus tier
+# before provisioning anything: no state directory is even
+# created, and the refusal names the park.
+for spec in "apk parked" "bogus FIXTURE_BACKEND" "rpm FIXTURE_TIER"; do
+    read -r backend want <<<"$spec"
+    set -- "$backend" "$want"
+    rm -rf "$tmp/standup-state"
+    if GEECTL_DIR=/nonexistent HARNESS_STATE="$tmp/standup-state" \
+        FIXTURE_BACKEND="$1" \
+        FIXTURE_TIER="$([ "$1" = rpm ] && echo bogus || echo smoke)" \
+        bash "$HARNESS_DIR/stand-up.sh" >"$tmp/standup.out" 2>&1; then
+        fail_test "stand-up accepted FIXTURE_BACKEND=$1 tier case $2"
+    fi
+    grep -q "$2" "$tmp/standup.out" \
+        || fail_test "stand-up refusal for $1 does not name '$2': $(cat "$tmp/standup.out")"
+    [ ! -e "$tmp/standup-state" ] \
+        || fail_test "stand-up provisioned state before refusing $1"
+done
+# Driver tool preflight: a deb run without zstd aborts as
+# tooling before package evidence, like arch. PATH carries
+# every system tool except zstd.
+if command -v zstd >/dev/null; then
+    mkdir -p "$tmp/no-zstd-bin"
+    for tool in /usr/bin/* /bin/*; do
+        [ "$(basename "$tool")" = zstd ] && continue
+        ln -sf "$tool" "$tmp/no-zstd-bin/$(basename "$tool")" 2>/dev/null || true
+    done
+    rm -f "$tmp/no-zstd-bin/zstd"
+    if PATH="$tmp/no-zstd-bin" bash "$HARNESS_DIR/run-harness.sh" \
+        smoke deb >"$tmp/deb-zstd.out" 2>&1; then
+        fail_test "run-harness deb accepted a PATH without zstd"
+    fi
+    grep -q "zstd not found" "$tmp/deb-zstd.out" \
+        || fail_test "run-harness deb zstd preflight missing: $(cat "$tmp/deb-zstd.out")"
+fi
+# Provisioner preflight fails closed before creating
+# anything: empty config, XML-unsafe DOD_URL, unvalidated
+# timeout, and a corpus file missing from the tree.
+: > "$tmp/empty.conf"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb FIXTURE_CONF="$tmp/empty.conf" \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/prov.out" 2>&1; then
+    fail_test "provision-fixture accepted an empty fixture config"
+fi
+grep -q "not found or empty" "$tmp/prov.out" \
+    || fail_test "provision-fixture empty-config refusal unnamed"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb DOD_URL='https://example.invalid/debian?a=1&b=2' \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/prov.out" 2>&1; then
+    fail_test "provision-fixture accepted an ampersand DOD_URL"
+fi
+grep -q "DOD_URL must not contain" "$tmp/prov.out" \
+    || fail_test "provision-fixture DOD_URL refusal unnamed"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb FIXTURE_POLL_TIMEOUT_SECONDS=bogus \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/prov.out" 2>&1; then
+    fail_test "provision-fixture accepted a bogus poll timeout"
+fi
+grep -q "FIXTURE_POLL_TIMEOUT_SECONDS must be a positive integer" \
+    "$tmp/prov.out" \
+    || fail_test "provision-fixture timeout refusal unnamed"
+mkdir -p "$tmp/prov-tree/corpus"
+cp "$HARNESS_DIR/provision-fixture.sh" "$HARNESS_DIR/corpus.sh" \
+    "$tmp/prov-tree/"
+cp "$HARNESS_DIR/corpus/deb.conf" "$tmp/prov-tree/corpus/"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb \
+    bash "$tmp/prov-tree/provision-fixture.sh" >"$tmp/prov.out" 2>&1; then
+    fail_test "provision-fixture accepted a missing corpus file"
+fi
+grep -q "corpus file missing" "$tmp/prov.out" \
+    || fail_test "provision-fixture missing-corpus refusal unnamed"
+if grep -q "Creating fixture project" "$tmp/prov.out"; then
+    fail_test "provision-fixture created the project before corpus check"
+fi
 # The evidence extractor fails closed on fabricated
 # binaries: container-member validation, payload type
 # encoding, and the named-error/no-partial-pair contract.

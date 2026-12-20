@@ -98,8 +98,8 @@ case "$FIXTURE_BACKEND" in
         FIXTURE_CONF="${FIXTURE_CONF:-$SCRIPT_DIR/corpus/$FIXTURE_BACKEND.conf}"
         ;;
 esac
-if [ ! -f "$FIXTURE_CONF" ]; then
-    echo "fixture config for backend $FIXTURE_BACKEND not found: $FIXTURE_CONF" >&2
+if [ ! -s "$FIXTURE_CONF" ]; then
+    echo "fixture config for backend $FIXTURE_BACKEND not found or empty: $FIXTURE_CONF" >&2
     exit 1
 fi
 case "$DOD_URL" in
@@ -109,9 +109,13 @@ case "$DOD_URL" in
         exit 1
         ;;
 esac
+# The URL is interpolated into the project XML attribute:
+# quotes, angle brackets, ampersands, spaces, and control
+# characters (a newline above all) would break or forge
+# the document.
 case "$DOD_URL" in
-    *['"<> ']*)
-        echo "DOD_URL must not contain quotes, angle brackets, or spaces: got '$DOD_URL'" >&2
+    *['"<> &']*|*$'\n'*|*$'\r'*|*$'\t'*)
+        echo "DOD_URL must not contain quotes, angle brackets, ampersands, spaces, or control characters: got '$DOD_URL'" >&2
         exit 1
         ;;
 esac
@@ -130,6 +134,35 @@ case "$ARCH" in
 esac
 POLL_TIMEOUT_SECONDS="${FIXTURE_POLL_TIMEOUT_SECONDS:-900}"
 DOD_RECHECK_TIMEOUT_SECONDS="${FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS:-1200}"
+for timeout_name in FIXTURE_POLL_TIMEOUT_SECONDS \
+    FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS; do
+    case "${!timeout_name:-}" in
+        ''|*[!0-9]*|0)
+            if [ -n "${!timeout_name:-}" ]; then
+                echo "$timeout_name must be a positive integer: got '${!timeout_name}'" >&2
+                exit 1
+            fi
+            ;;
+    esac
+done
+# Every corpus file the upload loop would send must exist
+# before the project is created: a missing file detected
+# mid-upload leaves a partial fixture behind.
+for pkg in "${PACKAGES[@]}"; do
+    FILES=()
+    package_files "$FIXTURE_BACKEND" "$pkg"
+    for file in "${FILES[@]}"; do
+        if [ "$FIXTURE_BACKEND" = rpm ]; then
+            path="$SCRIPT_DIR/$file"
+        else
+            path="$SCRIPT_DIR/corpus/$FIXTURE_BACKEND/$pkg/$file"
+        fi
+        if [ ! -f "$path" ]; then
+            echo "corpus file missing for $FIXTURE_BACKEND/$pkg: $path" >&2
+            exit 1
+        fi
+    done
+done
 
 # OBS development bootstrap admin (published dev default, ephemeral
 # loopback instance only; never a real credential).
@@ -144,7 +177,7 @@ curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml'
     --data-binary @- "$BASE_URL/source/$PROJECT/_meta" <<XML
 <project name="$PROJECT">
   <title>buildcrab stage 2 harness fixture</title>
-  <description>Download-on-demand Tumbleweed repository so the scheduler can resolve the base-system dep set and dispatch to the harness worker.</description>
+  <description>Download-on-demand repository for the $FIXTURE_BACKEND backend so the scheduler can resolve the base-system dep set and dispatch to the harness worker.</description>
   <!-- Signing/publishing are not part of the harness comparison;
        the dev signd key fails digest checks and would leave the
        package stuck in signing. Build results and binaries stay

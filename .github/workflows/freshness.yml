@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# Scheduled and manual runs queue instead of overlapping.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   freshness:
     runs-on: ubuntu-latest

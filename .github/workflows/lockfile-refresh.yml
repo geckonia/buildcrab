@@ -11,9 +11,10 @@ on:
 permissions:
   contents: read
 
+# Scheduled and manual runs queue instead of overlapping.
 concurrency:
-  group: ${{ github.workflow }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   refresh:

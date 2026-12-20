@@ -75,6 +75,103 @@ grep -qx 'PLAIN_MULTILINE=visible-first\\nvisible-second' "$capture/env"
 [ "$(cat "$capture/inputs/.build.config")" = "config" ]
 [ "$(cat "$capture/inputs/recipe.spec")" = "recipe" ]
 
+# Capture recording failure fails closed on a build the stock
+# engine accepted, preserves a stock failure verbatim, and
+# never blocks lifecycle cleanup. CAPTURE_DIR under a regular
+# file makes every recording step fail.
+cat > "$tmp/stock0" <<'EOF'
+#!/usr/bin/env bash
+printf 'stock0:%s\n' "$*"
+exit 0
+EOF
+chmod +x "$tmp/stock0"
+touch "$tmp/not-a-dir"
+set +e
+CAPTURE_DIR="$tmp/not-a-dir/captures" STOCK_ENGINE="$tmp/stock0" \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" "$tmp/recipe.spec" > "$tmp/out0" 2>/dev/null
+code=$?
+set -e
+[ "$code" -eq 1 ] \
+    || fail_test "capture-shim recording failure exited $code, want 1"
+grep -q "stock0:--root $tmp/root $tmp/recipe.spec" "$tmp/out0" \
+    || fail_test "capture-shim did not delegate on recording failure"
+set +e
+CAPTURE_DIR="$tmp/not-a-dir/captures" STOCK_ENGINE="$tmp/stock" \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" "$tmp/recipe.spec" > /dev/null 2>&1
+code=$?
+set -e
+[ "$code" -eq 7 ] \
+    || fail_test "capture-shim recording failure masked stock exit 7 with $code"
+set +e
+CAPTURE_DIR="$tmp/not-a-dir/captures" STOCK_ENGINE="$tmp/stock0" \
+    bash "$HARNESS_DIR/capture-shim.sh" --kill > /dev/null 2>&1
+code=$?
+set -e
+[ "$code" -eq 0 ] \
+    || fail_test "capture-shim lifecycle recording failure exited $code, want 0"
+# Unchanged (2) is an accepted build: recording failure still
+# fails closed rather than passing on partial evidence.
+sed 's/exit 0/exit 2/' "$tmp/stock0" > "$tmp/stock2"
+chmod +x "$tmp/stock2"
+set +e
+CAPTURE_DIR="$tmp/not-a-dir/captures" STOCK_ENGINE="$tmp/stock2" \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" "$tmp/recipe.spec" > /dev/null 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] \
+    || fail_test "capture-shim unchanged+recording failure exited $code, want 1"
+# Missing recipe or build root at entry is incomplete evidence.
+set +e
+CAPTURE_DIR="$tmp/captures2" STOCK_ENGINE="$tmp/stock0" \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" "$tmp/no-such.spec" > /dev/null 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] \
+    || fail_test "capture-shim missing recipe exited $code, want 1"
+set +e
+CAPTURE_DIR="$tmp/captures3" STOCK_ENGINE="$tmp/stock0" \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/no-such-root" "$tmp/recipe.spec" > /dev/null 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] \
+    || fail_test "capture-shim missing build root exited $code, want 1"
+# A failing env producer is recording failure, not an empty env.
+mkdir -p "$tmp/fakebin"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$tmp/fakebin/env"
+chmod +x "$tmp/fakebin/env"
+set +e
+PATH="$tmp/fakebin:$PATH" CAPTURE_DIR="$tmp/captures4" \
+    STOCK_ENGINE="$tmp/stock0" \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" "$tmp/recipe.spec" > /dev/null 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] \
+    || fail_test "capture-shim env producer failure exited $code, want 1"
+rm "$tmp/fakebin/env"
+# Same for each step around it: the redaction pipeline status,
+# the raw-env temp creation, and its removal.
+for tool in sort mktemp rm; do
+    printf '#!/usr/bin/env bash\nexit 3\n' > "$tmp/fakebin/$tool"
+    chmod +x "$tmp/fakebin/$tool"
+    set +e
+    PATH="$tmp/fakebin:$PATH" TMPDIR="$tmp" \
+        CAPTURE_DIR="$tmp/captures-$tool" \
+        STOCK_ENGINE="$tmp/stock0" \
+        bash "$HARNESS_DIR/capture-shim.sh" \
+            --root "$tmp/root" "$tmp/recipe.spec" > /dev/null 2>&1
+    code=$?
+    set -e
+    [ "$code" -eq 1 ] \
+        || fail_test "capture-shim $tool failure exited $code, want 1"
+    rm "$tmp/fakebin/$tool"
+done
+
 # mknod fallback: no container device -> plain file, exit 0, in
 # every argument form create_devs or a caller may use.
 mkdir -p "$tmp/dev"
@@ -93,13 +190,110 @@ bash "$HARNESS_DIR/mknod-bind-shim.sh" -m640 -- "$tmp/dev/loop96" b 7 96 2>/dev/
 bash "$HARNESS_DIR/mknod-bind-shim.sh" -- "$tmp/dev/loop95" b 7 95 2>/dev/null
 [ -f "$tmp/dev/loop95" ] || fail_test "mknod bare -- target lost"
 
+# Negative mknod cases: creation and requested chmod failures
+# exit nonzero, never 0 without the target in place.
+touch "$tmp/dev/regular"
+set +e
+bash "$HARNESS_DIR/mknod-bind-shim.sh" -m 640 \
+    "$tmp/dev/regular/review-no-device" b 7 99 2>"$tmp/mknod-neg.log"
+code=$?
+set -e
+[ "$code" -ne 0 ] \
+    || fail_test "mknod fallback under a regular file exited 0"
+[ ! -e "$tmp/dev/regular/review-no-device" ]
+grep -q "cannot create" "$tmp/mknod-neg.log"
+set +e
+bash "$HARNESS_DIR/mknod-bind-shim.sh" \
+    "$tmp/dev/regular/null" c 1 3 2>/dev/null
+code=$?
+set -e
+[ "$code" -ne 0 ] \
+    || fail_test "mknod bind target under a regular file exited 0"
+set +e
+bash "$HARNESS_DIR/mknod-bind-shim.sh" -m 9999 \
+    "$tmp/dev/loop94" b 7 94 2>/dev/null
+code=$?
+set -e
+[ "$code" -ne 0 ] || fail_test "mknod invalid mode exited 0"
+mkdir -p "$tmp/dev/loop93"
+set +e
+bash "$HARNESS_DIR/mknod-bind-shim.sh" "$tmp/dev/loop93" b 7 93 2>/dev/null
+code=$?
+set -e
+[ "$code" -ne 0 ] || fail_test "mknod directory target exited 0"
+# Invalid mode is rejected in the bind branch too, where chmod
+# cannot be applied to the shared container device.
+set +e
+bash "$HARNESS_DIR/mknod-bind-shim.sh" -m 9999 \
+    "$tmp/dev/null" c 1 3 2>/dev/null
+code=$?
+set -e
+[ "$code" -ne 0 ] || fail_test "mknod invalid mode in bind branch exited 0"
+# Read-only parent reaches the touch step in both branches.
+if [ "$(id -u)" -ne 0 ]; then
+    mkdir -p "$tmp/ro"
+    chmod 555 "$tmp/ro"
+    set +e
+    bash "$HARNESS_DIR/mknod-bind-shim.sh" "$tmp/ro/loop92" b 7 92 2>/dev/null
+    code=$?
+    set -e
+    [ "$code" -ne 0 ] \
+        || fail_test "mknod fallback touch in read-only dir exited 0"
+    set +e
+    bash "$HARNESS_DIR/mknod-bind-shim.sh" "$tmp/ro/null" c 1 3 2>/dev/null
+    code=$?
+    set -e
+    [ "$code" -ne 0 ] \
+        || fail_test "mknod bind touch in read-only dir exited 0"
+    chmod 755 "$tmp/ro"
+fi
+# Rerun on an already bind-mounted target succeeds (the correct
+# device is in place) and a mode the device does not carry is
+# announced. Needs a user+mount namespace; skipped where the
+# host forbids one.
+if unshare -rm true 2>/dev/null; then
+    mkdir -p "$tmp/binddev"
+    # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
+    unshare -rm bash -c '
+        set -e
+        bash "$1" -m 640 "$2/null" c 1 3 2>"$2/first.log"
+        [ -c "$2/null" ]
+        bash "$1" -m 640 "$2/null" c 1 3 2>"$2/rerun.log"
+        [ -c "$2/null" ]
+        # Symbolic mode the device does not carry is announced.
+        bash "$1" -m u=rw,go= "$2/zero" c 1 5 2>"$2/symbolic.log"
+        [ -c "$2/zero" ]
+        # Wrong device bound on the target is unmounted and
+        # recreated as the requested device.
+        touch "$2/full"
+        mount --bind /dev/zero "$2/full"
+        bash "$1" "$2/full" c 1 7 2>"$2/wrong.log"
+        [ "$(stat -c %t:%T "$2/full")" = "$(stat -c %t:%T /dev/full)" ]
+    ' _ "$HARNESS_DIR/mknod-bind-shim.sh" "$tmp/binddev" \
+        || fail_test "mknod bind rerun on mounted target failed"
+    grep -q "keeps device mode" "$tmp/binddev/first.log" \
+        || fail_test "mknod bind mode mismatch not announced"
+    grep -q "keeps device mode" "$tmp/binddev/rerun.log" \
+        || fail_test "mknod bind rerun mode mismatch not announced"
+    grep -q "keeps device mode" "$tmp/binddev/symbolic.log" \
+        || fail_test "mknod bind symbolic mode mismatch not announced"
+fi
+
 # Driver checks: stub stand-up.sh and curl, run the real
 # run-harness.sh smoke tier. The stub OBS always reports a stale
 # succeeded result; only a rebuild that records a newer
 # job-history entry (and, for the capture arm, a new
 # buildcrab-hello.spec capture after stand-up) may pass.
 # Modes: happy, unchanged, fresh-failed, wrong-spec,
-# pre-rebuild, stale-stock, stale-capture.
+# pre-rebuild, stale-stock, stale-capture, empty-history,
+# snapshot-fail-{stock,capture}, snapshot-garbage-capture,
+# snapshot-malformed-stock, snapshot-bare-capture, and
+# captures-snapshot-fail: a failed snapshot (transport,
+# non-history body, unparsable or bare entry, unreadable
+# captures dir) must fail before that arm's rebuild request,
+# never baseline at 0 and accept the previous job.
+# Job-history lookups in order: stock snapshot, stock wait
+# poll, capture snapshot, capture wait poll.
 run_driver_case() {
     local mode="$1" want_exit="$2" want_text="$3"
     local dir="$tmp/driver-$mode"
@@ -107,9 +301,13 @@ run_driver_case() {
     cp "$HARNESS_DIR/run-harness.sh" "$dir/harness/"
     echo 100 > "$dir/jobend"
     echo 0 > "$dir/rebuilds"
+    echo 0 > "$dir/histcalls"
     cat > "$dir/harness/stand-up.sh" <<EOF
 #!/usr/bin/env bash
 echo "BUILD_ENGINE=[\${BUILD_ENGINE-<unset>}]" >> "$dir/engines"
+if [ "\${BUILD_ENGINE:-}" = "/harness/capture-shim.sh" ] && [ "$mode" = "captures-snapshot-fail" ]; then
+    rmdir "$dir/harness/captures"
+fi
 if [ "\${BUILD_ENGINE:-}" = "/harness/capture-shim.sh" ] && [ "$mode" = "pre-rebuild" ]; then
     mkdir -p "$dir/harness/captures/pre1/inputs"
     printf -- '--root\n/tmp/root\nbuildcrab-hello.spec\n' > "$dir/harness/captures/pre1/argv"
@@ -156,12 +354,34 @@ case "\$url" in
         fi
         ;;
     *_jobhistory*)
+        c=\$((\$(cat "$dir/histcalls") + 1))
+        echo "\$c" > "$dir/histcalls"
+        case "$mode:\$c" in
+            snapshot-fail-stock:1|snapshot-fail-capture:3) exit 28 ;;
+            snapshot-garbage-capture:3)
+                echo 'error <jobhistlist unavailable'
+                exit 0
+                ;;
+            snapshot-bare-capture:3)
+                echo '<jobhistlist><jobhist/></jobhistlist>'
+                exit 0
+                ;;
+            snapshot-malformed-stock:1)
+                echo "<jobhistlist><jobhist package='buildcrab-hello'/></jobhistlist>"
+                exit 0
+                ;;
+        esac
+        if [ "$mode" = "empty-history" ] \
+            && [ "\$(cat "$dir/rebuilds")" -eq 0 ]; then
+            echo '<jobhistlist/>'
+            exit 0
+        fi
         case "$mode" in
             unchanged) jcode=unchanged ;;
             fresh-failed) jcode=failed ;;
             *) jcode=succeeded ;;
         esac
-        echo "<jobhistlist><jobhist package='buildcrab-hello' endtime='\$(cat "$dir/jobend")' code='\$jcode'/></jobhistlist>"
+        echo "<?xml version=\"1.0\" encoding=\"UTF-8\"?><jobhistlist><jobhist package='buildcrab-hello' endtime='\$(cat "$dir/jobend")' code='\$jcode'/></jobhistlist>"
         ;;
     *_result)
         echo '<resultlist><result><status package="buildcrab-hello" code="succeeded"/></result></resultlist>'
@@ -192,6 +412,19 @@ EOF
         cat "$dir/out" >&2
         fail_test "driver case $mode output lacks '$want_text'"
     }
+    # A failed snapshot fails before that arm's rebuild request:
+    # no rebuild at all for the stock arm, only the stock
+    # rebuild for the capture arm.
+    case "$mode" in
+        snapshot-*-stock)
+            [ "$(cat "$dir/rebuilds")" -eq 0 ] \
+                || fail_test "driver case $mode requested a rebuild after a failed snapshot"
+            ;;
+        snapshot-*-capture|captures-snapshot-fail)
+            [ "$(cat "$dir/rebuilds")" -eq 1 ] \
+                || fail_test "driver case $mode requested the capture rebuild after a failed snapshot"
+            ;;
+    esac
     # Inherited BUILD_ENGINE must not leak into the stock arm.
     [ "$(sed -n 1p "$dir/engines")" = "BUILD_ENGINE=[]" ] \
         || fail_test "driver case $mode stock arm engine: $(sed -n 1p "$dir/engines")"
@@ -208,5 +441,12 @@ run_driver_case wrong-spec fail "no new buildcrab-hello.spec capture"
 run_driver_case pre-rebuild fail "no new buildcrab-hello.spec capture"
 run_driver_case stale-stock fail "no fresh job"
 run_driver_case stale-capture fail "no fresh job"
+run_driver_case empty-history pass "smoke tier passed"
+run_driver_case snapshot-fail-stock fail "job-history snapshot failed"
+run_driver_case snapshot-fail-capture fail "job-history snapshot failed"
+run_driver_case snapshot-garbage-capture fail "job-history snapshot failed"
+run_driver_case snapshot-malformed-stock fail "job-history snapshot failed"
+run_driver_case snapshot-bare-capture fail "job-history snapshot failed"
+run_driver_case captures-snapshot-fail fail "capture snapshot failed"
 
 echo "shim tests passed"

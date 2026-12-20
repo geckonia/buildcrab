@@ -8,37 +8,76 @@ through the API. It reuses geectl's live fixture
 db/cache/backend/frontend and adds the worker that fixture
 deliberately omits.
 
-The harness records and compares; it does not freeze assertions
-around the current engine seams. Comparison assertions belong to
-the verdict/`engine::run` surface once that lands. Until then the
-capture shim records the exact invocation `bs_worker` makes —
-argv, environment, `.build.*` inputs, exit code — and delegates
-to the stock engine, so the obs-compat surface is designed
-against observed data.
+The harness dual-runs the corpus: the stock arm and the
+buildcrab engine arm build the same packages sequentially on
+the same instance, and the recorded evidence is compared
+package by package. Both arms sit behind the capture shim,
+which records the exact invocation `bs_worker` makes — argv,
+environment, `.build.*` inputs, exit code — and delegates
+verbatim to the arm's engine (`/usr/lib/build/build` for stock,
+the copied `/harness/buildcrab` binary for the engine arm), so
+exit codes are observed symmetrically; the OBS API does not
+expose them. Lifecycle calls delegate the same way: an engine
+that refuses `--kill` or `--wipe` is recorded refusing, never
+masked by the stock engine.
+
+No rpm entry is claimed, so the engine refuses rpm builds at
+init and the comparison fails on the current engine. The
+assertions are the claim gate; they are not weakened to pass
+on an unclaimed format, and every package is attempted so all
+differences report together.
 
 ## CI
 
-`.github/workflows/obs-harness.yml` runs the harness as a
-mandatory job, in two tiers:
+`.github/workflows/obs-harness.yml` runs the smoke tier as a
+mandatory job on every pull request, push to main, and manual
+dispatch: three tiny packages (`buildcrab-hello`,
+`buildcrab-failing`, `buildcrab-unresolvable` -- the success,
+failure, and no-dispatch shapes) dual-run, stock arm then
+engine arm, compared. That proves harness wiring and
+comparison in minutes; CI never runs the full corpus.
 
-- Smoke, on every pull request and push to main: stock arm and
-  capture arm build `buildcrab-hello` end to end.
-- Full, daily on schedule and on manual dispatch: the whole
-  corpus on the stock arm, then the capture arm. The schedule
-  also catches OBS-master and Tumbleweed snapshot drift.
+The full corpus dual-run is local promotion evidence: run it
+on demand or nightly on a local box, where the cargo build is
+parallel and the download-on-demand and container caches stay
+warm between runs:
+
+```sh
+GEECTL_DIR=/path/to/geectl \
+HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
+  bash tests/obs-harness/run-harness.sh full
+```
+
+Both tiers write `dualrun/dualrun-report.txt` (per-package
+comparator verdicts, stock-shape and package-step failure
+counts, claimed-entry info alongside in
+`dualrun/buildcrab-info.json`): the diff report artifact a
+promotion decision reads. CI uploads it with the captures and
+snapshots either way. A per-package step failure (snapshot,
+rebuild, wait, capture, shape) is recorded and the corpus
+continues, so the report covers every package; malformed
+snapshot evidence is a comparator difference, never a pass
+and never a crash hiding the rest. The tier package lists
+are single-sourced in `corpus.sh`, shared by the driver and
+the fixture provisioner.
 
 CI runs the stack under docker compose on the GitHub runner,
 where the privileged worker container is genuinely privileged;
 the geectl fixture is checked out at a pinned commit.
-`run-harness.sh` is the driver both tiers and local runs share;
-it asserts OBS-visible state only (result code, binaries, log,
-recorded invocation) and fails rather than skips when a tier
-cannot run. Each arm gates on a job dispatched for that arm
-(job-history snapshot, rebuild request, newer job-history entry
-backing the result), so a warm rerun cannot pass on a previous
-run's result; the stock arm clears any inherited `BUILD_ENGINE`.
-`test-shims.sh` covers the shims and that driver logic against
-stubs and runs in CI before the stack stand-up.
+`run-harness.sh` is the driver both tiers share.
+It builds the engine binary from this tree with cargo
+(`BUILDCRAB_BIN` copies a prebuilt one instead), copies it into
+the harness mount, records its `info` output (claimed entries
+included) under `dualrun/`, and fails rather than skips when a
+tier cannot run. Each dispatched package gates on a job
+dispatched for that arm (job-history and capture snapshots,
+rebuild request, newer job-history entry and a new capture for
+the recipe backing the result), so a warm rerun cannot pass on
+a previous run's result; inherited `BUILD_ENGINE`/`ENGINE_TARGET`
+values are ignored. `test-shims.sh` covers the shims and that
+driver logic against stubs, `test-dualrun-compare.py` covers
+the comparator against fabricated snapshots, and both run in CI
+before the stack stand-up.
 
 ## Run
 
@@ -55,8 +94,9 @@ HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
 That provisions OBS (loopback, port 3000), starts the worker and
 the download-on-demand daemon, and creates project
 `buildcrab:stage2` with a Tumbleweed download-on-demand
-repository and the `buildcrab-hello` smoke package. The scheduler
-dispatches it to the worker; watch the result:
+repository and the smoke packages (`buildcrab-hello`,
+`buildcrab-failing`, `buildcrab-unresolvable`). The scheduler
+dispatches them to the worker; watch the result:
 
 ```sh
 curl -u Admin:opensuse http://127.0.0.1:3000/build/buildcrab:stage2/_result
@@ -67,20 +107,37 @@ curl -u Admin:opensuse \
 `Admin`/`opensuse` is the OBS development bootstrap admin for the
 ephemeral loopback instance, never a real credential.
 
-Capture arm (records the invocation, delegates to stock):
+One arm by hand (records the invocation, delegates to the
+named engine):
 
 ```sh
-BUILD_ENGINE=/harness/capture-shim.sh bash tests/obs-harness/stand-up.sh
+BUILD_ENGINE=/harness/capture-shim.sh \
+ENGINE_TARGET=/usr/lib/build/build bash tests/obs-harness/stand-up.sh
+BUILD_ENGINE=/harness/capture-shim.sh \
+ENGINE_TARGET=/harness/buildcrab bash tests/obs-harness/stand-up.sh
+```
+
+The smoke dual-run, with comparison, is the driver
+(`full` for the whole corpus, local promotion evidence):
+
+```sh
+GEECTL_DIR=/path/to/geectl \
+HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
+  bash tests/obs-harness/run-harness.sh smoke
 ```
 
 Captures land in `tests/obs-harness/captures/<utc>-<pid>/`
-(gitignored): `argv`, `env` (secret-looking values redacted
-whole-record, so multiline values cannot leak),
+(gitignored): `argv`, `target`, `env` (secret-looking values
+redacted whole-record, so multiline values cannot leak),
 `cwd`, `inputs/` (`.build.config`, `.build.rpmlist`,
 `.build.meta`, recipe), `root-listing`, `exit-code`,
-`duration-s`. A rebuild after changing the engine needs a new
-source revision or a rebuild request; a package stuck in
-`signing` ignores rebuild requests.
+`duration-s`. Snapshots land in
+`tests/obs-harness/dualrun/<arm>/<package>/` (gitignored):
+`result.json`, `binaries.txt`, `log.txt`, downloaded binaries
+under `files/`, and per-rpm `rpm/<name>.meta` / `.payload`.
+A rebuild after changing the engine needs a new source
+revision or a rebuild request; a package stuck in `signing`
+ignores rebuild requests.
 
 Teardown: geectl's `tests/live/teardown.sh` with the same
 `COMPOSE_PROJECT_NAME` and `OBS_SOURCE_DIR`, including
@@ -141,18 +198,34 @@ backend restart.
 ## Corpus
 
 Smallest first, same instance and project config, sequential
-arms (stock, then capture/engine) at the same srcmd5:
+arms (stock, then engine) at the same srcmd5:
 
-1. `buildcrab-hello` — smoke tier, both arms.
+1. `buildcrab-hello` — smoke + full tiers, both arms.
 2. `buildcrab-c` — C compile with subpackage and debuginfo.
 3. `buildcrab-python` — noarch Python with scriptlets.
-4. `buildcrab-failing` — `%build` exits 1; failure shape.
-5. `buildcrab-unresolvable` — scheduler-side control, no
-   dispatch.
+4. `buildcrab-failing` — smoke + full tiers; `%build` exits 1,
+   failure shape.
+5. `buildcrab-unresolvable` — smoke + full tiers;
+   scheduler-side control, no dispatch.
 6. A small real Factory package, once 1-5 are clean.
 
-Per package, record exit code, artifact list, rpm metadata minus
-buildhost/buildtime, payload lists, `_statistics` shape, log
-stage markers, and the API-visible result, log, and binaries.
-Assertions over these wait for the verdict surface; the harness
-only guarantees the data is real.
+Per package, the comparison asserts: result code, job code,
+and recorded exit code (0 and 2 are the same success); the
+binary list exactly, including SRPM, debuginfo, `_buildenv`,
+`_statistics`, and any `OTHER` entries; rpm metadata minus
+buildhost/buildtime (identity, dependencies, scriptlets,
+changelog); payload paths, sizes, modes, and per-file digests
+(mtimes dropped); non-rpm artifact content by digest
+(`_buildenv` by presence, `_statistics` by XML shape with the
+total time required; binaries predating the arm's rebuild
+request are stale evidence and diff, except on an unchanged
+job); and the log stage-marker sequence
+(started, building, rpmbuild sections, `Wrote:` artifacts,
+finished/failed). The failing package must fail the same way
+in both arms, and the unresolvable package must not dispatch
+in either. The stock arm also asserts the corpus baseline
+shape (SRPM/`_buildenv`/`_statistics` on success, debuginfo and
+devel for `buildcrab-c`, the deliberate failure in the failing
+log), so a broken baseline fails as a baseline, not as an
+engine difference. A malformed or incomplete snapshot diffs;
+missing evidence never passes.

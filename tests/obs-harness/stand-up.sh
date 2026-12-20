@@ -21,14 +21,17 @@
 # Usage:
 #   GEECTL_DIR=/path/to/geectl HARNESS_STATE=$HOME/scratch/obs-harness \
 #     bash stand-up.sh
-#   BUILD_ENGINE=/harness/capture-shim.sh bash stand-up.sh
-#     (capture arm; default is the stock engine)
+#   BUILD_ENGINE=/harness/capture-shim.sh \
+#   ENGINE_TARGET=/harness/buildcrab bash stand-up.sh
+#     (engine arm; ENGINE_TARGET=/usr/lib/build/build is the
+#     stock arm, and no BUILD_ENGINE is stock directly)
 #   COMPOSE="docker compose" bash stand-up.sh
 #     (CI venue; the default is rootless podman. The worker is
 #     privileged under either engine: rootless podman maps that
 #     into a user namespace, docker on a CI runner does not.)
 #   FIXTURE_TIER=full bash stand-up.sh
-#     (whole corpus; the default smoke tier is buildcrab-hello)
+#     (whole corpus; the default smoke tier is
+#     hello/failing/unresolvable)
 #
 # State (OBS checkout, captures) lives under HARNESS_STATE.
 # The instance is loopback-only on FRONTEND_PORT (default 3000)
@@ -125,7 +128,7 @@ if ! "$ENGINE" exec "$BACKEND_CONTAINER" sh -c 'ps aux | grep -q "[b]s_dodup"'; 
         /obs/src/backend/bs_dodup --logfile /srv/obs/log/bs_dodup.log
 fi
 
-echo "Starting worker (engine: ${BUILD_ENGINE:-stock}) ..."
+echo "Starting worker (engine: ${BUILD_ENGINE:-stock}, target: ${ENGINE_TARGET:-stock}) ..."
 compose up -d --force-recreate worker
 if [ "$("$ENGINE" container inspect -f '{{.State.Running}}' "$WORKER_CONTAINER" 2>/dev/null)" != "true" ]; then
     echo "stand-up: worker container $WORKER_CONTAINER is not running after start" >&2

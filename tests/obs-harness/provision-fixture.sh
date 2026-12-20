@@ -3,8 +3,8 @@
 # project buildcrab:stage2 with a download-on-demand Tumbleweed
 # repository, the Tumbleweed build config as _config, and the
 # corpus packages for the tier (FIXTURE_TIER=smoke, the default,
-# is buildcrab-hello alone; full adds the C, Python, failing, and
-# unresolvable corpus packages). Shape follows geectl's
+# is hello/failing/unresolvable; full adds the C and Python
+# corpus packages). Shape follows geectl's
 # tests/local_build_e2e/provision-fixture.sh; the difference is
 # that here the scheduler dispatches to a real worker instead of
 # the package being built locally.
@@ -60,14 +60,13 @@ case "$DOD_URL" in
         ;;
 esac
 FIXTURE_TIER="${FIXTURE_TIER:-smoke}"
-case "$FIXTURE_TIER" in
-    smoke) PACKAGES=(buildcrab-hello) ;;
-    full) PACKAGES=(buildcrab-hello buildcrab-c buildcrab-python buildcrab-failing buildcrab-unresolvable) ;;
-    *)
-        echo "FIXTURE_TIER must be smoke or full: got '$FIXTURE_TIER'" >&2
-        exit 1
-        ;;
-esac
+PACKAGES=()
+# shellcheck disable=SC1091 # corpus.sh beside this script
+. "$SCRIPT_DIR/corpus.sh"
+if ! tier_packages "$FIXTURE_TIER"; then
+    echo "FIXTURE_TIER must be smoke or full: got '$FIXTURE_TIER'" >&2
+    exit 1
+fi
 ARCH="${FIXTURE_ARCH:-x86_64}"
 case "$ARCH" in
     ''|*[!A-Za-z0-9_]*)

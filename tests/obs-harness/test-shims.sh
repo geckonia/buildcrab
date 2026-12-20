@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Unit checks for the harness shims and driver that do not need a
 # live OBS: capture-shim delegation/recording/redaction,
-# mknod-bind-shim argument forms, and run-harness.sh arm
-# selection/freshness/capture correlation against stubbed
-# stand-up and OBS responses. The live path is proven by
-# stand-up.sh against a real instance. CI runs this before the
-# stack stand-up.
+# mknod-bind-shim argument forms, and run-harness.sh dual-run
+# arm selection/freshness/capture correlation/comparison
+# against stubbed stand-up and OBS responses. The live path is
+# proven by stand-up.sh against a real instance. CI runs this
+# before the stack stand-up.
 set -euo pipefail
 
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 
 fail_test() {
     echo "test-shims: $*" >&2
@@ -172,6 +172,33 @@ for tool in sort mktemp rm; do
     rm "$tmp/fakebin/$tool"
 done
 
+# ENGINE_TARGET selects the delegation target (the engine arm);
+# the capture records which engine ran. A missing target fails
+# closed with a recorded exit 1, never a shell 127.
+set +e
+CAPTURE_DIR="$tmp/captures-engine" ENGINE_TARGET="$tmp/stock0" \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" "$tmp/recipe.spec" > "$tmp/out-engine"
+code=$?
+set -e
+[ "$code" -eq 0 ] || fail_test "capture-shim ENGINE_TARGET exit $code, want 0"
+grep -q "stock0:--root $tmp/root $tmp/recipe.spec" "$tmp/out-engine" \
+    || fail_test "capture-shim did not delegate to ENGINE_TARGET"
+capture="$(echo "$tmp"/captures-engine/*)"
+[ "$(cat "$capture/target")" = "$tmp/stock0" ] \
+    || fail_test "capture-shim did not record the engine target"
+set +e
+CAPTURE_DIR="$tmp/captures-missing" ENGINE_TARGET="$tmp/no-such-engine" \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" "$tmp/recipe.spec" > /dev/null 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] \
+    || fail_test "capture-shim missing target exited $code, want 1"
+capture="$(echo "$tmp"/captures-missing/*)"
+[ "$(cat "$capture/exit-code")" = "1" ] \
+    || fail_test "capture-shim missing target exit not recorded as 1"
+
 # mknod fallback: no container device -> plain file, exit 0, in
 # every argument form create_devs or a caller may use.
 mkdir -p "$tmp/dev"
@@ -303,97 +330,279 @@ if buildinfo_resolved "$tmp/bi-empty" >/dev/null; then
     fail_test "buildinfo without bdeps resolved"
 fi
 
-# Driver checks: stub stand-up.sh and curl, run the real
-# run-harness.sh smoke tier. The stub OBS always reports a stale
-# succeeded result; only a rebuild that records a newer
-# job-history entry (and, for the capture arm, a new
-# buildcrab-hello.spec capture after stand-up) may pass.
-# Modes: happy, unchanged, fresh-failed, wrong-spec,
-# pre-rebuild, stale-stock, stale-capture, empty-history,
-# snapshot-fail-{stock,capture}, snapshot-garbage-capture,
-# snapshot-truncated-capture, snapshot-truncated-entry-stock,
-# snapshot-malformed-stock, snapshot-bare-capture,
-# result-truncated-stock, binaries-truncated-stock, and
-# captures-snapshot-fail: a failed snapshot (transport,
-# non-history body, unparsable or bare entry, unreadable
-# captures dir) must fail before that arm's rebuild request,
-# never baseline at 0 and accept the previous job.
-# Job-history lookups in order: stock snapshot, stock wait
-# poll, capture snapshot, capture wait poll.
+# Driver checks: stub stand-up.sh, curl, rpm, and the engine
+# binary, run the real run-harness.sh. The stub OBS reports
+# per-package result/job state that only a rebuild advances;
+# each rebuild also records a capture for the package's recipe
+# under the current arm's engine target, mirroring the shim.
+# Modes: happy, unchanged, engine-failed, metadata-diff,
+# stock-failed, wrong-spec, pre-rebuild, stale-{stock,engine},
+# empty-history, snapshot-fail-{stock,engine},
+# snapshot-{garbage,truncated,bare}-engine,
+# snapshot-{truncated-entry,malformed}-stock,
+# result-truncated-stock, binaries-truncated-stock,
+# captures-snapshot-fail, wrong-target, standup-fail-engine,
+# binaries-unicode-stock, capture-unreadable-unresolvable,
+# unresolvable-dispatched, and the unresolvable buildinfo
+# shapes. A failed snapshot must fail that package before its
+# rebuild request, never baseline at 0 and accept the
+# previous arm's job; every per-package failure is recorded
+# and the corpus, comparison, and report still cover every
+# package, so one blocker cannot hide the rest.
+# Job-history lookups in smoke order: stock hello snapshot/wait,
+# stock failing snapshot/wait, engine hello snapshot/wait, ...
 run_driver_case() {
     local mode="$1" want_exit="$2" want_text="$3" tier="${4:-smoke}"
     local dir="$tmp/driver-$mode"
-    mkdir -p "$dir/harness/captures" "$dir/bin"
-    cp "$HARNESS_DIR/run-harness.sh" "$dir/harness/"
-    echo 100 > "$dir/jobend"
-    echo 0 > "$dir/rebuilds"
-    echo 0 > "$dir/histcalls"
+    mkdir -p "$dir/harness/captures" "$dir/bin" "$dir/state"
+    cp "$HARNESS_DIR/run-harness.sh" "$HARNESS_DIR/dualrun-compare.py" \
+        "$HARNESS_DIR/corpus.sh" "$dir/harness/"
+    echo 0 > "$dir/state/rebuilds"
+    echo 0 > "$dir/state/histcalls"
+    echo stock > "$dir/state/arm"
+    local pkg
+    for pkg in buildcrab-hello buildcrab-c buildcrab-python \
+        buildcrab-failing buildcrab-unresolvable; do
+        echo $(( $(date +%s) - 1000 )) > "$dir/state/jobend-$pkg"
+        echo 0 > "$dir/state/rebuilt-$pkg"
+        case "$pkg" in
+            buildcrab-failing)
+                echo failed > "$dir/state/result-$pkg"
+                echo failed > "$dir/state/jobcode-$pkg"
+                ;;
+            buildcrab-unresolvable)
+                echo unresolvable > "$dir/state/result-$pkg"
+                echo none > "$dir/state/jobcode-$pkg"
+                ;;
+            *)
+                echo succeeded > "$dir/state/result-$pkg"
+                echo succeeded > "$dir/state/jobcode-$pkg"
+                ;;
+        esac
+    done
     cat > "$dir/harness/stand-up.sh" <<EOF
 #!/usr/bin/env bash
-echo "BUILD_ENGINE=[\${BUILD_ENGINE-<unset>}]" >> "$dir/engines"
-if [ "\${BUILD_ENGINE:-}" = "/harness/capture-shim.sh" ] && [ "$mode" = "captures-snapshot-fail" ]; then
-    rmdir "$dir/harness/captures"
+echo "BUILD_ENGINE=[\${BUILD_ENGINE-<unset>}] ENGINE_TARGET=[\${ENGINE_TARGET-<unset>}]" >> "$dir/engines"
+if [ "\${ENGINE_TARGET:-}" = "/harness/buildcrab" ]; then
+    echo engine > "$dir/state/arm"
+else
+    echo stock > "$dir/state/arm"
 fi
-if [ "\${BUILD_ENGINE:-}" = "/harness/capture-shim.sh" ] && [ "$mode" = "pre-rebuild" ]; then
+if [ "\${ENGINE_TARGET:-}" = "/harness/buildcrab" ] && [ "$mode" = "standup-fail-engine" ]; then
+    echo "stub stand-up failure" >&2
+    exit 1
+fi
+if [ "\${ENGINE_TARGET:-}" = "/harness/buildcrab" ] && [ "$mode" = "captures-snapshot-fail" ]; then
+    rm -rf "$dir/harness/captures"
+fi
+if [ "\${ENGINE_TARGET:-}" = "/harness/buildcrab" ] && [ "$mode" = "pre-rebuild" ]; then
     mkdir -p "$dir/harness/captures/pre1/inputs"
     printf -- '--root\n/tmp/root\nbuildcrab-hello.spec\n' > "$dir/harness/captures/pre1/argv"
+    echo /harness/buildcrab > "$dir/harness/captures/pre1/target"
     echo 0 > "$dir/harness/captures/pre1/exit-code"
     echo x > "$dir/harness/captures/pre1/inputs/.build.config"
     echo x > "$dir/harness/captures/pre1/inputs/.build.rpmlist"
 fi
 EOF
+    # Prebuilt engine binary stub: answers the info surface.
+    cat > "$dir/bin/buildcrab-stub" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "info" ]; then
+    printf '{"backends":[{"id":"rpm","claimed":[]}]}\n' > "$2"
+    exit 0
+fi
+exit 0
+EOF
+    chmod +x "$dir/bin/buildcrab-stub"
+    # rpm stub: metadata/payload evidence is the file content, so
+    # identical downloads compare clean and a content change
+    # diffs as metadata.
+    cat > "$dir/bin/rpm" <<'EOF'
+#!/usr/bin/env bash
+for last; do :; done
+cat "$last"
+EOF
+    chmod +x "$dir/bin/rpm"
     cat > "$dir/bin/curl" <<EOF
 #!/usr/bin/env bash
 url="\${@: -1}"
+state="$dir/state"
+arm="\$(cat "\$state/arm")"
+binaries_for() {
+    case "\$1:\$arm:$mode" in
+        buildcrab-hello:engine:engine-failed)
+            printf '%s\n' _buildenv _statistics
+            ;;
+        buildcrab-hello:*)
+            printf '%s\n' _buildenv _statistics \\
+                buildcrab-hello-1.0-1.noarch.rpm \\
+                buildcrab-hello-1.0-1.src.rpm
+            ;;
+        buildcrab-c:*)
+            printf '%s\n' _buildenv _statistics \\
+                buildcrab-c-1.0-1.src.rpm \\
+                buildcrab-c-1.0-1.x86_64.rpm \\
+                buildcrab-c-debuginfo-1.0-1.x86_64.rpm \\
+                buildcrab-c-devel-1.0-1.x86_64.rpm
+            ;;
+        buildcrab-python:*)
+            printf '%s\n' _buildenv _statistics \\
+                buildcrab-python-1.0-1.noarch.rpm \\
+                buildcrab-python-1.0-1.src.rpm
+            ;;
+        buildcrab-failing:*)
+            printf '%s\n' _buildenv _statistics
+            ;;
+        *)
+            ;;
+    esac
+}
+content_for() {
+    # $1 = package, $2 = filename; the download body, whose
+    # length the binary list must name as its size.
+    case "\$2" in
+        _statistics)
+            printf '<buildstatistics><times><total><time unit="s">6</time></total></times><info><workerid>%s</workerid></info></buildstatistics>\n' "\$arm"
+            ;;
+        _buildenv)
+            printf 'build host %s\n' "\$arm"
+            ;;
+        *.rpm)
+            printf 'rpm content %s\n' "\$2"
+            if [ "$mode" = "metadata-diff" ] && [ "\$arm" = engine ]; then
+                printf 'engine difference\n'
+            fi
+            ;;
+        *)
+            printf 'content %s %s\n' "\$1" "\$2"
+            ;;
+    esac
+}
+log_for() {
+    local pkg="\$1" result
+    result="\$(cat "\$state/result-\$pkg")"
+    if [ "\$pkg" = buildcrab-unresolvable ]; then
+        exit 22
+    fi
+    echo "[    0s] started \\"build \$pkg.spec\\" at Thu Dec 20 00:00:00 UTC 2026"
+    echo "[    1s] ----- building \$pkg.spec (user abuild)"
+    if [ "\$arm:$mode" = "engine:engine-failed" ] && [ "\$pkg" = buildcrab-hello ]; then
+        echo "[    2s] recipe type spec is not claimed by any backend; refusing"
+        echo "[    2s] failed \\"build \$pkg.spec\\" at Thu Dec 20 00:00:02 UTC 2026"
+        return
+    fi
+    echo "[    2s] Executing(%prep): /bin/sh -e /var/tmp/rpm-tmp.1"
+    echo "[    3s] Executing(%build): /bin/sh -e /var/tmp/rpm-tmp.2"
+    if [ "\$pkg" = buildcrab-failing ]; then
+        echo "buildcrab harness deliberate failure"
+        echo "[    4s] RPM build errors:"
+        echo "[    4s] failed \\"build \$pkg.spec\\" at Thu Dec 20 00:00:04 UTC 2026"
+        return
+    fi
+    echo "[    4s] Executing(%install): /bin/sh -e /var/tmp/rpm-tmp.3"
+    binaries_for "\$pkg" | while IFS= read -r name; do
+        case "\$name" in
+            *.rpm) echo "[    5s] Wrote: /usr/src/packages/RPMS/\$name" ;;
+        esac
+    done
+    if [ "\$result" = failed ]; then
+        echo "[    6s] failed \\"build \$pkg.spec\\" at Thu Dec 20 00:00:06 UTC 2026"
+    else
+        echo "[    6s] finished \\"build \$pkg.spec\\" at Thu Dec 20 00:00:06 UTC 2026"
+    fi
+}
 case "\$url" in
     *cmd=rebuild*)
-        n=\$((\$(cat "$dir/rebuilds") + 1))
-        echo "\$n" > "$dir/rebuilds"
-        case "$mode" in
-            stale-stock) ;;
-            stale-capture|snapshot-truncated-capture)
-                if [ "\$n" -eq 1 ]; then
-                    echo 200 > "$dir/jobend"
-                fi
-                ;;
+        pkg="\${url##*package=}"
+        pkg="\${pkg%%&*}"
+        n=\$((\$(cat "\$state/rebuilds") + 1))
+        echo "\$n" > "\$state/rebuilds"
+        echo 1 > "\$state/rebuilt-\$pkg"
+        if [ "\$pkg" = buildcrab-unresolvable ]; then
+            if [ "$mode" = "unresolvable-dispatched" ]; then
+                mkdir -p "$dir/harness/captures/cap-\$n/inputs"
+                printf -- '--root\n/tmp/root\n%s.spec\n' "\$pkg" > "$dir/harness/captures/cap-\$n/argv"
+                echo 1 > "$dir/harness/captures/cap-\$n/exit-code"
+            fi
+            if [ "$mode" = "capture-unreadable-unresolvable" ]; then
+                mkdir -p "$dir/harness/captures/cap-\$n"
+                printf -- '--root\n/tmp/root\n%s.spec\n' "\$pkg" > "$dir/harness/captures/cap-\$n/argv"
+                chmod 000 "$dir/harness/captures/cap-\$n"
+            fi
+            if [ "$mode" = "capture-argv-unreadable-unresolvable" ]; then
+                mkdir -p "$dir/harness/captures/cap-\$n"
+                printf -- '--root\n/tmp/root\n%s.spec\n' "\$pkg" > "$dir/harness/captures/cap-\$n/argv"
+                chmod 000 "$dir/harness/captures/cap-\$n/argv"
+            fi
+            exit 0
+        fi
+        case "$mode:\$arm" in
+            stale-stock:stock|stale-engine:engine) ;;
             *)
-                echo \$((\$(cat "$dir/jobend") + 100)) > "$dir/jobend"
+                old_end="\$(cat "\$state/jobend-\$pkg")"
+                now_end="\$(date +%s)"
+                if [ "\$now_end" -le "\$old_end" ]; then
+                    now_end=\$((old_end + 1))
+                fi
+                echo "\$now_end" > "\$state/jobend-\$pkg"
                 ;;
         esac
-        if [ "\$n" -ge 2 ]; then
-            recipe=
-            case "\$url" in
-                *package=buildcrab-hello*)
-                    case "$mode" in
-                        wrong-spec) recipe=buildcrab-c.spec ;;
-                        pre-rebuild) recipe= ;;
-                        *) recipe=buildcrab-hello.spec ;;
-                    esac
-                    ;;
-            esac
-            if [ -n "\$recipe" ]; then
-                mkdir -p "$dir/harness/captures/new1/inputs"
-                printf -- '--root\n/tmp/root\n%s\n' "\$recipe" > "$dir/harness/captures/new1/argv"
-                if [ "$mode" = "unchanged" ]; then
-                    echo 2 > "$dir/harness/captures/new1/exit-code"
-                else
-                    echo 0 > "$dir/harness/captures/new1/exit-code"
-                fi
-                echo x > "$dir/harness/captures/new1/inputs/.build.config"
-                echo x > "$dir/harness/captures/new1/inputs/.build.rpmlist"
-            fi
+        exit_code=0
+        case "\$pkg" in
+            buildcrab-failing) exit_code=1 ;;
+        esac
+        case "$mode:\$arm:\$pkg" in
+            engine-failed:engine:buildcrab-hello)
+                echo failed > "\$state/result-\$pkg"
+                echo failed > "\$state/jobcode-\$pkg"
+                exit_code=1
+                ;;
+            stock-failed:stock:buildcrab-hello)
+                echo failed > "\$state/result-\$pkg"
+                echo failed > "\$state/jobcode-\$pkg"
+                exit_code=1
+                ;;
+            unchanged:engine:buildcrab-hello)
+                echo unchanged > "\$state/jobcode-\$pkg"
+                exit_code=2
+                ;;
+        esac
+        if [ "$mode" = "pre-rebuild" ] && [ "\$arm" = engine ]; then
+            exit 0
         fi
+        recipe="\$pkg.spec"
+        if [ "$mode" = "wrong-spec" ] && [ "\$arm" = engine ]; then
+            recipe=buildcrab-c.spec
+        fi
+        if [ "$mode" = "wrong-target" ] && [ "\$arm" = engine ] && [ "\$pkg" = buildcrab-hello ]; then
+            mkdir -p "$dir/harness/captures/cap-wrong-\$n/inputs"
+            printf -- '--root\n/tmp/root\n%s.spec\n' "\$pkg" > "$dir/harness/captures/cap-wrong-\$n/argv"
+            echo /usr/lib/build/build > "$dir/harness/captures/cap-wrong-\$n/target"
+            echo 0 > "$dir/harness/captures/cap-wrong-\$n/exit-code"
+            echo x > "$dir/harness/captures/cap-wrong-\$n/inputs/.build.config"
+            echo x > "$dir/harness/captures/cap-wrong-\$n/inputs/.build.rpmlist"
+        fi
+        mkdir -p "$dir/harness/captures/cap-\$n/inputs"
+        printf -- '--root\n/tmp/root\n%s\n' "\$recipe" > "$dir/harness/captures/cap-\$n/argv"
+        if [ "\$arm" = engine ]; then
+            echo /harness/buildcrab > "$dir/harness/captures/cap-\$n/target"
+        else
+            echo /usr/lib/build/build > "$dir/harness/captures/cap-\$n/target"
+        fi
+        echo "\$exit_code" > "$dir/harness/captures/cap-\$n/exit-code"
+        echo x > "$dir/harness/captures/cap-\$n/inputs/.build.config"
+        echo x > "$dir/harness/captures/cap-\$n/inputs/.build.rpmlist"
         ;;
     *_jobhistory*)
-        c=\$((\$(cat "$dir/histcalls") + 1))
-        echo "\$c" > "$dir/histcalls"
+        c=\$((\$(cat "\$state/histcalls") + 1))
+        echo "\$c" > "\$state/histcalls"
         case "$mode:\$c" in
-            snapshot-fail-stock:1|snapshot-fail-capture:3) exit 28 ;;
-            snapshot-garbage-capture:3)
+            snapshot-fail-stock:1|snapshot-fail-engine:5) exit 28 ;;
+            snapshot-garbage-engine:5)
                 echo 'error <jobhistlist unavailable'
                 exit 0
                 ;;
-            snapshot-truncated-capture:3)
+            snapshot-truncated-engine:5)
                 echo '<jobhistlist>'
                 exit 0
                 ;;
@@ -401,7 +610,7 @@ case "\$url" in
                 echo "<jobhistlist><jobhist package='buildcrab-hello' endtime='100' code='succeeded'/>"
                 exit 0
                 ;;
-            snapshot-bare-capture:3)
+            snapshot-bare-engine:5)
                 echo '<jobhistlist><jobhist/></jobhistlist>'
                 exit 0
                 ;;
@@ -410,25 +619,24 @@ case "\$url" in
                 exit 0
                 ;;
         esac
-        if [ "$mode" = "empty-history" ] \
-            && [ "\$(cat "$dir/rebuilds")" -eq 0 ]; then
+        pkg="\${url##*package=}"
+        pkg="\${pkg%%&*}"
+        if [ "$mode" = "empty-history" ] \\
+            && [ "\$(cat "\$state/rebuilt-\$pkg")" -eq 0 ]; then
             echo '<jobhistlist/>'
             exit 0
         fi
-        pkg=\${url##*package=}
-        pkg=\${pkg%%&*}
-        case "$mode:\$pkg" in
-            unchanged:*) jcode=unchanged ;;
-            fresh-failed:*|*:buildcrab-failing) jcode=failed ;;
-            *) jcode=succeeded ;;
-        esac
-        echo "<?xml version=\"1.0\" encoding=\"UTF-8\"?><jobhistlist><jobhist package='\$pkg' endtime='\$(cat "$dir/jobend")' code='\$jcode'/></jobhistlist>"
+        echo "<?xml version=\\"1.0\\" encoding=\\"UTF-8\\"?><jobhistlist><jobhist package='\$pkg' endtime='\$(cat "\$state/jobend-\$pkg")' code='\$(cat "\$state/jobcode-\$pkg")'/></jobhistlist>"
         ;;
     *_result)
-        if [ "$mode" = "result-truncated-stock" ]; then
+        if [ "$mode" = "result-truncated-stock" ] && [ "\$arm" = stock ]; then
             echo '<resultlist><result><status package="buildcrab-hello" code="succeeded"/>'
         else
-            echo '<resultlist><result><status package="buildcrab-hello" code="succeeded"/><status package="buildcrab-c" code="succeeded"/><status package="buildcrab-python" code="succeeded"/><status package="buildcrab-failing" code="failed"/><status package="buildcrab-unresolvable" code="unresolvable"/></result></resultlist>'
+            printf '<resultlist><result>'
+            for p in buildcrab-hello buildcrab-c buildcrab-python buildcrab-failing buildcrab-unresolvable; do
+                printf '<status package="%s" code="%s"/>' "\$p" "\$(cat "\$state/result-\$p")"
+            done
+            printf '</result></resultlist>\n'
         fi
         ;;
     *_buildinfo)
@@ -448,6 +656,9 @@ case "\$url" in
             unresolvable-dependent)
                 echo '<buildinfo><error>nothing provides libfoo needed by buildcrab-nonexistent-dependency</error></buildinfo>'
                 ;;
+            unresolvable-extra-error)
+                echo '<buildinfo><error>nothing provides buildcrab-nonexistent-dependency</error><error>nothing provides some-other-dependency</error></buildinfo>'
+                ;;
             unresolvable-needed-by)
                 echo '<buildinfo><error>nothing provides buildcrab-nonexistent-dependency needed by buildcrab-unresolvable</error></buildinfo>'
                 ;;
@@ -456,19 +667,42 @@ case "\$url" in
                 ;;
         esac
         ;;
-    *_log) echo "build log" ;;
-    *)
-        if [ "$mode" = "binaries-truncated-stock" ]; then
-            echo '<binarylist><binary filename="_buildenv"/><binary filename="_statistics"/><binary filename="x.rpm"/>'
+    */_log)
+        pkg="\${url%/_log}"
+        pkg="\${pkg##*/}"
+        log_for "\$pkg"
+        ;;
+    */buildcrab-hello|*/buildcrab-c|*/buildcrab-python|*/buildcrab-failing|*/buildcrab-unresolvable)
+        pkg="\${url##*/}"
+        if [ "$mode" = "binaries-unicode-stock" ] && [ "\$arm" = stock ]; then
+            printf '<binarylist><binary filename="_buildenv" size="\\xc2\\xb2" mtime="1"/></binarylist>\\n'
+        elif [ "$mode" = "binaries-wrong-tag-stock" ] && [ "\$arm" = stock ]; then
+            echo '<binarylist><notbinary filename="_buildenv" size="1" mtime="1"/></binarylist>'
+        elif [ "$mode" = "binaries-truncated-stock" ] && [ "\$arm" = stock ]; then
+            echo '<binarylist><binary filename="_buildenv" size="1" mtime="1"/><binary filename="_statistics" size="1" mtime="1"/><binary filename="x.rpm" size="1" mtime="1"/>'
         else
-            echo '<binarylist><binary filename="_buildenv"/><binary filename="_statistics"/><binary filename="x.rpm"/></binarylist>'
+            printf '<binarylist>'
+            binaries_for "\$pkg" | while IFS= read -r name; do
+                size="\$(content_for "\$pkg" "\$name" | wc -c)"
+                printf '<binary filename="%s" size="%s" mtime="%s"/>' "\$name" "\${size// /}" "\$(date +%s)"
+            done
+            printf '</binarylist>\n'
         fi
+        ;;
+    *)
+        # Binary download: .../<package>/<filename>
+        name="\${url##*/}"
+        rest="\${url%/*}"
+        pkg="\${rest##*/}"
+        content_for "\$pkg" "\$name"
         ;;
 esac
 EOF
     chmod +x "$dir/bin/curl"
     set +e
     PATH="$dir/bin:$PATH" BUILD_ENGINE=/harness/capture-shim.sh \
+        ENGINE_TARGET=/harness/buildcrab \
+        BUILDCRAB_BIN="$dir/bin/buildcrab-stub" \
         COMPOSE="true compose" WAIT_TIMEOUT_SECONDS=3 \
         WAIT_POLL_SECONDS=1 \
         bash "$dir/harness/run-harness.sh" "$tier" > "$dir/out" 2>&1
@@ -486,60 +720,94 @@ EOF
         cat "$dir/out" >&2
         fail_test "driver case $mode output lacks '$want_text'"
     }
-    # A failed snapshot fails before that arm's rebuild request:
-    # no rebuild at all for the stock arm, only the stock
-    # rebuild for the capture arm.
+    # Every case, pass or fail, assembles the diff report
+    # with its summary: a per-package failure records and
+    # continues, it never aborts before the report.
+    grep -q "packages with differences:" \
+        "$dir/harness/dualrun/dualrun-report.txt" || {
+        cat "$dir/out" >&2
+        fail_test "driver case $mode assembled no diff report"
+    }
+    # A failed snapshot fails that package before its rebuild
+    # request; the rest of the corpus still runs (smoke tier:
+    # 3 rebuilds per arm when every package is attempted).
     case "$mode" in
-        snapshot-*-stock|result-*-stock)
-            [ "$(cat "$dir/rebuilds")" -eq 0 ] \
-                || fail_test "driver case $mode requested a rebuild after a failed snapshot"
+        snapshot-*-stock|snapshot-*-engine)
+            # Hello is not attempted in one arm; failing and
+            # unresolvable rebuild in both: 5, never 6.
+            [ "$(cat "$dir/state/rebuilds")" -eq 5 ] \
+                || fail_test "driver case $mode rebuilds $(cat "$dir/state/rebuilds"), want 5 (failed package not rebuilt, corpus continued)"
             ;;
-        snapshot-*-capture|captures-snapshot-fail)
-            [ "$(cat "$dir/rebuilds")" -eq 1 ] \
-                || fail_test "driver case $mode requested the capture rebuild after a failed snapshot"
+        result-*-stock)
+            # No stock package has a result; only the engine
+            # arm rebuilds: 3.
+            [ "$(cat "$dir/state/rebuilds")" -eq 3 ] \
+                || fail_test "driver case $mode rebuilds $(cat "$dir/state/rebuilds"), want 3"
+            ;;
+        captures-snapshot-fail)
+            # The engine captures dir is gone, so no engine
+            # package is attempted; stock rebuilds: 3.
+            [ "$(cat "$dir/state/rebuilds")" -eq 3 ] \
+                || fail_test "driver case $mode rebuilds $(cat "$dir/state/rebuilds"), want 3"
             ;;
     esac
-    # Inherited BUILD_ENGINE must not leak into the stock arm.
-    [ "$(sed -n 1p "$dir/engines")" = "BUILD_ENGINE=[]" ] \
+    # Inherited BUILD_ENGINE/ENGINE_TARGET must not leak into
+    # either arm: stock delegates to the stock engine, engine
+    # to the copied buildcrab binary, both behind the shim.
+    [ "$(sed -n 1p "$dir/engines")" = "BUILD_ENGINE=[/harness/capture-shim.sh] ENGINE_TARGET=[/usr/lib/build/build]" ] \
         || fail_test "driver case $mode stock arm engine: $(sed -n 1p "$dir/engines")"
     if [ "$(wc -l < "$dir/engines")" -ge 2 ]; then
-        [ "$(sed -n 2p "$dir/engines")" = "BUILD_ENGINE=[/harness/capture-shim.sh]" ] \
-            || fail_test "driver case $mode capture arm engine: $(sed -n 2p "$dir/engines")"
+        [ "$(sed -n 2p "$dir/engines")" = "BUILD_ENGINE=[/harness/capture-shim.sh] ENGINE_TARGET=[/harness/buildcrab]" ] \
+            || fail_test "driver case $mode engine arm engine: $(sed -n 2p "$dir/engines")"
     fi
 }
 
-run_driver_case happy pass "smoke tier passed"
-run_driver_case unchanged pass "smoke tier passed"
-run_driver_case fresh-failed fail "fresh job ended 'failed'"
+run_driver_case happy pass "dual-run clean"
+run_driver_case unchanged pass "dual-run clean"
+run_driver_case engine-failed fail "dualrun: buildcrab-hello: result differs"
+run_driver_case metadata-diff fail "rpm meta differs"
+run_driver_case stock-failed fail "stock buildcrab-hello reached failed, expected succeeded"
 run_driver_case wrong-spec fail "no new buildcrab-hello.spec capture"
 run_driver_case pre-rebuild fail "no new buildcrab-hello.spec capture"
 run_driver_case stale-stock fail "no fresh job"
-run_driver_case stale-capture fail "no fresh job"
-run_driver_case empty-history pass "smoke tier passed"
+run_driver_case stale-engine fail "no fresh job"
+run_driver_case empty-history pass "dual-run clean"
 run_driver_case snapshot-fail-stock fail "job-history snapshot failed"
-run_driver_case snapshot-fail-capture fail "job-history snapshot failed"
-run_driver_case snapshot-garbage-capture fail "job-history snapshot failed"
-run_driver_case snapshot-truncated-capture fail "job-history snapshot failed"
+run_driver_case snapshot-fail-engine fail "job-history snapshot failed"
+run_driver_case snapshot-garbage-engine fail "job-history snapshot failed"
+run_driver_case snapshot-truncated-engine fail "job-history snapshot failed"
 run_driver_case snapshot-truncated-entry-stock fail "job-history snapshot failed"
 run_driver_case result-truncated-stock fail "has no build result"
-run_driver_case binaries-truncated-stock fail "binaries"
+run_driver_case binaries-truncated-stock fail "binaries lack _buildenv"
+run_driver_case binaries-wrong-tag-stock fail "binaries lack _buildenv"
+run_driver_case binaries-unicode-stock fail "binaries lack _buildenv"
 run_driver_case snapshot-malformed-stock fail "job-history snapshot failed"
-run_driver_case snapshot-bare-capture fail "job-history snapshot failed"
+run_driver_case snapshot-bare-engine fail "job-history snapshot failed"
 run_driver_case captures-snapshot-fail fail "capture snapshot failed"
-# Full tier: the unresolvable proof is a complete buildinfo
-# document whose error field names the exact missing
-# capability. A truncated body, an unrelated error, the
-# dependency named outside the error field, a different
-# dependency sharing its name as a prefix, or the dependency
-# named as the dependent package is not that evidence. The
-# scheduler's "needed by" form naming it as the missing
-# capability is.
-run_driver_case full-happy pass "full tier passed" full
+run_driver_case wrong-target fail "package step failures: 1"
+run_driver_case standup-fail-engine fail "stand-up failed"
+# Full tier: the whole corpus dual-runs, including the failing
+# shape and the unresolvable control. The unresolvable proof is
+# a complete buildinfo document whose error field names the
+# exact missing capability. A truncated body, an unrelated
+# error, the dependency named outside the error field, a
+# different dependency sharing its name as a prefix, or the
+# dependency named as the dependent package is not that
+# evidence. The scheduler's "needed by" form naming it as the
+# missing capability is. A dispatched unresolvable package
+# fails as a dispatch, in either arm.
+run_driver_case full-happy pass "dual-run clean" full
+run_driver_case unresolvable-dispatched fail "dispatched in this arm" full
+if [ "$(id -u)" -ne 0 ]; then
+    run_driver_case capture-unreadable-unresolvable fail "dispatch cannot be disproven" full
+    run_driver_case capture-argv-unreadable-unresolvable fail "dispatch cannot be disproven" full
+fi
 run_driver_case unresolvable-truncated fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-unrelated fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-outside-error fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-suffix fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-dependent fail "expected unresolvable with buildinfo naming" full
-run_driver_case unresolvable-needed-by pass "full tier passed" full
+run_driver_case unresolvable-extra-error fail "expected unresolvable with buildinfo naming" full
+run_driver_case unresolvable-needed-by pass "dual-run clean" full
 
 echo "shim tests passed"

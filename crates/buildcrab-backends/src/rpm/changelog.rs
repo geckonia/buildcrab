@@ -12,6 +12,15 @@
 
 use buildcrab_core::backend::BackendError;
 
+/// The one changelog `%` rule, shared by the `.changes`
+/// converter (which escapes) and the stamp validator (which
+/// refuses anything unescaped): a literal `%` is written `%%`,
+/// so rpm macro expansion cannot read changelog text as a
+/// macro or a forged spec section.
+pub fn escape_changelog_percent(text: &str) -> String {
+    text.replace('%', "%%")
+}
+
 /// Return `spec` with its `%changelog` section replaced by
 /// `changelog` (rpm changelog body text: `* Www Mmm D YYYY who`
 /// headings and `- item` lines).
@@ -133,11 +142,19 @@ fn validate_changelog_text(changelog: &str) -> Result<(), BackendError> {
                 "changelog text carries control characters; refusing",
             ));
         }
-        if line.trim_start().starts_with('%') {
-            return Err(unsupported(
-                "changelog line starts with %, which could forge a spec \
-                 section; refusing (escape it as %%)",
-            ));
+        // Every `%` must be escaped `%%` (see
+        // `escape_changelog_percent`): an unescaped one could
+        // forge a spec section or expand as a macro, in a
+        // heading author as much as in body text.
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            if c == '%' && chars.next() != Some('%') {
+                return Err(unsupported(
+                    "changelog text carries an unescaped %, which could \
+                     forge a spec section or expand as a macro; refusing \
+                     (escape it as %%)",
+                ));
+            }
         }
         if line.starts_with("* ") {
             seen_heading = true;
@@ -316,6 +333,23 @@ mod tests {
         let stamped = stamp_changelog(&twice, CHANGELOG).unwrap();
         assert!(!stamped.contains("old entry"), "{stamped}");
         assert!(!stamped.contains("- older"), "{stamped}");
+    }
+
+    #[test]
+    fn escaped_percent_content_stamps_unescaped_refuses() {
+        // Converter output: %% is content, not a section.
+        let changelog = "* Mon Dec  1 2025 %%{lua:print(1)}@example.com\n\
+                         - fix\n  %%done second line\n";
+        let stamped = stamp_changelog(SPEC, changelog).unwrap();
+        assert!(stamped.contains("%%done second line"), "{stamped}");
+        for changelog in [
+            "* Mon Dec  1 2025 %{lua:print(1)}@example.com\n- fix\n",
+            "* Mon Dec  1 2025 a@example.com\n- fix %done\n",
+            "* Mon Dec  1 2025 a@example.com\n- fix %%%done\n",
+        ] {
+            let error = stamp_changelog(SPEC, changelog).unwrap_err();
+            assert!(error.to_string().contains("unescaped %"), "{error}");
+        }
     }
 
     #[test]

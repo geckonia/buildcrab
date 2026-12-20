@@ -14,6 +14,8 @@
 //! Thu Jan  2 1997 as rpm cannot represent earlier changelog
 //! dates), `%` escaped as `%%`, and continuation lines indented.
 
+use buildcrab_backends::rpm::escape_changelog_percent;
+
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -99,7 +101,11 @@ pub(crate) fn convert_suse_changes(text: &str, email_only: bool) -> Result<Strin
         } else {
             heading.who.clone()
         };
-        out.push_str(&format!("* {} {}\n", render_date(heading)?, who));
+        out.push_str(&format!(
+            "* {} {}\n",
+            render_date(heading)?,
+            escape_changelog_percent(&who)
+        ));
         for (index, line) in body.iter().enumerate() {
             out.push_str(&render_body_line(line, index == 0));
             out.push('\n');
@@ -151,14 +157,29 @@ fn parse_heading(line: &str) -> Option<Result<Heading, String>> {
         )));
     };
     let month = u8::try_from(month_index + 1).expect("month index fits");
-    let day_token = tokens.next()?;
+
+    // Weekday + month is the heading shape: running out of
+    // fields after it is an incomplete heading, not body text.
+    macro_rules! heading_field {
+        () => {
+            match tokens.next() {
+                Some(field) => field,
+                None => {
+                    return Some(Err("incomplete .changes heading: fields run out after \
+                         the month; refusing"
+                        .to_owned()));
+                }
+            }
+        };
+    }
+    let day_token = heading_field!();
     let Ok(day) = day_token.parse::<u8>() else {
         return Some(Err(format!(
             ".changes heading day {day_token:?} is not a day number; refusing"
         )));
     };
     // Optional `HH:MM:SS TZ` between the day and the year.
-    let mut next = tokens.next()?;
+    let mut next = heading_field!();
     if next.contains(':') {
         if !valid_time(next) {
             return Some(Err(format!(
@@ -179,7 +200,7 @@ fn parse_heading(line: &str) -> Option<Result<Heading, String>> {
                 ".changes heading time zone {zone:?} is not recognised; refusing"
             )));
         }
-        next = tokens.next()?;
+        next = heading_field!();
     }
     let Ok(year) = next.parse::<i32>() else {
         return Some(Err(format!(
@@ -275,7 +296,7 @@ fn render_body_line(line: &str, first: bool) -> String {
     } else {
         format!("  {}", trimmed.trim_start())
     };
-    let escaped = rendered.replace('%', "%%");
+    let escaped = escape_changelog_percent(&rendered);
     let indent = escaped.len() - escaped.trim_start().len();
     let (head, tail) = escaped.split_at(indent);
     if first && tail.starts_with("%%") {
@@ -349,6 +370,18 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
     }
 
     #[test]
+    fn percent_is_escaped_in_heading_author_and_body() {
+        let text = "Mon Dec  1 2025 - %{lua:print(1)}@example.com\n\n\
+                    - fix\n  %done second line\n";
+        let out = convert_suse_changes(text, false).unwrap();
+        assert!(
+            out.contains("* Mon Dec  1 2025 %%{lua:print(1)}@example.com\n"),
+            "{out}"
+        );
+        assert!(out.contains("  %%done second line\n"), "{out}");
+    }
+
+    #[test]
     fn refuses_outside_the_grammar() {
         for (text, needle) in [
             ("", "no changelog entries"),
@@ -369,6 +402,14 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
                 "descending date order",
             ),
             ("random text\n", "before the first entry heading"),
+            (
+                "Mon Dec  1 2025 - a@example.com\n\n- x\nMon Dec\n",
+                "incomplete .changes heading",
+            ),
+            (
+                "Mon Dec  1 2025 - a@example.com\n\n- x\nMon Dec  1\n",
+                "incomplete .changes heading",
+            ),
         ] {
             let error = convert_suse_changes(text, false).unwrap_err();
             assert!(error.contains(needle), "{text:?}: {error}");

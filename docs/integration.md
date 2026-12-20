@@ -35,7 +35,9 @@ One engine, two caller surfaces:
   removes only a marked root with no build processes running
   in it, `--kill` signals only processes tied to a marked
   root, and `--sysrq` refuses — container isolation has no VM
-  kernel.
+  kernel. Tied-process verification is Linux `/proc` only, so
+  `--wipe` and `--kill` refuse on other platforms naming the
+  platform.
 
 Both surfaces drive the same engine and report the same stage
 vocabulary: `init`, `install`, `scriptlet`, `build`, `artifacts`.

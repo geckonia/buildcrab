@@ -40,7 +40,7 @@ pub use artifacts::{
 };
 pub use build::{is_spec_recipe, rpmbuild_command, rpmbuild_command_for_stage};
 pub use buildconfig::{BuildConfig, SolverHints, Substitute, apply_buildconfig, parse_buildconfig};
-pub use changelog::stamp_changelog;
+pub use changelog::{escape_changelog_percent, stamp_changelog};
 pub use config::{BuildMode, MacroDefine, MacroSet, RpmConfig, Stage, Verbosity};
 pub use failure::{FailureKind, RpmbuildFailure, RpmbuildOutcome, classify_rpmbuild};
 pub use plan::{StagedInput, StagedKind, StagedReport, StagingPlan, TopdirLayout, staging_plan};

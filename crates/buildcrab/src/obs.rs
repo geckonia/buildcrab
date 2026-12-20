@@ -11,6 +11,9 @@
 //! marked root with no build processes running in it, `--kill`
 //! signals only processes tied to a marked root, and `--sysrq`
 //! refuses — container isolation has no VM kernel to sysrq.
+//! Tied-process verification is Linux `/proc` only, so `--wipe`
+//! and `--kill` refuse on other platforms naming the platform
+//! instead of assuming nothing is running.
 //!
 //! Root ownership: a root is engine-owned when it carries a
 //! valid engine marker, is absent, or is empty apart from a
@@ -911,9 +914,11 @@ fn help_text(env: &Env) -> String {
          \x20 --clean     Delete old build root before initializing it\n\n\
          \x20 --wipe      Completely removes build environment and exits.\n\
          \x20             Only a root this engine created (valid marker)\n\
-         \x20             is removed, and only with no build running in it.\n\n\
+         \x20             is removed, and only with no build running in it.\n\
+         \x20             Linux only; refuses elsewhere.\n\n\
          \x20 --kill      Kill the build running in the build root and exit.\n\
-         \x20             Only processes tied to a marked root are signalled.\n\n\
+         \x20             Only processes tied to a marked root are signalled.\n\
+         \x20             Linux only; refuses elsewhere.\n\n\
          \x20 --sysrq C   Refused: container isolation has no VM kernel.\n\n\
          \x20 --changelog Stamp the recipe .changes file onto the spec.\n\n\
          \x20 --no-init   Skip initialization of build root and start with build\n\
@@ -2152,8 +2157,13 @@ fn wipe(args: &ObsArgs, env: &Env) -> i32 {
         Err(message) => return lifecycle_refusal(message),
     };
     // A root with build processes still tied to it is not
-    // wiped from under them; the caller kills first.
-    let running = tied_processes(&root);
+    // wiped from under them; the caller kills first. Where
+    // tied processes cannot be verified (non-Linux), wipe
+    // refuses instead of assuming none are running.
+    let running = match tied_processes(&root, "wipe") {
+        Ok(running) => running,
+        Err(message) => return lifecycle_refusal(message),
+    };
     if !running.is_empty() {
         return lifecycle_refusal(format!(
             "refusing to wipe {}: {} build process(es) still running in it; \
@@ -2181,22 +2191,30 @@ fn kill(args: &ObsArgs, env: &Env) -> i32 {
         Ok(root) => root,
         Err(message) => return lifecycle_refusal(message),
     };
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
-        let _ = root;
-        lifecycle_refusal(
-            "--kill is not supported on this platform: no process table to verify \
-             build processes against the marked root"
-                .to_owned(),
-        )
+        // Tied-process verification is Linux /proc only; refuse
+        // naming the platform rather than exit 0 having
+        // signalled nothing.
+        match tied_processes(&root, "kill") {
+            Err(message) => lifecycle_refusal(message),
+            Ok(_) => {
+                lifecycle_refusal("--kill is not supported on this platform; refusing".to_owned())
+            }
+        }
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
+        let initial = match tied_processes(&root, "kill") {
+            Ok(initial) => initial,
+            Err(message) => return lifecycle_refusal(message),
+        };
         let mut failures: Vec<String> = Vec::new();
-        for pid in tied_processes(&root) {
-            // Re-verify the tie immediately before signalling,
-            // so a pid reused since the scan is not signalled
-            // on stale evidence.
+        for pid in initial {
+            // Re-verify the tie immediately before signalling:
+            // this narrows the pid-reuse race to the window
+            // between the re-check and the signal, it does not
+            // eliminate it.
             if !process_tied_to_root(pid, &root) {
                 continue;
             }
@@ -2219,7 +2237,10 @@ fn kill(args: &ObsArgs, env: &Env) -> i32 {
         // sleep) is a failure the caller must see, not a success.
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let remaining = tied_processes(&root);
+            let remaining = match tied_processes(&root, "kill") {
+                Ok(remaining) => remaining,
+                Err(message) => return lifecycle_refusal(message),
+            };
             if remaining.is_empty() {
                 return 0;
             }
@@ -2252,12 +2273,21 @@ fn sysrq(args: &ObsArgs) -> i32 {
 /// excluded. A process whose links cannot be read is not
 /// proven tied and is never included — signalling requires
 /// positive evidence. Zombies are dead and excluded.
-#[cfg(unix)]
-fn tied_processes(root: &Path) -> Vec<u32> {
+///
+/// Linux `/proc` only: on any other platform, or when `/proc`
+/// cannot be read, this refuses naming the platform instead of
+/// reporting an empty process list the caller would read as
+/// "nothing running".
+#[cfg(target_os = "linux")]
+fn tied_processes(root: &Path, verb: &str) -> Result<Vec<u32>, String> {
     let excluded = self_and_ancestors();
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
+    let entries = fs::read_dir("/proc").map_err(|error| {
+        format!(
+            "refusing to {verb} {}: cannot read /proc to verify build \
+             processes tied to the marked root: {error}",
+            root.display()
+        )
+    })?;
     let mut tied = Vec::new();
     for entry in entries.flatten() {
         let Some(pid) = entry
@@ -2275,15 +2305,21 @@ fn tied_processes(root: &Path) -> Vec<u32> {
         }
     }
     tied.sort_unstable();
-    tied
+    Ok(tied)
 }
 
-#[cfg(not(unix))]
-fn tied_processes(_root: &Path) -> Vec<u32> {
-    Vec::new()
+#[cfg(not(target_os = "linux"))]
+fn tied_processes(root: &Path, verb: &str) -> Result<Vec<u32>, String> {
+    Err(format!(
+        "--{verb} is not supported on {}: cannot verify build processes \
+         tied to {} (tied-process verification is Linux /proc only); \
+         refusing",
+        std::env::consts::OS,
+        root.display()
+    ))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn process_tied_to_root(pid: u32, root: &Path) -> bool {
     ["cwd", "root", "exe"].iter().any(|link| {
         fs::read_link(format!("/proc/{pid}/{link}"))
@@ -2291,7 +2327,7 @@ fn process_tied_to_root(pid: u32, root: &Path) -> bool {
     })
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn process_is_zombie(pid: u32) -> bool {
     // /proc/<pid>/stat: pid (comm) state ppid ...; comm may
     // carry spaces and parentheses, so the state is the first
@@ -2305,7 +2341,7 @@ fn process_is_zombie(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn self_and_ancestors() -> std::collections::BTreeSet<u32> {
     let mut excluded = std::collections::BTreeSet::new();
     let mut pid = std::process::id();
@@ -4226,15 +4262,28 @@ mod tests {
         assert!(root.join(ENGINE_MARKER).is_file());
 
         // Wipe removes a marked root and refuses afterwards.
+        // Non-Linux cannot verify tied processes and refuses,
+        // leaving the marked root in place.
         let wipe_args: Vec<String> = ["--wipe", "--root", root.to_str().unwrap()]
             .iter()
             .map(|arg| (*arg).to_owned())
             .collect();
-        assert_eq!(
-            run_with_env(&wipe_args, &registry().unwrap(), &env(dir.path())),
-            0
-        );
-        assert!(!root.exists());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                run_with_env(&wipe_args, &registry().unwrap(), &env(dir.path())),
+                0
+            );
+            assert!(!root.exists());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                run_with_env(&wipe_args, &registry().unwrap(), &env(dir.path())),
+                1
+            );
+            assert!(root.exists());
+        }
         assert_eq!(
             run_with_env(&wipe_args, &registry().unwrap(), &env(dir.path())),
             1
@@ -4508,12 +4557,24 @@ mod tests {
             "stock"
         );
         assert!(root.join(ENGINE_MARKER).is_file());
-        // The adopted root is engine-owned now: wipe works.
-        assert_eq!(
-            run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
-            0
-        );
-        assert!(!root.exists());
+        // The adopted root is engine-owned now: wipe works on
+        // Linux and refuses elsewhere (unverifiable processes).
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
+                0
+            );
+            assert!(!root.exists());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
+                1
+            );
+            assert!(root.exists());
+        }
     }
 
     #[test]
@@ -4903,12 +4964,10 @@ mod tests {
             ),
             1
         );
-        // Marked root with nothing running: already killed.
+        // Marked root with nothing running: already killed on
+        // Linux; non-Linux cannot verify tied processes and
+        // refuses kill and wipe, leaving the root in place.
         let root = marked_root(dir.path());
-        assert_eq!(
-            run_args(&["--kill", "--root", root.to_str().unwrap()], dir.path()),
-            0
-        );
         // Sysrq refuses before touching the root.
         assert_eq!(
             run_args(
@@ -4918,9 +4977,33 @@ mod tests {
             1
         );
         assert!(root.join(ENGINE_MARKER).exists());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                run_args(&["--kill", "--root", root.to_str().unwrap()], dir.path()),
+                0
+            );
+            assert_eq!(
+                run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
+                0
+            );
+            assert!(!root.exists());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                run_args(&["--kill", "--root", root.to_str().unwrap()], dir.path()),
+                1
+            );
+            assert_eq!(
+                run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
+                1
+            );
+            assert!(root.join(ENGINE_MARKER).exists());
+        }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn kill_signals_only_processes_tied_to_the_marked_root() {
         let dir = tempfile::tempdir().unwrap();
@@ -5335,15 +5418,30 @@ mod tests {
         assert!(y_marked.join(".build.log").is_file());
         assert!(y_marked.join(TOPDIR).join("OTHER/_statistics").is_file());
         assert!(!x_marked.join(".build.log").exists());
-        // Wipe removes the physical root only.
-        assert_eq!(
-            run_args(
-                &["--wipe", "--root", via_link.to_str().unwrap()],
-                dir.path()
-            ),
-            0
-        );
-        assert!(!y_marked.exists());
+        // Wipe removes the physical root only (Linux; refuses
+        // elsewhere, leaving both roots in place).
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                run_args(
+                    &["--wipe", "--root", via_link.to_str().unwrap()],
+                    dir.path()
+                ),
+                0
+            );
+            assert!(!y_marked.exists());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                run_args(
+                    &["--wipe", "--root", via_link.to_str().unwrap()],
+                    dir.path()
+                ),
+                1
+            );
+            assert!(y_marked.exists());
+        }
         assert!(x_marked.join(ENGINE_MARKER).is_file());
     }
 

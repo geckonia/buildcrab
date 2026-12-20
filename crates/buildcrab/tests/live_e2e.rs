@@ -163,6 +163,17 @@ const DEB_HELLO: Case = Case {
     log_marker: "dpkg-deb: building package 'buildcrab-e2e-hello'",
 };
 
+// The .dsc form: dpkg-source extracts the native tarball
+// beside the .dsc into the layout build directory, then
+// dpkg-buildpackage builds there; artifacts land beside the
+// extracted tree.
+const DEB_DSC_HELLO: Case = Case {
+    fixture: "deb/dsc-hello",
+    recipe: "buildcrab-e2e-hello_1.2.3.dsc",
+    artifact_specs: &[("deb", "home/abuild/src/BUILD/*.deb")],
+    ..DEB_HELLO
+};
+
 const DEB_BROKEN: Case = Case {
     fixture: "deb/broken",
     metadata: None,
@@ -974,6 +985,12 @@ fn rpm_broken_fails_closed() {
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
 fn deb_hello_builds() {
     run_case(&DEB_HELLO);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn deb_dsc_hello_builds() {
+    run_case(&DEB_DSC_HELLO);
 }
 
 #[test]

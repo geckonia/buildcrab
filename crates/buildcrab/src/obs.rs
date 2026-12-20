@@ -408,6 +408,16 @@ fn validate_bare_name(flag: &str, value: &str) -> Result<(), String> {
 /// callers pass placed files. The value is never echoed in
 /// errors, as it may carry credentials.
 fn looks_like_url(value: &str) -> bool {
+    // A Windows drive path (`C:\...`, `C:/...`) parses as a
+    // one-letter scheme; it is a placed file, not a URL.
+    let bytes = value.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return false;
+    }
     value.starts_with("//") || url::Url::parse(value).is_ok()
 }
 
@@ -4098,6 +4108,9 @@ mod tests {
         // Plain paths pass.
         assert!(parse_ok(&["--sccache-uri", "/var/cache/sccache.tar"]).sccache);
         assert!(parse_ok(&["--sccache-archive", "cache.tar"]).sccache);
+        // A Windows drive path is a placed file, not a scheme.
+        assert!(!looks_like_url(r"C:\cache\sccache.tar"));
+        assert!(!looks_like_url("C:/cache/sccache.tar"));
     }
 
     #[test]
@@ -4130,6 +4143,9 @@ mod tests {
         assert_eq!(parsed.dependencies.len(), 1);
     }
 
+    // `_service:` names carry colons, illegal in Windows
+    // filenames; the stripping behaviour is a unix property.
+    #[cfg(unix)]
     #[test]
     fn source_view_copies_and_strips_top_level_only() {
         let dir = tempfile::tempdir().unwrap();

@@ -164,7 +164,11 @@ engine turns the pin red and the workaround comes out.
   supplementary groups and the target uid/gid before exec; a
   denied sequence (rootless user namespace gid_map deny
   included) refuses Unsupported naming the construct, never
-  inheriting groups. `engine_setgroups_drop_and_denial` proves
+  inheriting groups. Identity switching is Linux-only: other
+  Unix platforms run exact-identity steps only and refuse a
+  differing identity Unsupported, and non-Unix platforms
+  refuse every step Unsupported.
+  `engine_setgroups_drop_and_denial` proves
   both paths in the smoke tier. The container shape instead
   carries the runtime's numeric-user supplementary default
   (primary gid alone, no `--group-add` ever emitted). No

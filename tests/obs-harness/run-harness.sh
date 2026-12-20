@@ -22,6 +22,10 @@
 # same way fresh instances do. The capture arm additionally
 # snapshots captures after stand-up and before the rebuild, and
 # requires a new capture whose recipe is buildcrab-hello.spec.
+# A snapshot that cannot be taken (transport, HTTP or parse
+# failure) fails before the rebuild is requested: only a
+# successful empty history may baseline at endtime 0, never a
+# failed lookup, or the previous arm's job would pass as fresh.
 #
 # Environment is stand-up.sh's (GEECTL_DIR, HARNESS_STATE, COMPOSE,
 # FRONTEND_PORT, COMPOSE_PROJECT_NAME). WAIT_TIMEOUT_SECONDS bounds
@@ -82,26 +86,66 @@ fail() {
 }
 
 result_code() {
-    # $1 = package; prints its status code, empty when absent.
-    curl -sS "${auth[@]}" "$BASE_URL/build/$PROJECT/_result" 2>/dev/null \
+    # $1 = package; prints its status code, empty when absent or
+    # the lookup fails. Callers treat empty as not-ready and fail
+    # on their deadline, never as success.
+    curl -fsS "${auth[@]}" "$BASE_URL/build/$PROJECT/_result" 2>/dev/null \
         | sed -n "s/.*<status package=\"$1\" code=\"\([^\"]*\)\".*/\1/p" \
-        | head -1
+        | head -1 || true
 }
 
 latest_job() {
     # $1 = package; prints "<endtime> <code>" of its newest
     # job-history entry, empty when it has never completed a job.
+    # Returns nonzero on transport, HTTP or parse failure, so a
+    # failed lookup is never mistaken for an empty history.
     # Attribute order and quote style vary; parse both.
-    local xml
-    xml="$(curl -sS "${auth[@]}" \
+    local xml entries parsed parsed_count
+    xml="$(curl -fsS "${auth[@]}" \
         "$BASE_URL/build/$PROJECT/$REPO/$ARCH/_jobhistory?package=$1&limit=100" \
-        2>/dev/null)" || xml=""
-    printf '%s' "$xml" | tr '\n' ' ' \
+        2>/dev/null)" || return 1
+    # Anchor to the document element (after an optional XML
+    # declaration): a body merely mentioning jobhistlist is not
+    # a history response.
+    local body="$xml"
+    body="${body#"${body%%[![:space:]]*}"}"
+    case "$body" in
+        '<?xml'*'?>'*)
+            body="${body#*?>}"
+            body="${body#"${body%%[![:space:]]*}"}"
+            ;;
+    esac
+    case "$body" in
+        '<jobhistlist>'*|'<jobhistlist '*|'<jobhistlist/'*) ;;
+        *) return 1 ;;
+    esac
+    entries="$(printf '%s' "$xml" | tr '<' '\n' \
+        | grep -Ec '^jobhist([[:space:]/>]|$)' || true)"
+    parsed="$(printf '%s' "$xml" | tr '\n' ' ' \
         | sed "s/<jobhist /\n<jobhist /g" \
         | sed -n \
             -e "s/.*endtime=['\"]\([0-9][0-9]*\)['\"].*code=['\"]\([a-z][a-z]*\)['\"].*/\1 \2/p" \
-            -e "s/.*code=['\"]\([a-z][a-z]*\)['\"].*endtime=['\"]\([0-9][0-9]*\)['\"].*/\2 \1/p" \
-        | sort -n | tail -1
+            -e "s/.*code=['\"]\([a-z][a-z]*\)['\"].*endtime=['\"]\([0-9][0-9]*\)['\"].*/\2 \1/p")"
+    parsed_count="$(printf '%s' "$parsed" | grep -c . || true)"
+    # Every entry in the response must parse; one that does not
+    # could be the newest job, so the snapshot is unusable.
+    [ "$entries" -eq "$parsed_count" ] || return 1
+    if [ -n "$parsed" ]; then
+        printf '%s\n' "$parsed" | sort -n | tail -1
+    fi
+}
+
+snapshot_job_end() {
+    # $1 = package; sets SNAPSHOT_END to the newest job-history
+    # endtime, empty only for a successful empty history. A
+    # failed snapshot fails the run before any rebuild request:
+    # baselining at 0 on failure would let the previous arm's
+    # job pass as this arm's fresh job.
+    local job
+    if ! job="$(latest_job "$1")"; then
+        fail "$1: job-history snapshot failed before rebuild request"
+    fi
+    SNAPSHOT_END="${job%% *}"
 }
 
 request_rebuild() {
@@ -133,7 +177,9 @@ wait_fresh() {
     local job job_end job_code code mismatches=0
     local deadline=$((SECONDS + WAIT_TIMEOUT_SECONDS))
     while true; do
-        job="$(latest_job "$pkg")"
+        # A failed poll proves nothing and accepts nothing; the
+        # deadline below is what fails the wait.
+        job="$(latest_job "$pkg")" || job=""
         job_end="${job%% *}"
         job_code="${job##* }"
         code="$(result_code "$pkg")"
@@ -175,12 +221,13 @@ rebuild_and_wait() {
     # after stand-up (the worker already runs this arm's engine),
     # then request the rebuild explicitly: re-uploading the same
     # spec is not a new revision and dispatches nothing by itself.
-    local pkg="$1" want="$2" before
+    local pkg="$1" want="$2"
     wait_result_present "$pkg"
-    before="$(latest_job "$pkg")"
-    before="${before%% *}"
+    snapshot_job_end "$pkg"
     request_rebuild "$pkg"
-    wait_fresh "$pkg" "$want" "${before:-0}"
+    # SNAPSHOT_END is empty only when the history was
+    # successfully read and empty, so 0 is a true baseline.
+    wait_fresh "$pkg" "$want" "${SNAPSHOT_END:-0}"
 }
 
 wait_unresolvable() {
@@ -260,10 +307,11 @@ BUILD_ENGINE=/harness/capture-shim.sh FIXTURE_TIER="$TIER" \
 # Snapshot after stand-up, immediately before requesting the
 # rebuild: a capture from stand-up or an earlier arm proves
 # nothing about this rebuild.
-captures_before="$(find "$HARNESS_DIR/captures" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort)"
+captures_before="$(find "$HARNESS_DIR/captures" -mindepth 1 -maxdepth 1 -type d | sort)" \
+    || fail "capture snapshot failed before rebuild request"
 wait_result_present buildcrab-hello
-hello_before="$(latest_job buildcrab-hello)"
-hello_before="${hello_before%% *}"
+snapshot_job_end buildcrab-hello
+hello_before="$SNAPSHOT_END"
 request_rebuild buildcrab-hello
 # Gate on the capture itself, for the expected recipe: the result
 # still shows the stock arm's success until the scheduler picks
@@ -273,7 +321,9 @@ capture_dir=""
 deadline=$((SECONDS + WAIT_TIMEOUT_SECONDS))
 while [ -z "$capture_dir" ]; do
     for d in "$HARNESS_DIR"/captures/*/; do
-        [ -f "$d/exit-code" ] && [ -f "$d/argv" ] || continue
+        if [ ! -f "$d/exit-code" ] || [ ! -f "$d/argv" ]; then
+            continue
+        fi
         case "
 $captures_before
 " in

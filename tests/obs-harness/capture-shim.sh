@@ -23,38 +23,63 @@
 #   duration-s  wall seconds the stock engine ran
 # Lifecycle calls (--kill/--wipe/--sysrq) are recorded and
 # delegated the same way; job cleanup must keep working.
+#
+# Recording is the evidence this harness exists for: a build
+# invocation whose recording is incomplete fails closed (exit
+# 1 after delegating) instead of passing with partial evidence.
+# A stock-engine failure keeps its own exit code verbatim.
+# Lifecycle calls only warn, so cleanup is never blocked.
 set -u
 
 stock=${STOCK_ENGINE:-/usr/lib/build/build}
 capture_root=${CAPTURE_DIR:-/harness/captures}
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 dir=$capture_root/$stamp-$$
-mkdir -p "$dir/inputs"
+rec_fail=0
+mkdir -p "$dir/inputs" || rec_fail=1
 
-printf '%s\n' "$@" > "$dir/argv"
-pwd > "$dir/cwd"
+printf '%s\n' "$@" > "$dir/argv" || rec_fail=1
+pwd > "$dir/cwd" || rec_fail=1
 # Record the environment bs_worker gave the engine, with
 # secret-looking values redacted. Redaction is per environment
 # record (NUL-delimited), not per line, so a multiline value
 # cannot leak its continuation lines; surviving multiline values
 # are escaped onto one line. Captures are uploaded as a CI
 # artifact, so the key set errs wide.
-shopt -s nocasematch
-while IFS= read -r -d '' record; do
-    key=${record%%=*}
-    case "$key" in
-        *PASS*|*PWD*|*TOKEN*|*SECRET*|*CREDENTIAL*|*AUTH*|\
-        *KEY*|*PRIVATE*|*SESSION*|*COOKIE*|*DSN*|*BEARER*|*URL*)
-            printf '%s=<redacted>\n' "$key"
-            ;;
-        *)
-            value=${record#*=}
-            value=${value//$'\n'/\\n}
-            printf '%s=%s\n' "$key" "${value//$'\r'/\\r}"
-            ;;
-    esac
-done < <(env -0) | sort > "$dir/env"
-shopt -u nocasematch
+# Capture the raw environment to a private temp file first so
+# the producer's exit status is checked (a process substitution
+# would hide it); the raw file holds secrets and never lands
+# in the uploaded capture.
+env_raw=$(mktemp) || rec_fail=1
+if [ -n "${env_raw:-}" ]; then
+    env -0 > "$env_raw" || rec_fail=1
+    shopt -s nocasematch
+    while IFS= read -r -d '' record; do
+        key=${record%%=*}
+        case "$key" in
+            *PASS*|*PWD*|*TOKEN*|*SECRET*|*CREDENTIAL*|*AUTH*|\
+            *KEY*|*PRIVATE*|*SESSION*|*COOKIE*|*DSN*|*BEARER*|*URL*)
+                printf '%s=<redacted>\n' "$key" || exit 1
+                ;;
+            *)
+                value=${record#*=}
+                value=${value//$'\n'/\\n}
+                printf '%s=%s\n' "$key" "${value//$'\r'/\\r}" || exit 1
+                ;;
+        esac
+    done < "$env_raw" | sort > "$dir/env"
+    env_status=("${PIPESTATUS[@]}")
+    shopt -u nocasematch
+    for st in "${env_status[@]}"; do
+        [ "$st" -eq 0 ] || rec_fail=1
+    done
+    rm -f "$env_raw" || rec_fail=1
+fi
+
+lifecycle=0
+case "${1:-}" in
+    --kill|--wipe|--sysrq) lifecycle=1 ;;
+esac
 
 root=
 prev=
@@ -64,21 +89,41 @@ for arg in "$@"; do
     fi
     prev=$arg
 done
-if [ -n "$root" ] && [ -d "$root" ]; then
-    for f in "$root"/.build.*; do
-        [ -f "$f" ] && cp -a "$f" "$dir/inputs/" 2>/dev/null
-    done
-    ls -la "$root" > "$dir/root-listing" 2>/dev/null
+if [ -n "$root" ]; then
+    if [ -d "$root" ]; then
+        for f in "$root"/.build.*; do
+            if [ -f "$f" ]; then
+                cp -a "$f" "$dir/inputs/" || rec_fail=1
+            fi
+        done
+        ls -la "$root" > "$dir/root-listing" || rec_fail=1
+    elif [ "$lifecycle" -eq 0 ]; then
+        echo "capture-shim: build root $root missing at entry" >&2
+        rec_fail=1
+    fi
 fi
 # The recipe is the final argument on a build invocation.
 for last; do :; done
 if [ -n "${last:-}" ] && [ -f "$last" ]; then
-    cp -a "$last" "$dir/inputs/" 2>/dev/null
+    cp -a "$last" "$dir/inputs/" || rec_fail=1
+elif [ "$lifecycle" -eq 0 ]; then
+    echo "capture-shim: recipe ${last:-<none>} missing at entry" >&2
+    rec_fail=1
 fi
 
 start=$(date +%s)
 "$stock" "$@"
 code=$?
-echo "$code" > "$dir/exit-code"
-echo "$(( $(date +%s) - start ))" > "$dir/duration-s"
+echo "$code" > "$dir/exit-code" || rec_fail=1
+echo "$(( $(date +%s) - start ))" > "$dir/duration-s" || rec_fail=1
+if [ "$rec_fail" -ne 0 ]; then
+    echo "capture-shim: recording incomplete in $dir" >&2
+    # Fail closed only where the capture is the evidence: a
+    # build the stock engine accepted (0 success, 2 unchanged)
+    # must not pass on partial recording. Stock failures and
+    # lifecycle calls keep the stock exit code.
+    if [ "$lifecycle" -eq 0 ] && { [ "$code" -eq 0 ] || [ "$code" -eq 2 ]; }; then
+        exit 1
+    fi
+fi
 exit "$code"

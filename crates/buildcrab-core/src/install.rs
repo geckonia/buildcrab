@@ -56,7 +56,12 @@ pub struct Step {
     pub command: BuildCommand,
     pub run_as: RunAs,
     pub env: BTreeMap<String, String>,
-    /// Working directory inside the root.
+    /// Working directory inside the root. `None` is the root
+    /// itself (`/`), never an executor default such as the
+    /// build user's home: relative argv (staged `deps/...`
+    /// install paths, `rpm --root .`) resolves against the
+    /// root. Use [`Step::effective_workdir`], the one
+    /// definition of this rule.
     pub workdir: Option<PosixPath>,
     /// A failing step is recorded and execution continues.
     pub allow_failure: bool,
@@ -107,6 +112,14 @@ impl Step {
     pub fn with_workdir(mut self, workdir: PosixPath) -> Self {
         self.workdir = Some(workdir);
         self
+    }
+
+    /// The directory this step runs in, inside the root:
+    /// `workdir` when set, the root itself (`/`) when `None`.
+    /// Every executor runs the step here; no executor may
+    /// substitute its own default.
+    pub fn effective_workdir(&self) -> PosixPath {
+        self.workdir.clone().unwrap_or_else(PosixPath::root)
     }
 
     pub fn with_allow_failure(mut self, allow_failure: bool) -> Self {
@@ -336,6 +349,8 @@ impl std::error::Error for ExecutorError {}
 /// the mechanism (container invocation, in-root exec), capture
 /// combined output, and kill the step at `timeout` when given;
 /// the plan executor owns ordering, timing, and failure typing.
+/// The step runs in [`Step::effective_workdir`]: `None` is the
+/// root itself in every executor.
 pub trait StepExecutor {
     fn run_step(
         &mut self,
@@ -635,6 +650,20 @@ mod tests {
             .find(|metric| metric.name == name)
             .map(|metric| metric.counter.count)
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn effective_workdir_none_is_root_and_some_is_kept() {
+        let install = step("install", InstallPhase::Bulk);
+        assert_eq!(install.workdir, None);
+        assert_eq!(install.effective_workdir().as_str(), "/");
+        let build = Step::build(
+            "build",
+            BuildCommand::new("build-tool", Vec::new()).unwrap(),
+        );
+        assert_eq!(build.effective_workdir().as_str(), "/");
+        let explicit = install.with_workdir(PosixPath::new("/home/abuild/src").unwrap());
+        assert_eq!(explicit.effective_workdir().as_str(), "/home/abuild/src");
     }
 
     #[test]

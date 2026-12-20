@@ -51,6 +51,11 @@ impl PosixPath {
         Ok(Self(path))
     }
 
+    /// The root itself (`/`).
+    pub fn root() -> Self {
+        Self("/".to_owned())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -1493,8 +1498,8 @@ pub struct ContainerSpec {
     pub command: BuildCommand,
     pub run_as: RunAs,
     pub env: BTreeMap<String, String>,
-    /// Working directory inside the root; defaults to the build
-    /// user's home.
+    /// Working directory inside the root; `None` is the root
+    /// itself, the same rule as `Step::effective_workdir`.
     pub workdir: Option<PosixPath>,
     pub network: NetworkMode,
     pub limits: ResourceLimits,
@@ -1633,10 +1638,7 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
     }
     args.push(format!("--user={uid}:{gid}"));
 
-    let workdir = spec
-        .workdir
-        .clone()
-        .unwrap_or_else(|| spec.root.user.home.clone());
+    let workdir = spec.workdir.clone().unwrap_or_else(PosixPath::root);
     args.push(format!(
         "--workdir={}",
         spec.root.mount_point.join_path(&workdir)
@@ -2474,7 +2476,7 @@ impl StepExecutor for ContainerExecutor {
     ) -> Result<StepOutcome, ExecutorError> {
         let mut env = self.base_env.clone();
         env.extend(step.env.iter().map(|(k, v)| (k.clone(), v.clone())));
-        let mut spec = ContainerSpec::new(
+        let spec = ContainerSpec::new(
             self.engine,
             self.image.clone(),
             self.root.clone(),
@@ -2483,12 +2485,12 @@ impl StepExecutor for ContainerExecutor {
         .map_err(|error| ExecutorError::invocation(error.to_string()))?
         .with_run_as(step.run_as)
         .with_env(env)
+        // The step's effective workdir always: `None` is the
+        // root, so root-relative install argv resolves there.
+        .with_workdir(step.effective_workdir())
         .with_network(self.network)
         .with_limits(self.limits)
         .with_extra_binds(self.extra_binds.clone());
-        if let Some(workdir) = &step.workdir {
-            spec = spec.with_workdir(workdir.clone());
-        }
         let invocation = build_invocation(&spec)
             .map_err(|error| ExecutorError::invocation(error.to_string()))?;
         let outcome = self
@@ -2559,6 +2561,7 @@ mod tests {
             "HOME".to_owned(),
             "/home/abuild".to_owned(),
         )]))
+        .with_workdir(PosixPath::new("/home/abuild").unwrap())
         .with_limits(ResourceLimits {
             cpus_milli: Some(2500),
             memory_bytes: Some(1 << 30),
@@ -3939,6 +3942,33 @@ mod tests {
             invocations[1]
                 .args
                 .contains(&"--userns=keep-id:uid=1000,gid=1000".to_owned())
+        );
+        // No step workdir is the root itself, not the build
+        // user's home: root-relative argv resolves there.
+        assert!(
+            invocations[1]
+                .args
+                .contains(&"--workdir=/buildroot".to_owned()),
+            "{:?}",
+            invocations[1].args
+        );
+    }
+
+    #[test]
+    fn container_spec_without_workdir_defaults_to_root() {
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_run_as(RunAs::BuildUser);
+        let invocation = build_invocation(&spec).unwrap();
+        assert!(
+            invocation.args.contains(&"--workdir=/buildroot".to_owned()),
+            "{:?}",
+            invocation.args
         );
     }
 

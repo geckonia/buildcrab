@@ -56,6 +56,15 @@ pub struct Output {
     /// Backend-defined kind, e.g. `rpm`, `deb`, `pkg.tar.zst`,
     /// `flatpak-bundle`, `oci-image`. Opaque to the core.
     pub kind: String,
+    /// The name is a placeholder for a package name that cannot
+    /// be known before the build (no static declaration form):
+    /// the output is satisfied by a distinct produced artifact
+    /// of `kind` alone, in declaration-less and
+    /// provider-owns-root plans. Engine-root plans carry a
+    /// static declaration, so a placeholder name there is
+    /// refused at plan validation. A non-placeholder name is
+    /// always matched against the produced file name.
+    pub name_is_placeholder: bool,
 }
 
 /// What a backend needs and produces for one build, declared before
@@ -166,8 +175,11 @@ impl Claimed {
     }
 
     /// Whether this entry claims the request target in `mode`.
-    pub fn matches(&self, request: &BuildRequest, mode: ExecutionMode) -> bool {
-        self.distro == request.distro().id()
+    /// `format` is the claiming backend's id: an entry for another
+    /// format never claims this backend's target.
+    pub fn matches(&self, format: &str, request: &BuildRequest, mode: ExecutionMode) -> bool {
+        self.format == format
+            && self.distro == request.distro().id()
             && self.mode == mode
             && self
                 .release
@@ -269,44 +281,216 @@ impl BuildPlan {
         self
     }
 
-    /// Validate plan-internal invariants: root-relative clean
-    /// paths, unique staging destinations and config paths, build
-    /// steps in the build stage with unique ids. The engine runs
-    /// this at init; a plan that fails is refused, never repaired.
+    /// Validate plan-internal invariants: a non-empty declaration
+    /// with unique inputs, dependencies, and outputs; every
+    /// declared output kind collected by an artifact spec;
+    /// root-relative clean staging, config, and directory paths
+    /// with no destination collisions (including ancestor
+    /// collisions); build steps in the build stage with no install
+    /// phase; step ids unique across install and build steps. The
+    /// engine runs this at init; a plan that fails is refused,
+    /// never repaired.
     pub fn validate(&self) -> Result<(), BackendError> {
-        let mut destinations = std::collections::BTreeSet::new();
-        for entry in &self.staging {
-            validate_root_relative("staging destination", &entry.destination)?;
-            if !destinations.insert(entry.destination.clone()) {
-                return Err(BackendError::Unsupported(format!(
-                    "staging destination {:?} is named more than once",
-                    entry.destination
+        let unsupported = |message: String| BackendError::Unsupported(message);
+        if self.declaration.outputs.is_empty() {
+            return Err(unsupported(
+                "declaration carries no outputs; a build that produces nothing is not a plan"
+                    .into(),
+            ));
+        }
+        let mut input_names = std::collections::BTreeSet::new();
+        for input in &self.declaration.inputs {
+            if input.name.is_empty() || input.name.chars().any(|c| c.is_control()) {
+                return Err(unsupported(format!(
+                    "declared input name {:?} is empty or carries control characters",
+                    input.name
                 )));
             }
+            if !input_names.insert(input.name.clone()) {
+                return Err(unsupported(format!(
+                    "declaration repeats input name {:?}",
+                    input.name
+                )));
+            }
+            if let InputSource::File(path) = &input.source
+                && !path.is_absolute()
+            {
+                // Relative input files are source-tree-relative
+                // and component-clean; absolute ones are checked
+                // physically inside the source tree by the engine.
+                validate_root_relative("declared input file", path)?;
+            }
+        }
+        let mut dependency_names = std::collections::BTreeSet::new();
+        for dependency in &self.declaration.dependencies {
+            if dependency.name.is_empty()
+                || dependency
+                    .name
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(unsupported(format!(
+                    "declared dependency name {:?} is empty or carries whitespace",
+                    dependency.name
+                )));
+            }
+            if !dependency_names.insert((dependency.name.clone(), dependency.constraint.clone())) {
+                return Err(unsupported(format!(
+                    "declaration repeats dependency {:?}",
+                    dependency.name
+                )));
+            }
+        }
+        let mut outputs = std::collections::BTreeSet::new();
+        for output in &self.declaration.outputs {
+            if output.name.is_empty() || output.name.chars().any(|c| c.is_control()) {
+                return Err(unsupported(format!(
+                    "declared output name {:?} is empty or carries control characters",
+                    output.name
+                )));
+            }
+            if output.kind.is_empty()
+                || output
+                    .kind
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(unsupported(format!(
+                    "declared output {:?} kind {:?} is empty or carries whitespace",
+                    output.name, output.kind
+                )));
+            }
+            if !outputs.insert((output.name.clone(), output.kind.clone())) {
+                return Err(unsupported(format!(
+                    "declaration repeats output {:?} of kind {:?}",
+                    output.name, output.kind
+                )));
+            }
+            if output.name_is_placeholder && self.mode == ExecutionMode::EngineRoot {
+                return Err(unsupported(format!(
+                    "declared output {:?} of kind {:?} carries a placeholder name in \
+                     engine-root mode, which requires a static declaration",
+                    output.name, output.kind
+                )));
+            }
+            if !self
+                .artifact_specs
+                .iter()
+                .any(|spec| spec.kind() == output.kind)
+            {
+                return Err(unsupported(format!(
+                    "declared output {:?} of kind {:?} is collected by no artifact spec",
+                    output.name, output.kind
+                )));
+            }
+        }
+        if self.build_steps.is_empty() {
+            return Err(unsupported("plan carries no build steps".into()));
+        }
+        if self.artifact_specs.is_empty() {
+            return Err(unsupported("plan carries no artifact specs".into()));
+        }
+        let mut specs = std::collections::BTreeSet::new();
+        for spec in &self.artifact_specs {
+            if !specs.insert((spec.kind().to_owned(), spec.pattern().to_owned())) {
+                return Err(unsupported(format!(
+                    "artifact spec {:?} for kind {:?} is declared more than once",
+                    spec.pattern(),
+                    spec.kind()
+                )));
+            }
+        }
+        if self.mode == ExecutionMode::DeclarationLess && !self.install.is_empty() {
+            return Err(unsupported(
+                "plan carries install steps in declaration-less mode".into(),
+            ));
+        }
+        let mut destinations: Vec<PathBuf> = Vec::new();
+        for entry in &self.staging {
+            if entry.label.is_empty() || entry.label.chars().any(|c| c.is_control()) {
+                return Err(unsupported(format!(
+                    "staging label {:?} is empty or carries control characters",
+                    entry.label
+                )));
+            }
+            validate_root_relative("staging destination", &entry.destination)?;
+            if let StagingSource::File(path) = &entry.source
+                && !path.is_absolute()
+            {
+                validate_root_relative("staging source", path)?;
+            }
+            destinations.push(entry.destination.clone());
         }
         for file in &self.config_files {
             validate_root_relative("config file path", &file.path)?;
-            if !destinations.insert(file.path.clone()) {
-                return Err(BackendError::Unsupported(format!(
-                    "config file path {:?} collides with a staged file",
-                    file.path
+            if file.mode > 0o777 {
+                return Err(unsupported(format!(
+                    "config file {:?} mode {:o} carries bits beyond 0777",
+                    file.path, file.mode
                 )));
             }
+            destinations.push(file.path.clone());
         }
+        for (index, destination) in destinations.iter().enumerate() {
+            for earlier in &destinations[..index] {
+                if destination == earlier
+                    || destination.starts_with(earlier)
+                    || earlier.starts_with(destination)
+                {
+                    return Err(unsupported(format!(
+                        "staging or config destination {destination:?} collides with {earlier:?}"
+                    )));
+                }
+            }
+        }
+        let mut directories = std::collections::BTreeSet::new();
         for directory in &self.directories {
             validate_root_relative("plan directory", directory)?;
+            if !directories.insert(directory.clone()) {
+                return Err(unsupported(format!(
+                    "plan directory {directory:?} is named more than once"
+                )));
+            }
+            for destination in &destinations {
+                if directory == destination || directory.starts_with(destination) {
+                    return Err(unsupported(format!(
+                        "plan directory {directory:?} collides with staged file {destination:?}"
+                    )));
+                }
+            }
         }
         for step in &self.build_steps {
             if step.stage != Stage::Build {
-                return Err(BackendError::Unsupported(format!(
+                return Err(unsupported(format!(
                     "build step {:?} is in stage {}, not build",
                     step.id,
                     step.stage.name()
                 )));
             }
+            if let Some(phase) = step.phase {
+                return Err(unsupported(format!(
+                    "build step {:?} carries install phase {}",
+                    step.id,
+                    phase.name()
+                )));
+            }
         }
         validate_steps(&self.build_steps)
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+        let install_ids: std::collections::BTreeSet<&str> = self
+            .install
+            .steps()
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        for step in &self.build_steps {
+            if install_ids.contains(step.id.as_str()) {
+                return Err(unsupported(format!(
+                    "step id {:?} is used by both an install step and a build step",
+                    step.id
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -344,8 +528,15 @@ impl BuildPlan {
 }
 
 fn validate_root_relative(what: &str, path: &Path) -> Result<(), BackendError> {
+    // components() drops interior `.` segments, so the raw
+    // spelling is checked for them as well.
+    let has_current_dir = path.to_str().is_some_and(|text| {
+        text.split(std::path::is_separator)
+            .any(|segment| segment == ".")
+    });
     let clean = !path.as_os_str().is_empty()
         && !path.is_absolute()
+        && !has_current_dir
         && path
             .components()
             .all(|component| matches!(component, Component::Normal(_)));
@@ -353,7 +544,7 @@ fn validate_root_relative(what: &str, path: &Path) -> Result<(), BackendError> {
         Ok(())
     } else {
         Err(BackendError::Unsupported(format!(
-            "{what} {path:?} must be a component-clean root-relative path"
+            "{what} must be a component-clean root-relative path"
         )))
     }
 }
@@ -363,11 +554,51 @@ fn validate_root_relative(what: &str, path: &Path) -> Result<(), BackendError> {
 /// staging cannot drift.
 /// Root-relative path in POSIX form for argv, specs, and config
 /// inside the prepared root, independent of host separators.
-pub fn posix_path(path: &Path) -> String {
-    path.components()
-        .map(|component| component.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
+/// Absolute paths, parent or current-directory components, and
+/// non-UTF-8 components are refused rather than lossily rendered
+/// into a different in-root path.
+pub fn posix_path(path: &Path) -> Result<String, BackendError> {
+    validate_root_relative("posix path", path)?;
+    let mut parts = Vec::new();
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            return Err(BackendError::Unsupported(
+                "posix path must be a component-clean root-relative path".into(),
+            ));
+        };
+        let Some(part) = part.to_str() else {
+            return Err(BackendError::Unsupported(
+                "posix path is not valid UTF-8".into(),
+            ));
+        };
+        parts.push(part);
+    }
+    Ok(parts.join("/"))
+}
+
+/// Resolve the request recipe to the physical file it names and
+/// refuse a recipe that escapes the source tree, for every
+/// backend: an absolute recipe outside the sources, a symlinked
+/// recipe pointing outside, and a `..` through a symlinked
+/// directory all escape. The engine runs this before planning;
+/// backends call it before reading the recipe in `declare`.
+pub fn recipe_inside_sources(request: &BuildRequest) -> Result<PathBuf, BackendError> {
+    let sources = crate::paths::physical_path(request.sources()).map_err(|error| {
+        BackendError::Unsupported(format!("cannot resolve source tree: {error}"))
+    })?;
+    let joined = if request.recipe().is_absolute() {
+        request.recipe().to_owned()
+    } else {
+        request.sources().join(request.recipe())
+    };
+    let recipe = crate::paths::physical_path(&joined)
+        .map_err(|error| BackendError::Unsupported(format!("cannot resolve recipe: {error}")))?;
+    if !crate::paths::is_within(&recipe, &sources) {
+        return Err(BackendError::Unsupported(
+            "recipe resolves outside the source tree".into(),
+        ));
+    }
+    Ok(recipe)
 }
 
 pub fn dependency_staging_path(index: usize, dependency: &DependencyRef) -> PathBuf {
@@ -436,6 +667,7 @@ pub fn validate_request_fields(
         ("metadata", !request.metadata().is_empty()),
         ("memory_bytes", request.memory_bytes().is_some()),
         ("disk_bytes", request.disk_bytes().is_some()),
+        ("build_user", request.build_user().is_some()),
     ];
     for (field, set) in fields {
         if set && !supported.contains(&field) {
@@ -537,6 +769,21 @@ pub trait RecipeBackend: Send + Sync {
         &[]
     }
 
+    /// Request fields this backend honours, by contract field
+    /// name. The engine refuses every set field outside this list
+    /// at init for every backend; declaring support here is the
+    /// only way a field is honoured, never by ignoring it.
+    fn supported_request_fields(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Dependency flags this backend honours, by flag name. The
+    /// engine refuses every set flag outside this list at init
+    /// for every backend (`vminstall` is refused regardless).
+    fn supported_dependency_flags(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Declare inputs/deps/outputs for a request without building,
     /// so the caller can resolve and materialize before sending it.
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError>;
@@ -569,6 +816,21 @@ pub trait RecipeBackend: Send + Sync {
 
     /// Info-output form of this backend.
     fn info(&self) -> Result<BackendInfo, BackendError> {
+        if self.execution_modes().is_empty() {
+            return Err(BackendError::Unsupported(format!(
+                "backend {:?} declares no execution modes",
+                self.id()
+            )));
+        }
+        for entry in self.claimed() {
+            if entry.format != self.id() {
+                return Err(BackendError::Unsupported(format!(
+                    "claimed entry format {:?} does not name backend {:?}",
+                    entry.format,
+                    self.id()
+                )));
+            }
+        }
         let claimed = self
             .claimed()
             .iter()
@@ -749,6 +1011,7 @@ mod tests {
                 outputs: vec![Output {
                     name: "pkg".into(),
                     kind: "stub-package".into(),
+                    name_is_placeholder: false,
                 }],
             })
         }
@@ -778,9 +1041,51 @@ mod tests {
     #[test]
     fn posix_path_uses_forward_slashes() {
         assert_eq!(
-            posix_path(&PathBuf::from("SOURCES").join("sub").join("recipe")),
+            posix_path(&PathBuf::from("SOURCES").join("sub").join("recipe")).unwrap(),
             "SOURCES/sub/recipe"
         );
+    }
+
+    #[test]
+    fn posix_path_refuses_absolute_parent_and_current_components() {
+        for path in ["/etc/passwd", "../escape", "a/../b", "a/./b", ".", ""] {
+            assert!(posix_path(Path::new(path)).is_err(), "accepted {path:?}");
+        }
+        // The refusal names the construct, never the caller path.
+        let error = posix_path(Path::new("/secret-token/escape")).unwrap_err();
+        assert!(error.to_string().contains("posix path"), "{error}");
+        assert!(!error.to_string().contains("secret-token"), "{error}");
+    }
+
+    #[test]
+    fn recipe_outside_sources_error_names_no_caller_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("secret-token-sources");
+        std::fs::create_dir_all(&sources).unwrap();
+        let outside = dir.path().join("secret-token-recipe.stub");
+        std::fs::write(&outside, "recipe\n").unwrap();
+        let request = BuildRequest::new(
+            None,
+            &outside,
+            &sources,
+            "x86_64",
+            crate::contract::DistroConfig::new("example").unwrap(),
+            crate::contract::RootLayout::new(if cfg!(windows) {
+                r"C:\build\root"
+            } else {
+                "/build/root"
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let error = recipe_inside_sources(&request).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("recipe resolves outside the source tree"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("secret-token"), "{error}");
     }
 
     #[test]
@@ -907,5 +1212,98 @@ mod tests {
             StubBackend::stub().plan(&PlanContext::new(&request(), ExecutionMode::EngineRoot)),
             Err(BackendError::Unsupported(_))
         ));
+    }
+
+    fn valid_plan() -> BuildPlan {
+        BuildPlan::new(
+            Declaration {
+                inputs: vec![Input {
+                    name: "recipe".into(),
+                    source: InputSource::File(PathBuf::from("x.stub")),
+                }],
+                dependencies: vec![Dependency {
+                    name: "compiler".into(),
+                    constraint: None,
+                }],
+                outputs: vec![Output {
+                    name: "pkg".into(),
+                    kind: "stub-package".into(),
+                    name_is_placeholder: false,
+                }],
+            },
+            ExecutionMode::EngineRoot,
+        )
+        .with_install(
+            InstallPlan::new(vec![Step::install(
+                "install",
+                crate::install::InstallPhase::Bulk,
+                BuildCommand::new("install-tool", Vec::new()).unwrap(),
+            )])
+            .unwrap(),
+        )
+        .with_build_steps(vec![Step::build(
+            "build",
+            BuildCommand::new("build-tool", Vec::new()).unwrap(),
+        )])
+        .with_artifact_specs(vec![
+            crate::artifacts::ArtifactSpec::new("stub-package", "OTHER/*.stub").unwrap(),
+        ])
+    }
+
+    #[test]
+    fn plan_validation_enforces_declaration_and_step_invariants() {
+        assert!(valid_plan().validate().is_ok());
+
+        // Empty outputs.
+        let mut plan = valid_plan();
+        plan.declaration.outputs.clear();
+        assert!(plan.validate().is_err());
+        // Duplicate outputs.
+        let mut plan = valid_plan();
+        plan.declaration.outputs.push(Output {
+            name: "pkg".into(),
+            kind: "stub-package".into(),
+            name_is_placeholder: false,
+        });
+        assert!(plan.validate().is_err());
+        // Duplicate dependencies.
+        let mut plan = valid_plan();
+        plan.declaration.dependencies.push(Dependency {
+            name: "compiler".into(),
+            constraint: None,
+        });
+        assert!(plan.validate().is_err());
+        // Declared output kind no spec collects.
+        let mut plan = valid_plan();
+        plan.declaration.outputs[0].kind = "other-kind".into();
+        assert!(plan.validate().is_err());
+        // Install/build step id collision.
+        let plan = valid_plan().with_build_steps(vec![Step::build(
+            "install",
+            BuildCommand::new("build-tool", Vec::new()).unwrap(),
+        )]);
+        assert!(plan.validate().is_err());
+        // Build step carrying an install phase.
+        let mut step = Step::build(
+            "build",
+            BuildCommand::new("build-tool", Vec::new()).unwrap(),
+        );
+        step.phase = Some(crate::install::InstallPhase::Bulk);
+        let plan = valid_plan().with_build_steps(vec![step]);
+        assert!(plan.validate().is_err());
+        // Staging destination ancestor collision.
+        let plan = valid_plan().with_staging(vec![
+            StagingEntry {
+                label: "a".into(),
+                source: StagingSource::File(PathBuf::from("a")),
+                destination: PathBuf::from("SOURCES/a"),
+            },
+            StagingEntry {
+                label: "b".into(),
+                source: StagingSource::File(PathBuf::from("b")),
+                destination: PathBuf::from("SOURCES/a/b"),
+            },
+        ]);
+        assert!(plan.validate().is_err());
     }
 }

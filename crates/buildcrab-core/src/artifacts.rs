@@ -408,7 +408,9 @@ pub struct Manifest {
 impl Manifest {
     /// Sum of artifact sizes.
     pub fn total_size(&self) -> u64 {
-        self.artifacts.iter().map(|artifact| artifact.size).sum()
+        self.artifacts
+            .iter()
+            .fold(0u64, |total, artifact| total.saturating_add(artifact.size))
     }
 
     /// Deterministic JSON: fixed field order, artifacts sorted by
@@ -810,7 +812,7 @@ fn hash_file(
             break;
         }
         hasher.update(&buffer[..read]);
-        size += read as u64;
+        size = size.saturating_add(read as u64);
     }
     let sha256 = hasher
         .finalize()

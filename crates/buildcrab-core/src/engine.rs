@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256};
 use crate::artifacts::{ArtifactError, collect_partial};
 use crate::backend::{
     BackendError, BuildPlan, InputSource, PlanContext, RecipeBackend, Registry, StagingSource,
-    dependency_staging_path,
+    dependency_staging_path, recipe_inside_sources, validate_dependency_flags,
+    validate_request_fields,
 };
 use crate::contract::{
     ArtifactManifest, ArtifactRef, BuildRequest, ErrorKind, ExecutionMode, Info, MetricCounter,
@@ -156,7 +157,12 @@ pub fn run(
         &state.metrics,
     );
     state.add_duration(Stage::Artifacts, collect_started.elapsed());
-    state.manifest = contract_manifest(&manifest, error.is_none());
+    let (contract, conversion_error) = contract_manifest(&manifest, error.is_none());
+    state.manifest = contract;
+    if let Some(failure) = conversion_error {
+        state.manifest = incomplete(state.manifest.clone());
+        return state.finish_failure(request, Stage::Artifacts, failure, None);
+    }
     if let Some(error) = error {
         let failure = artifact_failure(&error);
         return state.finish_failure(request, Stage::Artifacts, failure, None);
@@ -274,7 +280,8 @@ impl RunState {
     }
 
     fn add_duration(&mut self, stage: Stage, duration: Duration) {
-        *self.durations.entry(stage).or_default() += duration;
+        let entry = self.durations.entry(stage).or_default();
+        *entry = entry.saturating_add(duration);
     }
 
     fn stage_duration(&self, stage: Stage) -> Duration {
@@ -289,9 +296,15 @@ impl RunState {
     }
 
     fn mark_skipped(&mut self, stage: Stage, reason: &str) {
-        if let Ok(result) = StageResult::skipped(stage, sanitize_message(reason)) {
-            self.stages.insert(stage, result);
-        }
+        let result =
+            StageResult::skipped(stage, sanitize_stage_message(reason)).unwrap_or_else(|error| {
+                self.log(format!(
+                    "skip reason for stage {} is not representable ({error}): {reason}",
+                    stage.name()
+                ));
+                StageResult::skipped(stage, "not run").expect("static skip reason is valid")
+            });
+        self.stages.insert(stage, result);
     }
 
     fn mark_failed(&mut self, stage: Stage, exit_code: Option<i32>, message: &str) {
@@ -299,9 +312,13 @@ impl RunState {
             stage,
             self.stage_duration(stage),
             exit_code.filter(|code| *code != 0),
-            sanitize_message(message),
+            sanitize_stage_message(message),
         )
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|error| {
+            self.log(format!(
+                "failure message for stage {} is not representable ({error}): {message}",
+                stage.name()
+            ));
             StageResult::failed(
                 stage,
                 self.stage_duration(stage),
@@ -333,17 +350,21 @@ impl RunState {
         }
     }
 
+    /// The build deadline as an instant, when it is representable.
+    /// A timeout too large to add to the start instant never
+    /// expires within any representable duration, so it yields no
+    /// deadline instead of panicking on overflow.
     fn deadline(&self, request: &BuildRequest) -> Option<Instant> {
         request
             .timeout_secs()
-            .map(|secs| self.started + Duration::from_secs(secs.get()))
+            .and_then(|secs| self.started.checked_add(Duration::from_secs(secs.get())))
     }
 
     fn check_deadline(&self, request: &BuildRequest, stage: Stage) -> Result<(), Failure> {
-        if self
-            .deadline(request)
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        let expired = request
+            .timeout_secs()
+            .is_some_and(|secs| self.started.elapsed() >= Duration::from_secs(secs.get()));
+        if expired {
             Err(Failure::new(
                 ErrorKind::Caller,
                 format!(
@@ -381,7 +402,7 @@ impl RunState {
                 for step in &completed {
                     self.log_step(step);
                     self.add_duration(step.stage, step.duration);
-                    accounted += step.duration;
+                    accounted = accounted.saturating_add(step.duration);
                 }
                 let remaining = segment_started.elapsed().saturating_sub(accounted);
                 self.add_duration(error.stage(), remaining);
@@ -415,29 +436,52 @@ impl RunState {
         if !request.root_layout().root().is_dir() {
             return;
         }
-        let (manifest, _error) = collect_partial(
+        let (manifest, error) = collect_partial(
             request.root_layout().root(),
             backend,
             plan.artifact_specs(),
             &self.metrics,
         );
-        self.manifest = contract_manifest(&manifest, false);
+        if let Some(error) = error {
+            self.log(format!("partial artifact collection: {error}"));
+        }
+        let (contract, conversion_error) = contract_manifest(&manifest, false);
+        if let Some(failure) = conversion_error {
+            self.log(format!(
+                "partial manifest conversion: {}",
+                failure.diagnostic
+            ));
+        }
+        self.manifest = contract;
     }
 
-    fn counters(&self) -> Vec<MetricCounter> {
-        self.metrics
-            .snapshot()
-            .into_iter()
-            .filter_map(|snapshot| {
-                MetricCounter::new(
-                    snapshot.name,
-                    snapshot.counter.count,
-                    u64::try_from(snapshot.counter.total.as_millis()).unwrap_or(u64::MAX),
-                    u64::try_from(snapshot.counter.max.as_millis()).unwrap_or(u64::MAX),
-                )
-                .ok()
-            })
-            .collect()
+    fn counters(&mut self) -> Vec<MetricCounter> {
+        let mut counters = Vec::new();
+        let mut dropped = 0u64;
+        for snapshot in self.metrics.snapshot() {
+            match MetricCounter::new(
+                snapshot.name.clone(),
+                snapshot.counter.count,
+                u64::try_from(snapshot.counter.total.as_millis()).unwrap_or(u64::MAX),
+                u64::try_from(snapshot.counter.max.as_millis()).unwrap_or(u64::MAX),
+            ) {
+                Ok(counter) => counters.push(counter),
+                Err(error) => {
+                    dropped += 1;
+                    self.log(format!(
+                        "counter {:?} is not representable ({error}); counted under engine.counter_error",
+                        snapshot.name
+                    ));
+                }
+            }
+        }
+        if dropped > 0 {
+            counters.push(
+                MetricCounter::new("engine.counter_error", dropped, 0, 0)
+                    .expect("static counter name is valid"),
+            );
+        }
+        counters
     }
 
     fn stage_results(&mut self, failed: Option<Stage>) -> Vec<StageResult> {
@@ -454,7 +498,11 @@ impl RunState {
         }
         Stage::ALL
             .into_iter()
-            .filter_map(|stage| self.stages.get(&stage).cloned())
+            .map(|stage| {
+                self.stages.get(&stage).cloned().unwrap_or_else(|| {
+                    StageResult::skipped(stage, "not run").expect("static skip reason is valid")
+                })
+            })
             .collect()
     }
 
@@ -470,6 +518,8 @@ impl RunState {
                 format!("cannot create log directory {}: {error}", parent.display())
             })?;
         }
+        break_hardlink(path)
+            .map_err(|error| format!("cannot replace log {}: {error}", path.display()))?;
         let mut content = self.log.join("\n");
         content.push('\n');
         fs::write(path, content)
@@ -486,6 +536,8 @@ impl RunState {
             self.metrics.increment(&format!("builds.{backend}.ok"));
         }
         self.metrics.increment("engine.run.ok");
+        let counters = self.counters();
+        let stages = self.stage_results(None);
         let log_path = match self.write_log(request) {
             Ok(path) => path,
             Err(diagnostic) => {
@@ -498,13 +550,12 @@ impl RunState {
                 );
             }
         };
-        let stages = self.stage_results(None);
         Verdict::success(
             ENGINE_VERSION,
             self.backend.clone(),
             self.manifest.clone(),
             stages,
-            self.counters(),
+            counters,
             log_path,
         )
         .and_then(|verdict| verdict.with_unchanged(unchanged))
@@ -541,11 +592,24 @@ impl RunState {
             self.metrics.increment(&format!("builds.{backend}.error"));
         }
         self.metrics.increment("engine.run.error");
+        let retry = if matches!(failure.kind, ErrorKind::Engine | ErrorKind::Caller) {
+            failure.retry
+        } else {
+            if failure.retry != RetryHint::None {
+                self.log(format!(
+                    "retry hint {} does not apply to {} failures; dropped",
+                    failure.retry.name(),
+                    failure.kind.name()
+                ));
+            }
+            RetryHint::None
+        };
+        let counters = self.counters();
+        let stages = self.stage_results(Some(stage));
         let (log_path, diagnostic) = match self.write_log(request) {
             Ok(path) => (path, failure.diagnostic.clone()),
             Err(log_error) => (None, format!("{}; {log_error}", failure.diagnostic)),
         };
-        let stages = self.stage_results(Some(stage));
         Verdict::failure(
             ENGINE_VERSION,
             self.backend.clone(),
@@ -554,10 +618,10 @@ impl RunState {
             sanitize_message(&diagnostic),
             self.manifest.clone(),
             stages,
-            self.counters(),
+            counters,
             log_path,
         )
-        .and_then(|verdict| verdict.with_retry(failure.retry))
+        .and_then(|verdict| verdict.with_retry(retry))
         .unwrap_or_else(|error| {
             Verdict::stable_refusal(
                 ENGINE_VERSION,
@@ -587,28 +651,107 @@ fn sanitize_message(message: &str) -> String {
     }
 }
 
+/// One-line form of a diagnostic for a stage result: the first
+/// non-empty line, plus a count of the remaining lines so a
+/// multiline diagnostic is summarized, never silently replaced
+/// with a generic message. The full text stays in the verdict
+/// diagnostic and the log.
+fn sanitize_stage_message(message: &str) -> String {
+    let cleaned = sanitize_message(message);
+    let mut lines = cleaned.lines().filter(|line| !line.trim().is_empty());
+    let Some(first) = lines.next() else {
+        return "build failed".to_owned();
+    };
+    let remaining = lines.count();
+    let first = first.trim();
+    if remaining == 0 {
+        first.to_owned()
+    } else {
+        format!("{first} (+{remaining} more lines)")
+    }
+}
+
+/// Unlink an existing multiply-linked file before truncating it,
+/// so writing a staged, config, log, or artifact file never
+/// truncates another name for the same inode (a source file, a
+/// dependency) through a hardlink.
+fn break_hardlink(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(metadata) = fs::symlink_metadata(path)
+            && metadata.is_file()
+            && !metadata.file_type().is_symlink()
+            && metadata.nlink() > 1
+        {
+            fs::remove_file(path)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 fn incomplete(manifest: ArtifactManifest) -> ArtifactManifest {
     if manifest.is_complete() {
         ArtifactManifest::new(manifest.artifacts().to_vec(), false)
-            .unwrap_or_else(|_| ArtifactManifest::empty_incomplete())
+            .expect("an already-validated manifest stays valid when marked incomplete")
     } else {
         manifest
     }
 }
 
-fn contract_manifest(manifest: &crate::artifacts::Manifest, complete: bool) -> ArtifactManifest {
-    let artifacts = manifest
-        .artifacts
-        .iter()
-        .filter_map(|artifact| {
-            ArtifactRef::new(artifact.kind.clone(), artifact.path.clone())
-                .ok()
-                .map(|reference| reference.with_size_bytes(artifact.size))
-                .and_then(|reference| reference.with_sha256(artifact.sha256.clone()).ok())
-        })
+/// Convert a collected manifest to the contract form. Every
+/// artifact must convert: one that cannot (kind, path, or digest
+/// not representable) fails naming the artifact, and the returned
+/// manifest carries the converted prefix marked incomplete —
+/// never a complete manifest silently missing artifacts.
+fn contract_manifest(
+    manifest: &crate::artifacts::Manifest,
+    complete: bool,
+) -> (ArtifactManifest, Option<Failure>) {
+    let mut artifacts = Vec::new();
+    for artifact in &manifest.artifacts {
+        let converted = ArtifactRef::new(artifact.kind.clone(), artifact.path.clone())
+            .map(|reference| reference.with_size_bytes(artifact.size))
+            .and_then(|reference| reference.with_sha256(artifact.sha256.clone()));
+        match converted {
+            Ok(reference) => artifacts.push(reference),
+            Err(error) => {
+                let partial = partial_manifest(artifacts);
+                return (
+                    partial,
+                    Some(Failure::engine(format!(
+                        "collected artifact {:?} of kind {:?} is not representable: {error}",
+                        artifact.path, artifact.kind
+                    ))),
+                );
+            }
+        }
+    }
+    match ArtifactManifest::new(artifacts.clone(), complete) {
+        Ok(manifest) => (manifest, None),
+        Err(error) => {
+            let partial = partial_manifest(artifacts);
+            (
+                partial,
+                Some(Failure::engine(format!(
+                    "collected manifest is not representable: {error}"
+                ))),
+            )
+        }
+    }
+}
+
+/// Incomplete manifest over the converted prefix, deduplicated by
+/// path so construction cannot fail and drop the prefix.
+fn partial_manifest(artifacts: Vec<ArtifactRef>) -> ArtifactManifest {
+    let mut seen = BTreeSet::new();
+    let artifacts: Vec<ArtifactRef> = artifacts
+        .into_iter()
+        .filter(|artifact| seen.insert(artifact.path().to_owned()))
         .collect();
-    ArtifactManifest::new(artifacts, complete)
-        .unwrap_or_else(|_| ArtifactManifest::empty_incomplete())
+    ArtifactManifest::new(artifacts, false).expect("deduplicated incomplete manifest is valid")
 }
 
 fn classify_step_error(
@@ -705,18 +848,83 @@ fn artifact_failure(error: &ArtifactError) -> Failure {
     Failure::new(kind, error.to_string())
 }
 
+/// Every declared output must match a distinct produced artifact
+/// of the same kind whose file name carries the output name: the
+/// artifact path equals the output name (path-shaped names), the
+/// file name equals it, or the file name starts with it followed
+/// by a `-`, `_`, or `.` separator (package name to file name).
+/// Produced artifacts beyond the declared set (optional index or
+/// debuginfo specs) are allowed; a declared output with no
+/// distinct produced artifact fails naming the output.
+///
+/// An output whose name is a placeholder for a package name
+/// unknowable before the build (declaration-less and
+/// provider-owns-root plans; plan validation refuses it in
+/// engine-root mode) is satisfied by a distinct produced
+/// artifact of the kind alone. Every other output name is
+/// matched against the produced file name, in every mode.
 fn check_declared_outputs(plan: &BuildPlan, manifest: &ArtifactManifest) -> Result<(), Failure> {
-    let collected: BTreeSet<&str> = manifest
-        .artifacts()
-        .iter()
-        .map(|artifact| artifact.kind())
-        .collect();
-    for output in &plan.declaration().outputs {
-        if !collected.contains(output.kind.as_str()) {
+    let outputs = &plan.declaration().outputs;
+    let artifacts = manifest.artifacts();
+    let matches = |output: &crate::backend::Output, artifact: &ArtifactRef| {
+        if output.kind != artifact.kind() {
+            return false;
+        }
+        if output.name_is_placeholder {
+            return true;
+        }
+        if artifact.path() == Path::new(&output.name) {
+            return true;
+        }
+        let Some(file_name) = artifact.path().file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        file_name == output.name
+            || file_name
+                .strip_prefix(&output.name)
+                .is_some_and(|rest| rest.starts_with(['-', '_', '.']))
+    };
+    // Bipartite matching (augmenting paths): outputs sharing a
+    // name prefix must not steal each other's artifact.
+    let mut artifact_owner: Vec<Option<usize>> = vec![None; artifacts.len()];
+    fn assign(
+        output_index: usize,
+        outputs: &[crate::backend::Output],
+        artifacts: &[ArtifactRef],
+        matches: &dyn Fn(&crate::backend::Output, &ArtifactRef) -> bool,
+        artifact_owner: &mut [Option<usize>],
+        seen: &mut [bool],
+    ) -> bool {
+        for (artifact_index, artifact) in artifacts.iter().enumerate() {
+            if seen[artifact_index] || !matches(&outputs[output_index], artifact) {
+                continue;
+            }
+            seen[artifact_index] = true;
+            let free = match artifact_owner[artifact_index] {
+                None => true,
+                Some(owner) => assign(owner, outputs, artifacts, matches, artifact_owner, seen),
+            };
+            if free {
+                artifact_owner[artifact_index] = Some(output_index);
+                return true;
+            }
+        }
+        false
+    }
+    for (index, output) in outputs.iter().enumerate() {
+        let mut seen = vec![false; artifacts.len()];
+        if !assign(
+            index,
+            outputs,
+            artifacts,
+            &matches,
+            &mut artifact_owner,
+            &mut seen,
+        ) {
             return Err(Failure::new(
                 ErrorKind::Recipe,
                 format!(
-                    "declared output {:?} of kind {:?} was not collected",
+                    "declared output {:?} of kind {:?} was not produced as a distinct artifact",
                     output.name, output.kind
                 ),
             ));
@@ -742,25 +950,6 @@ fn validate_and_plan<'a>(
         if set {
             return Err(Failure::unsupported(format!(
                 "request field {field} is not supported by the engine"
-            )));
-        }
-    }
-    for dependency in request.dependencies().iter() {
-        if dependency.is_vminstall() {
-            return Err(Failure::unsupported(format!(
-                "dependency {:?} sets vminstall, which container isolation does not support",
-                dependency.name()
-            )));
-        }
-    }
-    for extra in request.extra_packages() {
-        if !request
-            .dependencies()
-            .iter()
-            .any(|dependency| dependency.name() == extra)
-        {
-            return Err(Failure::unsupported(format!(
-                "extra package {extra:?} is not in the resolved dependency set"
             )));
         }
     }
@@ -806,7 +995,7 @@ fn validate_and_plan<'a>(
     if !backend
         .claimed()
         .iter()
-        .any(|claimed| claimed.matches(request, mode))
+        .any(|claimed| claimed.matches(backend.id(), request, mode))
     {
         return Err(Failure::unsupported(format!(
             "backend {:?} does not claim distro {:?} release {:?} arch {:?} mode {}",
@@ -817,6 +1006,14 @@ fn validate_and_plan<'a>(
             mode.name()
         )));
     }
+
+    // Request fields and dependency flags are enforced for every
+    // backend against its declared support, whether or not the
+    // backend also checks them itself.
+    validate_request_fields(request, backend.supported_request_fields())
+        .map_err(|error| Failure::unsupported(error.to_string()))?;
+    validate_dependency_flags(request, backend.supported_dependency_flags())
+        .map_err(|error| Failure::unsupported(error.to_string()))?;
 
     let plan = backend
         .plan(&PlanContext::new(request, mode))
@@ -841,24 +1038,6 @@ fn validate_and_plan<'a>(
     }
     plan.validate()
         .map_err(|error| Failure::unsupported(error.to_string()))?;
-    if plan.build_steps().is_empty() {
-        return Err(Failure::unsupported(format!(
-            "backend {:?} plan carries no build steps",
-            backend.id()
-        )));
-    }
-    if plan.artifact_specs().is_empty() {
-        return Err(Failure::unsupported(format!(
-            "backend {:?} plan carries no artifact specs",
-            backend.id()
-        )));
-    }
-    if mode == ExecutionMode::DeclarationLess && !plan.install().is_empty() {
-        return Err(Failure::unsupported(format!(
-            "backend {:?} plan carries install steps in declaration-less mode",
-            backend.id()
-        )));
-    }
     validate_plan(request, &plan)?;
     state.check_deadline(request, Stage::Init)?;
     Ok((backend, mode, plan))
@@ -896,24 +1075,37 @@ fn select_backend<'a>(
     }
 }
 
+fn physical(path: &Path, what: &str) -> Result<PathBuf, Failure> {
+    crate::paths::physical_path(path).map_err(|error| {
+        Failure::invalid(format!("cannot resolve {what} {}: {error}", path.display()))
+    })
+}
+
 fn validate_plan(request: &BuildRequest, plan: &BuildPlan) -> Result<(), Failure> {
-    let mut input_names = BTreeSet::new();
     let mut declared_urls = BTreeSet::new();
     for input in &plan.declaration().inputs {
-        if !input_names.insert(input.name.clone()) {
-            return Err(Failure::engine(format!(
-                "declaration repeats input name {:?}",
-                input.name
-            )));
-        }
-        if let InputSource::Url(url) = &input.source {
-            validate_declared_url(url).map_err(|_| {
-                Failure::unsupported(format!(
-                    "declared URL input {:?} is not a valid credential-free URL",
-                    input.name
-                ))
-            })?;
-            declared_urls.insert(url.clone());
+        match &input.source {
+            InputSource::Url(url) => {
+                validate_declared_url(url).map_err(|_| {
+                    Failure::unsupported(format!(
+                        "declared URL input {:?} is not a valid credential-free URL",
+                        input.name
+                    ))
+                })?;
+                declared_urls.insert(url.clone());
+            }
+            InputSource::File(path) => {
+                let resolved = physical(&request.sources().join(path), "declared input")?;
+                let sources = physical(request.sources(), "source tree")?;
+                if !crate::paths::is_within(&resolved, &sources) {
+                    return Err(Failure::unsupported(format!(
+                        "declared input {:?} file {} resolves outside the source tree",
+                        input.name,
+                        path.display()
+                    )));
+                }
+            }
+            InputSource::Generated => {}
         }
     }
     for entry in plan.staging() {
@@ -958,11 +1150,172 @@ fn validate_plan(request: &BuildRequest, plan: &BuildPlan) -> Result<(), Failure
             }
         }
     }
-    for file in plan.config_files() {
-        if file.mode > 0o777 {
+    validate_staging_destinations(request, plan)
+}
+
+/// Staging and config destinations must not silently overwrite
+/// anything the engine owns or already staged: a source-tree file
+/// (unless the staging source is that same file), a dependency
+/// staging path or the `deps` tree, a root-layout directory or its
+/// ancestor, or the caller's log, artifact, or oldpackages paths.
+/// Plan directories get the same treatment against staged files
+/// and source files. All checks run before any write.
+fn validate_staging_destinations(request: &BuildRequest, plan: &BuildPlan) -> Result<(), Failure> {
+    let layout = request.root_layout();
+    let root = physical(layout.root(), "build root")?;
+    let sources = physical(request.sources(), "source tree")?;
+    let layout_dirs = [
+        layout.sources(),
+        layout.build(),
+        layout.other(),
+        layout.rpms(),
+        layout.srpms(),
+        layout.home(),
+    ];
+    let deps_dir = Path::new("deps");
+    let dep_paths: Vec<PathBuf> = request
+        .dependencies()
+        .iter()
+        .enumerate()
+        .map(|(index, dependency)| dependency_staging_path(index, dependency))
+        .collect();
+    let caller_paths: Vec<(&str, PathBuf)> = [
+        ("log path", request.log_path()),
+        ("artifact directory", request.artifact_dir()),
+        ("oldpackages directory", request.oldpackages_dir()),
+    ]
+    .into_iter()
+    .filter_map(|(what, path)| path.map(|path| (what, path.to_owned())))
+    .map(|(what, path)| Ok((what, physical(&path, what)?)))
+    .collect::<Result<_, Failure>>()?;
+
+    // The staged source entry a destination under the layout
+    // sources directory would collide with: the destination
+    // itself naming an existing source entry (for a directory
+    // destination, an existing source directory is the same
+    // directory and stays allowed), or an ancestor naming an
+    // existing source file.
+    let source_collision = |destination: &Path, want_dir: bool| -> Option<PathBuf> {
+        let relative = destination.strip_prefix(layout.sources()).ok()?;
+        if relative.as_os_str().is_empty() {
+            return None;
+        }
+        let components: Vec<_> = relative.components().collect();
+        let mut current = PathBuf::new();
+        for (index, component) in components.iter().enumerate() {
+            current.push(component);
+            let Ok(metadata) = fs::symlink_metadata(request.sources().join(&current)) else {
+                continue;
+            };
+            let is_last = index + 1 == components.len();
+            if is_last {
+                if want_dir && metadata.is_dir() && !metadata.file_type().is_symlink() {
+                    return None;
+                }
+                return Some(current);
+            }
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Some(current);
+            }
+        }
+        None
+    };
+
+    let check_destination = |destination: &Path,
+                             identity_source: Option<&Path>|
+     -> Result<(), Failure> {
+        for directory in layout_dirs {
+            if destination == directory || directory.starts_with(destination) {
+                return Err(Failure::unsupported(format!(
+                    "staging destination {destination:?} collides with root layout directory {directory:?}"
+                )));
+            }
+        }
+        if destination == deps_dir || destination.starts_with(deps_dir) {
             return Err(Failure::unsupported(format!(
-                "config file {:?} mode {:o} carries bits beyond 0777",
-                file.path, file.mode
+                "staging destination {destination:?} collides with the dependency staging tree"
+            )));
+        }
+        for dep_path in &dep_paths {
+            if destination == dep_path
+                || destination.starts_with(dep_path)
+                || dep_path.starts_with(destination)
+            {
+                return Err(Failure::unsupported(format!(
+                    "staging destination {destination:?} collides with dependency staging path {dep_path:?}"
+                )));
+            }
+        }
+        if let Some(colliding) = source_collision(destination, false) {
+            let staged = sources.join(&colliding);
+            let identity = match identity_source {
+                Some(source) => physical(source, "staging source")? == staged,
+                None => false,
+            };
+            if !identity {
+                return Err(Failure::unsupported(format!(
+                    "staging destination {destination:?} would overwrite staged source file {}",
+                    colliding.display()
+                )));
+            }
+        }
+        let host_destination = physical(&root.join(destination), "staging destination")?;
+        for (what, caller_path) in &caller_paths {
+            if crate::paths::overlaps(&host_destination, caller_path) {
+                return Err(Failure::unsupported(format!(
+                    "staging destination {destination:?} collides with the {what}"
+                )));
+            }
+        }
+        Ok(())
+    };
+
+    for entry in plan.staging() {
+        let identity_source = match &entry.source {
+            StagingSource::File(path) => {
+                let joined = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    request.sources().join(path)
+                };
+                let resolved = physical(&joined, "staging source")?;
+                if !crate::paths::is_within(&resolved, &sources) {
+                    return Err(Failure::unsupported(format!(
+                        "staging source for {:?} {} resolves outside the source tree",
+                        entry.label,
+                        path.display()
+                    )));
+                }
+                Some(joined)
+            }
+            StagingSource::Materialized(url) => request
+                .materialized_inputs()
+                .iter()
+                .find(|input| input.url() == url)
+                .map(|input| input.file().to_owned()),
+        };
+        check_destination(&entry.destination, identity_source.as_deref())?;
+    }
+    for file in plan.config_files() {
+        check_destination(&file.path, None)?;
+    }
+    for directory in plan.directories() {
+        if directory.starts_with(deps_dir) && directory != deps_dir {
+            return Err(Failure::unsupported(format!(
+                "plan directory {directory:?} collides with the dependency staging tree"
+            )));
+        }
+        for dep_path in &dep_paths {
+            if directory == dep_path || directory.starts_with(dep_path) {
+                return Err(Failure::unsupported(format!(
+                    "plan directory {directory:?} collides with dependency staging path {dep_path:?}"
+                )));
+            }
+        }
+        if let Some(colliding) = source_collision(directory, true) {
+            return Err(Failure::unsupported(format!(
+                "plan directory {directory:?} collides with staged source file {}",
+                colliding.display()
             )));
         }
     }
@@ -986,29 +1339,48 @@ fn validate_caller_file(what: &str, path: &Path) -> Result<(), Failure> {
     }
 }
 
+/// Every host path the engine writes or cleans is checked against
+/// every other on physical locations: root, sources, recipe
+/// (inside sources), log, artifact directory, oldpackages, and
+/// caller files (dependencies, materialized inputs). A symlink
+/// plus `..` cannot alias one onto another.
 fn validate_paths(request: &BuildRequest) -> Result<(), Failure> {
-    let root = canonical_or_parent(request.root_layout().root());
-    let sources = canonical_or_parent(request.sources());
-    if overlaps(&root, &sources) {
+    let root = physical(request.root_layout().root(), "build root")?;
+    if root.parent().is_none() {
         return Err(Failure::invalid(format!(
-            "build root {} overlaps source tree {}",
-            request.root_layout().root().display(),
-            request.sources().display()
+            "build root {} is the filesystem root",
+            request.root_layout().root().display()
         )));
     }
+    let sources = physical(request.sources(), "source tree")?;
+    recipe_inside_sources(request).map_err(|error| Failure::invalid(error.to_string()))?;
+
+    let mut areas: Vec<(&str, PathBuf, PathBuf)> = vec![
+        (
+            "build root",
+            request.root_layout().root().to_owned(),
+            root.clone(),
+        ),
+        ("source tree", request.sources().to_owned(), sources),
+    ];
     for (what, path) in [
         ("log path", request.log_path()),
         ("artifact directory", request.artifact_dir()),
         ("oldpackages directory", request.oldpackages_dir()),
     ] {
-        if let Some(path) = path
-            && overlaps(&root, &canonical_or_parent(path))
-        {
-            return Err(Failure::invalid(format!(
-                "{what} {} overlaps build root {}",
-                path.display(),
-                request.root_layout().root().display()
-            )));
+        if let Some(path) = path {
+            areas.push((what, path.to_owned(), physical(path, what)?));
+        }
+    }
+    for (index, (what, path, resolved)) in areas.iter().enumerate() {
+        for (other_what, other_path, other_resolved) in &areas[..index] {
+            if crate::paths::overlaps(resolved, other_resolved) {
+                return Err(Failure::invalid(format!(
+                    "{what} {} overlaps {other_what} {}",
+                    path.display(),
+                    other_path.display()
+                )));
+            }
         }
     }
     if let Some(oldpackages) = request.oldpackages_dir()
@@ -1019,22 +1391,32 @@ fn validate_paths(request: &BuildRequest) -> Result<(), Failure> {
             oldpackages.display()
         )));
     }
+    // Caller files must not be truncated by the log, overwritten
+    // by artifact return, read as oldpackages, or cleaned with
+    // the root. A caller file inside the source tree is staged
+    // like any source file and stays allowed.
+    let mut caller_files: Vec<(String, &Path)> = Vec::new();
     for dependency in request.dependencies().iter() {
-        if let Some(location) = dependency.location()
-            && canonical_or_parent(location).starts_with(&root)
-        {
-            return Err(Failure::invalid(format!(
-                "dependency {:?} location {} is inside the build root",
-                dependency.name(),
-                location.display()
-            )));
+        if let Some(location) = dependency.location() {
+            caller_files.push((format!("dependency {:?}", dependency.name()), location));
         }
     }
     for input in request.materialized_inputs() {
-        if canonical_or_parent(input.file()).starts_with(&root) {
-            return Err(Failure::invalid(
-                "a materialized input file is inside the build root",
-            ));
+        caller_files.push(("materialized input".to_owned(), input.file()));
+    }
+    for (what, path) in caller_files {
+        let resolved = physical(path, &what)?;
+        for (area_what, area_path, area_resolved) in &areas {
+            if *area_what == "source tree" {
+                continue;
+            }
+            if crate::paths::overlaps(&resolved, area_resolved) {
+                return Err(Failure::invalid(format!(
+                    "{what} {} overlaps {area_what} {}",
+                    path.display(),
+                    area_path.display()
+                )));
+            }
         }
     }
     Ok(())
@@ -1133,10 +1515,12 @@ fn prepare_root(
 
 fn ensure_root(request: &BuildRequest) -> Result<PathBuf, Failure> {
     let root = request.root_layout().root();
+    if root.parent().is_none() {
+        return Err(Failure::invalid(
+            "refusing to prepare the filesystem root as a build root",
+        ));
+    }
     if request.root_preparation() == RootPreparation::Clean {
-        if root.parent().is_none() {
-            return Err(Failure::invalid("refusing to clean the filesystem root"));
-        }
         match fs::symlink_metadata(root) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(Failure::invalid(format!(
@@ -1344,6 +1728,9 @@ fn copy_file(
     if mode == StagingMode::Link && fs::hard_link(source, &target).is_ok() {
         return Ok(());
     }
+    break_hardlink(&target).map_err(|error| {
+        Failure::engine(format!("cannot replace {}: {error}", target.display()))
+    })?;
     fs::copy(source, &target).map_err(|error| {
         Failure::engine(format!(
             "cannot stage {} to {}: {error}",
@@ -1410,6 +1797,9 @@ fn write_config_file(root: &Path, file: &crate::backend::ConfigFile) -> Result<(
             )));
         }
     }
+    break_hardlink(&target).map_err(|error| {
+        Failure::engine(format!("cannot replace {}: {error}", target.display()))
+    })?;
     fs::write(&target, &file.contents).map_err(|error| {
         Failure::engine(format!(
             "cannot write config file {}: {error}",
@@ -1426,11 +1816,16 @@ fn write_config_file(root: &Path, file: &crate::backend::ConfigFile) -> Result<(
     Ok(())
 }
 
+/// Unchanged only on an exact full-set match of artifact file
+/// names to digests. An artifact without a digest or a UTF-8 file
+/// name, a repeated file name on either side, or a subset match
+/// reads as changed, never unchanged.
 fn detect_unchanged(request: &BuildRequest, manifest: &ArtifactManifest) -> Result<bool, Failure> {
     let Some(oldpackages) = request.oldpackages_dir() else {
         return Ok(false);
     };
-    let mut previous = BTreeSet::new();
+    let mut previous: BTreeMap<String, String> = BTreeMap::new();
+    let mut previous_repeated = false;
     let mut stack = vec![oldpackages.to_owned()];
     while let Some(directory) = stack.pop() {
         for entry in fs::read_dir(&directory).map_err(|error| {
@@ -1451,8 +1846,12 @@ fn detect_unchanged(request: &BuildRequest, manifest: &ArtifactManifest) -> Resu
             if file_type.is_dir() && !file_type.is_symlink() {
                 stack.push(entry.path());
             } else if file_type.is_file() && !file_type.is_symlink() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                previous.insert((name, hash_file(&entry.path())?));
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    return Ok(false);
+                };
+                if previous.insert(name, hash_file(&entry.path())?).is_some() {
+                    previous_repeated = true;
+                }
             } else {
                 return Err(Failure::unsupported(format!(
                     "oldpackages entry {} is not a regular file or directory",
@@ -1461,15 +1860,23 @@ fn detect_unchanged(request: &BuildRequest, manifest: &ArtifactManifest) -> Resu
             }
         }
     }
-    let current: BTreeSet<(String, String)> = manifest
-        .artifacts()
-        .iter()
-        .filter_map(|artifact| {
-            let name = artifact.path().file_name()?.to_str()?.to_owned();
-            Some((name, artifact.sha256()?.to_owned()))
-        })
-        .collect();
-    Ok(!current.is_empty() && current == previous)
+    let mut current: BTreeMap<String, String> = BTreeMap::new();
+    for artifact in manifest.artifacts() {
+        let (Some(name), Some(sha256)) = (
+            artifact
+                .path()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned),
+            artifact.sha256().map(str::to_owned),
+        ) else {
+            return Ok(false);
+        };
+        if current.insert(name, sha256).is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(!previous_repeated && !current.is_empty() && current == previous)
 }
 
 fn hash_file(path: &Path) -> Result<String, Failure> {
@@ -1536,6 +1943,9 @@ fn copy_artifacts(
                 )));
             }
         }
+        break_hardlink(&target).map_err(|error| {
+            Failure::engine(format!("cannot replace {}: {error}", target.display()))
+        })?;
         fs::copy(&source, &target).map_err(|error| {
             Failure::engine(format!(
                 "cannot copy artifact {} to {}: {error}",
@@ -1545,55 +1955,6 @@ fn copy_artifacts(
         })?;
     }
     Ok(())
-}
-
-fn absolute_lexical(path: &Path) -> PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_owned()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("/"))
-            .join(path)
-    };
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::RootDir => normalized.push("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            Component::Normal(part) => normalized.push(part),
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-        }
-    }
-    normalized
-}
-
-fn canonical_or_parent(path: &Path) -> PathBuf {
-    let absolute = absolute_lexical(path);
-    let mut ancestor = absolute.as_path();
-    let mut remainder = Vec::new();
-    loop {
-        if let Ok(canonical) = ancestor.canonicalize() {
-            let mut resolved = canonical;
-            for part in remainder.iter().rev() {
-                resolved.push(part);
-            }
-            return resolved;
-        }
-        match (ancestor.parent(), ancestor.file_name()) {
-            (Some(parent), Some(name)) => {
-                remainder.push(name.to_owned());
-                ancestor = parent;
-            }
-            _ => return absolute,
-        }
-    }
-}
-
-fn overlaps(a: &Path, b: &Path) -> bool {
-    a == b || a.starts_with(b) || b.starts_with(a)
 }
 
 #[cfg(test)]
@@ -1624,6 +1985,10 @@ mod tests {
         claimed: &'static [Claimed],
         modes: &'static [ExecutionMode],
         behavior: Behavior,
+        extra_staging: Vec<StagingEntry>,
+        extra_config: Vec<ConfigFile>,
+        outputs: Option<Vec<Output>>,
+        supported_fields: &'static [&'static str],
     }
 
     const CLAIMED: &[Claimed] = &[
@@ -1660,6 +2025,10 @@ mod tests {
                     ExecutionMode::DeclarationLess,
                 ],
                 behavior,
+                extra_staging: Vec::new(),
+                extra_config: Vec::new(),
+                outputs: None,
+                supported_fields: &[],
             }
         }
     }
@@ -1689,6 +2058,10 @@ mod tests {
             &["known"]
         }
 
+        fn supported_request_fields(&self) -> &'static [&'static str] {
+            self.supported_fields
+        }
+
         fn declare(&self, _request: &BuildRequest) -> Result<Declaration, BackendError> {
             Ok(Declaration {
                 inputs: vec![Input {
@@ -1699,10 +2072,13 @@ mod tests {
                     name: "compiler".into(),
                     constraint: None,
                 }],
-                outputs: vec![Output {
-                    name: "pkg".into(),
-                    kind: "fake-artifact".into(),
-                }],
+                outputs: self.outputs.clone().unwrap_or_else(|| {
+                    vec![Output {
+                        name: "pkg".into(),
+                        kind: "fake-artifact".into(),
+                        name_is_placeholder: false,
+                    }]
+                }),
             })
         }
 
@@ -1737,16 +2113,24 @@ mod tests {
             }
             let plan = BuildPlan::new(declaration, context.mode())
                 .with_install(install)
-                .with_config_files(vec![ConfigFile {
-                    path: PathBuf::from("etc/fake.conf"),
-                    contents: "key=value\n".into(),
-                    mode: 0o644,
-                }])
-                .with_staging(vec![StagingEntry {
-                    label: "input".into(),
-                    source: StagingSource::Materialized(URL.into()),
-                    destination: PathBuf::from("SOURCES/input.txt"),
-                }])
+                .with_config_files(
+                    std::iter::once(ConfigFile {
+                        path: PathBuf::from("etc/fake.conf"),
+                        contents: "key=value\n".into(),
+                        mode: 0o644,
+                    })
+                    .chain(self.extra_config.iter().cloned())
+                    .collect(),
+                )
+                .with_staging(
+                    std::iter::once(StagingEntry {
+                        label: "input".into(),
+                        source: StagingSource::Materialized(URL.into()),
+                        destination: PathBuf::from("SOURCES/input.txt"),
+                    })
+                    .chain(self.extra_staging.iter().cloned())
+                    .collect(),
+                )
                 .with_directories(vec![PathBuf::from("OTHER")])
                 .with_build_steps(vec![Step::build(
                     "build",
@@ -2111,5 +2495,379 @@ mod tests {
         assert_eq!(info.engine_version(), ENGINE_VERSION);
         assert_eq!(info.backends().len(), 1);
         assert_eq!(info.backends()[0].claimed().len(), 3);
+    }
+
+    #[test]
+    fn max_timeout_does_not_panic_and_build_succeeds() {
+        let fixture = make_fixture();
+        let request = fixture.request.clone().with_timeout_secs(NonZeroU64::MAX);
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_parent_dir_overlap_refuses_before_clean() {
+        // sources = <dir>/link/../root physically names the root
+        // (link points into <dir>/real/inner, so link/.. is
+        // <dir>/real and the root is <dir>/real/root). Lexical
+        // resolution would name <dir>/root and miss the overlap;
+        // Clean would then delete the source tree.
+        let fixture = make_fixture();
+        let dir = fixture.dir.path();
+        let inner = dir.join("real/inner");
+        fs::create_dir_all(&inner).unwrap();
+        let root = dir.join("real/root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("pkg.fake"), "recipe\n").unwrap();
+        std::os::unix::fs::symlink(&inner, dir.join("link")).unwrap();
+        let request = BuildRequest::new(
+            None,
+            "pkg.fake",
+            dir.join("link/../root"),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            RootLayout::new(root.clone()).unwrap(),
+        )
+        .unwrap()
+        .with_root_preparation(RootPreparation::Clean);
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert!(
+            verdict.diagnostic().unwrap().contains("overlaps"),
+            "{verdict:?}"
+        );
+        assert!(root.join("pkg.fake").is_file(), "source tree was cleaned");
+        assert!(executor.ran.is_empty());
+    }
+
+    #[test]
+    fn staging_and_config_collisions_refuse_before_any_write() {
+        // Config naming the staged recipe.
+        let fixture = make_fixture();
+        let mut backend = FakeBackend::new(Behavior::Success);
+        backend.extra_config = vec![ConfigFile {
+            path: PathBuf::from("SOURCES/pkg.fake"),
+            contents: "clobber\n".into(),
+            mode: 0o644,
+        }];
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(&fixture.request, &registry(backend), &mut executor);
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert!(
+            verdict.diagnostic().unwrap().contains("SOURCES/pkg.fake"),
+            "{verdict:?}"
+        );
+        assert!(executor.ran.is_empty());
+
+        // Staging onto the dependency staging path.
+        let fixture = make_fixture();
+        let mut backend = FakeBackend::new(Behavior::Success);
+        backend.extra_staging = vec![StagingEntry {
+            label: "clobber".into(),
+            source: StagingSource::Materialized(URL.into()),
+            destination: PathBuf::from("deps/0-compiler.pkg"),
+        }];
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(&fixture.request, &registry(backend), &mut executor);
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert!(
+            verdict.diagnostic().unwrap().contains("deps"),
+            "{verdict:?}"
+        );
+        assert!(executor.ran.is_empty());
+
+        // Staging the recipe onto its own staged path is identity.
+        let fixture = make_fixture();
+        let mut backend = FakeBackend::new(Behavior::Success);
+        backend.extra_staging = vec![StagingEntry {
+            label: "recipe".into(),
+            source: StagingSource::File(PathBuf::from("pkg.fake")),
+            destination: PathBuf::from("SOURCES/pkg.fake"),
+        }];
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(&fixture.request, &registry(backend), &mut executor);
+        assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recipe_escaping_sources_refuses_for_every_backend() {
+        let fixture = make_fixture();
+        let outside = fixture.dir.path().join("outside.fake");
+        fs::write(&outside, "recipe\n").unwrap();
+        // Absolute recipe outside the source tree.
+        let request = fixture.request.clone().with_recipe(&outside).unwrap();
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert!(
+            verdict
+                .diagnostic()
+                .unwrap()
+                .contains("outside the source tree"),
+            "{verdict:?}"
+        );
+        // Symlinked recipe pointing outside.
+        std::os::unix::fs::symlink(&outside, fixture.request.sources().join("linked.fake"))
+            .unwrap();
+        let request = fixture.request.clone().with_recipe("linked.fake").unwrap();
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert!(executor.ran.is_empty());
+    }
+
+    #[test]
+    fn declared_outputs_must_match_distinct_produced_artifacts() {
+        // Two declared outputs, one produced artifact of the kind.
+        let fixture = make_fixture();
+        let mut backend = FakeBackend::new(Behavior::Success);
+        backend.outputs = Some(vec![
+            Output {
+                name: "pkg".into(),
+                kind: "fake-artifact".into(),
+                name_is_placeholder: false,
+            },
+            Output {
+                name: "pkg-extra".into(),
+                kind: "fake-artifact".into(),
+                name_is_placeholder: false,
+            },
+        ]);
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(&fixture.request, &registry(backend), &mut executor);
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert_eq!(verdict.stage().known(), Some(Stage::Artifacts));
+        assert!(
+            verdict.diagnostic().unwrap().contains("pkg-extra"),
+            "{verdict:?}"
+        );
+        assert!(!verdict.manifest().is_complete());
+    }
+
+    #[test]
+    fn placeholder_outputs_match_by_kind_in_both_non_engine_modes() {
+        // The output name is a placeholder: no static declaration
+        // exists to name the package before the build, in
+        // declaration-less and provider-owns-root mode alike. The
+        // produced artifact is pkg.fake, which the placeholder
+        // name does not prefix.
+        let placeholder = vec![Output {
+            name: "unknown".into(),
+            kind: "fake-artifact".into(),
+            name_is_placeholder: true,
+        }];
+        for mode in [
+            ExecutionMode::DeclarationLess,
+            ExecutionMode::ProviderOwnsRoot,
+        ] {
+            let fixture = make_fixture();
+            let mut backend = FakeBackend::new(Behavior::Success);
+            backend.outputs = Some(placeholder.clone());
+            let request = fixture.request.clone().with_execution_mode(mode);
+            let mut executor = make_executor(&fixture, Behavior::Success);
+            let verdict = run(&request, &registry(backend), &mut executor);
+            assert_eq!(verdict.outcome(), Outcome::Success, "{mode:?} {verdict:?}");
+        }
+
+        // Two placeholder outputs still need two distinct
+        // artifacts of the kind; one produced artifact fails.
+        let fixture = make_fixture();
+        let mut backend = FakeBackend::new(Behavior::Success);
+        backend.outputs = Some(vec![
+            Output {
+                name: "unknown".into(),
+                kind: "fake-artifact".into(),
+                name_is_placeholder: true,
+            },
+            Output {
+                name: "unknown-extra".into(),
+                kind: "fake-artifact".into(),
+                name_is_placeholder: true,
+            },
+        ]);
+        let request = fixture
+            .request
+            .clone()
+            .with_execution_mode(ExecutionMode::ProviderOwnsRoot);
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(&request, &registry(backend), &mut executor);
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert_eq!(verdict.stage().known(), Some(Stage::Artifacts));
+
+        // A real declared name is matched in every mode: the
+        // same name without the placeholder flag was not
+        // produced under that name.
+        let named = vec![Output {
+            name: "unknown".into(),
+            kind: "fake-artifact".into(),
+            name_is_placeholder: false,
+        }];
+        for mode in [
+            ExecutionMode::EngineRoot,
+            ExecutionMode::ProviderOwnsRoot,
+            ExecutionMode::DeclarationLess,
+        ] {
+            let fixture = make_fixture();
+            let mut backend = FakeBackend::new(Behavior::Success);
+            backend.outputs = Some(named.clone());
+            let request = fixture.request.clone().with_execution_mode(mode);
+            let mut executor = make_executor(&fixture, Behavior::Success);
+            let verdict = run(&request, &registry(backend), &mut executor);
+            assert_eq!(verdict.outcome(), Outcome::Failure, "{mode:?} {verdict:?}");
+            assert_eq!(verdict.stage().known(), Some(Stage::Artifacts));
+        }
+
+        // A placeholder in engine-root mode is refused at plan
+        // validation: engine-root carries a static declaration.
+        let fixture = make_fixture();
+        let mut backend = FakeBackend::new(Behavior::Success);
+        backend.outputs = Some(placeholder);
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(&fixture.request, &registry(backend), &mut executor);
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert!(
+            verdict.diagnostic().unwrap().contains("placeholder"),
+            "{verdict:?}"
+        );
+        assert!(executor.ran.is_empty());
+    }
+    #[test]
+    fn log_and_artifact_paths_overlap_checked_against_sources_and_each_other() {
+        let fixture = make_fixture();
+        let request = fixture
+            .request
+            .clone()
+            .with_log_path(fixture.request.sources().join("build.log"))
+            .unwrap();
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert!(verdict.diagnostic().unwrap().contains("overlaps"));
+
+        let fixture = make_fixture();
+        let artifacts = fixture.dir.path().join("artifacts");
+        let request = fixture
+            .request
+            .clone()
+            .with_log_path(artifacts.join("build.log"))
+            .unwrap()
+            .with_artifact_dir(artifacts)
+            .unwrap();
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert!(verdict.diagnostic().unwrap().contains("overlaps"));
+    }
+
+    #[test]
+    fn request_fields_enforced_for_every_backend() {
+        let fixture = make_fixture();
+        let request = fixture.request.clone().with_variant("flavor").unwrap();
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert!(verdict.diagnostic().unwrap().contains("variant"));
+        assert!(executor.ran.is_empty());
+
+        let mut backend = FakeBackend::new(Behavior::Success);
+        backend.supported_fields = &["variant"];
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(&request, &registry(backend), &mut executor);
+        assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
+    }
+
+    #[test]
+    fn multiline_diagnostic_preserved_in_verdict_and_summarized_in_stage() {
+        let fixture = make_fixture();
+        let mut state = RunState::new();
+        let verdict = state.finish_failure(
+            &fixture.request,
+            Stage::Build,
+            Failure::new(ErrorKind::Recipe, "first line\nsecond line\nthird line"),
+            Some(1),
+        );
+        assert_eq!(
+            verdict.diagnostic(),
+            Some("first line\nsecond line\nthird line")
+        );
+        let build = verdict
+            .stages()
+            .iter()
+            .find(|stage| stage.stage().known() == Some(Stage::Build))
+            .unwrap();
+        assert_eq!(build.message(), Some("first line (+2 more lines)"));
+    }
+
+    #[test]
+    fn manifest_conversion_drop_fails_naming_artifact() {
+        let manifest = crate::artifacts::Manifest {
+            version: 1,
+            backend: "fake".into(),
+            artifacts: vec![crate::artifacts::Artifact {
+                path: "OTHER/pkg.fake".into(),
+                kind: "fake-artifact".into(),
+                size: 1,
+                sha256: "not-a-digest".into(),
+            }],
+        };
+        let (contract, failure) = contract_manifest(&manifest, true);
+        assert!(!contract.is_complete());
+        let failure = failure.expect("dropped artifact must fail conversion");
+        assert!(failure.diagnostic.contains("OTHER/pkg.fake"), "{failure:?}");
+    }
+
+    #[test]
+    fn unchanged_requires_exact_full_set() {
+        let fixture = make_fixture();
+        let oldpackages = fixture.dir.path().join("oldpackages");
+        fs::create_dir_all(&oldpackages).unwrap();
+        // Previous set is a superset of the produced set.
+        fs::write(oldpackages.join("pkg.fake"), b"artifact").unwrap();
+        fs::write(oldpackages.join("extra.fake"), b"extra").unwrap();
+        let request = fixture
+            .request
+            .clone()
+            .with_oldpackages_dir(oldpackages)
+            .unwrap();
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
+        assert!(!verdict.unchanged());
     }
 }

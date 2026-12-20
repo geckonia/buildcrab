@@ -128,7 +128,7 @@ pub fn parse_buildconfig(text: &str) -> Result<BuildConfig, BackendError> {
         }
         let Some((directive, value)) = line.split_once(':') else {
             return Err(BackendError::InvalidRecipe(format!(
-                "buildconfig line {line_number}: not a directive: {line:?}"
+                "buildconfig line {line_number}: not a directive"
             )));
         };
         let value = value.trim();
@@ -221,9 +221,9 @@ pub fn parse_buildconfig(text: &str) -> Result<BuildConfig, BackendError> {
                     .file_provides
                     .push((tokens[0].clone(), tokens[1].clone()));
             }
-            other => {
+            _ => {
                 return Err(BackendError::Unsupported(format!(
-                    "buildconfig line {line_number}: unknown directive {other:?}; refusing to drop it"
+                    "buildconfig line {line_number}: unknown directive; refusing to drop it"
                 )));
             }
         }
@@ -355,6 +355,16 @@ Macros:
         assert_eq!(config.macros.get("dist"), Some(".example"));
         assert_eq!(config.release.as_deref(), Some("1.<CI_CNT>"));
         assert_eq!(parse_buildconfig(&config.render()).unwrap(), config);
+    }
+
+    #[test]
+    fn errors_never_echo_the_line() {
+        for text in ["s3cr3tvalue\n", "S3cr3tvalue: x\n"] {
+            let error = parse_buildconfig(text).unwrap_err();
+            assert!(!error.to_string().contains("s3cr3tvalue"), "{error}");
+            assert!(!error.to_string().contains("S3cr3tvalue"), "{error}");
+            assert!(error.to_string().contains("line 1"), "{error}");
+        }
     }
 
     #[test]

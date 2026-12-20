@@ -24,7 +24,8 @@ use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use deb822_lossless::{Deb822, Paragraph};
 
 use super::{
-    check_unique, read_recipe, staged_recipe_dir, validate_bare_filename, validate_recipe_name,
+    check_unique, read_recipe, staged_recipe_dir, validate_bare_filename,
+    validate_dependency_flag_combinations, validate_distro_settings, validate_recipe_name,
     validate_request, workdir,
 };
 
@@ -39,7 +40,10 @@ impl DebBackend {
 }
 
 fn parse(text: &str, what: &str) -> Result<Deb822, BackendError> {
-    Deb822::from_str(text).map_err(|error| BackendError::InvalidRecipe(format!("{what}: {error}")))
+    // Parser diagnostics may echo recipe text; name the
+    // construct only.
+    Deb822::from_str(text)
+        .map_err(|_| BackendError::InvalidRecipe(format!("{what} does not parse")))
 }
 
 /// Field lookup is first-wins, so a repeated field (field names
@@ -153,18 +157,18 @@ fn arch_matches(architecture: Option<&str>, arch: &str) -> Result<bool, BackendE
         check_unique(&mut seen, "debian/control Architecture value", value)?;
     }
     if values.len() > 1 && values.iter().any(|value| matches!(*value, "any" | "all")) {
-        return Err(BackendError::InvalidRecipe(format!(
-            "debian/control: Architecture {list:?} combines any/all with other values"
-        )));
+        return Err(BackendError::InvalidRecipe(
+            "debian/control: Architecture combines any/all with other values".into(),
+        ));
     }
     let mut matched = false;
     for value in values {
         if value == arch || value == "any" || value == "all" {
             matched = true;
         } else if !concrete_arch(value) {
-            return Err(BackendError::Unsupported(format!(
-                "Architecture value {value:?} cannot be judged in declaration"
-            )));
+            return Err(BackendError::Unsupported(
+                "Architecture value cannot be judged in declaration".into(),
+            ));
         }
     }
     Ok(matched)
@@ -177,6 +181,14 @@ impl RecipeBackend for DebBackend {
 
     fn recipe_patterns(&self) -> &'static [&'static str] {
         &["debian/control"]
+    }
+
+    fn supported_request_fields(&self) -> &'static [&'static str] {
+        &["checks"]
+    }
+
+    fn supported_dependency_flags(&self) -> &'static [&'static str] {
+        &["preinstall", "noinstall"]
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
@@ -201,9 +213,9 @@ impl RecipeBackend for DebBackend {
                     ));
                 }
                 if !valid_package_name(&name) {
-                    return Err(BackendError::InvalidRecipe(format!(
-                        "debian/control: invalid Source name {name:?}"
-                    )));
+                    return Err(BackendError::InvalidRecipe(
+                        "debian/control: invalid Source name".into(),
+                    ));
                 }
                 source_name = Some(name);
                 for field in ["Build-Depends", "Build-Depends-Arch", "Build-Depends-Indep"] {
@@ -228,9 +240,9 @@ impl RecipeBackend for DebBackend {
                 }
             } else if let Some(name) = paragraph.get("Package") {
                 if !valid_package_name(&name) {
-                    return Err(BackendError::InvalidRecipe(format!(
-                        "debian/control: invalid Package name {name:?}"
-                    )));
+                    return Err(BackendError::InvalidRecipe(
+                        "debian/control: invalid Package name".into(),
+                    ));
                 }
                 // Uniqueness is over all binary paragraphs, not
                 // only the ones building for this architecture.
@@ -260,21 +272,22 @@ impl RecipeBackend for DebBackend {
                 // not a deb. Fail closed naming the construct
                 // rather than declaring a normal deb output.
                 if paragraph.get("Build-Profiles").is_some() {
-                    return Err(BackendError::Unsupported(format!(
-                        "debian/control: Build-Profiles in binary paragraph {name:?} is not modelled; the output set depends on the active build profiles"
-                    )));
+                    return Err(BackendError::Unsupported(
+                        "debian/control: Build-Profiles in a binary paragraph is not modelled; the output set depends on the active build profiles".into(),
+                    ));
                 }
                 if let Some(package_type) = paragraph.get("Package-Type")
                     && package_type.trim() != "deb"
                 {
-                    return Err(BackendError::Unsupported(format!(
-                        "debian/control: Package-Type {package_type:?} in binary paragraph {name:?} is not modelled; only deb outputs are declared"
-                    )));
+                    return Err(BackendError::Unsupported(
+                        "debian/control: Package-Type in a binary paragraph is not modelled; only deb outputs are declared".into(),
+                    ));
                 }
                 if arch_matches(paragraph.get("Architecture").as_deref(), request.arch())? {
                     outputs.push(Output {
                         name,
                         kind: "deb".into(),
+                        name_is_placeholder: false,
                     });
                 }
             } else {
@@ -289,10 +302,9 @@ impl RecipeBackend for DebBackend {
             ));
         }
         if outputs.is_empty() {
-            return Err(BackendError::Unsupported(format!(
-                "no binary package in debian/control builds for {}",
-                request.arch()
-            )));
+            return Err(BackendError::Unsupported(
+                "no binary package in debian/control builds for the target architecture".into(),
+            ));
         }
         // The toolchain metapackage is declared once: an
         // unconditional recipe-declared build-essential (plain
@@ -340,7 +352,12 @@ impl RecipeBackend for DebBackend {
             ));
         }
         validate_request_fields(request, &["checks"])?;
-        validate_dependency_flags(request, &["preinstall", "runscripts", "noinstall"])?;
+        // apt/dpkg run maintainer scripts for every installed
+        // package; there is no scriptlet pass to defer to, so
+        // `runscripts` is refused rather than claimed.
+        validate_dependency_flags(request, &["preinstall", "noinstall"])?;
+        validate_dependency_flag_combinations(request)?;
+        validate_distro_settings(request, &[])?;
         let declaration = self.declare(request)?;
 
         // apt installs the resolved local packages; preinstall
@@ -353,8 +370,10 @@ impl RecipeBackend for DebBackend {
                 .filter(|(_, dependency, _)| {
                     dependency.is_preinstall() == preinstall && !dependency.is_noinstall()
                 })
-                .map(|(_, _, path)| format!("./{}", buildcrab_core::backend::posix_path(path)))
-                .collect();
+                .map(|(_, _, path)| {
+                    buildcrab_core::backend::posix_path(path).map(|path| format!("./{path}"))
+                })
+                .collect::<Result<_, _>>()?;
             if !files.is_empty() {
                 let mut args = vec![
                     "install".into(),
@@ -377,19 +396,24 @@ impl RecipeBackend for DebBackend {
         // dpkg-buildpackage runs in the source root (the parent of
         // debian/) and writes artifacts to its parent directory.
         let debian_dir = staged_recipe_dir(request);
-        let source_dir = debian_dir
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let source_dir = debian_dir.parent().map(PathBuf::from).ok_or_else(|| {
+            BackendError::Unsupported("staged debian directory has no parent".into())
+        })?;
+        // dpkg-buildpackage writes to the parent of the source
+        // root; at the root itself that is the bare glob, with no
+        // `./` prefix.
         let artifact_dir = source_dir.parent().map(PathBuf::from);
-        let pattern = |glob: &str| match &artifact_dir {
-            Some(dir) if !dir.as_os_str().is_empty() => {
-                format!("{}/{glob}", buildcrab_core::backend::posix_path(dir))
+        let pattern = |glob: &str| -> Result<String, BackendError> {
+            match &artifact_dir {
+                Some(dir) if !dir.as_os_str().is_empty() && dir.as_os_str() != "." => Ok(format!(
+                    "{}/{glob}",
+                    buildcrab_core::backend::posix_path(dir)?
+                )),
+                _ => Ok(glob.to_owned()),
             }
-            _ => glob.to_owned(),
         };
         let spec = |kind: &str, glob: &str| {
-            ArtifactSpec::new(kind, pattern(glob))
+            ArtifactSpec::new(kind, pattern(glob)?)
                 .map_err(|error| BackendError::Unsupported(error.to_string()))
         };
         let mut args = vec![
@@ -447,17 +471,17 @@ pub fn artifacts_from_changes(text: &str) -> Result<Vec<String>, BackendError> {
     for line in files.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() != 5 {
-            return Err(BackendError::InvalidRecipe(format!(
-                ".changes Files line is not 5 fields: {line:?}"
-            )));
+            return Err(BackendError::InvalidRecipe(
+                ".changes Files line is not 5 fields".into(),
+            ));
         }
         if fields[0].len() != 32
             || !fields[0].chars().all(|c| c.is_ascii_hexdigit())
             || fields[1].parse::<u64>().is_err()
         {
-            return Err(BackendError::InvalidRecipe(format!(
-                ".changes Files line has invalid md5/size: {line:?}"
-            )));
+            return Err(BackendError::InvalidRecipe(
+                ".changes Files line has invalid md5/size".into(),
+            ));
         }
         let name = fields[4];
         validate_bare_filename(".changes artifact name", name)?;
@@ -511,6 +535,23 @@ mod tests {
             .unwrap();
         assert_eq!(plan.build_steps()[0].command.program(), "dpkg-buildpackage");
         assert_eq!(plan.artifact_specs()[0].kind(), "deb");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn runscripts_dependency_refused() {
+        use buildcrab_core::contract::DependencyRef;
+        let (dir, request) = fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\n");
+        let dependency = DependencyRef::new("libc6")
+            .unwrap()
+            .with_runscripts(true)
+            .with_location("libc6.deb")
+            .unwrap();
+        let request = request.with_dependencies([dependency].into_iter().collect());
+        let error = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("runscripts"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

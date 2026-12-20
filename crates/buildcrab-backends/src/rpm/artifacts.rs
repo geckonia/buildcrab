@@ -30,7 +30,7 @@ pub struct RpmFileName {
 }
 
 pub fn parse_rpm_file_name(file_name: &str) -> Result<RpmFileName, BackendError> {
-    let invalid = || BackendError::InvalidRecipe(format!("not an rpm file name: {file_name:?}"));
+    let invalid = || BackendError::InvalidRecipe("not an rpm file name".into());
     // A produced file name is literal; macros belong to the spec.
     if file_name.contains('%') {
         return Err(invalid());
@@ -129,7 +129,7 @@ impl ExpectedArtifact {
 fn literal<'a>(what: &str, value: &'a str) -> Result<&'a str, BackendError> {
     if value.contains('%') {
         Err(BackendError::Unsupported(format!(
-            "{what} {value:?} carries macros; expected artifact names cannot be derived without expansion"
+            "{what} carries macros; expected artifact names cannot be derived without expansion"
         )))
     } else {
         Ok(value)
@@ -140,29 +140,24 @@ fn literal<'a>(what: &str, value: &'a str) -> Result<&'a str, BackendError> {
 /// `BuildArch:` entry naming the request arch or `noarch`. A
 /// macro entry before that match, or a list with no match, fails
 /// closed instead of guessing.
-fn package_arch(
-    build_arch: &[String],
-    request_arch: &str,
-    package: &str,
-) -> Result<String, BackendError> {
+fn package_arch(build_arch: &[String], request_arch: &str) -> Result<String, BackendError> {
     for arch in build_arch {
         if arch == request_arch || arch == "noarch" {
             return Ok(arch.clone());
         }
         if arch.contains('%') {
-            return Err(BackendError::Unsupported(format!(
-                "package {package:?} BuildArch {} carries macros; the architecture cannot be verified without expansion",
-                build_arch.join(", ")
-            )));
+            return Err(BackendError::Unsupported(
+                "package BuildArch carries macros; the architecture cannot be verified without expansion"
+                    .into(),
+            ));
         }
     }
     if build_arch.is_empty() {
         Ok(request_arch.to_owned())
     } else {
-        Err(BackendError::Unsupported(format!(
-            "package {package:?} BuildArch {} does not include target architecture {request_arch:?}",
-            build_arch.join(", ")
-        )))
+        Err(BackendError::Unsupported(
+            "package BuildArch does not include the target architecture".into(),
+        ))
     }
 }
 
@@ -185,13 +180,13 @@ pub fn expected_artifacts(
     let release = literal("release", &summary.release)?;
     let mut expected = Vec::new();
     if stage.produces_binary() {
-        let main_arch = package_arch(&summary.build_arch, request.arch(), &summary.name)?;
+        let main_arch = package_arch(&summary.build_arch, request.arch())?;
         let mut packages = vec![(summary.name.as_str(), main_arch)];
         for package in &summary.packages {
             let arch = if package.build_arch.is_empty() {
                 packages[0].1.clone()
             } else {
-                package_arch(&package.build_arch, request.arch(), &package.name)?
+                package_arch(&package.build_arch, request.arch())?
             };
             packages.push((package.name.as_str(), arch));
         }
@@ -329,14 +324,13 @@ pub fn scan_artifacts(layout: &TopdirLayout) -> Result<Vec<PathBuf>, BackendErro
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
                 return Err(BackendError::InvalidRecipe(format!(
-                    "cannot list {}: {error}",
-                    directory.display()
+                    "cannot list artifact directory: {error}"
                 )));
             }
         };
         for entry in entries {
             let entry = entry.map_err(|error| {
-                BackendError::InvalidRecipe(format!("cannot list {}: {error}", directory.display()))
+                BackendError::InvalidRecipe(format!("cannot list artifact directory: {error}"))
             })?;
             let path = entry.path();
             if path.is_dir() {

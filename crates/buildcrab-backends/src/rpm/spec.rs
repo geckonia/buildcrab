@@ -79,7 +79,9 @@ pub struct SpecSummary {
     /// A `%generate_buildrequires` section is present: the full
     /// build-requires set is only known after running it.
     pub dynamic_build_requires: bool,
-    /// Non-fatal parser diagnostics, `code: message`.
+    /// Non-fatal parser diagnostics, code and position only.
+    /// Parser message text is never carried: it can echo recipe
+    /// text verbatim.
     pub warnings: Vec<String>,
 }
 
@@ -146,13 +148,12 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     for diagnostic in &result.diagnostics {
-        let line = match &diagnostic.code {
-            Some(code) => format!("{code}: {}", diagnostic.message),
-            None => diagnostic.message.clone(),
-        };
+        let line = diagnostic_line(diagnostic);
         match diagnostic.severity {
-            Severity::Error => errors.push(line),
-            _ => warnings.push(line),
+            Severity::Warning => warnings.push(line),
+            // An unknown future severity fails closed as an
+            // error, never a downgraded warning.
+            _ => errors.push(line),
         }
     }
     if !errors.is_empty() {
@@ -178,9 +179,16 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
             missing.join(", ")
         )));
     }
-    let name = partial.name.unwrap_or_default();
-    let version = partial.version.unwrap_or_default();
-    let release = partial.release.unwrap_or_default();
+    // The missing-tag check above returned unless all three are
+    // present; destructure instead of defaulting, so a future
+    // edit to that check cannot silently empty an identity.
+    let (Some(name), Some(version), Some(release)) =
+        (partial.name, partial.version, partial.release)
+    else {
+        return Err(BackendError::InvalidRecipe(
+            "missing required tag(s): Name, Version, Release".into(),
+        ));
+    };
     for (tag, value) in [
         ("Name", &name),
         ("Version", &version),
@@ -188,7 +196,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
     ] {
         if !path_safe_token(value) {
             return Err(BackendError::InvalidRecipe(format!(
-                "{tag} must be a single path-safe token: {value:?}"
+                "{tag} must be a single path-safe token"
             )));
         }
     }
@@ -201,9 +209,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
             declared
         };
         if resolved == name || packages.iter().any(|p: &SpecPackage| p.name == resolved) {
-            return Err(BackendError::InvalidRecipe(format!(
-                "duplicate package name: {resolved:?}"
-            )));
+            return Err(BackendError::InvalidRecipe("duplicate package name".into()));
         }
         packages.push(SpecPackage {
             name: resolved,
@@ -236,6 +242,32 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
     })
 }
 
+/// One parser diagnostic as code and position. The parser's
+/// message and notes are never carried: they embed recipe text
+/// verbatim (an unrecognized line, a tag value, a dependency
+/// expression), and a recipe value can carry credentials. The
+/// stable code names the construct; the span locates it.
+fn diagnostic_line(diagnostic: &rpm_spec::parse_result::Diagnostic) -> String {
+    let code = diagnostic
+        .code
+        .as_deref()
+        .filter(|code| {
+            code.strip_prefix("rpmspec/").is_some_and(|rest| {
+                rest.len() == 5
+                    && matches!(rest.as_bytes()[0], b'E' | b'W')
+                    && rest[1..].bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+        .unwrap_or("spec parser diagnostic");
+    match &diagnostic.span {
+        Some(span) => format!(
+            "{code} at line {}, column {}",
+            span.start_line, span.start_column
+        ),
+        None => code.to_owned(),
+    }
+}
+
 /// A `%lua` statement head: the macro name is exactly `lua`, so
 /// `%luarocks_build` and friends are ordinary macros, not Lua.
 fn is_lua_statement(text: &str) -> bool {
@@ -255,24 +287,18 @@ pub(crate) fn validate_exclusions(
     excluded_sources: &[u32],
     excluded_patches: &[u32],
 ) -> Result<(), BackendError> {
-    let declared = |prefix: &str| -> Vec<u32> {
+    let declared = |prefix: &str| -> Result<Vec<u32>, BackendError> {
         inputs
             .iter()
-            .filter_map(|input| {
-                let rest = input.label.strip_prefix(prefix)?;
-                if rest.is_empty() {
-                    Some(0)
-                } else {
-                    rest.parse().ok()
-                }
-            })
-            .collect()
+            .map(|input| input_number(&input.label, prefix))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|numbers| numbers.into_iter().flatten().collect())
     };
     for (tag, prefix, excluded) in [
         ("NoSource", "Source", excluded_sources),
         ("NoPatch", "Patch", excluded_patches),
     ] {
-        let declared = declared(prefix);
+        let declared = declared(prefix)?;
         for number in excluded {
             if !declared.contains(number) {
                 return Err(BackendError::InvalidRecipe(format!(
@@ -282,6 +308,28 @@ pub(crate) fn validate_exclusions(
         }
     }
     Ok(())
+}
+
+/// Number of a `SourceN` / `PatchN` input label (the bare form
+/// is 0), `None` for a label of another kind. A label carrying
+/// the prefix with a non-numeric suffix is malformed summary
+/// data and fails closed, never silently unnumbered: exclusion
+/// and staging decisions key on this number.
+pub(crate) fn input_number(label: &str, prefix: &str) -> Result<Option<u32>, BackendError> {
+    let Some(rest) = label.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Ok(Some(0));
+    }
+    if rest.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(number) = rest.parse()
+    {
+        return Ok(Some(number));
+    }
+    Err(BackendError::InvalidRecipe(format!(
+        "malformed {prefix} input label in spec summary"
+    )))
 }
 
 fn path_safe_token(value: &str) -> bool {
@@ -333,12 +381,12 @@ fn validate_scalar_text(
                     && literal.starts_with(['-', '.', '+'])
                 {
                     return Err(BackendError::InvalidRecipe(format!(
-                        "{tag} must not start with '-', '.', or '+': {literal:?}"
+                        "{tag} must not start with '-', '.', or '+'"
                     )));
                 }
-                if let Some(c) = literal.chars().find(|c| !grammar.allows(*c)) {
+                if literal.chars().any(|c| !grammar.allows(c)) {
                     return Err(BackendError::InvalidRecipe(format!(
-                        "illegal character {c:?} in {tag}: {literal:?}"
+                        "illegal character in {tag}"
                     )));
                 }
                 if !literal.is_empty() {
@@ -377,7 +425,7 @@ pub(crate) fn validate_literal_scalar(
     let mut first = true;
     while !rest.is_empty() {
         if let Some(macro_rest) = rest.strip_prefix('%') {
-            rest = validate_macro_segment(tag, value, macro_rest)?;
+            rest = validate_macro_segment(tag, macro_rest)?;
             first = false;
             continue;
         }
@@ -388,12 +436,12 @@ pub(crate) fn validate_literal_scalar(
             && literal.starts_with(['-', '.', '+'])
         {
             return Err(BackendError::InvalidRecipe(format!(
-                "{tag} must not start with '-', '.', or '+': {value:?}"
+                "{tag} must not start with '-', '.', or '+'"
             )));
         }
-        if let Some(c) = literal.chars().find(|c| !grammar.allows(*c)) {
+        if literal.chars().any(|c| !grammar.allows(c)) {
             return Err(BackendError::InvalidRecipe(format!(
-                "illegal character {c:?} in {tag}: {value:?}"
+                "illegal character in {tag}"
             )));
         }
         first = false;
@@ -406,17 +454,12 @@ pub(crate) fn validate_literal_scalar(
 /// after its `%`. Returns the text after the segment. The forms
 /// are the ones `render_macro` produces; anything else is refused
 /// rather than guessed at.
-fn validate_macro_segment<'a>(
-    tag: &str,
-    value: &str,
-    rest: &'a str,
-) -> Result<&'a str, BackendError> {
-    let invalid =
-        || BackendError::InvalidRecipe(format!("malformed macro segment in {tag}: {value:?}"));
+fn validate_macro_segment<'a>(tag: &str, rest: &'a str) -> Result<&'a str, BackendError> {
+    let invalid = || BackendError::InvalidRecipe(format!("malformed macro segment in {tag}"));
     // `%%` is a literal percent, which no scalar grammar allows.
     if rest.starts_with('%') {
         return Err(BackendError::InvalidRecipe(format!(
-            "illegal character '%' in {tag}: {value:?}"
+            "illegal character '%' in {tag}"
         )));
     }
     for (open, close) in [('{', '}'), ('(', ')'), ('[', ']')] {
@@ -573,17 +616,30 @@ fn walk_section(section: &Section, partial: &mut Partial) -> Result<(), BackendE
                 }
             };
             if !path_safe_token(&declared) {
-                return Err(BackendError::InvalidRecipe(format!(
-                    "%package name must be a single path-safe token: {declared:?}"
-                )));
+                return Err(BackendError::InvalidRecipe(
+                    "%package name must be a single path-safe token".into(),
+                ));
             }
             let index = partial.packages.len();
             partial.packages.push((relative, declared, Vec::new()));
             walk_preamble_content(content, Some(index), partial)
         }
         Section::BuildScript { kind, .. } => {
-            if matches!(kind, BuildScriptKind::GenerateBuildRequires) {
-                partial.dynamic_build_requires = true;
+            match kind {
+                BuildScriptKind::GenerateBuildRequires => {
+                    partial.dynamic_build_requires = true;
+                }
+                BuildScriptKind::Prep
+                | BuildScriptKind::Conf
+                | BuildScriptKind::Build
+                | BuildScriptKind::Install
+                | BuildScriptKind::Check
+                | BuildScriptKind::Clean => {}
+                _ => {
+                    return Err(BackendError::Unsupported(
+                        "unknown build script section; refusing to drop it".into(),
+                    ));
+                }
             }
             Ok(())
         }
@@ -606,9 +662,21 @@ fn walk_section(section: &Section, partial: &mut Partial) -> Result<(), BackendE
             Ok(())
         }
         // Description, files, scriptlets, triggers, changelog,
-        // and verify bodies are rpmbuild/rpm input at build and
-        // install time, not declaration data.
-        _ => Ok(()),
+        // verify, and sepolicy bodies are rpmbuild/rpm input at
+        // build and install time, not declaration data. A
+        // section form this summary does not know fails closed
+        // instead of being dropped with them.
+        Section::Description { .. }
+        | Section::Files { .. }
+        | Section::Scriptlet(_)
+        | Section::Trigger(_)
+        | Section::FileTrigger(_)
+        | Section::Verify { .. }
+        | Section::Changelog { .. }
+        | Section::Sepolicy { .. } => Ok(()),
+        _ => Err(BackendError::Unsupported(
+            "unknown spec section; refusing to drop it".into(),
+        )),
     }
 }
 
@@ -692,9 +760,7 @@ fn dependencies(tag: &str, item: &PreambleItem) -> Result<Vec<Dependency>, Backe
                 .map(|slice| {
                     let dep =
                         rpm_spec::parser::deps::parse_dep_expr(&state, slice).map_err(|()| {
-                            BackendError::InvalidRecipe(format!(
-                                "{tag}: dependency does not parse: {slice:?}"
-                            ))
+                            BackendError::InvalidRecipe(format!("{tag}: dependency does not parse"))
                         })?;
                     dependency(&dep)
                 })
@@ -715,9 +781,9 @@ fn set_scalar(slot: &mut Option<String>, tag: &str, value: String) -> Result<(),
     match slot {
         None => *slot = Some(value),
         Some(existing) if *existing == value => {}
-        Some(existing) => {
+        Some(_) => {
             return Err(BackendError::Unsupported(format!(
-                "conflicting {tag} values {existing:?} and {value:?}; \
+                "conflicting {tag} values; \
                  declaration does not evaluate conditionals"
             )));
         }
@@ -730,30 +796,30 @@ fn set_scalar(slot: &mut Option<String>, tag: &str, value: String) -> Result<(),
 /// non-number is an invalid recipe, as `rpmbuild` reports it.
 fn exclusion(tag: &str, item: &PreambleItem, excluded: &mut Vec<u32>) -> Result<(), BackendError> {
     let value = text_value(item)?;
-    // Digits only: a sign is a bad number, as rpmbuild reports it.
-    let number = if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-        value.parse().ok()
-    } else {
-        None
-    };
-    match number {
-        Some(number) => excluded.push(number),
-        None if value.contains('%') => {
-            return Err(BackendError::Unsupported(format!(
-                "{tag}: {value:?} carries macros; the exclusion cannot be \
-                 resolved without expansion"
-            )));
-        }
-        None => {
-            return Err(BackendError::InvalidRecipe(format!(
-                "{tag}: bad number {value:?}"
-            )));
-        }
+    // Digits only: a sign is a bad number, as rpmbuild reports
+    // it. An out-of-range digit string is a bad number too,
+    // never a silently dropped exclusion.
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return match value.parse() {
+            Ok(number) => {
+                excluded.push(number);
+                Ok(())
+            }
+            Err(_) => Err(BackendError::InvalidRecipe(format!("{tag}: bad number"))),
+        };
     }
-    Ok(())
+    if value.contains('%') {
+        return Err(BackendError::Unsupported(format!(
+            "{tag}: value carries macros; the exclusion cannot be \
+             resolved without expansion"
+        )));
+    }
+    Err(BackendError::InvalidRecipe(format!("{tag}: bad number")))
 }
 
 /// The tag name as `rpmbuild` reports it, for error messages.
+/// Named explicitly, never by `Debug`: a future tag variant
+/// carrying a payload must not echo it into an error.
 fn tag_name(tag: &Tag) -> String {
     match tag {
         Tag::Source(Some(number)) => format!("Source{number}"),
@@ -763,8 +829,44 @@ fn tag_name(tag: &Tag) -> String {
         Tag::NoSource(number) => format!("NoSource{number}"),
         Tag::NoPatch(number) => format!("NoPatch{number}"),
         Tag::Other(name) => name.clone(),
-        // Unit variants are named for their canonical tag.
-        _ => format!("{tag:?}"),
+        Tag::Name => "Name".into(),
+        Tag::Version => "Version".into(),
+        Tag::Release => "Release".into(),
+        Tag::Summary => "Summary".into(),
+        Tag::License => "License".into(),
+        Tag::URL => "URL".into(),
+        Tag::Group => "Group".into(),
+        Tag::Epoch => "Epoch".into(),
+        Tag::Icon => "Icon".into(),
+        Tag::Requires => "Requires".into(),
+        Tag::BuildRequires => "BuildRequires".into(),
+        Tag::Provides => "Provides".into(),
+        Tag::Conflicts => "Conflicts".into(),
+        Tag::Obsoletes => "Obsoletes".into(),
+        Tag::Recommends => "Recommends".into(),
+        Tag::Suggests => "Suggests".into(),
+        Tag::Supplements => "Supplements".into(),
+        Tag::Enhances => "Enhances".into(),
+        Tag::BuildConflicts => "BuildConflicts".into(),
+        Tag::OrderWithRequires => "OrderWithRequires".into(),
+        Tag::BuildArch => "BuildArch".into(),
+        Tag::ExclusiveArch => "ExclusiveArch".into(),
+        Tag::ExcludeArch => "ExcludeArch".into(),
+        Tag::ExclusiveOS => "ExclusiveOS".into(),
+        Tag::ExcludeOS => "ExcludeOS".into(),
+        Tag::BuildRoot => "BuildRoot".into(),
+        Tag::Distribution => "Distribution".into(),
+        Tag::Vendor => "Vendor".into(),
+        Tag::Packager => "Packager".into(),
+        Tag::AutoReq => "AutoReq".into(),
+        Tag::AutoProv => "AutoProv".into(),
+        Tag::AutoReqProv => "AutoReqProv".into(),
+        Tag::Prefix => "Prefix".into(),
+        Tag::Prefixes => "Prefixes".into(),
+        Tag::BugURL => "BugURL".into(),
+        Tag::ModularityLabel => "ModularityLabel".into(),
+        Tag::VCS => "VCS".into(),
+        _ => "unknown tag".into(),
     }
 }
 
@@ -793,6 +895,45 @@ fn walk_preamble(
     if tag_value_empty(item) {
         return Err(BackendError::InvalidRecipe(format!(
             "Empty tag: {}:",
+            tag_name(&item.tag)
+        )));
+    }
+    // A qualifier or language on a declaration tag changes what
+    // the tag declares (`Name(en):`, `BuildRequires(meta):`);
+    // the summary carries no qualifier, so it fails closed
+    // naming the tag. Qualified metadata (`Summary(ru):`,
+    // `Requires(post):`) stays rpmbuild's, below.
+    let declaration_tag = matches!(
+        item.tag,
+        Tag::Name
+            | Tag::Version
+            | Tag::Release
+            | Tag::Epoch
+            | Tag::BuildArch
+            | Tag::ExclusiveArch
+            | Tag::ExcludeArch
+            | Tag::ExclusiveOS
+            | Tag::ExcludeOS
+            | Tag::BuildRequires
+            | Tag::BuildConflicts
+            | Tag::Source(_)
+            | Tag::Patch(_)
+            | Tag::Icon
+            | Tag::NoSource(_)
+            | Tag::NoPatch(_)
+    ) || matches!(
+        &item.tag,
+        Tag::Other(name)
+            if name.eq_ignore_ascii_case("BuildPreReq")
+                || name.eq_ignore_ascii_case("BuildSystem")
+                || name.eq_ignore_ascii_case("BuildOption")
+                || name.eq_ignore_ascii_case("NoSource")
+                || name.eq_ignore_ascii_case("NoPatch")
+    );
+    if declaration_tag && (!item.qualifiers.is_empty() || item.lang.is_some()) {
+        return Err(BackendError::Unsupported(format!(
+            "unsupported construct: qualified {}: tag; declaration \
+             does not carry tag qualifiers",
             tag_name(&item.tag)
         )));
     }
@@ -853,9 +994,12 @@ fn walk_preamble(
         // restrictions the summary cannot verify.
         Tag::ExclusiveOS | Tag::ExcludeOS => {
             let tag = tag_name(&item.tag);
+            // Still validate the value shape (an empty tag is
+            // invalid, not merely unsupported); the values
+            // themselves are not echoed.
+            arch_values(&tag, item)?;
             return Err(BackendError::Unsupported(format!(
-                "unsupported construct: {tag}: {}; declaration does not carry OS restrictions",
-                arch_values(&tag, item)?.join(", ")
+                "unsupported construct: {tag}: tag; declaration does not carry OS restrictions"
             )));
         }
         Tag::BuildRequires => partial
@@ -910,12 +1054,46 @@ fn walk_preamble(
         Tag::Other(name) if name.eq_ignore_ascii_case("NoPatch") => {
             exclusion("NoPatch", item, &mut partial.excluded_patches)?;
         }
-        // Every other tag (Summary, License, Requires, …) is
-        // package metadata rpmbuild owns, not declaration data.
-        // `ExclusiveArch:` / `ExcludeArch:` inside a `%package`
-        // body land here too: rpmbuild ignores them there, so the
-        // summary is accurate without them.
-        _ => {}
+        // Every other known tag (Summary, License, Requires, …)
+        // is package metadata rpmbuild owns, not declaration
+        // data. `ExclusiveArch:` / `ExcludeArch:` inside a
+        // `%package` body land here too: rpmbuild ignores them
+        // there, so the summary is accurate without them. A tag
+        // form this summary does not know fails closed instead
+        // of being dropped with the metadata.
+        Tag::Summary
+        | Tag::License
+        | Tag::URL
+        | Tag::Group
+        | Tag::Requires
+        | Tag::Provides
+        | Tag::Conflicts
+        | Tag::Obsoletes
+        | Tag::Recommends
+        | Tag::Suggests
+        | Tag::Supplements
+        | Tag::Enhances
+        | Tag::OrderWithRequires
+        | Tag::BuildRoot
+        | Tag::Distribution
+        | Tag::Vendor
+        | Tag::Packager
+        | Tag::AutoReq
+        | Tag::AutoProv
+        | Tag::AutoReqProv
+        | Tag::Prefix
+        | Tag::Prefixes
+        | Tag::BugURL
+        | Tag::ModularityLabel
+        | Tag::VCS
+        | Tag::ExclusiveArch
+        | Tag::ExcludeArch
+        | Tag::Other(_) => {}
+        _ => {
+            return Err(BackendError::Unsupported(
+                "unknown preamble tag; refusing to drop it".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -949,9 +1127,9 @@ fn dependency(dep: &DepExpr) -> Result<Dependency, BackendError> {
 fn atom_name(atom: &DepAtom) -> Result<String, BackendError> {
     let name = render_text(&atom.name)?.trim().to_owned();
     if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(BackendError::InvalidRecipe(format!(
-            "dependency name must be a single token: {name:?}"
-        )));
+        return Err(BackendError::InvalidRecipe(
+            "dependency name must be a single token".into(),
+        ));
     }
     Ok(match &atom.arch {
         Some(arch) => format!("{name}({})", render_text(arch)?.trim()),
@@ -1454,6 +1632,109 @@ echo gcc
         ] {
             assert!(parse_spec(source).is_err(), "{source:?}");
         }
+    }
+
+    #[test]
+    fn parser_diagnostics_never_echo_recipe_text() {
+        // A warning whose parser message embeds the tag value:
+        // only code and position are carried.
+        let summary =
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nAutoReq: s3cr3tvalue\n").unwrap();
+        assert_eq!(summary.warnings.len(), 1, "{:?}", summary.warnings);
+        assert!(
+            summary.warnings[0].contains("rpmspec/W"),
+            "{:?}",
+            summary.warnings
+        );
+        assert!(
+            !summary.warnings[0].contains("s3cr3tvalue"),
+            "{:?}",
+            summary.warnings
+        );
+        // An error diagnostic whose message embeds the whole
+        // dependency expression.
+        let error = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\n\
+             BuildRequires: ((s3cr3tvalue or other)\n",
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(!message.contains("s3cr3tvalue"), "{message}");
+        assert!(message.contains("rpmspec/E"), "{message}");
+        // An unrecognized line warns with its position, never
+        // its text.
+        let summary =
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\ns3cr3tvalue garbage\n").unwrap();
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("line 4")),
+            "{:?}",
+            summary.warnings
+        );
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains("s3cr3tvalue")),
+            "{:?}",
+            summary.warnings
+        );
+    }
+
+    #[test]
+    fn declaration_errors_never_echo_values() {
+        for source in [
+            "Name: s3cr3tvalue/name\nVersion: 1\nRelease: 1\n",
+            "Name: demo\nVersion: s3cr3tvalue1\nVersion: s3cr3tvalue2\nRelease: 1\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nEpoch: s3cr3tvalue\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar\nNoSource: s3cr3tvalue\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nExclusiveOS: s3cr3tvalue\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires: s3cr3tvalue >=\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%package s3cr3tvalue\n\n%package s3cr3tvalue\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%package s3cr3tvalue/name\n",
+        ] {
+            let error = parse_spec(source).unwrap_err();
+            let message = error.to_string();
+            assert!(!message.contains("s3cr3tvalue"), "{message}");
+        }
+    }
+
+    #[test]
+    fn qualified_declaration_tags_fail_closed() {
+        for source in [
+            "Name(en): demo\nVersion: 1\nRelease: 1\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildRequires(meta): gcc\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0(en): demo.tar\n",
+        ] {
+            let error = parse_spec(source).unwrap_err();
+            assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
+        }
+        // Qualified metadata stays rpmbuild's.
+        parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\n\
+             Summary(ru_RU.UTF-8): Demo\nRequires(post): /bin/sh\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn malformed_input_labels_fail_closed() {
+        for label in ["Sourcefoo", "Patch1x", "Source99999999999999999999"] {
+            let inputs = [SpecInput {
+                label: label.into(),
+                value: "demo.tar".into(),
+            }];
+            let error = validate_exclusions(&inputs, &[], &[]).unwrap_err();
+            assert!(!error.to_string().contains("foo"), "{error}");
+        }
+        // Other input kinds carry no number and are not errors.
+        let inputs = [SpecInput {
+            label: "sourcelist0".into(),
+            value: "demo.tar".into(),
+        }];
+        validate_exclusions(&inputs, &[], &[]).unwrap();
     }
 
     #[test]

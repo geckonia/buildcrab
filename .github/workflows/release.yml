@@ -33,6 +33,7 @@ jobs:
           sha: ${{ github.sha }}
           inherit-members: |
             crates/buildcrab/Cargo.toml
+            crates/buildcrab-backends/Cargo.toml
             crates/buildcrab-core/Cargo.toml
 
   build:
@@ -149,6 +150,7 @@ jobs:
         with:
           crates: |
             buildcrab-core
+            buildcrab-backends
             buildcrab
           version: ${{ needs.check-version.outputs.version }}
           token: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -195,12 +197,14 @@ jobs:
           paths: |
             Cargo.toml
             crates/buildcrab/Cargo.toml
+            crates/buildcrab-backends/Cargo.toml
             Cargo.lock
             man
             completions
           allowed: |
             ^Cargo\.toml$
             ^crates/buildcrab/Cargo\.toml$
+            ^crates/buildcrab-backends/Cargo\.toml$
             ^Cargo\.lock$
             ^man/[^/]*\.1$
             ^completions/[^/]*$

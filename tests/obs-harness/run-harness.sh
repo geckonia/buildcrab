@@ -85,13 +85,81 @@ fail() {
     exit 1
 }
 
+obs_xml() {
+    # $1 = mode, $2 = package (result-code/latest-job modes);
+    # XML on stdin, extracted value on stdout. Parses the
+    # complete document with a real XML parser and validates
+    # the root and every entry it reads: a truncated or
+    # otherwise malformed HTTP-success body is a parse failure
+    # (nonzero), never partial evidence. Prefix/substring
+    # matching accepted "<jobhistlist>" alone as an empty
+    # history, letting the capture arm claim the stock job.
+    # Program on fd 3: stdin stays the XML document.
+    python3 /dev/fd/3 "$1" "${2:-}" 3<<'PYEOF'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+mode, package = sys.argv[1], sys.argv[2]
+data = sys.stdin.buffer.read()
+if b"<!DOCTYPE" in data:
+    sys.exit(1)
+try:
+    root = ET.fromstring(data)
+except ET.ParseError:
+    sys.exit(1)
+
+if mode == "result-code":
+    if root.tag != "resultlist":
+        sys.exit(1)
+    for status in root.iter("status"):
+        if status.get("package") == package:
+            code = status.get("code") or ""
+            if not re.fullmatch(r"[a-z]+", code):
+                sys.exit(1)
+            print(code)
+            break
+elif mode == "latest-job":
+    if root.tag != "jobhistlist":
+        sys.exit(1)
+    jobs = []
+    for entry in root:
+        # Every entry must parse; one that does not could be
+        # the newest job, so the snapshot is unusable.
+        if entry.tag != "jobhist" or entry.get("package") != package:
+            sys.exit(1)
+        endtime = entry.get("endtime") or ""
+        code = entry.get("code") or ""
+        if not re.fullmatch(r"[0-9]+", endtime) or not re.fullmatch(r"[a-z]+", code):
+            sys.exit(1)
+        jobs.append((int(endtime), code))
+    if jobs:
+        endtime, code = max(jobs)
+        print(f"{endtime} {code}")
+elif mode == "binaries":
+    if root.tag != "binarylist":
+        sys.exit(1)
+    names = []
+    for binary in root:
+        if binary.tag != "binary" or not binary.get("filename"):
+            sys.exit(1)
+        names.append(binary.get("filename"))
+    if "_buildenv" not in names or "_statistics" not in names:
+        sys.exit(1)
+    if not any(name.endswith(".rpm") for name in names):
+        sys.exit(1)
+    print("\n".join(names))
+else:
+    sys.exit(1)
+PYEOF
+}
+
 result_code() {
     # $1 = package; prints its status code, empty when absent or
     # the lookup fails. Callers treat empty as not-ready and fail
     # on their deadline, never as success.
     curl -fsS "${auth[@]}" "$BASE_URL/build/$PROJECT/_result" 2>/dev/null \
-        | sed -n "s/.*<status package=\"$1\" code=\"\([^\"]*\)\".*/\1/p" \
-        | head -1 || true
+        | obs_xml result-code "$1" 2>/dev/null || true
 }
 
 latest_job() {
@@ -99,40 +167,11 @@ latest_job() {
     # job-history entry, empty when it has never completed a job.
     # Returns nonzero on transport, HTTP or parse failure, so a
     # failed lookup is never mistaken for an empty history.
-    # Attribute order and quote style vary; parse both.
-    local xml entries parsed parsed_count
-    xml="$(curl -fsS "${auth[@]}" \
+    # Only a complete, valid jobhistlist document may baseline
+    # as empty (see obs_xml).
+    curl -fsS "${auth[@]}" \
         "$BASE_URL/build/$PROJECT/$REPO/$ARCH/_jobhistory?package=$1&limit=100" \
-        2>/dev/null)" || return 1
-    # Anchor to the document element (after an optional XML
-    # declaration): a body merely mentioning jobhistlist is not
-    # a history response.
-    local body="$xml"
-    body="${body#"${body%%[![:space:]]*}"}"
-    case "$body" in
-        '<?xml'*'?>'*)
-            body="${body#*?>}"
-            body="${body#"${body%%[![:space:]]*}"}"
-            ;;
-    esac
-    case "$body" in
-        '<jobhistlist>'*|'<jobhistlist '*|'<jobhistlist/'*) ;;
-        *) return 1 ;;
-    esac
-    entries="$(printf '%s' "$xml" | tr '<' '\n' \
-        | grep -Ec '^jobhist([[:space:]/>]|$)' || true)"
-    parsed="$(printf '%s' "$xml" | tr '\n' ' ' \
-        | sed "s/<jobhist /\n<jobhist /g" \
-        | sed -n \
-            -e "s/.*endtime=['\"]\([0-9][0-9]*\)['\"].*code=['\"]\([a-z][a-z]*\)['\"].*/\1 \2/p" \
-            -e "s/.*code=['\"]\([a-z][a-z]*\)['\"].*endtime=['\"]\([0-9][0-9]*\)['\"].*/\2 \1/p")"
-    parsed_count="$(printf '%s' "$parsed" | grep -c . || true)"
-    # Every entry in the response must parse; one that does not
-    # could be the newest job, so the snapshot is unusable.
-    [ "$entries" -eq "$parsed_count" ] || return 1
-    if [ -n "$parsed" ]; then
-        printf '%s\n' "$parsed" | sort -n | tail -1
-    fi
+        2>/dev/null | obs_xml latest-job "$1" 2>/dev/null
 }
 
 snapshot_job_end() {
@@ -274,12 +313,8 @@ assert_binaries_and_log() {
     local pkg="$1" binaries log
     binaries="$(curl -fsS "${auth[@]}" "$BASE_URL/build/$PROJECT/$REPO/$ARCH/$pkg")" \
         || fail "$pkg: binary list request failed"
-    for want in '_buildenv' '_statistics' '.rpm'; do
-        case "$binaries" in
-            *"$want"*) ;;
-            *) fail "$pkg: binaries missing $want: $binaries" ;;
-        esac
-    done
+    printf '%s' "$binaries" | obs_xml binaries >/dev/null 2>&1 \
+        || fail "$pkg: binaries missing _buildenv/_statistics/.rpm or list unparsable: $binaries"
     log="$(curl -fsS "${auth[@]}" "$BASE_URL/build/$PROJECT/$REPO/$ARCH/$pkg/_log")" \
         || fail "$pkg: log request failed"
     [ -n "$log" ] || fail "$pkg: empty build log"

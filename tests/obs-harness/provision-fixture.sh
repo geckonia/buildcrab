@@ -143,6 +143,35 @@ while true; do
     sleep 10
 done
 
+buildinfo_resolved() {
+    # $1 = buildinfo body file; prints the bdep count when the
+    # document is complete and resolved, nonzero otherwise.
+    # Parse the complete XML: a truncated body containing a
+    # bdep prefix could hide a later error element, so
+    # substring presence is not resolution evidence.
+    python3 /dev/fd/3 "$1" 3<<'PYEOF'
+import sys
+import xml.etree.ElementTree as ET
+
+with open(sys.argv[1], "rb") as body:
+    data = body.read()
+if b"<!DOCTYPE" in data:
+    sys.exit(1)
+try:
+    root = ET.fromstring(data)
+except ET.ParseError:
+    sys.exit(1)
+if root.tag != "buildinfo":
+    sys.exit(1)
+if root.find(".//error") is not None:
+    sys.exit(1)
+deps = [child for child in root if child.tag == "bdep"]
+if not deps:
+    sys.exit(1)
+print(len(deps))
+PYEOF
+}
+
 echo "Waiting for the $PACKAGE buildinfo to resolve ..."
 buildinfo_url="$BASE_URL/build/$PROJECT/$REPO/$ARCH/$PACKAGE/_buildinfo"
 deadline=$((SECONDS + POLL_TIMEOUT_SECONDS))
@@ -161,10 +190,9 @@ while true; do
             ;;
     esac
     last_body="$(cat "$body_file")"
-    if [ "$http_code" = "200" ] && [ -n "$last_body" ] \
-        && ! grep -q '<error>' <<<"$last_body" \
-        && grep -q '<bdep' <<<"$last_body"; then
-        echo "Buildinfo resolved after $attempt poll(s): $(printf '%s' "$last_body" | grep -o '<bdep' | wc -l) deps."
+    if [ "$http_code" = "200" ] \
+        && deps="$(buildinfo_resolved "$body_file")"; then
+        echo "Buildinfo resolved after $attempt poll(s): $deps deps."
         break
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then

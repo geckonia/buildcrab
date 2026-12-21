@@ -1929,6 +1929,11 @@ echo gcc
             ),
             format!("{head}{tail}\n%build\n%{{expand:%%package sub}}\nSummary: sub\n"),
             format!("{head}{tail}\n%files\n%pack%{{nil}}age sub\nSummary: sub\n"),
+            format!(
+                "{head}%global x %{{lua:rpm.define(\"subpkg %package sub\")}}\n{tail}%subpkg\nSummary: sub\n"
+            ),
+            format!("{head}{tail}%{{frobnicate:%%package sub}}\nSummary: sub\n"),
+            format!("{head}%def%{{nil}}ine subpkg %package sub\n{tail}%subpkg\nSummary: sub\n"),
         ] {
             let error = parse_spec(&spec).unwrap_err();
             assert!(
@@ -1947,6 +1952,7 @@ echo gcc
             "Name: demo\nVersion: 1\nRelease: 1\nSummary: %{lower:HELLO}\nLicense: MIT\n\
              \n%description\ndemo\n"
                 .to_owned(),
+            format!("{head}%bcond_with foo\n%if %{{with foo}}\nBuildArch: noarch\n%endif\n{tail}"),
         ] {
             parse_spec(&spec).unwrap();
         }

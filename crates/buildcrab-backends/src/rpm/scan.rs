@@ -246,6 +246,8 @@ const NON_TEXT_BUILTINS: &[&str] = &[
     "verbose",
     "defined",
     "undefined",
+    "with",
+    "without",
     "echo",
     "warn",
     "error",
@@ -807,7 +809,16 @@ impl Scanner {
                     }
                     _ => {
                         if let Some(argument) = argument
-                            && !matches!(name, "nil" | "dnl" | "verbose" | "defined" | "undefined")
+                            && !matches!(
+                                name,
+                                "nil"
+                                    | "dnl"
+                                    | "verbose"
+                                    | "defined"
+                                    | "undefined"
+                                    | "with"
+                                    | "without"
+                            )
                             && !case_variant_builtin(name)
                         {
                             self.register_side_effects(argument, true);

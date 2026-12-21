@@ -429,7 +429,38 @@ const BUILD_TIME_DEFINED: &[&str] = &["buildroot", "_builddir", "_buildrootdir"]
 /// conditional expands in its negated form, after it in
 /// its positive form.
 const TAG_DEFINED: &[&str] = &[
-    "name", "version", "release", "epoch", "NAME", "VERSION", "RELEASE", "EPOCH",
+    "name",
+    "version",
+    "release",
+    "epoch",
+    "summary",
+    "license",
+    "url",
+    "group",
+    "vendor",
+    "packager",
+    "distribution",
+    "prefix",
+    "bugurl",
+    "vcs",
+    "modularitylabel",
+    "NAME",
+    "VERSION",
+    "RELEASE",
+    "EPOCH",
+    "SUMMARY",
+    "LICENSE",
+    "URL",
+    "GROUP",
+    "VENDOR",
+    "PACKAGER",
+    "DISTRIBUTION",
+    "PREFIX",
+    "BUGURL",
+    "VCS",
+    "MODULARITYLABEL",
+    "SOURCE0",
+    "PATCH0",
 ];
 
 /// Underlying stack depth of a config/builtin name in
@@ -766,6 +797,10 @@ impl Position {
 }
 
 /// Sequential scan state: macro taint in definition order.
+/// One macro stack level: body, option spec, conditional,
+/// registration.
+type BodyLevel = (String, Option<String>, bool, bool);
+
 struct Scanner {
     /// Nested-argument descent depth, bounded so deeply
     /// nested constructs refuse instead of overflowing.
@@ -790,6 +825,9 @@ struct Scanner {
     /// define/undefine or an unknown-certainty branch
     /// registration may or may not have happened.
     maybe_names: HashSet<String>,
+    /// Names touched by a conditional operation whose
+    /// possible stack states a later pop must preserve.
+    uncertain_names: HashSet<String>,
     /// Names whose tracked bodies are conditional only.
     conditional_names: HashSet<String>,
     /// Remaining underlying levels of a config/builtin
@@ -799,13 +837,15 @@ struct Scanner {
     /// User definition stack per name: body, option spec,
     /// and whether the level was conditional. `%undefine`
     /// pops exactly one level.
-    body_levels: HashMap<String, Vec<(String, Option<String>, bool)>>,
+    body_levels: HashMap<String, Vec<BodyLevel>>,
     /// Tag names whose tag has registered them, separate
     /// from a user definition of the same name.
     tag_registered: HashSet<String>,
     /// Underlying definitions already popped, so a later
     /// user define+undefine restores nothing.
     underlying_gone: HashSet<String>,
+    /// The next registration is a tag/section level.
+    registration_level: bool,
     /// Literal `%package` headers a consuming `%dnl`
     /// guards, by position in literal header order.
     consumed_package_positions: Vec<usize>,
@@ -1386,11 +1426,13 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         defined_certain: HashSet::new(),
         undefined_certain: HashSet::new(),
         maybe_names: HashSet::new(),
+        uncertain_names: HashSet::new(),
         conditional_names: HashSet::new(),
         underlying_levels: HashMap::new(),
         body_levels: HashMap::new(),
         tag_registered: HashSet::new(),
         underlying_gone: HashSet::new(),
+        registration_level: false,
         consumed_package_positions: Vec::new(),
         literal_package_headers: 0,
     };
@@ -1654,38 +1696,60 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         }
         if scanner.in_preamble
             && !scanner.branch_dead()
-            && let Some((tag, _)) = trimmed.split_once(':')
-            && TAG_DEFINED.contains(&tag.trim().to_ascii_lowercase().as_str())
+            && let Some((tag, value)) = trimmed.split_once(':')
+            && (TAG_DEFINED.contains(&tag.trim().to_ascii_lowercase().as_str())
+                || matches!(
+                    tag.trim().to_ascii_lowercase().as_str(),
+                    "source0" | "patch0"
+                ))
         {
+            // Registration is a stack level: a user level
+            // below it resurfaces when it is popped.
             let tag = tag.trim().to_ascii_lowercase();
-            for name in [tag.clone(), tag.to_ascii_uppercase()] {
-                if scanner.registration_conditional() {
-                    scanner.maybe_names.insert(name);
+            let names: Vec<String> = if matches!(tag.as_str(), "source0" | "patch0") {
+                vec![tag.to_ascii_uppercase()]
+            } else {
+                vec![tag.clone(), tag.to_ascii_uppercase()]
+            };
+            let conditional = scanner.registration_conditional();
+            for name in names {
+                if conditional {
+                    scanner.uncertain_names.insert(name.clone());
                 } else {
                     scanner.undefined_certain.remove(&name);
                     scanner.maybe_names.remove(&name);
                     scanner.underlying_gone.remove(&name);
                     scanner.tag_registered.insert(name.clone());
-                    scanner.defined_certain.insert(name);
+                }
+                scanner.registration_level = true;
+                scanner.register(&name, value.trim(), conditional, None);
+                if conditional {
+                    scanner.uncertain_names.insert(name);
                 }
             }
             scanner.clear_caches();
         }
-        if section.is_some() && !scanner.branch_dead() {
+        if section.is_some() && scanner.in_preamble && !scanner.branch_dead() {
             // A `%package` body is past the preamble for
             // build-time names, which rpm already defines
-            // there. An unknown-certainty branch leaves
-            // their definedness open.
+            // there. Registration is the first preamble
+            // transition only, as a stack level; an
+            // unknown-certainty branch leaves their
+            // definedness open.
             if scanner.registration_conditional() {
                 for name in BUILD_TIME_DEFINED {
                     scanner.maybe_names.insert((*name).to_owned());
+                    scanner.uncertain_names.insert((*name).to_owned());
                 }
             } else {
                 scanner.in_preamble = false;
                 for name in BUILD_TIME_DEFINED {
                     scanner.maybe_names.remove(*name);
+                    scanner.uncertain_names.remove(*name);
                     scanner.undefined_certain.remove(*name);
                     scanner.underlying_gone.remove(*name);
+                    scanner.registration_level = true;
+                    scanner.register(name, "x", false, None);
                 }
             }
         }
@@ -2271,7 +2335,7 @@ impl Scanner {
 
     /// Definedness of `name` at this point in the scan.
     fn definedness(&self, name: &str) -> Definedness {
-        if self.maybe_names.contains(name) {
+        if self.maybe_names.contains(name) || self.uncertain_names.contains(name) {
             return Definedness::Maybe;
         }
         if self.undefined_certain.contains(name) {
@@ -2367,9 +2431,8 @@ impl Scanner {
     /// have happened, so undefining it leaves definedness
     /// open.
     fn undefine_name(&mut self, name: &str) {
-        self.maybe_names.remove(name);
         if let Some(levels) = self.body_levels.get_mut(name)
-            && let Some((_, _, conditional)) = levels.pop()
+            && let Some((_, _, conditional, registration)) = levels.pop()
         {
             let remaining = levels.clone();
             if remaining.is_empty() {
@@ -2391,6 +2454,15 @@ impl Scanner {
                 return;
             }
             if conditional {
+                self.clear_caches();
+                return;
+            }
+            if registration {
+                // Popping the registration level itself:
+                // nothing below it remains.
+                self.defined_certain.remove(name);
+                self.undefined_certain.insert(name.to_owned());
+                self.underlying_gone.insert(name.to_owned());
                 self.clear_caches();
                 return;
             }
@@ -2458,8 +2530,8 @@ impl Scanner {
     /// levels after a pop: the alternatives are the top
     /// level and every conditional level below it down to
     /// the first unconditional one.
-    fn restore_levels(&mut self, name: &str, levels: &[(String, Option<String>, bool)]) {
-        let mut alternatives: Vec<(String, Option<String>, bool)> = Vec::new();
+    fn restore_levels(&mut self, name: &str, levels: &[BodyLevel]) {
+        let mut alternatives: Vec<BodyLevel> = Vec::new();
         for level in levels.iter().rev() {
             alternatives.push(level.clone());
             if !level.2 {
@@ -2469,7 +2541,7 @@ impl Scanner {
         alternatives.reverse();
         let top_conditional = levels.last().is_some_and(|level| level.2);
         let mut taint = Taint::default();
-        for (body, options, _) in &alternatives {
+        for (body, options, _, _) in &alternatives {
             taint.or(self.body_taint(body, options.as_deref()));
         }
         self.tainted.insert(name.to_owned(), taint);
@@ -2484,6 +2556,7 @@ impl Scanner {
         self.defined.insert(name.to_owned());
         if top_conditional {
             self.conditional_names.insert(name.to_owned());
+            self.uncertain_names.insert(name.to_owned());
             self.defined_certain.remove(name);
             self.undefined_certain.remove(name);
         } else {
@@ -2498,6 +2571,16 @@ impl Scanner {
         self.defined_certain.remove(name);
         self.undefined_certain.remove(name);
         self.maybe_names.insert(name.to_owned());
+        self.uncertain_names.insert(name.to_owned());
+        // The pop may have happened: every level below the
+        // top is a possible body again.
+        if let Some(levels) = self.body_levels.get(name).cloned()
+            && levels.len() > 1
+        {
+            self.restore_levels(name, &levels[..levels.len() - 1]);
+            self.maybe_names.insert(name.to_owned());
+            self.uncertain_names.insert(name.to_owned());
+        }
         self.clear_caches();
     }
 
@@ -2802,10 +2885,12 @@ impl Scanner {
             self.clear_caches();
         }
         let taint = self.body_taint(body, options.as_deref());
+        let registration = std::mem::take(&mut self.registration_level);
         self.body_levels.entry(name.to_owned()).or_default().push((
             body.to_owned(),
             options.clone(),
             conditional,
+            registration,
         ));
         if conditional {
             self.tainted.entry(name.to_owned()).or_default().or(taint);
@@ -2820,6 +2905,7 @@ impl Scanner {
             self.defined_certain.remove(name);
             self.undefined_certain.remove(name);
             self.conditional_names.insert(name.to_owned());
+            self.uncertain_names.insert(name.to_owned());
         } else {
             self.tainted.insert(name.to_owned(), taint);
             self.bodies.insert(name.to_owned(), vec![body.to_owned()]);
@@ -2829,6 +2915,7 @@ impl Scanner {
             self.undefined_certain.remove(name);
             self.conditional_names.remove(name);
             self.maybe_names.remove(name);
+            self.uncertain_names.remove(name);
         }
         self.defined.insert(name.to_owned());
     }
@@ -3140,21 +3227,6 @@ impl Scanner {
                         // Invoking a defining macro executes
                         // the definitions in its body.
                         if self.defines_dynamic(name, &mut Vec::new())
-                            && self.executed_defining.borrow_mut().insert(format!(
-                                "{name}:{conditional}:{}:{}",
-                                self.bodies_hash(name),
-                                if self.bodies.get(name).is_some_and(|bodies| {
-                                    bodies.iter().any(|body| body_has_param_ref(body))
-                                }) {
-                                    trim_ascii_start(&text[construct.end..])
-                                        .split('\n')
-                                        .next()
-                                        .unwrap_or_default()
-                                        .trim_end()
-                                } else {
-                                    ""
-                                }
-                            ))
                             && let Some(bodies) = self.bodies.get(name).cloned()
                         {
                             let argument = trim_ascii_start(&text[construct.end..]);
@@ -3241,17 +3313,6 @@ impl Scanner {
                             if value_can_expand
                                 && (!is_conditional || argument.is_none())
                                 && self.defines_dynamic(name, &mut Vec::new())
-                                && self.executed_defining.borrow_mut().insert(format!(
-                                    "{name}:{}:{conditional}:{}",
-                                    if self.bodies.get(name).is_some_and(|bodies| {
-                                        bodies.iter().any(|body| body_has_param_ref(body))
-                                    }) {
-                                        argument.unwrap_or_default()
-                                    } else {
-                                        ""
-                                    },
-                                    self.bodies_hash(name)
-                                ))
                                 && let Some(bodies) = self.bodies.get(name).cloned()
                             {
                                 for (body_index, body) in bodies.iter().enumerate() {
@@ -3985,9 +4046,23 @@ impl Scanner {
                 }
                 if matches!(
                     *name,
-                    "nil" | "dnl" | "verbose" | "echo" | "warn" | "define" | "global" | "undefine"
+                    "nil"
+                        | "dnl"
+                        | "verbose"
+                        | "echo"
+                        | "warn"
+                        | "define"
+                        | "global"
+                        | "undefine"
+                        | "trace"
+                        | "dump"
                 ) {
                     return true;
+                }
+                if matches!(*name, "defined" | "undefined" | "with" | "without") {
+                    return argument.is_none_or(|argument| {
+                        self.text_is_empty_depth(argument, visited, state, depth + 1)
+                    });
                 }
                 if TRANSFORMING_BUILTINS.contains(name) {
                     return argument.is_some_and(|argument| {
@@ -4104,7 +4179,15 @@ impl Scanner {
             ConstructKind::Plain { name } => {
                 matches!(
                     *name,
-                    "nil" | "dnl" | "echo" | "warn" | "define" | "global" | "undefine"
+                    "nil"
+                        | "dnl"
+                        | "echo"
+                        | "warn"
+                        | "define"
+                        | "global"
+                        | "undefine"
+                        | "trace"
+                        | "dump"
                 ) || self.body_must_be_empty(name, visited, depth)
             }
             ConstructKind::Brace {
@@ -4127,9 +4210,22 @@ impl Scanner {
                 }
                 if matches!(
                     *name,
-                    "nil" | "dnl" | "echo" | "warn" | "define" | "global" | "undefine"
+                    "nil"
+                        | "dnl"
+                        | "echo"
+                        | "warn"
+                        | "define"
+                        | "global"
+                        | "undefine"
+                        | "trace"
+                        | "dump"
                 ) {
                     return true;
+                }
+                if matches!(*name, "defined" | "undefined" | "with" | "without") {
+                    return argument.is_none_or(|argument| {
+                        self.text_must_be_empty(argument, visited, state, depth + 1)
+                    });
                 }
                 if TRANSFORMING_BUILTINS.contains(name) {
                     return argument.is_some_and(|argument| {
@@ -6572,6 +6668,23 @@ mod tests {
             "%define epoch x\n%undefine epoch\n%{!?epoch:%{define:e %{nil}}}\n%{e} %include file\n",
             "%undefine name\n%description\n%{!?name:%{define:e %{nil}}}\n%{e} %include file\n",
             "%undefine buildroot\n%description\n%define e x \\\n%{nil}\n# foo %{?buildroot:%{e}} %include file\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+    }
+
+    #[test]
+    fn conditional_uncertainty_registration_and_empty_builtin_siblings() {
+        for form in [
+            "%define foo x\n%if %{?bar}\n%define foo y\n%endif\n%undefine foo\n%description\n%{!?foo:%{define:e %{nil}}}\n%{e} %include file\n",
+            "%define foo %{nil}\n%define foo x\n%if %{?bar}\n%undefine foo\n%endif\n%{foo} %include file\n",
+            "%define epoch %{nil}\nEpoch: 1\n%undefine epoch\n%description\n%{epoch} %include file\n",
+            "%description\n%undefine buildroot\n%files\n%{!?buildroot:%{define:e %{nil}}}\n%{e} %include file\n",
+            "%define summary x\n%undefine summary\n%define e x \\\n%{nil}\n%description\n# foo %{?summary:%{e}} %include file\n",
+            "%define setter %{define:foo x}\n%{setter}\n%{setter}\n%undefine foo\n%{?foo:%{define:e %{nil}}}\n%{e} %include file\n",
+            "%description\n%{defined} %include file\n",
+            "%description\n%{trace} %include file\n",
         ] {
             let (changelog, package, include) = hazards(&spec(form));
             assert!(changelog || package || include, "hazard for {form:?}");

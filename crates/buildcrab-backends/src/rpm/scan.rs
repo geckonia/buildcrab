@@ -68,7 +68,7 @@
 //!   scan has never heard of refuses instead of slipping a
 //!   spelling past an enumeration.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 /// Which unrepresentable declaration a hazard threatens.
@@ -390,6 +390,12 @@ struct Scanner {
     /// appends; an unconditional one replaces.
     bodies: HashMap<String, Vec<String>>,
     depth: i32,
+    /// Memoised body judgements; cleared whenever a
+    /// definition changes, so branching bodies judge in
+    /// linear time instead of exponential.
+    fragment_cache: RefCell<HashMap<String, (String, bool)>>,
+    empty_cache: RefCell<HashMap<String, bool>>,
+    must_cache: RefCell<HashMap<(String, bool), bool>>,
 }
 
 /// Whether a line opens with an uncertain-empty expansion
@@ -397,17 +403,60 @@ struct Scanner {
 /// expansion, so a following section/directive line
 /// refuses fail-closed.
 fn uncertain_glued_dnl(text: &str, scanner: &Scanner) -> bool {
-    if !text.starts_with('%') {
-        return false;
+    // A glued sequence of constructs before `%dnl`: when
+    // every construct can be empty and at least one is not
+    // certainly empty, whether the `%dnl` consumes is
+    // uncertain and the line refuses.
+    let mut index = 0;
+    let mut constructs = 0;
+    let mut uncertain = false;
+    while text[index..].starts_with('%') {
+        let construct = parse_construct(text, index);
+        if matches!(construct.kind, ConstructKind::Plain { name: "dnl" }) {
+            return constructs > 0 && uncertain;
+        }
+        if !scanner.construct_is_empty(
+            &construct.kind,
+            &text[index..construct.end],
+            &mut Vec::new(),
+        ) {
+            return false;
+        }
+        if !scanner.construct_must_be_empty(
+            &construct.kind,
+            &text[index..construct.end],
+            &mut Vec::new(),
+        ) {
+            uncertain = true;
+        }
+        constructs += 1;
+        index = construct.end.max(index + 1);
     }
-    let first = parse_construct(text, 0);
-    if first.end >= text.len() {
-        return false;
+    false
+}
+
+/// Whether a glued construct sequence at the line start
+/// certainly expands to nothing before its `%dnl`, so the
+/// `%dnl` does not consume.
+fn must_empty_glued_dnl(text: &str, scanner: &Scanner) -> bool {
+    let mut index = 0;
+    let mut constructs = 0;
+    while text[index..].starts_with('%') {
+        let construct = parse_construct(text, index);
+        if matches!(construct.kind, ConstructKind::Plain { name: "dnl" }) {
+            return constructs > 0;
+        }
+        if !scanner.construct_must_be_empty(
+            &construct.kind,
+            &text[index..construct.end],
+            &mut Vec::new(),
+        ) {
+            return false;
+        }
+        constructs += 1;
+        index = construct.end.max(index + 1);
     }
-    let second = parse_construct(text, first.end);
-    matches!(second.kind, ConstructKind::Plain { name: "dnl" })
-        && scanner.construct_is_empty(&first.kind, &text[..first.end], &mut Vec::new())
-        && !scanner.construct_must_be_empty(&first.kind, &text[..first.end], &mut Vec::new())
+    false
 }
 
 /// Hazards when a `%dnl` continuation line is a directive,
@@ -415,29 +464,100 @@ fn uncertain_glued_dnl(text: &str, scanner: &Scanner) -> bool {
 /// position: definitions and loads execute under every
 /// consuming `%dnl`, and an indented `%dnl` does not guard
 /// a following directive or include either.
-fn dnl_continuation_hazards(next_line: &str, indented_dnl: bool) -> Hazards {
+fn dnl_continuation_hazards(
+    next_line: &str,
+    indented_dnl: bool,
+    dnl_line: &str,
+    scanner: &Scanner,
+) -> Hazards {
+    // A `%dnl` continuation the model does not consume
+    // executes in stock: definitions, loads, and setter
+    // invocations anywhere on the next line, composed or
+    // spliced directives, and — for an indented `%dnl` —
+    // whatever the next line generates at its header.
     let mut hazards = Hazards::default();
     let trimmed = trim_ascii_start(next_line);
-    let Some((name, _)) = directive_name(trimmed) else {
-        return hazards;
-    };
-    let lowered = name.to_ascii_lowercase();
-    if matches!(lowered.as_str(), "define" | "global") {
-        hazards.add_both(HazardKind::Generation, format!("%{lowered}"));
-    } else if lowered == "load" {
-        hazards.add_include("%load".to_owned());
-    } else if indented_dnl
-        && DIRECTIVES
-            .iter()
-            .any(|directive| directive.eq_ignore_ascii_case(name))
-    {
-        if lowered == "include" {
-            hazards.add_include("%include".to_owned());
-        } else {
-            hazards.add_both(HazardKind::LiteralSection, format!("%{lowered}"));
+    if let Some((name, _)) = directive_name(trimmed) {
+        let lowered = name.to_ascii_lowercase();
+        if matches!(lowered.as_str(), "define" | "global") {
+            hazards.add_both(HazardKind::Generation, format!("%{lowered}"));
+        } else if lowered == "load" {
+            hazards.add_include("%load".to_owned());
+        } else if indented_dnl
+            && DIRECTIVES
+                .iter()
+                .any(|directive| directive.eq_ignore_ascii_case(name))
+        {
+            if lowered == "include" {
+                hazards.add_include("%include".to_owned());
+            } else {
+                hazards.add_both(HazardKind::LiteralSection, format!("%{lowered}"));
+            }
         }
     }
+    if has_plain_definition(next_line) || has_brace_definition_or_load(next_line) {
+        hazards.add_both(HazardKind::Generation, "%define".to_owned());
+    }
+    // A tainted invocation or plain load anywhere on the
+    // next line.
+    let mut index = 0;
+    while index < next_line.len() {
+        if next_line.as_bytes()[index] == b'%' {
+            let construct = parse_construct(next_line, index);
+            match &construct.kind {
+                ConstructKind::Plain { name } | ConstructKind::Brace { name, .. } => {
+                    scanner.add_taint_hazards(&mut hazards, name);
+                    if *name == "load" {
+                        hazards.add_include("%load".to_owned());
+                    }
+                }
+                _ => {}
+            }
+            index = construct.end.max(index + 1);
+        } else {
+            index += 1;
+        }
+    }
+    // Composed directives/sections on the next line.
+    hazards.merge(scanner.composition_hazards(next_line, Position::Header { represented: false }));
+    if indented_dnl {
+        hazards.merge(scanner.analyse(next_line, Position::Header { represented: false }));
+    }
+    // `%undefine foo %dnl` still undefines in stock; the
+    // next line's section or include then executes.
+    if dnl_line.contains("%undefine")
+        && let Some((name, _)) = directive_name(trimmed)
+        && let Some(target) = name_target(name)
+    {
+        scanner.add_name_hazard(
+            &mut hazards,
+            target,
+            HazardKind::LiteralSection,
+            format!("%{name}"),
+        );
+    }
     hazards
+}
+
+/// Whether text contains a brace definition or load
+/// construct anywhere, including nested in arguments.
+fn has_brace_definition_or_load(text: &str) -> bool {
+    let mut index = 0;
+    while index < text.len() {
+        if text.as_bytes()[index] == b'%'
+            && matches!(
+                parse_construct(text, index).kind,
+                ConstructKind::Brace {
+                    name: "define" | "global" | "load",
+                    ..
+                }
+            )
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
@@ -448,6 +568,9 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         defined: HashSet::new(),
         bodies: HashMap::new(),
         depth: 0,
+        fragment_cache: RefCell::new(HashMap::new()),
+        empty_cache: RefCell::new(HashMap::new()),
+        must_cache: RefCell::new(HashMap::new()),
     };
     let mut lines = Vec::with_capacity(physical.len());
     let mut include_present = false;
@@ -531,7 +654,12 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 && definition_continues(text)
                 && index < physical.len()
             {
-                hazards.merge(dnl_continuation_hazards(physical[index], false));
+                hazards.merge(dnl_continuation_hazards(
+                    physical[index],
+                    false,
+                    trimmed,
+                    &scanner,
+                ));
             }
             if uncertain_glued_dnl(trimmed, &scanner)
                 && definition_continues(text)
@@ -605,6 +733,9 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 scanner.tainted.remove(&name);
                 scanner.defined.remove(&name);
                 scanner.bodies.remove(&name);
+                scanner.fragment_cache.borrow_mut().clear();
+                scanner.empty_cache.borrow_mut().clear();
+                scanner.must_cache.borrow_mut().clear();
             }
             let hazards = scanner.analyse(trimmed, Position::Header { represented: true });
             include_present |= hazards.include;
@@ -652,7 +783,12 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         {
             let indented_dnl = text.starts_with(is_rpm_whitespace)
                 && directive_name(trimmed).is_some_and(|(name, _)| name == "dnl");
-            hazards.merge(dnl_continuation_hazards(physical[index], indented_dnl));
+            hazards.merge(dnl_continuation_hazards(
+                physical[index],
+                indented_dnl,
+                trimmed,
+                &scanner,
+            ));
         }
         if uncertain_glued_dnl(trimmed, &scanner)
             && definition_continues(text)
@@ -873,6 +1009,12 @@ fn has_top_level_dnl(text: &str, indented: bool, scanner: &Scanner) -> bool {
         if let ConstructKind::Plain { name } = construct.kind {
             match name {
                 "dnl" => {
+                    if must_empty_glued_dnl(text, scanner) {
+                        return false;
+                    }
+                    if uncertain_glued_dnl(text, scanner) {
+                        return true;
+                    }
                     if indented {
                         return true;
                     }
@@ -1178,6 +1320,9 @@ impl Scanner {
     /// ORs with whatever stands; an unconditional one
     /// replaces.
     fn register(&mut self, name: &str, body: &str, conditional: bool) {
+        self.fragment_cache.borrow_mut().clear();
+        self.empty_cache.borrow_mut().clear();
+        self.must_cache.borrow_mut().clear();
         let hazards = self.analyse(body, Position::Body);
         let effects = self.body_effects(body);
         // Section content after a newline in the body sits
@@ -1765,8 +1910,10 @@ impl Scanner {
         // still guards what follows in rpm, while the same
         // glue before a section name is not a section.
         let mut empty_prefix = matches!(position, Position::Header { .. });
+        let mut glued_empty = false;
         while index < text.len() {
             if text.as_bytes()[index] != b'%' {
+                glued_empty = false;
                 if !is_rpm_whitespace(text.as_bytes()[index] as char) {
                     first = false;
                     empty_prefix = false;
@@ -1801,6 +1948,21 @@ impl Scanner {
                     }
                 }
             }
+            if glued_empty && !at_header {
+                // An empty expansion glued to a section or
+                // tainted name puts it at the header.
+                if let ConstructKind::Plain { name } = construct.kind {
+                    if let Some(target) = name_target(name) {
+                        self.add_name_hazard(
+                            &mut hazards,
+                            target,
+                            HazardKind::SplicedName,
+                            format!("%{name}"),
+                        );
+                    }
+                    self.add_taint_hazards(&mut hazards, name);
+                }
+            }
             if empty_prefix && !at_header {
                 // A name composed after an empty expansion
                 // plus whitespace is judged like one at
@@ -1813,6 +1975,7 @@ impl Scanner {
                 &mut Vec::new(),
             ) || (matches!(construct.kind, ConstructKind::Other)
                 && text[index..].starts_with("%-"));
+            glued_empty = empty_output;
             if !empty_output {
                 empty_prefix = false;
             }
@@ -2059,7 +2222,7 @@ impl Scanner {
             ConstructKind::Plain { name } => {
                 matches!(
                     *name,
-                    "nil" | "dnl" | "verbose" | "echo" | "warn" | "define" | "global" | "undefine"
+                    "nil" | "dnl" | "echo" | "warn" | "define" | "global" | "undefine"
                 ) || self.body_must_be_empty(name, visited, depth)
             }
             ConstructKind::Brace {
@@ -2072,7 +2235,7 @@ impl Scanner {
                 }
                 if matches!(
                     *name,
-                    "nil" | "dnl" | "verbose" | "echo" | "warn" | "define" | "global" | "undefine"
+                    "nil" | "dnl" | "echo" | "warn" | "define" | "global" | "undefine"
                 ) {
                     return true;
                 }
@@ -2106,6 +2269,9 @@ impl Scanner {
     }
 
     fn body_must_be_empty(&self, name: &str, visited: &mut Vec<String>, depth: usize) -> bool {
+        if let Some(must) = self.must_cache.borrow().get(&(name.to_owned(), true)) {
+            return *must;
+        }
         let Some(bodies) = self.bodies.get(name) else {
             return false;
         };
@@ -2117,6 +2283,9 @@ impl Scanner {
             .iter()
             .all(|body| self.text_must_be_empty(body, visited, true, depth + 1));
         visited.pop();
+        self.must_cache
+            .borrow_mut()
+            .insert((name.to_owned(), true), empty);
         empty
     }
 
@@ -2168,11 +2337,11 @@ impl Scanner {
                     return false;
                 }
                 index = construct.end.max(index + 1);
-            } else if is_rpm_whitespace(byte as char) {
-                index += 1;
             } else if byte == b'\\' && text[index + 1..].starts_with('\n') {
                 index += 2;
             } else {
+                // Whitespace expands to itself: a
+                // whitespace-only expansion is not empty.
                 return false;
             }
         }
@@ -2188,6 +2357,9 @@ impl Scanner {
             // non-empty; refuse as empty rather than recurse.
             return true;
         }
+        if let Some(empty) = self.empty_cache.borrow().get(name) {
+            return *empty;
+        }
         let Some(bodies) = self.bodies.get(name) else {
             return false;
         };
@@ -2199,6 +2371,7 @@ impl Scanner {
             .iter()
             .any(|body| self.text_is_empty_depth(body, visited, true, depth + 1));
         visited.pop();
+        self.empty_cache.borrow_mut().insert(name.to_owned(), empty);
         empty
     }
 
@@ -2250,7 +2423,12 @@ impl Scanner {
                     };
                     continue;
                 }
-                if !self.construct_is_empty(&construct.kind, &text[index..construct.end], visited) {
+                if !self.construct_is_empty_depth(
+                    &construct.kind,
+                    &text[index..construct.end],
+                    visited,
+                    depth,
+                ) {
                     return false;
                 }
                 index = construct.end.max(index + 1);
@@ -2304,7 +2482,15 @@ impl Scanner {
                 let construct = parse_construct(text, index);
                 match construct.kind {
                     ConstructKind::Other => {
-                        evaluate!();
+                        if text[index..].starts_with("%-") {
+                            // `%-` expands to nothing and
+                            // glues the next name into
+                            // header position.
+                            has_percent = true;
+                            constructs += 1;
+                        } else {
+                            evaluate!();
+                        }
                     }
                     ConstructKind::Escaped => {
                         // `%%` contributes the percent a
@@ -2471,6 +2657,9 @@ impl Scanner {
             }
             return Some((fragments, true));
         }
+        if let Some(cached) = self.fragment_cache.borrow().get(name) {
+            return Some(cached.clone());
+        }
         let bodies = self.bodies.get(name)?;
         if depth >= 64 || visited.iter().any(|seen| seen == name) {
             // Composition that cannot be expanded to a
@@ -2493,6 +2682,9 @@ impl Scanner {
             percent |= body_percent;
         }
         visited.pop();
+        self.fragment_cache
+            .borrow_mut()
+            .insert(name.to_owned(), (fragments.clone(), percent));
         Some((fragments, percent))
     }
 
@@ -3370,6 +3562,79 @@ mod tests {
         form.push('\n');
         let (changelog, package, _) = hazards(&spec(&form));
         assert!(changelog || package, "nested depth hazard");
+    }
+
+    #[test]
+    fn percent_minus_dnl_sequence_and_depth_siblings_refuse() {
+        for form in [
+            "%-%changelog\n- old\n",
+            "%{nil}%-%changelog\n- old\n",
+            "%define oldlog %changelog\n%-%oldlog\n- old\n",
+        ] {
+            let (changelog, _, _) = hazards(&spec(form));
+            assert!(changelog, "changelog hazard for {form:?}");
+        }
+        for form in [
+            "%-%package sub\nSummary: sub\n",
+            "%define subpkg %package sub\n%-%subpkg\n",
+        ] {
+            let (_, package, _) = hazards(&spec(form));
+            assert!(package, "package hazard for {form:?}");
+        }
+        // %dnl continuation executes definitions/loads/setters
+        // anywhere on the next line.
+        for form in [
+            "%description\nfoo %dnl x \\\n%{define:oldlog %changelog}\n%oldlog\n- old\n",
+            "%description\nfoo %dnl x \\\n# %define oldlog %changelog\n%oldlog\n- old\n",
+            "%description\nfoo %dnl x \\\nfoo %define oldlog %changelog\n%oldlog\n- old\n",
+            "%define setter %{define:oldlog %changelog}\n%description\nfoo %dnl x \\\n%setter\n%oldlog\n- old\n",
+            concat!("%description\n  %dnl x \\\n  %in%{nil}clu", "de file\n"),
+            "%undefine foo %dnl x \\\n%changelog\n- old\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+        // Must-empty glued sequences do not consume.
+        for form in [
+            "%define e %{nil}\n%files\n/usr/bin/demo\n%{nil}%{e}%dnl x \\\n%changelog\n- old\n",
+            "%define e %{nil}\n%files\n/usr/bin/demo\n%-%{e}%dnl x \\\n%changelog\n- old\n",
+            "%files\n/usr/bin/demo\n%-%-%dnl x \\\n%changelog\n- old\n",
+        ] {
+            let text = spec(form);
+            assert!(
+                scan_spec(&text)
+                    .lines
+                    .iter()
+                    .any(|line| line.section == Some("changelog")),
+                "must-empty sequence does not consume for {form:?}"
+            );
+        }
+        // Whitespace-only and %verbose expansions consume.
+        for form in [
+            "%define e(x) %1\n%files\n/usr/bin/demo\n%{e: }%dnl x \\\n%changelog\n/usr/bin/other\n",
+            "%files\n/usr/bin/demo\n%verbose%dnl x \\\n%changelog\n/usr/bin/other\n",
+        ] {
+            let text = spec(form);
+            assert!(
+                scan_spec(&text)
+                    .lines
+                    .iter()
+                    .all(|line| line.section != Some("changelog")),
+                "non-empty glued dnl consumes for {form:?}"
+            );
+        }
+        // Multibyte glue does not panic.
+        let _ = hazards(&spec(
+            "%{nil}\u{a0}%if 0\n%package sub\nSummary: sub\n%endif\n",
+        ));
+        // Branching bodies judge without exponential blowup.
+        let mut form = String::from("%define e0 %{nil}\n");
+        for i in 1..30 {
+            form.push_str(&format!("%define e{i} %{{e{}}}%{{e{}}}\n", i - 1, i - 1));
+        }
+        form.push_str("%{e29} %if 0\n%package sub\nSummary: sub\n%endif\n");
+        let (_, package, _) = hazards(&spec(&form));
+        assert!(package, "branching empty body");
     }
 
     #[test]

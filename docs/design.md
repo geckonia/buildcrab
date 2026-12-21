@@ -79,20 +79,21 @@ refusal, and engine orchestrator (init, root preparation, install,
 scriptlets, build, artifact collection, partial manifest, log, and
 timeout) are implemented in `buildcrab-core`. Caller surface
 adapters (OBS-compat argv and the JSON info/run argv) are
-implemented in the standalone binary. Container isolation proof
-and every format claim remain unimplemented. The table below is remaining scope, not a claim.
+implemented in the standalone binary. The container isolation
+shape is proven by the live e2e proof cases; every format
+claim remains unimplemented. The table below is remaining scope, not a claim.
 
 ### Engine core
 
 | Piece | What it does |
 |---|---|
-| Root prep | Container root, binds for proc/sys/devpts/shm, device subset, hostname, `abuild` user, fixed uid/gid mapping. No fresh mounts, no mount-ownership assumptions. |
+| Root prep | Container root bind (shared SELinux relabel), fresh devpts and private tmpfs shared memory, empty proc/sys, device subset, hostname, `abuild` user, fixed uid/gid mapping. No host proc/sys/pts/shm binds, no mount-ownership assumptions. |
 | Dep install | Backend-owned mechanism inside the prepared root (rpm backend: `rpm --root` two-pass, `--noscripts` bulk install in rpmlist order, then `runscripts:` scriptlet pass). Preinstall-image tar extraction into fresh root. |
 | Macro environment | Backend-owned (rpm backend: `.rpmmacros` from buildconfig `Macros:` verbatim + engine defines — topdir, dist, release, flavor, changelog, sccache). No macro evaluation in Rust. |
 | Build invocation | Recipe tool run as `abuild` in root, jobs from host/dispatcher, log streamed with timestamp prefix, `_statistics` emitted. |
 | Return | Artifacts collected from root, structured failure stage (init/install/scriptlet/build/artifacts) instead of shell exit codes. |
 | Distro config | Typed parser for prjconf-format configs (Macros/Prefer/Substitute/BuildFlags/Release), round-trips all 84 shipped configs as corpus. |
-| Isolation | Container only: no network, resource limits, userns policy. On OBS, the per-build Pod is the isolation boundary; locally, geectl's podman container. |
+| Isolation | Container only: no network (no host-network mode exists), capabilities dropped, `no-new-privileges`, read-only image rootfs, pids ceiling by default, caller cpu/memory limits, shared SELinux relabel of the root bind, private tmpfs shared memory and fresh devpts, no host proc/sys/pts/shm binds. A step declaring nested user namespaces (flatpak bubblewrap) gets the SELinux label disabled and /proc unmasked for that invocation alone (masks outside /proc stay; docker cannot scope the unmask and refuses nested steps). On OBS, the per-build Pod is the isolation boundary; locally, geectl's podman container. |
 | Local mode | Engine runs inside geectl's container as geectl itself; same engine, no separate `build` package. |
 | Worker mode | Standalone binary under bs_worker, contract below. |
 | Observability | Counters and stage timers (`buildcrab-core::metrics`): every stage times itself through one shared helper, events count by backend/result, aggregates render as machine-readable verdict lines. In-memory per invocation; the verdict is the durable record. |

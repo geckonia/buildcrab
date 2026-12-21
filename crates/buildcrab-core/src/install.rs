@@ -68,6 +68,14 @@ pub struct Step {
     pub workdir: Option<PosixPath>,
     /// A failing step is recorded and execution continues.
     pub allow_failure: bool,
+    /// The step creates its own user namespace (flatpak's
+    /// bubblewrap sandbox). The container executor disables
+    /// the SELinux label and unmasks /proc for that invocation
+    /// alone, which an enforcing host requires for nested
+    /// devpts/proc mounts; other executors' caller owns the
+    /// equivalent pod/host policy. Undeclared steps never
+    /// get it.
+    pub nested_userns: bool,
 }
 
 impl Step {
@@ -82,6 +90,7 @@ impl Step {
             env: BTreeMap::new(),
             workdir: None,
             allow_failure: false,
+            nested_userns: false,
         }
     }
 
@@ -127,6 +136,11 @@ impl Step {
 
     pub fn with_allow_failure(mut self, allow_failure: bool) -> Self {
         self.allow_failure = allow_failure;
+        self
+    }
+
+    pub fn with_nested_userns(mut self, nested: bool) -> Self {
+        self.nested_userns = nested;
         self
     }
 }

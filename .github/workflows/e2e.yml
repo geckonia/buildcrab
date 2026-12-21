@@ -58,6 +58,8 @@ jobs:
           apk_hello_builds
           flatpak_hello_builds
           engine_setgroups_drop_and_denial
+          container_isolation_proof
+          container_nested_userns_proof
 
   e2e-full:
     # Whole corpus: broken recipes and gap pins included.

@@ -1,9 +1,16 @@
 //! Container runner: root preparation and podman/docker invocation.
 //!
 //! The prepared root is a host directory bind-mounted into the
-//! container at a fixed mount point. `proc`, `sys`, `dev/pts` and
-//! shared memory are bind mounts from the container-engine host, so
-//! root preparation itself creates only directories, engine-owned
+//! container at a fixed mount point. Host `proc`, `sys`, `dev/pts`
+//! and shared memory are never bind-mounted in: the root's
+//! `dev/pts` is a fresh devpts and its shared-memory directory a
+//! private tmpfs, and `proc`/`sys` stay empty directories, so a
+//! build cannot see host processes or host shared memory. A
+//! read-only image rootfs still gets bounded tmpfs scratch at
+//! the standard temp, runtime, and shared-memory directories
+//! on both engines, so tools using default temp paths work
+//! without a host-sized tmpfs. Root
+//! preparation itself creates only directories, engine-owned
 //! files, and the build user/group entries inside the root; it never
 //! mounts anything, never follows a symlink inside the root, and
 //! never writes a hardlinked file inside the root.
@@ -487,13 +494,25 @@ fn valid_hostname(hostname: &str) -> bool {
         })
 }
 
-/// One bind mount. `source` is a path on the container-engine host;
-/// `target` is inside the container.
+/// How a mount is provided. Only `Bind` names a host path;
+/// `Tmpfs` and `Devpts` are fresh filesystems the runtime
+/// creates for this container alone, never host state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MountKind {
+    #[default]
+    Bind,
+    Tmpfs,
+    Devpts,
+}
+
+/// One mount. For `Bind`, `source` is a path on the
+/// container-engine host; `target` is inside the container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindMount {
     pub source: String,
     pub target: PosixPath,
     pub read_only: bool,
+    pub kind: MountKind,
 }
 
 impl BindMount {
@@ -506,9 +525,32 @@ impl BindMount {
             source: source.into(),
             target,
             read_only,
+            kind: MountKind::Bind,
         };
         mount.validate()?;
         Ok(mount)
+    }
+
+    /// A private tmpfs at `target` (shared memory): fresh for
+    /// this container, size-bounded at render time.
+    pub fn tmpfs(target: PosixPath) -> Self {
+        Self {
+            source: String::new(),
+            target,
+            read_only: false,
+            kind: MountKind::Tmpfs,
+        }
+    }
+
+    /// A fresh devpts at `target`: this container's terminals
+    /// only, never the host's.
+    pub fn devpts(target: PosixPath) -> Self {
+        Self {
+            source: String::new(),
+            target,
+            read_only: false,
+            kind: MountKind::Devpts,
+        }
     }
 }
 
@@ -523,9 +565,10 @@ impl BindMount {
                 .chars()
                 .any(|c| c == ',' || c == '\0' || c.is_control())
         };
-        if !self.source.starts_with('/')
-            || self.source.starts_with("//")
-            || unrepresentable(&self.source)
+        if self.kind == MountKind::Bind
+            && (!self.source.starts_with('/')
+                || self.source.starts_with("//")
+                || unrepresentable(&self.source))
         {
             return Err(RunnerError::InvalidBindSource(self.source.clone()));
         }
@@ -568,13 +611,13 @@ pub struct RootLayoutPlan {
 pub struct RootPrepPlan {
     pub dirs: Vec<DirSpec>,
     pub files: Vec<FileSpec>,
-    /// Root, `proc`, `sys`, `dev/pts`, and shared-memory binds.
+    /// Root bind, fresh devpts, and private shared-memory tmpfs.
     pub binds: Vec<BindMount>,
     /// Device-node binds (`null`, `zero`, …) under the root's `dev`.
     pub devices: Vec<BindMount>,
 }
 
-const DEVICE_NAMES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
+const DEVICE_NAMES: &[&str] = &["null", "zero", "full", "random", "urandom"];
 
 fn push_dir(dirs: &mut Vec<DirSpec>, relative: &str, mode: u32) {
     if !dirs.iter().any(|d| d.relative == relative) {
@@ -626,7 +669,7 @@ impl RootLayoutPlan {
         }
         let shm_component = shm.relative().split('/').nth(1).unwrap_or("");
         if shm.as_str().starts_with("/dev/")
-            && (shm_component == "pts" || DEVICE_NAMES.contains(&shm_component))
+            && (matches!(shm_component, "pts" | "tty") || DEVICE_NAMES.contains(&shm_component))
         {
             return Err(RunnerError::InvalidLayout(format!(
                 "shared-memory directory {shm} collides with a reserved device bind"
@@ -727,16 +770,15 @@ impl RootPrepPlan {
         let mount = &root.mount_point;
         let shm = &root.layout.shm_dir;
         let host_root = host_path_string(&root.host_root)?;
+        // No host proc/sys/pts/shm binds: host processes and
+        // host shared memory are outside the isolation
+        // boundary. proc/sys stay empty directories in the
+        // root; a step needing them fails on the empty
+        // directory instead of reading host state.
         let binds = vec![
             BindMount::new(host_root, mount.clone(), false)?,
-            BindMount::new("/proc", mount.join("proc")?, false)?,
-            BindMount::new("/sys", mount.join("sys")?, true)?,
-            BindMount::new(
-                "/dev/pts",
-                mount.join_path(&PosixPath::new("/dev/pts")?),
-                false,
-            )?,
-            BindMount::new("/dev/shm", mount.join_path(shm), false)?,
+            BindMount::devpts(mount.join_path(&PosixPath::new("/dev/pts")?)),
+            BindMount::tmpfs(mount.join_path(shm)),
         ];
         let mut devices = Vec::new();
         for name in DEVICE_NAMES {
@@ -856,19 +898,40 @@ pub fn validate_env(key: &str, value: &str) -> Result<(), RunnerError> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunnerError {
-    InvalidPosixPath { path: String, reason: String },
+    /// A construct this engine/shape cannot honour; refused
+    /// naming it, never silently approximated.
+    Unsupported(String),
+    InvalidPosixPath {
+        path: String,
+        reason: String,
+    },
     InvalidUserName(String),
-    InvalidUserId { uid: u32, gid: u32 },
+    InvalidUserId {
+        uid: u32,
+        gid: u32,
+    },
     InvalidHostname(String),
     InvalidImage(String),
     InvalidRootPath(String),
     InvalidMountPoint(String),
     InvalidLayout(String),
     InvalidBindSource(String),
+    /// A bind source whose resolution failed (permission
+    /// denied, a vanished working directory): refused, but
+    /// no policy match was established, so the diagnostic
+    /// carries the resolution error instead of naming the
+    /// source invalid.
+    UnresolvableBindSource {
+        source: String,
+        kind: std::io::ErrorKind,
+        message: String,
+    },
     InvalidBindTarget(String),
     DuplicateMountTarget(String),
     InvalidEnvKey(String),
-    InvalidEnvValue { key: String },
+    InvalidEnvValue {
+        key: String,
+    },
     ExpansionUnsafeRootPath(String),
     NonAbsoluteRootPrefix(String),
     InvalidLimit(&'static str),
@@ -878,6 +941,7 @@ pub enum RunnerError {
 impl std::fmt::Display for RunnerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            RunnerError::Unsupported(reason) => write!(f, "unsupported: {reason}"),
             RunnerError::InvalidPosixPath { path, reason } => {
                 write!(f, "invalid path {path:?}: {reason}")
             }
@@ -897,6 +961,14 @@ impl std::fmt::Display for RunnerError {
             RunnerError::InvalidBindSource(source) => {
                 write!(f, "invalid bind source {source:?}")
             }
+            RunnerError::UnresolvableBindSource {
+                source,
+                kind,
+                message,
+            } => write!(
+                f,
+                "cannot resolve bind source {source:?}: {message} ({kind:?})"
+            ),
             RunnerError::InvalidBindTarget(target) => {
                 write!(f, "invalid bind target {target:?}")
             }
@@ -952,6 +1024,12 @@ pub struct PrepReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrepError {
     Plan(RunnerError),
+    /// The host root names or resolves into a host system
+    /// tree; preparation refuses by policy, whatever the
+    /// path's filesystem type.
+    ProhibitedRoot {
+        path: PathBuf,
+    },
     NotDirectory {
         path: PathBuf,
     },
@@ -998,6 +1076,13 @@ impl std::fmt::Display for PrepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PrepError::Plan(error) => write!(f, "root prep plan: {error}"),
+            PrepError::ProhibitedRoot { path } => {
+                write!(
+                    f,
+                    "prohibited host root (host system tree): {}",
+                    path.display()
+                )
+            }
             PrepError::NotDirectory { path } => {
                 write!(f, "not a directory: {}", path.display())
             }
@@ -1049,6 +1134,27 @@ pub fn prepare_root(root: &RootSpec, metrics: &Arc<Metrics>) -> Result<PrepRepor
 }
 
 fn prepare_root_inner(root: &RootSpec) -> Result<PrepReport, PrepError> {
+    // A host root naming or resolving into a host system tree
+    // is never a build root; preparing it would write layout
+    // directories into host state.
+    match resolved_sensitive(&root.host_root) {
+        Ok(true) => {
+            return Err(PrepError::ProhibitedRoot {
+                path: root.host_root.clone(),
+            });
+        }
+        Ok(false) => {}
+        // Inaccessible, not established sensitive: refuse
+        // with the resolution error, never the policy
+        // diagnostic.
+        Err(error) => {
+            return Err(PrepError::Io {
+                path: error.path,
+                kind: error.kind,
+                message: format!("resolving host root: {}", error.message),
+            });
+        }
+    }
     let plan = RootLayoutPlan::new(root).map_err(PrepError::Plan)?;
     let host_root = &root.host_root;
     match std::fs::symlink_metadata(host_root) {
@@ -1667,13 +1773,21 @@ impl ContainerEngine {
     }
 }
 
-/// Network access for the container. Builds run with none; declared
-/// inputs are materialized on the host before invocation.
+/// SELinux relabel for bind mounts. `Shared` (the default)
+/// labels the root and extra binds `container_file_t` shared,
+/// so an SELinux-enforcing host lets the container read and
+/// write them without a caller-side `chcon`; `Private` labels
+/// them for this container alone; `None` emits no relabel and
+/// the caller owns labelling. Podman renders the option;
+/// docker's `--mount` has no relabel form, so a docker spec
+/// asking for one refuses naming it instead of silently
+/// running unlabelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum NetworkMode {
-    #[default]
+pub enum Relabel {
     None,
-    Host,
+    #[default]
+    Shared,
+    Private,
 }
 
 /// Who the container command runs as.
@@ -1693,12 +1807,27 @@ impl RunAs {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceLimits {
     /// CPU limit in thousandths of a core.
     pub cpus_milli: Option<u32>,
     pub memory_bytes: Option<u64>,
     pub pids: Option<u32>,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            cpus_milli: None,
+            memory_bytes: None,
+            // A build step always runs under a pids ceiling: a
+            // fork bomb in untrusted recipe code is bounded
+            // even when the caller sets no limits. Callers
+            // raise or lower it explicitly; `None` (unbounded)
+            // is a deliberate opt-out, never the default.
+            pids: Some(2048),
+        }
+    }
 }
 
 impl ResourceLimits {
@@ -1731,10 +1860,23 @@ pub struct ContainerSpec {
     /// Working directory inside the root; `None` is the root
     /// itself, the same rule as `Step::effective_workdir`.
     pub workdir: Option<PosixPath>,
-    pub network: NetworkMode,
     pub limits: ResourceLimits,
     pub extra_binds: Vec<BindMount>,
     pub read_only_rootfs: bool,
+    pub relabel: Relabel,
+    /// The step creates its own user namespace (flatpak's
+    /// bubblewrap sandbox). On an SELinux-enforcing host that
+    /// needs the container label disabled and the /proc masks
+    /// lifted for this invocation; every other step keeps
+    /// both. Docker cannot scope the unmask to /proc, so a
+    /// nested step on docker refuses.
+    pub nested_userns: bool,
+    /// Image-declared `VOLUME` paths are unbounded writable
+    /// scratch outside the prepared root. Podman ignores
+    /// them by pin; docker has no equivalent, so a docker
+    /// spec refuses unless the caller explicitly allows
+    /// image volumes, accepting the anonymous volumes.
+    pub allow_image_volumes: bool,
 }
 
 impl ContainerSpec {
@@ -1754,10 +1896,16 @@ impl ContainerSpec {
             run_as: RunAs::Root,
             env: BTreeMap::new(),
             workdir: None,
-            network: NetworkMode::None,
             limits: ResourceLimits::default(),
             extra_binds: Vec::new(),
-            read_only_rootfs: false,
+            // The image rootfs is read-only by default: a build
+            // writes the prepared root and the bounded tmpfs
+            // scratch mounts, never the image. Writable rootfs
+            // is an explicit opt-out.
+            read_only_rootfs: true,
+            relabel: Relabel::default(),
+            nested_userns: false,
+            allow_image_volumes: false,
         })
     }
 
@@ -1776,8 +1924,13 @@ impl ContainerSpec {
         self
     }
 
-    pub fn with_network(mut self, network: NetworkMode) -> Self {
-        self.network = network;
+    pub fn with_relabel(mut self, relabel: Relabel) -> Self {
+        self.relabel = relabel;
+        self
+    }
+
+    pub fn with_nested_userns(mut self, nested: bool) -> Self {
+        self.nested_userns = nested;
         self
     }
 
@@ -1793,6 +1946,11 @@ impl ContainerSpec {
 
     pub fn with_read_only_rootfs(mut self, read_only: bool) -> Self {
         self.read_only_rootfs = read_only;
+        self
+    }
+
+    pub fn with_allow_image_volumes(mut self, allow: bool) -> Self {
+        self.allow_image_volumes = allow;
         self
     }
 }
@@ -1822,6 +1980,468 @@ impl Invocation {
     }
 }
 
+/// Host system sources a bind must never name: the whole
+/// filesystem, host processes/kernel/devices, and the runtime
+/// directory holding engine sockets, and host configuration.
+/// Lexical here (dot
+/// components refuse outright, so `/./proc` and `/srv/../proc`
+/// cannot spell around the prefixes); both execution entries
+/// re-check the resolved source, so a symlink into a
+/// sensitive tree refuses too.
+fn sensitive_bind_source(source: &str) -> bool {
+    if source == "/"
+        || source
+            .split('/')
+            .any(|component| component == "." || component == "..")
+    {
+        return true;
+    }
+    // First component, folded like the resolved comparison
+    // so `/ETC` and Win32 trailing spellings refuse at argv
+    // construction too, not only at the execution entries.
+    let first = source
+        .strip_prefix('/')
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("");
+    SENSITIVE_TREES
+        .iter()
+        .any(|tree| normalize_component(std::ffi::OsStr::new(first)) == *tree)
+}
+
+/// Host system trees a root or bind source must never name
+/// or resolve into.
+const SENSITIVE_TREES: &[&str] = &["proc", "sys", "dev", "run", "etc"];
+
+/// A path component that could not be resolved, so no policy
+/// verdict could be established for the path carrying it.
+#[derive(Debug)]
+struct ResolutionError {
+    path: PathBuf,
+    kind: std::io::ErrorKind,
+    message: String,
+}
+
+impl ResolutionError {
+    fn new(path: &Path, error: &std::io::Error) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    }
+}
+
+/// Resolve `path` component by component and report whether
+/// the result names a host system tree. Both spellings are
+/// protected: the named tree (`/etc`) and its resolved target
+/// (macOS `/private/etc`), so canonicalizing a symlinked
+/// system directory cannot launder the name away, and naming
+/// the target directly refuses too. Relative paths resolve
+/// against the working directory, named and resolved alike,
+/// so a relative root under a symlinked system directory is
+/// sensitive however it is spelled. Dot components resolve
+/// against the stack built so far, and each existing
+/// component is canonicalized as it is pushed, so a symlinked
+/// component resolves to its target before later components
+/// (including `..`) apply, and a not-yet-existing child of a
+/// symlinked system tree still resolves into that tree.
+/// Component-based, not string-based: a non-UTF-8 child name
+/// under a sensitive tree is still sensitive. A component
+/// that cannot be resolved refuses with the resolution
+/// error, distinct from an established policy match; a
+/// policy match established by name alone still reports as
+/// one even when resolution also failed.
+fn resolved_sensitive(path: &Path) -> Result<bool, ResolutionError> {
+    if path.is_absolute() {
+        resolved_sensitive_from(path, Path::new("/"))
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => resolved_sensitive_from(path, &cwd),
+            // No working directory to resolve against: the
+            // relative spelling cannot be proven safe, and no
+            // policy match is established either.
+            Err(error) => Err(ResolutionError::new(path, &error)),
+        }
+    }
+}
+
+fn resolved_sensitive_from(path: &Path, cwd: &Path) -> Result<bool, ResolutionError> {
+    let protected: Vec<PathBuf> = SENSITIVE_TREES
+        .iter()
+        .map(|tree| PathBuf::from(format!("/{tree}")))
+        .collect();
+    resolved_sensitive_against(path, cwd, &protected, true)
+}
+
+fn resolved_sensitive_against(
+    path: &Path,
+    cwd: &Path,
+    protected: &[PathBuf],
+    protect_root: bool,
+) -> Result<bool, ResolutionError> {
+    use std::path::Component;
+    // The named stack keeps the caller's spelling (relative
+    // paths against the named working directory); the
+    // resolved stack canonicalizes each existing component
+    // and follows dangling symlinks to their named target,
+    // so a not-yet-existing child of a dangling link into a
+    // system tree resolves into that tree before anything
+    // creates it. A resolution failure is recorded, not
+    // returned at once: the named walk may still establish
+    // a policy match.
+    let mut named = PathBuf::new();
+    let mut resolved = PathBuf::new();
+    let mut failure: Option<ResolutionError> = None;
+    if path.is_absolute() {
+        named.push("/");
+        resolved.push("/");
+    } else {
+        for component in cwd.components() {
+            match component {
+                Component::RootDir => {
+                    named.push("/");
+                    resolved.push("/");
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    named.pop();
+                    resolved.pop();
+                }
+                Component::Normal(name) => {
+                    named.push(name);
+                    resolved.push(name);
+                }
+                // A Windows drive prefix on the working
+                // directory is part of both stacks; a rooted
+                // candidate (`/etc`) still resets them at its
+                // root component below.
+                Component::Prefix(prefix) => {
+                    named.push(prefix.as_os_str());
+                    resolved.push(prefix.as_os_str());
+                }
+            }
+        }
+        match std::fs::canonicalize(cwd) {
+            Ok(canonical) => resolved = canonical,
+            Err(error) => {
+                failure = Some(ResolutionError::new(cwd, &error));
+            }
+        }
+    }
+    for component in path.components() {
+        match component {
+            Component::RootDir => named = PathBuf::from("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                named.pop();
+            }
+            Component::Normal(name) => named.push(name),
+            Component::Prefix(prefix) => named.push(prefix.as_os_str()),
+        }
+    }
+    let mut budget = WALK_BUDGET;
+    walk_resolved(&mut resolved, path, &mut failure, 0, &mut budget);
+    // At, under, or above a protected tree: an ancestor of
+    // a system tree (the filesystem root reached through a
+    // symlink, `/private` above `/private/etc`, a Windows
+    // drive root) exposes the tree just as naming it does.
+    // Comparison is over normal components only, so a
+    // drive-rooted spelling (`C:\etc`, `\\?\C:\etc`)
+    // touches the rooted tree it names; on case-insensitive
+    // filesystems the comparison folds case (and Win32
+    // trailing dot/space spellings) so an absent system
+    // tree cannot be spelled around.
+    let touches = |candidate: &Path, tree: &Path| {
+        let normal = |path: &Path| -> Vec<String> {
+            path.components()
+                .filter_map(|component| match component {
+                    Component::Normal(name) => Some(normalize_component(name)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let candidate = normal(candidate);
+        let tree = normal(tree);
+        candidate.starts_with(&tree) || tree.starts_with(&candidate)
+    };
+    // Named trees and their resolved targets both protect:
+    // `/etc/newroot` by name, `/private/etc/newroot` by
+    // target, and either spelling reached through any other
+    // symlink by resolution. A dangling protected tree
+    // protects its link-target spelling too, so naming the
+    // absent target directly refuses instead of creating
+    // the system tree.
+    let targets: Vec<PathBuf> = protected
+        .iter()
+        .filter_map(|tree| protected_target(tree, &mut failure))
+        .collect();
+    let sensitive = (protect_root && (named == Path::new("/") || resolved == Path::new("/")))
+        || protected.iter().any(|tree| touches(&named, tree))
+        || protected
+            .iter()
+            .chain(targets.iter())
+            .any(|tree| touches(&resolved, tree));
+    if sensitive {
+        return Ok(true);
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(false),
+    }
+}
+
+/// Component spelling for protected-tree comparison: exact
+/// on case-sensitive filesystems, case-folded (with Win32
+/// trailing dot/space forms stripped) where the filesystem
+/// itself folds.
+fn normalize_component(name: &std::ffi::OsStr) -> String {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let folded = name.to_string_lossy().to_lowercase();
+        #[cfg(windows)]
+        let folded = folded.trim_end_matches(['.', ' ']).to_owned();
+        folded
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        name.to_string_lossy().into_owned()
+    }
+}
+
+/// The tree a protected name resolves to: its canonical
+/// target, or the link-target spelling when the target does
+/// not exist yet. A protected tree that exists but whose
+/// target cannot be established records the failure, so
+/// the caller refuses instead of protecting a partial
+/// spelling; an absent non-symlink tree has no target.
+fn protected_target(tree: &Path, failure: &mut Option<ResolutionError>) -> Option<PathBuf> {
+    let canonical_error = match std::fs::canonicalize(tree) {
+        Ok(canonical) => return Some(canonical),
+        Err(error) => error,
+    };
+    match std::fs::read_link(tree) {
+        Ok(target) => {
+            let mut stack = if target.is_absolute() {
+                PathBuf::from("/")
+            } else {
+                tree.parent()
+                    .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
+            };
+            let mut budget = WALK_BUDGET;
+            walk_resolved(&mut stack, &target, failure, 0, &mut budget);
+            Some(stack)
+        }
+        Err(_) => {
+            if tree.symlink_metadata().is_ok() {
+                failure.get_or_insert_with(|| ResolutionError::new(tree, &canonical_error));
+            }
+            None
+        }
+    }
+}
+
+/// Total component budget for one resolution walk: depth
+/// alone does not bound branching dangling links
+/// (`a -> b/b`), whose walk doubles per level.
+const WALK_BUDGET: usize = 4096;
+
+/// Walk `path`'s components onto the resolved stack:
+/// existing components canonicalize, dangling symlinks are
+/// replaced by their target spelling (relative targets
+/// against the link's parent) and the walk continues over
+/// the remaining components, so `link/child` and
+/// `link/../child` resolve where creation through the link
+/// would land. Unresolvable components record the first
+/// failure and keep the lexical stack.
+fn walk_resolved(
+    resolved: &mut PathBuf,
+    path: &Path,
+    failure: &mut Option<ResolutionError>,
+    depth: usize,
+    budget: &mut usize,
+) {
+    use std::path::Component;
+    if depth > 40 {
+        failure.get_or_insert_with(|| ResolutionError {
+            path: resolved.clone(),
+            kind: std::io::ErrorKind::InvalidInput,
+            message: "too many symlinks resolving path".to_owned(),
+        });
+        return;
+    }
+    for component in path.components() {
+        if *budget == 0 {
+            failure.get_or_insert_with(|| ResolutionError {
+                path: resolved.clone(),
+                kind: std::io::ErrorKind::InvalidInput,
+                message: "path resolution budget exceeded".to_owned(),
+            });
+            return;
+        }
+        *budget -= 1;
+        match component {
+            Component::RootDir => *resolved = PathBuf::from("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::Normal(name) => {
+                resolved.push(name);
+                match resolved.symlink_metadata() {
+                    Ok(metadata) => match std::fs::canonicalize(&*resolved) {
+                        Ok(canonical) => *resolved = canonical,
+                        Err(error) => {
+                            // A symlink whose target cannot be
+                            // canonicalized (dangling, or
+                            // inaccessible) still names where
+                            // creation through the link lands:
+                            // resolve the target spelling, so a
+                            // system-tree target establishes the
+                            // policy match. The canonicalize
+                            // failure is recorded either way; a
+                            // non-symlink keeps the lexical
+                            // stack.
+                            if error.kind() != std::io::ErrorKind::NotFound {
+                                failure
+                                    .get_or_insert_with(|| ResolutionError::new(resolved, &error));
+                            }
+                            if metadata.file_type().is_symlink() {
+                                match std::fs::read_link(&*resolved) {
+                                    Ok(target) => {
+                                        resolved.pop();
+                                        walk_resolved(
+                                            resolved,
+                                            &target,
+                                            failure,
+                                            depth + 1,
+                                            budget,
+                                        );
+                                    }
+                                    Err(error) => {
+                                        failure.get_or_insert_with(|| {
+                                            ResolutionError::new(resolved, &error)
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    // Not there (yet), or an intermediate
+                    // regular file that cannot resolve
+                    // further: the lexical stack stands. Any
+                    // other metadata failure (a non-executable
+                    // parent hiding a symlink, say) leaves the
+                    // component unproven; a rootful engine
+                    // could still resolve it.
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(error) => {
+                        failure.get_or_insert_with(|| ResolutionError::new(resolved, &error));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Canonical sensitive-source re-check for every execution
+/// entry (`run_container` and the step executor alike): argv
+/// construction is pure and lexical, so a symlinked root or
+/// extra-bind source into a host system tree is caught here,
+/// before the engine runs.
+fn check_canonical_bind_sources(spec: &ContainerSpec) -> Result<(), RunnerError> {
+    let check = |source: &Path, named: &str| match resolved_sensitive(source) {
+        Ok(true) => Err(RunnerError::InvalidBindSource(named.to_owned())),
+        Ok(false) => Ok(()),
+        Err(error) => Err(RunnerError::UnresolvableBindSource {
+            source: named.to_owned(),
+            kind: error.kind,
+            message: error.message,
+        }),
+    };
+    check(
+        &spec.root.host_root,
+        &spec.root.host_root.display().to_string(),
+    )?;
+    for mount in spec
+        .extra_binds
+        .iter()
+        .filter(|mount| mount.kind == MountKind::Bind)
+    {
+        check(Path::new(&mount.source), &mount.source)?;
+    }
+    Ok(())
+}
+
+/// One bounded tmpfs scratch mount over an image directory a
+/// read-only rootfs would otherwise leave unwritable.
+struct ScratchMount {
+    target: &'static str,
+    mode: u32,
+    size: u64,
+}
+
+/// Scratch mounts for a read-only image rootfs: the standard
+/// temp directories, the runtime directory, and image shared
+/// memory, each explicitly size-bounded (the caller's memory
+/// limit, else 64 MiB; the runtime directory at most
+/// 16 MiB). Docker's `--read-only` adds none of these;
+/// podman's `--read-only-tmpfs` adds them host-sized, so the
+/// explicit bounded mounts override that default on podman
+/// and provide the directories on docker, one model for
+/// both engines. A caller extra bind or root mount exactly
+/// at a scratch target owns that tree and the default
+/// yields; a mount above a scratch target does not, since
+/// podman's read-only tmpfs default would otherwise add
+/// its host-sized tmpfs nested inside it, shadowing the
+/// tree unbounded — the bounded scratch mount takes that
+/// subdirectory instead. A writable image rootfs needs no
+/// scratch mounts.
+fn scratch_mounts(spec: &ContainerSpec) -> Vec<ScratchMount> {
+    if !spec.read_only_rootfs {
+        return Vec::new();
+    }
+    let bound = spec.limits.memory_bytes.unwrap_or(64 * 1024 * 1024);
+    let candidates = [
+        ("/tmp", 0o1777, bound),
+        ("/var/tmp", 0o1777, bound),
+        ("/run", 0o755, bound.min(16 * 1024 * 1024)),
+        ("/dev/shm", 0o1777, bound),
+    ];
+    candidates
+        .into_iter()
+        .filter(|(target, _, _)| {
+            spec.root.mount_point.as_str() != *target
+                && !spec
+                    .extra_binds
+                    .iter()
+                    .any(|mount| mount.target.as_str() == *target)
+        })
+        .map(|(target, mode, size)| ScratchMount { target, mode, size })
+        .collect()
+}
+
+fn scratch_mount_arg(engine: ContainerEngine, mount: &ScratchMount) -> String {
+    // nosuid/noexec/nodev like host /tmp: scratch is data,
+    // never a program or device. Docker tmpfs carries those
+    // by default and has no option spelling for them.
+    if engine == ContainerEngine::Docker {
+        format!(
+            "--mount=type=tmpfs,target={},tmpfs-mode={:o},tmpfs-size={}",
+            mount.target, mount.mode, mount.size
+        )
+    } else {
+        format!(
+            "--mount=type=tmpfs,target={},tmpfs-mode={:o},tmpfs-size={},nosuid,noexec,nodev",
+            mount.target, mount.mode, mount.size
+        )
+    }
+}
+
 /// Construct the podman/docker argv for a spec. Pure: no filesystem
 /// or engine access, so argv is unit-testable without a container.
 pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError> {
@@ -1831,6 +2451,9 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
         validate_env(key, value)?;
     }
     let host_root = host_path_string(&spec.root.host_root)?;
+    if sensitive_bind_source(&host_root) {
+        return Err(RunnerError::InvalidBindSource(host_root));
+    }
     if !host_root.starts_with('/') {
         return Err(RunnerError::InvalidRootPath(
             "host root must be absolute for a bind mount".to_owned(),
@@ -1838,17 +2461,71 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
     }
     let plan = RootPrepPlan::new(&spec.root)?;
 
+    if spec.engine == ContainerEngine::Docker && spec.nested_userns {
+        // Docker's only form, systempaths=unconfined, drops
+        // every system path mask; it cannot scope the
+        // exception to /proc the way podman's unmask does.
+        return Err(RunnerError::Unsupported(
+            "docker cannot scope the nested user namespace unmask to /proc; \
+             systempaths=unconfined would drop every system path mask, \
+             use podman for nested steps"
+                .to_owned(),
+        ));
+    }
+    if spec.engine == ContainerEngine::Docker && !spec.allow_image_volumes {
+        return Err(RunnerError::Unsupported(
+            concat!(
+                "docker cannot ignore image-declared VOLUME paths; they would ",
+                "mount as unbounded anonymous volumes, set allow_image_volumes ",
+                "to accept them, or use podman"
+            )
+            .to_owned(),
+        ));
+    }
+    if spec.engine == ContainerEngine::Docker && spec.relabel != Relabel::None {
+        return Err(RunnerError::Unsupported(
+            "docker --mount has no SELinux relabel form; set Relabel::None and label the root caller-side, or use podman"
+                .to_owned(),
+        ));
+    }
+    // No network, ever: declared inputs are materialized on
+    // the host before invocation, and no spec field can ask
+    // for host networking.
     let mut args: Vec<String> = vec![
         "run".to_owned(),
         "--rm".to_owned(),
-        match spec.network {
-            NetworkMode::None => "--network=none".to_owned(),
-            NetworkMode::Host => "--network=host".to_owned(),
-        },
+        "--network=none".to_owned(),
         format!("--hostname={}", spec.root.hostname),
         "--cap-drop=ALL".to_owned(),
         "--security-opt=no-new-privileges".to_owned(),
     ];
+    if spec.engine == ContainerEngine::Podman {
+        if !spec.allow_image_volumes {
+            // Image-declared VOLUME paths never become
+            // anonymous volumes: scratch is the prepared
+            // root and the bounded tmpfs mounts, nothing
+            // else.
+            args.push("--image-volume=ignore".to_owned());
+        }
+        // A build step is never systemd init: systemd mode
+        // would add host-sized tmpfs at /run/lock and
+        // /var/lib/journal for a command so named.
+        args.push("--systemd=false".to_owned());
+    }
+    if spec.nested_userns {
+        // Bubblewrap inside the container mounts devpts/proc
+        // in its own user+pid namespaces. SELinux confinement
+        // denies the devpts mount on an enforcing host, and
+        // the runtime's masked /proc overmounts deny the proc
+        // mount in the child pid namespace. Only a step
+        // declaring nested user namespaces gets the label
+        // disabled and /proc unmasked, for that invocation
+        // alone; masks outside /proc stay masked. Docker
+        // refused above: it cannot express this scope.
+        debug_assert_eq!(spec.engine, ContainerEngine::Podman);
+        args.push("--security-opt=label=disable".to_owned());
+        args.push("--security-opt=unmask=/proc/*".to_owned());
+    }
     if let Some(cpus_milli) = spec.limits.cpus_milli {
         args.push(format!(
             "--cpus={}.{:03}",
@@ -1861,6 +2538,14 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
     }
     if let Some(pids) = spec.limits.pids {
         args.push(format!("--pids-limit={pids}"));
+    }
+    if !spec.read_only_rootfs {
+        // Image shared memory stays bounded on a writable
+        // rootfs too, where no scratch mount replaces the
+        // runtime default. A read-only rootfs gets the
+        // bounded scratch mount instead.
+        let bound = spec.limits.memory_bytes.unwrap_or(64 * 1024 * 1024);
+        args.push(format!("--shm-size={bound}"));
     }
     let (uid, gid) = spec.run_as.uid_gid(&spec.root.user);
     // Numeric user only, and no `--group-add` is ever emitted
@@ -1883,8 +2568,8 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
         args.push(format!("--env={key}={value}"));
     }
 
-    // An extra bind nested with a plan mount (proc, sys, dev/pts,
-    // shared memory, devices) or with another extra bind shadows
+    // An extra bind nested with a plan mount (devpts, shared
+    // memory, devices) or with another extra bind shadows
     // part of it; nesting under the root bind itself is the point
     // of an extra bind and stays allowed. Exact duplicates keep
     // the DuplicateMountTarget error below.
@@ -1894,6 +2579,11 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
             .is_some_and(|rest| rest.starts_with('/'))
     };
     for mount in &spec.extra_binds {
+        // An extra bind is caller-declared input, never host
+        // system state (see `sensitive_bind_source`).
+        if mount.kind == MountKind::Bind && sensitive_bind_source(&mount.source) {
+            return Err(RunnerError::InvalidBindSource(mount.source.clone()));
+        }
         let target = mount.target.as_str();
         let mount_point = spec.root.mount_point.as_str();
         if target == "/" || nests(target, mount_point) {
@@ -1919,22 +2609,109 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
         }
     }
     let mut targets = std::collections::BTreeSet::new();
+    // Bounded scratch first, then plan mounts and caller
+    // extra binds: a root or extra bind nested inside a
+    // scratch directory mounts over it, and the scratch
+    // defaults already yielded to any mount exactly at
+    // their target.
+    let scratch = scratch_mounts(spec);
+    for mount in &scratch {
+        if !targets.insert(mount.target.to_owned()) {
+            return Err(RunnerError::DuplicateMountTarget(mount.target.to_owned()));
+        }
+        args.push(scratch_mount_arg(spec.engine, mount));
+    }
     for mount in plan.mounts().chain(spec.extra_binds.iter()) {
         mount.validate()?;
         if !targets.insert(mount.target.as_str().to_owned()) {
             return Err(RunnerError::DuplicateMountTarget(mount.target.to_string()));
         }
-        let mut rendered = format!(
-            "--mount=type=bind,source={},target={}",
-            mount.source, mount.target
-        );
-        if mount.read_only {
-            rendered.push_str(",readonly");
-        }
+        let rendered = match mount.kind {
+            MountKind::Bind => {
+                let mut rendered = format!(
+                    "--mount=type=bind,source={},target={}",
+                    mount.source, mount.target
+                );
+                if mount.read_only {
+                    rendered.push_str(",readonly");
+                }
+                // The prepared root and caller extra binds carry
+                // the relabel; device binds never do (relabelling
+                // a host device node is not the caller's to ask).
+                let is_device = plan
+                    .devices
+                    .iter()
+                    .any(|device| device.target == mount.target);
+                if !is_device {
+                    match spec.relabel {
+                        Relabel::None => {}
+                        Relabel::Shared => rendered.push_str(",relabel=shared"),
+                        Relabel::Private => rendered.push_str(",relabel=private"),
+                    }
+                }
+                rendered
+            }
+            MountKind::Tmpfs => {
+                // Private shared memory, bounded: the memory
+                // limit when the caller set one, else 64 MiB.
+                let size = spec.limits.memory_bytes.unwrap_or(64 * 1024 * 1024);
+                // nosuid/noexec/nodev like host /dev/shm: shared
+                // memory is data, never a program or device.
+                // noswap is rootful-only in podman; the size
+                // bound above is the rootless control.
+                // Docker tmpfs carries those by default and has
+                // no option spelling for them.
+                if spec.engine == ContainerEngine::Docker {
+                    format!(
+                        "--mount=type=tmpfs,target={},tmpfs-mode=1777,tmpfs-size={size}",
+                        mount.target
+                    )
+                } else {
+                    format!(
+                        "--mount=type=tmpfs,target={},tmpfs-mode=1777,tmpfs-size={size},nosuid,noexec,nodev",
+                        mount.target
+                    )
+                }
+            }
+            MountKind::Devpts => {
+                if spec.engine == ContainerEngine::Docker {
+                    // Docker has no devpts mount type; an empty
+                    // tmpfs keeps the directory present with no
+                    // terminals, never the host's. Explicitly
+                    // capped: a directory meant to stay empty
+                    // never gets a host-sized default.
+                    format!(
+                        "--mount=type=tmpfs,target={},tmpfs-mode=755,tmpfs-size=1048576",
+                        mount.target
+                    )
+                } else {
+                    // No nosuid/noexec spelling exists for a
+                    // podman devpts mount (mode/ptmxmode/uid/gid
+                    // only); the mount is fresh and private, and
+                    // no-new-privileges covers setuid execution.
+                    // ptmxmode=666: the runtime default 000 makes
+                    // ptmx unopenable even for container root
+                    // under cap-drop=ALL, so the fresh devpts
+                    // would be decoration. mode=620 matches the
+                    // image's own /dev/pts.
+                    format!(
+                        "--mount=type=devpts,target={},mode=620,ptmxmode=666",
+                        mount.target
+                    )
+                }
+            }
+        };
         args.push(rendered);
     }
     if spec.read_only_rootfs {
         args.push("--read-only".to_owned());
+        if spec.engine == ContainerEngine::Podman {
+            // Pinned, not host-configured: the bounded
+            // scratch mounts override the host-sized tmpfs
+            // defaults this would otherwise add, and /dev
+            // keeps its runtime tmpfs.
+            args.push("--read-only-tmpfs=true".to_owned());
+        }
     }
     args.push(spec.image.clone());
     args.push(spec.command.program().to_owned());
@@ -2615,6 +3392,10 @@ pub fn run_container(
     metrics: &Arc<Metrics>,
 ) -> Result<ProcessOutcome, ContainerError> {
     let _timer = metrics.timer(&stage_metric(stage));
+    if let Err(error) = check_canonical_bind_sources(spec) {
+        metrics.increment(&format!("runner.{}.failed", spec.engine.name()));
+        return Err(ContainerError::Invocation(error));
+    }
     let result = build_invocation(spec)
         .map_err(ContainerError::Invocation)
         .and_then(|invocation| {
@@ -2657,9 +3438,11 @@ pub struct ContainerExecutor {
     engine: ContainerEngine,
     image: String,
     root: RootSpec,
-    network: NetworkMode,
+    relabel: Relabel,
     limits: ResourceLimits,
     extra_binds: Vec<BindMount>,
+    read_only_rootfs: bool,
+    allow_image_volumes: bool,
     base_env: BTreeMap<String, String>,
     executor: Box<dyn ProcessExecutor>,
 }
@@ -2677,16 +3460,18 @@ impl ContainerExecutor {
             engine,
             image,
             root,
-            network: NetworkMode::None,
+            relabel: Relabel::default(),
             limits: ResourceLimits::default(),
             extra_binds: Vec::new(),
+            read_only_rootfs: true,
+            allow_image_volumes: false,
             base_env: BTreeMap::new(),
             executor,
         })
     }
 
-    pub fn with_network(mut self, network: NetworkMode) -> Self {
-        self.network = network;
+    pub fn with_relabel(mut self, relabel: Relabel) -> Self {
+        self.relabel = relabel;
         self
     }
 
@@ -2697,6 +3482,18 @@ impl ContainerExecutor {
 
     pub fn with_extra_binds(mut self, extra_binds: Vec<BindMount>) -> Self {
         self.extra_binds = extra_binds;
+        self
+    }
+
+    /// Explicit writable-image-rootfs opt-out; read-only is
+    /// the default on this path exactly as on the spec.
+    pub fn with_read_only_rootfs(mut self, read_only: bool) -> Self {
+        self.read_only_rootfs = read_only;
+        self
+    }
+
+    pub fn with_allow_image_volumes(mut self, allow: bool) -> Self {
+        self.allow_image_volumes = allow;
         self
     }
 
@@ -2738,9 +3535,14 @@ impl StepExecutor for ContainerExecutor {
         // The step's effective workdir always: `None` is the
         // root, so root-relative install argv resolves there.
         .with_workdir(step.effective_workdir())
-        .with_network(self.network)
+        .with_relabel(self.relabel)
+        .with_nested_userns(step.nested_userns)
         .with_limits(self.limits)
+        .with_read_only_rootfs(self.read_only_rootfs)
+        .with_allow_image_volumes(self.allow_image_volumes)
         .with_extra_binds(self.extra_binds.clone());
+        check_canonical_bind_sources(&spec)
+            .map_err(|error| ExecutorError::invocation(error.to_string()))?;
         let invocation = build_invocation(&spec)
             .map_err(|error| ExecutorError::invocation(error.to_string()))?;
         let outcome = self
@@ -2921,6 +3723,8 @@ mod tests {
                 "--hostname=buildhost",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
+                "--image-volume=ignore",
+                "--systemd=false",
                 "--cpus=2.500",
                 "--memory=1073741824",
                 "--pids-limit=512",
@@ -2928,18 +3732,20 @@ mod tests {
                 "--user=1000:1000",
                 "--workdir=/buildroot/home/abuild",
                 "--env=HOME=/home/abuild",
-                "--mount=type=bind,source=/srv/root,target=/buildroot",
-                "--mount=type=bind,source=/proc,target=/buildroot/proc",
-                "--mount=type=bind,source=/sys,target=/buildroot/sys,readonly",
-                "--mount=type=bind,source=/dev/pts,target=/buildroot/dev/pts",
-                "--mount=type=bind,source=/dev/shm,target=/buildroot/dev/shm",
+                "--mount=type=tmpfs,target=/tmp,tmpfs-mode=1777,tmpfs-size=1073741824,nosuid,noexec,nodev",
+                "--mount=type=tmpfs,target=/var/tmp,tmpfs-mode=1777,tmpfs-size=1073741824,nosuid,noexec,nodev",
+                "--mount=type=tmpfs,target=/run,tmpfs-mode=755,tmpfs-size=16777216,nosuid,noexec,nodev",
+                "--mount=type=tmpfs,target=/dev/shm,tmpfs-mode=1777,tmpfs-size=1073741824,nosuid,noexec,nodev",
+                "--mount=type=bind,source=/srv/root,target=/buildroot,relabel=shared",
+                "--mount=type=devpts,target=/buildroot/dev/pts,mode=620,ptmxmode=666",
+                "--mount=type=tmpfs,target=/buildroot/dev/shm,tmpfs-mode=1777,tmpfs-size=1073741824,nosuid,noexec,nodev",
                 "--mount=type=bind,source=/dev/null,target=/buildroot/dev/null",
                 "--mount=type=bind,source=/dev/zero,target=/buildroot/dev/zero",
                 "--mount=type=bind,source=/dev/full,target=/buildroot/dev/full",
                 "--mount=type=bind,source=/dev/random,target=/buildroot/dev/random",
                 "--mount=type=bind,source=/dev/urandom,target=/buildroot/dev/urandom",
-                "--mount=type=bind,source=/dev/tty,target=/buildroot/dev/tty",
                 "--read-only",
+                "--read-only-tmpfs=true",
                 "example.invalid/build:latest",
                 "build-tool",
                 "--flag",
@@ -2958,9 +3764,47 @@ mod tests {
         )
         .unwrap()
         .with_run_as(RunAs::BuildUser)
+        .with_relabel(Relabel::None)
+        .with_allow_image_volumes(true)
         .with_workdir(PosixPath::new("/").unwrap());
         let invocation = build_invocation(&spec).unwrap();
         assert_eq!(invocation.program, "docker");
+        // No devpts mount type on docker: empty tmpfs, no host
+        // pts, explicitly capped so the placeholder cannot grow
+        // to a host-sized default.
+        assert!(
+            invocation.args.contains(
+                &"--mount=type=tmpfs,target=/buildroot/dev/pts,tmpfs-mode=755,tmpfs-size=1048576"
+                    .to_owned()
+            ),
+            "{:?}",
+            invocation.args
+        );
+        // --read-only adds no writable temp on docker: bounded
+        // scratch tmpfs mounts provide the standard temp and
+        // runtime directories while the image stays read-only.
+        for expected in [
+            "--mount=type=tmpfs,target=/tmp,tmpfs-mode=1777,tmpfs-size=67108864",
+            "--mount=type=tmpfs,target=/var/tmp,tmpfs-mode=1777,tmpfs-size=67108864",
+            "--mount=type=tmpfs,target=/run,tmpfs-mode=755,tmpfs-size=16777216",
+            "--mount=type=tmpfs,target=/dev/shm,tmpfs-mode=1777,tmpfs-size=67108864",
+            "--read-only",
+        ] {
+            assert!(
+                invocation.args.contains(&expected.to_owned()),
+                "{expected} in {:?}",
+                invocation.args
+            );
+        }
+        // Every docker tmpfs mount is explicitly size-bounded.
+        for arg in invocation
+            .args
+            .iter()
+            .filter(|arg| arg.contains("type=tmpfs"))
+        {
+            assert!(arg.contains("tmpfs-size="), "{arg}");
+        }
+        assert!(!invocation.args.iter().any(|arg| arg.contains("relabel")));
         assert!(invocation.args.contains(&"--user=1000:1000".to_owned()));
         assert!(
             !invocation
@@ -2969,6 +3813,591 @@ mod tests {
                 .any(|arg| arg.starts_with("--userns"))
         );
         assert!(invocation.args.contains(&"--workdir=/buildroot".to_owned()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_bind_source_into_system_tree_refuses_before_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("inputs");
+        std::os::unix::fs::symlink("/dev", &link).unwrap();
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_extra_binds(vec![
+            BindMount::new(
+                link.to_str().unwrap(),
+                PosixPath::new("/inputs").unwrap(),
+                true,
+            )
+            .unwrap(),
+        ]);
+        let mut executor = RecordingExecutor {
+            invocations: Vec::new(),
+            outcome: Ok(ProcessOutcome::exited(0)),
+        };
+        assert!(matches!(
+            run_container(&spec, Stage::Build, &mut executor, &Metrics::new()),
+            Err(ContainerError::Invocation(RunnerError::InvalidBindSource(
+                _
+            )))
+        ));
+        assert!(executor.invocations.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executor_and_prepare_refuse_symlinked_system_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("inputs");
+        std::os::unix::fs::symlink("/dev", &link).unwrap();
+        let root = root_spec(dir.path().join("root").to_str().unwrap());
+        let executor = ContainerExecutor::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root,
+            Box::new(RecordingExecutor {
+                invocations: Vec::new(),
+                outcome: Ok(ProcessOutcome::exited(0)),
+            }),
+        )
+        .unwrap()
+        .with_extra_binds(vec![
+            BindMount::new(
+                link.to_str().unwrap(),
+                PosixPath::new("/inputs").unwrap(),
+                true,
+            )
+            .unwrap(),
+        ]);
+        let step = Step::new("build", Stage::Build, command());
+        let mut executor = executor;
+        assert!(executor.run_step(&step, None).is_err());
+
+        // prepare_root refuses a not-yet-existing child of a
+        // symlinked system tree, and creates nothing there.
+        // The variant assertion pins the refusal itself, not
+        // a permission denial on the target.
+        let child = link.join("newchild");
+        let root = root_spec(child.to_str().unwrap());
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::ProhibitedRoot { .. })
+        ));
+        assert!(!child.exists());
+
+        // A non-UTF-8 child name under the same tree refuses
+        // too: the resolved check is component-based.
+        use std::os::unix::ffi::OsStrExt;
+        let child = link.join(std::ffi::OsStr::from_bytes(b"newchild-\xff"));
+        let root = RootSpec::new(
+            child.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::ProhibitedRoot { .. })
+        ));
+        assert!(!child.exists());
+
+        // Dot components over a non-UTF-8 child fail closed
+        // too, in both spellings.
+        for suffix in ["..", "../child"] {
+            let child = link
+                .join(std::ffi::OsStr::from_bytes(b"sib-\xff"))
+                .join(suffix);
+            let root = RootSpec::new(
+                child.clone(),
+                "buildhost",
+                BuildUser::abuild(1000, 1000).unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(
+                prepare_root(&root, &Metrics::new()),
+                Err(PrepError::ProhibitedRoot { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn isolation_defaults_are_fail_closed() {
+        // No caller limits, no opt-outs: network none, caps
+        // dropped, no-new-privileges, pids ceiling, read-only
+        // image rootfs, shared relabel, and no host proc/sys/
+        // pts/shm/tty bind anywhere in the argv.
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_run_as(RunAs::BuildUser);
+        let invocation = build_invocation(&spec).unwrap();
+        for expected in [
+            "--network=none",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=2048",
+            "--read-only",
+        ] {
+            assert!(invocation.args.contains(&expected.to_owned()), "{expected}");
+        }
+        for forbidden in [
+            "source=/proc",
+            "source=/sys",
+            "source=/dev/pts",
+            "source=/dev/shm",
+            "source=/dev/tty",
+            "label=disable",
+            "--privileged",
+            "--network=host",
+        ] {
+            assert!(
+                !invocation.args.iter().any(|arg| arg.contains(forbidden)),
+                "{forbidden} in {:?}",
+                invocation.args
+            );
+        }
+    }
+
+    #[test]
+    fn nested_userns_step_disables_label_for_that_invocation() {
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_nested_userns(true);
+        let invocation = build_invocation(&spec).unwrap();
+        assert!(
+            invocation
+                .args
+                .contains(&"--security-opt=label=disable".to_owned())
+        );
+        // Scoped to /proc, the tree bubblewrap mounts: masks
+        // outside it (/sys/firmware and friends) stay masked.
+        assert!(
+            invocation
+                .args
+                .contains(&"--security-opt=unmask=/proc/*".to_owned())
+        );
+        for forbidden in ["unmask=ALL", "systempaths=unconfined", "/sys"] {
+            assert!(
+                !invocation.args.iter().any(|arg| arg.contains(forbidden)),
+                "{forbidden} in {:?}",
+                invocation.args
+            );
+        }
+    }
+
+    #[test]
+    fn docker_nested_userns_refuses_naming_the_construct() {
+        // Docker cannot scope the unmask to /proc:
+        // systempaths=unconfined drops every system path mask.
+        // Refuse instead of widening the exception.
+        let spec = ContainerSpec::new(
+            ContainerEngine::Docker,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_relabel(Relabel::None)
+        .with_allow_image_volumes(true)
+        .with_nested_userns(true);
+        assert!(matches!(
+            build_invocation(&spec),
+            Err(RunnerError::Unsupported(reason)) if reason.contains("nested")
+        ));
+    }
+
+    #[test]
+    fn prepare_refuses_host_system_root_as_prohibited_not_missing() {
+        // /etc exists and is a directory; the refusal is policy,
+        // and the diagnostic must say so.
+        let root = root_spec("/etc");
+        let error = prepare_root(&root, &Metrics::new()).unwrap_err();
+        assert!(matches!(error, PrepError::ProhibitedRoot { .. }), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("prohibited"), "{message}");
+        assert!(!message.contains("not a directory"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_sensitive_resolves_relative_and_dot_spellings() {
+        // A not-yet-existing relative root resolves against
+        // the working directory: under a system tree it is
+        // prohibited, however it is spelled.
+        assert!(resolved_sensitive_from(Path::new("newroot"), Path::new("/etc")).unwrap());
+        assert!(resolved_sensitive_from(Path::new("a/b"), Path::new("/etc")).unwrap());
+        assert!(resolved_sensitive_from(Path::new("../etc"), Path::new("/srv")).unwrap());
+        assert!(resolved_sensitive_from(Path::new("/srv/../etc"), Path::new("/srv")).unwrap());
+        // Dot spellings of a safe root resolve to that root,
+        // not to a prohibited system tree.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!resolved_sensitive_from(Path::new("./root"), dir.path()).unwrap());
+        assert!(!resolved_sensitive_from(Path::new("new/../root"), dir.path()).unwrap());
+        let spelled = format!("{}/./root", dir.path().display());
+        prepare_root(&root_spec(&spelled), &Metrics::new()).unwrap();
+        // A dangling symlink under a safe directory is not a
+        // system tree.
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+        assert!(!resolved_sensitive_from(&dangling, dir.path()).unwrap());
+        // A component that cannot even be stat'ed (a
+        // non-executable parent hiding a symlink to a system
+        // tree) cannot be proven safe and fails closed; as
+        // root the symlink resolves and is sensitive either
+        // way.
+        use std::os::unix::fs::PermissionsExt;
+        let hidden = dir.path().join("hidden");
+        std::fs::create_dir(&hidden).unwrap();
+        std::os::unix::fs::symlink("/etc", hidden.join("link")).unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let sensitive = resolved_sensitive_from(&hidden.join("link"), dir.path());
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Unprivileged the component cannot be stat'ed and
+        // the refusal carries the resolution error; as root
+        // the link resolves and the policy match is real.
+        match sensitive {
+            Ok(true) => {}
+            Err(error) => assert_eq!(error.kind, std::io::ErrorKind::PermissionDenied),
+            Ok(false) => panic!("hidden system link must refuse"),
+        }
+
+        // A symlinked system directory keeps both names
+        // protected: the named tree and its resolved target,
+        // for absolute and relative spellings alike. The
+        // fixture mirrors macOS /etc -> /private/etc under a
+        // temporary prefix.
+        let fixture = tempfile::tempdir().unwrap();
+        let private_etc = fixture.path().join("private/etc");
+        std::fs::create_dir_all(&private_etc).unwrap();
+        let named_etc = fixture.path().join("etc");
+        std::os::unix::fs::symlink(&private_etc, &named_etc).unwrap();
+        let protected = vec![named_etc.clone()];
+        let against = |path: &Path, cwd: &Path| {
+            resolved_sensitive_against(path, cwd, &protected, false).unwrap()
+        };
+        assert!(against(&named_etc.join("newroot"), fixture.path()));
+        assert!(against(Path::new("newroot"), &named_etc));
+        assert!(against(&private_etc.join("newroot"), fixture.path()));
+        assert!(against(Path::new("../etc/newroot"), &named_etc));
+        assert!(against(&named_etc, fixture.path()));
+        // Escaping the named tree by `..` names the sibling
+        // of the resolved target, not the tree itself.
+        assert!(!against(&named_etc.join("../srv"), fixture.path()));
+        assert!(!against(Path::new("../srv"), &named_etc));
+        // Ancestors of the named tree or its target expose
+        // the tree and refuse too.
+        assert!(against(fixture.path(), fixture.path()));
+        assert!(against(&fixture.path().join("private"), fixture.path()));
+        assert!(resolved_sensitive_from(Path::new("/etc/.."), Path::new("/")).unwrap());
+        let root_link = dir.path().join("root-link");
+        std::os::unix::fs::symlink("/", &root_link).unwrap();
+        assert!(resolved_sensitive_from(&root_link, dir.path()).unwrap());
+        let root = root_spec(root_link.to_str().unwrap());
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::ProhibitedRoot { .. })
+        ));
+        // A dangling symlink into a system tree: the child
+        // does not exist yet, but creation through the link
+        // would land in the tree, in both spellings.
+        let dangling_system = dir.path().join("dangling-system");
+        std::os::unix::fs::symlink("/dev/shm/buildcrab-missing-root", &dangling_system).unwrap();
+        assert!(resolved_sensitive_from(&dangling_system.join("child"), dir.path()).unwrap());
+        assert!(resolved_sensitive_from(&dangling_system.join("../child"), dir.path()).unwrap());
+        let root = root_spec(dangling_system.join("child").to_str().unwrap());
+        assert!(matches!(
+            prepare_root(&root, &Metrics::new()),
+            Err(PrepError::ProhibitedRoot { .. })
+        ));
+        assert!(!Path::new("/dev/shm/buildcrab-missing-root").exists());
+        // A dangling protected tree protects its target
+        // spelling: naming the absent target directly
+        // refuses instead of creating the system tree.
+        let dangling_etc = fixture.path().join("dangling-etc");
+        std::os::unix::fs::symlink(fixture.path().join("private/missing-etc"), &dangling_etc)
+            .unwrap();
+        let protected = vec![dangling_etc];
+        assert!(
+            resolved_sensitive_against(
+                &fixture.path().join("private/missing-etc/child"),
+                fixture.path(),
+                &protected,
+                false,
+            )
+            .unwrap()
+        );
+        // Branching dangling links double the walk per
+        // level; the shared budget fails closed instead of
+        // hanging resolution.
+        let branch = tempfile::tempdir().unwrap();
+        for level in (0..24).rev() {
+            std::os::unix::fs::symlink(
+                format!("a{}/../a{}", level + 1, level + 1),
+                branch.path().join(format!("a{level}")),
+            )
+            .unwrap();
+        }
+        let error = resolved_sensitive_from(&branch.path().join("a0"), branch.path()).unwrap_err();
+        assert_eq!(error.kind, std::io::ErrorKind::InvalidInput);
+        // The production spelling on a host whose /etc is a
+        // symlink (macOS /etc -> /private/etc): named,
+        // target, and relative spellings all refuse.
+        #[cfg(target_os = "macos")]
+        {
+            assert!(resolved_sensitive_from(Path::new("/etc/newroot"), Path::new("/")).unwrap());
+            assert!(
+                resolved_sensitive_from(Path::new("/private/etc/newroot"), Path::new("/")).unwrap()
+            );
+            assert!(resolved_sensitive_from(Path::new("newroot"), Path::new("/etc")).unwrap());
+            assert!(resolved_sensitive_from(Path::new("/ETC/newroot"), Path::new("/")).unwrap());
+        }
+
+        // An inaccessible component refuses as an I/O error,
+        // not as a policy match that was never established.
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let root = root_spec(hidden.join("link").to_str().unwrap());
+        let prepared = prepare_root(&root, &Metrics::new());
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // As root the hidden link resolves to /etc and the
+        // policy refusal is established; unprivileged, the
+        // metadata denial is an I/O error, never the policy
+        // diagnostic.
+        let euid_root = std::fs::read_to_string("/proc/self/status")
+            .map(|status| {
+                status.lines().any(|line| {
+                    line.strip_prefix("Uid:")
+                        .is_some_and(|uids| uids.split_whitespace().nth(1) == Some("0"))
+                })
+            })
+            .unwrap_or(false);
+        if euid_root {
+            assert!(
+                matches!(prepared, Err(PrepError::ProhibitedRoot { .. })),
+                "{prepared:?}"
+            );
+        } else {
+            assert!(
+                matches!(prepared, Err(PrepError::Io { .. })),
+                "{prepared:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_root_spellings_touch_rooted_trees() {
+        // Drive-root and relative system spellings refuse,
+        // including case variants of an absent tree.
+        assert!(resolved_sensitive_from(Path::new("."), Path::new("C:\\")).unwrap());
+        assert!(resolved_sensitive_from(Path::new("etc"), Path::new("C:\\")).unwrap());
+        assert!(resolved_sensitive_from(Path::new("ETC"), Path::new("C:\\")).unwrap());
+        assert!(resolved_sensitive_from(Path::new("etc."), Path::new("C:\\")).unwrap());
+        assert!(resolved_sensitive_from(Path::new("etc "), Path::new("C:\\")).unwrap());
+        assert!(resolved_sensitive_from(Path::new(".."), Path::new("C:\\srv")).unwrap());
+    }
+
+    #[test]
+    fn docker_image_volumes_refuse_unless_allowed() {
+        // Docker cannot ignore image VOLUME paths; without
+        // the explicit opt-in the spec refuses naming the
+        // construct instead of mounting anonymous volumes.
+        let spec = ContainerSpec::new(
+            ContainerEngine::Docker,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_relabel(Relabel::None);
+        assert!(matches!(
+            build_invocation(&spec),
+            Err(RunnerError::Unsupported(reason)) if reason.contains("VOLUME")
+        ));
+        let spec = spec.with_allow_image_volumes(true);
+        assert!(build_invocation(&spec).is_ok());
+    }
+
+    #[test]
+    fn docker_relabel_refuses_naming_the_construct() {
+        let spec = ContainerSpec::new(
+            ContainerEngine::Docker,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_allow_image_volumes(true);
+        assert!(matches!(
+            build_invocation(&spec),
+            Err(RunnerError::Unsupported(reason)) if reason.contains("relabel")
+        ));
+    }
+
+    #[test]
+    fn scratch_mounts_yield_to_caller_binds_and_writable_rootfs() {
+        // A caller extra bind at a scratch target owns that
+        // tree: no default tmpfs over it, the other scratch
+        // directories still mount bounded.
+        let spec = ContainerSpec::new(
+            ContainerEngine::Docker,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_relabel(Relabel::None)
+        .with_allow_image_volumes(true)
+        .with_extra_binds(vec![
+            BindMount::new("/srv/cache", PosixPath::new("/tmp").unwrap(), false).unwrap(),
+        ]);
+        let invocation = build_invocation(&spec).unwrap();
+        assert!(
+            invocation
+                .args
+                .contains(&"--mount=type=bind,source=/srv/cache,target=/tmp".to_owned())
+        );
+        assert!(
+            !invocation
+                .args
+                .iter()
+                .any(|arg| arg.contains("type=tmpfs,target=/tmp,")),
+            "{:?}",
+            invocation.args
+        );
+        assert!(
+            invocation
+                .args
+                .iter()
+                .any(|arg| arg.contains("type=tmpfs,target=/var/tmp,tmpfs-mode=1777,tmpfs-size="))
+        );
+
+        // A root mounted at a scratch target is the writable
+        // tree there; no tmpfs over the root bind.
+        let root = root_spec("/srv/root")
+            .with_mount_point(PosixPath::new("/tmp").unwrap())
+            .unwrap();
+        let spec = ContainerSpec::new(
+            ContainerEngine::Docker,
+            "example.invalid/build:latest",
+            root,
+            command(),
+        )
+        .unwrap()
+        .with_relabel(Relabel::None)
+        .with_allow_image_volumes(true);
+        let invocation = build_invocation(&spec).unwrap();
+        assert!(
+            invocation
+                .args
+                .contains(&"--mount=type=bind,source=/srv/root,target=/tmp".to_owned())
+        );
+        assert!(
+            !invocation
+                .args
+                .iter()
+                .any(|arg| arg.contains("type=tmpfs,target=/tmp,")),
+            "{:?}",
+            invocation.args
+        );
+
+        // A mount above a scratch target does not yield:
+        // podman's read-only tmpfs default would otherwise
+        // nest its host-sized tmpfs inside it. The bounded
+        // scratch mount takes the subdirectory.
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_extra_binds(vec![
+            BindMount::new("/srv/var", PosixPath::new("/var").unwrap(), false).unwrap(),
+        ]);
+        let invocation = build_invocation(&spec).unwrap();
+        assert!(
+            invocation.args.contains(
+                &"--mount=type=tmpfs,target=/var/tmp,tmpfs-mode=1777,tmpfs-size=67108864,nosuid,noexec,nodev"
+                    .to_owned()
+            ),
+            "{:?}",
+            invocation.args
+        );
+
+        // Writable image rootfs: no scratch mounts, no
+        // read-only flags, image shared memory still bounded
+        // by an explicit shm-size.
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_read_only_rootfs(false);
+        let invocation = build_invocation(&spec).unwrap();
+        assert!(
+            !invocation
+                .args
+                .iter()
+                .any(|arg| arg.contains("target=/tmp,") || arg.starts_with("--read-only")),
+            "{:?}",
+            invocation.args
+        );
+        assert!(invocation.args.contains(&"--shm-size=67108864".to_owned()));
+    }
+
+    #[test]
+    fn extra_bind_host_system_sources_refuse() {
+        for source in [
+            "/",
+            "/.",
+            "/..",
+            "/./proc",
+            "/srv/../proc",
+            "/x/../../proc",
+            "/run/user/1000/podman/podman.sock",
+            "/etc",
+            "/etc/shadow",
+            "/proc",
+            "/proc/self",
+            "/sys",
+            "/sys/kernel",
+            "/dev",
+            "/dev/shm",
+        ] {
+            let spec = ContainerSpec::new(
+                ContainerEngine::Podman,
+                "example.invalid/build:latest",
+                root_spec("/srv/root"),
+                command(),
+            )
+            .unwrap()
+            .with_extra_binds(vec![
+                BindMount::new(source, PosixPath::new("/sources").unwrap(), true).unwrap(),
+            ]);
+            assert!(
+                matches!(
+                    build_invocation(&spec),
+                    Err(RunnerError::InvalidBindSource(_))
+                ),
+                "{source}"
+            );
+        }
     }
 
     #[test]
@@ -3053,7 +4482,7 @@ mod tests {
             build_invocation(&spec),
             Err(RunnerError::InvalidRootPath(_))
         ));
-        // Extra bind shadowing the proc bind.
+        // Extra bind shadowing the shared-memory tmpfs.
         let spec = ContainerSpec::new(
             ContainerEngine::Podman,
             "example.invalid/build:latest",
@@ -3064,7 +4493,7 @@ mod tests {
         .with_extra_binds(vec![
             BindMount::new(
                 "/srv/other",
-                PosixPath::new("/buildroot/proc").unwrap(),
+                PosixPath::new("/buildroot/dev/shm").unwrap(),
                 false,
             )
             .unwrap(),
@@ -4018,8 +5447,6 @@ mod tests {
     fn extra_bind_cannot_shadow_plan_mounts() {
         for target in [
             "/buildroot/dev",
-            "/buildroot/proc/sys",
-            "/buildroot/sys/kernel",
             "/buildroot/dev/pts/0",
             "/buildroot/dev/null/sub",
             "/buildroot/dev/shm/sub",

@@ -32,11 +32,14 @@
 //! `flatpak-builder` invocation, then `flatpak build-bundle`.
 //! No shell chaining is constructed here.
 //!
-//! Rootless execution is unverified: `flatpak-builder` needs
-//! bubblewrap with nested user namespaces in the engine container.
-//! No wrapper or sandbox-disabling argument is implemented; the
-//! ignored spike test in `tests/rootless_spike.rs` records what
-//! must be proven before flatpak builds are claimed.
+//! `flatpak-builder` sandboxes modules with bubblewrap, which
+//! creates a nested user namespace inside the engine container.
+//! The builder step declares that (`Step::nested_userns`); the
+//! container executor disables the SELinux label and unmasks
+//! /proc for that invocation alone, which an enforcing host
+//! requires for bwrap's devpts/proc mounts. No sandbox-
+//! disabling argument is ever passed to flatpak-builder
+//! itself. Flatpak builds stay unclaimed until the dual-run corpus is clean.
 
 pub mod manifest;
 
@@ -160,7 +163,9 @@ impl FlatpakBackend {
             paths.other_dir.clone(),
             request.root_layout().build().to_owned(),
         ];
-        let builder_step = Step::build("flatpak-builder", builder);
+        // Bubblewrap nested user namespace: declared on the
+        // step, never a sandbox-disabling builder argument.
+        let builder_step = Step::build("flatpak-builder", builder).with_nested_userns(true);
         let builder_step = if install.is_some() {
             directories.extend([SYSTEM_DIR, USER_DIR, CONFIG_DIR].map(PathBuf::from));
             builder_step.with_env(installation_env())
@@ -1943,6 +1948,10 @@ modules:
             Some("SOURCES/flatpak.yaml")
         );
         assert_eq!(plan.build_steps()[1].command.program(), "flatpak");
+        // The nested-userns exception is the builder's alone;
+        // widening it to the bundle step fails here.
+        assert!(plan.build_steps()[0].nested_userns);
+        assert!(!plan.build_steps()[1].nested_userns);
         assert_eq!(plan.artifact_specs()[0].kind(), "flatpak-bundle");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2466,6 +2475,7 @@ modules:
             assert_eq!(step.command.args(), args);
             assert_eq!(step.run_as, buildcrab_core::runner::RunAs::Root);
             assert_eq!(step.env, installation_env());
+            assert!(!step.nested_userns);
         }
         for (step, id, file) in [
             (&steps[3], "install-runtime", "deps/1-platform.flatpak"),
@@ -2495,6 +2505,7 @@ modules:
             // system repository.
             assert_eq!(step.run_as, buildcrab_core::runner::RunAs::Root);
             assert_eq!(step.env, installation_env());
+            assert!(!step.nested_userns);
         }
         // Every installation directory is pinned inside the
         // root: no user or extra system installation can

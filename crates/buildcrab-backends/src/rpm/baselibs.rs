@@ -210,12 +210,7 @@ fn validate_conf(
     // literal names the config carries; when a naming line
     // applies to this architecture the overlap is unverifiable,
     // so it refuses instead of assuming none.
-    if (!conf.named.is_empty() || !conf.unrecognised.is_empty())
-        && summary
-            .inputs
-            .iter()
-            .any(|input| input.label.starts_with("include"))
-    {
+    if (!conf.named.is_empty() || !conf.unrecognised.is_empty()) && summary.include_present {
         return Err(BackendError::Unsupported(
             "baselibs.conf names packages and the spec carries %include; \
              included package declarations cannot be verified as a no-op \
@@ -1084,15 +1079,15 @@ mod tests {
             validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586")
                 .is_err()
         );
-        assert!(validate_baselibs_internal_recipe(dir.path(), Path::new("demo.spec"), "i586").is_err());
+        assert!(
+            validate_baselibs_internal_recipe(dir.path(), Path::new("demo.spec"), "i586").is_err()
+        );
         let spec = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\
                     \n%description\ndemo\n%pack%{nil}age sub\nSummary: sub\n";
         let (dir, _summary) = (
             {
-                let dir = std::env::temp_dir().join(format!(
-                    "buildcrab-baselibs-spliced-{}",
-                    std::process::id()
-                ));
+                let dir = std::env::temp_dir()
+                    .join(format!("buildcrab-baselibs-spliced-{}", std::process::id()));
                 let _ = std::fs::remove_dir_all(&dir);
                 std::fs::create_dir_all(&dir).unwrap();
                 std::fs::write(dir.join("demo.spec"), spec).unwrap();
@@ -1101,7 +1096,8 @@ mod tests {
             },
             (),
         );
-        assert!(validate_baselibs_internal_recipe(dir.path(), Path::new("demo.spec"), "i586").is_err());
+        assert!(
+            validate_baselibs_internal_recipe(dir.path(), Path::new("demo.spec"), "i586").is_err()
+        );
     }
-
 }

@@ -8,7 +8,12 @@
 //! consider rather than the expansion for one target.
 //!
 //! Constructs the summary cannot represent fail closed as
-//! [`BackendError::Unsupported`] naming the construct: Lua macro
+//! [`BackendError::Unsupported`] naming the construct. What
+//! can introduce a package the parser AST does not surface --
+//! generation by mechanism, spliced names, macro taint,
+//! comment-line definitions, an include anywhere -- is
+//! decided by the shared whole-file scan in
+//! [`crate::rpm::scan`], not by literal checks here: Lua macro
 //! forms in declaration values (`%{lua:...}` and the Lua-backed
 //! `%{gsub ...}` / `%{rep ...}` / `%{sub ...}` builtins), bare
 //! macro statements in declaration position, which can declare
@@ -95,7 +100,10 @@ pub struct SpecSummary {
     /// A `%generate_buildrequires` section is present: the full
     /// build-requires set is only known after running it.
     pub dynamic_build_requires: bool,
-    /// An `%include` is present anywhere in the spec.
+    /// An `%include` is present anywhere it can take
+    /// effect, from the shared whole-file scan: included
+    /// declarations are not in this summary, so consumers
+    /// that predict from it refuse on this flag.
     pub include_present: bool,
     /// Non-fatal parser diagnostics, code and position only.
     /// Parser message text is never carried: it can echo recipe
@@ -257,7 +265,8 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
     // so the scan is whole-file. A header count the summary
     // cannot line up marks every package conditional rather
     // than guessing which one the conditional guards.
-    let conditional_headers = conditional_package_headers(source);
+    let scan = crate::rpm::scan::scan_spec(source);
+    let conditional_headers = &scan.package_headers;
     if conditional_headers.len() != packages.len() {
         // A literal header the AST does not surface (a
         // case-variant `%Package`, a conditional header after
@@ -271,14 +280,14 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         ));
     }
     for (package, conditional) in packages.iter_mut().zip(conditional_headers) {
-        package.conditional |= conditional;
+        package.conditional |= *conditional;
     }
-    if generated_package_invoked(source) {
-        return Err(BackendError::Unsupported(
-            "unsupported construct: macro-generated %package \
-             declaration; the summary cannot represent it"
-                .into(),
-        ));
+    if let Some(hazard) = scan.first_package_hazard() {
+        return Err(BackendError::Unsupported(format!(
+            "unsupported construct: {} can introduce a %package \
+             declaration the summary cannot represent; refusing",
+            hazard.construct
+        )));
     }
 
     Ok(SpecSummary {
@@ -297,143 +306,9 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         excluded_patches: partial.excluded_patches,
         packages,
         dynamic_build_requires: partial.dynamic_build_requires,
-        include_present: false,
+        include_present: scan.include_present,
         warnings,
     })
-}
-
-/// Whether each literal `%package` header in the source sits
-/// inside a conditional, in header order. Comment and macro
-/// definition lines (with continuations) introduce no section
-/// or conditional until invoked, so they are skipped.
-fn conditional_package_headers(source: &str) -> Vec<bool> {
-    fn directive(trimmed: &str) -> Option<(&str, &str)> {
-        let rest = trimmed.strip_prefix('%')?;
-        let end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(rest.len());
-        let (name, tail) = rest.split_at(end);
-        name.starts_with(|c: char| c.is_ascii_alphabetic())
-            .then_some((name, tail))
-    }
-    let mut headers = Vec::new();
-    let mut depth: i32 = 0;
-    let mut in_definition = false;
-    for line in source.lines() {
-        let trimmed = line.trim_start();
-        if in_definition {
-            in_definition = macro_definition_continues(line);
-            continue;
-        }
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        let Some((name, rest)) = directive(trimmed) else {
-            continue;
-        };
-        let spaced = rest.is_empty() || rest.starts_with(char::is_whitespace);
-        match name {
-            "define" | "global" if spaced => {
-                in_definition = macro_definition_continues(line);
-            }
-            "dnl" => {}
-            "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" if spaced => depth += 1,
-            "endif" if spaced => depth = depth.saturating_sub(1),
-            name if spaced && name.eq_ignore_ascii_case("package") => headers.push(depth > 0),
-            _ => {}
-        }
-    }
-    headers
-}
-
-/// Whether a macro definition line continues on the next
-/// line: a single backslash at end of line. Backslash+space
-/// and a double backslash do not continue in rpm.
-pub(crate) fn macro_definition_continues(line: &str) -> bool {
-    let trailing = line.bytes().rev().take_while(|b| *b == b'\\').count();
-    trailing % 2 == 1
-}
-
-/// Macro names invoked in a line: `%name`, `%{name}`,
-/// `%{?name:...}`, nested forms included. `%%` is a literal
-/// percent and invokes nothing.
-pub(crate) fn invoked_macro_names(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let mut names = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'%' {
-            index += 1;
-            continue;
-        }
-        index += 1;
-        if bytes.get(index) == Some(&b'%') {
-            index += 1;
-            continue;
-        }
-        if bytes.get(index) == Some(&b'{') {
-            index += 1;
-        }
-        while matches!(bytes.get(index), Some(b'?' | b'!')) {
-            index += 1;
-        }
-        let start = index;
-        while bytes
-            .get(index)
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        {
-            index += 1;
-        }
-        if index > start && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
-            names.push(text[start..index].to_owned());
-        }
-    }
-    names
-}
-
-/// Whether the source invokes a macro defined in it whose body
-/// carries a `%package` section: the generated package never
-/// reaches the parser AST summary.
-fn generated_package_invoked(source: &str) -> bool {
-    use std::collections::HashMap;
-    let mut tainted: HashMap<String, bool> = HashMap::new();
-    let mut in_definition = false;
-    for line in source.lines() {
-        let trimmed = line.trim_start();
-        if in_definition {
-            in_definition = macro_definition_continues(line);
-            continue;
-        }
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        let definition = ["%define", "%global", "%{define:", "%{global:"]
-            .iter()
-            .find_map(|keyword| trimmed.strip_prefix(keyword));
-        if let Some(rest) = definition {
-            let rest = rest.trim_start();
-            let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(rest.len());
-            let (name, body) = rest.split_at(end);
-            if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-                let body_tainted = body.to_ascii_lowercase().contains("%package")
-                    || invoked_macro_names(body)
-                        .iter()
-                        .any(|invoked| tainted.get(invoked).copied().unwrap_or(false));
-                *tainted.entry(name.to_owned()).or_insert(false) |= body_tainted;
-            }
-            in_definition = macro_definition_continues(line);
-            continue;
-        }
-        if invoked_macro_names(trimmed)
-            .iter()
-            .any(|name| tainted.get(name).copied().unwrap_or(false))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// One parser diagnostic as code and position. The parser's
@@ -1711,8 +1586,12 @@ echo gcc
 
     #[test]
     fn lua_in_shell_section_is_rpmbuild_input() {
+        // A `%lua` block's output is script text rpm does not
+        // rescan as spec structure; a `%{lua:...}` form's
+        // output is rescanned in every section, so it can
+        // declare a package the summary cannot represent and
+        // refuses wherever it sits.
         for source in [
-            "Name: demo\nVersion: 1\nRelease: 1\n\n%build\n%{lua:print(1)}\n",
             "Name: demo\nVersion: 1\nRelease: 1\n\n%build\n%lua\nprint(1)\n%end\n",
             "Name: demo\nVersion: 1\nRelease: 1\n\n%build\n%luarocks_build\n",
             "Name: demo\nVersion: 1\nRelease: 1\n\n%description\n%lua mentioned\n",
@@ -1721,11 +1600,14 @@ echo gcc
             let summary = parse_spec(source).unwrap();
             assert_eq!(summary.name, "demo", "{source:?}");
         }
-        // Declaration position still fails closed: top level and
-        // inside a `%package` body.
+        // Declaration position and rescanned generation fail
+        // closed: top level, inside a `%package` body, and
+        // `%{lua:...}` in a shell section.
         for source in [
             "%lua\nprint(1)\n%end\nName: demo\nVersion: 1\nRelease: 1\n",
             "Name: demo\nVersion: 1\nRelease: 1\n\n%package devel\n%lua{print(1)}\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%build\n%{lua:print(1)}\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%build\necho %{lua:print(1)}\n",
         ] {
             let error = parse_spec(source).unwrap_err();
             assert!(
@@ -2038,9 +1920,13 @@ echo gcc
             format!("{head}%define subpkg %pack%{{nil}}age sub\n{tail}%subpkg\nSummary: sub\n"),
             format!("{head}%define subpkg clean\\\n%package sub\n{tail}%subpkg\nSummary: sub\n"),
             format!("{head}{tail}demo %{{define:subpkg %package sub}}\n%subpkg\nSummary: sub\n"),
-            format!("{head}%define subpkg %package sub\n{tail}%{{expand:%%subpkg}}\nSummary: sub\n"),
+            format!(
+                "{head}%define subpkg %package sub\n{tail}%{{expand:%%subpkg}}\nSummary: sub\n"
+            ),
             format!("{head}# %{{define:subpkg %package sub}}\n{tail}%subpkg\nSummary: sub\n"),
-            format!("{head}# %{{lua:rpm.define(\"subpkg %package sub\")}}\n{tail}%subpkg\nSummary: sub\n"),
+            format!(
+                "{head}# %{{lua:rpm.define(\"subpkg %package sub\")}}\n{tail}%subpkg\nSummary: sub\n"
+            ),
             format!("{head}{tail}\n%build\n%{{expand:%%package sub}}\nSummary: sub\n"),
             format!("{head}{tail}\n%files\n%pack%{{nil}}age sub\nSummary: sub\n"),
         ] {
@@ -2079,5 +1965,4 @@ echo gcc
         let summary = parse_spec(&format!("{head}{tail}")).unwrap();
         assert!(!summary.include_present);
     }
-
 }

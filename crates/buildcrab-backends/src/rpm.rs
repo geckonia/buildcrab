@@ -16,6 +16,7 @@ pub mod changelog;
 pub mod config;
 pub mod failure;
 pub mod plan;
+pub(crate) mod scan;
 pub mod spec;
 
 use std::collections::BTreeMap;

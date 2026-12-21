@@ -217,11 +217,7 @@ pub fn expected_artifacts(
     let release = literal("release", &summary.release)?;
     let mut expected = Vec::new();
     if stage.produces_binary() {
-        if summary
-            .inputs
-            .iter()
-            .any(|input| input.label.starts_with("include"))
-        {
+        if summary.include_present {
             return Err(BackendError::Unsupported(
                 "spec carries %include; included package and BuildArch \
                  declarations cannot be verified for expected artifacts"
@@ -591,8 +587,10 @@ mod tests {
             let summary = parse_spec(spec).unwrap();
             let error =
                 expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap_err();
-            assert!(matches!(error, BackendError::Unsupported(_)), "{spec:?}: {error}");
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{spec:?}: {error}"
+            );
         }
     }
-
 }

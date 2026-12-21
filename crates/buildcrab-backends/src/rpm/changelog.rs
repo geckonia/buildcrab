@@ -9,19 +9,15 @@
 //! carrying arguments, a directive inside the old section,
 //! unbalanced conditionals, or a section introduced by macro
 //! expansion or an include refuse naming the construct instead
-//! of being approximated. Macro definitions in the spec are
-//! tracked in order: a definition whose body can introduce
-//! `%changelog` (directly, through another tracked macro, an
-//! include, or arbitrary generation) taints its name, and
-//! invoking a tainted name refuses, because appending the
-//! stamped section beside the generated one would leave a
-//! second `%changelog` rpmspec rejects.
-
-use std::collections::HashMap;
+//! of being approximated. What can introduce a section is
+//! decided by the shared whole-file scan in
+//! [`crate::rpm::scan`]: spliced section names, generation by
+//! mechanism, comment-line definition side effects, and macro
+//! taint are modelled there once for every consumer.
 
 use buildcrab_core::backend::BackendError;
 
-use crate::rpm::spec::{invoked_macro_names, macro_definition_continues};
+use crate::rpm::scan::{Hazard, HazardKind, LineKind, scan_spec};
 
 /// The one changelog `%` rule, shared by the `.changes`
 /// converter (which escapes) and the stamp validator (which
@@ -42,110 +38,52 @@ pub fn stamp_changelog(spec: &str, changelog: &str) -> Result<String, BackendErr
             "spec is empty; cannot stamp a changelog".into(),
         ));
     }
-    let lines: Vec<&str> = spec.lines().collect();
+    let scan = scan_spec(spec);
     let mut kept: Vec<&str> = Vec::new();
-    let mut depth: i32 = 0;
     let mut skipping = false;
-    // Macro names defined in the spec whose body can introduce
-    // a `%changelog` section, in definition order.
-    let mut tainted: HashMap<String, bool> = HashMap::new();
-    let mut index = 0;
-    while index < lines.len() {
-        let line = lines[index];
-        index += 1;
-        let trimmed = line.trim_start();
+    for line in &scan.lines {
+        let trimmed = line.text.trim_start();
         if skipping {
-            // The old section ends only at a real section header.
-            // Any other `%word` line inside it -- a conditional
-            // (`%if`/`%else`/`%endif`), `%define`, `%include`, an
-            // unknown macro -- is not a boundary: keeping it would
-            // keep the old text after it too, landing that text in
-            // the preceding section instead of replacing it, so it
-            // refuses naming the directive. `%%` and other
-            // non-word `%` lines are changelog content.
-            match directive_name(trimmed) {
-                Some((name, rest)) if is_section_header(name, rest) => {
-                    skipping = false;
-                }
-                Some((name, _)) => {
-                    return Err(BackendError::Unsupported(format!(
-                        "%{name} inside %changelog cannot be replaced \
-                         faithfully; refusing"
-                    )));
-                }
-                // A macro line (`%{...}`, `%_name`, `%(...)`) can
-                // generate a section the scanner cannot see;
-                // dropping it would drop that section's body with
-                // the old entries, so it refuses like a directive.
-                // Only `%%` content is plain changelog text.
-                None if trimmed.starts_with('%') && !trimmed.starts_with("%%") => {
-                    return Err(BackendError::Unsupported(
-                        "macro line inside %changelog cannot be replaced \
-                         faithfully; refusing"
-                            .into(),
-                    ));
-                }
-                None => continue,
-            }
-        }
-        // Comments introduce no section: macro expansion in a
-        // comment is consumed with the comment.
-        if trimmed.starts_with('#') || matches!(directive_name(trimmed), Some(("dnl", _))) {
-            kept.push(line);
-            continue;
-        }
-        if let Some((name, body)) = macro_definition(trimmed) {
-            // The body can continue on following lines; those
-            // lines are definition text, kept verbatim and never
-            // scanned as sections or invocations.
-            let mut logical = body.to_owned();
-            let mut physical = vec![line];
-            while physical
-                .last()
-                .is_some_and(|last| macro_definition_continues(last))
-                && index < lines.len()
-            {
-                logical.push('\n');
-                logical.push_str(lines[index]);
-                physical.push(lines[index]);
-                index += 1;
-            }
-            let body_tainted = macro_body_tainted(&logical, &tainted);
-            if depth > 0 {
-                // A conditional definition may or may not take
-                // effect; taint from either branch stands.
-                *tainted.entry(name).or_insert(false) |= body_tainted;
+            // The old section ends only at a real section
+            // header. Any other `%word` line inside it -- a
+            // conditional, `%define`, `%include`, an unknown
+            // macro -- is not a boundary: keeping it would
+            // keep the old text after it too, landing that
+            // text in the preceding section instead of
+            // replacing it, so it refuses naming the
+            // directive. `%%` and other non-word `%` lines
+            // are changelog content, except macro lines,
+            // which can generate a section the scanner cannot
+            // see and refuse like a directive.
+            if line.section.is_some() {
+                skipping = false;
+            } else if let Some((name, _)) = line.directive {
+                return Err(BackendError::Unsupported(format!(
+                    "%{name} inside %changelog cannot be replaced \
+                     faithfully; refusing"
+                )));
+            } else if trimmed.starts_with('%') && !trimmed.starts_with("%%") {
+                return Err(BackendError::Unsupported(
+                    "macro line inside %changelog cannot be replaced \
+                     faithfully; refusing"
+                        .into(),
+                ));
             } else {
-                tainted.insert(name, body_tainted);
+                continue;
             }
-            kept.extend(physical);
+        }
+        if let Some(hazard) = &line.hazards.changelog {
+            return Err(refuse(hazard));
+        }
+        if matches!(line.kind, LineKind::Comment | LineKind::Dnl) {
+            kept.push(line.text);
             continue;
         }
-        if let Some(name) = macro_undefinition(trimmed) {
-            if depth == 0 {
-                tainted.remove(&name);
-            }
-            kept.push(line);
-            continue;
-        }
-        for (name, body) in brace_definitions(trimmed) {
-            let body_tainted = macro_body_tainted(&body, &tainted);
-            if depth > 0 {
-                *tainted.entry(name).or_insert(false) |= body_tainted;
-            } else {
-                tainted.insert(name, body_tainted);
-            }
-        }
-        check_generated_section(trimmed, &tainted)?;
-        if is_unrecognised_changelog_header(trimmed) {
-            return Err(BackendError::Unsupported(
-                "%changelog in a form that cannot be replaced \
-                 faithfully; refusing"
-                    .into(),
-            ));
-        }
-        if let Some(rest) = changelog_section_args(trimmed) {
-            if depth > 0 {
+        if let Some((name, rest)) = line.directive
+            && name.eq_ignore_ascii_case("changelog")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            if line.conditional_depth > 0 {
                 return Err(BackendError::Unsupported(
                     "%changelog inside a conditional cannot be replaced \
                      faithfully; refusing"
@@ -161,24 +99,14 @@ pub fn stamp_changelog(spec: &str, changelog: &str) -> Result<String, BackendErr
             skipping = true;
             continue;
         }
-        if is_conditional_open(trimmed) {
-            depth += 1;
-        } else if trimmed.starts_with("%endif")
-            && trimmed[6..]
-                .chars()
-                .next()
-                .is_none_or(|c| c.is_whitespace())
-        {
-            depth -= 1;
-            if depth < 0 {
-                return Err(BackendError::Unsupported(
-                    "spec carries %endif without a matching conditional; refusing".into(),
-                ));
-            }
-        }
-        kept.push(line);
+        kept.push(line.text);
     }
-    if depth != 0 {
+    if scan.unmatched_endif {
+        return Err(BackendError::Unsupported(
+            "spec carries %endif without a matching conditional; refusing".into(),
+        ));
+    }
+    if scan.final_depth != 0 {
         return Err(BackendError::Unsupported(
             "spec carries an unclosed conditional; refusing to stamp a changelog".into(),
         ));
@@ -195,193 +123,32 @@ pub fn stamp_changelog(spec: &str, changelog: &str) -> Result<String, BackendErr
     Ok(out)
 }
 
-/// A `%define` / `%global` line: the macro name and its body.
-/// Parametric forms (`%define name(args) body`) carry the body
-/// after the parameter list.
-fn macro_definition(trimmed: &str) -> Option<(String, &str)> {
-    let rest = ["%define", "%global"].iter().find_map(|keyword| {
-        trimmed
-            .strip_prefix(keyword)
-            .filter(|rest| rest.starts_with(char::is_whitespace))
-    })?;
-    let rest = rest.trim_start();
-    let end = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(rest.len());
-    let (name, tail) = rest.split_at(end);
-    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-        return None;
-    }
-    let body = if let Some(params) = tail.strip_prefix('(') {
-        let close = params.find(')')?;
-        params[close + 1..].trim_start()
-    } else {
-        tail.trim_start()
-    };
-    Some((name.to_owned(), body))
-}
-
-/// A `%undefine name` line.
-fn macro_undefinition(trimmed: &str) -> Option<String> {
-    let rest = trimmed
-        .strip_prefix("%undefine")
-        .filter(|rest| rest.starts_with(char::is_whitespace))?;
-    let rest = rest.trim_start();
-    let end = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(rest.len());
-    let name = &rest[..end];
-    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        .then(|| name.to_owned())
-}
-
-/// Builtins that construct text: their output can carry a
-/// section name no literal scan sees, nested or midline where
-/// a generated newline starts the section.
-const GENERATION_BUILTINS: &[&str] = &[
-    "expand", "lua", "gsub", "rep", "sub", "reverse", "quote", "lower", "upper", "expr", "load",
-    "basename", "dirname", "suffix", "getenv",
-];
-
-/// Whether a line carries arbitrary generation: a generation
-/// builtin, a shell macro, an expression, or a constructed
-/// invocation name (`%{%{o}}`).
-fn carries_generation(text: &str) -> Option<String> {
-    if text.contains("%[") || text.contains("%(") {
-        return Some("%[".to_owned());
-    }
-    if text.contains("%{%") || text.contains("%{?%") || text.contains("%{!%") {
-        return Some("%{".to_owned());
-    }
-    invoked_macro_names(text)
-        .into_iter()
-        .find(|name| GENERATION_BUILTINS.contains(&name.as_str()))
-}
-
-/// A macro body with invocation spans removed, so a section
-/// name spliced around an invocation (`%change%{nil}log`)
-/// reads as the section it expands to.
-fn spliced_body(body: &str) -> String {
-    let bytes = body.as_bytes();
-    let mut out = String::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && bytes.get(index + 1) == Some(&b'{') {
-            index += 1;
-            let mut depth = 0usize;
-            while index < bytes.len() {
-                match bytes[index] {
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            index += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                index += 1;
-            }
-            continue;
-        }
-        if body[index..].starts_with("%nil")
-            && !body[index + 4..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-        {
-            index += 4;
-            continue;
-        }
-        out.push(bytes[index] as char);
-        index += 1;
-    }
-    out
-}
-
-/// Whether a macro body can introduce a `%changelog` section
-/// when invoked: the section name itself (`%%changelog` in a
-/// body expands to the section, as stock reads it), a spliced
-/// section name, an include, a tainted macro, or arbitrary
-/// generation whose output cannot be ruled out.
-fn macro_body_tainted(body: &str, tainted: &HashMap<String, bool>) -> bool {
-    if body.to_ascii_lowercase().contains("%changelog")
-        || spliced_body(body)
-            .to_ascii_lowercase()
-            .contains("%changelog")
-        || carries_generation(body).is_some()
-    {
-        return true;
-    }
-    invoked_macro_names(body)
-        .iter()
-        .any(|name| name == "include" || tainted.get(name).copied().unwrap_or(false))
-}
-
-/// Brace definitions (`%{define:name body}` /
-/// `%{global:name body}`) anywhere in a line: name and body
-/// pairs to register like `%define` lines.
-fn brace_definitions(trimmed: &str) -> Vec<(String, String)> {
-    let mut definitions = Vec::new();
-    for keyword in ["%{define:", "%{global:"] {
-        let mut rest = trimmed;
-        while let Some(found) = rest.find(keyword) {
-            let after = &rest[found + keyword.len()..];
-            let after = after.trim_start();
-            let end = after
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(after.len());
-            let (name, body) = after.split_at(end);
-            if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-                definitions.push((
-                    name.to_owned(),
-                    body.trim_end_matches('}').trim().to_owned(),
-                ));
-            }
-            rest = after;
-        }
-    }
-    definitions
-}
-
-/// Refuse a line that can introduce a `%changelog` section the
-/// literal scan cannot see: an include (the included text is
-/// not in the spec), arbitrary generation, or invocation of a
-/// macro defined in the spec with a tainted body.
-fn check_generated_section(
-    trimmed: &str,
-    tainted: &HashMap<String, bool>,
-) -> Result<(), BackendError> {
-    if invoked_macro_names(trimmed)
-        .iter()
-        .any(|name| name == "include")
-    {
-        return Err(BackendError::Unsupported(
+/// Refuse a scanned hazard naming the construct.
+fn refuse(hazard: &Hazard) -> BackendError {
+    let construct = &hazard.construct;
+    let message = match hazard.kind {
+        HazardKind::Include if construct == "%include" => {
             "%include can introduce a %changelog section the \
              stamp cannot see; refusing"
-                .into(),
-        ));
-    }
-    if let Some(builtin) = carries_generation(trimmed) {
-        return Err(BackendError::Unsupported(format!(
-            "%{{{builtin}:...}} can generate a %changelog section \
-             the stamp cannot see; refusing"
-        )));
-    }
-    for name in invoked_macro_names(trimmed) {
-        if name == "include" {
-            return Err(BackendError::Unsupported(
-                "%include can introduce a %changelog section the \
-                 stamp cannot see; refusing"
-                    .into(),
-            ));
+                .to_owned()
         }
-        if tainted.get(&name).copied().unwrap_or(false) {
-            return Err(BackendError::Unsupported(format!(
-                "%{name} expands to a %changelog section introduced \
-                 by macro definition; refusing"
-            )));
+        HazardKind::TaintedInvocation => format!(
+            "{construct} expands to a %changelog section introduced \
+             by macro definition; refusing"
+        ),
+        HazardKind::SplicedName | HazardKind::LiteralSection => {
+            "%changelog in a form that cannot be replaced \
+             faithfully; refusing"
+                .to_owned()
         }
-    }
-    Ok(())
+        HazardKind::Include | HazardKind::Generation | HazardKind::UnknownForm => {
+            format!(
+                "{construct} can generate a %changelog section \
+                 the stamp cannot see; refusing"
+            )
+        }
+    };
+    BackendError::Unsupported(message)
 }
 
 /// The stamped text must be rpm changelog body text: entry
@@ -427,132 +194,6 @@ fn validate_changelog_text(changelog: &str) -> Result<(), BackendError> {
         ));
     }
     Ok(())
-}
-
-/// The `%word` a line opens with, and what follows the word.
-/// `%%` content and other non-word `%` lines (`%{...}`, `%_x`)
-/// are not directives and return `None`.
-fn directive_name(trimmed: &str) -> Option<(&str, &str)> {
-    let rest = trimmed.strip_prefix('%')?;
-    let end = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(rest.len());
-    let (name, tail) = rest.split_at(end);
-    if name.starts_with(|c: char| c.is_ascii_alphabetic()) {
-        Some((name, tail))
-    } else {
-        None
-    }
-}
-
-/// Section headers that end the old `%changelog` section:
-/// the section names rpm itself treats as boundaries, matched
-/// case-insensitively as rpm matches them (`%Files`, `%POST`),
-/// (`%verify` is a `%files` directive, not a section;
-/// `%verifyscript` and the legacy trigger forms are).
-/// A header name must be followed by whitespace (options are
-/// spaced: `%post -n`, `%files -f`) or the end of the line; a
-/// glued dash (`%files-foo`) is changelog text to rpm, not a
-/// header.
-fn is_section_header(name: &str, rest: &str) -> bool {
-    const SECTION_HEADERS: &[&str] = &[
-        "description",
-        "package",
-        "prep",
-        "conf",
-        "build",
-        "install",
-        "check",
-        "clean",
-        "generate_buildrequires",
-        "files",
-        "changelog",
-        "sourcelist",
-        "patchlist",
-        "verifyscript",
-        "sepolicy",
-        "pre",
-        "post",
-        "preun",
-        "postun",
-        "pretrans",
-        "posttrans",
-        "preuntrans",
-        "postuntrans",
-        "trigger",
-        "triggerprein",
-        "triggerin",
-        "triggerun",
-        "triggerpostun",
-        "filetrigger",
-        "filetriggerin",
-        "filetriggerun",
-        "filetriggerpostun",
-        "transfiletrigger",
-        "transfiletriggerin",
-        "transfiletriggerun",
-        "transfiletriggerpostun",
-    ];
-    SECTION_HEADERS
-        .iter()
-        .any(|header| header.eq_ignore_ascii_case(name))
-        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-}
-
-/// `Some(rest)` when the line is a `%changelog` section line,
-/// with whatever follows the section name. rpm section names
-/// are case-insensitive, so `%Changelog` is the section too.
-fn changelog_section_args(trimmed: &str) -> Option<&str> {
-    let (name, rest) = directive_name(trimmed)?;
-    if name.eq_ignore_ascii_case("changelog")
-        && (rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace()))
-    {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
-/// A `%changelog` header the stamp cannot recognise as the
-/// section: glued to a macro (`%changelog%{?foo}`) or behind
-/// one (`%{?foo}%changelog`). Keeping it would retain the old
-/// entries beside the stamped section, so it refuses. Plain
-/// mentions (`%define x %changelog`, `%%changelog` content,
-/// body text) are not headers.
-fn is_unrecognised_changelog_header(trimmed: &str) -> bool {
-    // A recognised section line (any case) is replaced by the
-    // caller; only a glued form (`%changelog%{?foo}`,
-    // `%Changelog-foo`) is unreplaceable.
-    if changelog_section_args(trimmed).is_some() {
-        return false;
-    }
-    if let Some((name, _)) = directive_name(trimmed)
-        && name.eq_ignore_ascii_case("changelog")
-    {
-        return true;
-    }
-    // A macro line naming `%changelog` (`%nil%changelog`,
-    // `%{expand:%%changelog}`, `%{?foo:%changelog}`) can
-    // generate the section; macro definitions and comments
-    // merely mentioning it cannot.
-    let lowered = trimmed.to_ascii_lowercase();
-    trimmed.starts_with('%')
-        && !trimmed.starts_with("%%")
-        && (lowered.contains("%changelog") || lowered.contains("%%changelog"))
-        && !matches!(
-            directive_name(trimmed).map(|(name, _)| name),
-            Some("define" | "global" | "undefine" | "dnl")
-        )
-}
-
-fn is_conditional_open(trimmed: &str) -> bool {
-    ["%ifarch", "%ifnarch", "%ifos", "%ifnos", "%if"]
-        .iter()
-        .any(|name| {
-            trimmed
-                .strip_prefix(name)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-        })
 }
 
 #[cfg(test)]
@@ -963,5 +604,4 @@ mod tests {
             stamp_changelog(spec, CHANGELOG).unwrap();
         }
     }
-
 }

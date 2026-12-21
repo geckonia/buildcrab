@@ -2286,9 +2286,16 @@ fn sysrq(args: &ObsArgs) -> i32 {
 
 /// Processes tied to `root`: working directory, chroot root, or
 /// executable inside it. This process and its ancestors are
-/// excluded. A process whose links cannot be read is not
-/// proven tied and is never included — signalling requires
-/// positive evidence. Zombies are dead and excluded.
+/// excluded. Signalling requires positive evidence, so a
+/// process whose links cannot be read is never signalled; but
+/// neither is it proof that nothing is running. A process
+/// running as a build identity (root, the marker owner, the
+/// root owner, or the default build user) that started since
+/// the root was marked and whose links are unreadable makes
+/// the verdict unverifiable and refuses, instead of reporting
+/// an empty list the caller would read as "nothing running"
+/// or wiping the root from under it. Zombies are dead and
+/// excluded.
 ///
 /// Linux `/proc` only: on any other platform, or when `/proc`
 /// cannot be read, this refuses naming the platform instead of
@@ -2296,6 +2303,27 @@ fn sysrq(args: &ObsArgs) -> i32 {
 /// "nothing running".
 #[cfg(target_os = "linux")]
 fn tied_processes(root: &Path, verb: &str) -> Result<Vec<u32>, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let marker = fs::metadata(root.join(ENGINE_MARKER)).map_err(|error| {
+        format!(
+            "refusing to {verb} {}: cannot stat the engine marker to verify \
+             build processes tied to the marked root: {error}",
+            root.display()
+        )
+    })?;
+    let marker_modified = marker.modified().map_err(|error| {
+        format!(
+            "refusing to {verb} {}: cannot read the engine marker time to \
+             verify build processes tied to the marked root: {error}",
+            root.display()
+        )
+    })?;
+    let mut identities = std::collections::BTreeSet::from([0, DEFAULT_BUILD_UID, marker.uid()]);
+    if let Ok(root_metadata) = fs::metadata(root) {
+        identities.insert(root_metadata.uid());
+    }
+    let boot_time = boot_time();
     let excluded = self_and_ancestors();
     let entries = fs::read_dir("/proc").map_err(|error| {
         format!(
@@ -2305,6 +2333,7 @@ fn tied_processes(root: &Path, verb: &str) -> Result<Vec<u32>, String> {
         )
     })?;
     let mut tied = Vec::new();
+    let mut unverifiable = 0usize;
     for entry in entries.flatten() {
         let Some(pid) = entry
             .file_name()
@@ -2316,12 +2345,101 @@ fn tied_processes(root: &Path, verb: &str) -> Result<Vec<u32>, String> {
         if excluded.contains(&pid) || process_is_zombie(pid) {
             continue;
         }
-        if process_tied_to_root(pid, root) {
-            tied.push(pid);
+        match process_tie(pid, root) {
+            ProcessTie::Tied => tied.push(pid),
+            ProcessTie::Unreadable
+                if process_unverifiable(pid, &identities, marker_modified, boot_time) =>
+            {
+                unverifiable += 1;
+            }
+            ProcessTie::Unreadable | ProcessTie::Untied => {}
         }
+    }
+    if unverifiable > 0 {
+        return Err(format!(
+            "refusing to {verb} {}: cannot verify {unverifiable} process(es) \
+             running as a build identity since the root was marked \
+             (their /proc links are unreadable); run --{verb} as root or \
+             the build user",
+            root.display()
+        ));
     }
     tied.sort_unstable();
     Ok(tied)
+}
+
+/// Boot time from `/proc/stat`, for turning a process
+/// starttime (clock ticks since boot) into a wall time.
+#[cfg(target_os = "linux")]
+fn boot_time() -> Option<std::time::SystemTime> {
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let seconds: u64 = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+}
+
+/// Whether an unreadable process could be a build process of
+/// this root: a build identity, started since the marker was
+/// written. Kernel threads have no working directory or
+/// executable and are never a build; older system processes
+/// and other users' processes are not this root's build.
+#[cfg(target_os = "linux")]
+fn process_unverifiable(
+    pid: u32,
+    identities: &std::collections::BTreeSet<u32>,
+    marker_modified: std::time::SystemTime,
+    boot_time: Option<std::time::SystemTime>,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(metadata) = fs::metadata(format!("/proc/{pid}")) else {
+        return false;
+    };
+    if !identities.contains(&metadata.uid()) {
+        return false;
+    }
+    // /proc/<pid>/stat fields after the comm: state is field 3,
+    // flags field 9, starttime field 22.
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return true;
+    };
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return true;
+    };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let flags: u64 = fields
+        .get(6)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    const PF_KTHREAD: u64 = 0x0020_0000;
+    if flags & PF_KTHREAD != 0 {
+        return false;
+    }
+    let (Some(boot_time), Some(start_ticks)) = (
+        boot_time,
+        fields.get(19).and_then(|value| value.parse::<u64>().ok()),
+    ) else {
+        return true;
+    };
+    let ticks = rustix::param::clock_ticks_per_second().max(1);
+    let started = boot_time
+        + std::time::Duration::from_secs(start_ticks / ticks)
+        + std::time::Duration::from_nanos((start_ticks % ticks) * 1_000_000_000 / ticks);
+    unverifiable_identity(metadata.uid(), started, marker_modified, identities)
+}
+
+#[cfg(target_os = "linux")]
+fn unverifiable_identity(
+    uid: u32,
+    started: std::time::SystemTime,
+    marker_modified: std::time::SystemTime,
+    identities: &std::collections::BTreeSet<u32>,
+) -> bool {
+    identities.contains(&uid) && started + std::time::Duration::from_secs(2) >= marker_modified
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2336,11 +2454,40 @@ fn tied_processes(root: &Path, verb: &str) -> Result<Vec<u32>, String> {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessTie {
+    Tied,
+    Untied,
+    /// A link exists but cannot be read (another identity's
+    /// process): neither proven tied nor proven untied.
+    Unreadable,
+}
+
+#[cfg(target_os = "linux")]
+fn process_tie(pid: u32, root: &Path) -> ProcessTie {
+    let mut unreadable = false;
+    for link in ["cwd", "root", "exe"] {
+        match fs::read_link(format!("/proc/{pid}/{link}")) {
+            Ok(target) if target == root || target.starts_with(root) => {
+                return ProcessTie::Tied;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                unreadable = true;
+            }
+            Err(_) => {}
+        }
+    }
+    if unreadable {
+        ProcessTie::Unreadable
+    } else {
+        ProcessTie::Untied
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn process_tied_to_root(pid: u32, root: &Path) -> bool {
-    ["cwd", "root", "exe"].iter().any(|link| {
-        fs::read_link(format!("/proc/{pid}/{link}"))
-            .is_ok_and(|target| target == root || target.starts_with(root))
-    })
+    process_tie(pid, root) == ProcessTie::Tied
 }
 
 #[cfg(target_os = "linux")]
@@ -5214,6 +5361,19 @@ mod tests {
         assert!(!root.join(ENGINE_MARKER).exists());
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(log.contains("baselibs"), "{log}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unverifiable_identity_needs_build_uid_and_fresh_start() {
+        let identities = std::collections::BTreeSet::from([0, 399]);
+        let marker = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        let after = marker + std::time::Duration::from_secs(60);
+        let before = marker - std::time::Duration::from_secs(60);
+        assert!(unverifiable_identity(0, after, marker, &identities));
+        assert!(unverifiable_identity(399, after, marker, &identities));
+        assert!(!unverifiable_identity(1000, after, marker, &identities));
+        assert!(!unverifiable_identity(0, before, marker, &identities));
     }
 
     #[test]

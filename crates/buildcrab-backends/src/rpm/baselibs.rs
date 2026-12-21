@@ -1069,4 +1069,39 @@ mod tests {
                 .unwrap_err();
         assert!(error.to_string().contains("baselibs.conf"), "{error}");
     }
+
+    #[test]
+    fn include_and_generated_package_blindness_refuses() {
+        // A baselibs.conf naming a package an include or a
+        // spliced header declares cannot be verified as a
+        // no-op: the include flag and the generated-package
+        // refusal come from the shared whole-file scan.
+        let conf = Some("targettype 32bit extension 32\npackage demo-sub\n");
+        let spec = "Name: demo\nVersion: 1\nRelease: 1\n\n%description\ndemo\n\
+                    %include other.specpart\n";
+        let (dir, summary) = fixture(spec, conf);
+        assert!(
+            validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586")
+                .is_err()
+        );
+        assert!(validate_baselibs_internal_recipe(dir.path(), Path::new("demo.spec"), "i586").is_err());
+        let spec = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\
+                    \n%description\ndemo\n%pack%{nil}age sub\nSummary: sub\n";
+        let (dir, _summary) = (
+            {
+                let dir = std::env::temp_dir().join(format!(
+                    "buildcrab-baselibs-spliced-{}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("demo.spec"), spec).unwrap();
+                std::fs::write(dir.join("baselibs.conf"), conf.unwrap()).unwrap();
+                Fixture(dir)
+            },
+            (),
+        );
+        assert!(validate_baselibs_internal_recipe(dir.path(), Path::new("demo.spec"), "i586").is_err());
+    }
+
 }

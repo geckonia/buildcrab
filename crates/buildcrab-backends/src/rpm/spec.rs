@@ -95,6 +95,8 @@ pub struct SpecSummary {
     /// A `%generate_buildrequires` section is present: the full
     /// build-requires set is only known after running it.
     pub dynamic_build_requires: bool,
+    /// An `%include` is present anywhere in the spec.
+    pub include_present: bool,
     /// Non-fatal parser diagnostics, code and position only.
     /// Parser message text is never carried: it can echo recipe
     /// text verbatim.
@@ -295,6 +297,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         excluded_patches: partial.excluded_patches,
         packages,
         dynamic_build_requires: partial.dynamic_build_requires,
+        include_present: false,
         warnings,
     })
 }
@@ -2014,4 +2017,67 @@ echo gcc
         );
         assert!(parse_spec("Name: de/mo\nVersion: 1\nRelease: 1\n").is_err());
     }
+
+    #[test]
+    fn generated_package_forms_refuse() {
+        // Direct generation, spliced names, and macro bodies in
+        // every spelling introduce a package the summary cannot
+        // represent; predicting main-only is wrong, so parsing
+        // refuses naming the construct.
+        let head = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n";
+        let tail = "\n%description\ndemo\n";
+        for spec in [
+            format!("{head}{tail}%{{expand:%%package sub}}\nSummary: sub\n"),
+            format!("{head}{tail}%pack%{{nil}}age sub\nSummary: sub\n"),
+            format!("{head}{tail}%{{quote:%package sub}}\nSummary: sub\n"),
+            format!("{head}{tail}%{{lower:%PACKAGE sub}}\nSummary: sub\n"),
+            format!("{head}{tail}%[\"%package sub\"]\nSummary: sub\n"),
+            format!("{head}{tail}%(echo %%package sub)\nSummary: sub\n"),
+            format!("{head}{tail}%{{?foo:%pack%{{nil}}age sub}}\nSummary: sub\n"),
+            format!("{head}{tail}%{{shrink:%pack%{{nil}}age sub}}\nSummary: sub\n"),
+            format!("{head}%define subpkg %pack%{{nil}}age sub\n{tail}%subpkg\nSummary: sub\n"),
+            format!("{head}%define subpkg clean\\\n%package sub\n{tail}%subpkg\nSummary: sub\n"),
+            format!("{head}{tail}demo %{{define:subpkg %package sub}}\n%subpkg\nSummary: sub\n"),
+            format!("{head}%define subpkg %package sub\n{tail}%{{expand:%%subpkg}}\nSummary: sub\n"),
+            format!("{head}# %{{define:subpkg %package sub}}\n{tail}%subpkg\nSummary: sub\n"),
+            format!("{head}# %{{lua:rpm.define(\"subpkg %package sub\")}}\n{tail}%subpkg\nSummary: sub\n"),
+            format!("{head}{tail}\n%build\n%{{expand:%%package sub}}\nSummary: sub\n"),
+            format!("{head}{tail}\n%files\n%pack%{{nil}}age sub\nSummary: sub\n"),
+        ] {
+            let error = parse_spec(&spec).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{spec:?}: {error}"
+            );
+        }
+        // Inert or represented forms still parse: case-variant
+        // builtins and %dnl definitions are literal in stock, a
+        // midline transforming builtin in a tag value cannot
+        // form a header, and an include is represented as an
+        // input plus the include flag consumers refuse on.
+        for spec in [
+            format!("{head}{tail}%{{EXPAND:%%package sub}}\n"),
+            format!("{head}%dnl %{{define:subpkg %package sub}}\n{tail}%subpkg\n"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: %{lower:HELLO}\nLicense: MIT\n\
+             \n%description\ndemo\n"
+                .to_owned(),
+        ] {
+            parse_spec(&spec).unwrap();
+        }
+        for spec in [
+            format!("{head}%include other.specpart\n{tail}"),
+            format!("{head}{tail}%include other.specpart\n"),
+            format!("{head}{tail}\n%files\n%include other.specpart\n"),
+            format!("{head}%if 1\n%include other.specpart\n%endif\n{tail}"),
+            format!("{head}{tail}  %include other.specpart\n"),
+            format!("{head}%define inc %include other.specpart\n{tail}%inc\n"),
+            format!("{head}# %{{define:inc %include other.specpart}}\n{tail}%inc\n"),
+        ] {
+            let summary = parse_spec(&spec).unwrap();
+            assert!(summary.include_present, "{spec:?}");
+        }
+        let summary = parse_spec(&format!("{head}{tail}")).unwrap();
+        assert!(!summary.include_present);
+    }
+
 }

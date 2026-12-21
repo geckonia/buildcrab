@@ -571,4 +571,28 @@ mod tests {
             assert!(parse_rpm_file_name(name).is_err(), "{name}");
         }
     }
+
+    #[test]
+    fn include_anywhere_refuses_prediction() {
+        // The include flag comes from the whole-file scan, so
+        // an include after %description or %files, generated
+        // by a macro, or defined in a comment refuses like a
+        // preamble include.
+        for spec in [
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%description\ndemo\n\
+             %include other.specpart\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%description\ndemo\n%files\n\
+             %include other.specpart\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n%define inc %include other.specpart\n\
+             \n%description\ndemo\n%inc\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n# %{define:inc %include other.specpart}\n\
+             \n%description\ndemo\n%inc\n",
+        ] {
+            let summary = parse_spec(spec).unwrap();
+            let error =
+                expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap_err();
+            assert!(matches!(error, BackendError::Unsupported(_)), "{spec:?}: {error}");
+        }
+    }
+
 }

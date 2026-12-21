@@ -918,4 +918,50 @@ mod tests {
             assert!(error.to_string().contains(needle), "{error}");
         }
     }
+
+    #[test]
+    fn spliced_transforming_and_comment_defined_changelog_refuses() {
+        // Spliced section names outside a macro body, text-
+        // transforming builtins, and definitions whose side
+        // effect persists out of a comment line all introduce a
+        // real %changelog beside the stamped one.
+        for spec in [
+            "Name: demo\n%description\nDemo\n%change%{nil}log\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%description\nDemo\n%change%{?undefined}log\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%description\nDemo\n%change%{dnl:xx}log\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%description\nDemo\n%{?foo:%change%{nil}log}\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%define id(x) %1\n%description\nDemo\n%id %change%{nil}log\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%description\nDemo\n%{shrink:%change%{nil}log}\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%description\nDemo\n%{url2path:%change%{nil}log}\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%define oldlog %{shrink:%change%{nil}log}\n%description\nDemo\n\
+             %oldlog\n* Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n# %{define:oldlog %changelog}\n%description\nDemo\n%oldlog\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n# %define oldlog %changelog\n%description\nDemo\n%oldlog\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n# %{lua:rpm.define(\"oldlog %changelog\")}\n%description\nDemo\n\
+             %oldlog\n* Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n# %{expand:%{define:oldlog %%changelog}}\n%description\nDemo\n\
+             %oldlog\n* Mon Jan 01 2024 o@e.c\n- old\n",
+        ] {
+            assert!(stamp_changelog(spec, CHANGELOG).is_err(), "{spec:?}");
+        }
+        // Inert in stock: %dnl definitions, comment invocations,
+        // and case-variant builtins introduce no section.
+        for spec in [
+            "Name: demo\n%dnl %{define:oldlog %changelog}\n%description\nDemo\n%oldlog\n",
+            "Name: demo\n%description\nDemo\n%{EXPAND:%%changelog}\n",
+            "Name: demo\n%description\nDemo\ntext %change%{nil}log mentioned\n",
+        ] {
+            stamp_changelog(spec, CHANGELOG).unwrap();
+        }
+    }
+
 }

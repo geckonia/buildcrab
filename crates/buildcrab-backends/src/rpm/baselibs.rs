@@ -1071,10 +1071,10 @@ mod tests {
         // spliced header declares cannot be verified as a
         // no-op: the include flag and the generated-package
         // refusal come from the shared whole-file scan.
-        let conf = Some("targettype 32bit extension 32\npackage demo-sub\n");
+        let conf = "targettype 32bit extension 32\npackage demo-sub\n";
         let spec = "Name: demo\nVersion: 1\nRelease: 1\n\n%description\ndemo\n\
                     %include other.specpart\n";
-        let (dir, summary) = fixture(spec, conf);
+        let (dir, summary) = fixture(spec, Some(conf));
         assert!(
             validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586")
                 .is_err()
@@ -1091,7 +1091,7 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&dir);
                 std::fs::create_dir_all(&dir).unwrap();
                 std::fs::write(dir.join("demo.spec"), spec).unwrap();
-                std::fs::write(dir.join("baselibs.conf"), conf.unwrap()).unwrap();
+                std::fs::write(dir.join("baselibs.conf"), conf).unwrap();
                 Fixture(dir)
             },
             (),

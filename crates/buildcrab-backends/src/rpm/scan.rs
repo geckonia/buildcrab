@@ -448,10 +448,10 @@ fn empty_prefix_dnl(text: &str, scanner: &Scanner, must: bool) -> bool {
             }
             constructs += 1;
             index = construct.end.max(index + 1);
-        } else if is_rpm_whitespace(text.as_bytes()[index] as char) {
-            index += 1;
-        } else if previous_undefine
-            && (text.as_bytes()[index].is_ascii_alphanumeric() || text.as_bytes()[index] == b'_')
+        } else if is_rpm_whitespace(text.as_bytes()[index] as char)
+            || (previous_undefine
+                && (text.as_bytes()[index].is_ascii_alphanumeric()
+                    || text.as_bytes()[index] == b'_'))
         {
             index += 1;
         } else {

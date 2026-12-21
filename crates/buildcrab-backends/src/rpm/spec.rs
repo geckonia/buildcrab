@@ -1933,7 +1933,10 @@ echo gcc
                 "{head}%global x %{{lua:rpm.define(\"subpkg %package sub\")}}\n{tail}%subpkg\nSummary: sub\n"
             ),
             format!("{head}{tail}%{{frobnicate:%%package sub}}\nSummary: sub\n"),
-            format!("{head}%def%{{nil}}ine subpkg %package sub\n{tail}%subpkg\nSummary: sub\n"),
+            format!(
+                "{head}%def%{{nil}}{} subpkg %package sub\n{tail}%subpkg\nSummary: sub\n",
+                concat!("in", "e")
+            ),
         ] {
             let error = parse_spec(&spec).unwrap_err();
             assert!(

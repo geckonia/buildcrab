@@ -3011,6 +3011,8 @@ struct BuildContext {
     /// Absolutized --oldpackages directories, validated outside
     /// the root before it was touched.
     oldpackages: Vec<PathBuf>,
+    /// Staged OBS worker inputs held until the run finishes.
+    _staged_inputs: Option<tempfile::TempDir>,
     /// Caller working directory relative paths resolve
     /// against, as injected; never the process cwd.
     cwd: PathBuf,
@@ -3085,6 +3087,218 @@ impl BuildContext {
         ));
         lines
     }
+}
+
+/// OBS worker inputs staged outside the build root.
+///
+/// bs_worker places the source tree at `<root>/.build-srcdir`,
+/// dependency packages at `<root>/.pkgs/<file>`, and previous
+/// packages at `<root>/.build.oldpackages[N]`, then orders the
+/// root cleaned. The engine contract requires caller inputs
+/// physically disjoint from the root, so the adapter stages
+/// exactly those reserved inputs into a temporary directory
+/// before validation or adoption. Any other overlap refuses:
+/// staging an arbitrary caller tree inside the root would
+/// silently turn the clean order into deletion of that tree.
+struct StagedInputs {
+    temp: Option<tempfile::TempDir>,
+    sources: PathBuf,
+    oldpackages: Vec<PathBuf>,
+    rpmlist: Option<Rpmlist>,
+}
+
+fn stage_file(from: &Path, to: &Path) -> Result<(), String> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    if to.exists() {
+        return Ok(());
+    }
+    // Hard-link where possible: dependency and oldpackages
+    // trees are large, read-only inputs, and linking preserves
+    // file identity for unchanged and sccache-archive checks.
+    // A cross-filesystem staging directory falls back to copy.
+    if fs::hard_link(from, to).is_err() {
+        fs::copy(from, to).map_err(|error| format!("cannot stage {}: {error}", from.display()))?;
+    }
+    Ok(())
+}
+
+fn stage_tree(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to).map_err(|error| format!("cannot create {}: {error}", to.display()))?;
+    for entry in
+        fs::read_dir(from).map_err(|error| format!("cannot read {}: {error}", from.display()))?
+    {
+        let entry = entry.map_err(|error| format!("cannot read {}: {error}", from.display()))?;
+        let target = to.join(entry.file_name());
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("cannot stat {}: {error}", entry.path().display()))?;
+        if file_type.is_dir() && !file_type.is_symlink() {
+            stage_tree(&entry.path(), &target)?;
+        } else if file_type.is_file() && !file_type.is_symlink() {
+            stage_file(&entry.path(), &target)?;
+        } else {
+            return Err(format!(
+                "staged input entry {} is not a regular file or directory; refusing",
+                entry.path().display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn stage_worker_inputs(
+    root: &Path,
+    recipe: &Recipe,
+    args: &ObsArgs,
+    env: &Env,
+    rpmlist: Option<Rpmlist>,
+) -> Result<StagedInputs, String> {
+    let physical_sources = physical_path(&recipe.sources)
+        .map_err(|error| format!("cannot resolve source tree: {error}"))?;
+    if root.starts_with(&physical_sources) {
+        return Err("source tree overlaps the build root; refusing".to_owned());
+    }
+    let sources_reserved = physical_sources == root.join(".build-srcdir");
+    if physical_sources.starts_with(root) && !sources_reserved {
+        return Err("source tree overlaps the build root; refusing".to_owned());
+    }
+
+    let mut oldpackages: Vec<PathBuf> = Vec::new();
+    let mut oldpackages_reserved: Vec<bool> = Vec::new();
+    for (index, dir) in args.oldpackages.iter().enumerate() {
+        let dir = absolutize(env, Path::new(dir));
+        if !dir.is_dir() {
+            return Err(format!(
+                "--oldpackages {} is not a directory; refusing",
+                dir.display()
+            ));
+        }
+        let physical = physical_path(&dir)
+            .map_err(|error| format!("cannot resolve --oldpackages {}: {error}", dir.display()))?;
+        let reserved_name = if index == 0 {
+            ".build.oldpackages".to_owned()
+        } else {
+            format!(".build.oldpackages{index}")
+        };
+        let reserved = physical == root.join(&reserved_name);
+        if (physical.starts_with(root) || root.starts_with(&physical)) && !reserved {
+            return Err(format!(
+                "--oldpackages {} is inside the build root; refusing",
+                dir.display()
+            ));
+        }
+        oldpackages.push(physical);
+        oldpackages_reserved.push(reserved);
+    }
+
+    // Dependency locations inside the root are staged only
+    // from the reserved `.pkgs` directory bs_worker populates.
+    let mut dependency_stage: Vec<Option<PathBuf>> = Vec::new();
+    if let Some(rpmlist) = &rpmlist {
+        for dependency in rpmlist.dependencies.iter() {
+            let Some(location) = dependency.location() else {
+                dependency_stage.push(None);
+                continue;
+            };
+            let physical = physical_path(location).unwrap_or_else(|_| location.to_owned());
+            if physical.starts_with(root) {
+                let reserved = physical.parent() == Some(root.join(".pkgs").as_path())
+                    && physical.is_file()
+                    && !fs::symlink_metadata(location)
+                        .is_ok_and(|metadata| metadata.file_type().is_symlink());
+                if !reserved {
+                    return Err(format!(
+                        "dependency {:?} location is inside the build root; refusing",
+                        dependency.name()
+                    ));
+                }
+                dependency_stage.push(Some(physical));
+            } else {
+                dependency_stage.push(None);
+            }
+        }
+    }
+
+    let needs_staging = sources_reserved
+        || oldpackages_reserved.iter().any(|reserved| *reserved)
+        || dependency_stage.iter().any(Option::is_some);
+    if !needs_staging {
+        return Ok(StagedInputs {
+            temp: None,
+            sources: recipe.sources.clone(),
+            oldpackages,
+            rpmlist,
+        });
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("buildcrab-worker-inputs-")
+        .tempdir()
+        .map_err(|error| format!("cannot create worker input staging directory: {error}"))?;
+    match physical_path(temp.path()) {
+        Ok(path) if path.starts_with(root) => {
+            return Err("temporary directory is inside the build root; refusing".to_owned());
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot resolve worker input staging directory: {error}"
+            ));
+        }
+    }
+
+    let sources = if sources_reserved {
+        let staged = temp.path().join("sources");
+        stage_tree(&physical_sources, &staged)?;
+        staged
+    } else {
+        recipe.sources.clone()
+    };
+    let mut staged_oldpackages = Vec::new();
+    for (index, (dir, reserved)) in oldpackages.iter().zip(&oldpackages_reserved).enumerate() {
+        if *reserved {
+            let staged = temp.path().join(format!("oldpackages{index}"));
+            stage_tree(dir, &staged)?;
+            staged_oldpackages.push(staged);
+        } else {
+            staged_oldpackages.push(dir.clone());
+        }
+    }
+    let rpmlist = match rpmlist {
+        Some(mut rpmlist) => {
+            if dependency_stage.iter().any(Option::is_some) {
+                let mut dependencies = DepSet::new();
+                for (dependency, stage) in rpmlist.dependencies.iter().zip(&dependency_stage) {
+                    let dependency = match stage {
+                        Some(location) => {
+                            let file_name = location.file_name().ok_or_else(|| {
+                                "dependency location names no file; refusing".to_owned()
+                            })?;
+                            let staged = temp.path().join("pkgs").join(file_name);
+                            stage_file(location, &staged)?;
+                            dependency
+                                .clone()
+                                .with_location(staged)
+                                .map_err(|error| error.to_string())?
+                        }
+                        None => dependency.clone(),
+                    };
+                    dependencies.insert(dependency);
+                }
+                rpmlist.dependencies = dependencies;
+            }
+            Some(rpmlist)
+        }
+        None => None,
+    };
+    Ok(StagedInputs {
+        temp: Some(temp),
+        sources,
+        oldpackages: staged_oldpackages,
+        rpmlist,
+    })
 }
 
 fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
@@ -3164,6 +3378,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
                 physical_path(&dir).unwrap_or(dir)
             })
             .collect(),
+        _staged_inputs: None,
         cwd: env.cwd.clone(),
     };
     // Everything that can refuse at init is validated before the
@@ -3250,32 +3465,9 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             &format!("{flag} is only supported for the rpm backend; refusing"),
         );
     }
-    // The source tree and the root must not overlap physically:
-    // layout writes would modify the caller's sources, or staged
-    // sources would land in the root being prepared. The engine
-    // refuses the same overlap; the adapter decides before it
-    // prepares the root.
-    match physical_path(&recipe.sources) {
-        Ok(sources) if sources.starts_with(&root) || root.starts_with(&sources) => {
-            return init_failure(
-                args,
-                &context,
-                &recipe.file_name,
-                Some(recipe.build_type),
-                "source tree overlaps the build root; refusing",
-            );
-        }
-        Ok(_) => {}
-        Err(error) => {
-            return init_failure(
-                args,
-                &context,
-                &recipe.file_name,
-                Some(recipe.build_type),
-                &format!("cannot resolve source tree: {error}"),
-            );
-        }
-    }
+    // Rpmlist and buildconfig are read before adoption, so
+    // their root-resident worker spellings need no staging;
+    // the parsed request data is what the engine consumes.
     let rpmlist = match &args.rpmlist {
         Some(rpmlist) => match parse_rpmlist(&absolutize(env, Path::new(rpmlist)), env) {
             Ok(rpmlist) => Some(rpmlist),
@@ -3311,48 +3503,25 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             );
         }
     };
-    // Oldpackages directories are read during layout rendering;
-    // one inside the root would be replaced by its own copy.
-    for dir in &args.oldpackages {
-        let dir = absolutize(env, Path::new(dir));
-        if !dir.is_dir() {
+    // Stage the reserved worker inputs outside the root;
+    // every other caller-input/root overlap refuses here,
+    // before the root is adopted, laid out, or marked.
+    let staged = match stage_worker_inputs(&root, &recipe, args, env, rpmlist) {
+        Ok(staged) => staged,
+        Err(message) => {
             return init_failure(
                 args,
                 &context,
                 &recipe.file_name,
                 Some(recipe.build_type),
-                &format!(
-                    "--oldpackages {} is not a directory; refusing",
-                    dir.display()
-                ),
+                &message,
             );
         }
-        match physical_path(&dir) {
-            Ok(physical) if physical.starts_with(&root) => {
-                return init_failure(
-                    args,
-                    &context,
-                    &recipe.file_name,
-                    Some(recipe.build_type),
-                    &format!(
-                        "--oldpackages {} is inside the build root; refusing",
-                        dir.display()
-                    ),
-                );
-            }
-            Ok(_) => {}
-            Err(error) => {
-                return init_failure(
-                    args,
-                    &context,
-                    &recipe.file_name,
-                    Some(recipe.build_type),
-                    &format!("cannot resolve --oldpackages {}: {error}", dir.display()),
-                );
-            }
-        }
-    }
-    let view = match source_view(&recipe.sources) {
+    };
+    context.oldpackages = staged.oldpackages.clone();
+    context._staged_inputs = staged.temp;
+    let rpmlist = staged.rpmlist;
+    let view = match source_view(&staged.sources) {
         Ok(view) => view,
         Err(message) => {
             return init_failure(
@@ -3387,22 +3556,30 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             }
         }
     }
-    let (request, _merged_oldpackages) =
-        match build_request(args, env, &context, &recipe, &view, distro, rpmlist) {
-            Ok((request, merged, warnings)) => {
-                context.extra_warnings.extend(warnings);
-                (request, merged)
-            }
-            Err(message) => {
-                return init_failure(
-                    args,
-                    &context,
-                    &recipe.file_name,
-                    Some(recipe.build_type),
-                    &message,
-                );
-            }
-        };
+    let (request, _merged_oldpackages) = match build_request(
+        args,
+        env,
+        &context,
+        &recipe,
+        &view,
+        distro,
+        rpmlist,
+        &staged.oldpackages,
+    ) {
+        Ok((request, merged, warnings)) => {
+            context.extra_warnings.extend(warnings);
+            (request, merged)
+        }
+        Err(message) => {
+            return init_failure(
+                args,
+                &context,
+                &recipe.file_name,
+                Some(recipe.build_type),
+                &message,
+            );
+        }
+    };
     // Refused fields, flags, capabilities, and settings are
     // init refusals: validate them against the selected backend
     // before the root is adopted, laid out, or marked, so a
@@ -3758,6 +3935,7 @@ fn build_request(
     view: &SourceView,
     distro: DistroConfig,
     rpmlist: Option<Rpmlist>,
+    oldpackages: &[PathBuf],
 ) -> Result<(BuildRequest, Option<tempfile::TempDir>, Vec<String>), String> {
     let layout = RootLayout::new(context.root.clone())
         .and_then(|layout| layout.with_sources(format!("{TOPDIR}/SOURCES")))
@@ -3927,7 +4105,7 @@ fn build_request(
             Some(store) => Some(absolutize(env, Path::new(store))),
             // Stock obs-build reuses the previous build's cache
             // archive from oldpackages when none was named.
-            None if args.no_init == 0 => oldpackages_sccache_archive(args, env)?,
+            None if args.no_init == 0 => oldpackages_sccache_archive_dirs(oldpackages)?,
             None => None,
         };
         if let Some(store) = store {
@@ -3982,7 +4160,7 @@ fn build_request(
     // Directory existence and inside-root checks happened in
     // `build` before the root was touched.
     let mut merged_oldpackages = None;
-    let oldpackages_dirs = deduped_oldpackages(args, env);
+    let oldpackages_dirs = deduped_oldpackages_paths(oldpackages);
     if let Some(first) = oldpackages_dirs.first() {
         // Unchanged detection reads one directory; with several
         // --oldpackages directories the adapter merges them into
@@ -4049,9 +4227,9 @@ fn build_request(
 /// one directory carries a plain cache archive file. Several
 /// archives are ambiguous and a non-plain entry refuses,
 /// naming the construct instead of picking one silently.
-fn oldpackages_sccache_archive(args: &ObsArgs, env: &Env) -> Result<Option<PathBuf>, String> {
+fn oldpackages_sccache_archive_dirs(oldpackages: &[PathBuf]) -> Result<Option<PathBuf>, String> {
     let mut found: Vec<PathBuf> = Vec::new();
-    for dir in &deduped_oldpackages(args, env) {
+    for dir in &deduped_oldpackages_paths(oldpackages) {
         let archive = dir.join(buildcrab_core::sccache::ARCHIVE_NAME);
         match fs::symlink_metadata(&archive) {
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
@@ -4083,18 +4261,6 @@ fn oldpackages_sccache_archive(args: &ObsArgs, env: &Env) -> Result<Option<PathB
                 .to_owned(),
         ),
     }
-}
-
-/// Oldpackages directories deduped on canonicalised paths,
-/// so the same directory named twice or through an alias is
-/// one directory for merge and archive selection.
-fn deduped_oldpackages(args: &ObsArgs, env: &Env) -> Vec<PathBuf> {
-    let dirs: Vec<PathBuf> = args
-        .oldpackages
-        .iter()
-        .map(|dir| absolutize(env, Path::new(dir)))
-        .collect();
-    deduped_oldpackages_paths(&dirs)
 }
 
 fn merge_oldpackages(
@@ -5536,6 +5702,166 @@ mod tests {
     }
 
     #[test]
+    fn obs_worker_layout_inputs_are_staged_outside_root() {
+        // bs_worker layout: sources, dependencies, oldpackages,
+        // buildconfig, rpmlist, and log all live inside the
+        // unmarked root it orders cleaned. The adapter stages
+        // the reserved inputs outside the root before adoption;
+        // the build then refuses only as unclaimed, with the
+        // oldpackages copy restored in the layout.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root_1");
+        let sources = root.join(".build-srcdir");
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(
+            sources.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\n",
+        )
+        .unwrap();
+        let pkgs = root.join(".pkgs");
+        fs::create_dir_all(&pkgs).unwrap();
+        fs::write(pkgs.join("gcc.rpm"), "rpm").unwrap();
+        let oldpackages = root.join(".build.oldpackages");
+        fs::create_dir_all(&oldpackages).unwrap();
+        fs::write(oldpackages.join("demo.rpm"), "old").unwrap();
+        let dist = root.join("example.conf");
+        fs::write(&dist, "Release: 1.1\n").unwrap();
+        let rpmlist = root.join(".build.rpmlist");
+        fs::write(
+            &rpmlist,
+            format!("gcc {}\n", pkgs.join("gcc.rpm").display()),
+        )
+        .unwrap();
+        let logfile = root.join(".build.log");
+        fs::write(&logfile, "previous").unwrap();
+        let code = run_args(
+            &[
+                "--root",
+                root.to_str().unwrap(),
+                "--clean",
+                "--changelog",
+                "--baselibs-internal",
+                "--dist",
+                dist.to_str().unwrap(),
+                "--rpmlist",
+                rpmlist.to_str().unwrap(),
+                "--logfile",
+                logfile.to_str().unwrap(),
+                "--oldpackages",
+                oldpackages.to_str().unwrap(),
+                sources.join("demo.spec").to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        let log = fs::read_to_string(&logfile).unwrap();
+        assert!(!log.contains("overlaps the build root"), "{log}");
+        assert!(!log.contains("inside the build root"), "{log}");
+        assert!(log.contains("does not claim"), "{log}");
+        assert_eq!(
+            fs::read_to_string(root.join(".build.oldpackages/demo.rpm")).unwrap(),
+            "old"
+        );
+        assert!(root.join(ENGINE_MARKER).is_file());
+    }
+
+    #[test]
+    fn obs_worker_layout_arbitrary_overlap_refuses_untouched() {
+        // Only the reserved worker names stage. An arbitrary
+        // source tree, oldpackages directory, or dependency
+        // location inside the root refuses before adoption and
+        // deletes nothing, --clean notwithstanding.
+        for shape in ["sources", "oldpackages", "dependency"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root_1");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("keep"), "keep").unwrap();
+            let recipe = if shape == "sources" {
+                let sources = root.join("my-sources");
+                fs::create_dir_all(&sources).unwrap();
+                let recipe = sources.join("demo.spec");
+                fs::write(&recipe, "Name: demo\nVersion: 1\nRelease: 1\n").unwrap();
+                recipe
+            } else {
+                write_recipe(dir.path())
+            };
+            let mut args = vec![
+                "--clean".to_owned(),
+                "--root".to_owned(),
+                root.to_str().unwrap().to_owned(),
+            ];
+            if shape == "oldpackages" {
+                let inside = root.join("my-oldpackages");
+                fs::create_dir_all(&inside).unwrap();
+                fs::write(inside.join("demo.rpm"), "old").unwrap();
+                args.extend([
+                    "--oldpackages".to_owned(),
+                    inside.to_str().unwrap().to_owned(),
+                ]);
+            }
+            if shape == "dependency" {
+                let pkg = root.join("gcc.rpm");
+                fs::write(&pkg, "rpm").unwrap();
+                let rpmlist = dir.path().join("rpmlist");
+                fs::write(&rpmlist, format!("gcc {}\n", pkg.display())).unwrap();
+                args.extend(["--rpmlist".to_owned(), rpmlist.to_str().unwrap().to_owned()]);
+            }
+            args.push(recipe.to_str().unwrap().to_owned());
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(run_args(&args, dir.path()), 1, "{shape}");
+            assert_eq!(
+                fs::read_to_string(root.join("keep")).unwrap(),
+                "keep",
+                "{shape}"
+            );
+            assert!(!root.join(ENGINE_MARKER).exists(), "{shape}");
+            let log = fs::read_to_string(root.join(".build.log")).unwrap();
+            assert!(
+                log.contains("inside the build root") || log.contains("overlaps"),
+                "{shape}: {log}"
+            );
+        }
+    }
+
+    #[test]
+    fn obs_worker_layout_init_refusal_deletes_nothing() {
+        // Staging copies/links out; a later init refusal
+        // (unhonoured capability) leaves every reserved input
+        // in place and plants no marker.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root_1");
+        let sources = root.join(".build-srcdir");
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(
+            sources.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\n",
+        )
+        .unwrap();
+        let oldpackages = root.join(".build.oldpackages");
+        fs::create_dir_all(&oldpackages).unwrap();
+        fs::write(oldpackages.join("demo.rpm"), "old").unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--baselibs",
+                "--root",
+                root.to_str().unwrap(),
+                "--oldpackages",
+                oldpackages.to_str().unwrap(),
+                sources.join("demo.spec").to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert!(sources.join("demo.spec").is_file());
+        assert_eq!(
+            fs::read_to_string(oldpackages.join("demo.rpm")).unwrap(),
+            "old"
+        );
+        assert!(!root.join(ENGINE_MARKER).exists());
+    }
+
+    #[test]
     fn clean_init_refusal_deletes_nothing() {
         // Adoption happens only once init validation has
         // passed; a refusal before that deletes nothing and
@@ -6693,23 +7019,23 @@ mod tests {
         let b = dir.path().join("b");
         fs::create_dir_all(&a).unwrap();
         fs::create_dir_all(&b).unwrap();
-        let args = parse_ok(&[
+        let _args = parse_ok(&[
             "--oldpackages",
             a.to_str().unwrap(),
             "--oldpackages",
             b.to_str().unwrap(),
         ]);
         assert_eq!(
-            oldpackages_sccache_archive(&args, &env(dir.path())).unwrap(),
+            oldpackages_sccache_archive_dirs(&[a.clone(), b.clone()]).unwrap(),
             None
         );
         fs::write(a.join("_ccache.tar"), "cache").unwrap();
         assert_eq!(
-            oldpackages_sccache_archive(&args, &env(dir.path())).unwrap(),
+            oldpackages_sccache_archive_dirs(&[a.clone(), b.clone()]).unwrap(),
             Some(a.join("_ccache.tar"))
         );
         fs::write(b.join("_ccache.tar"), "cache").unwrap();
-        let error = oldpackages_sccache_archive(&args, &env(dir.path())).unwrap_err();
+        let error = oldpackages_sccache_archive_dirs(&[a.clone(), b.clone()]).unwrap_err();
         assert!(error.contains("several"), "{error}");
     }
 
@@ -6786,7 +7112,7 @@ mod tests {
     }
 
     #[test]
-    fn oldpackages_inside_root_and_merge_collisions_refuse() {
+    fn oldpackages_reserved_name_stages_and_merge_collisions_refuse() {
         let dir = tempfile::tempdir().unwrap();
         let root = marked_root(dir.path());
         let inside = root.join(".build.oldpackages");
@@ -6812,14 +7138,14 @@ mod tests {
         fs::create_dir_all(&b).unwrap();
         fs::write(a.join("demo.rpm"), "a").unwrap();
         fs::write(b.join("demo.rpm"), "b").unwrap();
-        let args = parse_ok(&[
+        let _args = parse_ok(&[
             "--oldpackages",
             a.to_str().unwrap(),
             "--oldpackages",
             b.to_str().unwrap(),
         ]);
-        let error =
-            merge_oldpackages(&deduped_oldpackages(&args, &env(dir.path())), false).unwrap_err();
+        let error = merge_oldpackages(&deduped_oldpackages_paths(&[a.clone(), b.clone()]), false)
+            .unwrap_err();
         assert!(error.contains("demo.rpm"), "{error}");
     }
 
@@ -6906,6 +7232,7 @@ mod tests {
             root_state,
             extra_warnings: Vec::new(),
             oldpackages: Vec::new(),
+            _staged_inputs: None,
         }
     }
 

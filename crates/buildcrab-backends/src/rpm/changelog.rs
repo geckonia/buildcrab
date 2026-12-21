@@ -244,10 +244,13 @@ fn is_section_header(name: &str, rest: &str) -> bool {
 }
 
 /// `Some(rest)` when the line is a `%changelog` section line,
-/// with whatever follows the section name.
+/// with whatever follows the section name. rpm section names
+/// are case-insensitive, so `%Changelog` is the section too.
 fn changelog_section_args(trimmed: &str) -> Option<&str> {
-    let rest = trimmed.strip_prefix("%changelog")?;
-    if rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace()) {
+    let (name, rest) = directive_name(trimmed)?;
+    if name.eq_ignore_ascii_case("changelog")
+        && (rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace()))
+    {
         Some(rest)
     } else {
         None
@@ -261,12 +264,12 @@ fn changelog_section_args(trimmed: &str) -> Option<&str> {
 /// mentions (`%define x %changelog`, `%%changelog` content,
 /// body text) are not headers.
 fn is_unrecognised_changelog_header(trimmed: &str) -> bool {
-    if let Some(rest) = trimmed.strip_prefix("%changelog") {
-        return !rest.is_empty() && !rest.starts_with(char::is_whitespace);
+    // A recognised section line (any case) is replaced by the
+    // caller; only a glued form (`%changelog%{?foo}`,
+    // `%Changelog-foo`) is unreplaceable.
+    if changelog_section_args(trimmed).is_some() {
+        return false;
     }
-    // rpm section names are case-insensitive, so a case variant
-    // is a changelog section this stamp would keep beside the
-    // stamped one.
     if let Some((name, _)) = directive_name(trimmed)
         && name.eq_ignore_ascii_case("changelog")
     {
@@ -349,6 +352,25 @@ mod tests {
         let stamped = stamp_changelog(&twice, CHANGELOG).unwrap();
         assert!(!stamped.contains("old entry"), "{stamped}");
         assert!(!stamped.contains("- older"), "{stamped}");
+        // rpm section names are case-insensitive: a case-variant
+        // old %changelog section is replaced like the lowercase
+        // form, as the first section and as a second one.
+        for header in ["%Changelog", "%CHANGELOG", "%ChangeLog"] {
+            let spec = format!(
+                "Name: demo\nVersion: 1\n\n%description\ndemo\n\n{header}\n\
+                 * Mon Jan 01 2024 old@example.com\n- old entry\n"
+            );
+            let stamped = stamp_changelog(&spec, CHANGELOG).unwrap();
+            assert!(!stamped.contains("old entry"), "{header}: {stamped}");
+            assert!(
+                stamped.ends_with("\n%changelog\n* Mon Dec  1 2025 a@example.com\n- fix thing\n"),
+                "{header}: {stamped}"
+            );
+            let twice = format!("{SPEC}\n{header}\n* Tue Jan 02 2024 o@e.c\n- older\n");
+            let stamped = stamp_changelog(&twice, CHANGELOG).unwrap();
+            assert!(!stamped.contains("old entry"), "{header}: {stamped}");
+            assert!(!stamped.contains("- older"), "{header}: {stamped}");
+        }
     }
 
     #[test]
@@ -469,7 +491,13 @@ mod tests {
                 "inside %changelog",
             ),
             (
-                "Name: demo\n%description\nDemo\n%Changelog\n\
+                "Name: demo\n%description\nDemo\n%Changelog -n demo\n\
+                 * Mon Jan 01 2024 o@e.c\n- old entry\n",
+                CHANGELOG,
+                "%changelog with arguments",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%Changelog%{?foo}\n\
                  * Mon Jan 01 2024 o@e.c\n- old entry\n",
                 CHANGELOG,
                 "%changelog in a form",

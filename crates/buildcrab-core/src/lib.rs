@@ -13,6 +13,7 @@ pub mod install;
 pub mod metrics;
 pub(crate) mod paths;
 pub mod runner;
+pub mod sccache;
 
 pub use contract::Stage;
 pub use paths::{named_symlink_metadata, physical_path};

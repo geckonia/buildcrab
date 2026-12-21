@@ -63,7 +63,11 @@ impl RecipeBackend for ArchBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
-        &["checks"]
+        &[
+            "checks",
+            buildcrab_core::sccache::FIELD_STORE,
+            buildcrab_core::sccache::FIELD_CREATE_ARCHIVE,
+        ]
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
@@ -251,7 +255,7 @@ impl RecipeBackend for ArchBackend {
                 }
             }
         }
-        Ok(Declaration {
+        let mut declaration = Declaration {
             inputs,
             dependencies,
             outputs: packages
@@ -262,11 +266,13 @@ impl RecipeBackend for ArchBackend {
                     name_is_placeholder: false,
                 })
                 .collect(),
-        })
+        };
+        buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
+        Ok(declaration)
     }
 
     fn capabilities(&self) -> &'static [&'static str] {
-        &["arch"]
+        &["arch", buildcrab_core::sccache::CAPABILITY]
     }
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
@@ -289,7 +295,7 @@ impl RecipeBackend for ArchBackend {
                     .into(),
             ));
         }
-        validate_request_fields(request, &["checks"])?;
+        validate_request_fields(request, self.supported_request_fields())?;
         // pacman runs install scripts for every installed
         // package; there is no scriptlet pass to defer to, so
         // `runscripts` is refused rather than claimed.
@@ -366,6 +372,7 @@ impl RecipeBackend for ArchBackend {
             .with_staging(staging)
             .with_build_steps(vec![build_step])
             .with_artifact_specs(vec![spec]);
+        let plan = buildcrab_core::sccache::apply(plan, request)?;
         plan.validate()?;
         Ok(plan)
     }

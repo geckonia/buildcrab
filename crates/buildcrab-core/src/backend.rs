@@ -719,8 +719,14 @@ fn request_field_set(request: &BuildRequest) -> [(&'static str, bool); 15] {
         ("release", request.release().is_some()),
         ("changelog", request.changelog().is_some()),
         ("baselibs_internal", request.baselibs_internal()),
-        ("sccache_store", request.sccache_store().is_some()),
-        ("sccache_create_archive", request.sccache_create_archive()),
+        (
+            crate::sccache::FIELD_STORE,
+            request.sccache_store().is_some(),
+        ),
+        (
+            crate::sccache::FIELD_CREATE_ARCHIVE,
+            request.sccache_create_archive(),
+        ),
         ("preinstall_image", request.preinstall_image().is_some()),
         ("defines", !request.defines().is_empty()),
         ("with_features", !request.with_features().is_empty()),
@@ -739,8 +745,6 @@ const ENGINE_REFUSED_FIELDS: &[&str] = &[
     "memory_bytes",
     "disk_bytes",
     "preinstall_image",
-    "sccache_store",
-    "sccache_create_archive",
     "build_user",
 ];
 
@@ -896,6 +900,7 @@ pub fn validate_backend_init(
     if let Some(expected) = backend.recipe_name() {
         validate_recipe_name(request, expected)?;
     }
+    crate::sccache::validate(request)?;
     validate_request_fields(request, backend.supported_request_fields())?;
     validate_dependency_flags(request, backend.supported_dependency_flags())?;
     for capability in request.required_capabilities() {
@@ -921,6 +926,13 @@ pub fn validate_backend_init(
         return Err(BackendError::Unsupported(format!(
             "backend {:?} does not support execution mode {}",
             backend.id(),
+            mode.name()
+        )));
+    }
+    if crate::sccache::enabled(request) && mode != ExecutionMode::EngineRoot {
+        return Err(BackendError::Unsupported(format!(
+            "capability \"sccache\" cannot be honoured in execution mode {}: \
+             cache directory and archive staging are engine-root preparation",
             mode.name()
         )));
     }

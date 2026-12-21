@@ -400,6 +400,30 @@ mod tests {
     }
 
     #[test]
+    fn sccache_capability_declared_for_stock_recipe_types_only() {
+        use buildcrab_core::backend::RecipeBackend;
+        // Stock obs-build enables the compiler cache for arch,
+        // spec, and dsc recipes only.
+        assert!(RpmBackend::new().capabilities().contains(&"sccache"));
+        assert!(DebBackend::new().capabilities().contains(&"sccache"));
+        assert!(ArchBackend::new().capabilities().contains(&"sccache"));
+        assert!(!ApkBackend::new().capabilities().contains(&"sccache"));
+        assert!(
+            !FlatpakBackend::default()
+                .capabilities()
+                .contains(&"sccache")
+        );
+        for fields in [
+            RpmBackend::new().supported_request_fields(),
+            DebBackend::new().supported_request_fields(),
+            ArchBackend::new().supported_request_fields(),
+        ] {
+            assert!(fields.contains(&"sccache_store"), "{fields:?}");
+            assert!(fields.contains(&"sccache_create_archive"), "{fields:?}");
+        }
+    }
+
+    #[test]
     fn target_arch_must_be_concrete() {
         assert!(validate_request(&request("amd64", "trixie")).is_ok());
         assert!(validate_request(&request("any", "trixie")).is_err());

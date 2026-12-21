@@ -260,11 +260,13 @@ impl RpmBackend {
                 name_is_placeholder: false,
             });
         }
-        Ok(Declaration {
+        let mut declaration = Declaration {
             inputs,
             dependencies: dedup_dependencies(&summary.build_requires),
             outputs,
-        })
+        };
+        buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
+        Ok(declaration)
     }
 
     fn plan_inner(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
@@ -527,6 +529,7 @@ impl RpmBackend {
             .with_directories(directories)
             .with_build_steps(vec![build_step])
             .with_artifact_specs(specs);
+        let plan = buildcrab_core::sccache::apply(plan, request)?;
         plan.validate()?;
         Ok(plan)
     }
@@ -783,7 +786,12 @@ impl RecipeBackend for RpmBackend {
     }
 
     fn capabilities(&self) -> &'static [&'static str] {
-        &["rpm-spec", "changelog", "baselibs-internal"]
+        &[
+            "rpm-spec",
+            "changelog",
+            "baselibs-internal",
+            buildcrab_core::sccache::CAPABILITY,
+        ]
     }
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
@@ -799,6 +807,8 @@ impl RecipeBackend for RpmBackend {
             "release",
             "changelog",
             "baselibs_internal",
+            buildcrab_core::sccache::FIELD_STORE,
+            buildcrab_core::sccache::FIELD_CREATE_ARCHIVE,
         ]
     }
 

@@ -579,6 +579,15 @@ fn parse_invocation(
             positional.push(argument.to_owned());
             return (present, positional, unknown);
         }
+        if argument.trim() == "--" {
+            return (present, positional, unknown);
+        }
+        if let Some(rest) = argument.strip_prefix("--")
+            && starts_ascii_whitespace(rest)
+        {
+            positional.push(trim_ascii_start(rest).to_owned());
+            return (present, positional, unknown);
+        }
         let Some(cluster) = argument
             .strip_prefix('-')
             .filter(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic()))
@@ -728,6 +737,16 @@ struct Scanner {
     /// decides, a conditional one leaves both open.
     defined_certain: HashSet<String>,
     undefined_certain: HashSet<String>,
+    /// Names whose definedness is open: a conditional
+    /// define/undefine or an unknown-certainty branch
+    /// registration may or may not have happened.
+    maybe_names: HashSet<String>,
+    /// Names whose tracked bodies are conditional only.
+    conditional_names: HashSet<String>,
+    /// Remaining underlying levels of a config/builtin
+    /// name: `%undefine` pops one, and the name is
+    /// undefined only when the stack empties.
+    underlying_levels: HashMap<String, i32>,
     /// Literal `%package` headers a consuming `%dnl`
     /// guards, by position in literal header order.
     consumed_package_positions: Vec<usize>,
@@ -1307,6 +1326,9 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         work_exceeded: Cell::new(false),
         defined_certain: HashSet::new(),
         undefined_certain: HashSet::new(),
+        maybe_names: HashSet::new(),
+        conditional_names: HashSet::new(),
+        underlying_levels: HashMap::new(),
         consumed_package_positions: Vec::new(),
         literal_package_headers: 0,
     };
@@ -1574,15 +1596,30 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             && TAG_DEFINED.contains(&tag.trim().to_ascii_lowercase().as_str())
         {
             let tag = tag.trim().to_ascii_lowercase();
-            scanner.undefined_certain.remove(&tag);
-            scanner.defined_certain.insert(tag);
+            if scanner.registration_conditional() {
+                scanner.maybe_names.insert(tag);
+            } else {
+                scanner.undefined_certain.remove(&tag);
+                scanner.maybe_names.remove(&tag);
+                scanner.defined_certain.insert(tag);
+            }
             scanner.clear_caches();
         }
         if section.is_some() && !scanner.branch_dead() {
             // A `%package` body is past the preamble for
             // build-time names, which rpm already defines
-            // there.
-            scanner.in_preamble = false;
+            // there. An unknown-certainty branch leaves
+            // their definedness open.
+            if scanner.registration_conditional() {
+                for name in BUILD_TIME_DEFINED {
+                    scanner.maybe_names.insert((*name).to_owned());
+                }
+            } else {
+                scanner.in_preamble = false;
+                for name in BUILD_TIME_DEFINED {
+                    scanner.maybe_names.remove(*name);
+                }
+            }
         }
         match directive {
             Some((name, rest))
@@ -2172,6 +2209,9 @@ impl Scanner {
         if self.defined_certain.contains(name) {
             return Definedness::Defined;
         }
+        if self.maybe_names.contains(name) {
+            return Definedness::Maybe;
+        }
         if self.bodies.contains_key(name) || self.defined.contains(name) {
             return Definedness::Maybe;
         }
@@ -2249,40 +2289,74 @@ impl Scanner {
         self.undefined_referenced.borrow_mut().clear();
     }
 
-    /// An unconditional undefine of `name`.
+    /// An unconditional undefine of `name`: rpm's macro
+    /// stack pops one level. A user redefinition pops to
+    /// the underlying tag/config/build-time definition; a
+    /// plain undefine pops that underlying level itself
+    /// (tag and build-time names past the preamble, config
+    /// and builtin names only when their stack empties). A
+    /// conditional user definition may not have happened,
+    /// so undefining it leaves definedness open.
     fn undefine_name(&mut self, name: &str) {
-        // A config or builtin name survives `%undefine` in
-        // rpm: removing a user redefinition restores it. A
-        // tracked user or tag name is certainly undefined
-        // after; an untracked name may be a config macro
-        // that survives, so it stays unknown.
-        let tracked = self.bodies.contains_key(name)
-            || self.defined.contains(name)
-            || (self.defined_certain.contains(name) && TAG_DEFINED.contains(&name));
-        // A tag-defined name survives `%undefine` once its
-        // tag has registered it; a build-time name does not
-        // survive one past the preamble.
-        let tag_survives = TAG_DEFINED.contains(&name) && self.defined_certain.contains(name);
-        let build_time_gone = BUILD_TIME_DEFINED.contains(&name) && !self.in_preamble;
+        let tracked_user = self.bodies.contains_key(name) || self.defined.contains(name);
+        let conditional_user = self.conditional_names.contains(name);
         self.tainted.remove(name);
         self.defined.remove(name);
         self.bodies.remove(name);
         self.parametric_bodies.remove(name);
-        if !tag_survives {
+        self.conditional_names.remove(name);
+        self.maybe_names.remove(name);
+        if conditional_user {
             self.defined_certain.remove(name);
-        }
-        if build_time_gone {
+            self.undefined_certain.remove(name);
+            self.maybe_names.insert(name.to_owned());
+        } else if tracked_user {
+            // The underlying definition is restored.
+            self.undefined_certain.remove(name);
+            if TAG_DEFINED.contains(&name) && self.defined_certain.contains(name) {
+                // Tag definition restored.
+            } else if CONFIG_DEFINED.contains(&name)
+                || BUILTIN_DEFINED.contains(&name)
+                || NON_TEXT_BUILTINS.contains(&name)
+                || TRANSFORMING_BUILTINS.contains(&name)
+                || (BUILD_TIME_DEFINED.contains(&name) && !self.in_preamble)
+            {
+                self.defined_certain.remove(name);
+            } else if name.starts_with('_') {
+                // An unlisted config name may be restored.
+                self.defined_certain.remove(name);
+                self.maybe_names.insert(name.to_owned());
+            } else {
+                self.defined_certain.remove(name);
+                self.undefined_certain.insert(name.to_owned());
+            }
+        } else if TAG_DEFINED.contains(&name) {
+            if self.in_preamble && self.defined_certain.contains(name) {
+                // In the preamble the tag definition is
+                // re-registered past it.
+            } else {
+                self.defined_certain.remove(name);
+                self.undefined_certain.insert(name.to_owned());
+            }
+        } else if BUILD_TIME_DEFINED.contains(&name) {
+            self.defined_certain.remove(name);
             self.undefined_certain.insert(name.to_owned());
-        } else if tag_survives
+        } else if CONFIG_DEFINED.contains(&name)
             || BUILTIN_DEFINED.contains(&name)
             || NON_TEXT_BUILTINS.contains(&name)
             || TRANSFORMING_BUILTINS.contains(&name)
-            || CONFIG_DEFINED.contains(&name)
         {
-            self.undefined_certain.remove(name);
-        } else if tracked {
-            self.undefined_certain.insert(name.to_owned());
+            let level = self.underlying_levels.entry(name.to_owned()).or_insert(2);
+            *level -= 1;
+            if *level <= 0 {
+                self.undefined_certain.insert(name.to_owned());
+            } else {
+                self.undefined_certain.remove(name);
+            }
         } else {
+            // An untracked name may be a config macro that
+            // survives, so it stays unknown.
+            self.defined_certain.remove(name);
             self.undefined_certain.remove(name);
         }
         self.clear_caches();
@@ -2292,6 +2366,8 @@ impl Scanner {
     fn conditional_undefine_name(&mut self, name: &str) {
         self.defined_certain.remove(name);
         self.undefined_certain.remove(name);
+        self.maybe_names.insert(name.to_owned());
+        self.clear_caches();
     }
 
     /// Whether the tracked body at `index` is parametric.
@@ -2325,10 +2401,24 @@ impl Scanner {
         visited: &mut Vec<String>,
         depth: usize,
     ) -> ParamState {
+        self.param_state_form(options, argument, must, outer, visited, depth, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn param_state_form(
+        &self,
+        options: Option<&str>,
+        argument: &str,
+        must: bool,
+        outer: &ParamState,
+        visited: &mut Vec<String>,
+        depth: usize,
+        brace_form: bool,
+    ) -> ParamState {
         let Some(spec) = options else {
             return ParamState::plain_body();
         };
-        let (present, positional, unknown) = parse_invocation(spec, Some(argument), true);
+        let (present, positional, unknown) = parse_invocation(spec, Some(argument), brace_form);
         let token_empty = |token: &str, visited: &mut Vec<String>| {
             if must {
                 self.text_must_be_empty(token, visited, outer, depth + 1)
@@ -2588,6 +2678,7 @@ impl Scanner {
                 .push(options);
             self.defined_certain.remove(name);
             self.undefined_certain.remove(name);
+            self.conditional_names.insert(name.to_owned());
         } else {
             self.tainted.insert(name.to_owned(), taint);
             self.bodies.insert(name.to_owned(), vec![body.to_owned()]);
@@ -2595,6 +2686,8 @@ impl Scanner {
                 .insert(name.to_owned(), vec![options]);
             self.defined_certain.insert(name.to_owned());
             self.undefined_certain.remove(name);
+            self.conditional_names.remove(name);
+            self.maybe_names.remove(name);
         }
         self.defined.insert(name.to_owned());
     }
@@ -3058,7 +3151,14 @@ impl Scanner {
                                 }
                             }
                             if value_can_expand && let Some(argument) = argument {
-                                self.register_side_effects(argument, conditional || is_conditional);
+                                // A conditional value on a
+                                // certainly-defined (or
+                                // certainly-undefined, negated)
+                                // name executes certainly.
+                                let argument_conditional = conditional
+                                    || (is_conditional
+                                        && self.definedness(name) == Definedness::Maybe);
+                                self.register_side_effects(argument, argument_conditional);
                             }
                         }
                     }
@@ -3998,6 +4098,56 @@ impl Scanner {
         empty
     }
 
+    /// Empty judgement of a plain invocation of a tracked
+    /// parametric macro, consuming its argument: judged by
+    /// the plain getopt tokenisation of that argument, like
+    /// the brace form. `None` for a plain or untracked body,
+    /// whose argument is literal following text.
+    fn plain_invocation_empty(
+        &self,
+        name: &str,
+        argument: &str,
+        must: bool,
+        outer: &ParamState,
+        visited: &mut Vec<String>,
+        depth: usize,
+    ) -> Option<bool> {
+        let bodies = self.bodies.get(name)?;
+        if !(0..bodies.len()).any(|index| self.body_parametric(name, index)) {
+            return None;
+        }
+        if visited.iter().any(|seen| seen == name) {
+            self.cycle_hits.set(self.cycle_hits.get() + 1);
+            return Some(false);
+        }
+        let states: Vec<ParamState> = (0..bodies.len())
+            .map(|index| {
+                let options = self.body_options(name, index);
+                self.param_state_form(
+                    options.as_deref(),
+                    argument,
+                    must,
+                    outer,
+                    visited,
+                    depth,
+                    false,
+                )
+            })
+            .collect();
+        visited.push(name.to_owned());
+        let empty = if must {
+            bodies.iter().enumerate().all(|(index, body)| {
+                self.text_must_be_empty(body, visited, &states[index], depth + 1)
+            })
+        } else {
+            bodies.iter().enumerate().any(|(index, body)| {
+                self.text_is_empty_depth(body, visited, &states[index], depth + 1)
+            })
+        };
+        visited.pop();
+        Some(empty)
+    }
+
     fn text_must_be_empty(
         &self,
         text: &str,
@@ -4068,6 +4218,28 @@ impl Scanner {
                         skip_definition_lines(text, construct.end)
                     };
                     continue;
+                }
+                if let ConstructKind::Plain { name } = construct.kind {
+                    let rest = &text[construct.end..];
+                    if rest.is_empty() || starts_ascii_whitespace(rest) {
+                        let (argument, suffix) = match rest.split_once('\n') {
+                            Some((argument, suffix)) => (argument, Some(suffix)),
+                            None => (rest, None),
+                        };
+                        if let Some(empty) = self.plain_invocation_empty(
+                            name,
+                            trim_ascii_start(argument),
+                            true,
+                            state,
+                            visited,
+                            depth + 1,
+                        ) {
+                            return empty
+                                && suffix.is_none_or(|suffix| {
+                                    self.text_must_be_empty(suffix, visited, state, depth + 1)
+                                });
+                        }
+                    }
                 }
                 if !self.construct_must_be_empty_param(
                     &construct.kind,
@@ -4202,6 +4374,28 @@ impl Scanner {
                         skip_definition_lines(text, construct.end)
                     };
                     continue;
+                }
+                if let ConstructKind::Plain { name } = construct.kind {
+                    let rest = &text[construct.end..];
+                    if rest.is_empty() || starts_ascii_whitespace(rest) {
+                        let (argument, suffix) = match rest.split_once('\n') {
+                            Some((argument, suffix)) => (argument, Some(suffix)),
+                            None => (rest, None),
+                        };
+                        if let Some(empty) = self.plain_invocation_empty(
+                            name,
+                            trim_ascii_start(argument),
+                            false,
+                            state,
+                            visited,
+                            depth + 1,
+                        ) {
+                            return empty
+                                && suffix.is_none_or(|suffix| {
+                                    self.text_is_empty_depth(suffix, visited, state, depth + 1)
+                                });
+                        }
+                    }
                 }
                 if !self.construct_is_empty_param(
                     &construct.kind,
@@ -6197,6 +6391,31 @@ mod tests {
             "%define m(a) %-a\n%{m:-a} %include file\n",
             "%define m(a:) %-a*\n%{m:-a x} %include file\n",
             "%{discard:foo} %include file\n",
+        ] {
+            assert_eq!(hazards(&spec(form)), (false, false, false), "{form:?}");
+        }
+    }
+
+    #[test]
+    fn plain_inner_stack_definedness_and_dashdash_siblings() {
+        for form in [
+            "%define m(a) %-a\n%define outer(a) %m x\n%description\n%{outer:-a} %include file\n",
+            "%define m(a) %*\n%define outer(a) %m -a\n%description\n%{outer:x} %include file\n",
+            "%define m(a) %*\n%{m:--} %include file\n",
+            "%description\n%undefine name\n%{!?name:%{define:e %{nil}}}\n%{e} %include file\n",
+            "%if %{?foo}\n%define e %{nil}\n%endif\n%undefine e\n%{?e:%include file}\n",
+            "%if %{?foo}\n%undefine name\n%endif\n%define e x \\\n%{nil}\n%description\n# foo %{?name:%{e}} %include file\n",
+            "%description\n%define buildroot x\n%undefine buildroot\n%define e x \\\n%{nil}\n# foo %{?buildroot:%{e}} %include file\n",
+            "%undefine _prefix\n%undefine _prefix\n%define e x \\\n%{nil}\n%description\n# foo %{!?_prefix:%{e}} %include file\n",
+            "%define _smp_mflags x\n%undefine _smp_mflags\n%define e x \\\n%{nil}\n%description\n# foo %{?_smp_mflags:%{e}} %include file\n",
+            "%if %{?foo}\nEpoch: 1\n%endif\n%description\n%{!?epoch:%{define:e %{nil}}}\n%{e} %include file\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+        for form in [
+            "%define m(a) %-a\n%define outer(a) %m -a\n%description\n%{outer:-a} %include file\n",
+            "%undefine name\n%define e x \\\n%{nil}\n%description\n# foo %{!?name:%{e}} %include file\n",
         ] {
             assert_eq!(hazards(&spec(form)), (false, false, false), "{form:?}");
         }

@@ -396,6 +396,9 @@ struct Scanner {
     fragment_cache: RefCell<HashMap<String, (String, bool)>>,
     empty_cache: RefCell<HashMap<String, bool>>,
     must_cache: RefCell<HashMap<(String, bool), bool>>,
+    /// Cycle hits during body judgements: a result that
+    /// depended on a cycle is not memoised.
+    cycle_hits: Cell<usize>,
 }
 
 /// Whether a line opens with an uncertain-empty expansion
@@ -520,21 +523,60 @@ fn dnl_continuation_hazards(
     }
     // Composed directives/sections on the next line.
     hazards.merge(scanner.composition_hazards(next_line, Position::Header { represented: false }));
+    // Nested/space/Lua setter, definition, and load forms
+    // anywhere on the next line execute in stock. A literal
+    // section/directive line is judged by the literal rules
+    // above, since a consuming `%dnl` does guard it.
+    let literal_directive = directive_name(trimmed).is_some_and(|(name, _)| {
+        SECTION_HEADERS
+            .iter()
+            .chain(DIRECTIVES.iter())
+            .any(|known| known.eq_ignore_ascii_case(name))
+    });
+    if !literal_directive {
+        hazards.merge(scanner.analyse(next_line, Position::Body));
+    }
     if indented_dnl {
         hazards.merge(scanner.analyse(next_line, Position::Header { represented: false }));
     }
-    // `%undefine foo %dnl` still undefines in stock; the
-    // next line's section or include then executes.
-    if dnl_line.contains("%undefine")
-        && let Some((name, _)) = directive_name(trimmed)
-        && let Some(target) = name_target(name)
-    {
-        scanner.add_name_hazard(
-            &mut hazards,
-            target,
-            HazardKind::LiteralSection,
-            format!("%{name}"),
-        );
+    // An undefine performed before the `%dnl` (plain, brace,
+    // or through a defining macro) still executes in stock;
+    // the next line then runs as written.
+    let mut undefines = false;
+    let mut index = 0;
+    while index < dnl_line.len() {
+        if dnl_line.as_bytes()[index] == b'%' {
+            let construct = parse_construct(dnl_line, index);
+            match &construct.kind {
+                ConstructKind::Plain { name } | ConstructKind::Brace { name, .. } => {
+                    if *name == "undefine"
+                        || scanner
+                            .tainted
+                            .get(*name)
+                            .is_some_and(|taint| taint.defines)
+                    {
+                        undefines = true;
+                    }
+                }
+                _ => {}
+            }
+            index = construct.end.max(index + 1);
+        } else {
+            index += 1;
+        }
+    }
+    if undefines {
+        hazards.merge(scanner.analyse(next_line, Position::Header { represented: false }));
+        if let Some((name, _)) = directive_name(trimmed)
+            && let Some(target) = name_target(name)
+        {
+            scanner.add_name_hazard(
+                &mut hazards,
+                target,
+                HazardKind::LiteralSection,
+                format!("%{name}"),
+            );
+        }
     }
     hazards
 }
@@ -561,7 +603,13 @@ fn has_brace_definition_or_load(text: &str) -> bool {
 }
 
 pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
-    let physical: Vec<&str> = source.lines().collect();
+    // Keep a trailing CR on each line: `lines()` strips
+    // it, which would read backslash-CR as a continuation
+    // rpm does not perform.
+    let mut physical: Vec<&str> = source.split('\n').collect();
+    if source.ends_with('\n') {
+        physical.pop();
+    }
     let mut scanner = Scanner {
         recursion: Cell::new(0),
         tainted: HashMap::new(),
@@ -571,6 +619,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         fragment_cache: RefCell::new(HashMap::new()),
         empty_cache: RefCell::new(HashMap::new()),
         must_cache: RefCell::new(HashMap::new()),
+        cycle_hits: Cell::new(0),
     };
     let mut lines = Vec::with_capacity(physical.len());
     let mut include_present = false;
@@ -1573,7 +1622,9 @@ impl Scanner {
             match construct.kind {
                 ConstructKind::ShellOrExpr { .. } => {
                     if construct.end > index + 2 {
-                        let inner = &text[index + 2..construct.end - 1];
+                        let inner = text[index + 2..construct.end]
+                            .strip_suffix([')', ']'])
+                            .unwrap_or(&text[index + 2..construct.end]);
                         self.register_side_effects(inner, true);
                     }
                 }
@@ -1775,7 +1826,9 @@ impl Scanner {
                     // Shell and expression text expands in a
                     // comment; a setter inside it executes.
                     if construct.end > index + 2 {
-                        let inner = &text[index + 2..construct.end - 1];
+                        let inner = text[index + 2..construct.end]
+                            .strip_suffix([')', ']'])
+                            .unwrap_or(&text[index + 2..construct.end]);
                         hazards.merge(self.comment_hazards(inner));
                     }
                 }
@@ -1862,7 +1915,9 @@ impl Scanner {
                     // argument executes in comment expansion
                     // even though it is an unknown tag on a
                     // spec line.
-                    let inner = &text[index + 2..construct.end.saturating_sub(1)];
+                    let inner = text[index + 2..construct.end]
+                        .strip_suffix('}')
+                        .unwrap_or(&text[index + 2..construct.end]);
                     for (keyword, load) in [("define ", false), ("global ", false), ("load ", true)]
                     {
                         if inner.starts_with(keyword) {
@@ -2154,38 +2209,40 @@ impl Scanner {
                             | "global"
                             | "undefine"
                     )
-                    || (TRANSFORMING_BUILTINS.contains(name)
-                        && argument.is_some_and(|argument| {
-                            self.text_is_empty_depth(argument, visited, true, depth + 1)
-                        }))
-                    || match argument {
-                        None => self.body_is_empty_depth(name, visited, depth),
-                        Some(argument) => {
-                            // The body expands with this
-                            // argument; a parameter reference
-                            // in it is empty only when the
-                            // argument can be. A recursive
-                            // invocation is not empty: rpm
-                            // errors on it, and the scan must
-                            // refuse rather than recurse.
-                            if visited.iter().any(|seen| seen == name) {
-                                return false;
+                    || if TRANSFORMING_BUILTINS.contains(name) {
+                        argument.is_some_and(|argument| {
+                            self.text_is_empty_depth(argument, visited, false, depth + 1)
+                        })
+                    } else {
+                        match argument {
+                            None => self.body_is_empty_depth(name, visited, depth),
+                            Some(argument) => {
+                                // The body expands with this
+                                // argument; a parameter reference
+                                // in it is empty only when the
+                                // argument can be. A recursive
+                                // invocation is not empty: rpm
+                                // errors on it, and the scan must
+                                // refuse rather than recurse.
+                                if visited.iter().any(|seen| seen == name) {
+                                    return false;
+                                }
+                                let argument_empty =
+                                    self.text_is_empty_depth(argument, visited, true, depth + 1);
+                                visited.push((*name).to_owned());
+                                let empty = self.bodies.get(*name).is_some_and(|bodies| {
+                                    bodies.iter().any(|body| {
+                                        self.text_is_empty_depth(
+                                            body,
+                                            visited,
+                                            argument_empty,
+                                            depth + 1,
+                                        )
+                                    })
+                                });
+                                visited.pop();
+                                empty
                             }
-                            let argument_empty =
-                                self.text_is_empty_depth(argument, visited, true, depth + 1);
-                            visited.push((*name).to_owned());
-                            let empty = self.bodies.get(*name).is_some_and(|bodies| {
-                                bodies.iter().any(|body| {
-                                    self.text_is_empty_depth(
-                                        body,
-                                        visited,
-                                        argument_empty,
-                                        depth + 1,
-                                    )
-                                })
-                            });
-                            visited.pop();
-                            empty
                         }
                     }
             }
@@ -2241,7 +2298,7 @@ impl Scanner {
                 }
                 if TRANSFORMING_BUILTINS.contains(name) {
                     return argument.is_some_and(|argument| {
-                        self.text_must_be_empty(argument, visited, true, depth + 1)
+                        self.text_must_be_empty(argument, visited, false, depth + 1)
                     });
                 }
                 match argument {
@@ -2251,7 +2308,7 @@ impl Scanner {
                             return false;
                         }
                         let argument_empty =
-                            self.text_must_be_empty(argument, visited, true, depth + 1);
+                            self.text_must_be_empty(argument, visited, false, depth + 1);
                         visited.push((*name).to_owned());
                         let empty = self.bodies.get(*name).is_some_and(|bodies| {
                             bodies.iter().all(|body| {
@@ -2276,16 +2333,20 @@ impl Scanner {
             return false;
         };
         if visited.iter().any(|seen| seen == name) {
+            self.cycle_hits.set(self.cycle_hits.get() + 1);
             return false;
         }
+        let cycle_hits = self.cycle_hits.get();
         visited.push(name.to_owned());
         let empty = bodies
             .iter()
-            .all(|body| self.text_must_be_empty(body, visited, true, depth + 1));
+            .all(|body| self.text_must_be_empty(body, visited, false, depth + 1));
         visited.pop();
-        self.must_cache
-            .borrow_mut()
-            .insert((name.to_owned(), true), empty);
+        if self.cycle_hits.get() == cycle_hits {
+            self.must_cache
+                .borrow_mut()
+                .insert((name.to_owned(), true), empty);
+        }
         empty
     }
 
@@ -2364,14 +2425,18 @@ impl Scanner {
             return false;
         };
         if visited.iter().any(|seen| seen == name) {
+            self.cycle_hits.set(self.cycle_hits.get() + 1);
             return false;
         }
+        let cycle_hits = self.cycle_hits.get();
         visited.push(name.to_owned());
         let empty = bodies
             .iter()
             .any(|body| self.text_is_empty_depth(body, visited, true, depth + 1));
         visited.pop();
-        self.empty_cache.borrow_mut().insert(name.to_owned(), empty);
+        if self.cycle_hits.get() == cycle_hits {
+            self.empty_cache.borrow_mut().insert(name.to_owned(), empty);
+        }
         empty
     }
 
@@ -2661,6 +2726,9 @@ impl Scanner {
             return Some(cached.clone());
         }
         let bodies = self.bodies.get(name)?;
+        if visited.iter().any(|seen| seen == name) {
+            self.cycle_hits.set(self.cycle_hits.get() + 1);
+        }
         if depth >= 64 || visited.iter().any(|seen| seen == name) {
             // Composition that cannot be expanded to a
             // fixpoint is unmodelled: it refuses as every
@@ -2673,6 +2741,7 @@ impl Scanner {
             }
             return Some((fragments, true));
         }
+        let cycle_hits = self.cycle_hits.get();
         visited.push(name.to_owned());
         let mut fragments = String::new();
         let mut percent = false;
@@ -2682,9 +2751,22 @@ impl Scanner {
             percent |= body_percent;
         }
         visited.pop();
-        self.fragment_cache
-            .borrow_mut()
-            .insert(name.to_owned(), (fragments.clone(), percent));
+        if fragments.len() > 8192 {
+            // Branching bodies double the fragment string;
+            // past the cap composition is unmodelled and
+            // refuses as every name it could compose.
+            fragments.clear();
+            for target in SECTION_HEADERS.iter().chain(DIRECTIVES.iter()) {
+                fragments.push_str(target);
+                fragments.push(' ');
+            }
+            percent = true;
+        }
+        if self.cycle_hits.get() == cycle_hits {
+            self.fragment_cache
+                .borrow_mut()
+                .insert(name.to_owned(), (fragments.clone(), percent));
+        }
         Some((fragments, percent))
     }
 
@@ -3635,6 +3717,59 @@ mod tests {
         form.push_str("%{e29} %if 0\n%package sub\nSummary: sub\n%endif\n");
         let (_, package, _) = hazards(&spec(&form));
         assert!(package, "branching empty body");
+    }
+
+    #[test]
+    fn dnl_deep_cache_param_crlf_and_multibyte_siblings_refuse() {
+        for form in [
+            "%define setter %{define:oldlog %changelog}\n%description\nfoo %dnl x \\\n%{echo:%setter}\n%oldlog\n- old\n",
+            "%description\nfoo %dnl x \\\n%{define oldlog %changelog}\n%oldlog\n- old\n",
+            "%description\nfoo %dnl x \\\n%{lua:rpm.define('oldlog %changelog')}\n%oldlog\n- old\n",
+            "%{undefine:foo} %dnl x \\\n%include file\n",
+            "%define setter %{undefine:foo}\n%setter %dnl x \\\n%include file\n",
+            "%undefine foo %dnl x \\\n%{nil} %include file\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+        let form = "%define a %{x}\n%define x %{a}\n%if 0\n%define x %{nil}\n%endif\nURL: %{x}\n%{a} %if 0\n%package sub\nSummary: sub\n%endif\n";
+        let (_, package, _) = hazards(&spec(form));
+        assert!(package, "empty cache poisoning");
+        let text = spec(
+            "%define e %1\n%files\n/usr/bin/demo\n%{e}%dnl x \\\n%changelog\n/usr/bin/other\n",
+        );
+        assert!(
+            scan_spec(&text)
+                .lines
+                .iter()
+                .all(|line| line.section != Some("changelog")),
+            "param reference literal in plain body"
+        );
+        let text = spec("%description\nfoo %dnl x \\\r\n%changelog\n- old\n");
+        assert!(
+            scan_spec(&text)
+                .lines
+                .iter()
+                .any(|line| line.section == Some("changelog")),
+            "CRLF continuation does not consume"
+        );
+        for form in [
+            "Summary: %(\u{a0}\n",
+            "Summary: %[\u{a0}\n",
+            "# %{define oldlog \u{a0}\n",
+        ] {
+            let _ = hazards(&spec(form));
+        }
+        let mut form = String::from("Summary: ");
+        for _ in 0..40 {
+            form.push_str("%{lower:");
+        }
+        form.push('x');
+        for _ in 0..40 {
+            form.push('}');
+        }
+        form.push('\n');
+        let _ = hazards(&spec(&form));
     }
 
     #[test]

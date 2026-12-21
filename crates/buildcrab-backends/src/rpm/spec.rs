@@ -150,6 +150,29 @@ struct Partial {
 /// Parse a spec file into its declaration summary. Macros are
 /// preserved, never expanded.
 pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
+    // The parser recurses on nested constructs; refuse
+    // pathological nesting before it can overflow.
+    let mut depth = 0usize;
+    let mut max_depth = 0usize;
+    let bytes = source.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b"%"[0] && bytes.get(index + 1) == Some(&b"{"[0]) {
+            depth += 1;
+            max_depth = max_depth.max(depth);
+            index += 2;
+        } else if bytes[index] == b"}"[0] {
+            depth = depth.saturating_sub(1);
+            index += 1;
+        } else {
+            index += 1;
+        }
+    }
+    if max_depth > 512 {
+        return Err(BackendError::Unsupported(
+            "unsupported construct: macro nesting past 512".into(),
+        ));
+    }
     let result = rpm_spec::parser::parse_str(source);
     // A bare `%lua{...}` statement in declaration position is not
     // modelled by the parser AST: it surfaces as a line the parser

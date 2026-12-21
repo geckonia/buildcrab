@@ -409,6 +409,8 @@ struct Scanner {
     /// depended on a cycle is not memoised.
     cycle_hits: Cell<usize>,
     newline_cache: RefCell<HashMap<String, bool>>,
+    executed_defining: RefCell<HashSet<String>>,
+    star_only: Cell<bool>,
 }
 
 /// Whether a line opens with an uncertain-empty expansion
@@ -689,6 +691,8 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         must_cache: RefCell::new(HashMap::new()),
         cycle_hits: Cell::new(0),
         newline_cache: RefCell::new(HashMap::new()),
+        executed_defining: RefCell::new(HashSet::new()),
+        star_only: Cell::new(false),
     };
     let mut lines = Vec::with_capacity(physical.len());
     let mut include_present = false;
@@ -1454,6 +1458,14 @@ impl Scanner {
     /// definition may or may not take effect, so its taint
     /// ORs with whatever stands; an unconditional one
     /// replaces.
+    fn bodies_hash(&self, name: &str) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.bodies.get(name).hash(&mut hasher);
+        hasher.finish()
+    }
+
     fn register(&mut self, name: &str, body: &str, conditional: bool, parametric: bool) {
         self.fragment_cache.borrow_mut().clear();
         self.empty_cache.borrow_mut().clear();
@@ -1784,6 +1796,10 @@ impl Scanner {
                         // Invoking a defining macro executes
                         // the definitions in its body.
                         if self.tainted.get(name).is_some_and(|taint| taint.defines)
+                            && self
+                                .executed_defining
+                                .borrow_mut()
+                                .insert(format!("{name}:{conditional}:{}", self.bodies_hash(name)))
                             && let Some(bodies) = self.bodies.get(name).cloned()
                         {
                             for body in &bodies {
@@ -1835,13 +1851,20 @@ impl Scanner {
                         if !matches!(name, "nil" | "dnl" | "verbose") && !case_variant_builtin(name)
                         {
                             if self.tainted.get(name).is_some_and(|taint| taint.defines)
+                                && self.executed_defining.borrow_mut().insert(format!(
+                                    "{name}:{}:{conditional}:{}",
+                                    argument.unwrap_or_default(),
+                                    self.bodies_hash(name)
+                                ))
                                 && let Some(bodies) = self.bodies.get(name).cloned()
                             {
                                 for body in &bodies {
                                     let substituted = match argument {
-                                        Some(argument) => {
-                                            body.replace("%{1}", argument).replace("%1", argument)
-                                        }
+                                        Some(argument) => body
+                                            .replace("%{1}", argument)
+                                            .replace("%{*}", argument)
+                                            .replace("%1", argument)
+                                            .replace("%*", argument),
                                         None => body.clone(),
                                     };
                                     self.register_side_effects(
@@ -1851,7 +1874,7 @@ impl Scanner {
                                 }
                             }
                             if let Some(argument) = argument {
-                                self.register_side_effects(argument, true);
+                                self.register_side_effects(argument, conditional || is_conditional);
                             }
                         }
                     }
@@ -2196,6 +2219,12 @@ impl Scanner {
                 ConstructKind::Plain { name } | ConstructKind::Brace { name, .. } => Some(*name),
                 _ => None,
             };
+            if newline_prefix {
+                hazards.merge(self.composition_hazards(&text[index..], Position::Argument));
+                if let ConstructKind::Plain { name } = construct.kind {
+                    self.add_taint_hazards(&mut hazards, name);
+                }
+            }
             if newline_prefix
                 && let ConstructKind::Plain { name } = construct.kind
                 && (DIRECTIVES
@@ -2215,9 +2244,17 @@ impl Scanner {
                 .is_some_and(|name| self.body_can_end_newline(name, &mut Vec::new()))
                 || match &construct.kind {
                     ConstructKind::Brace {
+                        name,
+                        conditional,
                         argument: Some(argument),
-                        ..
-                    } => self.text_can_end_newline(argument, &mut Vec::new()),
+                    } if *conditional
+                        || matches!(
+                            *name,
+                            "expand" | "lower" | "upper" | "quote" | "url2path" | "basename"
+                        ) =>
+                    {
+                        self.text_can_end_newline(argument, &mut Vec::new())
+                    }
                     _ => false,
                 };
             if construct_newline {
@@ -2545,8 +2582,10 @@ impl Scanner {
                             self.cycle_hits.set(self.cycle_hits.get() + 1);
                             return false;
                         }
+                        let previous = self.star_only.replace(false);
                         let argument_empty =
                             self.text_must_be_empty(argument, visited, param_empty, depth + 1);
+                        self.star_only.set(previous);
                         visited.push((*name).to_owned());
                         let parametric = self.parametric_bodies.get(*name);
                         let empty = self.bodies.get(*name).is_some_and(|bodies| {
@@ -2586,9 +2625,11 @@ impl Scanner {
         }
         let cycle_hits = self.cycle_hits.get();
         visited.push(name.to_owned());
+        let previous = self.star_only.replace(true);
         let empty = bodies
             .iter()
-            .all(|body| self.text_must_be_empty(body, visited, false, depth + 1));
+            .all(|body| self.text_must_be_empty(body, visited, true, depth + 1));
+        self.star_only.set(previous);
         visited.pop();
         if self.cycle_hits.get() == cycle_hits {
             self.must_cache
@@ -2621,7 +2662,7 @@ impl Scanner {
                     {
                         return false;
                     }
-                    if !param_empty {
+                    if !param_empty || (self.star_only.get() && next == Some(b'1')) {
                         return false;
                     }
                     index += if text[index..].starts_with("%{1}") {
@@ -2722,7 +2763,7 @@ impl Scanner {
                     {
                         return false;
                     }
-                    if !param_empty {
+                    if !param_empty && next != Some(b'*') {
                         return false;
                     }
                     index += if text[index..].starts_with("%{1}") {
@@ -3386,8 +3427,22 @@ impl Scanner {
                     }
                     _ => None,
                 };
-                if let Some(name) = name
-                    && self.body_can_end_newline(name, visited)
+                let wrapper = match &construct.kind {
+                    ConstructKind::Brace {
+                        name,
+                        conditional,
+                        argument: Some(argument),
+                    } if *conditional
+                        || matches!(
+                            *name,
+                            "expand" | "lower" | "upper" | "quote" | "url2path" | "basename"
+                        ) =>
+                    {
+                        self.text_can_end_newline(argument, visited)
+                    }
+                    _ => false,
+                };
+                if (wrapper || name.is_some_and(|name| self.body_can_end_newline(name, visited)))
                     && self.text_is_empty_depth(&text[construct.end..], &mut Vec::new(), true, 0)
                 {
                     return true;
@@ -4247,6 +4302,31 @@ mod tests {
             "%define e(x) %2\n%{e:} %if 1\n%description\ndemo\n%endif\n",
         ));
         assert_eq!((changelog, package, include), (false, false, false));
+    }
+
+    #[test]
+    fn defining_scope_newline_body_wrapper_and_star_siblings() {
+        for form in [
+            "%define setter(x) %{global:e %*}\n%{setter:%{nil}}\n%{e} %include file\n",
+            "%define setter(x) %{global:e %1}\n%{setter:%{nil}}\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define f x \\\n%{nil}\n%define g %{expand:%{f}}\nfoo %{g} %include file\n",
+            "%define e x \\\n%{nil}\n%{e} %inc%{nil}lude file\n",
+            "%define e(x) %*\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+        // Branching defining bodies register once.
+        let mut form = String::from("%define s0 %{define:e0 %{nil}}\n");
+        for i in 1..25 {
+            form.push_str(&format!(
+                "%define s{i} %{{s{}}}%{{s{}}}%{{define:e{i} %{{nil}}}}\n",
+                i - 1,
+                i - 1
+            ));
+        }
+        form.push_str("%s24\n%description\ndemo\n");
+        let _ = hazards(&spec(&form));
     }
 
     #[test]

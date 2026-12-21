@@ -172,7 +172,25 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
             index += 1;
         }
     }
-    if max_depth > 512 {
+    let if_depth = source
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            line.starts_with("%if") || line.starts_with("%elif")
+        })
+        .count();
+    let paren_depth = source
+        .bytes()
+        .fold((0usize, 0usize), |(depth, max), byte| {
+            let depth = match byte {
+                b'(' => depth + 1,
+                b')' => depth.saturating_sub(1),
+                _ => depth,
+            };
+            (depth, max.max(depth))
+        })
+        .1;
+    if max_depth > 512 || if_depth > 512 || paren_depth > 512 {
         return Err(BackendError::Unsupported(
             "unsupported construct: macro nesting past 512".into(),
         ));

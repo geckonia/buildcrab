@@ -16,9 +16,24 @@
 //!   (Lua, shell, expression, environment, load) can start a
 //!   header; a transforming builtin whose argument carries a
 //!   literal or spliced section name refuses as well, because
-//!   its output is that text transformed.
-//! - A section name spliced around an invocation
-//!   (`%change%{nil}log`) is the section it expands to.
+//!   its output is that text transformed. Side effects are
+//!   separate from section text: a definition performed by an
+//!   expansion executes at every invocation position, comment
+//!   and midline included, so side-effect taint counts
+//!   wherever the macro is invoked.
+//! - A section or directive name composed across glued
+//!   fragments and expansions (`%cha%{nil}nge%{nil}log`,
+//!   `%{?foo:%change}log`, `%{echo:}%changelog`) is judged by
+//!   the fragments it can compose, across any number of
+//!   junctions; a composition the model cannot rule out
+//!   refuses rather than enumerating spellings. A literal
+//!   directive name (`%if`, `%else`, `%endif`, ...) where
+//!   only expansion can put one is a hazard like a section
+//!   name: generated conditionals have no literal depth.
+//! - rpm whitespace is ASCII whitespace. A non-ASCII space
+//!   does not indent a section, and a definition's
+//!   backslash continuation consumes the next line as body,
+//!   in a comment as on a definition line.
 //! - Macro definitions are tracked in order, brace and
 //!   comment-line definitions included: rpm expands macros in
 //!   comments and definition side effects persist, while
@@ -183,6 +198,28 @@ struct Taint {
     changelog: bool,
     package: bool,
     include: bool,
+    /// Targets a definition performed by the body can
+    /// introduce. Side effects execute at every invocation
+    /// position, so this counts midline and in comments
+    /// where the section taint above does not.
+    side_changelog: bool,
+    side_package: bool,
+    side_include: bool,
+    /// The body performs a definition, so an invocation
+    /// argument can land in a defined body.
+    defines: bool,
+}
+
+impl Taint {
+    fn or(&mut self, other: Taint) {
+        self.changelog |= other.changelog;
+        self.package |= other.package;
+        self.include |= other.include;
+        self.side_changelog |= other.side_changelog;
+        self.side_package |= other.side_package;
+        self.side_include |= other.side_include;
+        self.defines |= other.defines;
+    }
 }
 
 /// Section names rpm treats as boundaries, matched
@@ -314,6 +351,10 @@ impl Position {
 struct Scanner {
     tainted: HashMap<String, Taint>,
     defined: HashSet<String>,
+    /// Definition bodies in order, for judging what a glued
+    /// invocation can compose. A conditional definition
+    /// appends; an unconditional one replaces.
+    bodies: HashMap<String, Vec<String>>,
     depth: i32,
 }
 
@@ -322,6 +363,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
     let mut scanner = Scanner {
         tainted: HashMap::new(),
         defined: HashSet::new(),
+        bodies: HashMap::new(),
         depth: 0,
     };
     let mut lines = Vec::with_capacity(physical.len());
@@ -333,11 +375,11 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
     while index < physical.len() {
         let text = physical[index];
         index += 1;
-        let trimmed = text.trim_start();
+        let trimmed = trim_ascii_start(text);
         let depth_before = scanner.depth;
         let directive = directive_name(trimmed);
         let section = directive.and_then(|(name, rest)| {
-            (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            (rest.is_empty() || starts_ascii_whitespace(rest))
                 .then(|| {
                     SECTION_HEADERS
                         .iter()
@@ -351,15 +393,32 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             lines.push(ScannedLine {
                 text,
                 kind: LineKind::DefinitionContinuation,
-                directive,
-                section,
+                directive: None,
+                section: None,
                 conditional_depth: depth_before,
                 hazards: Hazards::default(),
             });
             continue;
         }
         if trimmed.starts_with('#') {
-            let hazards = scanner.scan_comment(trimmed);
+            // A comment-line definition continues like a
+            // definition line: rpm expands it with its
+            // backslash continuation, consuming the next line
+            // as body.
+            let comment_body = trim_ascii_start(trimmed.strip_prefix('#').unwrap_or(trimmed));
+            let mut logical = trimmed.to_owned();
+            if macro_definition(comment_body).is_some() {
+                let mut lookahead = index;
+                let mut continues = definition_continues(text);
+                while continues && lookahead < physical.len() {
+                    logical.push('\n');
+                    logical.push_str(physical[lookahead]);
+                    continues = definition_continues(physical[lookahead]);
+                    lookahead += 1;
+                }
+                in_continuation = definition_continues(text);
+            }
+            let hazards = scanner.scan_comment(&logical);
             include_present |= hazards.include;
             lines.push(ScannedLine {
                 text,
@@ -371,7 +430,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             });
             continue;
         }
-        if matches!(directive, Some(("dnl", rest)) if rest.is_empty() || rest.starts_with(char::is_whitespace))
+        if matches!(directive, Some(("dnl", rest)) if rest.is_empty() || starts_ascii_whitespace(rest))
         {
             lines.push(ScannedLine {
                 text,
@@ -422,6 +481,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             if depth_before == 0 {
                 scanner.tainted.remove(&name);
                 scanner.defined.remove(&name);
+                scanner.bodies.remove(&name);
             }
             let hazards = scanner.analyse(trimmed, Position::Header { represented: true });
             include_present |= hazards.include;
@@ -447,11 +507,11 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         match directive {
             Some((name, rest))
                 if matches!(name, "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos")
-                    && (rest.is_empty() || rest.starts_with(char::is_whitespace)) =>
+                    && (rest.is_empty() || starts_ascii_whitespace(rest)) =>
             {
                 scanner.depth += 1;
             }
-            Some(("endif", rest)) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
+            Some(("endif", rest)) if rest.is_empty() || starts_ascii_whitespace(rest) => {
                 if scanner.depth == 0 {
                     unmatched_endif = true;
                 } else {
@@ -476,6 +536,17 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         final_depth: scanner.depth,
         unmatched_endif,
     }
+}
+
+/// rpm whitespace is ASCII whitespace: a non-ASCII space
+/// neither indents a section nor separates a directive from
+/// its argument.
+fn trim_ascii_start(text: &str) -> &str {
+    text.trim_start_matches(|c: char| c.is_ascii_whitespace())
+}
+
+fn starts_ascii_whitespace(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_whitespace())
 }
 
 /// Whether a macro definition line continues on the next
@@ -519,10 +590,10 @@ fn macro_definition(trimmed: &str) -> Option<Definition<'_>> {
             .find_map(|(keyword, global)| {
                 trimmed
                     .strip_prefix(keyword)
-                    .filter(|rest| rest.starts_with(char::is_whitespace))
+                    .filter(|rest| starts_ascii_whitespace(rest))
                     .map(|rest| (*global, rest))
             })?;
-    let rest = rest.trim_start();
+    let rest = trim_ascii_start(rest);
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(rest.len());
@@ -532,9 +603,9 @@ fn macro_definition(trimmed: &str) -> Option<Definition<'_>> {
     }
     let body = if let Some(params) = tail.strip_prefix('(') {
         let close = params.find(')')?;
-        params[close + 1..].trim_start()
+        trim_ascii_start(&params[close + 1..])
     } else {
-        tail.trim_start()
+        trim_ascii_start(tail)
     };
     Some(Definition {
         name: name.to_owned(),
@@ -547,8 +618,8 @@ fn macro_definition(trimmed: &str) -> Option<Definition<'_>> {
 fn macro_undefinition(trimmed: &str) -> Option<String> {
     let rest = trimmed
         .strip_prefix("%undefine")
-        .filter(|rest| rest.starts_with(char::is_whitespace))?;
-    let rest = rest.trim_start();
+        .filter(|rest| starts_ascii_whitespace(rest))?;
+    let rest = trim_ascii_start(rest);
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(rest.len());
@@ -672,8 +743,8 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
                 None
             } else if let Some(arg) = tail.strip_prefix(':') {
                 Some(arg)
-            } else if tail.starts_with(char::is_whitespace) {
-                Some(tail.trim_start())
+            } else if starts_ascii_whitespace(tail) {
+                Some(trim_ascii_start(tail))
             } else {
                 return Construct {
                     end,
@@ -753,20 +824,191 @@ impl Scanner {
     /// replaces.
     fn register(&mut self, name: &str, body: &str, conditional: bool) {
         let hazards = self.analyse(body, Position::Body);
+        let effects = self.body_effects(body);
         let taint = Taint {
             changelog: hazards.changelog.is_some(),
             package: hazards.package.is_some(),
             include: hazards.include,
+            side_changelog: effects.changelog,
+            side_package: effects.package,
+            side_include: effects.include,
+            defines: effects.defines,
         };
         if conditional {
-            let entry = self.tainted.entry(name.to_owned()).or_default();
-            entry.changelog |= taint.changelog;
-            entry.package |= taint.package;
-            entry.include |= taint.include;
+            self.tainted.entry(name.to_owned()).or_default().or(taint);
+            self.bodies
+                .entry(name.to_owned())
+                .or_default()
+                .push(body.to_owned());
         } else {
             self.tainted.insert(name.to_owned(), taint);
+            self.bodies.insert(name.to_owned(), vec![body.to_owned()]);
         }
         self.defined.insert(name.to_owned());
+    }
+
+    /// Side effects expanding `text` performs: definitions
+    /// whose defined body can introduce a target, loads,
+    /// generation that can define or start a section from
+    /// any position, and invocations of macros that do any
+    /// of those. The returned taint's section fields name
+    /// the targets at risk; `defines` records that a
+    /// definition happens at all, so an invocation argument
+    /// can land in a defined body.
+    fn body_effects(&self, text: &str) -> Taint {
+        let mut effects = Taint::default();
+        let mut index = 0;
+        while index < text.len() {
+            if text.as_bytes()[index] != b'%' {
+                index += 1;
+                continue;
+            }
+            let construct = parse_construct(text, index);
+            match construct.kind {
+                ConstructKind::ShellOrExpr { .. } | ConstructKind::Constructed => {
+                    effects.changelog = true;
+                    effects.package = true;
+                    effects.defines = true;
+                }
+                ConstructKind::Plain { name } => match name {
+                    "define" | "global" => {
+                        // The rest of the line is the defined
+                        // body; its section content is what
+                        // the definition can introduce.
+                        effects.defines = true;
+                        let rest = &text[construct.end..];
+                        let line = rest.split('\n').next().unwrap_or(rest);
+                        let hazards = self.analyse(line, Position::Body);
+                        effects.changelog |= hazards.changelog.is_some();
+                        effects.package |= hazards.package.is_some();
+                        effects.include |= hazards.include;
+                        if name == "global" {
+                            effects.or(self.body_effects(line));
+                        }
+                    }
+                    "undefine" | "dnl" => effects.defines = true,
+                    _ => {
+                        if let Some(taint) = self.tainted.get(name) {
+                            effects.changelog |= taint.side_changelog;
+                            effects.package |= taint.side_package;
+                            effects.include |= taint.side_include;
+                            effects.defines |= taint.defines;
+                        }
+                    }
+                },
+                ConstructKind::Brace {
+                    name,
+                    conditional,
+                    argument,
+                } => {
+                    if case_variant_builtin(name) {
+                        // Inert literal text.
+                    } else if conditional {
+                        match argument {
+                            Some(value) => effects.or(self.body_effects(value)),
+                            None => {
+                                if let Some(taint) = self.tainted.get(name) {
+                                    effects.changelog |= taint.side_changelog;
+                                    effects.package |= taint.side_package;
+                                    effects.include |= taint.side_include;
+                                    effects.defines |= taint.defines;
+                                }
+                            }
+                        }
+                    } else {
+                        match (name, argument) {
+                            ("define" | "global", Some(argument)) => {
+                                effects.defines = true;
+                                if let Some((_, body)) = brace_definition(argument) {
+                                    let hazards = self.analyse(body, Position::Body);
+                                    effects.changelog |= hazards.changelog.is_some();
+                                    effects.package |= hazards.package.is_some();
+                                    effects.include |= hazards.include;
+                                    if name == "global" {
+                                        // The body expands at
+                                        // definition time.
+                                        effects.or(self.body_effects(body));
+                                        let executed = self.analyse(body, Position::Midline);
+                                        effects.changelog |= executed.changelog.is_some();
+                                        effects.package |= executed.package.is_some();
+                                        effects.include |= executed.include;
+                                    }
+                                }
+                            }
+                            ("undefine", _) => effects.defines = true,
+                            ("load", Some(_)) => {
+                                effects.defines = true;
+                                effects.include = true;
+                            }
+                            _ if matches!(name, "nil" | "dnl" | "verbose") => {
+                                // The argument is not expanded.
+                            }
+                            _ if NON_TEXT_BUILTINS.contains(&name) => {
+                                // defined/undefined/with/without
+                                // and echo/warn/error expand
+                                // their argument.
+                                if let Some(argument) = argument {
+                                    effects.or(self.body_effects(argument));
+                                }
+                            }
+                            _ if argument.is_none() => {
+                                if let Some(taint) = self.tainted.get(name) {
+                                    effects.changelog |= taint.side_changelog;
+                                    effects.package |= taint.side_package;
+                                    effects.include |= taint.side_include;
+                                    effects.defines |= taint.defines;
+                                }
+                            }
+                            _ if self.defined.contains(name) => {
+                                let defines = self
+                                    .tainted
+                                    .get(name)
+                                    .map(|taint| {
+                                        effects.changelog |= taint.side_changelog;
+                                        effects.package |= taint.side_package;
+                                        effects.include |= taint.side_include;
+                                        effects.defines |= taint.defines;
+                                        taint.defines
+                                    })
+                                    .unwrap_or(false);
+                                if let Some(argument) = argument {
+                                    if defines {
+                                        // The argument can land
+                                        // in a defined body.
+                                        let hazards = self.analyse(argument, Position::Body);
+                                        effects.changelog |= hazards.changelog.is_some();
+                                        effects.package |= hazards.package.is_some();
+                                        effects.include |= hazards.include;
+                                    }
+                                    effects.or(self.body_effects(argument));
+                                }
+                            }
+                            _ if TRANSFORMING_BUILTINS.contains(&name) => {
+                                if name == "expand" || NEWLINE_BUILTINS.contains(&name) {
+                                    effects.changelog = true;
+                                    effects.package = true;
+                                    effects.defines = true;
+                                }
+                                if let Some(argument) = argument {
+                                    effects.or(self.body_effects(argument));
+                                }
+                            }
+                            _ => {
+                                // An unknown brace form with an
+                                // argument is unmodelled
+                                // generation.
+                                effects.changelog = true;
+                                effects.package = true;
+                                effects.defines = true;
+                            }
+                        }
+                    }
+                }
+                ConstructKind::Escaped | ConstructKind::Other => {}
+            }
+            index = construct.end.max(index + 1);
+        }
+        effects
     }
 
     /// Register brace definitions and undefinitions anywhere
@@ -798,27 +1040,19 @@ impl Scanner {
                         }
                     }
                     ("undefine", Some(argument)) => {
-                        let name = argument.trim();
+                        let name = argument.trim_matches(|c: char| c.is_ascii_whitespace());
                         if !conditional
                             && !is_conditional
                             && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                         {
                             self.tainted.remove(name);
                             self.defined.remove(name);
+                            self.bodies.remove(name);
                         }
                     }
                     _ => {
                         if let Some(argument) = argument
-                            && !matches!(
-                                name,
-                                "nil"
-                                    | "dnl"
-                                    | "verbose"
-                                    | "defined"
-                                    | "undefined"
-                                    | "with"
-                                    | "without"
-                            )
+                            && !matches!(name, "nil" | "dnl" | "verbose")
                             && !case_variant_builtin(name)
                         {
                             self.register_side_effects(argument, true);
@@ -837,7 +1071,7 @@ impl Scanner {
     /// construct.
     fn scan_comment(&mut self, trimmed: &str) -> Hazards {
         let mut hazards = Hazards::default();
-        let body = trimmed[1..].trim_start();
+        let body = trim_ascii_start(&trimmed[1..]);
         if let Some(definition) = macro_definition(body) {
             let conditional = self.depth > 0;
             self.register(&definition.name, definition.body, conditional);
@@ -847,11 +1081,16 @@ impl Scanner {
             if self.depth == 0 {
                 self.tainted.remove(&name);
                 self.defined.remove(&name);
+                self.bodies.remove(&name);
             }
             return hazards;
         }
         let conditional = self.depth > 0;
         self.register_side_effects(trimmed, conditional);
+        // Invocations in a comment are inert as section
+        // text, but their side effects execute: a setter
+        // invoked in a comment defines its target there.
+        hazards.merge(self.comment_hazards(trimmed));
         // Generation in a comment whose text defines a macro
         // or loads one persists; a brace definition inside it
         // is already registered above and needs no hazard.
@@ -883,9 +1122,101 @@ impl Scanner {
         hazards
     }
 
+    /// Side-effect hazards in comment text: invocations of
+    /// side-tainted macros, executed %global bodies, and
+    /// side effects inside expanded arguments. Section text
+    /// and generation without a definition path stay inert
+    /// in a comment.
+    fn comment_hazards(&self, text: &str) -> Hazards {
+        let mut hazards = Hazards::default();
+        let mut index = 0;
+        while index < text.len() {
+            if text.as_bytes()[index] != b'%' {
+                index += 1;
+                continue;
+            }
+            let construct = parse_construct(text, index);
+            match construct.kind {
+                ConstructKind::Plain { name } => {
+                    self.add_side_hazards(&mut hazards, name);
+                    let rest = &text[construct.end..];
+                    if self.tainted.get(name).is_some_and(|taint| taint.defines)
+                        && starts_ascii_whitespace(rest)
+                    {
+                        let argument = trim_ascii_start(rest);
+                        if !argument.is_empty() {
+                            hazards.merge(self.analyse(argument, Position::Body));
+                        }
+                    }
+                }
+                ConstructKind::Brace {
+                    name,
+                    conditional,
+                    argument,
+                } => {
+                    if case_variant_builtin(name) {
+                        // Inert literal text.
+                    } else if conditional {
+                        match argument {
+                            Some(value) => hazards.merge(self.comment_hazards(value)),
+                            None => self.add_side_hazards(&mut hazards, name),
+                        }
+                    } else {
+                        match (name, argument) {
+                            ("global", Some(argument)) => {
+                                if let Some((_, body)) = brace_definition(argument) {
+                                    hazards.merge(self.analyse(body, Position::Midline));
+                                }
+                            }
+                            ("define" | "undefine", _) => {}
+                            ("load", Some(_)) => {
+                                hazards.add_include("%{load:...}".to_owned());
+                            }
+                            _ if matches!(name, "nil" | "dnl" | "verbose") => {}
+                            _ if NON_TEXT_BUILTINS.contains(&name) => {
+                                if let Some(argument) = argument {
+                                    hazards.merge(self.comment_hazards(argument));
+                                }
+                            }
+                            _ if argument.is_none() => {
+                                self.add_side_hazards(&mut hazards, name);
+                            }
+                            _ if self.defined.contains(name) => {
+                                self.add_side_hazards(&mut hazards, name);
+                                if let Some(argument) = argument {
+                                    let defines =
+                                        self.tainted.get(name).is_some_and(|taint| taint.defines);
+                                    if defines {
+                                        hazards.merge(self.analyse(argument, Position::Body));
+                                    } else {
+                                        hazards.merge(self.comment_hazards(argument));
+                                    }
+                                }
+                            }
+                            _ => {
+                                // Transforming and unknown forms:
+                                // their argument expands, so a
+                                // setter inside it executes.
+                                if let Some(argument) = argument {
+                                    hazards.merge(self.comment_hazards(argument));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            index = construct.end.max(index + 1);
+        }
+        hazards
+    }
+
     /// Analyse text in a position, returning its hazards.
     fn analyse(&self, text: &str, position: Position) -> Hazards {
         let mut hazards = Hazards::default();
+        if matches!(position, Position::Header { .. }) || position.counts_anywhere() {
+            hazards.merge(self.composition_hazards(text, position));
+        }
         let mut index = 0;
         let mut first = true;
         while index < text.len() {
@@ -1015,6 +1346,248 @@ impl Scanner {
         }
     }
 
+    /// A section or directive name composed across glued
+    /// fragments and expansions: `%cha%{nil}nge%{nil}log`,
+    /// `%{?foo:%change}log`, `%{echo:}%changelog`. The line
+    /// is judged by the literal fragments a glued sequence
+    /// can compose, across any number of junctions, empty
+    /// or conditional expansions, and boundary splits; a
+    /// composition that cannot be ruled out refuses instead
+    /// of enumerating spellings. Header position judges the
+    /// first sequence; a body or argument judges every
+    /// sequence, since any of them can land at a header.
+    fn composition_hazards(&self, text: &str, position: Position) -> Hazards {
+        let mut hazards = Hazards::default();
+        let first_only = matches!(position, Position::Header { .. });
+        let mut fragments = String::new();
+        let mut has_percent = false;
+        let mut constructs = 0usize;
+        let mut literal = false;
+        let mut index = 0;
+        // Evaluate the sequence accumulated so far, if any.
+        macro_rules! evaluate {
+            () => {
+                if constructs > 0 && has_percent && (literal || constructs >= 2) {
+                    self.composed_name_hazards(&mut hazards, &fragments);
+                }
+                if first_only && (constructs > 0 || literal) {
+                    return hazards;
+                }
+                fragments.clear();
+                has_percent = false;
+                constructs = 0;
+                literal = false;
+            };
+        }
+        while index < text.len() {
+            let byte = text.as_bytes()[index];
+            if byte == b'%' {
+                let construct = parse_construct(text, index);
+                match construct.kind {
+                    ConstructKind::Escaped | ConstructKind::Other => {
+                        evaluate!();
+                    }
+                    _ => {
+                        let (text_fragments, percent) =
+                            self.construct_fragments(&construct.kind, 0, &mut Vec::new());
+                        fragments.push_str(&text_fragments);
+                        has_percent |= percent;
+                        constructs += 1;
+                    }
+                }
+                index = construct.end.max(index + 1);
+            } else if byte.is_ascii_alphanumeric() || byte == b'_' {
+                let start = index;
+                while index < text.len()
+                    && (text.as_bytes()[index].is_ascii_alphanumeric()
+                        || text.as_bytes()[index] == b'_')
+                {
+                    index += 1;
+                }
+                fragments.push_str(&text[start..index].to_ascii_lowercase());
+                literal = true;
+            } else {
+                evaluate!();
+                index += 1;
+            }
+        }
+        evaluate!();
+        let _ = (constructs, literal, has_percent);
+        hazards
+    }
+
+    /// Hazards for one composed fragment string, when it
+    /// can spell a section or directive name.
+    fn composed_name_hazards(&self, hazards: &mut Hazards, composed: &str) {
+        if composed.len() < 2 {
+            return;
+        }
+        for target in SECTION_HEADERS.iter().chain(DIRECTIVES.iter()) {
+            let matched = if target.len() < 4 {
+                composed == *target || (composed.len() >= 2 && target.starts_with(composed))
+            } else {
+                composed == *target
+                    || composed.contains(target)
+                    || (composed.len() >= 3 && target.contains(composed))
+                    || (composed.len() >= 4 && is_subsequence(composed, target))
+                    || is_subsequence(target, composed)
+            };
+            if matched {
+                let construct = format!("%{target}");
+                match *target {
+                    "changelog" => {
+                        hazards.add(Target::Changelog, HazardKind::SplicedName, construct)
+                    }
+                    "package" => hazards.add(Target::Package, HazardKind::SplicedName, construct),
+                    "include" => hazards.add_include(construct),
+                    _ => hazards.add_both(HazardKind::SplicedName, construct),
+                }
+            }
+        }
+    }
+
+    /// Literal fragments one construct can contribute to a
+    /// composed name, and whether its expansion can carry
+    /// the `%` a section name needs. A defined macro
+    /// contributes its body fragments; an argument
+    /// contributes its own; a builtin name contributes
+    /// nothing, since the name itself is not output.
+    fn construct_fragments(
+        &self,
+        kind: &ConstructKind,
+        depth: usize,
+        visited: &mut Vec<String>,
+    ) -> (String, bool) {
+        match kind {
+            ConstructKind::Plain { name } => {
+                if let Some(fragments) = self.body_fragments(name, depth, visited) {
+                    (fragments.0, true)
+                } else {
+                    (name.to_ascii_lowercase(), true)
+                }
+            }
+            ConstructKind::ShellOrExpr { .. } | ConstructKind::Constructed => (String::new(), true),
+            ConstructKind::Escaped => (String::new(), true),
+            ConstructKind::Other => (String::new(), false),
+            ConstructKind::Brace {
+                name,
+                conditional,
+                argument,
+            } => {
+                if case_variant_builtin(name) {
+                    return (String::new(), false);
+                }
+                if *conditional {
+                    return match argument {
+                        Some(value) => self.text_fragments(value, depth, visited),
+                        None => self
+                            .body_fragments(name, depth, visited)
+                            .unwrap_or_else(|| (name.to_ascii_lowercase(), false)),
+                    };
+                }
+                match (*name, argument) {
+                    ("define" | "global" | "undefine" | "load", _) => (String::new(), false),
+                    _ if matches!(*name, "nil" | "dnl" | "verbose") => (String::new(), false),
+                    _ if NON_TEXT_BUILTINS.contains(name)
+                        || TRANSFORMING_BUILTINS.contains(name) =>
+                    {
+                        match argument {
+                            Some(argument) => self.text_fragments(argument, depth, visited),
+                            None => (String::new(), false),
+                        }
+                    }
+                    _ => {
+                        // A defined or unknown macro invocation:
+                        // body fragments where tracked, argument
+                        // fragments where given, the name itself
+                        // where neither is known.
+                        let mut fragments = String::new();
+                        let mut percent = false;
+                        if let Some((body, body_percent)) =
+                            self.body_fragments(name, depth, visited)
+                        {
+                            fragments.push_str(&body);
+                            percent |= body_percent;
+                        }
+                        // An untracked brace invocation expands
+                        // to unknown text: it contributes no
+                        // fragment, so the surrounding fragments
+                        // are judged as a composition it could
+                        // complete.
+                        if let Some(argument) = argument {
+                            let (argument_fragments, argument_percent) =
+                                self.text_fragments(argument, depth, visited);
+                            fragments.push_str(&argument_fragments);
+                            percent |= argument_percent;
+                        }
+                        (fragments, percent)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fragments a defined macro's bodies can contribute, or
+    /// `None` when the name is not tracked. Cycles and deep
+    /// nesting stop at the name itself.
+    fn body_fragments(
+        &self,
+        name: &str,
+        depth: usize,
+        visited: &mut Vec<String>,
+    ) -> Option<(String, bool)> {
+        let bodies = self.bodies.get(name)?;
+        if depth >= 4 || visited.iter().any(|seen| seen == name) {
+            return Some((name.to_ascii_lowercase(), false));
+        }
+        visited.push(name.to_owned());
+        let mut fragments = String::new();
+        let mut percent = false;
+        for body in bodies {
+            let (body_fragments, body_percent) = self.text_fragments(body, depth + 1, visited);
+            fragments.push_str(&body_fragments);
+            percent |= body_percent;
+        }
+        visited.pop();
+        Some((fragments, percent))
+    }
+
+    /// Literal fragments in arbitrary text: word runs and
+    /// construct contributions, in order.
+    fn text_fragments(
+        &self,
+        text: &str,
+        depth: usize,
+        visited: &mut Vec<String>,
+    ) -> (String, bool) {
+        let mut fragments = String::new();
+        let mut percent = false;
+        let mut index = 0;
+        while index < text.len() {
+            let byte = text.as_bytes()[index];
+            if byte == b'%' {
+                let construct = parse_construct(text, index);
+                let (construct_fragments, construct_percent) =
+                    self.construct_fragments(&construct.kind, depth, visited);
+                fragments.push_str(&construct_fragments);
+                percent |= construct_percent;
+                index = construct.end.max(index + 1);
+            } else if byte.is_ascii_alphanumeric() || byte == b'_' {
+                let start = index;
+                while index < text.len()
+                    && (text.as_bytes()[index].is_ascii_alphanumeric()
+                        || text.as_bytes()[index] == b'_')
+                {
+                    index += 1;
+                }
+                fragments.push_str(&text[start..index].to_ascii_lowercase());
+            } else {
+                index += 1;
+            }
+        }
+        (fragments, percent)
+    }
+
     /// A plain `%name` invocation or directive.
     fn analyse_plain(
         &self,
@@ -1024,8 +1597,22 @@ impl Scanner {
         position: Position,
         at_header: bool,
     ) {
+        // Side effects execute at every invocation position,
+        // comment and midline included, where section text
+        // does not count.
+        self.add_side_hazards(hazards, name);
         let counts = at_header || position.counts_anywhere();
         if !counts {
+            // A defining macro's argument can land in a
+            // defined body wherever the invocation sits.
+            if self.tainted.get(name).is_some_and(|taint| taint.defines)
+                && starts_ascii_whitespace(rest)
+            {
+                let argument = trim_ascii_start(rest);
+                if !argument.is_empty() {
+                    hazards.merge(self.analyse(argument, Position::Body));
+                }
+            }
             return;
         }
         // A literal section header on its own line is
@@ -1038,7 +1625,7 @@ impl Scanner {
         {
             let represented = matches!(position, Position::Header { represented: true })
                 && at_header
-                && (rest.is_empty() || rest.starts_with(char::is_whitespace));
+                && (rest.is_empty() || starts_ascii_whitespace(rest));
             if !represented && let Some(target) = name_target(name) {
                 self.add_name_hazard(
                     hazards,
@@ -1070,38 +1657,47 @@ impl Scanner {
             // whose section content the body analysis sees.
             return;
         }
-        if let Some(taint) = self.tainted.get(name) {
-            if taint.include {
-                hazards.add_include(format!("%{name}"));
+        if DIRECTIVES
+            .iter()
+            .any(|directive| directive.eq_ignore_ascii_case(name))
+        {
+            // A literal conditional directive on its own line
+            // is represented by the literal depth; the same
+            // name in a body, an argument, or a conditional
+            // value is a conditional only expansion can put
+            // there, and generated conditionals have no
+            // literal depth to represent them.
+            let represented = matches!(position, Position::Header { represented: true })
+                && at_header
+                && (rest.is_empty() || starts_ascii_whitespace(rest));
+            if !represented {
+                hazards.add_both(HazardKind::LiteralSection, format!("%{name}"));
             }
-            if taint.changelog {
-                hazards.add(
-                    Target::Changelog,
-                    HazardKind::TaintedInvocation,
-                    format!("%{name}"),
-                );
-            }
-            if taint.package {
-                hazards.add(
-                    Target::Package,
-                    HazardKind::TaintedInvocation,
-                    format!("%{name}"),
-                );
-            }
+            return;
         }
+        self.add_taint_hazards(hazards, name);
         // The argument of a header-position invocation can
         // be placed at a header by the macro body. A defined
         // macro's argument is judged in full; an unknown
         // one's clean transforming forms are argument text.
-        if at_header && rest.starts_with(char::is_whitespace) {
-            let argument = rest.trim_start();
+        // A defining macro's argument can land in a defined
+        // body at any position.
+        if starts_ascii_whitespace(rest) {
+            let argument = trim_ascii_start(rest);
             if !argument.is_empty() {
-                let argument_position = if self.defined.contains(name) {
+                let defines = self.tainted.get(name).is_some_and(|taint| taint.defines);
+                let argument_position = if defines {
+                    Position::Body
+                } else if at_header && self.defined.contains(name) {
                     Position::Argument
-                } else {
+                } else if at_header {
                     Position::ArgumentLite
+                } else {
+                    Position::Midline
                 };
-                hazards.merge(self.analyse(argument, argument_position));
+                if at_header || defines {
+                    hazards.merge(self.analyse(argument, argument_position));
+                }
             }
         }
     }
@@ -1136,6 +1732,7 @@ impl Scanner {
                     hazards.merge(self.analyse(value, value_position));
                 }
                 None => {
+                    self.add_side_hazards(hazards, name);
                     if at_header || position.counts_anywhere() {
                         self.add_taint_hazards(hazards, name);
                     }
@@ -1148,10 +1745,15 @@ impl Scanner {
                 // A definition in a body taints the body when
                 // the defined body can introduce a target;
                 // on a line it is a registered side effect.
-                if position == Position::Body
-                    && let Some((_, body)) = brace_definition(argument)
-                {
-                    hazards.merge(self.analyse(body, Position::Body));
+                // A %global body expands at definition time,
+                // so its executed hazards count wherever the
+                // definition sits.
+                if let Some((_, body)) = brace_definition(argument) {
+                    if position == Position::Body {
+                        hazards.merge(self.analyse(body, Position::Body));
+                    } else if name == "global" {
+                        hazards.merge(self.analyse(body, Position::Midline));
+                    }
                 }
             }
             ("undefine", _) => {}
@@ -1160,27 +1762,34 @@ impl Scanner {
             }
             _ if NON_TEXT_BUILTINS.contains(&name) => {
                 // nil/dnl/verbose do not expand their
-                // argument; defined/undefined take a name;
-                // echo/warn/error expand theirs as text.
-                if matches!(name, "echo" | "warn" | "error")
+                // argument; defined/undefined/with/without
+                // and echo/warn/error expand theirs, side
+                // effects included.
+                if !matches!(name, "nil" | "dnl" | "verbose")
                     && let Some(argument) = argument
                 {
                     hazards.merge(self.analyse(argument, Position::Midline));
                 }
             }
             _ if argument.is_none() => {
+                self.add_side_hazards(hazards, name);
                 if at_header || position.counts_anywhere() {
                     self.add_taint_hazards(hazards, name);
                 }
             }
             _ if self.defined.contains(name) => {
                 // A parametric invocation of a tracked macro:
-                // its taint and its argument both count.
+                // its taint and its argument both count, and
+                // its side effects count at every position.
+                self.add_side_hazards(hazards, name);
                 if at_header || position.counts_anywhere() {
                     self.add_taint_hazards(hazards, name);
                 }
                 if let Some(argument) = argument {
-                    let argument_position = if at_header || position.counts_anywhere() {
+                    let defines = self.tainted.get(name).is_some_and(|taint| taint.defines);
+                    let argument_position = if defines {
+                        Position::Body
+                    } else if at_header || position.counts_anywhere() {
                         Position::Argument
                     } else {
                         Position::Midline
@@ -1228,6 +1837,30 @@ impl Scanner {
         }
     }
 
+    /// Hazards from side effects invoking `name` performs,
+    /// counted at every invocation position.
+    fn add_side_hazards(&self, hazards: &mut Hazards, name: &str) {
+        if let Some(taint) = self.tainted.get(name) {
+            if taint.side_include {
+                hazards.add_include(format!("%{name}"));
+            }
+            if taint.side_changelog {
+                hazards.add(
+                    Target::Changelog,
+                    HazardKind::TaintedInvocation,
+                    format!("%{name}"),
+                );
+            }
+            if taint.side_package {
+                hazards.add(
+                    Target::Package,
+                    HazardKind::TaintedInvocation,
+                    format!("%{name}"),
+                );
+            }
+        }
+    }
+
     fn add_taint_hazards(&self, hazards: &mut Hazards, name: &str) {
         if let Some(taint) = self.tainted.get(name) {
             if taint.include {
@@ -1254,7 +1887,7 @@ impl Scanner {
 /// A brace definition argument (`name body`, parametric
 /// forms included): the defined name and its body.
 fn brace_definition(argument: &str) -> Option<(String, &str)> {
-    let argument = argument.trim_start();
+    let argument = trim_ascii_start(argument);
     let end = argument
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(argument.len());
@@ -1264,9 +1897,183 @@ fn brace_definition(argument: &str) -> Option<(String, &str)> {
     }
     let body = if let Some(params) = tail.strip_prefix('(') {
         let close = params.find(')')?;
-        params[close + 1..].trim_start()
+        trim_ascii_start(&params[close + 1..])
     } else {
-        tail.trim_start()
+        trim_ascii_start(tail)
     };
     Some((name.to_owned(), body))
+}
+
+/// Whether every character of `needle` appears in
+/// `haystack` in order: a composed name with an expansion
+/// supplying the missing letters.
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut chars = haystack.chars();
+    needle
+        .chars()
+        .all(|wanted| chars.by_ref().any(|candidate| candidate == wanted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hazards(spec: &str) -> (bool, bool, bool) {
+        let scan = scan_spec(spec);
+        (
+            scan.lines
+                .iter()
+                .any(|line| line.hazards.changelog.is_some()),
+            scan.lines.iter().any(|line| line.hazards.package.is_some()),
+            scan.include_present,
+        )
+    }
+
+    fn spec(body: &str) -> String {
+        format!("Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n{body}")
+    }
+
+    #[test]
+    fn composed_section_names_refuse() {
+        for form in [
+            "%cha%{nil}nge%{nil}log\n- old\n",
+            "%change%{nil}l%{nil}og\n- old\n",
+            "%{?foo:%change}log\n- old\n",
+            "%change%{?foo:l}og\n- old\n",
+            "%define id(x) %1\n%{id:%change}log\n- old\n",
+            "%define e %{nil}\n%e%changelog\n- old\n",
+            "%define e %{nil}\n%{e}%changelog\n- old\n",
+            "%{echo:}%changelog\n- old\n",
+            "%{warn:}%changelog\n- old\n",
+            "%cha%{e}nge%{nil}log\n- old\n",
+        ] {
+            let (changelog, _, _) = hazards(&spec(form));
+            assert!(changelog, "changelog hazard for {form:?}");
+        }
+        for form in [
+            "%pa%{nil}ck%{nil}age sub\nSummary: sub\n",
+            "%{?foo:%pack}age sub\nSummary: sub\n",
+            "%define e %{nil}\n%e%package sub\nSummary: sub\n",
+            "%{echo:}%package sub\nSummary: sub\n",
+        ] {
+            let (_, package, _) = hazards(&spec(form));
+            assert!(package, "package hazard for {form:?}");
+        }
+        let (_, _, include) = hazards(&spec("%in%{nil}cl%{nil}ude file\n"));
+        assert!(include, "include composed name");
+    }
+
+    #[test]
+    fn side_effects_count_at_every_position() {
+        for form in [
+            "%define setter %{define:oldlog %changelog}\nSummary: demo %setter\n%oldlog\n- old\n",
+            "%define setter %{define:oldlog %changelog}\n%prep\necho %setter\n%oldlog\n- old\n",
+            "%define setter %{define:oldlog %changelog}\n# %setter\n%oldlog\n- old\n",
+            "%define setter %{define:oldlog %changelog}\n%changelog\n- entry %setter\n%oldlog\n- old\n",
+            "Summary: demo %{global:x %{lua:rpm.define(\"oldlog %changelog\")}}\n%oldlog\n- old\n",
+            "# %{global:x %{lua:rpm.define(\"oldlog %changelog\")}}\n%oldlog\n- old\n",
+            "Summary: %{defined:%{define:oldlog %changelog}}\n%oldlog\n- old\n",
+            "# %{with:%{define:oldlog %changelog}}\n%oldlog\n- old\n",
+            "%define id(x) %{global:inner %1}\nSummary: demo %{id:%changelog}\n%inner\n- old\n",
+        ] {
+            let (changelog, _, _) = hazards(&spec(form));
+            assert!(changelog, "changelog hazard for {form:?}");
+        }
+        let (_, _, include) = hazards(&spec("Summary: demo %{global:x %{load:file}}\n"));
+        assert!(include, "brace-global load executes at definition");
+        let (_, package, _) = hazards(&spec(
+            "%define setter %{define:subpkg %package sub}\nSummary: demo %setter\n%subpkg\n",
+        ));
+        assert!(package, "setter package form");
+    }
+
+    #[test]
+    fn generated_conditional_directives_refuse() {
+        for form in [
+            "%define c %if 0\n%c\n%package sub\nSummary: sub\n%endif\n",
+            "%define c %ifarch aarch64\n%c\n%package sub\nSummary: sub\n%endif\n",
+            "%{?foo:%if 0}\n%package sub\nSummary: sub\n%endif\n",
+            "%define id() %*\n%id %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%package sub\nSummary: sub\n%define c %if 0\n%c\nBuildArch: noarch\n%endif\n",
+        ] {
+            let (_, package, _) = hazards(&spec(form));
+            assert!(package, "package hazard for {form:?}");
+        }
+    }
+
+    #[test]
+    fn rpm_line_model() {
+        // Comment-line definition continuation consumes the
+        // next line as body; the defined name is tainted and
+        // the continuation line is not a section.
+        let text =
+            spec("# %define oldlog clean \\\n%changelog\n%description\ndemo\n%oldlog\n- old\n");
+        let scan = scan_spec(&text);
+        assert!(
+            scan.lines
+                .iter()
+                .all(|line| line.section != Some("changelog")),
+            "continuation line is definition body, not a section"
+        );
+        let (changelog, _, _) = hazards(&text);
+        assert!(changelog, "comment-define continuation taints oldlog");
+        // NBSP is not rpm whitespace: no section, no hazard.
+        let text = spec("%files\n/usr/bin/demo\n\u{a0}%changelog\n/usr/bin/other\n");
+        let scan = scan_spec(&text);
+        assert!(
+            scan.lines
+                .iter()
+                .all(|line| line.section != Some("changelog")),
+            "NBSP-indented %changelog is not a section"
+        );
+        assert_eq!(hazards(&text), (false, false, false));
+    }
+
+    #[test]
+    fn sibling_forms_refuse() {
+        for form in [
+            // Setter executed through conditional, expand,
+            // and echo argument expansion midline.
+            "%define setter %{define:oldlog %changelog}\nSummary: %{?foo:%setter}\n%oldlog\n- old\n",
+            "%define setter %{define:oldlog %changelog}\nSummary: %{expand:%setter}\n%oldlog\n- old\n",
+            "%define setter %{define:oldlog %changelog}\nSummary: %{echo:%setter}\n%oldlog\n- old\n",
+            // Brace-global body defining the tainted name.
+            "Summary: %{global:x %{define:oldlog %changelog}}\n%oldlog\n- old\n",
+            // Setter defined in a comment, invoked midline.
+            "# %define setter %{define:oldlog %changelog}\nSummary: demo %setter\n%oldlog\n- old\n",
+            // Defined macro body fragment composing a section.
+            "%define f %change\n%f%{nil}log\n- old\n",
+            "%change%{foo}og\n- old\n",
+            // Defining macro argument carrying a directive.
+            "%define id(x) %{global:inner %1}\nSummary: %{id:%if 0}\n%package sub\nSummary: sub\n%endif\n",
+            // Comment global continuation.
+            "# %global oldlog clean \\\n%changelog\n%description\ndemo\n%oldlog\n- old\n",
+        ] {
+            let (changelog, package, _) = hazards(&spec(form));
+            assert!(changelog || package, "hazard for {form:?}");
+        }
+        // Spliced conditional directive around a package.
+        let (_, package, _) = hazards(&spec("%i%{nil}f 0\n%package sub\nSummary: sub\n%endif\n"));
+        assert!(package, "spliced %if");
+        // NBSP-indented package is not a literal header.
+        let text = spec("\u{a0}%package sub\nSummary: sub\n");
+        assert!(scan_spec(&text).package_headers.is_empty());
+    }
+
+    #[test]
+    fn controls_stay_clean() {
+        for form in [
+            "%description\ndemo\n%changelog\n- old\n",
+            "%define foo bar\nSummary: %{lower:HELLO} %{foo}\n%description\ndemo\n",
+            "%define setter %{define:foo bar}\nSummary: demo %setter\n%description\ndemo\n",
+            "Summary: %{defined:foo} %{with:bar}\n%description\ndemo\n",
+            "%if 0\n%package sub\nSummary: sub\n%endif\n%description\ndemo\n",
+            "%package sub\nSummary: sub\n%description sub\ndemo\n",
+        ] {
+            assert_eq!(hazards(&spec(form)), (false, false, false), "{form:?}");
+        }
+        let text = spec("%if 0\n%package sub\nSummary: sub\n%endif\n");
+        let scan = scan_spec(&text);
+        assert_eq!(scan.package_headers, vec![true]);
+    }
 }

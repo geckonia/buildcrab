@@ -523,61 +523,6 @@ fn must_empty_glued_dnl(text: &str, scanner: &Scanner) -> bool {
 /// position: definitions and loads execute under every
 /// consuming `%dnl`, and an indented `%dnl` does not guard
 /// a following directive or include either.
-/// Whether expanding `text` performs an undefine, nested
-/// in arguments and conditional values included.
-fn text_undefines(text: &str, scanner: &Scanner, depth: usize) -> bool {
-    if depth >= 64 {
-        return true;
-    }
-    let mut index = 0;
-    while index < text.len() {
-        if text.as_bytes()[index] == b'%' {
-            let construct = parse_construct(text, index);
-            match &construct.kind {
-                ConstructKind::Plain { name } => {
-                    if *name == "undefine"
-                        || scanner
-                            .tainted
-                            .get(*name)
-                            .is_some_and(|taint| taint.defines)
-                    {
-                        return true;
-                    }
-                }
-                ConstructKind::Brace { name, argument, .. } => {
-                    if *name == "undefine"
-                        || scanner
-                            .tainted
-                            .get(*name)
-                            .is_some_and(|taint| taint.defines)
-                    {
-                        return true;
-                    }
-                    if let Some(argument) = argument
-                        && !matches!(*name, "nil" | "dnl" | "verbose")
-                        && text_undefines(argument, scanner, depth + 1)
-                    {
-                        return true;
-                    }
-                }
-                ConstructKind::ShellOrExpr { .. } => {
-                    let inner = text[index + 2..construct.end]
-                        .strip_suffix([')', ']'])
-                        .unwrap_or(&text[index + 2..construct.end]);
-                    if text_undefines(inner, scanner, depth + 1) {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-            index = construct.end.max(index + 1);
-        } else {
-            index += 1;
-        }
-    }
-    false
-}
-
 fn dnl_continuation_hazards(
     next_line: &str,
     indented_dnl: bool,

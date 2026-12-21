@@ -282,6 +282,15 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
     for (package, conditional) in packages.iter_mut().zip(conditional_headers) {
         package.conditional |= *conditional;
     }
+    // The parser AST likewise misses a VT/FF-indented %if
+    // guarding a BuildArch: the literal scan marks those
+    // architectures conditional.
+    for (package, conditional) in packages
+        .iter_mut()
+        .zip(&scan.package_build_arch_conditional)
+    {
+        package.build_arch_conditional |= *conditional;
+    }
     if let Some(hazard) = scan.first_package_hazard() {
         return Err(BackendError::Unsupported(format!(
             "unsupported construct: {} can introduce a %package \
@@ -296,7 +305,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         release,
         epoch: partial.epoch,
         build_arch: partial.build_arch,
-        build_arch_conditional: partial.build_arch_conditional,
+        build_arch_conditional: partial.build_arch_conditional || scan.build_arch_conditional,
         exclusive_arch: partial.exclusive_arch,
         exclude_arch: partial.exclude_arch,
         build_requires: partial.build_requires,
@@ -1455,6 +1464,20 @@ echo gcc
 %files
 /usr/bin/demo
 ";
+
+    #[test]
+    fn vt_indented_conditional_build_arch_is_conditional() {
+        for indent in ["\u{b}", "\u{c}"] {
+            let spec = format!(
+                "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n%package sub\nSummary: sub\n{indent}%if 0\nBuildArch: noarch\n%endif\n%description\ndemo\n"
+            );
+            let summary = parse_spec(&spec).unwrap();
+            assert!(
+                summary.packages[0].build_arch_conditional,
+                "indent {indent:?}"
+            );
+        }
+    }
 
     #[test]
     fn parses_declaration_without_expanding_macros() {

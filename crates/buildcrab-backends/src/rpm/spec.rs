@@ -8,7 +8,12 @@
 //! consider rather than the expansion for one target.
 //!
 //! Constructs the summary cannot represent fail closed as
-//! [`BackendError::Unsupported`] naming the construct: Lua macro
+//! [`BackendError::Unsupported`] naming the construct. What
+//! can introduce a package the parser AST does not surface --
+//! generation by mechanism, spliced names, macro taint,
+//! comment-line definitions, an include anywhere -- is
+//! decided by the shared whole-file scan in
+//! [`crate::rpm::scan`], not by literal checks here: Lua macro
 //! forms in declaration values (`%{lua:...}` and the Lua-backed
 //! `%{gsub ...}` / `%{rep ...}` / `%{sub ...}` builtins), bare
 //! macro statements in declaration position, which can declare
@@ -45,6 +50,17 @@ pub struct SpecPackage {
     pub name: String,
     /// `BuildArch:` values in declaration order.
     pub build_arch: Vec<String>,
+    /// A `BuildArch:` value sits inside a conditional, so the
+    /// package may also build for the architecture it would
+    /// carry without that branch: the values are possibilities,
+    /// not the one architecture.
+    pub build_arch_conditional: bool,
+    /// The `%package` itself sits inside a conditional, so the
+    /// package may not exist for a given target at all. Kept
+    /// separate from `build_arch_conditional`: an agreeing
+    /// conditional `BuildArch:` still leaves existence
+    /// ambiguous.
+    pub conditional: bool,
 }
 
 /// Declaration-relevant summary of a spec file.
@@ -56,6 +72,11 @@ pub struct SpecSummary {
     pub epoch: Option<String>,
     /// `BuildArch:` values in declaration order.
     pub build_arch: Vec<String>,
+    /// A main-package `BuildArch:` value sits inside a
+    /// conditional, so the package may also build for the
+    /// requested architecture: the values are possibilities,
+    /// not the one architecture.
+    pub build_arch_conditional: bool,
     /// `ExclusiveArch:` values in declaration order.
     pub exclusive_arch: Vec<String>,
     /// `ExcludeArch:` values in declaration order.
@@ -79,6 +100,11 @@ pub struct SpecSummary {
     /// A `%generate_buildrequires` section is present: the full
     /// build-requires set is only known after running it.
     pub dynamic_build_requires: bool,
+    /// An `%include` is present anywhere it can take
+    /// effect, from the shared whole-file scan: included
+    /// declarations are not in this summary, so consumers
+    /// that predict from it refuse on this flag.
+    pub include_present: bool,
     /// Non-fatal parser diagnostics, code and position only.
     /// Parser message text is never carried: it can echo recipe
     /// text verbatim.
@@ -100,6 +126,9 @@ struct Partial {
     release: Option<String>,
     epoch: Option<String>,
     build_arch: Vec<String>,
+    build_arch_conditional: bool,
+    /// Conditional nesting depth of the item being walked.
+    conditional_depth: usize,
     exclusive_arch: Vec<String>,
     exclude_arch: Vec<String>,
     build_requires: Vec<Dependency>,
@@ -109,8 +138,9 @@ struct Partial {
     excluded_patches: Vec<u32>,
     /// Subpackages before the main name is known: whether the
     /// declared argument is relative to the main name, the
-    /// argument, and its `BuildArch:` values.
-    packages: Vec<(bool, String, Vec<String>)>,
+    /// argument, its `BuildArch:` values, whether a value is
+    /// conditional, and whether the `%package` itself is.
+    packages: Vec<(bool, String, Vec<String>, bool, bool)>,
     dynamic_build_requires: bool,
     includes: usize,
     source_list: usize,
@@ -120,6 +150,164 @@ struct Partial {
 /// Parse a spec file into its declaration summary. Macros are
 /// preserved, never expanded.
 pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
+    // The parser recurses on nested constructs; refuse
+    // pathological nesting before it can overflow.
+    let mut depth = 0usize;
+    let mut max_depth = 0usize;
+    let bytes = source.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b"%"[0]
+            && matches!(bytes.get(index + 1), Some(b'{') | Some(b'(') | Some(b'['))
+        {
+            depth += 1;
+            max_depth = max_depth.max(depth);
+            index += 2;
+        } else if bytes[index] == b"%"[0] && bytes.get(index + 1) == Some(&b"%"[0]) {
+            index += 2;
+        } else if matches!(bytes[index], b'}' | b')' | b']') {
+            depth = depth.saturating_sub(1);
+            index += 1;
+        } else {
+            index += 1;
+        }
+    }
+    let mut if_depth = 0usize;
+    let mut max_if_depth = 0usize;
+    for line in source.lines() {
+        let line = line.trim_start();
+        if line.starts_with("%if") {
+            if_depth += 1;
+            max_if_depth = max_if_depth.max(if_depth);
+        } else if line.starts_with("%endif") {
+            if_depth = if_depth.saturating_sub(1);
+        }
+    }
+    // The parser recurses on rich-dependency parentheses in
+    // a dependency tag value, across the lines that value
+    // spans. Count cumulative depth from a dependency tag
+    // in declaration position (preamble or `%package` body)
+    // until it closes; description, comment, and changelog
+    // text is not parser recursion and does not count.
+    const SECTION_HEADERS: &[&str] = &[
+        "description",
+        "package",
+        "prep",
+        "conf",
+        "build",
+        "install",
+        "check",
+        "clean",
+        "generate_buildrequires",
+        "files",
+        "changelog",
+        "sourcelist",
+        "patchlist",
+        "verifyscript",
+        "sepolicy",
+        "pre",
+        "post",
+        "preun",
+        "postun",
+        "pretrans",
+        "posttrans",
+        "preuntrans",
+        "postuntrans",
+        "trigger",
+        "triggerprein",
+        "triggerin",
+        "triggerun",
+        "triggerpostun",
+        "filetrigger",
+        "filetriggerin",
+        "filetriggerun",
+        "filetriggerpostun",
+        "transfiletrigger",
+        "transfiletriggerin",
+        "transfiletriggerun",
+        "transfiletriggerpostun",
+    ];
+    const DEPENDENCY_TAGS: &[&str] = &[
+        "requires",
+        "buildrequires",
+        "buildprereq",
+        "conflicts",
+        "buildconflicts",
+        "recommends",
+        "suggests",
+        "supplements",
+        "enhances",
+        "provides",
+        "obsoletes",
+        "orderwithrequires",
+    ];
+    let mut paren_depth = 0usize;
+    let mut in_declaration = true;
+    let mut counting = false;
+    let mut depth = 0usize;
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = line.strip_prefix('%') {
+            let word_end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let word = &rest[..word_end];
+            if SECTION_HEADERS
+                .iter()
+                .any(|header| header.eq_ignore_ascii_case(word))
+            {
+                in_declaration = word.eq_ignore_ascii_case("package");
+                counting = false;
+                depth = 0;
+                continue;
+            }
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if !counting {
+            if !in_declaration {
+                continue;
+            }
+            // A dependency tag: name, optional arch qualifier
+            // or `(context)`, then the colon.
+            let tag_end = trimmed
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(trimmed.len());
+            let tag = &trimmed[..tag_end];
+            let rest = trimmed[tag_end..].trim_start();
+            let rest = rest.strip_prefix('.').map_or(rest, |qualified| {
+                qualified
+                    .find(':')
+                    .map_or(qualified, |colon| &qualified[colon..])
+            });
+            let is_dependency = DEPENDENCY_TAGS
+                .iter()
+                .any(|dependency| dependency.eq_ignore_ascii_case(tag))
+                && (rest.starts_with(':') || rest.starts_with('('));
+            if !is_dependency {
+                continue;
+            }
+            counting = true;
+            depth = 0;
+        }
+        for byte in line.bytes() {
+            match byte {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            paren_depth = paren_depth.max(depth);
+        }
+        if depth == 0 && !line.trim_end().ends_with('\\') {
+            counting = false;
+        }
+    }
+    if max_depth > 512 || max_if_depth > 512 || paren_depth > 512 {
+        return Err(BackendError::Unsupported(
+            "unsupported construct: macro nesting past 512".into(),
+        ));
+    }
     let result = rpm_spec::parser::parse_str(source);
     // A bare `%lua{...}` statement in declaration position is not
     // modelled by the parser AST: it surfaces as a line the parser
@@ -201,8 +389,66 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         }
     }
 
+    // The parser AST does not wrap sections in the conditional
+    // that guards them once a section body has started: a
+    // `%package` after `%description` under `%if` reaches the
+    // summary unconditional, while rpmspec excludes the package
+    // entirely. A literal conditional-depth scan over the
+    // source marks those packages conditional; rpm conditionals
+    // apply in description, shell, and changelog bodies alike,
+    // so the scan is whole-file. A literal `%package` a
+    // consuming `%dnl` guards is surfaced by the AST and not
+    // built by stock: the scan records its literal position
+    // and exactly that package drops, as the changelog stamp
+    // already ignores it.
+    let scan = crate::rpm::scan::scan_spec(source);
+    let literal_headers = scan.package_headers.len() + scan.consumed_package_positions.len();
+    // The AST surfaces a consumed header in declaration
+    // position and not in a section body: either every
+    // consumed header is present and drops by position, or
+    // none is and the real headers line up alone.
+    let consumed_surfaced = partial.packages.len() == literal_headers;
+    if !consumed_surfaced && partial.packages.len() != scan.package_headers.len() {
+        // A literal header the AST does not surface (a
+        // case-variant `%Package`, a conditional header after
+        // `%files`) is a package rpmspec builds and the summary
+        // cannot represent; predicting without it looks for the
+        // wrong artifacts.
+        return Err(BackendError::Unsupported(
+            "unsupported construct: %package declaration in a form \
+             the summary cannot represent; refusing"
+                .into(),
+        ));
+    }
+    let mut declared_packages = Vec::new();
+    let mut conditional_headers = scan.package_headers.iter();
+    let mut build_arch_headers = scan.package_build_arch_conditional.iter();
+    for (position, (relative, declared, build_arch, mut build_arch_conditional, mut conditional)) in
+        partial.packages.into_iter().enumerate()
+    {
+        if consumed_surfaced && scan.consumed_package_positions.contains(&position) {
+            continue;
+        }
+        if let Some(header_conditional) = conditional_headers.next() {
+            conditional |= *header_conditional;
+        }
+        // The parser AST likewise misses a VT/FF-indented %if
+        // guarding a BuildArch: the literal scan marks those
+        // architectures conditional.
+        if let Some(header_conditional) = build_arch_headers.next() {
+            build_arch_conditional |= *header_conditional;
+        }
+        declared_packages.push((
+            relative,
+            declared,
+            build_arch,
+            build_arch_conditional,
+            conditional,
+        ));
+    }
+
     let mut packages = Vec::new();
-    for (relative, declared, build_arch) in partial.packages {
+    for (relative, declared, build_arch, build_arch_conditional, conditional) in declared_packages {
         let resolved = if relative {
             format!("{name}-{declared}")
         } else {
@@ -214,6 +460,8 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         packages.push(SpecPackage {
             name: resolved,
             build_arch,
+            build_arch_conditional,
+            conditional,
         });
     }
 
@@ -223,12 +471,21 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         &partial.excluded_patches,
     )?;
 
+    if let Some(hazard) = scan.first_package_hazard() {
+        return Err(BackendError::Unsupported(format!(
+            "unsupported construct: {} can introduce a %package \
+             declaration the summary cannot represent; refusing",
+            hazard.construct
+        )));
+    }
+
     Ok(SpecSummary {
         name,
         version,
         release,
         epoch: partial.epoch,
         build_arch: partial.build_arch,
+        build_arch_conditional: partial.build_arch_conditional || scan.build_arch_conditional,
         exclusive_arch: partial.exclusive_arch,
         exclude_arch: partial.exclude_arch,
         build_requires: partial.build_requires,
@@ -238,6 +495,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         excluded_patches: partial.excluded_patches,
         packages,
         dynamic_build_requires: partial.dynamic_build_requires,
+        include_present: scan.include_present,
         warnings,
     })
 }
@@ -554,12 +812,18 @@ fn walk_items(items: &[SpecItem], partial: &mut Partial) -> Result<(), BackendEr
             SpecItem::Preamble(preamble) => walk_preamble(preamble, None, partial)?,
             SpecItem::Section(section) => walk_section(section, partial)?,
             SpecItem::Conditional(block) => {
-                for branch in &block.branches {
-                    walk_items(&branch.body, partial)?;
-                }
-                if let Some(otherwise) = &block.otherwise {
-                    walk_items(otherwise, partial)?;
-                }
+                partial.conditional_depth += 1;
+                let walked = (|| {
+                    for branch in &block.branches {
+                        walk_items(&branch.body, partial)?;
+                    }
+                    if let Some(otherwise) = &block.otherwise {
+                        walk_items(otherwise, partial)?;
+                    }
+                    Ok(())
+                })();
+                partial.conditional_depth -= 1;
+                walked?;
             }
             // Macro definitions and build toggles are expansion
             // input for rpmbuild, not declaration data.
@@ -621,7 +885,13 @@ fn walk_section(section: &Section, partial: &mut Partial) -> Result<(), BackendE
                 ));
             }
             let index = partial.packages.len();
-            partial.packages.push((relative, declared, Vec::new()));
+            // A `%package` inside a conditional may not exist
+            // for a given target at all; existence is recorded
+            // separately from any conditional `BuildArch:`.
+            let conditional = partial.conditional_depth > 0;
+            partial
+                .packages
+                .push((relative, declared, Vec::new(), false, conditional));
             walk_preamble_content(content, Some(index), partial)
         }
         Section::BuildScript { kind, .. } => {
@@ -689,12 +959,18 @@ fn walk_preamble_content(
         match item {
             PreambleContent::Item(preamble) => walk_preamble(preamble, package, partial)?,
             PreambleContent::Conditional(block) => {
-                for branch in &block.branches {
-                    walk_preamble_content(&branch.body, package, partial)?;
-                }
-                if let Some(otherwise) = &block.otherwise {
-                    walk_preamble_content(otherwise, package, partial)?;
-                }
+                partial.conditional_depth += 1;
+                let walked = (|| {
+                    for branch in &block.branches {
+                        walk_preamble_content(&branch.body, package, partial)?;
+                    }
+                    if let Some(otherwise) = &block.otherwise {
+                        walk_preamble_content(otherwise, package, partial)?;
+                    }
+                    Ok(())
+                })();
+                partial.conditional_depth -= 1;
+                walked?;
             }
             PreambleContent::Comment(_) | PreambleContent::Blank => {}
             _ => {
@@ -977,9 +1253,16 @@ fn walk_preamble(
         }
         Tag::BuildArch => {
             let arches = arch_values("BuildArch", item)?;
+            let conditional = partial.conditional_depth > 0;
             match package {
-                Some(index) => partial.packages[index].2.extend(arches),
-                None => partial.build_arch.extend(arches),
+                Some(index) => {
+                    partial.packages[index].2.extend(arches);
+                    partial.packages[index].3 |= conditional;
+                }
+                None => {
+                    partial.build_arch.extend(arches);
+                    partial.build_arch_conditional |= conditional;
+                }
             }
         }
         Tag::ExclusiveArch if package.is_none() => partial
@@ -1363,6 +1646,58 @@ echo gcc
 ";
 
     #[test]
+    fn vt_indented_conditional_build_arch_is_conditional() {
+        for indent in ["\u{b}", "\u{c}"] {
+            let spec = format!(
+                "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n%package sub\nSummary: sub\n{indent}%if 0\nBuildArch: noarch\n%endif\n%description\ndemo\n"
+            );
+            let summary = parse_spec(&spec).unwrap();
+            assert!(
+                summary.packages[0].build_arch_conditional,
+                "indent {indent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dnl_consumed_package_and_dependency_paren_bounds() {
+        // A literal %package a consuming %dnl guards is not
+        // built: the summary drops exactly it.
+        for form in [
+            "%description\nfoo %dnl x \\\n%package sub\nSummary: sub\n",
+            "# foo %dnl x \\\n%package sub\nSummary: sub\n%description\ndemo\n",
+            "%description\ndemo\n  %dnl x \\\n%package sub\nSummary: sub\n",
+        ] {
+            let spec =
+                format!("Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n{form}");
+            let summary = parse_spec(&spec).unwrap();
+            assert!(summary.packages.is_empty(), "{form:?}");
+        }
+        // Rich-dependency depth accumulates across the lines
+        // the value spans and refuses past the bound.
+        let mut spec = String::from(
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\nRecommends(post): ",
+        );
+        for _ in 0..60 {
+            spec.push_str(&"(".repeat(100));
+            spec.push_str("foo \\\n");
+        }
+        spec.push_str("%description\ndemo\n");
+        assert!(parse_spec(&spec).is_err());
+        // Dependency words and parentheses in description or
+        // comment text are not parser recursion.
+        let parens = "(".repeat(600);
+        for form in [
+            format!("%description\nRequires: {parens}foo\n"),
+            format!("# Recommends: {parens}foo\n%description\ndemo\n"),
+        ] {
+            let spec =
+                format!("Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n{form}");
+            assert!(parse_spec(&spec).is_ok(), "{form:?}");
+        }
+    }
+
+    #[test]
     fn parses_declaration_without_expanding_macros() {
         let summary = parse_spec(DEMO).unwrap();
         assert_eq!(summary.name, "demo%{?flavor:-%{flavor}}");
@@ -1424,6 +1759,58 @@ echo gcc
     }
 
     #[test]
+    fn conditional_package_after_description_is_marked() {
+        // rpmspec excludes the guarded package; the parser AST
+        // reaches it unconditional, so the summary marks
+        // existence conditional from the source scan.
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\n\
+             %description\ndemo\n\n%package plain\nSummary: plain\n\
+             %description plain\nplain\n\n\
+             %if 0\n%package sub\nSummary: sub\n%description sub\nsub\n%endif\n\n%files\n",
+        )
+        .unwrap();
+        assert_eq!(summary.packages.len(), 2);
+        assert!(!summary.packages[0].conditional);
+        assert!(summary.packages[1].conditional);
+    }
+
+    #[test]
+    fn unrepresented_package_declarations_refuse() {
+        // Packages the parser AST does not surface cannot be
+        // summarised: a case-variant header, a conditional
+        // header after %files, and a macro-generated header
+        // refuse naming the form instead of predicting
+        // main-only artifacts.
+        for spec in [
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\n\
+             %description\ndemo\n%Package sub\nSummary: sub\n%description sub\nsub\n\
+             %files\n%files sub\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\n\
+             %description\ndemo\n%files\n%if 1\n%package sub\nSummary: sub\n\
+             %description sub\nsub\n%endif\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\
+             %define subpkg %package sub\n\n%description\ndemo\n%subpkg\nSummary: sub\n",
+        ] {
+            let error = parse_spec(spec).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{spec:?}: {error}"
+            );
+        }
+        // A clean definition ending in backslash+space does not
+        // continue, so the %if after it still guards the
+        // package.
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\n\
+             %description\ndemo\n%define clean x\\ \n%if 0\n%package sub\n\
+             Summary: sub\n%description sub\nsub\n%endif\n\n%files\n",
+        )
+        .unwrap();
+        assert!(summary.packages[0].conditional);
+    }
+
+    #[test]
     fn lua_in_declaration_fails_closed() {
         for source in [
             "Name: demo\nVersion: %{lua:print(1)}\nRelease: 1\n",
@@ -1440,8 +1827,12 @@ echo gcc
 
     #[test]
     fn lua_in_shell_section_is_rpmbuild_input() {
+        // A `%lua` block's output is script text rpm does not
+        // rescan as spec structure; a `%{lua:...}` form's
+        // output is rescanned in every section, so it can
+        // declare a package the summary cannot represent and
+        // refuses wherever it sits.
         for source in [
-            "Name: demo\nVersion: 1\nRelease: 1\n\n%build\n%{lua:print(1)}\n",
             "Name: demo\nVersion: 1\nRelease: 1\n\n%build\n%lua\nprint(1)\n%end\n",
             "Name: demo\nVersion: 1\nRelease: 1\n\n%build\n%luarocks_build\n",
             "Name: demo\nVersion: 1\nRelease: 1\n\n%description\n%lua mentioned\n",
@@ -1450,11 +1841,14 @@ echo gcc
             let summary = parse_spec(source).unwrap();
             assert_eq!(summary.name, "demo", "{source:?}");
         }
-        // Declaration position still fails closed: top level and
-        // inside a `%package` body.
+        // Declaration position and rescanned generation fail
+        // closed: top level, inside a `%package` body, and
+        // `%{lua:...}` in a shell section.
         for source in [
             "%lua\nprint(1)\n%end\nName: demo\nVersion: 1\nRelease: 1\n",
             "Name: demo\nVersion: 1\nRelease: 1\n\n%package devel\n%lua{print(1)}\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%build\n%{lua:print(1)}\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%build\necho %{lua:print(1)}\n",
         ] {
             let error = parse_spec(source).unwrap_err();
             assert!(
@@ -1745,5 +2139,80 @@ echo gcc
                 .is_err()
         );
         assert!(parse_spec("Name: de/mo\nVersion: 1\nRelease: 1\n").is_err());
+    }
+
+    #[test]
+    fn generated_package_forms_refuse() {
+        // Direct generation, spliced names, and macro bodies in
+        // every spelling introduce a package the summary cannot
+        // represent; predicting main-only is wrong, so parsing
+        // refuses naming the construct.
+        let head = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n";
+        let tail = "\n%description\ndemo\n";
+        for spec in [
+            format!("{head}{tail}%{{expand:%%package sub}}\nSummary: sub\n"),
+            format!("{head}{tail}%pack%{{nil}}age sub\nSummary: sub\n"),
+            format!("{head}{tail}%{{quote:%package sub}}\nSummary: sub\n"),
+            format!("{head}{tail}%{{lower:%PACKAGE sub}}\nSummary: sub\n"),
+            format!("{head}{tail}%[\"%package sub\"]\nSummary: sub\n"),
+            format!("{head}{tail}%(echo %%package sub)\nSummary: sub\n"),
+            format!("{head}{tail}%{{?foo:%pack%{{nil}}age sub}}\nSummary: sub\n"),
+            format!("{head}{tail}%{{shrink:%pack%{{nil}}age sub}}\nSummary: sub\n"),
+            format!("{head}%define subpkg %pack%{{nil}}age sub\n{tail}%subpkg\nSummary: sub\n"),
+            format!("{head}%define subpkg clean\\\n%package sub\n{tail}%subpkg\nSummary: sub\n"),
+            format!("{head}{tail}demo %{{define:subpkg %package sub}}\n%subpkg\nSummary: sub\n"),
+            format!(
+                "{head}%define subpkg %package sub\n{tail}%{{expand:%%subpkg}}\nSummary: sub\n"
+            ),
+            format!("{head}# %{{define:subpkg %package sub}}\n{tail}%subpkg\nSummary: sub\n"),
+            format!(
+                "{head}# %{{lua:rpm.define(\"subpkg %package sub\")}}\n{tail}%subpkg\nSummary: sub\n"
+            ),
+            format!("{head}{tail}\n%build\n%{{expand:%%package sub}}\nSummary: sub\n"),
+            format!("{head}{tail}\n%files\n%pack%{{nil}}age sub\nSummary: sub\n"),
+            format!(
+                "{head}%global x %{{lua:rpm.define(\"subpkg %package sub\")}}\n{tail}%subpkg\nSummary: sub\n"
+            ),
+            format!("{head}{tail}%{{frobnicate:%%package sub}}\nSummary: sub\n"),
+            format!(
+                "{head}%def%{{nil}}{} subpkg %package sub\n{tail}%subpkg\nSummary: sub\n",
+                concat!("in", "e")
+            ),
+        ] {
+            let error = parse_spec(&spec).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{spec:?}: {error}"
+            );
+        }
+        // Inert or represented forms still parse: case-variant
+        // builtins and %dnl definitions are literal in stock, a
+        // midline transforming builtin in a tag value cannot
+        // form a header, and an include is represented as an
+        // input plus the include flag consumers refuse on.
+        for spec in [
+            format!("{head}{tail}%{{EXPAND:%%package sub}}\n"),
+            format!("{head}%dnl %{{define:subpkg %package sub}}\n{tail}%subpkg\n"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: %{lower:HELLO}\nLicense: MIT\n\
+             \n%description\ndemo\n"
+                .to_owned(),
+            format!("{head}%bcond_with foo\n%if %{{with foo}}\nBuildArch: noarch\n%endif\n{tail}"),
+        ] {
+            parse_spec(&spec).unwrap();
+        }
+        for spec in [
+            format!("{head}%include other.specpart\n{tail}"),
+            format!("{head}{tail}%include other.specpart\n"),
+            format!("{head}{tail}\n%files\n%include other.specpart\n"),
+            format!("{head}%if 1\n%include other.specpart\n%endif\n{tail}"),
+            format!("{head}{tail}  %include other.specpart\n"),
+            format!("{head}%define inc %include other.specpart\n{tail}%inc\n"),
+            format!("{head}# %{{define:inc %include other.specpart}}\n{tail}%inc\n"),
+        ] {
+            let summary = parse_spec(&spec).unwrap();
+            assert!(summary.include_present, "{spec:?}");
+        }
+        let summary = parse_spec(&format!("{head}{tail}")).unwrap();
+        assert!(!summary.include_present);
     }
 }

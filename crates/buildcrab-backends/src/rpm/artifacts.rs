@@ -139,8 +139,45 @@ fn literal<'a>(what: &str, value: &'a str) -> Result<&'a str, BackendError> {
 /// Architecture a package builds for: the first literal
 /// `BuildArch:` entry naming the request arch or `noarch`. A
 /// macro entry before that match, or a list with no match, fails
-/// closed instead of guessing.
-fn package_arch(build_arch: &[String], request_arch: &str) -> Result<String, BackendError> {
+/// closed instead of guessing. No list inherits: the main
+/// package inherits the request arch, a subpackage the main
+/// package's architecture.
+///
+/// A conditional entry is a possibility beside the inherited
+/// architecture, not the architecture: the active branch
+/// resolves its list against the request (first entry naming
+/// the request arch or `noarch`), the inactive branch keeps
+/// the inherited architecture, and the prediction is unique
+/// only when both agree. Comparing against the request arch
+/// alone misses a subpackage inheriting `noarch` from the main
+/// package under a conditional request-arch entry, which
+/// rpmspec reports as `noarch`. A conditional macro entry can
+/// expand to any architecture, and a conditional package with
+/// no `BuildArch:` may not exist at all; both refuse.
+fn package_arch(
+    build_arch: &[String],
+    conditional: bool,
+    request_arch: &str,
+    inherited_arch: &str,
+) -> Result<String, BackendError> {
+    if conditional {
+        if build_arch.is_empty() || build_arch.iter().any(|arch| arch.contains('%')) {
+            return Err(BackendError::Unsupported(
+                "package BuildArch is conditional; the architecture cannot be verified without evaluating the conditional"
+                    .into(),
+            ));
+        }
+        let active = build_arch
+            .iter()
+            .find(|arch| arch.as_str() == request_arch || arch.as_str() == "noarch");
+        return match active {
+            Some(arch) if arch == inherited_arch => Ok(inherited_arch.to_owned()),
+            _ => Err(BackendError::Unsupported(
+                "package BuildArch is conditional; the architecture cannot be verified without evaluating the conditional"
+                    .into(),
+            )),
+        };
+    }
     for arch in build_arch {
         if arch == request_arch || arch == "noarch" {
             return Ok(arch.clone());
@@ -153,7 +190,7 @@ fn package_arch(build_arch: &[String], request_arch: &str) -> Result<String, Bac
         }
     }
     if build_arch.is_empty() {
-        Ok(request_arch.to_owned())
+        Ok(inherited_arch.to_owned())
     } else {
         Err(BackendError::Unsupported(
             "package BuildArch does not include the target architecture".into(),
@@ -180,14 +217,33 @@ pub fn expected_artifacts(
     let release = literal("release", &summary.release)?;
     let mut expected = Vec::new();
     if stage.produces_binary() {
-        let main_arch = package_arch(&summary.build_arch, request.arch())?;
-        let mut packages = vec![(summary.name.as_str(), main_arch)];
+        if summary.include_present {
+            return Err(BackendError::Unsupported(
+                "spec carries %include; included package and BuildArch \
+                 declarations cannot be verified for expected artifacts"
+                    .into(),
+            ));
+        }
+        let main_arch = package_arch(
+            &summary.build_arch,
+            summary.build_arch_conditional,
+            request.arch(),
+            request.arch(),
+        )?;
+        let mut packages = vec![(summary.name.as_str(), main_arch.clone())];
         for package in &summary.packages {
-            let arch = if package.build_arch.is_empty() {
-                packages[0].1.clone()
-            } else {
-                package_arch(&package.build_arch, request.arch())?
-            };
+            if package.conditional {
+                return Err(BackendError::Unsupported(
+                    "package is conditional; the expected artifacts cannot be verified without evaluating the conditional"
+                        .into(),
+                ));
+            }
+            let arch = package_arch(
+                &package.build_arch,
+                package.build_arch_conditional,
+                request.arch(),
+                &main_arch,
+            )?;
             packages.push((package.name.as_str(), arch));
         }
         for (package, arch) in packages {
@@ -395,6 +451,79 @@ mod tests {
     }
 
     #[test]
+    fn conditional_subpackage_arch_compares_against_inherited() {
+        // The inactive branch inherits the main architecture,
+        // which can differ from the request: main noarch with a
+        // conditional x86_64 subpackage is noarch to rpmspec,
+        // and predicting the x86_64 RPM looks for the wrong
+        // file. Ambiguous predictions refuse.
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: noarch\n\n\
+             %package sub\n%if 0\nBuildArch: x86_64\n%endif\n",
+        )
+        .unwrap();
+        let error = expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap_err();
+        assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
+        // Conditional choices agreeing with the inherited
+        // architecture predict it on both branches.
+        for (spec, expected) in [
+            (
+                "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: noarch\n\n\
+                 %package sub\n%if 0\nBuildArch: noarch\n%endif\n",
+                "demo-sub-1-1.noarch.rpm",
+            ),
+            (
+                "Name: demo\nVersion: 1\nRelease: 1\n\n\
+                 %package sub\n%if 0\nBuildArch: x86_64 aarch64\n%endif\n",
+                "demo-sub-1-1.x86_64.rpm",
+            ),
+        ] {
+            let summary = parse_spec(spec).unwrap();
+            let artifacts =
+                expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap();
+            assert!(
+                artifacts.iter().any(|a| a.file_name == expected),
+                "{spec:?}: {artifacts:?}"
+            );
+        }
+        // A conditional %package may not exist at all, and a
+        // conditional macro entry can expand to any arch: both
+        // refuse rather than predict.
+        for spec in [
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: noarch\n\n\
+             %description\ndemo\n\n%if 0\n%package sub\nSummary: sub\n\
+             %description sub\nsub\n%endif\n\n%files\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: noarch\n\n\
+             %description\ndemo\n\n%if 0\n%package sub\nSummary: sub\n\
+             BuildArch: noarch\n%description sub\nsub\n%endif\n\n%files\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n\
+             %package sub\n%if 0\nBuildArch: x86_64 %{nil}\n%endif\n",
+        ] {
+            let summary = parse_spec(spec).unwrap();
+            let error =
+                expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{spec:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn include_blindness_refuses_prediction() {
+        // An include can declare packages or BuildArch the
+        // summary cannot see; predicting main-only artifacts
+        // looks for the wrong files.
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\n%include other.specpart\n\n\
+             %description\ndemo\n%files\n",
+        )
+        .unwrap();
+        let error = expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap_err();
+        assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
+    }
+
+    #[test]
     fn macro_bearing_names_fail_closed() {
         let summary = parse_spec("Name: demo%{?flavor}\nVersion: 1\nRelease: 1\n").unwrap();
         let error = expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap_err();
@@ -436,6 +565,32 @@ mod tests {
             "-demo-1-1.x86_64.rpm",
         ] {
             assert!(parse_rpm_file_name(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn include_anywhere_refuses_prediction() {
+        // The include flag comes from the whole-file scan, so
+        // an include after %description or %files, generated
+        // by a macro, or defined in a comment refuses like a
+        // preamble include.
+        for spec in [
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%description\ndemo\n\
+             %include other.specpart\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%description\ndemo\n%files\n\
+             %include other.specpart\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n%define inc %include other.specpart\n\
+             \n%description\ndemo\n%inc\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n# %{define:inc %include other.specpart}\n\
+             \n%description\ndemo\n%inc\n",
+        ] {
+            let summary = parse_spec(spec).unwrap();
+            let error =
+                expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{spec:?}: {error}"
+            );
         }
     }
 }

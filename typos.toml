@@ -13,3 +13,5 @@ br = "br"
 bd = "bd"
 # POSIX open flag name (O_WRONLY).
 wronly = "wronly"
+# Time-zone abbreviation in .changes headings (stock offset +05:30).
+ist = "ist"

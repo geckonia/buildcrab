@@ -329,6 +329,7 @@ const NON_TEXT_BUILTINS: &[&str] = &[
     "echo",
     "warn",
     "error",
+    "discard",
 ];
 
 /// Builtins known to transform text. This list only decides
@@ -370,10 +371,6 @@ const BUILTIN_DEFINED: &[&str] = &[
 /// it can expand in either form and refuses fail-closed
 /// where the value is a hazard.
 const CONFIG_DEFINED: &[&str] = &[
-    "name",
-    "version",
-    "release",
-    "epoch",
     "buildroot",
     "optflags",
     "suse_version",
@@ -397,7 +394,6 @@ const CONFIG_DEFINED: &[&str] = &[
     "_sysconfdir",
     "_sharedstatedir",
     "_localstatedir",
-    "_runstatedir",
     "_includedir",
     "_infodir",
     "_mandir",
@@ -415,7 +411,6 @@ const CONFIG_DEFINED: &[&str] = &[
     "_srcrpmdir",
     "_buildrootdir",
     "build_cflags",
-    "build_ldflags",
     "set_build_flags",
     "make_build",
     "_smp_build_ncpus",
@@ -424,6 +419,16 @@ const CONFIG_DEFINED: &[&str] = &[
     "python3_sitelib",
     "perl_vendorlib",
 ];
+
+/// Names rpm defines only once the preamble ends: in the
+/// preamble a conditional on one expands in its negated
+/// form, after it in its positive form.
+const BUILD_TIME_DEFINED: &[&str] = &["buildroot", "_builddir", "_buildrootdir"];
+
+/// Tag names defined by their spec tag: before the tag a
+/// conditional expands in its negated form, after it in
+/// its positive form.
+const TAG_DEFINED: &[&str] = &["name", "version", "release", "epoch"];
 
 /// Whether a conditional value can expand, by definedness
 /// at invocation time: tracked unconditional definitions
@@ -437,18 +442,24 @@ enum Definedness {
     Undefined,
 }
 
-/// Parameter-reference emptiness for one invocation: a
-/// missing positional is literal text, a missing star is
-/// empty, and an option reference is empty exactly when
-/// the invocation does not carry that option. In a plain
-/// body every reference but an option is literal, and an
-/// option reference is empty.
+/// Parameter-reference emptiness for one invocation,
+/// derived from the same getopt tokenisation substitution
+/// uses, per body option spec: the positional list, each
+/// present option's value emptiness (a flag's value is
+/// empty, an absent option is empty in both forms), and
+/// whether an expansion in the argument could carry an
+/// option the literal tokens do not show. In a plain body
+/// every reference but an option is literal, and an option
+/// reference is empty.
 #[derive(Debug, Clone, Default)]
 struct ParamState {
     parametric: bool,
+    positional_present: bool,
     positional_empty: bool,
     star_empty: bool,
-    options_present: std::collections::HashSet<char>,
+    /// Present options and whether their value is empty;
+    /// `None` is a flag, whose value is empty.
+    options_present: std::collections::HashMap<char, Option<bool>>,
     options_unknown: bool,
 }
 
@@ -460,41 +471,11 @@ impl ParamState {
     fn no_argument(parametric: bool) -> Self {
         Self {
             parametric,
+            positional_present: false,
             positional_empty: false,
             star_empty: parametric,
-            options_present: std::collections::HashSet::new(),
+            options_present: std::collections::HashMap::new(),
             options_unknown: false,
-        }
-    }
-
-    fn with_argument(parametric: bool, argument: &str, argument_empty: bool) -> Self {
-        if !parametric {
-            return Self::plain_body();
-        }
-        let mut options_present = std::collections::HashSet::new();
-        let mut options_unknown = false;
-        let mut after_dashdash = false;
-        for token in argument.split_whitespace() {
-            if after_dashdash {
-                continue;
-            }
-            if token == "--" {
-                after_dashdash = true;
-            } else if token.starts_with('%') {
-                options_unknown = true;
-            } else if let Some(rest) = token.strip_prefix('-')
-                && !rest.is_empty()
-                && rest.chars().all(|c| c.is_ascii_alphabetic())
-            {
-                options_present.extend(rest.chars());
-            }
-        }
-        Self {
-            parametric,
-            positional_empty: argument_empty,
-            star_empty: argument_empty,
-            options_present,
-            options_unknown,
         }
     }
 
@@ -503,22 +484,140 @@ impl ParamState {
     fn unknown_argument() -> Self {
         Self {
             parametric: true,
+            positional_present: true,
             positional_empty: true,
             star_empty: true,
-            options_present: std::collections::HashSet::new(),
+            options_present: std::collections::HashMap::new(),
             options_unknown: true,
         }
     }
 
     /// Whether an option reference can be empty.
-    fn option_can_empty(&self, option: char) -> bool {
-        !self.parametric || self.options_unknown || !self.options_present.contains(&option)
+    fn option_can_empty(&self, option: char, value_only: bool) -> bool {
+        if !self.parametric || self.options_unknown {
+            return true;
+        }
+        match self.options_present.get(&option) {
+            None => true,
+            Some(None) => value_only,
+            Some(Some(value_empty)) => value_only && *value_empty,
+        }
     }
 
     /// Whether an option reference is certainly empty.
-    fn option_must_empty(&self, option: char) -> bool {
-        !self.parametric || (!self.options_unknown && !self.options_present.contains(&option))
+    fn option_must_empty(&self, option: char, value_only: bool) -> bool {
+        if !self.parametric {
+            return true;
+        }
+        if self.options_unknown {
+            return false;
+        }
+        match self.options_present.get(&option) {
+            None => true,
+            Some(None) => value_only,
+            Some(Some(value_empty)) => value_only && *value_empty,
+        }
     }
+
+    /// The memoisation signature of this invocation state.
+    fn signature(&self) -> String {
+        let mut options: Vec<String> = self
+            .options_present
+            .iter()
+            .map(|(option, value)| format!("{option}:{value:?}"))
+            .collect();
+        options.sort();
+        format!(
+            "{}:{}:{}:{}:{}:{}",
+            self.parametric,
+            self.positional_present,
+            self.positional_empty,
+            self.star_empty,
+            self.options_unknown,
+            options.join(",")
+        )
+    }
+}
+
+/// One getopt tokenisation of an invocation argument, by
+/// the body option spec: present options with their values
+/// (combined and attached forms, `--` stops option parsing,
+/// options permute past positionals, a repeated option
+/// keeps its last value), the positional list, and whether
+/// an expansion token could carry an option the literal
+/// tokens do not show. A brace invocation with an empty
+/// argument carries one empty positional; a plain
+/// invocation with no argument carries none.
+fn parse_invocation(
+    spec: &str,
+    argument: Option<&str>,
+    brace_form: bool,
+) -> (
+    std::collections::HashMap<char, Option<String>>,
+    Vec<String>,
+    bool,
+) {
+    let mut present: std::collections::HashMap<char, Option<String>> =
+        std::collections::HashMap::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut unknown = false;
+    let Some(argument) = argument else {
+        return (present, positional, unknown);
+    };
+    if brace_form && argument.trim().is_empty() {
+        // An empty brace argument is one empty positional;
+        // a whitespace argument is one whitespace positional.
+        positional.push(argument.to_owned());
+        return (present, positional, unknown);
+    }
+    let mut tokens = argument.split_whitespace().peekable();
+    let mut after_dashdash = false;
+    while let Some(token) = tokens.next() {
+        if token.contains('%') && !matches!(token, "%{nil}" | "%{verbose}" | "%nil") {
+            unknown = true;
+        }
+        if after_dashdash {
+            positional.push(token.to_owned());
+            continue;
+        }
+        if token == "--" {
+            after_dashdash = true;
+            continue;
+        }
+        let Some(rest) = token.strip_prefix('-').filter(|rest| {
+            !rest.is_empty() && rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        }) else {
+            positional.push(token.to_owned());
+            continue;
+        };
+        for (offset, option) in rest.char_indices() {
+            if !spec.contains(option) {
+                // An unknown option errors in rpm; keep the
+                // token positional rather than guessing.
+                positional.push(token.to_owned());
+                break;
+            }
+            let takes_value = spec
+                .split(option)
+                .nth(1)
+                .is_some_and(|tail| tail.starts_with(':'));
+            if takes_value {
+                let attached = &rest[offset + option.len_utf8()..];
+                let value = if attached.is_empty() {
+                    tokens.next().unwrap_or_default().to_owned()
+                } else {
+                    attached.to_owned()
+                };
+                if value.contains('%') && !matches!(value.as_str(), "%{nil}" | "%nil") {
+                    unknown = true;
+                }
+                present.insert(option, Some(value));
+                break;
+            }
+            present.insert(option, None);
+        }
+    }
+    (present, positional, unknown)
 }
 
 /// Where analysed text sits, deciding which hazards count.
@@ -589,6 +688,16 @@ struct Scanner {
     consumed_package_positions: Vec<usize>,
     literal_package_headers: usize,
     depth: i32,
+    /// Whether the scan is still in the declaration
+    /// preamble, before the first non-package section.
+    in_preamble: bool,
+    /// Branch certainty per conditional depth: `Some(true)`
+    /// the branch is certainly taken, `Some(false)`
+    /// certainly not, `None` unknown.
+    branch_stack: Vec<Option<bool>>,
+    /// Registration is suppressed in a certainly-dead
+    /// branch: definitions there do not happen.
+    suppress_registration: bool,
     /// Memoised body judgements; cleared whenever a
     /// definition changes, so branching bodies judge in
     /// linear time instead of exponential.
@@ -917,7 +1026,13 @@ fn has_brace_definition_or_load(text: &str) -> bool {
 /// the option is present (or absent, negated). In a plain
 /// body positional and star references are literal text
 /// and every option reference is empty.
-fn substitute_params(body: &str, name: &str, options: Option<&str>, argument: &str) -> String {
+fn substitute_params(
+    body: &str,
+    name: &str,
+    options: Option<&str>,
+    argument: Option<&str>,
+    brace_form: bool,
+) -> String {
     // `%%` is a literal percent, never a reference start.
     let protected = body.replace("%%", "\u{1}");
     let Some(spec) = options else {
@@ -939,51 +1054,7 @@ fn substitute_params(body: &str, name: &str, options: Option<&str>, argument: &s
         result.push_str(rest);
         return result.replace('\u{1}', "%");
     };
-    // getopt over the argument tokens.
-    let mut present: std::collections::HashMap<char, Option<String>> =
-        std::collections::HashMap::new();
-    let mut positional: Vec<String> = Vec::new();
-    let mut tokens = argument.split_whitespace().peekable();
-    let mut after_dashdash = false;
-    while let Some(token) = tokens.next() {
-        if after_dashdash {
-            positional.push(token.to_owned());
-            continue;
-        }
-        if token == "--" {
-            after_dashdash = true;
-            continue;
-        }
-        let Some(rest) = token.strip_prefix('-').filter(|rest| {
-            !rest.is_empty() && rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        }) else {
-            positional.push(token.to_owned());
-            continue;
-        };
-        for (offset, option) in rest.char_indices() {
-            if !spec.contains(option) {
-                // An unknown option errors in rpm; keep the
-                // token positional rather than guessing.
-                positional.push(token.to_owned());
-                break;
-            }
-            let takes_value = spec
-                .split(option)
-                .nth(1)
-                .is_some_and(|tail| tail.starts_with(':'));
-            if takes_value {
-                let attached = &rest[offset + option.len_utf8()..];
-                let value = if attached.is_empty() {
-                    tokens.next().unwrap_or_default().to_owned()
-                } else {
-                    attached.to_owned()
-                };
-                present.insert(option, Some(value));
-                break;
-            }
-            present.insert(option, None);
-        }
-    }
+    let (present, positional, _) = parse_invocation(spec, argument, brace_form);
     let mut result = String::new();
     let mut rest = protected.as_str();
     while let Some(index) = rest.find('%') {
@@ -1008,7 +1079,7 @@ fn substitute_params(body: &str, name: &str, options: Option<&str>, argument: &s
             result.push_str(&value);
             rest = &tail[consumed..];
         } else if let Some(stripped) = tail.strip_prefix("%**") {
-            result.push_str(argument.trim());
+            result.push_str(argument.unwrap_or_default().trim());
             rest = stripped;
         } else if tail.starts_with("%{*}") || tail.starts_with("%*") {
             result.push_str(&positional.join(" "));
@@ -1143,6 +1214,11 @@ fn conditional_option(tail: &str, present: bool) -> Option<(char, String, usize)
 /// argument spelling.
 fn body_has_param_ref(body: &str) -> bool {
     body.contains("%-")
+        || body.contains("%{-")
+        || body.contains("%{?-")
+        || body.contains("%{!?-")
+        || body.contains("%{?!-")
+        || body.contains("%{!-")
         || body.contains("%*")
         || body.contains("%{#}")
         || body.contains("%{*}")
@@ -1150,22 +1226,6 @@ fn body_has_param_ref(body: &str) -> bool {
             body.contains(&format!("%{digit}")) || body.contains(&format!("%{{{digit}}}"))
         })
         || body.contains("%0")
-}
-
-/// The invocation-state signature a brace-argument body
-/// judgement depends on: whether the argument is empty,
-/// which option letters it carries literally, and whether
-/// an expansion in it could carry more.
-fn argument_signature(argument: &str, argument_empty: bool) -> String {
-    let state = ParamState::with_argument(true, argument, argument_empty);
-    let mut options: Vec<char> = state.options_present.into_iter().collect();
-    options.sort_unstable();
-    format!(
-        "{}:{}:{}",
-        argument_empty,
-        options.into_iter().collect::<String>(),
-        state.options_unknown
-    )
 }
 
 pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
@@ -1183,6 +1243,9 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         bodies: HashMap::new(),
         parametric_bodies: HashMap::new(),
         depth: 0,
+        in_preamble: true,
+        branch_stack: Vec::new(),
+        suppress_registration: false,
         fragment_cache: RefCell::new(HashMap::new()),
         empty_cache: RefCell::new(HashMap::new()),
         must_cache: RefCell::new(HashMap::new()),
@@ -1216,6 +1279,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         index += 1;
         let trimmed = trim_ascii_start(text);
         let depth_before = scanner.depth;
+        scanner.suppress_registration = scanner.branch_dead();
         let directive = directive_name(trimmed);
         // Section headers are column-0 only in rpm; an
         // indented section name is body text. Definitions,
@@ -1290,7 +1354,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                     trimmed,
                     &mut scanner,
                 ));
-                scanner.register_side_effects(physical[index], depth_before > 0);
+                scanner.register_side_effects(physical[index], scanner.registration_conditional());
             }
             if uncertain_glued_dnl(trimmed, &scanner)
                 && definition_continues(text)
@@ -1336,7 +1400,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 continues = definition_continues(physical[lookahead]);
                 lookahead += 1;
             }
-            let hazards = if definition.global {
+            let hazards = if definition.global && !scanner.branch_dead() {
                 // A %global body expands at definition time:
                 // side effects and newline generation in it
                 // happen whether or not the name is invoked.
@@ -1348,7 +1412,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             scanner.register(
                 &definition.name,
                 &logical,
-                depth_before > 0,
+                scanner.registration_conditional(),
                 definition.options.clone(),
             );
             in_continuation = definition_continues(text);
@@ -1365,10 +1429,12 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             continue;
         }
         if let Some(name) = macro_undefinition(trimmed) {
-            if depth_before == 0 {
-                scanner.undefine_name(&name);
-            } else {
+            if scanner.branch_dead() {
+                // A certainly-dead branch does not undefine.
+            } else if scanner.registration_conditional() {
                 scanner.conditional_undefine_name(&name);
+            } else {
+                scanner.undefine_name(&name);
             }
             let hazards = scanner.analyse(trimmed, Position::Header { represented: true });
             include_present |= hazards.include;
@@ -1405,7 +1471,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             in_continuation = definition_continues(text);
             continuation_chains = chain;
         }
-        scanner.register_side_effects(&logical, depth_before > 0);
+        scanner.register_side_effects(&logical, scanner.registration_conditional());
         // Analyse the logical line so a mid-text %global's
         // continuation lines are judged as executed.
         let mut hazards = scanner.analyse(&logical, Position::Header { represented: true });
@@ -1422,7 +1488,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 trimmed,
                 &mut scanner,
             ));
-            scanner.register_side_effects(physical[index], depth_before > 0);
+            scanner.register_side_effects(physical[index], scanner.registration_conditional());
         }
         if uncertain_glued_dnl(trimmed, &scanner)
             && definition_continues(text)
@@ -1447,18 +1513,57 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 None => build_arch_conditional = true,
             }
         }
+        if section.is_none()
+            && text.starts_with(is_rpm_whitespace)
+            && matches!(directive, Some(("package", rest)) if rest.is_empty() || starts_ascii_whitespace(rest))
+        {
+            // An indented `%package` is body text in rpm,
+            // never a subpackage: represented, not a header.
+            let position =
+                scanner.literal_package_headers + scanner.consumed_package_positions.len();
+            scanner.consumed_package_positions.push(position);
+        }
+        if scanner.in_preamble
+            && let Some((tag, _)) = trimmed.split_once(':')
+            && TAG_DEFINED.contains(&tag.trim().to_ascii_lowercase().as_str())
+        {
+            let tag = tag.trim().to_ascii_lowercase();
+            scanner.undefined_certain.remove(&tag);
+            scanner.defined_certain.insert(tag);
+            scanner.clear_caches();
+        }
+        if section.is_some_and(|section| section != "package") {
+            scanner.in_preamble = false;
+        }
         match directive {
             Some((name, rest))
                 if matches!(name, "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos")
                     && (rest.is_empty() || starts_ascii_whitespace(rest)) =>
             {
                 scanner.depth += 1;
+                scanner.branch_stack.push(match rest.trim() {
+                    "0" => Some(false),
+                    "1" => Some(true),
+                    _ => None,
+                });
+            }
+            Some((name, rest))
+                if matches!(name, "else" | "elif" | "elifarch" | "elifos")
+                    && (rest.is_empty() || starts_ascii_whitespace(rest)) =>
+            {
+                if let Some(top) = scanner.branch_stack.last_mut() {
+                    *top = match (name, *top) {
+                        ("else", Some(taken)) => Some(!taken),
+                        _ => None,
+                    };
+                }
             }
             Some(("endif", rest)) if rest.is_empty() || starts_ascii_whitespace(rest) => {
                 if scanner.depth == 0 {
                     unmatched_endif = true;
                 } else {
                     scanner.depth -= 1;
+                    scanner.branch_stack.pop();
                 }
             }
             _ => {}
@@ -2021,6 +2126,17 @@ impl Scanner {
         if self.bodies.contains_key(name) || self.defined.contains(name) {
             return Definedness::Maybe;
         }
+        if name == "discard" {
+            // An unknown name whose argument expands: a
+            // conditional on it expands negated.
+            return Definedness::Undefined;
+        }
+        if TAG_DEFINED.contains(&name) {
+            return Definedness::Undefined;
+        }
+        if self.in_preamble && BUILD_TIME_DEFINED.contains(&name) {
+            return Definedness::Undefined;
+        }
         if NON_TEXT_BUILTINS.contains(&name)
             || TRANSFORMING_BUILTINS.contains(&name)
             || BUILTIN_DEFINED.contains(&name)
@@ -2054,6 +2170,23 @@ impl Scanner {
 
     /// Drop every memoised judgement: a definition or
     /// undefine changed what dependents judge.
+    /// Whether an enclosing branch is certainly not taken.
+    fn branch_dead(&self) -> bool {
+        self.branch_stack.contains(&Some(false))
+    }
+
+    /// Whether every enclosing branch is certainly taken.
+    fn branch_certain_taken(&self) -> bool {
+        self.depth > 0 && self.branch_stack.iter().all(|branch| *branch == Some(true))
+    }
+
+    /// Whether a registration at this point is conditional:
+    /// inside a conditional whose branch is not certainly
+    /// taken.
+    fn registration_conditional(&self) -> bool {
+        self.depth > 0 && !self.branch_certain_taken()
+    }
+
     fn clear_caches(&self) {
         self.fragment_cache.borrow_mut().clear();
         self.empty_cache.borrow_mut().clear();
@@ -2069,12 +2202,30 @@ impl Scanner {
 
     /// An unconditional undefine of `name`.
     fn undefine_name(&mut self, name: &str) {
+        // A config or builtin name survives `%undefine` in
+        // rpm: removing a user redefinition restores it. A
+        // tracked user or tag name is certainly undefined
+        // after; an untracked name may be a config macro
+        // that survives, so it stays unknown.
+        let tracked = self.bodies.contains_key(name)
+            || self.defined.contains(name)
+            || (self.defined_certain.contains(name) && TAG_DEFINED.contains(&name));
         self.tainted.remove(name);
         self.defined.remove(name);
         self.bodies.remove(name);
         self.parametric_bodies.remove(name);
         self.defined_certain.remove(name);
-        self.undefined_certain.insert(name.to_owned());
+        if BUILTIN_DEFINED.contains(&name)
+            || NON_TEXT_BUILTINS.contains(&name)
+            || TRANSFORMING_BUILTINS.contains(&name)
+            || CONFIG_DEFINED.contains(&name)
+        {
+            self.undefined_certain.remove(name);
+        } else if tracked {
+            self.undefined_certain.insert(name.to_owned());
+        } else {
+            self.undefined_certain.remove(name);
+        }
         self.clear_caches();
     }
 
@@ -2090,6 +2241,63 @@ impl Scanner {
             .get(name)
             .and_then(|flags| flags.get(index))
             .is_some_and(|options| options.is_some())
+    }
+
+    /// The option specification of the tracked body at
+    /// `index`: `None` plain, `Some(spec)` parametric.
+    fn body_options(&self, name: &str, index: usize) -> Option<String> {
+        self.parametric_bodies
+            .get(name)
+            .and_then(|flags| flags.get(index))
+            .cloned()
+            .flatten()
+            .or_else(|| self.body_parametric(name, index).then(String::new))
+    }
+
+    /// The invocation state of a brace argument against one
+    /// body's option spec, judged can-be-empty or
+    /// must-be-empty per token.
+    fn param_state(
+        &self,
+        options: Option<&str>,
+        argument: &str,
+        must: bool,
+        outer: &ParamState,
+        visited: &mut Vec<String>,
+        depth: usize,
+    ) -> ParamState {
+        let Some(spec) = options else {
+            return ParamState::plain_body();
+        };
+        let (present, positional, unknown) = parse_invocation(spec, Some(argument), true);
+        let token_empty = |token: &str, visited: &mut Vec<String>| {
+            if must {
+                self.text_must_be_empty(token, visited, outer, depth + 1)
+            } else {
+                self.text_is_empty_depth(token, visited, outer, depth + 1)
+            }
+        };
+        let positional_empty = positional
+            .first()
+            .is_some_and(|token| token_empty(token, visited));
+        let star_empty = positional.is_empty()
+            || (positional.len() == 1 && positional_empty)
+            || (!must && positional.iter().all(|token| token_empty(token, visited)));
+        let options_present = present
+            .into_iter()
+            .map(|(option, value)| {
+                let value_empty = value.as_deref().map(|value| token_empty(value, visited));
+                (option, value_empty)
+            })
+            .collect();
+        ParamState {
+            parametric: true,
+            positional_present: !positional.is_empty(),
+            positional_empty,
+            star_empty,
+            options_present,
+            options_unknown: unknown,
+        }
     }
 
     /// Register a definition's taint. A conditional
@@ -2260,6 +2468,22 @@ impl Scanner {
     }
 
     fn register(&mut self, name: &str, body: &str, conditional: bool, options: Option<String>) {
+        if self.suppress_registration {
+            // A definition in a certainly-dead branch does
+            // not happen: an untracked name stays undefined.
+            if !self.bodies.contains_key(name)
+                && !self.defined.contains(name)
+                && !self.defined_certain.contains(name)
+                && !CONFIG_DEFINED.contains(&name)
+                && !BUILTIN_DEFINED.contains(&name)
+                && !NON_TEXT_BUILTINS.contains(&name)
+                && !TRANSFORMING_BUILTINS.contains(&name)
+                && !TAG_DEFINED.contains(&name)
+            {
+                self.undefined_certain.insert(name.to_owned());
+            }
+            return;
+        }
         // Defining a name some cached judgement referenced
         // while undefined, or redefining a tracked name,
         // can change dependents' judgements.
@@ -2531,6 +2755,9 @@ impl Scanner {
     /// inside a conditional value or a generation argument
     /// may or may not execute, so they OR their taint.
     fn register_side_effects(&mut self, text: &str, conditional: bool) {
+        if self.suppress_registration {
+            return;
+        }
         if !self.enter() {
             self.leave();
             return;
@@ -2654,7 +2881,8 @@ impl Scanner {
                                     } else {
                                         None
                                     },
-                                    argument,
+                                    Some(argument),
+                                    false,
                                 );
                                 if parametric {
                                     self.local_define_depth
@@ -2747,7 +2975,8 @@ impl Scanner {
                                         } else {
                                             None
                                         },
-                                        argument.unwrap_or_default(),
+                                        argument,
+                                        true,
                                     );
                                     // A parametric body's plain
                                     // definitions are local; only
@@ -2802,7 +3031,7 @@ impl Scanner {
         let mut hazards = Hazards::default();
         let body = trim_ascii_start(&trimmed[1..]);
         if let Some(definition) = macro_definition(body) {
-            let conditional = self.depth > 0;
+            let conditional = self.registration_conditional();
             if definition.global {
                 // A comment %global body expands at
                 // definition time like a %global line.
@@ -2825,7 +3054,7 @@ impl Scanner {
             }
             return hazards;
         }
-        let conditional = self.depth > 0;
+        let conditional = self.registration_conditional();
         self.register_side_effects(trimmed, conditional);
         // Invocations in a comment are inert as section
         // text, but their side effects execute: a setter
@@ -3453,7 +3682,15 @@ impl Scanner {
                 }
                 if matches!(
                     *name,
-                    "nil" | "dnl" | "verbose" | "echo" | "warn" | "define" | "global" | "undefine"
+                    "nil"
+                        | "dnl"
+                        | "verbose"
+                        | "echo"
+                        | "warn"
+                        | "discard"
+                        | "define"
+                        | "global"
+                        | "undefine"
                 ) {
                     return true;
                 }
@@ -3476,9 +3713,29 @@ impl Scanner {
                             self.cycle_hits.set(self.cycle_hits.get() + 1);
                             return false;
                         }
-                        let argument_empty =
-                            self.text_is_empty_depth(argument, visited, state, depth + 1);
-                        let signature = argument_signature(argument, argument_empty);
+                        let body_count = self.bodies.get(*name).map_or(0, |bodies| bodies.len());
+                        let states: Vec<ParamState> = (0..body_count)
+                            .map(|index| {
+                                let options = self.body_options(name, index);
+                                self.param_state(
+                                    options.as_deref(),
+                                    argument,
+                                    false,
+                                    state,
+                                    visited,
+                                    depth,
+                                )
+                            })
+                            .collect();
+                        let signature = format!(
+                            "{}:{}",
+                            self.bodies_hash(name),
+                            states
+                                .iter()
+                                .map(|state| state.signature())
+                                .collect::<Vec<_>>()
+                                .join("|")
+                        );
                         if let Some(cached) = self
                             .empty_arg_cache
                             .borrow()
@@ -3490,12 +3747,7 @@ impl Scanner {
                         visited.push((*name).to_owned());
                         let empty = self.bodies.get(*name).is_some_and(|bodies| {
                             bodies.iter().enumerate().any(|(index, body)| {
-                                let body_state = ParamState::with_argument(
-                                    self.body_parametric(name, index),
-                                    argument,
-                                    argument_empty,
-                                );
-                                self.text_is_empty_depth(body, visited, &body_state, depth + 1)
+                                self.text_is_empty_depth(body, visited, &states[index], depth + 1)
                             })
                         });
                         visited.pop();
@@ -3516,8 +3768,8 @@ impl Scanner {
                     state.star_empty
                 } else if value.is_some() {
                     true
-                } else if let Some((option, _, _)) = option_reference(raw) {
-                    state.option_can_empty(option)
+                } else if let Some((option, value_only, _)) = option_reference(raw) {
+                    state.option_can_empty(option, value_only)
                 } else {
                     // A missing positional stays literal.
                     state.positional_empty
@@ -3557,7 +3809,7 @@ impl Scanner {
             ConstructKind::Plain { name } => {
                 matches!(
                     *name,
-                    "nil" | "dnl" | "echo" | "warn" | "define" | "global" | "undefine"
+                    "nil" | "dnl" | "echo" | "warn" | "discard" | "define" | "global" | "undefine"
                 ) || self.body_must_be_empty(name, visited, depth)
             }
             ConstructKind::Brace {
@@ -3580,7 +3832,7 @@ impl Scanner {
                 }
                 if matches!(
                     *name,
-                    "nil" | "dnl" | "echo" | "warn" | "define" | "global" | "undefine"
+                    "nil" | "dnl" | "echo" | "warn" | "discard" | "define" | "global" | "undefine"
                 ) {
                     return true;
                 }
@@ -3596,9 +3848,29 @@ impl Scanner {
                             self.cycle_hits.set(self.cycle_hits.get() + 1);
                             return false;
                         }
-                        let argument_empty =
-                            self.text_must_be_empty(argument, visited, state, depth + 1);
-                        let signature = argument_signature(argument, argument_empty);
+                        let body_count = self.bodies.get(*name).map_or(0, |bodies| bodies.len());
+                        let states: Vec<ParamState> = (0..body_count)
+                            .map(|index| {
+                                let options = self.body_options(name, index);
+                                self.param_state(
+                                    options.as_deref(),
+                                    argument,
+                                    true,
+                                    state,
+                                    visited,
+                                    depth,
+                                )
+                            })
+                            .collect();
+                        let signature = format!(
+                            "{}:{}",
+                            self.bodies_hash(name),
+                            states
+                                .iter()
+                                .map(|state| state.signature())
+                                .collect::<Vec<_>>()
+                                .join("|")
+                        );
                         if let Some(cached) = self
                             .must_arg_cache
                             .borrow()
@@ -3610,12 +3882,7 @@ impl Scanner {
                         visited.push((*name).to_owned());
                         let empty = self.bodies.get(*name).is_some_and(|bodies| {
                             bodies.iter().enumerate().all(|(index, body)| {
-                                let body_state = ParamState::with_argument(
-                                    self.body_parametric(name, index),
-                                    argument,
-                                    argument_empty,
-                                );
-                                self.text_must_be_empty(body, visited, &body_state, depth + 1)
+                                self.text_must_be_empty(body, visited, &states[index], depth + 1)
                             })
                         });
                         visited.pop();
@@ -3634,8 +3901,8 @@ impl Scanner {
                     state.star_empty
                 } else if value.is_some() {
                     false
-                } else if let Some((option, _, _)) = option_reference(raw) {
-                    state.option_must_empty(option)
+                } else if let Some((option, value_only, _)) = option_reference(raw) {
+                    state.option_must_empty(option, value_only)
                 } else if raw == "%{#}" {
                     false
                 } else {
@@ -3692,16 +3959,21 @@ impl Scanner {
             let byte = text.as_bytes()[index];
             if byte == b'%' {
                 let tail = &text[index..];
-                if let Some((option, _, consumed)) = option_reference(tail) {
-                    if !state.option_must_empty(option) {
+                if let Some((option, value_only, consumed)) = option_reference(tail) {
+                    if !state.option_must_empty(option, value_only) {
                         return false;
                     }
                     index += consumed;
                     continue;
                 }
-                if let Some((option, value, consumed)) =
-                    conditional_option(tail, state.options_present.contains(&option_of(tail)))
-                {
+                if let Some((option, value, consumed)) = conditional_option(
+                    tail,
+                    if state.options_unknown {
+                        tail.starts_with("%{!?-") || tail.starts_with("%{?!-")
+                    } else {
+                        state.options_present.contains_key(&option_of(tail))
+                    },
+                ) {
                     let _ = option;
                     if state.parametric && state.options_unknown {
                         return false;
@@ -3818,16 +4090,21 @@ impl Scanner {
             let byte = text.as_bytes()[index];
             if byte == b'%' {
                 let tail = &text[index..];
-                if let Some((option, _, consumed)) = option_reference(tail) {
-                    if !state.option_can_empty(option) {
+                if let Some((option, value_only, consumed)) = option_reference(tail) {
+                    if !state.option_can_empty(option, value_only) {
                         return false;
                     }
                     index += consumed;
                     continue;
                 }
-                if let Some((option, value, consumed)) =
-                    conditional_option(tail, state.options_present.contains(&option_of(tail)))
-                {
+                if let Some((option, value, consumed)) = conditional_option(
+                    tail,
+                    if state.options_unknown {
+                        tail.starts_with("%{!?-") || tail.starts_with("%{?!-")
+                    } else {
+                        state.options_present.contains_key(&option_of(tail))
+                    },
+                ) {
                     let _ = option;
                     if !(state.parametric && state.options_unknown)
                         && !self.text_is_empty_depth(&value, visited, state, depth + 1)
@@ -4702,14 +4979,16 @@ impl Scanner {
         let Some(bodies) = self.bodies.get(name) else {
             return false;
         };
-        let argument_empty =
-            self.text_is_empty_depth(argument, &mut Vec::new(), &ParamState::plain_body(), 0);
         visited.push(name.to_owned());
         let result = bodies.iter().enumerate().any(|(index, body)| {
-            let state = ParamState::with_argument(
-                self.body_parametric(name, index),
+            let options = self.body_options(name, index);
+            let state = self.param_state(
+                options.as_deref(),
                 argument,
-                argument_empty,
+                false,
+                &ParamState::plain_body(),
+                &mut Vec::new(),
+                0,
             );
             self.text_can_end_newline_state(body, visited, &state)
         });
@@ -5186,7 +5465,7 @@ mod tests {
             "%define foo bar\n%define e %?!foo\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
             "%define e %dnl foo\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
             "%?!undefzz %if 0\n%package sub\nSummary: sub\n%endif\n",
-            "%define e notempty\n%if 0\n%define e %{nil}\n%endif\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e notempty\n%if %{?foo}\n%define e %{nil}\n%endif\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
         ] {
             let (_, package, _) = hazards(&spec(form));
             assert!(package, "package hazard for {form:?}");
@@ -5511,7 +5790,7 @@ mod tests {
             let (changelog, package, include) = hazards(&spec(form));
             assert!(changelog || package || include, "hazard for {form:?}");
         }
-        let form = "%define a %{x}\n%define x %{a}\n%if 0\n%define x %{nil}\n%endif\nURL: %{x}\n%{a} %if 0\n%package sub\nSummary: sub\n%endif\n";
+        let form = "%define a %{x}\n%define x %{a}\n%if %{?foo}\n%define x %{nil}\n%endif\nURL: %{x}\n%{a} %if 0\n%package sub\nSummary: sub\n%endif\n";
         let (_, package, _) = hazards(&spec(form));
         assert!(package, "empty cache poisoning");
         let text = spec(
@@ -5564,7 +5843,7 @@ mod tests {
             let (changelog, package, include) = hazards(&spec(form));
             assert!(changelog || package || include, "hazard for {form:?}");
         }
-        let form = "%define x(y) %{a}\n%define a %{x:}\n%if 0\n%define x(y) %{nil}\n%endif\nURL: %{x:}\n%{a} %if 0\n%package sub\nSummary: sub\n%endif\n";
+        let form = "%define x(y) %{a}\n%define a %{x:}\n%if %{?foo}\n%define x(y) %{nil}\n%endif\nURL: %{x:}\n%{a} %if 0\n%package sub\nSummary: sub\n%endif\n";
         let (_, package, _) = hazards(&spec(form));
         assert!(package, "parametric cache poisoning");
         let form =
@@ -5801,6 +6080,43 @@ mod tests {
             "%define e(x) %*\n%{e:foo} %include file\n",
             "%define e %*\n%{e:foo} %include file\n",
             "%define e() %**\n%{e:foo} %include file\n",
+        ] {
+            assert_eq!(hazards(&spec(form)), (false, false, false), "{form:?}");
+        }
+    }
+
+    #[test]
+    fn getopt_state_memo_and_definedness_siblings() {
+        for form in [
+            "%define m(a) %*\n%{m:-a} %include file\n",
+            "%define m(a:) %*\n%{m:-a x} %include file\n",
+            "%define m(a) %-a*\n%{m:-a} %include file\n",
+            "%define m(a) %{-a*}\n%{m:-a} %include file\n",
+            "%define m(a:) %-x\n%{m:-ax} %include file\n",
+            "%define m(a:b) %-b\n%{m:-a -b} %include file\n",
+            "%define setter(a) %{global:e %{-a}}\n%setter -a\n%setter\n%{e} %include file\n",
+            "%define setter(a) %{global:e %{?-a:x}}\n%setter -a\n%setter\n%{e} %include file\n",
+            "%define setter(a) %{global:e %{!?-a:x}}\n%setter\n%setter -a\n%{e} %include file\n",
+            "%define setter() %{global:e %{1}}\n%setter x\n%{setter:}\n%{e} %include file\n",
+            "%define e x \\\n%{nil}\n%description\n# foo %{!?epoch:%{e}} %include file\n",
+            "%undefine _prefix\n%define e x \\\n%{nil}\n%description\n# foo %{?_prefix:%{e}} %include file\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+        // Name is undefined before its tag, defined after.
+        let pre_tag = "%define e x \\\n%{nil}\n# foo %{!?name:%{e}} %include file\nName: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n";
+        let scan = scan_spec(pre_tag);
+        assert!(
+            scan.lines.iter().any(|line| line.hazards.include),
+            "pre-tag negated name escape"
+        );
+        for form in [
+            "%define m(a) %-a\n%{m:-a} %include file\n",
+            "%define m(a:) %-a*\n%{m:-a x} %include file\n",
+            "%define e %{nil}\n%{discard:%{undefine:e}}\n%{e} %include file\n",
+            "%if 0\n%define e %{nil}\n%endif\n%{?e:%include file}\n",
+            "%if 1\n%define e %{nil}\n%endif\n%{!?e:%include file}\n",
         ] {
             assert_eq!(hazards(&spec(form)), (false, false, false), "{form:?}");
         }

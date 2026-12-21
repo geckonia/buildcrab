@@ -876,6 +876,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 scanner.newline_cache.borrow_mut().clear();
                 scanner.executed_defining.borrow_mut().clear();
                 scanner.defines_cache.borrow_mut().clear();
+                scanner.references_cache.borrow_mut().clear();
             }
             let hazards = scanner.analyse(trimmed, Position::Header { represented: true });
             include_present |= hazards.include;
@@ -1571,6 +1572,10 @@ impl Scanner {
         if visited.iter().any(|seen| seen == name) {
             return false;
         }
+        if visited.len() >= 64 {
+            undefined.insert(name.to_owned());
+            return true;
+        }
         visited.push(name.to_owned());
         let result = bodies.iter().any(|body| {
             let mut index = 0;
@@ -1612,6 +1617,20 @@ impl Scanner {
     }
 
     fn register(&mut self, name: &str, body: &str, conditional: bool, parametric: bool) {
+        let was_undefined_reference = self
+            .references_cache
+            .borrow()
+            .values()
+            .any(|undefined| undefined.as_ref().is_some_and(|names| names.contains(name)));
+        if was_undefined_reference {
+            self.executed_defining.borrow_mut().clear();
+            self.fragment_cache.borrow_mut().clear();
+            self.empty_cache.borrow_mut().clear();
+            self.must_cache.borrow_mut().clear();
+            self.newline_cache.borrow_mut().clear();
+            self.defines_cache.borrow_mut().clear();
+            self.references_cache.borrow_mut().clear();
+        }
         self.references_cache
             .borrow_mut()
             .retain(|_, undefined| undefined.as_ref().is_none_or(|names| !names.contains(name)));
@@ -1623,7 +1642,8 @@ impl Scanner {
             self.newline_cache.borrow_mut().clear();
             self.executed_defining.borrow_mut().clear();
             self.defines_cache.borrow_mut().clear();
-            self.defines_cache.borrow_mut().clear();
+            self.references_cache.borrow_mut().clear();
+            self.references_cache.borrow_mut().clear();
         }
         let hazards = self.analyse(body, Position::Body);
         let effects = self.body_effects(body);
@@ -1941,6 +1961,7 @@ impl Scanner {
                             self.newline_cache.borrow_mut().clear();
                             self.executed_defining.borrow_mut().clear();
                             self.defines_cache.borrow_mut().clear();
+                            self.references_cache.borrow_mut().clear();
                         }
                     }
                     "dnl" => {
@@ -1976,14 +1997,21 @@ impl Scanner {
                             let argument =
                                 argument.split('\n').next().unwrap_or_default().trim_end();
                             for body in &bodies {
-                                let substituted = body
-                                    .replace("%{1}", argument)
-                                    .replace("%{*}", argument)
-                                    .replace("%**", argument)
-                                    .replace("%**", argument)
-                                    .replace("%1", argument)
-                                    .replace("%*", argument)
-                                    .replace("%%", "%");
+                                let parametric_body = self
+                                    .parametric_bodies
+                                    .get(name)
+                                    .is_some_and(|flags| flags.iter().any(|flag| *flag));
+                                let substituted = if parametric_body {
+                                    body.replace("%{1}", argument)
+                                        .replace("%{*}", argument)
+                                        .replace("%**", argument)
+                                        .replace("%**", argument)
+                                        .replace("%1", argument)
+                                        .replace("%*", argument)
+                                        .replace("%%", "%")
+                                } else {
+                                    body.replace("%%", "%")
+                                };
                                 let parametric = self
                                     .parametric_bodies
                                     .get(name)
@@ -2043,6 +2071,7 @@ impl Scanner {
                             self.newline_cache.borrow_mut().clear();
                             self.executed_defining.borrow_mut().clear();
                             self.defines_cache.borrow_mut().clear();
+                            self.references_cache.borrow_mut().clear();
                         }
                     }
                     _ => {
@@ -2065,14 +2094,18 @@ impl Scanner {
                                 && let Some(bodies) = self.bodies.get(name).cloned()
                             {
                                 for body in &bodies {
+                                    let parametric_body = self
+                                        .parametric_bodies
+                                        .get(name)
+                                        .is_some_and(|flags| flags.iter().any(|flag| *flag));
                                     let substituted = match argument {
-                                        Some(argument) => body
+                                        Some(argument) if parametric_body => body
                                             .replace("%{1}", argument)
                                             .replace("%{*}", argument)
                                             .replace("%**", argument)
                                             .replace("%1", argument)
                                             .replace("%*", argument),
-                                        None => body.clone(),
+                                        _ => body.clone(),
                                     };
                                     let substituted = substituted.replace("%%", "%");
                                     // A parametric body's plain
@@ -2156,6 +2189,7 @@ impl Scanner {
                 self.newline_cache.borrow_mut().clear();
                 self.executed_defining.borrow_mut().clear();
                 self.defines_cache.borrow_mut().clear();
+                self.references_cache.borrow_mut().clear();
             }
             return hazards;
         }
@@ -3678,10 +3712,14 @@ impl Scanner {
                         return true;
                     }
                     ConstructKind::Brace {
+                        name,
+                        conditional,
                         argument: Some(argument),
-                        ..
-                    } if self.text_has_newline_invocation(argument)
-                        || self.text_can_end_newline(argument, &mut Vec::new()) =>
+                    } if (!*conditional
+                        || self.bodies.contains_key(*name)
+                        || self.defined.contains(*name))
+                        && (self.text_has_newline_invocation(argument)
+                            || self.text_can_end_newline(argument, &mut Vec::new())) =>
                     {
                         return true;
                     }
@@ -4698,6 +4736,21 @@ mod tests {
             let (changelog, package, include) = hazards(&spec(form));
             assert!(changelog || package || include, "hazard for {form:?}");
         }
+    }
+
+    #[test]
+    fn references_redefinition_and_nonparametric_substitution_siblings() {
+        for form in [
+            "%define e %{nil}\n%define g %{e}\n%{g} %include file\n%define e %{f}\n%define f %{nil}\n%{g} %include file\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+        // Non-parametric following text is not substituted.
+        let (changelog, package, include) = hazards(&spec(
+            "%define setter %{global:e %1}\n%setter %{nil}\n%{e} %if 1\n%description\ndemo\n%endif\n",
+        ));
+        assert_eq!((changelog, package, include), (false, false, false));
     }
 
     #[test]

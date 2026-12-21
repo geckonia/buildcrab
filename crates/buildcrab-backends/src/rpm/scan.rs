@@ -30,10 +30,18 @@
 //!   directive name (`%if`, `%else`, `%endif`, ...) where
 //!   only expansion can put one is a hazard like a section
 //!   name: generated conditionals have no literal depth.
-//! - rpm whitespace is ASCII whitespace. A non-ASCII space
-//!   does not indent a section, and a definition's
+//! - rpm whitespace is ASCII whitespace and section
+//!   headers are column-0 only: an indented `%changelog`
+//!   is body text, while indented definitions, directives,
+//!   and includes still take effect. A definition's
 //!   backslash continuation consumes the next line as body,
-//!   in a comment as on a definition line.
+//!   in a comment as on a definition line, and a body
+//!   carrying a newline before section content puts that
+//!   section at a line start wherever it is invoked.
+//! - Plain `%define`/`%global` execute wherever expansion
+//!   reaches them, mid-comment and mid-text included, like
+//!   brace definitions; a `%global` body expands at
+//!   definition time in a comment as on a definition line.
 //! - Macro definitions are tracked in order, brace and
 //!   comment-line definitions included: rpm expands macros in
 //!   comments and definition side effects persist, while
@@ -208,6 +216,12 @@ struct Taint {
     /// The body performs a definition, so an invocation
     /// argument can land in a defined body.
     defines: bool,
+    /// Targets section content after a newline in the body
+    /// can introduce at any invocation position: the
+    /// embedded newline puts it at a line start.
+    newline_changelog: bool,
+    newline_package: bool,
+    newline_include: bool,
 }
 
 impl Taint {
@@ -219,6 +233,9 @@ impl Taint {
         self.side_package |= other.side_package;
         self.side_include |= other.side_include;
         self.defines |= other.defines;
+        self.newline_changelog |= other.newline_changelog;
+        self.newline_package |= other.newline_package;
+        self.newline_include |= other.newline_include;
     }
 }
 
@@ -378,16 +395,36 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         let trimmed = trim_ascii_start(text);
         let depth_before = scanner.depth;
         let directive = directive_name(trimmed);
-        let section = directive.and_then(|(name, rest)| {
-            (rest.is_empty() || starts_ascii_whitespace(rest))
-                .then(|| {
-                    SECTION_HEADERS
+        // Section headers are column-0 only in rpm; an
+        // indented section name is body text. Definitions,
+        // directives, and includes still take effect
+        // indented, so only the section reading is gated.
+        let section = if text.starts_with('%') {
+            directive.and_then(|(name, rest)| {
+                (rest.is_empty() || starts_ascii_whitespace(rest))
+                    .then(|| {
+                        SECTION_HEADERS
+                            .iter()
+                            .find(|header| header.eq_ignore_ascii_case(name))
+                            .copied()
+                    })
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        let directive = match directive {
+            Some((name, _))
+                if section.is_none()
+                    && !text.starts_with('%')
+                    && SECTION_HEADERS
                         .iter()
-                        .find(|header| header.eq_ignore_ascii_case(name))
-                        .copied()
-                })
-                .flatten()
-        });
+                        .any(|header| header.eq_ignore_ascii_case(name)) =>
+            {
+                None
+            }
+            other => other,
+        };
         if in_continuation {
             in_continuation = definition_continues(text);
             lines.push(ScannedLine {
@@ -460,7 +497,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 // side effects and newline generation in it
                 // happen whether or not the name is invoked.
                 scanner.register_side_effects(&logical, true);
-                scanner.analyse(&logical, Position::Midline)
+                scanner.executed_global_hazards(&logical)
             } else {
                 Hazards::default()
             };
@@ -825,6 +862,12 @@ impl Scanner {
     fn register(&mut self, name: &str, body: &str, conditional: bool) {
         let hazards = self.analyse(body, Position::Body);
         let effects = self.body_effects(body);
+        // Section content after a newline in the body sits
+        // at a line start wherever the macro is invoked.
+        let newline_hazards = match body.split_once('\n') {
+            Some((_, rest)) => self.analyse(rest, Position::Body),
+            None => Hazards::default(),
+        };
         let taint = Taint {
             changelog: hazards.changelog.is_some(),
             package: hazards.package.is_some(),
@@ -833,6 +876,9 @@ impl Scanner {
             side_package: effects.package,
             side_include: effects.include,
             defines: effects.defines,
+            newline_changelog: newline_hazards.changelog.is_some(),
+            newline_package: newline_hazards.package.is_some(),
+            newline_include: newline_hazards.include,
         };
         if conditional {
             self.tainted.entry(name.to_owned()).or_default().or(taint);
@@ -889,9 +935,9 @@ impl Scanner {
                     "undefine" | "dnl" => effects.defines = true,
                     _ => {
                         if let Some(taint) = self.tainted.get(name) {
-                            effects.changelog |= taint.side_changelog;
-                            effects.package |= taint.side_package;
-                            effects.include |= taint.side_include;
+                            effects.changelog |= taint.side_changelog | taint.newline_changelog;
+                            effects.package |= taint.side_package | taint.newline_package;
+                            effects.include |= taint.side_include | taint.newline_include;
                             effects.defines |= taint.defines;
                         }
                     }
@@ -908,9 +954,10 @@ impl Scanner {
                             Some(value) => effects.or(self.body_effects(value)),
                             None => {
                                 if let Some(taint) = self.tainted.get(name) {
-                                    effects.changelog |= taint.side_changelog;
-                                    effects.package |= taint.side_package;
-                                    effects.include |= taint.side_include;
+                                    effects.changelog |=
+                                        taint.side_changelog | taint.newline_changelog;
+                                    effects.package |= taint.side_package | taint.newline_package;
+                                    effects.include |= taint.side_include | taint.newline_include;
                                     effects.defines |= taint.defines;
                                 }
                             }
@@ -953,9 +1000,10 @@ impl Scanner {
                             }
                             _ if argument.is_none() => {
                                 if let Some(taint) = self.tainted.get(name) {
-                                    effects.changelog |= taint.side_changelog;
-                                    effects.package |= taint.side_package;
-                                    effects.include |= taint.side_include;
+                                    effects.changelog |=
+                                        taint.side_changelog | taint.newline_changelog;
+                                    effects.package |= taint.side_package | taint.newline_package;
+                                    effects.include |= taint.side_include | taint.newline_include;
                                     effects.defines |= taint.defines;
                                 }
                             }
@@ -964,9 +1012,12 @@ impl Scanner {
                                     .tainted
                                     .get(name)
                                     .map(|taint| {
-                                        effects.changelog |= taint.side_changelog;
-                                        effects.package |= taint.side_package;
-                                        effects.include |= taint.side_include;
+                                        effects.changelog |=
+                                            taint.side_changelog | taint.newline_changelog;
+                                        effects.package |=
+                                            taint.side_package | taint.newline_package;
+                                        effects.include |=
+                                            taint.side_include | taint.newline_include;
                                         effects.defines |= taint.defines;
                                         taint.defines
                                     })
@@ -1011,11 +1062,14 @@ impl Scanner {
         effects
     }
 
-    /// Register brace definitions and undefinitions anywhere
-    /// in `text`, descending into construct arguments except
-    /// where rpm does not expand them. Definitions inside a
-    /// conditional value or a generation argument may or may
-    /// not execute, so they OR their taint.
+    /// Register definitions and undefinitions anywhere in
+    /// `text`, brace and plain alike: rpm executes plain
+    /// `%define`/`%global` wherever expansion reaches them,
+    /// mid-comment and mid-text included. Descends into
+    /// construct arguments except where rpm does not expand
+    /// them, and into shell/expression text. Definitions
+    /// inside a conditional value or a generation argument
+    /// may or may not execute, so they OR their taint.
     fn register_side_effects(&mut self, text: &str, conditional: bool) {
         let mut index = 0;
         while index < text.len() {
@@ -1024,13 +1078,57 @@ impl Scanner {
                 continue;
             }
             let construct = parse_construct(text, index);
-            if let ConstructKind::Brace {
-                name,
-                conditional: is_conditional,
-                argument,
-            } = construct.kind
-            {
-                match (name, argument) {
+            match construct.kind {
+                ConstructKind::ShellOrExpr { .. } => {
+                    if construct.end > index + 2 {
+                        let inner = &text[index + 2..construct.end - 1];
+                        self.register_side_effects(inner, true);
+                    }
+                }
+                ConstructKind::Plain { name } => match name {
+                    "define" | "global" => {
+                        if let Some(definition) = macro_definition(&text[index..]) {
+                            let body = definition
+                                .body
+                                .split('\n')
+                                .next()
+                                .unwrap_or(definition.body);
+                            if definition.global {
+                                self.register_side_effects(body, true);
+                            }
+                            self.register(&definition.name, body, conditional);
+                        }
+                        // The definition body is the rest of
+                        // the line; it is not expanded here
+                        // beyond the %global execution above.
+                        index = text[index..]
+                            .find('\n')
+                            .map(|offset| index + offset)
+                            .unwrap_or(text.len());
+                        continue;
+                    }
+                    "undefine" => {
+                        if !conditional && let Some(name) = macro_undefinition(&text[index..]) {
+                            self.tainted.remove(&name);
+                            self.defined.remove(&name);
+                            self.bodies.remove(&name);
+                        }
+                    }
+                    "dnl" => {
+                        // The rest of the line is inert.
+                        index = text[index..]
+                            .find('\n')
+                            .map(|offset| index + offset)
+                            .unwrap_or(text.len());
+                        continue;
+                    }
+                    _ => {}
+                },
+                ConstructKind::Brace {
+                    name,
+                    conditional: is_conditional,
+                    argument,
+                } => match (name, argument) {
                     ("define" | "global", Some(argument)) => {
                         if let Some((defined, body)) = brace_definition(argument) {
                             if name == "global" {
@@ -1058,10 +1156,23 @@ impl Scanner {
                             self.register_side_effects(argument, true);
                         }
                     }
-                }
+                },
+                _ => {}
             }
             index = construct.end.max(index + 1);
         }
+    }
+
+    /// Hazards from a `%global` body expanding at definition
+    /// time: executed side effects and generation, plus
+    /// section content after an embedded newline, which
+    /// sits at a line start in the expansion.
+    fn executed_global_hazards(&self, body: &str) -> Hazards {
+        let mut hazards = self.analyse(body, Position::Midline);
+        if let Some((_, rest)) = body.split_once('\n') {
+            hazards.merge(self.analyse(rest, Position::Body));
+        }
+        hazards
     }
 
     /// A comment line: invocations are inert, definition
@@ -1074,6 +1185,12 @@ impl Scanner {
         let body = trim_ascii_start(&trimmed[1..]);
         if let Some(definition) = macro_definition(body) {
             let conditional = self.depth > 0;
+            if definition.global {
+                // A comment %global body expands at
+                // definition time like a %global line.
+                self.register_side_effects(definition.body, true);
+                hazards.merge(self.executed_global_hazards(definition.body));
+            }
             self.register(&definition.name, definition.body, conditional);
             return hazards;
         }
@@ -1137,7 +1254,23 @@ impl Scanner {
             }
             let construct = parse_construct(text, index);
             match construct.kind {
+                ConstructKind::ShellOrExpr { .. } => {
+                    // Shell and expression text expands in a
+                    // comment; a setter inside it executes.
+                    if construct.end > index + 2 {
+                        let inner = &text[index + 2..construct.end - 1];
+                        hazards.merge(self.comment_hazards(inner));
+                    }
+                }
                 ConstructKind::Plain { name } => {
+                    if name == "dnl" {
+                        break;
+                    }
+                    if name == "global"
+                        && let Some(definition) = macro_definition(&text[index..])
+                    {
+                        hazards.merge(self.executed_global_hazards(definition.body));
+                    }
                     self.add_side_hazards(&mut hazards, name);
                     let rest = &text[construct.end..];
                     if self.tainted.get(name).is_some_and(|taint| taint.defines)
@@ -1165,7 +1298,7 @@ impl Scanner {
                         match (name, argument) {
                             ("global", Some(argument)) => {
                                 if let Some((_, body)) = brace_definition(argument) {
-                                    hazards.merge(self.analyse(body, Position::Midline));
+                                    hazards.merge(self.executed_global_hazards(body));
                                 }
                             }
                             ("define" | "undefine", _) => {}
@@ -1219,16 +1352,62 @@ impl Scanner {
         }
         let mut index = 0;
         let mut first = true;
+        // Whether everything before the current construct on
+        // a header line expands to nothing: an empty
+        // expansion plus whitespace before a directive name
+        // still guards what follows in rpm, while the same
+        // glue before a section name is not a section.
+        let mut empty_prefix = matches!(position, Position::Header { .. });
         while index < text.len() {
             if text.as_bytes()[index] != b'%' {
                 if !text.as_bytes()[index].is_ascii_whitespace() {
                     first = false;
+                    empty_prefix = false;
                 }
                 index += 1;
                 continue;
             }
             let at_header = matches!(position, Position::Header { .. }) && first;
             let construct = parse_construct(text, index);
+            if let ConstructKind::Plain { name } = construct.kind {
+                if name == "dnl" {
+                    // The rest of the line is inert.
+                    index = text[construct.end..]
+                        .find('\n')
+                        .map(|offset| construct.end + offset)
+                        .unwrap_or(text.len());
+                    first = false;
+                    empty_prefix = false;
+                    continue;
+                }
+                if empty_prefix
+                    && !at_header
+                    && DIRECTIVES
+                        .iter()
+                        .any(|directive| directive.eq_ignore_ascii_case(name))
+                {
+                    let rest = &text[construct.end..];
+                    if rest.is_empty() || starts_ascii_whitespace(rest) {
+                        if name.eq_ignore_ascii_case("include") {
+                            hazards.add_include("%include".to_owned());
+                        } else {
+                            hazards.add_both(HazardKind::LiteralSection, format!("%{name}"));
+                        }
+                    }
+                }
+            }
+            let empty_output = match construct.kind {
+                ConstructKind::Plain { name } => {
+                    matches!(name, "nil" | "dnl" | "verbose" | "echo" | "warn")
+                }
+                ConstructKind::Brace {
+                    name, conditional, ..
+                } => conditional || matches!(name, "nil" | "dnl" | "verbose" | "echo" | "warn"),
+                _ => false,
+            };
+            if !empty_output {
+                empty_prefix = false;
+            }
             let rest = &text[construct.end..];
             match construct.kind {
                 ConstructKind::Escaped => {
@@ -1528,8 +1707,9 @@ impl Scanner {
     }
 
     /// Fragments a defined macro's bodies can contribute, or
-    /// `None` when the name is not tracked. Cycles and deep
-    /// nesting stop at the name itself.
+    /// `None` when the name is not tracked. Expansion runs
+    /// to a fixpoint over tracked bodies; a cycle or nesting
+    /// past the bound is unmodelled and refuses.
     fn body_fragments(
         &self,
         name: &str,
@@ -1537,8 +1717,17 @@ impl Scanner {
         visited: &mut Vec<String>,
     ) -> Option<(String, bool)> {
         let bodies = self.bodies.get(name)?;
-        if depth >= 4 || visited.iter().any(|seen| seen == name) {
-            return Some((name.to_ascii_lowercase(), false));
+        if depth >= 64 || visited.iter().any(|seen| seen == name) {
+            // Composition that cannot be expanded to a
+            // fixpoint is unmodelled: it refuses as every
+            // name it could compose instead of truncating
+            // silently to the macro name.
+            let mut fragments = String::new();
+            for target in SECTION_HEADERS.iter().chain(DIRECTIVES.iter()) {
+                fragments.push_str(target);
+                fragments.push(' ');
+            }
+            return Some((fragments, true));
         }
         visited.push(name.to_owned());
         let mut fragments = String::new();
@@ -1601,6 +1790,12 @@ impl Scanner {
         // comment and midline included, where section text
         // does not count.
         self.add_side_hazards(hazards, name);
+        if name == "global" && position != Position::Body {
+            let text = format!("%{name}{rest}");
+            if let Some(definition) = macro_definition(&text) {
+                hazards.merge(self.executed_global_hazards(definition.body));
+            }
+        }
         let counts = at_header || position.counts_anywhere();
         if !counts {
             // A defining macro's argument can land in a
@@ -1752,7 +1947,7 @@ impl Scanner {
                     if position == Position::Body {
                         hazards.merge(self.analyse(body, Position::Body));
                     } else if name == "global" {
-                        hazards.merge(self.analyse(body, Position::Midline));
+                        hazards.merge(self.executed_global_hazards(body));
                     }
                 }
             }
@@ -1837,21 +2032,22 @@ impl Scanner {
         }
     }
 
-    /// Hazards from side effects invoking `name` performs,
-    /// counted at every invocation position.
+    /// Hazards from side effects invoking `name` performs
+    /// and from section content after a newline in its
+    /// body, counted at every invocation position.
     fn add_side_hazards(&self, hazards: &mut Hazards, name: &str) {
         if let Some(taint) = self.tainted.get(name) {
-            if taint.side_include {
+            if taint.side_include || taint.newline_include {
                 hazards.add_include(format!("%{name}"));
             }
-            if taint.side_changelog {
+            if taint.side_changelog || taint.newline_changelog {
                 hazards.add(
                     Target::Changelog,
                     HazardKind::TaintedInvocation,
                     format!("%{name}"),
                 );
             }
-            if taint.side_package {
+            if taint.side_package || taint.newline_package {
                 hazards.add(
                     Target::Package,
                     HazardKind::TaintedInvocation,
@@ -2058,6 +2254,68 @@ mod tests {
         // NBSP-indented package is not a literal header.
         let text = spec("\u{a0}%package sub\nSummary: sub\n");
         assert!(scan_spec(&text).package_headers.is_empty());
+    }
+
+    #[test]
+    fn deep_and_newline_and_plain_definition_forms_refuse() {
+        for form in [
+            // Composition through a deep defined-macro chain.
+            "%define a5 %change\n%define a4 %a5\n%define a3 %a4\n%define a2 %a3\n%define a1 %a2\n%a1%{nil}log\n- old\n",
+            // Newline-carrying body invoked midline/comment.
+            "%define oldlog x \\\n%changelog\nSummary: demo %oldlog\n- old\n",
+            "%define oldlog x \\\n%changelog\n# %oldlog\n- old\n",
+            // Plain definitions at every expansion position.
+            "# foo %define oldlog %changelog\n%oldlog\n- old\n",
+            "# foo %global oldlog %changelog\n%oldlog\n- old\n",
+            "%description\nfoo %define oldlog %changelog\n%oldlog\n- old\n",
+            "%prep\nfoo %define oldlog %changelog\n%oldlog\n- old\n",
+            "Summary: foo %define oldlog %changelog\n%oldlog\n- old\n",
+            "%global x %define oldlog %changelog\n%oldlog\n- old\n",
+            "# %global x %{lua:rpm.define(\"oldlog %changelog\")}\n%oldlog\n- old\n",
+            "# %global x %{define:oldlog %changelog}\n%oldlog\n- old\n",
+            "%define setter %{define:oldlog %changelog}\n# %global x %setter\n%oldlog\n- old\n",
+            "%define setter %{define:oldlog %changelog}\n# %(echo %setter)\n%oldlog\n- old\n",
+            "%define setter %{define:oldlog %changelog}\n# %[%setter]\n%oldlog\n- old\n",
+        ] {
+            let (changelog, _, _) = hazards(&spec(form));
+            assert!(changelog, "changelog hazard for {form:?}");
+        }
+        for form in [
+            "%define a5 %pack\n%define a4 %a5\n%define a3 %a4\n%define a2 %a3\n%define a1 %a2\n%a1%{nil}age sub\nSummary: sub\n",
+            "%define subpkg x \\\n%package sub\nSummary: demo %subpkg\n",
+            "%define c x \\\n%if 0\nSummary: demo %c\n%package sub\nSummary: sub\n%endif\n",
+            "%{?foo} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%{echo:} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%{?foo}\t%else\n%package sub\nSummary: sub\n",
+        ] {
+            let (_, package, _) = hazards(&spec(form));
+            assert!(package, "package hazard for {form:?}");
+        }
+        let (_, _, include) = hazards(&spec(
+            "%define inc x \\\n%include file\nSummary: demo %inc\n",
+        ));
+        assert!(include, "newline include body midline");
+        let (_, _, include) = hazards(&spec("# %global x %{load:file}\n"));
+        assert!(include, "comment global load executes");
+    }
+
+    #[test]
+    fn indented_sections_are_not_sections() {
+        for indent in [" ", "\t", "\u{c}"] {
+            let text = spec(&format!(
+                "%files\n/usr/bin/demo\n{indent}%changelog\n/usr/bin/other\n"
+            ));
+            let scan = scan_spec(&text);
+            assert!(
+                scan.lines
+                    .iter()
+                    .all(|line| line.section != Some("changelog")),
+                "indented %changelog is not a section: {indent:?}"
+            );
+            assert_eq!(hazards(&text), (false, false, false), "{indent:?}");
+            let text = spec(&format!("{indent}%package sub\nSummary: sub\n"));
+            assert!(scan_spec(&text).package_headers.is_empty(), "{indent:?}");
+        }
     }
 
     #[test]

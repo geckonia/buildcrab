@@ -193,6 +193,8 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
                 || lower.contains("suggests:")
                 || lower.contains("supplements:")
                 || lower.contains("enhances:")
+                || lower.contains("provides")
+                || lower.contains("obsoletes")
         })
         .map(|line| {
             line.bytes()

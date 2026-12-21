@@ -414,6 +414,7 @@ struct Scanner {
     local_define_depth: Cell<usize>,
     star_allowed: Cell<bool>,
     defines_cache: RefCell<HashMap<String, (u64, bool)>>,
+    references_cache: RefCell<HashMap<String, Option<HashSet<String>>>>,
 }
 
 /// Whether a line opens with an uncertain-empty expansion
@@ -699,6 +700,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         local_define_depth: Cell::new(0),
         star_allowed: Cell::new(true),
         defines_cache: RefCell::new(HashMap::new()),
+        references_cache: RefCell::new(HashMap::new()),
     };
     let mut lines = Vec::with_capacity(physical.len());
     let mut include_present = false;
@@ -873,6 +875,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 scanner.must_cache.borrow_mut().clear();
                 scanner.newline_cache.borrow_mut().clear();
                 scanner.executed_defining.borrow_mut().clear();
+                scanner.defines_cache.borrow_mut().clear();
             }
             let hazards = scanner.analyse(trimmed, Position::Header { represented: true });
             include_present |= hazards.include;
@@ -1529,31 +1532,75 @@ impl Scanner {
     /// not defined yet: its judgement can change when that
     /// name is first defined, so it must not be memoised.
     fn references_undefined(&self, name: &str) -> bool {
+        if let Some(cached) = self.references_cache.borrow().get(name) {
+            return cached.is_some();
+        }
+        let mut undefined = HashSet::new();
+        let result = self.references_undefined_collect(name, &mut Vec::new(), &mut undefined);
+        self.references_cache
+            .borrow_mut()
+            .insert(name.to_owned(), if result { Some(undefined) } else { None });
+        result
+    }
+
+    fn references_undefined_collect(
+        &self,
+        name: &str,
+        visited: &mut Vec<String>,
+        undefined: &mut HashSet<String>,
+    ) -> bool {
+        if let Some(cached) = self.references_cache.borrow().get(name) {
+            if let Some(names) = cached {
+                undefined.extend(names.iter().cloned());
+                return true;
+            }
+            return false;
+        }
+        self.references_undefined_inner(name, visited, undefined)
+    }
+
+    fn references_undefined_inner(
+        &self,
+        name: &str,
+        visited: &mut Vec<String>,
+        undefined: &mut HashSet<String>,
+    ) -> bool {
         let Some(bodies) = self.bodies.get(name) else {
             return true;
         };
-        bodies.iter().any(|body| {
+        if visited.iter().any(|seen| seen == name) {
+            return false;
+        }
+        visited.push(name.to_owned());
+        let result = bodies.iter().any(|body| {
             let mut index = 0;
             while index < body.len() {
                 if body.as_bytes()[index] == b'%' {
                     let construct = parse_construct(body, index);
                     if let ConstructKind::Plain { name } | ConstructKind::Brace { name, .. } =
                         construct.kind
-                        && !self.bodies.contains_key(name)
                         && !NON_TEXT_BUILTINS.contains(&name)
                         && !TRANSFORMING_BUILTINS.contains(&name)
                         && !DIRECTIVES.iter().any(|d| d.eq_ignore_ascii_case(name))
                         && !SECTION_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
+                        && {
+                            if !self.bodies.contains_key(name) {
+                                undefined.insert(name.to_owned());
+                                true
+                            } else {
+                                self.references_undefined_collect(name, visited, undefined)
+                            }
+                        }
                     {
                         return true;
                     }
-                    index = construct.end.max(index + 1);
-                } else {
-                    index += 1;
                 }
+                index += 1;
             }
             false
-        })
+        });
+        visited.pop();
+        result
     }
 
     fn bodies_hash(&self, name: &str) -> u64 {
@@ -1565,6 +1612,9 @@ impl Scanner {
     }
 
     fn register(&mut self, name: &str, body: &str, conditional: bool, parametric: bool) {
+        self.references_cache
+            .borrow_mut()
+            .retain(|_, undefined| undefined.as_ref().is_none_or(|names| !names.contains(name)));
         if self.bodies.contains_key(name) {
             // Redefinition can change dependents' judgements.
             self.fragment_cache.borrow_mut().clear();
@@ -1572,6 +1622,8 @@ impl Scanner {
             self.must_cache.borrow_mut().clear();
             self.newline_cache.borrow_mut().clear();
             self.executed_defining.borrow_mut().clear();
+            self.defines_cache.borrow_mut().clear();
+            self.defines_cache.borrow_mut().clear();
         }
         let hazards = self.analyse(body, Position::Body);
         let effects = self.body_effects(body);
@@ -1888,6 +1940,7 @@ impl Scanner {
                             self.must_cache.borrow_mut().clear();
                             self.newline_cache.borrow_mut().clear();
                             self.executed_defining.borrow_mut().clear();
+                            self.defines_cache.borrow_mut().clear();
                         }
                     }
                     "dnl" => {
@@ -1900,10 +1953,23 @@ impl Scanner {
                         // Invoking a defining macro executes
                         // the definitions in its body.
                         if self.defines_dynamic(name, &mut Vec::new())
-                            && self
-                                .executed_defining
-                                .borrow_mut()
-                                .insert(format!("{name}:{conditional}:{}", self.bodies_hash(name)))
+                            && self.executed_defining.borrow_mut().insert(format!(
+                                "{name}:{conditional}:{}:{}",
+                                self.bodies_hash(name),
+                                if self.bodies.get(name).is_some_and(|bodies| {
+                                    bodies
+                                        .iter()
+                                        .any(|body| body.contains("%1") || body.contains("%*"))
+                                }) {
+                                    trim_ascii_start(&text[construct.end..])
+                                        .split('\n')
+                                        .next()
+                                        .unwrap_or_default()
+                                        .trim_end()
+                                } else {
+                                    ""
+                                }
+                            ))
                             && let Some(bodies) = self.bodies.get(name).cloned()
                         {
                             let argument = trim_ascii_start(&text[construct.end..]);
@@ -1922,12 +1988,12 @@ impl Scanner {
                                     .parametric_bodies
                                     .get(name)
                                     .is_some_and(|flags| flags.iter().any(|flag| *flag));
-                                if parametric && !argument.is_empty() {
+                                if parametric {
                                     self.local_define_depth
                                         .set(self.local_define_depth.get() + 1);
                                 }
                                 self.register_side_effects(&substituted, conditional);
-                                if parametric && !argument.is_empty() {
+                                if parametric {
                                     self.local_define_depth
                                         .set(self.local_define_depth.get() - 1);
                                 }
@@ -1976,6 +2042,7 @@ impl Scanner {
                             self.must_cache.borrow_mut().clear();
                             self.newline_cache.borrow_mut().clear();
                             self.executed_defining.borrow_mut().clear();
+                            self.defines_cache.borrow_mut().clear();
                         }
                     }
                     _ => {
@@ -2088,6 +2155,7 @@ impl Scanner {
                 self.must_cache.borrow_mut().clear();
                 self.newline_cache.borrow_mut().clear();
                 self.executed_defining.borrow_mut().clear();
+                self.defines_cache.borrow_mut().clear();
             }
             return hazards;
         }
@@ -3603,11 +3671,21 @@ impl Scanner {
         while index < text.len() {
             if text.as_bytes()[index] == b'%' {
                 let construct = parse_construct(text, index);
-                if let ConstructKind::Plain { name } | ConstructKind::Brace { name, .. } =
-                    construct.kind
-                    && self.body_can_end_newline(name, &mut Vec::new())
-                {
-                    return true;
+                match &construct.kind {
+                    ConstructKind::Plain { name } | ConstructKind::Brace { name, .. }
+                        if self.body_can_end_newline(name, &mut Vec::new()) =>
+                    {
+                        return true;
+                    }
+                    ConstructKind::Brace {
+                        argument: Some(argument),
+                        ..
+                    } if self.text_has_newline_invocation(argument)
+                        || self.text_can_end_newline(argument, &mut Vec::new()) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
                 }
                 index = construct.end.max(index + 1);
             } else {
@@ -4603,6 +4681,19 @@ mod tests {
             "%define setter %{global:e %%{nil}}\n%setter\n%{e} %include file\n",
             "%define e x \\\n%{nil}\nfoo %{e} %{?foo:%include file}\n",
             "%define use(x) %1\n%define e x \\\n%{nil}\nfoo %{e} %{use:%include file}\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+    }
+
+    #[test]
+    fn transitive_cache_plain_memo_and_comment_wrapper_siblings() {
+        for form in [
+            "%define h %{e}\n%define g %{h}\n%{g} %include file\n%define e %{nil}\n%{g} %include file\n",
+            "%define use(x) %1\n%define g %{use:%{e}}\n%{g} %include file\n%define e %{nil}\n%{g} %include file\n",
+            "%define setter(x) %{global:e %*}\n%setter foo\n%setter %{nil}\n%{e} %include file\n",
+            "%define e x \\\n%{nil}\n%description\n# foo %{expand:%{e}} %include file\n",
         ] {
             let (changelog, package, include) = hazards(&spec(form));
             assert!(changelog || package || include, "hazard for {form:?}");

@@ -172,25 +172,38 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
             index += 1;
         }
     }
-    let if_depth = source
+    let mut if_depth = 0usize;
+    let mut max_if_depth = 0usize;
+    for line in source.lines() {
+        let line = line.trim_start();
+        if line.starts_with("%if") {
+            if_depth += 1;
+            max_if_depth = max_if_depth.max(if_depth);
+        } else if line.starts_with("%endif") {
+            if_depth = if_depth.saturating_sub(1);
+        }
+    }
+    let paren_depth = source
         .lines()
         .filter(|line| {
-            let line = line.trim_start();
-            line.starts_with("%if") || line.starts_with("%elif")
+            let lower = line.to_ascii_lowercase();
+            lower.contains("requires:") || lower.contains("conflicts:")
         })
-        .count();
-    let paren_depth = source
-        .bytes()
-        .fold((0usize, 0usize), |(depth, max), byte| {
-            let depth = match byte {
-                b'(' => depth + 1,
-                b')' => depth.saturating_sub(1),
-                _ => depth,
-            };
-            (depth, max.max(depth))
+        .map(|line| {
+            line.bytes()
+                .fold((0usize, 0usize), |(depth, max), byte| {
+                    let depth = match byte {
+                        b'(' => depth + 1,
+                        b')' => depth.saturating_sub(1),
+                        _ => depth,
+                    };
+                    (depth, max.max(depth))
+                })
+                .1
         })
-        .1;
-    if max_depth > 512 || if_depth > 512 || paren_depth > 512 {
+        .max()
+        .unwrap_or(0);
+    if max_depth > 512 || max_if_depth > 512 || paren_depth > 512 {
         return Err(BackendError::Unsupported(
             "unsupported construct: macro nesting past 512".into(),
         ));

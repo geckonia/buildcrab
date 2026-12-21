@@ -24,7 +24,7 @@ jobs:
       # dependency-review; the shared lint action runs every
       # check and fails naming each failed one. Dependency
       # review runs on pull request events only.
-      - uses: geckonia/shared-ci-actions/lint@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # main
+      - uses: geckonia/shared-ci-actions/lint@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # v3.0.0
         with:
           checks: actionlint,typos,narration,dependency-review
           narration-scan: both

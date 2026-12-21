@@ -135,7 +135,15 @@ apk plug in through the same trait without core changes. That
 pluggability is a requirement, not a nicety: an engine that only
 builds rpm will not be picked up by OBS or anyone else. Backends are
 not implemented in the core crate, and a backend's format is claimed
-only when its dual-run corpus is clean. The core owns the root,
+only when its dual-run corpus is clean. A claimed entry carries its
+evidence (`ClaimEvidence`: corpus run, comparator verdict, package
+set, date, contract version, and the entry tuple it proves); an
+entry whose evidence is not clean, names another tuple, or was
+proven under another contract version never matches a request and
+fails info conversion. Info output carries the evidence record, so
+consumers audit the same claim. Claiming a target is therefore
+one entry plus its evidence record, added only when the corpus run
+it names compared clean for the packages it lists. The core owns the root,
 isolation, invocation, and artifact return; distro-specific
 environment preparation (dep-install mechanism, macro/config files,
 scriptlet handling) is the backend's, declared through the trait —

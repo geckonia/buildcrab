@@ -422,9 +422,7 @@ fn validate_bare_name(flag: &str, value: &str) -> Result<(), String> {
     if valid {
         Ok(())
     } else {
-        Err(format!(
-            "{flag} value {value:?} is not a bare name; refusing"
-        ))
+        Err(format!("{flag} value is not a bare name; refusing"))
     }
 }
 
@@ -483,12 +481,12 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
         };
         let name = if let Some(rest) = param.strip_prefix("--") {
             if rest.starts_with('-') || rest.is_empty() {
-                return Err(refuse(format!("Unknown option '{param}'. Exit.")));
+                return Err(refuse("Unknown option. Exit.".to_owned()));
             }
             rest.to_owned()
         } else if let Some(rest) = param.strip_prefix('-') {
             if rest.is_empty() {
-                return Err(refuse(format!("Unknown option '{param}'. Exit.")));
+                return Err(refuse("Unknown option. Exit.".to_owned()));
             }
             rest.to_owned()
         } else {
@@ -658,10 +656,10 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
             }
             "ccache" => match inline.as_deref() {
                 Some("sccache") => out.sccache = true,
-                Some(other) => {
-                    return Err(refuse(format!(
-                        "--ccache={other} is not supported: sccache only"
-                    )));
+                Some(_) => {
+                    return Err(refuse(
+                        "--ccache value is not supported: sccache only".to_owned(),
+                    ));
                 }
                 None => {
                     return Err(refuse(
@@ -675,9 +673,9 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                 if value == "sccache" {
                     out.sccache = true;
                 } else {
-                    return Err(refuse(format!(
-                        "--ccache-type={value} is not supported: sccache only"
-                    )));
+                    return Err(refuse(
+                        "--ccache-type value is not supported: sccache only".to_owned(),
+                    ));
                 }
             }
             "ccache-archive" | "pkg-ccache" => {
@@ -737,9 +735,9 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                 let value = take_value(&mut index)?;
                 match value.as_str() {
                     "vm" | "all" => out.ignored.push(format!("--verbose {value}")),
-                    other => out
+                    _ => out
                         .warnings
-                        .push(format!("WARNING: unknown verbose option {other}")),
+                        .push("WARNING: unknown verbose option".to_owned()),
                 }
             }
             "vm-type" => {
@@ -749,10 +747,11 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                         out.ignored.push(format!("--vm-type={value}"));
                     }
                     _ => {
-                        return Err(refuse(format!(
-                            "--vm-type={value} is not supported: VM isolation is not \
+                        return Err(refuse(
+                            "--vm-type value is not supported: VM isolation is not \
                              supported; isolation is the container/Pod the caller runs"
-                        )));
+                                .to_owned(),
+                        ));
                     }
                 }
             }
@@ -779,7 +778,7 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                     }
                     out.ignored.push(canonical.to_owned());
                 } else {
-                    return Err(refuse(format!("Unknown option '{param}'. Exit.")));
+                    return Err(refuse("Unknown option. Exit.".to_owned()));
                 }
             }
         }
@@ -1577,11 +1576,10 @@ struct Rpmlist {
 /// `preinstall:`/`vminstall:`/`runscripts:`/`noinstall:`/
 /// `installonly:` name lists. URL locations refuse: the engine
 /// never fetches. Unknown tags, duplicate entries, empty values,
-/// and inline comments refuse naming the construct instead of
-/// being approximated or silently overwritten.
+/// and inline comments refuse instead of being approximated or
+/// silently overwritten; refused values are never echoed.
 fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|error| format!("cannot read rpmlist {}: {error}", path.display()))?;
+    let text = fs::read_to_string(path).map_err(|error| format!("cannot read rpmlist: {error}"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut deps: Vec<DependencyRef> = Vec::new();
     let mut flag_lists: Vec<(&str, Vec<String>)> = Vec::new();
@@ -1596,7 +1594,7 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
         let mut parts = line.splitn(2, char::is_whitespace);
         let head = parts.next().unwrap_or_default();
         let rest = parts.next().unwrap_or_default().trim();
-        let at = format!("rpmlist {} line {}", path.display(), index + 1);
+        let at = format!("rpmlist line {}", index + 1);
         if rest.contains(" #") || rest.starts_with('#') {
             return Err(format!(
                 "{at}: inline comments are not supported; refusing instead of \
@@ -1616,7 +1614,7 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
                 let mut seen: Vec<&str> = Vec::new();
                 for name in &names {
                     if seen.contains(&name.as_str()) {
-                        return Err(format!("{at}: {head} names {name:?} twice; refusing"));
+                        return Err(format!("{at}: {head} names a package twice; refusing"));
                     }
                     seen.push(name);
                 }
@@ -1634,7 +1632,7 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
             "rpmid:" => match rest.split_once(':') {
                 Some((name, id)) if !name.is_empty() && !id.is_empty() => {
                     if hdrmd5.iter().any(|(existing, _)| existing == name) {
-                        return Err(format!("{at}: duplicate rpmid: for {name:?}; refusing"));
+                        return Err(format!("{at}: duplicate rpmid: entry; refusing"));
                     }
                     hdrmd5.push((name.to_owned(), id.to_owned()));
                 }
@@ -1673,11 +1671,11 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
                 )?;
             }
             _ if head.ends_with(':') => {
-                return Err(format!("{at}: unsupported rpmlist tag '{head}'; refusing"));
+                return Err(format!("{at}: unsupported rpmlist tag; refusing"));
             }
             _ => {
                 if rest.is_empty() {
-                    return Err(format!("{at}: dependency {head:?} names no file"));
+                    return Err(format!("{at}: dependency names no file"));
                 }
                 if rest == "preinstallimage" {
                     // Provided by the preinstall image; no placed file.
@@ -1715,7 +1713,7 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
                     // file: represent it so the engine refuses it
                     // by name instead of dropping it.
                     let dep = DependencyRef::new(name.clone())
-                        .map_err(|error| format!("rpmlist {}: {error}", path.display()))?;
+                        .map_err(|error| format!("rpmlist: {error}"))?;
                     deps.push(match *flag {
                         "preinstall" => dep.with_preinstall(true),
                         "vminstall" => dep.with_vminstall(true),
@@ -1736,13 +1734,10 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
                 );
                 *dep = updated
                     .with_hdrmd5(id)
-                    .map_err(|error| format!("rpmlist {}: {error}", path.display()))?;
+                    .map_err(|error| format!("rpmlist: {error}"))?;
             }
             None => {
-                return Err(format!(
-                    "rpmlist {}: rpmid: names unknown dependency {name:?}",
-                    path.display()
-                ));
+                return Err("rpmlist: rpmid: names unknown dependency".to_owned());
             }
         }
     }
@@ -1761,10 +1756,7 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
 /// instead of letting one silently win.
 fn push_dep(deps: &mut Vec<DependencyRef>, dep: DependencyRef, at: &str) -> Result<(), String> {
     if deps.iter().any(|existing| existing.name() == dep.name()) {
-        return Err(format!(
-            "{at}: duplicate dependency {:?}; refusing",
-            dep.name()
-        ));
+        return Err(format!("{at}: duplicate dependency; refusing"));
     }
     deps.push(dep);
     Ok(())
@@ -1772,11 +1764,11 @@ fn push_dep(deps: &mut Vec<DependencyRef>, dep: DependencyRef, at: &str) -> Resu
 
 fn dep_with_file(name: &str, file: &str, at: &str, env: &Env) -> Result<DependencyRef, String> {
     if file.is_empty() {
-        return Err(format!("{at}: dependency {name:?} names no file"));
+        return Err(format!("{at}: dependency names no file"));
     }
     if looks_like_url(file) {
         return Err(format!(
-            "{at}: dependency {name:?} location is a URL; the engine never fetches, \
+            "{at}: dependency location is a URL; the engine never fetches, \
              pass a placed file"
         ));
     }
@@ -3415,7 +3407,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     // init refusals: validate them against the selected backend
     // before the root is adopted, laid out, or marked, so a
     // refusal deletes nothing, --clean notwithstanding.
-    let Some(backend_impl) = registry.get(backend) else {
+    let Some(selected) = registry.select(backend) else {
         return init_failure(
             args,
             &context,
@@ -3424,7 +3416,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             &format!("backend {backend:?} is not registered; refusing"),
         );
     };
-    if let Err(error) = validate_backend_init(&request, backend_impl) {
+    if let Err(error) = validate_backend_init(&request, &selected) {
         return init_failure(
             args,
             &context,
@@ -4922,10 +4914,7 @@ mod tests {
 
     #[test]
     fn parser_quirks_exit_1_with_obs_messages() {
-        assert_eq!(
-            parse_err(&["--bogus"]).message,
-            "Unknown option '--bogus'. Exit."
-        );
+        assert_eq!(parse_err(&["--bogus"]).message, "Unknown option. Exit.");
         assert_eq!(parse_err(&["--root"]).message, "--root needs an agrument");
         // A value starting with `-` is not taken as the argument.
         assert_eq!(
@@ -4998,7 +4987,7 @@ mod tests {
                 "--verbose vm"
             ]
         );
-        assert_eq!(parsed.warnings, ["WARNING: unknown verbose option bogus"]);
+        assert_eq!(parsed.warnings, ["WARNING: unknown verbose option"]);
     }
 
     #[test]
@@ -5125,7 +5114,7 @@ mod tests {
         assert!(
             parse_rpmlist(&list, &env(dir.path()))
                 .unwrap_err()
-                .contains("bogus:")
+                .contains("unsupported rpmlist tag")
         );
         fs::write(&list, "vminstall: kernel\n").unwrap();
         let parsed = parse_rpmlist(&list, &env(dir.path())).unwrap();

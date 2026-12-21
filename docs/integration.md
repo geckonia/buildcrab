@@ -85,8 +85,8 @@ the verdict JSON geectl surfaces, so there is no third contract.
 
 1. The caller reads the engine **info** output: engine version,
    supported contract range, and per backend its capabilities
-   and claimed entries (format, distro, release, arches proven
-   by the dual-run corpus). Discovery never claims support: a
+   and claimed entries (format, distro, release, arches, and the
+   dual-run evidence record proving each entry). Discovery never claims support: a
    declared but unclaimed backend or entry is refused as a
    build target.
 2. The caller resolves and downloads dependencies, materializes
@@ -134,7 +134,14 @@ marked incomplete); stage timings and counters; log location.
   refusal happens before the build root is adopted, laid out,
   or marked, so it deletes nothing.
 - **Claimed means proven.** A backend entry is claimed only
-  when its dual-run corpus against obs-build is clean. Distro
+  when bound dual-run evidence records a clean corpus against
+  obs-build for that exact entry; evidence-less or mismatched
+  entries never claim and refuse info conversion. An omitted
+  release or empty arch list in a claimed entry is a wildcard
+  over that axis, and the bound evidence records the same
+  wildcard tuple it proved. The evidence
+  date is an audit record; the contract-version pin is the
+  staleness gate. Distro
   support is data-driven — config data plus declared backend
   capabilities, never code branches keyed by distro or release
   name.
@@ -162,8 +169,9 @@ marked incomplete); stage timings and counters; log location.
   network-disabled build. A backend never fetches from inside
   the root.
 - **Outcome decides.** Only the exact outcome `success` is a
-  success. Unknown verdict fields are ignored; an unknown stage
-  or error kind is preserved verbatim, never mapped to a
+  success. Unknown top-level verdict fields are ignored
+  (nested modelled types reject unknown fields); an unknown
+  stage or error kind is preserved verbatim, never mapped to a
   default or to success.
 
 ## Error and auth boundaries
@@ -210,10 +218,14 @@ engine can read the requested version and refuse cleanly.
   are discovery vocabulary from the info output, not closed
   enums; adding one does not bump the version, and sending an
   undeclared one is rejected at `init`.
-- Verdict and info output are additive within a version: new
-  optional fields, stages, and error kinds do not bump it. The
-  engine is strict about what it is asked to build; the caller
-  is tolerant about diagnostics it does not yet understand.
+- Verdict output is additive within a version: new optional
+  fields, stages, and error kinds do not bump it, and unknown
+  top-level verdict fields are ignored. Info output is strict:
+  unknown fields in info, backend info, claimed entries,
+  evidence records, and the contract range are rejected, so a
+  claim a caller cannot fully read never widens discovery. The engine
+  is strict about what it is asked to build; the caller is
+  tolerant about diagnostics it does not yet understand.
 - The caller selects the highest version both sides support.
   No common version is an `init`-stage contract mismatch,
   before root preparation: no partial build, no silent fallback

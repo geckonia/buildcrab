@@ -1040,6 +1040,92 @@ mod tests {
     }
 
     #[test]
+    fn nested_other_archive_pattern_is_posix() {
+        // A nested other directory joins with the native
+        // separator; the artifact pattern is the POSIX form,
+        // and native separators are not glob characters.
+        let layout = RootLayout::new(if cfg!(windows) {
+            r"C:\build\root"
+        } else {
+            "/build/root"
+        })
+        .unwrap()
+        .with_other(PathBuf::from("nested").join("other"))
+        .unwrap();
+        let request = BuildRequest::new(
+            Some("rpm".into()),
+            "demo.spec",
+            "/sources",
+            "x86_64",
+            crate::contract::DistroConfig::new("openSUSE:Factory").unwrap(),
+            layout,
+        )
+        .unwrap()
+        .with_required_capabilities(vec![CAPABILITY.into()])
+        .unwrap()
+        .with_sccache_create_archive(true);
+        let plan = apply(plan(), &request).unwrap();
+        let spec = plan
+            .artifact_specs()
+            .iter()
+            .find(|spec| spec.kind() == "sccache-archive")
+            .unwrap();
+        assert_eq!(spec.pattern(), "nested/other/_ccache.tar");
+    }
+
+    #[test]
+    fn glob_other_archive_refuses() {
+        let layout = RootLayout::new(if cfg!(windows) {
+            r"C:\build\root"
+        } else {
+            "/build/root"
+        })
+        .unwrap()
+        .with_other("oth*er")
+        .unwrap();
+        let request = BuildRequest::new(
+            Some("rpm".into()),
+            "demo.spec",
+            "/sources",
+            "x86_64",
+            crate::contract::DistroConfig::new("openSUSE:Factory").unwrap(),
+            layout,
+        )
+        .unwrap()
+        .with_required_capabilities(vec![CAPABILITY.into()])
+        .unwrap()
+        .with_sccache_create_archive(true);
+        let error = apply(plan(), &request).unwrap_err();
+        assert!(error.to_string().contains("glob"), "{error}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn literal_backslash_other_archive_refuses() {
+        // On Unix a backslash is a literal component character,
+        // preserved by POSIX conversion and refused as a glob
+        // escape; on Windows it is a separator (nested test).
+        let layout = RootLayout::new("/build/root")
+            .unwrap()
+            .with_other(r"oth\er")
+            .unwrap();
+        let request = BuildRequest::new(
+            Some("rpm".into()),
+            "demo.spec",
+            "/sources",
+            "x86_64",
+            crate::contract::DistroConfig::new("openSUSE:Factory").unwrap(),
+            layout,
+        )
+        .unwrap()
+        .with_required_capabilities(vec![CAPABILITY.into()])
+        .unwrap()
+        .with_sccache_create_archive(true);
+        let error = apply(plan(), &request).unwrap_err();
+        assert!(error.to_string().contains("glob"), "{error}");
+    }
+
+    #[test]
     fn layout_collision_refuses() {
         // Layout build directory inside the cache directory.
         let layout = RootLayout::new(if cfg!(windows) {

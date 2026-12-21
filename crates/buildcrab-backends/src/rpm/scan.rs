@@ -459,7 +459,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             // backslash continuation, consuming the next line
             // as body.
             let mut logical = trimmed.to_owned();
-            if has_plain_definition(trimmed) || has_top_level_dnl(trimmed, false) {
+            if has_plain_definition(trimmed) || has_top_level_dnl(trimmed, false, &scanner) {
                 let chain = has_plain_definition(trimmed);
                 let mut lookahead = index;
                 let mut continues = definition_continues(text);
@@ -559,7 +559,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         // definition line.
         let mut logical = trimmed.to_owned();
         if (has_plain_definition(trimmed)
-            || has_top_level_dnl(trimmed, text.starts_with(is_rpm_whitespace)))
+            || has_top_level_dnl(trimmed, text.starts_with(is_rpm_whitespace), &scanner))
             && definition_continues(text)
         {
             let chain = has_plain_definition(trimmed);
@@ -778,7 +778,7 @@ fn skip_definition_lines(text: &str, start: usize) -> usize {
 /// mid-text, in a comment, or indented in a section body.
 /// A `%dnl` at column 0 or glued to a line-start plain
 /// conditional does not consume.
-fn has_top_level_dnl(text: &str, indented: bool) -> bool {
+fn has_top_level_dnl(text: &str, indented: bool, scanner: &Scanner) -> bool {
     let mut index = 0;
     let mut previous: Option<(usize, usize, bool)> = None;
     while index < text.len() {
@@ -794,8 +794,8 @@ fn has_top_level_dnl(text: &str, indented: bool) -> bool {
                         return true;
                     }
                     return match previous {
-                        // Glued to a line-start conditional:
-                        // no consumption.
+                        // Glued to a line-start empty
+                        // expansion: no consumption.
                         Some((start, end, conditional))
                             if start == 0 && end == index && conditional =>
                         {
@@ -810,10 +810,23 @@ fn has_top_level_dnl(text: &str, indented: bool) -> bool {
             previous = Some((
                 index,
                 construct.end,
-                text[index..].starts_with("%?") || text[index..].starts_with("%!?"),
+                scanner.construct_is_empty(
+                    &construct.kind,
+                    &text[index..construct.end],
+                    &mut Vec::new(),
+                ),
             ));
         } else {
-            previous = Some((index, construct.end, false));
+            previous = Some((
+                index,
+                construct.end,
+                &text[index..construct.end] == "%-"
+                    || scanner.construct_is_empty(
+                        &construct.kind,
+                        &text[index..construct.end],
+                        &mut Vec::new(),
+                    ),
+            ));
         }
         index = construct.end.max(index + 1);
     }
@@ -1565,6 +1578,26 @@ impl Scanner {
                         }
                     }
                 }
+                ConstructKind::Constructed => {
+                    // A brace definition with a space
+                    // argument executes in comment expansion
+                    // even though it is an unknown tag on a
+                    // spec line.
+                    let inner = &text[index + 2..construct.end.saturating_sub(1)];
+                    for (keyword, load) in [("define ", false), ("global ", false), ("load ", true)]
+                    {
+                        if inner.starts_with(keyword) {
+                            if load {
+                                hazards.add_include("%{load ...}".to_owned());
+                            } else {
+                                hazards.add_both(
+                                    HazardKind::Generation,
+                                    format!("%{{{}...}}", keyword.trim_end()),
+                                );
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             index = construct.end.max(index + 1);
@@ -1764,6 +1797,9 @@ impl Scanner {
         raw: &str,
         visited: &mut Vec<String>,
     ) -> bool {
+        if visited.len() >= 64 {
+            return true;
+        }
         match kind {
             ConstructKind::Plain { name } => {
                 raw.starts_with("%?")
@@ -1811,8 +1847,8 @@ impl Scanner {
                             if visited.iter().any(|seen| seen == name) {
                                 return false;
                             }
-                            let argument_empty = self.text_is_empty(argument, visited, true);
                             visited.push((*name).to_owned());
+                            let argument_empty = self.text_is_empty(argument, visited, true);
                             let empty = self.bodies.get(*name).is_some_and(|bodies| {
                                 bodies
                                     .iter()
@@ -2923,6 +2959,42 @@ mod tests {
         form.push_str("%define e200 %{nil}\n%{e0} %if 0\n%package sub\nSummary: sub\n%endif\n");
         let (_, package, _) = hazards(&spec(&form));
         assert!(package, "deep empty chain");
+    }
+
+    #[test]
+    fn comment_space_define_and_glued_dnl_refuse() {
+        for form in [
+            "# %{define oldlog %changelog}\n%oldlog\n- old\n",
+            "# %{global oldlog %changelog}\n%oldlog\n- old\n",
+            "# %{echo:%{define oldlog %changelog}}\n%oldlog\n- old\n",
+        ] {
+            let (changelog, _, _) = hazards(&spec(form));
+            assert!(changelog, "changelog hazard for {form:?}");
+        }
+        let (_, _, include) = hazards(&spec("# %{load macros.file}\n"));
+        assert!(include, "comment space load");
+        for form in [
+            "%{echo:foo}%dnl x \\\n%changelog\n- old\n",
+            "%{warn:foo}%dnl x \\\n%changelog\n- old\n",
+            "%define e(x) %{nil}\n%{e:foo}%dnl x \\\n%changelog\n- old\n",
+        ] {
+            let text = spec(form);
+            assert!(
+                scan_spec(&text)
+                    .lines
+                    .iter()
+                    .any(|line| line.section == Some("changelog")),
+                "glued empty dnl does not consume for {form:?}"
+            );
+        }
+        // Parametric empty chain depth refuses.
+        let mut form = String::new();
+        for i in 0..200 {
+            form.push_str(&format!("%define e{i}(x) %{{e{}:%1}}\n", i + 1));
+        }
+        form.push_str("%define e200(x) %{nil}\n%{e0:} %if 0\n%package sub\nSummary: sub\n%endif\n");
+        let (_, package, _) = hazards(&spec(&form));
+        assert!(package, "parametric deep empty chain");
     }
 
     #[test]

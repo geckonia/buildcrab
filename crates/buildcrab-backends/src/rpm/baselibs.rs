@@ -88,6 +88,11 @@ enum BlockedSection {
     /// matches is not modelled, so the block suppresses
     /// nothing here and a literal naming still refuses.
     Regex,
+    /// A package section stock never collects (a dotted rpm
+    /// name): generation is never invoked for it, so its
+    /// section suppresses nothing and lines inside it are
+    /// inert for the no-op proof.
+    Inert,
 }
 
 /// One `block!` line: its package section and the prefixes
@@ -227,6 +232,7 @@ fn validate_conf(
     // other packages.
     let section_relevant = |section: &BlockedSection| match section {
         BlockedSection::All | BlockedSection::Regex => true,
+        BlockedSection::Inert => false,
         BlockedSection::Named(name) => summary.package_names().any(|package| {
             name == package
                 || *name == format!("{package}-debuginfo")
@@ -595,6 +601,15 @@ fn parse_conf(text: &str) -> BaselibsConf {
             });
             continue;
         }
+        // A dotted package name is outside the charset stock
+        // collects rpm names in (the dot form is the deb
+        // variant), so naming it generates nothing; its
+        // section is inert. A bare dotted line is not this
+        // form and stays unrecognised below.
+        if tokens.len() == 2 && tokens[0] == "package" && is_dotted_package_name(tokens[1]) {
+            section = BlockedSection::Inert;
+            continue;
+        }
         // A regex package section (`package /.../`) names no
         // package by itself in stock — the named-package gate
         // collects literal names only — so it is inert here;
@@ -621,12 +636,27 @@ fn parse_conf(text: &str) -> BaselibsConf {
     conf
 }
 
-/// The package-name charset `mkbaselibs` collects names in.
+/// The package-name charset `mkbaselibs` collects rpm names
+/// in (`get_pkgnames`): no dot — the dotted charset is the
+/// deb variant (`get_debpkgnames`).
 fn is_package_name(value: &str) -> bool {
     value
         .chars()
         .next()
         .is_some_and(|c| c.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '_'))
+}
+
+/// A dotted name in the deb charset: a real package name
+/// stock's rpm collection never picks up.
+fn is_dotted_package_name(value: &str) -> bool {
+    value.contains('.')
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '_' | '.'))
@@ -962,6 +992,21 @@ mod tests {
         std::fs::write(dir.path().join("sub/baselibs.conf"), "demo\n").unwrap();
         validate_baselibs_internal(dir.path(), recipe, &summary, "x86_64").unwrap();
         validate_baselibs_internal_recipe(dir.path(), recipe, "x86_64").unwrap();
+    }
+
+    #[test]
+    fn dotted_package_name_is_not_collected_by_stock() {
+        // Stock get_pkgnames collects rpm names without a dot
+        // (the dot charset is the deb variant), so naming a
+        // dotted built package generates nothing.
+        let spec = "Name: demo.foo\nVersion: 1\nRelease: 1\n";
+        for conf in ["package demo.foo\n", "arch i586 package demo.foo\n"] {
+            let (dir, summary) = fixture(spec, Some(conf));
+            validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586")
+                .unwrap_or_else(|error| panic!("{conf:?}: {error}"));
+            validate_baselibs_internal_recipe(dir.path(), Path::new("demo.spec"), "i586")
+                .unwrap_or_else(|error| panic!("{conf:?}: {error}"));
+        }
     }
 
     #[test]

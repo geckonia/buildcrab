@@ -444,6 +444,9 @@ const TAG_DEFINED: &[&str] = &[
     "bugurl",
     "vcs",
     "modularitylabel",
+    "prefixes",
+    "removepathpostfixes",
+    "buildarch",
     "NAME",
     "VERSION",
     "RELEASE",
@@ -459,6 +462,9 @@ const TAG_DEFINED: &[&str] = &[
     "BUGURL",
     "VCS",
     "MODULARITYLABEL",
+    "PREFIXES",
+    "REMOVEPATHPOSTFIXES",
+    "BUILDARCH",
     "SOURCE0",
     "PATCH0",
 ];
@@ -1391,6 +1397,17 @@ fn body_has_param_ref(body: &str) -> bool {
         || body.contains("%0")
 }
 
+/// A `Source<n>`/`Patch<n>` tag, registering the
+/// uppercase `SOURCE<n>`/`PATCH<n>` macro.
+fn is_source_patch_tag(tag: &str) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    ["source", "patch"].iter().any(|prefix| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
     // Keep a trailing CR on each line: `lines()` strips
     // it, which would read backslash-CR as a continuation
@@ -1698,15 +1715,12 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             && !scanner.branch_dead()
             && let Some((tag, value)) = trimmed.split_once(':')
             && (TAG_DEFINED.contains(&tag.trim().to_ascii_lowercase().as_str())
-                || matches!(
-                    tag.trim().to_ascii_lowercase().as_str(),
-                    "source0" | "patch0"
-                ))
+                || is_source_patch_tag(tag.trim()))
         {
             // Registration is a stack level: a user level
             // below it resurfaces when it is popped.
             let tag = tag.trim().to_ascii_lowercase();
-            let names: Vec<String> = if matches!(tag.as_str(), "source0" | "patch0") {
+            let names: Vec<String> = if is_source_patch_tag(&tag) {
                 vec![tag.to_ascii_uppercase()]
             } else {
                 vec![tag.clone(), tag.to_ascii_uppercase()]
@@ -2531,14 +2545,9 @@ impl Scanner {
     /// level and every conditional level below it down to
     /// the first unconditional one.
     fn restore_levels(&mut self, name: &str, levels: &[BodyLevel]) {
-        let mut alternatives: Vec<BodyLevel> = Vec::new();
-        for level in levels.iter().rev() {
-            alternatives.push(level.clone());
-            if !level.2 {
-                break;
-            }
-        }
-        alternatives.reverse();
+        // Every level is a possible body once conditional
+        // operations have touched the stack.
+        let alternatives: Vec<BodyLevel> = levels.to_vec();
         let top_conditional = levels.last().is_some_and(|level| level.2);
         let mut taint = Taint::default();
         for (body, options, _, _) in &alternatives {
@@ -2575,9 +2584,9 @@ impl Scanner {
         // The pop may have happened: every level below the
         // top is a possible body again.
         if let Some(levels) = self.body_levels.get(name).cloned()
-            && levels.len() > 1
+            && !levels.is_empty()
         {
-            self.restore_levels(name, &levels[..levels.len() - 1]);
+            self.restore_levels(name, &levels);
             self.maybe_names.insert(name.to_owned());
             self.uncertain_names.insert(name.to_owned());
         }
@@ -2915,7 +2924,6 @@ impl Scanner {
             self.undefined_certain.remove(name);
             self.conditional_names.remove(name);
             self.maybe_names.remove(name);
-            self.uncertain_names.remove(name);
         }
         self.defined.insert(name.to_owned());
     }
@@ -4061,7 +4069,8 @@ impl Scanner {
                 }
                 if matches!(*name, "defined" | "undefined" | "with" | "without") {
                     return argument.is_none_or(|argument| {
-                        self.text_is_empty_depth(argument, visited, state, depth + 1)
+                        argument.chars().any(is_rpm_whitespace)
+                            || self.text_is_empty_depth(argument, visited, state, depth + 1)
                     });
                 }
                 if TRANSFORMING_BUILTINS.contains(name) {
@@ -4224,7 +4233,8 @@ impl Scanner {
                 }
                 if matches!(*name, "defined" | "undefined" | "with" | "without") {
                     return argument.is_none_or(|argument| {
-                        self.text_must_be_empty(argument, visited, state, depth + 1)
+                        argument.chars().any(is_rpm_whitespace)
+                            || self.text_must_be_empty(argument, visited, state, depth + 1)
                     });
                 }
                 if TRANSFORMING_BUILTINS.contains(name) {
@@ -6685,6 +6695,21 @@ mod tests {
             "%define setter %{define:foo x}\n%{setter}\n%{setter}\n%undefine foo\n%{?foo:%{define:e %{nil}}}\n%{e} %include file\n",
             "%description\n%{defined} %include file\n",
             "%description\n%{trace} %include file\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+    }
+
+    #[test]
+    fn possible_states_tag_inventory_and_whitespace_builtin_siblings() {
+        for form in [
+            "%define foo x\n%define foo %{nil}\n%if %{?bar}\n%undefine foo\n%endif\n%{foo} %include file\n",
+            "%if %{?bar}\n%undefine _prefix\n%endif\n%define _prefix y\n%undefine _prefix\n%description\n%{!?_prefix:%{define:e %{nil}}}\n%{e} %include file\n",
+            "Source1: demo.tar.gz\n%define SOURCE1 x\n%undefine SOURCE1\n%define e x \\\n%{nil}\n%description\n# foo %{?SOURCE1:%{e}} %include file\n",
+            "%define buildarch %{nil}\nBuildArch: noarch\n%undefine buildarch\n%description\n%{buildarch} %include file\n",
+            "%description\n%{defined:foo bar} %include file\n",
+            "%description\n%{with: foo} %include file\n",
         ] {
             let (changelog, package, include) = hazards(&spec(form));
             assert!(changelog || package || include, "hazard for {form:?}");

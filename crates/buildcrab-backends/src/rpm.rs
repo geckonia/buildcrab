@@ -1135,16 +1135,19 @@ mod tests {
                 name: "s3cr3tvalue-devel".into(),
                 build_arch: vec![],
                 build_arch_conditional: false,
+                conditional: false,
             },
             SpecPackage {
                 name: "demo".into(),
                 build_arch: vec![],
                 build_arch_conditional: false,
+                conditional: false,
             },
             SpecPackage {
                 name: "s3cr3tvalue-devel".into(),
                 build_arch: vec![],
                 build_arch_conditional: false,
+                conditional: false,
             },
         ];
         let error = RpmBackend::new()

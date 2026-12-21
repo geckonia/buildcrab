@@ -45,11 +45,17 @@ pub struct SpecPackage {
     pub name: String,
     /// `BuildArch:` values in declaration order.
     pub build_arch: Vec<String>,
-    /// A `BuildArch:` value sits inside a conditional (or the
-    /// `%package` itself does), so the package may also build
-    /// for the architecture it would carry without that branch:
-    /// the values are possibilities, not the one architecture.
+    /// A `BuildArch:` value sits inside a conditional, so the
+    /// package may also build for the architecture it would
+    /// carry without that branch: the values are possibilities,
+    /// not the one architecture.
     pub build_arch_conditional: bool,
+    /// The `%package` itself sits inside a conditional, so the
+    /// package may not exist for a given target at all. Kept
+    /// separate from `build_arch_conditional`: an agreeing
+    /// conditional `BuildArch:` still leaves existence
+    /// ambiguous.
+    pub conditional: bool,
 }
 
 /// Declaration-relevant summary of a spec file.
@@ -122,9 +128,9 @@ struct Partial {
     excluded_patches: Vec<u32>,
     /// Subpackages before the main name is known: whether the
     /// declared argument is relative to the main name, the
-    /// argument, its `BuildArch:` values, and whether a value
-    /// (or the `%package` itself) is conditional.
-    packages: Vec<(bool, String, Vec<String>, bool)>,
+    /// argument, its `BuildArch:` values, whether a value is
+    /// conditional, and whether the `%package` itself is.
+    packages: Vec<(bool, String, Vec<String>, bool, bool)>,
     dynamic_build_requires: bool,
     includes: usize,
     source_list: usize,
@@ -216,7 +222,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
     }
 
     let mut packages = Vec::new();
-    for (relative, declared, build_arch, build_arch_conditional) in partial.packages {
+    for (relative, declared, build_arch, build_arch_conditional, conditional) in partial.packages {
         let resolved = if relative {
             format!("{name}-{declared}")
         } else {
@@ -229,6 +235,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
             name: resolved,
             build_arch,
             build_arch_conditional,
+            conditional,
         });
     }
 
@@ -237,6 +244,27 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         &partial.excluded_sources,
         &partial.excluded_patches,
     )?;
+
+    // The parser AST does not wrap sections in the conditional
+    // that guards them once a section body has started: a
+    // `%package` after `%description` under `%if` reaches the
+    // summary unconditional, while rpmspec excludes the package
+    // entirely. A literal conditional-depth scan over the
+    // source marks those packages conditional; rpm conditionals
+    // apply in description, shell, and changelog bodies alike,
+    // so the scan is whole-file. A header count the summary
+    // cannot line up marks every package conditional rather
+    // than guessing which one the conditional guards.
+    let conditional_headers = conditional_package_headers(source);
+    if conditional_headers.len() == packages.len() {
+        for (package, conditional) in packages.iter_mut().zip(conditional_headers) {
+            package.conditional |= conditional;
+        }
+    } else {
+        for package in &mut packages {
+            package.conditional = true;
+        }
+    }
 
     Ok(SpecSummary {
         name,
@@ -256,6 +284,50 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         dynamic_build_requires: partial.dynamic_build_requires,
         warnings,
     })
+}
+
+/// Whether each literal `%package` header in the source sits
+/// inside a conditional, in header order. Comment and macro
+/// definition lines (with continuations) introduce no section
+/// or conditional until invoked, so they are skipped.
+fn conditional_package_headers(source: &str) -> Vec<bool> {
+    fn directive(trimmed: &str) -> Option<(&str, &str)> {
+        let rest = trimmed.strip_prefix('%')?;
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let (name, tail) = rest.split_at(end);
+        name.starts_with(|c: char| c.is_ascii_alphabetic())
+            .then_some((name, tail))
+    }
+    let mut headers = Vec::new();
+    let mut depth: i32 = 0;
+    let mut in_definition = false;
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if in_definition {
+            in_definition = line.trim_end().ends_with('\\');
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((name, rest)) = directive(trimmed) else {
+            continue;
+        };
+        let spaced = rest.is_empty() || rest.starts_with(char::is_whitespace);
+        match name {
+            "define" | "global" if spaced => {
+                in_definition = line.trim_end().ends_with('\\');
+            }
+            "dnl" => {}
+            "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" if spaced => depth += 1,
+            "endif" if spaced => depth = depth.saturating_sub(1),
+            "package" if spaced => headers.push(depth > 0),
+            _ => {}
+        }
+    }
+    headers
 }
 
 /// One parser diagnostic as code and position. The parser's
@@ -644,12 +716,12 @@ fn walk_section(section: &Section, partial: &mut Partial) -> Result<(), BackendE
             }
             let index = partial.packages.len();
             // A `%package` inside a conditional may not exist
-            // for a given target at all; its architecture is a
-            // possibility exactly like a conditional value.
+            // for a given target at all; existence is recorded
+            // separately from any conditional `BuildArch:`.
             let conditional = partial.conditional_depth > 0;
             partial
                 .packages
-                .push((relative, declared, Vec::new(), conditional));
+                .push((relative, declared, Vec::new(), false, conditional));
             walk_preamble_content(content, Some(index), partial)
         }
         Section::BuildScript { kind, .. } => {
@@ -1462,6 +1534,23 @@ echo gcc
         assert_eq!(summary.packages[1].build_arch, ["noarch"]);
         assert!(summary.dynamic_build_requires);
         assert!(summary.warnings.is_empty());
+    }
+
+    #[test]
+    fn conditional_package_after_description_is_marked() {
+        // rpmspec excludes the guarded package; the parser AST
+        // reaches it unconditional, so the summary marks
+        // existence conditional from the source scan.
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\n\
+             %description\ndemo\n\n%package plain\nSummary: plain\n\
+             %description plain\nplain\n\n\
+             %if 0\n%package sub\nSummary: sub\n%description sub\nsub\n%endif\n\n%files\n",
+        )
+        .unwrap();
+        assert_eq!(summary.packages.len(), 2);
+        assert!(!summary.packages[0].conditional);
+        assert!(summary.packages[1].conditional);
     }
 
     #[test]

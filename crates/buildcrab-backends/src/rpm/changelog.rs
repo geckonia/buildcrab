@@ -6,9 +6,18 @@
 //!
 //! Fail closed: changelog text whose lines could forge a spec
 //! section, a `%changelog` inside a conditional, a `%changelog`
-//! carrying arguments, a directive inside the old section, or
-//! unbalanced conditionals refuse naming the construct instead
-//! of being approximated.
+//! carrying arguments, a directive inside the old section,
+//! unbalanced conditionals, or a section introduced by macro
+//! expansion or an include refuse naming the construct instead
+//! of being approximated. Macro definitions in the spec are
+//! tracked in order: a definition whose body can introduce
+//! `%changelog` (directly, through another tracked macro, an
+//! include, or arbitrary generation) taints its name, and
+//! invoking a tainted name refuses, because appending the
+//! stamped section beside the generated one would leave a
+//! second `%changelog` rpmspec rejects.
+
+use std::collections::HashMap;
 
 use buildcrab_core::backend::BackendError;
 
@@ -31,10 +40,17 @@ pub fn stamp_changelog(spec: &str, changelog: &str) -> Result<String, BackendErr
             "spec is empty; cannot stamp a changelog".into(),
         ));
     }
+    let lines: Vec<&str> = spec.lines().collect();
     let mut kept: Vec<&str> = Vec::new();
     let mut depth: i32 = 0;
     let mut skipping = false;
-    for line in spec.lines() {
+    // Macro names defined in the spec whose body can introduce
+    // a `%changelog` section, in definition order.
+    let mut tainted: HashMap<String, bool> = HashMap::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        index += 1;
         let trimmed = line.trim_start();
         if skipping {
             // The old section ends only at a real section header.
@@ -70,6 +86,47 @@ pub fn stamp_changelog(spec: &str, changelog: &str) -> Result<String, BackendErr
                 None => continue,
             }
         }
+        // Comments introduce no section: macro expansion in a
+        // comment is consumed with the comment.
+        if trimmed.starts_with('#') || matches!(directive_name(trimmed), Some(("dnl", _))) {
+            kept.push(line);
+            continue;
+        }
+        if let Some((name, body)) = macro_definition(trimmed) {
+            // The body can continue on following lines; those
+            // lines are definition text, kept verbatim and never
+            // scanned as sections or invocations.
+            let mut logical = body.to_owned();
+            let mut physical = vec![line];
+            while physical
+                .last()
+                .is_some_and(|last| last.trim_end().ends_with('\\'))
+                && index < lines.len()
+            {
+                logical.push('\n');
+                logical.push_str(lines[index]);
+                physical.push(lines[index]);
+                index += 1;
+            }
+            let body_tainted = macro_body_tainted(&logical, &tainted);
+            if depth > 0 {
+                // A conditional definition may or may not take
+                // effect; taint from either branch stands.
+                *tainted.entry(name).or_insert(false) |= body_tainted;
+            } else {
+                tainted.insert(name, body_tainted);
+            }
+            kept.extend(physical);
+            continue;
+        }
+        if let Some(name) = macro_undefinition(trimmed) {
+            if depth == 0 {
+                tainted.remove(&name);
+            }
+            kept.push(line);
+            continue;
+        }
+        check_generated_section(trimmed, &tainted)?;
         if is_unrecognised_changelog_header(trimmed) {
             return Err(BackendError::Unsupported(
                 "%changelog in a form that cannot be replaced \
@@ -126,6 +183,151 @@ pub fn stamp_changelog(spec: &str, changelog: &str) -> Result<String, BackendErr
         out.push('\n');
     }
     Ok(out)
+}
+
+/// A `%define` / `%global` line: the macro name and its body.
+/// Parametric forms (`%define name(args) body`) carry the body
+/// after the parameter list.
+fn macro_definition(trimmed: &str) -> Option<(String, &str)> {
+    let rest = ["%define", "%global"].iter().find_map(|keyword| {
+        trimmed
+            .strip_prefix(keyword)
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+    })?;
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let (name, tail) = rest.split_at(end);
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        return None;
+    }
+    let body = if let Some(params) = tail.strip_prefix('(') {
+        let close = params.find(')')?;
+        params[close + 1..].trim_start()
+    } else {
+        tail.trim_start()
+    };
+    Some((name.to_owned(), body))
+}
+
+/// A `%undefine name` line.
+fn macro_undefinition(trimmed: &str) -> Option<String> {
+    let rest = trimmed
+        .strip_prefix("%undefine")
+        .filter(|rest| rest.starts_with(char::is_whitespace))?;
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        .then(|| name.to_owned())
+}
+
+/// Macro names invoked in a line: `%name`, `%{name}`,
+/// `%{?name:...}`, nested forms included. `%%` is a literal
+/// percent and invokes nothing.
+fn invoked_macro_names(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut names = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if bytes.get(index) == Some(&b'%') {
+            index += 1;
+            continue;
+        }
+        if bytes.get(index) == Some(&b'{') {
+            index += 1;
+        }
+        while matches!(bytes.get(index), Some(b'?' | b'!')) {
+            index += 1;
+        }
+        let start = index;
+        while bytes
+            .get(index)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            index += 1;
+        }
+        if index > start && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
+            names.push(text[start..index].to_owned());
+        }
+    }
+    names
+}
+
+/// Whether a macro body can introduce a `%changelog` section
+/// when invoked: the section name itself (`%%changelog` in a
+/// body expands to the section, as stock reads it), an
+/// include, a tainted macro, or arbitrary generation (Lua,
+/// shell, macro-file load) whose output cannot be ruled out.
+fn macro_body_tainted(body: &str, tainted: &HashMap<String, bool>) -> bool {
+    let lowered = body.to_ascii_lowercase();
+    if lowered.contains("%changelog")
+        || lowered.contains("%{load:")
+        || lowered.contains("%{lua:")
+        || lowered.contains("%(")
+    {
+        return true;
+    }
+    invoked_macro_names(body).iter().any(|name| {
+        name == "include"
+            || matches!(name.as_str(), "lua" | "gsub" | "rep" | "sub")
+            || tainted.get(name).copied().unwrap_or(false)
+    })
+}
+
+/// Refuse a line that can introduce a `%changelog` section the
+/// literal scan cannot see: an include (the included text is
+/// not in the spec), a macro-file load, arbitrary generation
+/// at section position, or invocation of a macro defined in
+/// the spec with a tainted body.
+fn check_generated_section(
+    trimmed: &str,
+    tainted: &HashMap<String, bool>,
+) -> Result<(), BackendError> {
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.contains("%{load:") {
+        return Err(BackendError::Unsupported(
+            "%{load:...} can define macros introducing a %changelog \
+             section the stamp cannot see; refusing"
+                .into(),
+        ));
+    }
+    if trimmed.starts_with("%(")
+        || matches!(directive_name(trimmed).map(|(name, _)| name), Some("lua"))
+        || ["%{lua:", "%{gsub", "%{rep", "%{sub"]
+            .iter()
+            .any(|prefix| lowered.starts_with(prefix))
+    {
+        return Err(BackendError::Unsupported(
+            "%lua can generate a %changelog section the stamp \
+             cannot see; refusing"
+                .into(),
+        ));
+    }
+    for name in invoked_macro_names(trimmed) {
+        if name == "include" {
+            return Err(BackendError::Unsupported(
+                "%include can introduce a %changelog section the \
+                 stamp cannot see; refusing"
+                    .into(),
+            ));
+        }
+        if tainted.get(&name).copied().unwrap_or(false) {
+            return Err(BackendError::Unsupported(format!(
+                "%{name} expands to a %changelog section introduced \
+                 by macro definition; refusing"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The stamped text must be rpm changelog body text: entry
@@ -387,6 +589,82 @@ mod tests {
         ] {
             let error = stamp_changelog(SPEC, changelog).unwrap_err();
             assert!(error.to_string().contains("unescaped %"), "{error}");
+        }
+    }
+
+    #[test]
+    fn macro_or_include_introduced_changelog_refuses() {
+        // A section introduced by macro expansion or an include
+        // is invisible to a literal scan: stamping would append
+        // a second %changelog rpmspec rejects. Every form that
+        // can introduce one refuses naming the construct.
+        for (spec, needle) in [
+            (
+                "Name: demo\n%define oldlog %changelog\n%description\nDemo\n%oldlog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n",
+                "%oldlog",
+            ),
+            (
+                "Name: demo\n%global oldlog %changelog\n%description\nDemo\n%{oldlog}\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n",
+                "%oldlog",
+            ),
+            (
+                "Name: demo\n%define a %changelog\n%define b %a\n%description\nDemo\n%b\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n",
+                "%b",
+            ),
+            (
+                "Name: demo\n%define oldlog() %changelog\n%description\nDemo\n%oldlog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n",
+                "%oldlog",
+            ),
+            (
+                "Name: demo\n%define oldlog %%changelog\n%description\nDemo\n%oldlog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n",
+                "%oldlog",
+            ),
+            (
+                "Name: demo\n%define oldlog \\\n%changelog\n%description\nDemo\n%oldlog\n\
+                 * Mon Jan 01 2024 o@e.c\n- old\n",
+                "%oldlog",
+            ),
+            (
+                "Name: demo\n%if 1\n%define oldlog %changelog\n%endif\n%description\nDemo\n\
+                 %oldlog\n* Mon Jan 01 2024 o@e.c\n- old\n",
+                "%oldlog",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%include other.specpart\n",
+                "%include",
+            ),
+            (
+                "Name: demo\n%description\nDemo\n%{expand:%include other.specpart}\n",
+                "%include",
+            ),
+            (
+                "Name: demo\n%{load:macros.specpart}\n%description\nDemo\n",
+                "%{load:",
+            ),
+            ("Name: demo\n%description\nDemo\n%{lua:print(1)}\n", "%lua"),
+        ] {
+            let error = stamp_changelog(spec, CHANGELOG).unwrap_err();
+            assert!(error.to_string().contains(needle), "{spec:?}: {error}");
+        }
+        // A definition never invoked, invoked only in a comment,
+        // redefined clean, or undefined before use introduces no
+        // section; the old section body mentioning the macro is
+        // replaced text, not an invocation.
+        for spec in [
+            "Name: demo\n%define oldlog %changelog\n%description\nDemo\n",
+            "Name: demo\n%define oldlog %changelog\n# %oldlog\n%description\nDemo\n",
+            "Name: demo\n%define oldlog %changelog\n%define oldlog %description\n\
+             %oldlog\nDemo\n",
+            "Name: demo\n%define oldlog %changelog\n%undefine oldlog\n%description\nDemo\n",
+            "Name: demo\n%define oldlog %changelog\n%description\nDemo\n%changelog\n\
+             * Mon Jan 01 2024 o@e.c\n- fix %oldlog thing\n",
+        ] {
+            stamp_changelog(spec, CHANGELOG).unwrap();
         }
     }
 

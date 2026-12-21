@@ -67,7 +67,15 @@ pub(crate) fn convert_suse_changes(text: &str, email_only: bool) -> Result<Strin
             expect_heading = true;
             continue;
         }
-        if let Some(heading) = parse_heading(line) {
+        // Only a column-zero line can start an entry: an
+        // indented weekday line inside an entry is a body
+        // continuation (`  Sun Java support`), and indented
+        // before the first entry or after a separator it
+        // starts no entry either, so the separator still
+        // requires a column-zero heading.
+        if !line.starts_with(char::is_whitespace)
+            && let Some(heading) = parse_heading(line)
+        {
             entries.push((heading?, Vec::new()));
             expect_heading = false;
             continue;
@@ -576,6 +584,46 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
         let text = "Mon Dec  1 00:30:00 +0530 2025 - a@example.com\n\n- x\n";
         let out = convert_suse_changes(text, false).unwrap();
         assert!(out.contains("* Sun Nov 30 2025"), "{out}");
+    }
+
+    #[test]
+    fn indented_weekday_lines_are_body_text() {
+        // An indented continuation is body text even when it
+        // opens with a weekday: stock preserves it, and only a
+        // column-zero line can start an entry.
+        for continuation in [
+            "  Sun Java support",
+            "\tSun Java support",
+            "  Fri Nov  1 10:00:00 UTC 2024 - a@example.com",
+            "  * Sun Java support",
+        ] {
+            let text = format!(
+                "Mon Dec  1 10:00:00 UTC 2025 - a@example.com\n\n- first\n{continuation}\n"
+            );
+            let out = convert_suse_changes(&text, false).unwrap();
+            assert!(
+                out.contains(&format!("  {}\n", continuation.trim())),
+                "{continuation:?}: {out}"
+            );
+        }
+        // Indented before the first entry, or after a separator,
+        // a heading-shaped line starts no entry: the separator
+        // still requires a column-zero heading.
+        for (text, needle) in [
+            (
+                "  Mon Dec  1 2025 - a@example.com\n\n- first\n",
+                "before the first entry heading",
+            ),
+            (
+                "Mon Dec  1 2025 - a@example.com\n\n- first\n\n\
+                 -------------------------------------------------------------------\n  \
+                 Fri Nov  1 2024 - a@example.com\n\n- old\n",
+                "after a separator",
+            ),
+        ] {
+            let error = convert_suse_changes(text, false).unwrap_err();
+            assert!(error.contains(needle), "{text:?}: {error}");
+        }
     }
 
     #[test]

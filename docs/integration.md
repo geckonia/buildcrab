@@ -28,26 +28,34 @@ One engine, two caller surfaces:
   types, shell, fetching, signing) refuse at init naming the
   flag; inert VM plumbing is accepted, ignored, and logged by
   name. `--changelog` stamps the recipe's SUSE `.changes` onto
-  the spec through the rpm backend (no `.changes` builds
-  without a stamp, logged; a malformed or ambiguous one
-  refuses at init; other backends refuse the capability
-  naming it). `--baselibs-internal`, also passed
-  unconditionally, is honoured through the rpm backend as the
-  stock no-op it is where generation would create nothing:
-  no `baselibs.conf` beside the recipe naming a built package
-  (debuginfo/debugsource variants included) for an
-  architecture with a baselibs target. A naming config that
-  would produce packages refuses at init naming it, as
-  baselibs generation is not honoured yet, and `--baselibs`
-  and other backends refuse naming the capability. Lifecycle
-  verbs are marker-safe: `--wipe` removes only a marked root
-  with no build processes running in it, `--kill` signals
-  only processes tied to a marked root, and `--sysrq` refuses
-  — container isolation has no VM kernel. Tied-process
+  the spec through the rpm backend (no `.changes`, or an empty
+  one, builds without a stamp, logged; a malformed or
+  ambiguous one refuses at init; entries order and render by
+  epoch in the first entry's zone, as stock converts them;
+  other backends refuse the capability naming it).
+  `--baselibs-internal`, also passed unconditionally, is
+  honoured through the rpm backend as the stock no-op it is
+  where generation would create nothing: no `baselibs.conf`
+  at the sources root (or beside a subdirectory recipe)
+  naming a built package (debuginfo/debugsource variants
+  included) for an architecture with a baselibs target, where
+  a conditional `BuildArch:` counts every architecture the
+  package can build for and a `block!` line suppresses the
+  package it sections. A naming config that would produce
+  packages refuses at init naming it, as baselibs generation
+  is not honoured yet, and `--baselibs` and other backends
+  refuse naming the capability. Lifecycle verbs are
+  marker-safe: `--wipe` removes only a marked root with no
+  tied processes, no mount under it, and the caller standing
+  outside it; `--kill` signals tied processes and their
+  descendants, rescanning until none remain, so a respawned
+  tied process is signalled too; `--sysrq` refuses —
+  container isolation has no VM kernel. Tied-process
   verification is Linux `/proc` only, so `--wipe` and
   `--kill` refuse on other platforms naming the platform, and
-  likewise refuse when a build-identity process started since
-  the root was marked cannot be verified either way.
+  likewise refuse when enumeration is incomplete (hidepid) or
+  a process that could be a build process started since the
+  root was marked cannot be verified either way.
 
 Both surfaces drive the same engine and report the same stage
 vocabulary: `init`, `install`, `scriptlet`, `build`, `artifacts`.

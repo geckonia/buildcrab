@@ -71,6 +71,12 @@ pub struct RootExecutor {
     home: PathBuf,
     build_uid: u32,
     build_gid: u32,
+    /// Engine marker (root-relative path and content) to
+    /// replant before the first step when absent: engine
+    /// Clean deletes it with the old root content, and the
+    /// lifecycle verbs need a marked root during the build.
+    /// `None` on surfaces that do not mark roots.
+    engine_marker: Option<(PathBuf, String)>,
     /// This binary, re-executed as the identity-drop helper.
     /// Linux-only, like the identity drop itself.
     #[cfg(target_os = "linux")]
@@ -86,9 +92,49 @@ impl RootExecutor {
             home,
             build_uid,
             build_gid,
+            engine_marker: None,
             #[cfg(target_os = "linux")]
             helper: std::env::current_exe().ok(),
         }
+    }
+
+    /// Replant the engine marker at `relative` with `content`
+    /// before the first step when it is absent.
+    pub fn with_engine_marker(mut self, relative: PathBuf, content: String) -> Self {
+        self.engine_marker = Some((relative, content));
+        self
+    }
+
+    /// Best-effort marker replant: a failure leaves the root
+    /// unmarked for the lifecycle verbs, exactly as without
+    /// the replant, and never fails the build step itself.
+    fn replant_engine_marker(&mut self) {
+        let Some((relative, content)) = self.engine_marker.take() else {
+            return;
+        };
+        let marker = self.root.join(&relative);
+        if marker.exists() {
+            return;
+        }
+        if let Some(parent) = marker.parent() {
+            match std::fs::symlink_metadata(parent) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+                Ok(_) => return,
+                Err(_) => {
+                    if std::fs::create_dir_all(parent).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+            .and_then(|mut file| {
+                use std::io::Write;
+                file.write_all(content.as_bytes())
+            });
     }
 
     /// Point the identity-drop helper at `helper` instead of
@@ -178,6 +224,7 @@ impl StepExecutor for RootExecutor {
         step: &Step,
         timeout: Option<Duration>,
     ) -> Result<StepOutcome, ExecutorError> {
+        self.replant_engine_marker();
         // The step identity is set unconditionally: assuming an
         // identity the engine cannot take fails the spawn, never
         // silently downgrades the step to the engine identity.

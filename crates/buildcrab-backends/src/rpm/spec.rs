@@ -45,6 +45,11 @@ pub struct SpecPackage {
     pub name: String,
     /// `BuildArch:` values in declaration order.
     pub build_arch: Vec<String>,
+    /// A `BuildArch:` value sits inside a conditional (or the
+    /// `%package` itself does), so the package may also build
+    /// for the architecture it would carry without that branch:
+    /// the values are possibilities, not the one architecture.
+    pub build_arch_conditional: bool,
 }
 
 /// Declaration-relevant summary of a spec file.
@@ -56,6 +61,11 @@ pub struct SpecSummary {
     pub epoch: Option<String>,
     /// `BuildArch:` values in declaration order.
     pub build_arch: Vec<String>,
+    /// A main-package `BuildArch:` value sits inside a
+    /// conditional, so the package may also build for the
+    /// requested architecture: the values are possibilities,
+    /// not the one architecture.
+    pub build_arch_conditional: bool,
     /// `ExclusiveArch:` values in declaration order.
     pub exclusive_arch: Vec<String>,
     /// `ExcludeArch:` values in declaration order.
@@ -100,6 +110,9 @@ struct Partial {
     release: Option<String>,
     epoch: Option<String>,
     build_arch: Vec<String>,
+    build_arch_conditional: bool,
+    /// Conditional nesting depth of the item being walked.
+    conditional_depth: usize,
     exclusive_arch: Vec<String>,
     exclude_arch: Vec<String>,
     build_requires: Vec<Dependency>,
@@ -109,8 +122,9 @@ struct Partial {
     excluded_patches: Vec<u32>,
     /// Subpackages before the main name is known: whether the
     /// declared argument is relative to the main name, the
-    /// argument, and its `BuildArch:` values.
-    packages: Vec<(bool, String, Vec<String>)>,
+    /// argument, its `BuildArch:` values, and whether a value
+    /// (or the `%package` itself) is conditional.
+    packages: Vec<(bool, String, Vec<String>, bool)>,
     dynamic_build_requires: bool,
     includes: usize,
     source_list: usize,
@@ -202,7 +216,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
     }
 
     let mut packages = Vec::new();
-    for (relative, declared, build_arch) in partial.packages {
+    for (relative, declared, build_arch, build_arch_conditional) in partial.packages {
         let resolved = if relative {
             format!("{name}-{declared}")
         } else {
@@ -214,6 +228,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         packages.push(SpecPackage {
             name: resolved,
             build_arch,
+            build_arch_conditional,
         });
     }
 
@@ -229,6 +244,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         release,
         epoch: partial.epoch,
         build_arch: partial.build_arch,
+        build_arch_conditional: partial.build_arch_conditional,
         exclusive_arch: partial.exclusive_arch,
         exclude_arch: partial.exclude_arch,
         build_requires: partial.build_requires,
@@ -554,12 +570,18 @@ fn walk_items(items: &[SpecItem], partial: &mut Partial) -> Result<(), BackendEr
             SpecItem::Preamble(preamble) => walk_preamble(preamble, None, partial)?,
             SpecItem::Section(section) => walk_section(section, partial)?,
             SpecItem::Conditional(block) => {
-                for branch in &block.branches {
-                    walk_items(&branch.body, partial)?;
-                }
-                if let Some(otherwise) = &block.otherwise {
-                    walk_items(otherwise, partial)?;
-                }
+                partial.conditional_depth += 1;
+                let walked = (|| {
+                    for branch in &block.branches {
+                        walk_items(&branch.body, partial)?;
+                    }
+                    if let Some(otherwise) = &block.otherwise {
+                        walk_items(otherwise, partial)?;
+                    }
+                    Ok(())
+                })();
+                partial.conditional_depth -= 1;
+                walked?;
             }
             // Macro definitions and build toggles are expansion
             // input for rpmbuild, not declaration data.
@@ -621,7 +643,13 @@ fn walk_section(section: &Section, partial: &mut Partial) -> Result<(), BackendE
                 ));
             }
             let index = partial.packages.len();
-            partial.packages.push((relative, declared, Vec::new()));
+            // A `%package` inside a conditional may not exist
+            // for a given target at all; its architecture is a
+            // possibility exactly like a conditional value.
+            let conditional = partial.conditional_depth > 0;
+            partial
+                .packages
+                .push((relative, declared, Vec::new(), conditional));
             walk_preamble_content(content, Some(index), partial)
         }
         Section::BuildScript { kind, .. } => {
@@ -689,12 +717,18 @@ fn walk_preamble_content(
         match item {
             PreambleContent::Item(preamble) => walk_preamble(preamble, package, partial)?,
             PreambleContent::Conditional(block) => {
-                for branch in &block.branches {
-                    walk_preamble_content(&branch.body, package, partial)?;
-                }
-                if let Some(otherwise) = &block.otherwise {
-                    walk_preamble_content(otherwise, package, partial)?;
-                }
+                partial.conditional_depth += 1;
+                let walked = (|| {
+                    for branch in &block.branches {
+                        walk_preamble_content(&branch.body, package, partial)?;
+                    }
+                    if let Some(otherwise) = &block.otherwise {
+                        walk_preamble_content(otherwise, package, partial)?;
+                    }
+                    Ok(())
+                })();
+                partial.conditional_depth -= 1;
+                walked?;
             }
             PreambleContent::Comment(_) | PreambleContent::Blank => {}
             _ => {
@@ -977,9 +1011,16 @@ fn walk_preamble(
         }
         Tag::BuildArch => {
             let arches = arch_values("BuildArch", item)?;
+            let conditional = partial.conditional_depth > 0;
             match package {
-                Some(index) => partial.packages[index].2.extend(arches),
-                None => partial.build_arch.extend(arches),
+                Some(index) => {
+                    partial.packages[index].2.extend(arches);
+                    partial.packages[index].3 |= conditional;
+                }
+                None => {
+                    partial.build_arch.extend(arches);
+                    partial.build_arch_conditional |= conditional;
+                }
             }
         }
         Tag::ExclusiveArch if package.is_none() => partial

@@ -13,3 +13,5 @@ br = "br"
 bd = "bd"
 # POSIX open flag name (O_WRONLY).
 wronly = "wronly"
+# Time-zone abbreviation (Irish Standard Time) in .changes headings.
+ist = "ist"

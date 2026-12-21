@@ -139,8 +139,26 @@ fn literal<'a>(what: &str, value: &'a str) -> Result<&'a str, BackendError> {
 /// Architecture a package builds for: the first literal
 /// `BuildArch:` entry naming the request arch or `noarch`. A
 /// macro entry before that match, or a list with no match, fails
-/// closed instead of guessing.
-fn package_arch(build_arch: &[String], request_arch: &str) -> Result<String, BackendError> {
+/// closed instead of guessing. A conditional entry is a
+/// possibility beside the request arch, not the architecture:
+/// a conditional `noarch` under another request arch predicts
+/// no single artifact architecture and refuses, exactly as
+/// the baselibs judgement treats it as a possible arch.
+fn package_arch(
+    build_arch: &[String],
+    conditional: bool,
+    request_arch: &str,
+) -> Result<String, BackendError> {
+    if conditional
+        && build_arch
+            .iter()
+            .any(|arch| arch != request_arch && !arch.contains('%'))
+    {
+        return Err(BackendError::Unsupported(
+            "package BuildArch is conditional; the architecture cannot be verified without evaluating the conditional"
+                .into(),
+        ));
+    }
     for arch in build_arch {
         if arch == request_arch || arch == "noarch" {
             return Ok(arch.clone());
@@ -180,13 +198,21 @@ pub fn expected_artifacts(
     let release = literal("release", &summary.release)?;
     let mut expected = Vec::new();
     if stage.produces_binary() {
-        let main_arch = package_arch(&summary.build_arch, request.arch())?;
+        let main_arch = package_arch(
+            &summary.build_arch,
+            summary.build_arch_conditional,
+            request.arch(),
+        )?;
         let mut packages = vec![(summary.name.as_str(), main_arch)];
         for package in &summary.packages {
             let arch = if package.build_arch.is_empty() {
                 packages[0].1.clone()
             } else {
-                package_arch(&package.build_arch, request.arch())?
+                package_arch(
+                    &package.build_arch,
+                    package.build_arch_conditional,
+                    request.arch(),
+                )?
             };
             packages.push((package.name.as_str(), arch));
         }

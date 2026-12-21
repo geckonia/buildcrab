@@ -6,11 +6,16 @@
 //! `* Www Mmm D YYYY Name <mail>` spelling is also accepted),
 //! followed by `- item` body lines. Anything outside that grammar
 //! — a Debian-format `.changes`, a malformed heading, an empty
-//! entry, entries out of date order — refuses naming the
-//! construct instead of being approximated or dropped. The
-//! conversion mirrors the stock `changelog2spec --target rpm`
-//! output shape: `* Www Mmm D YYYY who` headings (weekday
-//! recomputed from the date, pre-1997 dates folded to
+//! entry, entries out of epoch order, a time zone whose offset
+//! is not modelled — refuses naming the construct instead of
+//! being approximated or dropped. The conversion mirrors the
+//! stock `changelog2spec --target rpm` semantics: entry order
+//! and the rendered date follow the heading epoch (time and
+//! zone included, a missing time read as noon UTC as stock
+//! does), rendered in the first zoned entry's zone; separator
+//! rules are the stock column-zero prefixes; an empty file
+//! converts to empty text. Output shape: `* Www Mmm D YYYY who`
+//! headings (weekday recomputed, pre-1997 dates folded to
 //! Thu Jan  2 1997 as rpm cannot represent earlier changelog
 //! dates), `%` escaped as `%%`, and continuation lines indented.
 
@@ -25,6 +30,11 @@ struct Heading {
     year: i32,
     month: u8,
     day: u8,
+    /// Heading instant: the written time in its zone, or noon
+    /// UTC when the heading carries no time (stock's rule).
+    epoch: i64,
+    /// Zone offset in seconds when the heading carries one.
+    zone_offset: Option<i64>,
     who: String,
 }
 
@@ -86,26 +96,33 @@ pub(crate) fn convert_suse_changes(text: &str, email_only: bool) -> Result<Strin
             .1
             .push(line.to_owned());
     }
+    // An empty .changes (or separators only) is stock-accepted
+    // and converts to no changelog text; the caller treats it
+    // as the no-stamp build. A trailing separator after an
+    // entry is likewise stock-accepted and dropped.
     if entries.is_empty() {
-        return Err(".changes carries no changelog entries; refusing".to_owned());
+        return Ok(String::new());
     }
-    if expect_heading {
-        return Err(".changes separator carries no following entry; refusing".to_owned());
-    }
+    let _ = expect_heading;
     let mut out = String::new();
-    let mut previous: Option<(i32, u8, u8)> = None;
+    let mut previous: Option<i64> = None;
+    // Rendered in the first zoned entry's zone, as stock does.
+    let mut render_offset: Option<i64> = None;
     for (heading, body) in &entries {
         let date = (heading.year, heading.month, heading.day);
         if let Some(previous) = previous
-            && date > previous
+            && heading.epoch > previous
         {
             return Err(format!(
-                ".changes entries are not in descending date order \
-                 ({}-{:02}-{:02} follows {}-{:02}-{:02}); refusing",
-                date.0, date.1, date.2, previous.0, previous.1, previous.2
+                ".changes entries are not in descending epoch order \
+                 ({}-{:02}-{:02} entry follows an older one); refusing",
+                date.0, date.1, date.2
             ));
         }
-        previous = Some(date);
+        previous = Some(heading.epoch);
+        if render_offset.is_none() {
+            render_offset = heading.zone_offset;
+        }
         if body.is_empty() {
             return Err(format!(
                 ".changes entry {}-{:02}-{:02} carries no change lines; refusing",
@@ -126,7 +143,7 @@ pub(crate) fn convert_suse_changes(text: &str, email_only: bool) -> Result<Strin
         };
         out.push_str(&format!(
             "* {} {}\n",
-            render_date(heading)?,
+            render_date(heading.epoch + render_offset.unwrap_or(0)),
             escape_changelog_percent(&who)
         ));
         for (index, line) in body.iter().enumerate() {
@@ -137,13 +154,12 @@ pub(crate) fn convert_suse_changes(text: &str, email_only: bool) -> Result<Strin
     Ok(out)
 }
 
-/// A separator rule between entries: a line of dashes or equals
-/// signs only, at least as long as the stock converter requires
-/// before it treats the line as a rule rather than content.
+/// A separator rule between entries, in the stock shape: a
+/// column-zero prefix of at least fourteen dashes or
+/// twenty-four equals signs, whatever follows it on the line.
+/// An indented rule is body text, as in stock.
 fn is_rule(line: &str) -> bool {
-    let trimmed = line.trim();
-    (trimmed.len() >= 14 && trimmed.chars().all(|c| c == '-'))
-        || (trimmed.len() >= 24 && trimmed.chars().all(|c| c == '='))
+    line.starts_with("--------------") || line.starts_with("========================")
 }
 
 /// `package (version) distribution; ...` — the Debian changelog
@@ -170,11 +186,17 @@ fn parse_heading(line: &str) -> Option<Result<Heading, String>> {
     let line = line.strip_prefix("* ").unwrap_or(line);
     let mut tokens = line.split_whitespace();
     let weekday = tokens.next()?;
-    if !WEEKDAYS.contains(&weekday) {
+    if !WEEKDAYS
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(weekday))
+    {
         return None;
     }
     let month_name = tokens.next()?;
-    let Some(month_index) = MONTHS.iter().position(|name| *name == month_name) else {
+    let Some(month_index) = MONTHS
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(month_name))
+    else {
         return Some(Err(format!(
             ".changes heading month {month_name:?} is not a month name; refusing"
         )));
@@ -202,27 +224,30 @@ fn parse_heading(line: &str) -> Option<Result<Heading, String>> {
         )));
     };
     // Optional `HH:MM:SS TZ` between the day and the year.
+    // The zone must have a modelled offset: ordering and the
+    // rendered date follow the epoch, so an unknown zone is
+    // refused naming it rather than read as UTC.
     let mut next = heading_field!();
+    let mut time_of_day: Option<i64> = None;
+    let mut zone_offset: Option<i64> = None;
     if next.contains(':') {
-        if !valid_time(next) {
+        let Some(seconds) = parse_time(next) else {
             return Some(Err(format!(
                 ".changes heading time {next:?} is not HH:MM:SS; refusing"
             )));
-        }
+        };
+        time_of_day = Some(seconds);
         let Some(zone) = tokens.next() else {
             return Some(Err(
                 ".changes heading time carries no time zone; refusing".to_owned()
             ));
         };
-        if !zone.chars().all(|c| c.is_ascii_alphabetic())
-            && !(zone.len() == 5
-                && matches!(zone.as_bytes()[0], b'+' | b'-')
-                && zone[1..].chars().all(|c| c.is_ascii_digit()))
-        {
+        let Some(offset) = zone_offset_seconds(zone) else {
             return Some(Err(format!(
-                ".changes heading time zone {zone:?} is not recognised; refusing"
+                ".changes heading time zone {zone:?} has no modelled offset; refusing"
             )));
-        }
+        };
+        zone_offset = Some(offset);
         next = heading_field!();
     }
     let Ok(year) = next.parse::<i32>() else {
@@ -250,54 +275,141 @@ fn parse_heading(line: &str) -> Option<Result<Heading, String>> {
             ".changes heading date {year}-{month:02}-{day:02} does not exist; refusing"
         )));
     }
+    let epoch = days_from_civil(year, month, day) * 86_400 + time_of_day.unwrap_or(12 * 3600)
+        - zone_offset.unwrap_or(0);
     Some(Ok(Heading {
         year,
         month,
         day,
+        epoch,
+        zone_offset,
         who,
     }))
 }
 
-fn valid_time(token: &str) -> bool {
+/// `HH:MM:SS` as seconds of day; a leap second folds to the
+/// minute's end, as stock's date parser reads it.
+fn parse_time(token: &str) -> Option<i64> {
     let mut parts = token.split(':');
     let (Some(hour), Some(minute), Some(second), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return false;
+        return None;
     };
-    let field = |value: &str, max: u8| {
-        value.len() == 2 && value.parse::<u8>().is_ok_and(|number| number <= max)
+    let field = |value: &str, max: u8| -> Option<i64> {
+        (value.len() == 2)
+            .then(|| value.parse::<u8>().ok())
+            .flatten()
+            .filter(|number| *number <= max)
+            .map(i64::from)
     };
-    field(hour, 23) && field(minute, 59) && field(second, 60)
+    Some(field(hour, 23)? * 3600 + field(minute, 59)? * 60 + field(second, 60)?.min(59))
 }
 
-/// `Www Mmm D YYYY` with the weekday recomputed from the date
-/// and the day space-padded to width two, as rpm changelog
-/// headings are written. Dates before 1997-01-02 fold to
-/// Thu Jan  2 1997: rpm cannot represent earlier changelog
-/// dates, and the stock converter folds the same way.
-fn render_date(heading: &Heading) -> Result<String, String> {
-    let (year, month, day) = if (heading.year, heading.month, heading.day) < (1997, 1, 2) {
-        (1997, 1, 2)
+/// Offset in seconds for a heading zone: a numeric `+HHMM`
+/// offset, or an abbreviation whose offset is unambiguous in
+/// the `.changes` corpus. Anything else is unmodelled and
+/// refuses in the caller naming the zone — the narrow core
+/// does not guess offsets from a full zone database.
+fn zone_offset_seconds(zone: &str) -> Option<i64> {
+    if zone.len() == 5
+        && matches!(zone.as_bytes()[0], b'+' | b'-')
+        && zone[1..].chars().all(|c| c.is_ascii_digit())
+    {
+        let hours: i64 = zone[1..3].parse().ok()?;
+        let minutes: i64 = zone[3..5].parse().ok()?;
+        if hours > 14 || minutes > 59 {
+            return None;
+        }
+        let offset = hours * 3600 + minutes * 60;
+        return Some(if zone.starts_with('-') {
+            -offset
+        } else {
+            offset
+        });
+    }
+    let offset = match zone.to_ascii_uppercase().as_str() {
+        "UTC" | "GMT" | "UT" | "Z" | "WET" => 0,
+        "CET" | "WEST" | "BST" | "IST" => 3600,
+        "CEST" | "EET" | "SAST" => 2 * 3600,
+        "EEST" | "MSK" | "TRT" => 3 * 3600,
+        "EST" => -5 * 3600,
+        "EDT" | "AST" => -4 * 3600,
+        "CST" => -6 * 3600,
+        "CDT" => -5 * 3600,
+        "MST" | "PDT" => -7 * 3600,
+        "MDT" => -6 * 3600,
+        "PST" | "AKDT" => -8 * 3600,
+        "AKST" => -9 * 3600,
+        "HST" => -10 * 3600,
+        "JST" | "KST" => 9 * 3600,
+        "AEST" => 10 * 3600,
+        "AEDT" => 11 * 3600,
+        "ACST" => 9 * 3600 + 1800,
+        "ACDT" => 10 * 3600 + 1800,
+        "AWST" => 8 * 3600,
+        "NZST" => 12 * 3600,
+        "NZDT" => 13 * 3600,
+        _ => return None,
+    };
+    Some(offset)
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's
+/// algorithm), exact over the accepted year range.
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let year = i64::from(year) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month = i64::from(month);
+    let day_of_year =
+        (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// Civil date for days since 1970-01-01, the inverse of
+/// [`days_from_civil`].
+fn civil_from_days(days: i64) -> (i32, u8, u8) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
     } else {
-        (heading.year, heading.month, heading.day)
+        month_prime - 9
     };
-    let month_enum = time::Month::try_from(month).expect("month in range");
-    let date = time::Date::from_calendar_date(year, month_enum, day)
-        .map_err(|_| format!(".changes date {year}-{month:02}-{day:02} does not exist"))?;
-    let weekday = match date.weekday() {
-        time::Weekday::Sunday => "Sun",
-        time::Weekday::Monday => "Mon",
-        time::Weekday::Tuesday => "Tue",
-        time::Weekday::Wednesday => "Wed",
-        time::Weekday::Thursday => "Thu",
-        time::Weekday::Friday => "Fri",
-        time::Weekday::Saturday => "Sat",
-    };
-    Ok(format!(
+    (
+        i32::try_from(year + i64::from(month <= 2)).expect("year in accepted range"),
+        u8::try_from(month).expect("month in range"),
+        u8::try_from(day).expect("day in range"),
+    )
+}
+
+/// `Www Mmm D YYYY` for an instant already shifted into the
+/// render zone, weekday recomputed and day space-padded to
+/// width two, as rpm changelog headings are written. Dates
+/// before 1997-01-02 fold to Thu Jan  2 1997: rpm cannot
+/// represent earlier changelog dates, and the stock converter
+/// folds the same way.
+fn render_date(shifted_epoch: i64) -> String {
+    let days = shifted_epoch.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    if (year, month, day) < (1997, 1, 2) {
+        return "Thu Jan  2 1997".to_owned();
+    }
+    // 1970-01-01 was a Thursday.
+    let weekday = WEEKDAYS[usize::try_from((days + 4).rem_euclid(7)).expect("weekday in range")];
+    format!(
         "{weekday} {} {day:2} {year}",
         MONTHS[usize::from(month - 1)]
-    ))
+    )
 }
 
 /// One body line in rpm changelog shape: `- item` lines stay,
@@ -422,9 +534,42 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
     }
 
     #[test]
+    fn epoch_order_and_first_zone_rendering() {
+        // Cross-zone: the second entry is older by epoch even
+        // though its written date is the same day, and renders
+        // in the first entry's zone (UTC), shifting its date.
+        let text = "Mon Dec  1 01:00:00 UTC 2025 - a@example.com\n\n- first\n\n\
+                    -------------------------------------------------------------------\n\
+                    Mon Dec  1 01:30:00 CEST 2025 - a@example.com\n\n- second\n";
+        let out = convert_suse_changes(text, false).unwrap();
+        assert!(out.contains("* Mon Dec  1 2025 a@example.com"), "{out}");
+        assert!(out.contains("* Sun Nov 30 2025 a@example.com"), "{out}");
+        // A separator with trailing text is a stock rule
+        // prefix; an indented rule is body text; a trailing
+        // separator and an empty file are stock-accepted.
+        let text = "-------------- trailing\n\
+                    Mon Dec  1 2025 - a@example.com\n\n- first\n  --------------\n\
+                    -------------------------------------------------------------------\n";
+        let out = convert_suse_changes(text, false).unwrap();
+        assert!(out.contains("  --------------"), "{out}");
+        assert_eq!(convert_suse_changes("", false).unwrap(), "");
+        assert_eq!(
+            convert_suse_changes(
+                "-------------------------------------------------------------------\n",
+                false
+            )
+            .unwrap(),
+            ""
+        );
+    }
+
+    #[test]
     fn refuses_outside_the_grammar() {
         for (text, needle) in [
-            ("", "no changelog entries"),
+            (
+                "Mon Dec  1 10:00:00 XYZ 2025 - a@example.com\n\n- x\n",
+                "no modelled offset",
+            ),
             (
                 "demo (1.0-1) unstable; urgency=low\n\n  * fix\n",
                 "Debian-format",
@@ -439,7 +584,7 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
             (
                 "Fri Nov  1 2024 - a@example.com\n\n- old\n\n\
                  Mon Dec  1 2025 - a@example.com\n\n- new\n",
-                "descending date order",
+                "descending epoch order",
             ),
             ("random text\n", "before the first entry heading"),
             (
@@ -472,10 +617,13 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
                  Bogus Dec 20 01:00:00 UTC 2026 - B <b@example.org>\n\n- second\n",
                 "after a separator",
             ),
+            // Same-day entries out of time order refuse: order
+            // follows the epoch, not the written date.
             (
-                "Mon Dec  1 2025 - a@example.com\n\n- first\n\n\
-                 -------------------------------------------------------------------\n",
-                "no following entry",
+                "Mon Dec  1 01:00:00 UTC 2025 - a@example.com\n\n- first\n\n\
+                 -------------------------------------------------------------------\n\
+                 Mon Dec  1 02:00:00 UTC 2025 - a@example.com\n\n- second\n",
+                "descending epoch order",
             ),
         ] {
             let error = convert_suse_changes(text, false).unwrap_err();

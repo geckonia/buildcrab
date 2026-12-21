@@ -190,7 +190,8 @@ fn directive_name(trimmed: &str) -> Option<(&str, &str)> {
 }
 
 /// Section headers that end the old `%changelog` section:
-/// the section names rpm itself treats as boundaries
+/// the section names rpm itself treats as boundaries, matched
+/// case-insensitively as rpm matches them (`%Files`, `%POST`),
 /// (`%verify` is a `%files` directive, not a section;
 /// `%verifyscript` and the legacy trigger forms are).
 /// A header name must be followed by whitespace (options are
@@ -236,7 +237,10 @@ fn is_section_header(name: &str, rest: &str) -> bool {
         "transfiletriggerun",
         "transfiletriggerpostun",
     ];
-    SECTION_HEADERS.contains(&name) && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    SECTION_HEADERS
+        .iter()
+        .any(|header| header.eq_ignore_ascii_case(name))
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
 /// `Some(rest)` when the line is a `%changelog` section line,
@@ -329,6 +333,18 @@ mod tests {
         let stamped = stamp_changelog(&with_verify, CHANGELOG).unwrap();
         assert!(stamped.contains("%verifyscript\ntrue\n"), "{stamped}");
         assert!(!stamped.contains("old entry"), "{stamped}");
+        // rpm section names are case-insensitive: a case-variant
+        // tail section ends the old changelog and survives.
+        for tail in [
+            "%Files\n/usr/bin/demo\n",
+            "%POST\ntrue\n",
+            "%Description\ndemo\n",
+        ] {
+            let with_tail = format!("{SPEC}\n{tail}");
+            let stamped = stamp_changelog(&with_tail, CHANGELOG).unwrap();
+            assert!(stamped.contains(tail), "{stamped}");
+            assert!(!stamped.contains("old entry"), "{stamped}");
+        }
         let twice = format!("{SPEC}\n%changelog\n* Tue Jan 02 2024 o@e.c\n- older\n");
         let stamped = stamp_changelog(&twice, CHANGELOG).unwrap();
         assert!(!stamped.contains("old entry"), "{stamped}");

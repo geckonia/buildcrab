@@ -31,7 +31,7 @@ One engine, two caller surfaces:
   the spec through the rpm backend (no `.changes`, or an empty
   one, builds without a stamp, logged; a malformed or
   ambiguous one refuses at init; entries order and render by
-  epoch in the first entry's zone, as stock converts them;
+  epoch, rendered in the first named zone, as stock converts them;
   other backends refuse the capability naming it).
   `--baselibs-internal`, also passed unconditionally, is
   honoured through the rpm backend as the stock no-op it is
@@ -40,8 +40,9 @@ One engine, two caller surfaces:
   naming a built package (debuginfo/debugsource variants
   included) for an architecture with a baselibs target, where
   a conditional `BuildArch:` counts every architecture the
-  package can build for and a `block!` line suppresses the
-  package it sections. A naming config that would produce
+  package can build for, a `block!` line suppresses the
+  package it sections, and each config location is judged
+  independently. A naming config that would produce
   packages refuses at init naming it, as baselibs generation
   is not honoured yet, and `--baselibs` and other backends
   refuse naming the capability. Lifecycle verbs are

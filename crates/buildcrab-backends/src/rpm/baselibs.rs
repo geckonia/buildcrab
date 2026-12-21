@@ -12,10 +12,12 @@
 //! (`$TOPDIR/SOURCES/baselibs.conf`); the recipe directory is
 //! checked as well, so a naming config in either place refuses
 //! instead of being silently dropped for a subdirectory
-//! recipe. A naming line can be narrowed by `arch`,
-//! `targettype`, and `targetarch` prefixes, stripped in any
-//! order with the last value winning, as `mkbaselibs` strips
-//! them, and the name may be
+//! recipe. Each location is judged independently: a `block!`
+//! or target declaration in one never cancels or arms naming
+//! in the other. A naming line can be narrowed by `arch`,
+//! `targettype`, and `targetarch` prefixes, stripped once each
+//! in that order with one exact value each, as `mkbaselibs`
+//! strips them, and the name may be
 //! bare behind those prefixes exactly as it may stand alone;
 //! a `block!` line in a package's section suppresses that
 //! package (for the targets its own prefixes match), as in
@@ -70,7 +72,7 @@ const GLOBAL_TARGETS: &[(&str, &str, &str)] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Named {
     name: String,
-    arch: Option<Vec<String>>,
+    arch: Option<String>,
     targettype: Option<String>,
     targetarch: Option<String>,
 }
@@ -93,7 +95,7 @@ enum BlockedSection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Blocked {
     name: BlockedSection,
-    arch: Option<Vec<String>>,
+    arch: Option<String>,
     targettype: Option<String>,
     targetarch: Option<String>,
 }
@@ -107,7 +109,7 @@ struct Blocked {
 struct BaselibsConf {
     named: Vec<Named>,
     blocked: Vec<Blocked>,
-    targets: Vec<(Option<Vec<String>>, String, String)>,
+    targets: Vec<(Option<String>, String, String)>,
     /// Lines outside the modelled grammar with the package
     /// section they sit in: stock dies on such a line only
     /// when the section matches a built package (or before
@@ -125,10 +127,7 @@ impl BaselibsConf {
             .map(|(_, targetarch, targettype)| (*targetarch, *targettype))
             .collect();
         for (source, targetarch, targettype) in &self.targets {
-            if source
-                .as_deref()
-                .is_none_or(|sources| sources.iter().any(|source| source == arch))
-            {
+            if source.as_deref().is_none_or(|source| source == arch) {
                 targets.push((targetarch, targettype));
             }
         }
@@ -147,13 +146,11 @@ impl BaselibsConf {
         if targets.is_empty() {
             return Vec::new();
         }
-        let prefix_matches = |arch_prefix: &Option<Vec<String>>,
+        let prefix_matches = |arch_prefix: &Option<String>,
                               targettype: &Option<String>,
                               targetarch: &Option<String>,
                               target: &(&str, &str)| {
-            arch_prefix
-                .as_deref()
-                .is_none_or(|prefixes| prefixes.iter().any(|prefix| prefix == arch))
+            arch_prefix.as_deref().is_none_or(|prefix| prefix == arch)
                 && targettype
                     .as_deref()
                     .is_none_or(|prefix| prefix == target.1)
@@ -193,9 +190,17 @@ pub fn validate_baselibs_internal(
     summary: &SpecSummary,
     arch: &str,
 ) -> Result<(), BackendError> {
-    let Some(conf) = read_conf(sources, recipe)? else {
-        return Ok(());
-    };
+    for conf in read_confs(sources, recipe)? {
+        validate_conf(&conf, summary, arch)?;
+    }
+    Ok(())
+}
+
+fn validate_conf(
+    conf: &BaselibsConf,
+    summary: &SpecSummary,
+    arch: &str,
+) -> Result<(), BackendError> {
     // A macro-bearing package name cannot be compared with the
     // literal names the config carries; when a naming line
     // applies to this architecture the overlap is unverifiable,
@@ -368,13 +373,14 @@ pub fn validate_baselibs_internal_recipe(
     recipe: &Path,
     arch: &str,
 ) -> Result<(), BackendError> {
-    let Some(conf) = read_conf(sources, recipe)? else {
-        return Ok(());
-    };
-    if conf.named.is_empty() && conf.unrecognised.is_empty() {
+    let confs = read_confs(sources, recipe)?;
+    if confs
+        .iter()
+        .all(|conf| conf.named.is_empty() && conf.unrecognised.is_empty())
+    {
         return Ok(());
     }
-    let naming: Vec<&Named> = conf.named.iter().collect();
+    let naming: Vec<&Named> = confs.iter().flat_map(|conf| conf.named.iter()).collect();
     let path = sources.join(recipe);
     // An unreadable or unparsable spec cannot prove the named
     // packages are not built; the overlap is unverifiable and
@@ -402,21 +408,22 @@ pub fn validate_baselibs_internal_recipe(
     validate_baselibs_internal(sources, recipe, &summary, arch)
 }
 
-/// The `baselibs.conf` stock reads at the sources root,
-/// merged with one beside the recipe when the recipe sits in
-/// a subdirectory: a naming config in either place is acted
-/// on, never silently dropped because the other location was
-/// checked. `None` when neither exists. A config that exists
-/// but is not a readable regular UTF-8 file refuses naming
-/// it.
-fn read_conf(sources: &Path, recipe: &Path) -> Result<Option<BaselibsConf>, BackendError> {
+/// The `baselibs.conf` stock reads at the sources root, plus
+/// one beside the recipe when the recipe sits in a
+/// subdirectory, as separate configs: a naming config in
+/// either place is acted on, never silently dropped because
+/// the other location was checked, and neither location's
+/// `block!` lines or target declarations leak into the other.
+/// Empty when neither exists. A config that exists but is not
+/// a readable regular UTF-8 file refuses naming it.
+fn read_confs(sources: &Path, recipe: &Path) -> Result<Vec<BaselibsConf>, BackendError> {
     let mut dirs = vec![sources.to_owned()];
     if let Some(parent) = recipe.parent()
         && !parent.as_os_str().is_empty()
     {
         dirs.push(sources.join(parent));
     }
-    let mut merged: Option<BaselibsConf> = None;
+    let mut confs = Vec::new();
     for dir in dirs {
         let conf = dir.join("baselibs.conf");
         match std::fs::symlink_metadata(&conf) {
@@ -438,18 +445,9 @@ fn read_conf(sources: &Path, recipe: &Path) -> Result<Option<BaselibsConf>, Back
                 "cannot read baselibs.conf as UTF-8 text: {error}; refusing"
             ))
         })?;
-        let parsed = parse_conf(&text);
-        match &mut merged {
-            None => merged = Some(parsed),
-            Some(merged) => {
-                merged.named.extend(parsed.named);
-                merged.blocked.extend(parsed.blocked);
-                merged.targets.extend(parsed.targets);
-                merged.unrecognised.extend(parsed.unrecognised);
-            }
-        }
+        confs.push(parse_conf(&text));
     }
-    Ok(merged)
+    Ok(confs)
 }
 
 /// Directives that shape the generated package (filters,
@@ -510,27 +508,19 @@ fn parse_conf(text: &str) -> BaselibsConf {
         let targets_at = if tokens.first() == Some(&"targets") {
             Some((None, 1))
         } else if tokens.len() > 2 && tokens[0] == "arch" && tokens[2] == "targets" {
-            Some((
-                Some(
-                    tokens[1]
-                        .split(',')
-                        .filter(|arch| !arch.is_empty())
-                        .map(str::to_owned)
-                        .collect(),
-                ),
-                3,
-            ))
+            Some((Some(tokens[1].to_owned()), 3))
         } else {
             None
         };
         if let Some((source, start)) = targets_at {
-            if start == tokens.len() {
+            if start == tokens.len() || source.as_deref().is_some_and(|arch| arch.contains('<')) {
                 conf.unrecognised.push((section.clone(), line.to_owned()));
+                continue;
             }
-            for target in tokens[start..].iter().flat_map(|token| token.split(',')) {
-                if target.is_empty() {
-                    continue;
-                }
+            // Stock splits the target list on whitespace only;
+            // a comma stays part of the one target token.
+            for target in &tokens[start..] {
+                let target = *target;
                 let (targetarch, targettype) = match target.split_once(':') {
                     Some((targetarch, targettype)) => (targetarch, targettype),
                     None => (target, ""),
@@ -540,29 +530,36 @@ fn parse_conf(text: &str) -> BaselibsConf {
             }
             continue;
         }
-        // Prefixes as mkbaselibs strips them: any order, a
-        // repeated prefix overwrites (last value wins), and
-        // an `arch` value is a comma-separated architecture
-        // list. A line of prefixes alone names nothing.
+        // Prefixes as mkbaselibs strips them: `arch` once,
+        // then `targettype` once, then `targetarch` once, each
+        // one exact value. A repeated or out-of-order prefix
+        // stays in the line and makes it unrecognised below
+        // instead of narrowing by a grammar stock does not
+        // have. A substitution value (`<targettype>`) is
+        // likewise unmodelled. A line of prefixes alone names
+        // nothing.
         let mut arch = None;
         let mut targettype = None;
         let mut targetarch = None;
-        while tokens.len() >= 2 {
-            match tokens[0] {
-                "arch" => {
-                    arch = Some(
-                        tokens[1]
-                            .split(',')
-                            .filter(|arch| !arch.is_empty())
-                            .map(str::to_owned)
-                            .collect(),
-                    );
+        let mut unmodelled_prefix = false;
+        for kind in ["arch", "targettype", "targetarch"] {
+            if tokens.len() >= 2 && tokens[0] == kind {
+                if tokens[1].contains('<') {
+                    unmodelled_prefix = true;
+                    break;
                 }
-                "targettype" => targettype = Some(tokens[1].to_owned()),
-                "targetarch" => targetarch = Some(tokens[1].to_owned()),
-                _ => break,
+                let value = Some(tokens[1].to_owned());
+                match kind {
+                    "arch" => arch = value,
+                    "targettype" => targettype = value,
+                    _ => targetarch = value,
+                }
+                tokens.drain(..2);
             }
-            tokens.drain(..2);
+        }
+        if unmodelled_prefix {
+            conf.unrecognised.push((section.clone(), line.to_owned()));
+            continue;
         }
         if tokens.is_empty() {
             continue;
@@ -614,7 +611,8 @@ fn parse_conf(text: &str) -> BaselibsConf {
         // Filter rules and generation-shaping directives are
         // inert for the no-op proof (see `INERT_DIRECTIVES`).
         if tokens.first().is_some_and(|first| {
-            first.starts_with(['+', '-', '"']) || INERT_DIRECTIVES.contains(first)
+            first.starts_with(['+', '-', '"'])
+                || (tokens.len() >= 2 && INERT_DIRECTIVES.contains(first))
         }) {
             continue;
         }
@@ -691,12 +689,13 @@ mod tests {
             // target that does not apply suppresses nothing;
             // both still refuse below, not here.
             Some("package demo\nblock!\npackage other\n"),
-            // Prefixes alone name nothing; a repeated prefix
-            // overwrites, so the last arch decides; an unknown
-            // line in another package's section is inert, as
-            // stock dies only when the section matches.
+            // Prefixes alone name nothing; an unknown line in
+            // another package's section is inert, as stock dies
+            // only when the section matches. An arch prefix is
+            // one exact value: a comma list never equals the
+            // build arch, so stock skips the line.
             Some("arch i586\ntargettype 32bit\n"),
-            Some("arch i586 arch ppc package demo\n"),
+            Some("arch ppc,i586 package demo\n"),
             Some("package other\nfoo bar\npackage other extra\n"),
             Some("arch ppc,i586 package other\n"),
         ] {
@@ -741,12 +740,19 @@ mod tests {
             "  demo  \n",
             "package  demo\n",
             "arch i586  package\tdemo-devel\n",
-            // Prefixes strip in any order, an arch prefix is a
-            // comma list, and a narrowed global block does not
-            // suppress a target it does not match.
+            // Prefixes strip once each in stock order (arch,
+            // targettype, targetarch): a repeated or out-of-order
+            // prefix is a line outside the modelled grammar, not
+            // a last-value-wins narrowing. A narrowed global
+            // block does not suppress a target it does not match.
             "targetarch x86_64 arch i586 package demo\n",
-            "arch ppc,i586 package demo\n",
+            "arch i586 arch ppc package demo\n",
             "arch ppc arch i586 package demo\n",
+            "targettype 32bit targettype 64bit package demo\n",
+            "package demo\narch ppc arch i586 block!\n",
+            "targettype <targettype> package demo\n",
+            "targetarch <targetarch> package demo\n",
+            "package demo\nextension\n",
             "arch ppc block!\npackage demo\n",
             "package demo extra\n",
             "package demo\nfoo bar\n",
@@ -936,6 +942,26 @@ mod tests {
         std::fs::write(dir.path().join("sub/baselibs.conf"), "demo\n").unwrap();
         assert!(validate_baselibs_internal(dir.path(), recipe, &summary, "i586").is_err());
         assert!(validate_baselibs_internal_recipe(dir.path(), recipe, "i586").is_err());
+        // Each location is judged independently: a block! beside
+        // the recipe does not suppress naming at the sources
+        // root stock reads, and a target declared in one
+        // location does not arm naming in the other.
+        let (dir, summary) = fixture(SPEC, Some("package demo\n"));
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/demo.spec"), SPEC).unwrap();
+        std::fs::write(
+            dir.path().join("sub/baselibs.conf"),
+            "package demo\nblock!\n",
+        )
+        .unwrap();
+        assert!(validate_baselibs_internal(dir.path(), recipe, &summary, "i586").is_err());
+        assert!(validate_baselibs_internal_recipe(dir.path(), recipe, "i586").is_err());
+        let (dir, summary) = fixture(SPEC, Some("arch x86_64 targets i586:32bit\n"));
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/demo.spec"), SPEC).unwrap();
+        std::fs::write(dir.path().join("sub/baselibs.conf"), "demo\n").unwrap();
+        validate_baselibs_internal(dir.path(), recipe, &summary, "x86_64").unwrap();
+        validate_baselibs_internal_recipe(dir.path(), recipe, "x86_64").unwrap();
     }
 
     #[test]

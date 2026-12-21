@@ -33,8 +33,9 @@ struct Heading {
     /// Heading instant: the written time in its zone, or noon
     /// UTC when the heading carries no time (stock's rule).
     epoch: i64,
-    /// Zone offset in seconds when the heading carries one.
-    zone_offset: Option<i64>,
+    /// Render-zone offset in seconds: stock takes it only
+    /// from a named zone, never from a numeric offset.
+    render_offset: Option<i64>,
     who: String,
 }
 
@@ -121,7 +122,7 @@ pub(crate) fn convert_suse_changes(text: &str, email_only: bool) -> Result<Strin
         }
         previous = Some(heading.epoch);
         if render_offset.is_none() {
-            render_offset = heading.zone_offset;
+            render_offset = heading.render_offset;
         }
         if body.is_empty() {
             return Err(format!(
@@ -230,6 +231,7 @@ fn parse_heading(line: &str) -> Option<Result<Heading, String>> {
     let mut next = heading_field!();
     let mut time_of_day: Option<i64> = None;
     let mut zone_offset: Option<i64> = None;
+    let mut render_offset: Option<i64> = None;
     if next.contains(':') {
         let Some(seconds) = parse_time(next) else {
             return Some(Err(format!(
@@ -242,12 +244,13 @@ fn parse_heading(line: &str) -> Option<Result<Heading, String>> {
                 ".changes heading time carries no time zone; refusing".to_owned()
             ));
         };
-        let Some(offset) = zone_offset_seconds(zone) else {
+        let Some((offset, render)) = zone_offset_seconds(zone) else {
             return Some(Err(format!(
                 ".changes heading time zone {zone:?} has no modelled offset; refusing"
             )));
         };
         zone_offset = Some(offset);
+        render_offset = render;
         next = heading_field!();
     }
     let Ok(year) = next.parse::<i32>() else {
@@ -282,7 +285,7 @@ fn parse_heading(line: &str) -> Option<Result<Heading, String>> {
         month,
         day,
         epoch,
-        zone_offset,
+        render_offset,
         who,
     }))
 }
@@ -306,12 +309,15 @@ fn parse_time(token: &str) -> Option<i64> {
     Some(field(hour, 23)? * 3600 + field(minute, 59)? * 60 + field(second, 60)?.min(59))
 }
 
-/// Offset in seconds for a heading zone: a numeric `+HHMM`
-/// offset, or an abbreviation whose offset is unambiguous in
-/// the `.changes` corpus. Anything else is unmodelled and
-/// refuses in the caller naming the zone — the narrow core
-/// does not guess offsets from a full zone database.
-fn zone_offset_seconds(zone: &str) -> Option<i64> {
+/// Epoch and render offsets in seconds for a heading zone,
+/// following stock `changelog2spec`: a numeric `+HHMM` offset
+/// sets the epoch only (stock's render zone comes from a
+/// named zone), and a named zone carries the offset stock's
+/// `Time::Zone` table gives it — IST is +05:30 there, and
+/// abbreviations with no stock offset (WEST, SAST, TRT, ACST,
+/// ACDT, AWST, Z) are unmodelled and refuse in the caller
+/// naming the zone instead of carrying an invented offset.
+fn zone_offset_seconds(zone: &str) -> Option<(i64, Option<i64>)> {
     if zone.len() == 5
         && matches!(zone.as_bytes()[0], b'+' | b'-')
         && zone[1..].chars().all(|c| c.is_ascii_digit())
@@ -322,17 +328,19 @@ fn zone_offset_seconds(zone: &str) -> Option<i64> {
             return None;
         }
         let offset = hours * 3600 + minutes * 60;
-        return Some(if zone.starts_with('-') {
+        let offset = if zone.starts_with('-') {
             -offset
         } else {
             offset
-        });
+        };
+        return Some((offset, None));
     }
     let offset = match zone.to_ascii_uppercase().as_str() {
-        "UTC" | "GMT" | "UT" | "Z" | "WET" => 0,
-        "CET" | "WEST" | "BST" | "IST" => 3600,
-        "CEST" | "EET" | "SAST" => 2 * 3600,
-        "EEST" | "MSK" | "TRT" => 3 * 3600,
+        "UTC" | "GMT" | "UT" | "WET" => 0,
+        "CET" | "BST" => 3600,
+        "CEST" | "EET" => 2 * 3600,
+        "EEST" | "MSK" => 3 * 3600,
+        "IST" => 5 * 3600 + 1800,
         "EST" => -5 * 3600,
         "EDT" | "AST" => -4 * 3600,
         "CST" => -6 * 3600,
@@ -345,14 +353,11 @@ fn zone_offset_seconds(zone: &str) -> Option<i64> {
         "JST" | "KST" => 9 * 3600,
         "AEST" => 10 * 3600,
         "AEDT" => 11 * 3600,
-        "ACST" => 9 * 3600 + 1800,
-        "ACDT" => 10 * 3600 + 1800,
-        "AWST" => 8 * 3600,
         "NZST" => 12 * 3600,
         "NZDT" => 13 * 3600,
         _ => return None,
     };
-    Some(offset)
+    Some((offset, Some(offset)))
 }
 
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's
@@ -564,6 +569,16 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
     }
 
     #[test]
+    fn numeric_zone_epoch_without_render_zone() {
+        // Stock reads a numeric offset for the epoch but its
+        // render zone comes only from a named zone, so this
+        // entry renders in UTC on the previous day.
+        let text = "Mon Dec  1 00:30:00 +0530 2025 - a@example.com\n\n- x\n";
+        let out = convert_suse_changes(text, false).unwrap();
+        assert!(out.contains("* Sun Nov 30 2025"), "{out}");
+    }
+
+    #[test]
     fn refuses_outside_the_grammar() {
         for (text, needle) in [
             (
@@ -616,6 +631,43 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
                  ===================================================================\n\
                  Bogus Dec 20 01:00:00 UTC 2026 - B <b@example.org>\n\n- second\n",
                 "after a separator",
+            ),
+            // IST is +05:30 in stock, so this pair is not
+            // incremental; zones stock cannot read refuse
+            // instead of carrying an invented offset.
+            (
+                "Mon Dec  1 06:00:00 IST 2025 - a@example.com\n\n- first\n\
+                 -------------------------------------------------------------------\n\
+                 Mon Dec  1 02:00:00 UTC 2025 - a@example.com\n\n- second\n",
+                "descending epoch order",
+            ),
+            (
+                "Mon Dec  1 06:00:00 WEST 2025 - a@example.com\n\n- x\n",
+                "no modelled offset",
+            ),
+            (
+                "Mon Dec  1 06:00:00 SAST 2025 - a@example.com\n\n- x\n",
+                "no modelled offset",
+            ),
+            (
+                "Mon Dec  1 06:00:00 TRT 2025 - a@example.com\n\n- x\n",
+                "no modelled offset",
+            ),
+            (
+                "Mon Dec  1 06:00:00 ACST 2025 - a@example.com\n\n- x\n",
+                "no modelled offset",
+            ),
+            (
+                "Mon Dec  1 06:00:00 ACDT 2025 - a@example.com\n\n- x\n",
+                "no modelled offset",
+            ),
+            (
+                "Mon Dec  1 06:00:00 AWST 2025 - a@example.com\n\n- x\n",
+                "no modelled offset",
+            ),
+            (
+                "Mon Dec  1 06:00:00 Z 2025 - a@example.com\n\n- x\n",
+                "no modelled offset",
             ),
             // Same-day entries out of time order refuse: order
             // follows the epoch, not the written date.

@@ -2217,15 +2217,38 @@ fn wipe(args: &ObsArgs, env: &Env) -> i32 {
     }
     // Deleting through a mount inside the root would delete
     // the mounted tree, which is not the root's own content.
+    // An unreadable or malformed mountinfo proves nothing
+    // about mounts inside the root, so it refuses like an
+    // incomplete process enumeration.
     #[cfg(target_os = "linux")]
-    if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo")
-        && let Some(mount) = mount_under_root(&mountinfo, &root)
     {
-        return lifecycle_refusal(format!(
-            "refusing to wipe {}: {} is a mount point inside it; unmount it first",
-            root.display(),
-            mount.display()
-        ));
+        let mountinfo = match fs::read_to_string("/proc/self/mountinfo") {
+            Ok(mountinfo) => mountinfo,
+            Err(error) => {
+                return lifecycle_refusal(format!(
+                    "refusing to wipe {}: cannot read /proc/self/mountinfo \
+                     to verify no mount sits inside it: {error}",
+                    root.display()
+                ));
+            }
+        };
+        match mount_under_root(&mountinfo, &root) {
+            Ok(Some(mount)) => {
+                return lifecycle_refusal(format!(
+                    "refusing to wipe {}: {} is a mount point inside it; \
+                     unmount it first",
+                    root.display(),
+                    mount.display()
+                ));
+            }
+            Ok(None) => {}
+            Err(message) => {
+                return lifecycle_refusal(format!(
+                    "refusing to wipe {}: {message}",
+                    root.display()
+                ));
+            }
+        }
     }
     // Revalidate the marker immediately before deleting: the
     // scan-to-delete window is narrowed, not closed (no lock
@@ -2307,9 +2330,18 @@ fn kill(args: &ObsArgs, env: &Env) -> i32 {
                 if signalled.contains(proc) {
                     continue;
                 }
-                signalled.insert(*proc);
-                if let Err(message) = signal_tied(*proc, &root) {
-                    failures.insert(*proc, message);
+                // Only a delivered signal (or a process proven
+                // gone) is recorded: a failure is retried on
+                // the next scan until the deadline, never
+                // dropped from the set still to signal.
+                match signal_tied(*proc) {
+                    Ok(()) => {
+                        signalled.insert(*proc);
+                        failures.remove(proc);
+                    }
+                    Err(message) => {
+                        failures.insert(*proc, message);
+                    }
                 }
             }
             // A failure for a process that has since gone or
@@ -2427,9 +2459,19 @@ fn scan_processes(root: &Path, verb: &str) -> Result<ProcessScan, String> {
     })?;
     // Hidepid enumeration silently omits other users'
     // processes; an incomplete enumeration proves nothing.
-    if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo")
-        && let Some((hidepid, gid)) = proc_hidepid(&mountinfo)
-        && hidepid > 0
+    // An unreadable or malformed mountinfo, no /proc mount
+    // listed, or an unmodelled hidepid value is unverifiable
+    // and refuses, never read as "no hiding".
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").map_err(|error| {
+        format!(
+            "refusing to {verb} {}: cannot read /proc/self/mountinfo to \
+             verify process enumeration is complete: {error}",
+            root.display()
+        )
+    })?;
+    let (hidepid, gid) = proc_hidepid(&mountinfo)
+        .map_err(|message| format!("refusing to {verb} {}: {message}", root.display()))?;
+    if hidepid > 0
         && rustix::process::geteuid().as_raw() != 0
         && !gid.is_some_and(|gid| {
             rustix::process::getegid().as_raw() == gid
@@ -2444,13 +2486,19 @@ fn scan_processes(root: &Path, verb: &str) -> Result<ProcessScan, String> {
         ));
     }
     let boot_time = boot_time();
-    let caller = self_and_ancestors();
+    let caller = self_and_ancestors()
+        .map_err(|message| format!("refusing to {verb} {}: {message}", root.display()))?;
     let identities = {
         use std::os::unix::fs::MetadataExt;
         let mut identities = std::collections::BTreeSet::from([0, DEFAULT_BUILD_UID, marker.uid()]);
-        if let Ok(root_metadata) = fs::metadata(root) {
-            identities.insert(root_metadata.uid());
-        }
+        let root_metadata = fs::metadata(root).map_err(|error| {
+            format!(
+                "refusing to {verb} {}: cannot stat the root to verify \
+                 build process identities: {error}",
+                root.display()
+            )
+        })?;
+        identities.insert(root_metadata.uid());
         identities
     };
     let identity_of = |pid: u32| -> bool {
@@ -2719,16 +2767,22 @@ fn link_tied(target: &Path, root: &Path) -> bool {
     target == root || target.starts_with(root)
 }
 
-/// Signal one tied incarnation. The pidfd pins the
+/// Signal one incarnation the scan classified as tied. The
+/// scan's tied set is the descendant closure, so signalling
+/// follows that classification, not the process's own links:
+/// a descendant that chdir'd out of the root, or a directly
+/// tied process momentarily untied, is still the build the
+/// scan identified. Identity is the pid plus start time,
+/// re-verified after opening the pidfd that pins the
 /// incarnation, so neither KILL nor the following CONT can
-/// land on a reused pid; the tie and start time are
-/// re-verified after opening it, so a process that untied or
-/// was replaced since the scan is skipped for the next scan
-/// to judge. Where pidfd is unavailable (kernel before 5.3),
-/// the legacy signal path runs after the same re-verification
-/// — the reuse window there is narrowed, not closed.
+/// land on a reused pid. A process proven gone or replaced
+/// is done; an identity that cannot be read is an error the
+/// caller retries, never a silent skip. Where pidfd is
+/// unavailable (kernel before 5.3), the legacy signal path
+/// runs after the same identity check — the reuse window
+/// there is narrowed, not closed.
 #[cfg(target_os = "linux")]
-fn signal_tied(proc: ProcId, root: &Path) -> Result<(), String> {
+fn signal_tied(proc: ProcId) -> Result<(), String> {
     let Ok(raw) = i32::try_from(proc.pid) else {
         return Err(format!(
             "cannot kill process {}: pid out of range",
@@ -2738,16 +2792,30 @@ fn signal_tied(proc: ProcId, root: &Path) -> Result<(), String> {
     let Some(pid) = rustix::process::Pid::from_raw(raw) else {
         return Ok(());
     };
-    let still_tied = |proc: ProcId| {
-        fs::read_to_string(format!("/proc/{}/stat", proc.pid))
-            .ok()
-            .and_then(|stat| parse_proc_stat(&stat))
-            .is_some_and(|parsed| parsed.start_ticks == proc.start_ticks)
-            && process_tie(proc.pid, root) == ProcessTie::Tied
+    // Ok(true): this incarnation is alive. Ok(false): gone,
+    // replaced, or a zombie — nothing left to signal.
+    let incarnation_alive = |proc: ProcId| -> Result<bool, String> {
+        match fs::read_to_string(format!("/proc/{}/stat", proc.pid)) {
+            Ok(stat) => match parse_proc_stat(&stat) {
+                Some(parsed) => Ok(parsed.start_ticks == proc.start_ticks
+                    && !matches!(parsed.state, 'Z' | 'X' | 'x')),
+                None => Err(format!(
+                    "cannot kill process {}: its /proc stat is unparsable; \
+                     identity cannot be verified",
+                    proc.pid
+                )),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(format!(
+                "cannot kill process {}: cannot read its /proc stat to \
+                 verify identity: {error}",
+                proc.pid
+            )),
+        }
     };
     match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
         Ok(pidfd) => {
-            if !still_tied(proc) {
+            if !incarnation_alive(proc)? {
                 return Ok(());
             }
             match rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL) {
@@ -2762,7 +2830,7 @@ fn signal_tied(proc: ProcId, root: &Path) -> Result<(), String> {
         }
         Err(error) if error == rustix::io::Errno::SRCH => Ok(()),
         Err(error) if error == rustix::io::Errno::NOSYS => {
-            if !still_tied(proc) {
+            if !incarnation_alive(proc)? {
                 return Ok(());
             }
             match rustix::process::kill_process(pid, rustix::process::Signal::KILL) {
@@ -2780,20 +2848,34 @@ fn signal_tied(proc: ProcId, root: &Path) -> Result<(), String> {
 
 /// Mount points and super options from `/proc/self/mountinfo`
 /// text: `(mountpoint, super_options)` per line, octal
-/// escapes in the mountpoint decoded.
+/// escapes in the mountpoint decoded. A malformed line is an
+/// error, not a dropped mount: the callers prove a negative
+/// (no mount inside the root, no hidepid) from this list.
 #[cfg(target_os = "linux")]
-fn mountinfo_entries(text: &str) -> Vec<(PathBuf, String)> {
-    text.lines()
-        .filter_map(|line| {
-            let (left, right) = line.split_once(" - ")?;
-            let mountpoint = left.split_whitespace().nth(4)?;
-            let super_options = right.split_whitespace().nth(2).unwrap_or_default();
-            Some((
-                PathBuf::from(unescape_mountinfo(mountpoint)),
-                super_options.to_owned(),
-            ))
-        })
-        .collect()
+fn mountinfo_entries(text: &str) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let malformed = || {
+            format!(
+                "cannot parse /proc/self/mountinfo line {line:?}; \
+                 enumeration cannot be verified"
+            )
+        };
+        let (left, right) = line.split_once(" - ").ok_or_else(malformed)?;
+        let left_fields: Vec<&str> = left.split_whitespace().collect();
+        let right_fields: Vec<&str> = right.split_whitespace().collect();
+        if left_fields.len() < 6 || right_fields.len() < 3 {
+            return Err(malformed());
+        }
+        entries.push((
+            PathBuf::from(unescape_mountinfo(left_fields[4])),
+            right_fields[2].to_owned(),
+        ));
+    }
+    Ok(entries)
 }
 
 #[cfg(target_os = "linux")]
@@ -2820,53 +2902,89 @@ fn unescape_mountinfo(value: &str) -> String {
 
 /// The hidepid setting of the `/proc` mount this process
 /// sees (the last such mount wins), as `(hidepid, gid
-/// exception)`, or `None` when no `/proc` mount is listed.
+/// exception)`. No `/proc` mount listed, or a hidepid/gid
+/// value outside the kernel's grammar, is unverifiable and
+/// an error — never read as no hiding.
 #[cfg(target_os = "linux")]
-fn proc_hidepid(mountinfo: &str) -> Option<(u32, Option<u32>)> {
-    let (_, options) = mountinfo_entries(mountinfo)
+fn proc_hidepid(mountinfo: &str) -> Result<(u32, Option<u32>), String> {
+    let (_, options) = mountinfo_entries(mountinfo)?
         .into_iter()
         .rev()
-        .find(|(mountpoint, _)| mountpoint == Path::new("/proc"))?;
+        .find(|(mountpoint, _)| mountpoint == Path::new("/proc"))
+        .ok_or_else(|| {
+            "no /proc mount is listed in /proc/self/mountinfo; process \
+             enumeration cannot be verified"
+                .to_owned()
+        })?;
     let mut hidepid = 0;
     let mut gid = None;
     for option in options.split(',') {
         if let Some(value) = option.strip_prefix("hidepid=") {
-            hidepid = value.parse().unwrap_or(0);
+            hidepid = match value {
+                "off" => 0,
+                "noaccess" => 1,
+                "invisible" => 2,
+                "ptraceable" => 4,
+                numeric => numeric.parse().map_err(|_| {
+                    format!(
+                        "unmodelled hidepid value {value:?} on /proc; process \
+                         enumeration cannot be verified"
+                    )
+                })?,
+            };
         } else if let Some(value) = option.strip_prefix("gid=") {
-            gid = value.parse().ok();
+            gid = Some(value.parse().map_err(|_| {
+                format!(
+                    "unmodelled gid value {value:?} on /proc; process \
+                     enumeration cannot be verified"
+                )
+            })?);
         }
     }
-    Some((hidepid, gid))
+    Ok((hidepid, gid))
 }
 
 /// A mount point strictly inside `root`, if any: deleting
 /// through it would delete the mounted tree.
 #[cfg(target_os = "linux")]
-fn mount_under_root(mountinfo: &str, root: &Path) -> Option<PathBuf> {
-    mountinfo_entries(mountinfo)
+fn mount_under_root(mountinfo: &str, root: &Path) -> Result<Option<PathBuf>, String> {
+    Ok(mountinfo_entries(mountinfo)?
         .into_iter()
         .map(|(mountpoint, _)| mountpoint)
-        .find(|mountpoint| mountpoint != root && mountpoint.starts_with(root))
+        .find(|mountpoint| mountpoint != root && mountpoint.starts_with(root)))
 }
 
+/// This process and its ancestors, never signalled and never
+/// absorbed into the tied closure. An ancestor whose stat
+/// cannot be read makes the chain unverifiable — the unseen
+/// remainder could be tied and signalled — so it is an
+/// error, not the end of the chain.
 #[cfg(target_os = "linux")]
-fn self_and_ancestors() -> std::collections::BTreeSet<u32> {
+fn self_and_ancestors() -> Result<std::collections::BTreeSet<u32>, String> {
     let mut excluded = std::collections::BTreeSet::new();
     let mut pid = std::process::id();
     loop {
         if !excluded.insert(pid) || pid <= 1 {
             break;
         }
-        let parent = fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| parse_proc_stat(&stat))
-            .map(|parsed| parsed.ppid);
-        match parent {
-            Some(parent) if parent != 0 => pid = parent,
-            _ => break,
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|error| {
+            format!(
+                "cannot read /proc/{pid}/stat to verify the calling \
+                 process chain: {error}"
+            )
+        })?;
+        let parsed = parse_proc_stat(&stat).ok_or_else(|| {
+            format!(
+                "cannot parse /proc/{pid}/stat to verify the calling \
+                 process chain"
+            )
+        })?;
+        if parsed.ppid == 0 {
+            break;
         }
+        pid = parsed.ppid;
     }
-    excluded
+    Ok(excluded)
 }
 
 struct BuildContext {
@@ -5846,15 +5964,15 @@ mod tests {
                          23 1 8:1 / /build/root rw - ext4 /dev/sda rw\n\
                          24 23 0:22 / /build/root/proc rw - proc proc rw\n\
                          25 1 0:21 / /proc rw - proc proc rw,hidepid=off\n";
-        // The last /proc mount wins; hidepid=off is not a number.
-        assert_eq!(proc_hidepid(mountinfo), Some((0, None)));
+        // The last /proc mount wins; hidepid=off is the kernel spelling of 0.
+        assert_eq!(proc_hidepid(mountinfo), Ok((0, None)));
         let hidden = "22 1 0:21 / /proc rw - proc proc rw,hidepid=2,gid=1000\n";
-        assert_eq!(proc_hidepid(hidden), Some((2, Some(1000))));
+        assert_eq!(proc_hidepid(hidden), Ok((2, Some(1000))));
         assert_eq!(
             mount_under_root(mountinfo, root),
-            Some(PathBuf::from("/build/root/proc"))
+            Ok(Some(PathBuf::from("/build/root/proc")))
         );
-        assert_eq!(mount_under_root(hidden, root), None);
+        assert_eq!(mount_under_root(hidden, root), Ok(None));
     }
 
     #[test]
@@ -5977,6 +6095,90 @@ mod tests {
             0
         );
         assert!(!root.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_signals_descendants_whose_links_point_outside_the_root() {
+        // The child chdir'd out of the root: it is tied only by
+        // descent, and signalling must follow the scan's
+        // descendant closure, not the child's own links.
+        let dir = tempfile::tempdir().unwrap();
+        let root = marked_root(dir.path());
+        let pid_file = dir.path().join("child-pid");
+        let script = format!(
+            "cd /tmp && sleep 30 & echo $! > {}; wait",
+            pid_file.display()
+        );
+        let mut parent = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(&root)
+            .spawn()
+            .unwrap();
+        let mut child_pid = None;
+        for _ in 0..200 {
+            if let Ok(text) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                child_pid = Some(pid);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let child_pid = child_pid.expect("child pid recorded");
+        let kill_code = run_args(&["--kill", "--root", root.to_str().unwrap()], dir.path());
+        let _ = parent.kill();
+        let _ = parent.wait();
+        // The child is not ours to wait on; poll /proc for its
+        // exit (a zombie reparented to init is reaped there).
+        let mut child_gone = false;
+        for _ in 0..200 {
+            match fs::read_to_string(format!("/proc/{child_pid}/stat")) {
+                Err(_) => {
+                    child_gone = true;
+                    break;
+                }
+                Ok(stat)
+                    if parse_proc_stat(&stat)
+                        .is_some_and(|parsed| matches!(parsed.state, 'Z' | 'X' | 'x')) =>
+                {
+                    child_gone = true;
+                    break;
+                }
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        if !child_gone
+            && let Some(pid) = rustix::process::Pid::from_raw(i32::try_from(child_pid).unwrap_or(0))
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+        assert_eq!(kill_code, 0);
+        assert!(child_gone, "descendant {child_pid} survived --kill");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mountinfo_parsing_fails_closed() {
+        // No /proc mount listed, an unmodelled hidepid value,
+        // and a malformed line are all unverifiable, never
+        // read as "no hiding" or "no mount inside the root".
+        assert!(proc_hidepid("").is_err());
+        assert!(proc_hidepid("1 0 0:1 / /proc rw - proc proc rw,hidepid=banana\n").is_err());
+        assert_eq!(
+            proc_hidepid("1 0 0:1 / /proc rw - proc proc rw,hidepid=invisible,gid=100\n").unwrap(),
+            (2, Some(100))
+        );
+        assert!(mount_under_root("garbage\n", Path::new("/root")).is_err());
+        assert_eq!(
+            mount_under_root(
+                "1 0 0:1 / /root/sub rw - tmpfs tmpfs rw\n",
+                Path::new("/root")
+            )
+            .unwrap(),
+            Some(PathBuf::from("/root/sub"))
+        );
     }
 
     #[cfg(target_os = "linux")]

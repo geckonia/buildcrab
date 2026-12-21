@@ -236,6 +236,10 @@ struct Taint {
     newline_changelog: bool,
     newline_package: bool,
     newline_include: bool,
+    /// The body can end with a newline plus empty text, so
+    /// a directive following the invocation sits at a line
+    /// start in the expansion.
+    newline_ending: bool,
 }
 
 impl Taint {
@@ -250,6 +254,7 @@ impl Taint {
         self.newline_changelog |= other.newline_changelog;
         self.newline_package |= other.newline_package;
         self.newline_include |= other.newline_include;
+        self.newline_ending |= other.newline_ending;
     }
 }
 
@@ -389,6 +394,10 @@ struct Scanner {
     /// invocation can compose. A conditional definition
     /// appends; an unconditional one replaces.
     bodies: HashMap<String, Vec<String>>,
+    /// Whether each tracked body is parametric, parallel
+    /// to `bodies`: a parameter reference is literal text
+    /// in a plain body.
+    parametric_bodies: HashMap<String, Vec<bool>>,
     depth: i32,
     /// Memoised body judgements; cleared whenever a
     /// definition changes, so branching bodies judge in
@@ -467,6 +476,61 @@ fn must_empty_glued_dnl(text: &str, scanner: &Scanner) -> bool {
 /// position: definitions and loads execute under every
 /// consuming `%dnl`, and an indented `%dnl` does not guard
 /// a following directive or include either.
+/// Whether expanding `text` performs an undefine, nested
+/// in arguments and conditional values included.
+fn text_undefines(text: &str, scanner: &Scanner, depth: usize) -> bool {
+    if depth >= 64 {
+        return true;
+    }
+    let mut index = 0;
+    while index < text.len() {
+        if text.as_bytes()[index] == b'%' {
+            let construct = parse_construct(text, index);
+            match &construct.kind {
+                ConstructKind::Plain { name } => {
+                    if *name == "undefine"
+                        || scanner
+                            .tainted
+                            .get(*name)
+                            .is_some_and(|taint| taint.defines)
+                    {
+                        return true;
+                    }
+                }
+                ConstructKind::Brace { name, argument, .. } => {
+                    if *name == "undefine"
+                        || scanner
+                            .tainted
+                            .get(*name)
+                            .is_some_and(|taint| taint.defines)
+                    {
+                        return true;
+                    }
+                    if let Some(argument) = argument
+                        && !matches!(*name, "nil" | "dnl" | "verbose")
+                        && text_undefines(argument, scanner, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+                ConstructKind::ShellOrExpr { .. } => {
+                    let inner = text[index + 2..construct.end]
+                        .strip_suffix([')', ']'])
+                        .unwrap_or(&text[index + 2..construct.end]);
+                    if text_undefines(inner, scanner, depth + 1) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            index = construct.end.max(index + 1);
+        } else {
+            index += 1;
+        }
+    }
+    false
+}
+
 fn dnl_continuation_hazards(
     next_line: &str,
     indented_dnl: bool,
@@ -524,47 +588,36 @@ fn dnl_continuation_hazards(
     // Composed directives/sections on the next line.
     hazards.merge(scanner.composition_hazards(next_line, Position::Header { represented: false }));
     // Nested/space/Lua setter, definition, and load forms
-    // anywhere on the next line execute in stock. A literal
-    // section/directive line is judged by the literal rules
-    // above, since a consuming `%dnl` does guard it.
-    let literal_directive = directive_name(trimmed).is_some_and(|(name, _)| {
-        SECTION_HEADERS
-            .iter()
-            .chain(DIRECTIVES.iter())
-            .any(|known| known.eq_ignore_ascii_case(name))
-    });
-    if !literal_directive {
-        hazards.merge(scanner.analyse(next_line, Position::Body));
+    // anywhere on the next line execute in stock, on a
+    // literal section line as on any other; the line's own
+    // header reading is represented, its side effects are
+    // not.
+    let effects = scanner.body_effects(next_line);
+    if effects.changelog {
+        hazards.add(
+            Target::Changelog,
+            HazardKind::Generation,
+            "%define".to_owned(),
+        );
     }
+    if effects.package {
+        hazards.add(
+            Target::Package,
+            HazardKind::Generation,
+            "%define".to_owned(),
+        );
+    }
+    if effects.include {
+        hazards.add_include("%load".to_owned());
+    }
+    hazards.merge(scanner.analyse(next_line, Position::Header { represented: true }));
     if indented_dnl {
         hazards.merge(scanner.analyse(next_line, Position::Header { represented: false }));
     }
     // An undefine performed before the `%dnl` (plain, brace,
-    // or through a defining macro) still executes in stock;
-    // the next line then runs as written.
-    let mut undefines = false;
-    let mut index = 0;
-    while index < dnl_line.len() {
-        if dnl_line.as_bytes()[index] == b'%' {
-            let construct = parse_construct(dnl_line, index);
-            match &construct.kind {
-                ConstructKind::Plain { name } | ConstructKind::Brace { name, .. }
-                    if (*name == "undefine"
-                        || scanner
-                            .tainted
-                            .get(*name)
-                            .is_some_and(|taint| taint.defines)) =>
-                {
-                    undefines = true;
-                }
-                _ => {}
-            }
-            index = construct.end.max(index + 1);
-        } else {
-            index += 1;
-        }
-    }
-    if undefines {
+    // nested, or through a defining macro) still executes
+    // in stock; the next line then runs as written.
+    if text_undefines(dnl_line, scanner, 0) {
         hazards.merge(scanner.analyse(next_line, Position::Header { represented: false }));
         if let Some((name, _)) = directive_name(trimmed)
             && let Some(target) = name_target(name)
@@ -614,6 +667,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         tainted: HashMap::new(),
         defined: HashSet::new(),
         bodies: HashMap::new(),
+        parametric_bodies: HashMap::new(),
         depth: 0,
         fragment_cache: RefCell::new(HashMap::new()),
         empty_cache: RefCell::new(HashMap::new()),
@@ -762,7 +816,12 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             } else {
                 Hazards::default()
             };
-            scanner.register(&definition.name, &logical, depth_before > 0);
+            scanner.register(
+                &definition.name,
+                &logical,
+                depth_before > 0,
+                definition.parametric,
+            );
             in_continuation = definition_continues(text);
             continuation_chains = true;
             include_present |= hazards.include;
@@ -781,6 +840,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 scanner.tainted.remove(&name);
                 scanner.defined.remove(&name);
                 scanner.bodies.remove(&name);
+                scanner.parametric_bodies.remove(&name);
                 scanner.fragment_cache.borrow_mut().clear();
                 scanner.empty_cache.borrow_mut().clear();
                 scanner.must_cache.borrow_mut().clear();
@@ -954,6 +1014,7 @@ struct Definition<'a> {
     name: String,
     body: &'a str,
     global: bool,
+    parametric: bool,
 }
 
 /// A `%define` / `%global` line: the macro name and its
@@ -977,16 +1038,17 @@ fn macro_definition(trimmed: &str) -> Option<Definition<'_>> {
     if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
         return None;
     }
-    let body = if let Some(params) = tail.strip_prefix('(') {
+    let (body, parametric) = if let Some(params) = tail.strip_prefix('(') {
         let close = params.find(')')?;
-        trim_separator_start(&params[close + 1..])
+        (trim_separator_start(&params[close + 1..]), true)
     } else {
-        trim_separator_start(tail)
+        (trim_separator_start(tail), false)
     };
     Some(Definition {
         name: name.to_owned(),
         body,
         global,
+        parametric,
     })
 }
 
@@ -1367,7 +1429,7 @@ impl Scanner {
     /// definition may or may not take effect, so its taint
     /// ORs with whatever stands; an unconditional one
     /// replaces.
-    fn register(&mut self, name: &str, body: &str, conditional: bool) {
+    fn register(&mut self, name: &str, body: &str, conditional: bool, parametric: bool) {
         self.fragment_cache.borrow_mut().clear();
         self.empty_cache.borrow_mut().clear();
         self.must_cache.borrow_mut().clear();
@@ -1390,6 +1452,9 @@ impl Scanner {
             newline_changelog: newline_hazards.changelog.is_some(),
             newline_package: newline_hazards.package.is_some(),
             newline_include: newline_hazards.include,
+            newline_ending: body.rsplit_once('\n').is_some_and(|(_, tail)| {
+                self.text_is_empty_depth(tail, &mut Vec::new(), parametric, 0)
+            }),
         };
         if conditional {
             self.tainted.entry(name.to_owned()).or_default().or(taint);
@@ -1397,9 +1462,15 @@ impl Scanner {
                 .entry(name.to_owned())
                 .or_default()
                 .push(body.to_owned());
+            self.parametric_bodies
+                .entry(name.to_owned())
+                .or_default()
+                .push(parametric);
         } else {
             self.tainted.insert(name.to_owned(), taint);
             self.bodies.insert(name.to_owned(), vec![body.to_owned()]);
+            self.parametric_bodies
+                .insert(name.to_owned(), vec![parametric]);
         }
         self.defined.insert(name.to_owned());
     }
@@ -1497,7 +1568,7 @@ impl Scanner {
                         match (name, argument) {
                             ("define" | "global", Some(argument)) => {
                                 effects.defines = true;
-                                if let Some((_, body)) = brace_definition(argument) {
+                                if let Some((_, body, _)) = brace_definition(argument) {
                                     let hazards = self.analyse(body, Position::Body);
                                     effects.changelog |= hazards.changelog.is_some();
                                     effects.package |= hazards.package.is_some();
@@ -1634,7 +1705,12 @@ impl Scanner {
                             if definition.global {
                                 self.register_side_effects(body, true);
                             }
-                            self.register(&definition.name, body, conditional);
+                            self.register(
+                                &definition.name,
+                                body,
+                                conditional,
+                                definition.parametric,
+                            );
                         }
                         // The definition body is the rest of
                         // the line plus its continuation
@@ -1664,6 +1740,7 @@ impl Scanner {
                             self.tainted.remove(&name);
                             self.defined.remove(&name);
                             self.bodies.remove(&name);
+                            self.parametric_bodies.remove(&name);
                         }
                     }
                     "dnl" => {
@@ -1680,11 +1757,16 @@ impl Scanner {
                     argument,
                 } => match (name, argument) {
                     ("define" | "global", Some(argument)) => {
-                        if let Some((defined, body)) = brace_definition(argument) {
+                        if let Some((defined, body, parametric)) = brace_definition(argument) {
                             if name == "global" {
                                 self.register_side_effects(body, true);
                             }
-                            self.register(&defined, body, conditional || is_conditional);
+                            self.register(
+                                &defined,
+                                body,
+                                conditional || is_conditional,
+                                parametric,
+                            );
                         }
                     }
                     ("undefine", Some(argument)) => {
@@ -1701,6 +1783,7 @@ impl Scanner {
                             self.tainted.remove(name);
                             self.defined.remove(name);
                             self.bodies.remove(name);
+                            self.parametric_bodies.remove(name);
                         }
                     }
                     _ => {
@@ -1746,7 +1829,12 @@ impl Scanner {
                 self.register_side_effects(definition.body, true);
                 hazards.merge(self.executed_global_hazards(definition.body));
             }
-            self.register(&definition.name, definition.body, conditional);
+            self.register(
+                &definition.name,
+                definition.body,
+                conditional,
+                definition.parametric,
+            );
             return hazards;
         }
         if let Some(name) = macro_undefinition(body) {
@@ -1754,6 +1842,7 @@ impl Scanner {
                 self.tainted.remove(&name);
                 self.defined.remove(&name);
                 self.bodies.remove(&name);
+                self.parametric_bodies.remove(&name);
             }
             return hazards;
         }
@@ -1869,7 +1958,7 @@ impl Scanner {
                     } else {
                         match (name, argument) {
                             ("global", Some(argument)) => {
-                                if let Some((_, body)) = brace_definition(argument) {
+                                if let Some((_, body, _)) = brace_definition(argument) {
                                     hazards.merge(self.executed_global_hazards(body));
                                 }
                             }
@@ -2113,6 +2202,7 @@ impl Scanner {
                         position,
                         at_header,
                     );
+                    self.add_newline_ending_hazards(&mut hazards, name, rest);
                     // An empty brace form glued to a section
                     // name (`%{?foo}%changelog`) likewise.
                     if at_header
@@ -2171,6 +2261,17 @@ impl Scanner {
         visited: &mut Vec<String>,
         depth: usize,
     ) -> bool {
+        self.construct_is_empty_param(kind, raw, visited, depth, false)
+    }
+
+    fn construct_is_empty_param(
+        &self,
+        kind: &ConstructKind,
+        raw: &str,
+        visited: &mut Vec<String>,
+        depth: usize,
+        param_empty: bool,
+    ) -> bool {
         if depth >= 64 || visited.len() >= 64 {
             return true;
         }
@@ -2210,7 +2311,7 @@ impl Scanner {
                     )
                     || if TRANSFORMING_BUILTINS.contains(name) {
                         argument.is_some_and(|argument| {
-                            self.text_is_empty_depth(argument, visited, false, depth + 1)
+                            self.text_is_empty_depth(argument, visited, param_empty, depth + 1)
                         })
                     } else {
                         match argument {
@@ -2224,17 +2325,23 @@ impl Scanner {
                                 // errors on it, and the scan must
                                 // refuse rather than recurse.
                                 if visited.iter().any(|seen| seen == name) {
+                                    self.cycle_hits.set(self.cycle_hits.get() + 1);
                                     return false;
                                 }
                                 let argument_empty =
-                                    self.text_is_empty_depth(argument, visited, true, depth + 1);
+                                    self.text_is_empty_depth(argument, visited, false, depth + 1);
                                 visited.push((*name).to_owned());
+                                let parametric = self.parametric_bodies.get(*name);
                                 let empty = self.bodies.get(*name).is_some_and(|bodies| {
-                                    bodies.iter().any(|body| {
+                                    bodies.iter().enumerate().any(|(index, body)| {
+                                        let parametric = parametric
+                                            .and_then(|flags| flags.get(index))
+                                            .copied()
+                                            .unwrap_or(true);
                                         self.text_is_empty_depth(
                                             body,
                                             visited,
-                                            argument_empty,
+                                            argument_empty && parametric,
                                             depth + 1,
                                         )
                                     })
@@ -2271,6 +2378,17 @@ impl Scanner {
         visited: &mut Vec<String>,
         depth: usize,
     ) -> bool {
+        self.construct_must_be_empty_param(kind, raw, visited, depth, false)
+    }
+
+    fn construct_must_be_empty_param(
+        &self,
+        kind: &ConstructKind,
+        raw: &str,
+        visited: &mut Vec<String>,
+        depth: usize,
+        param_empty: bool,
+    ) -> bool {
         if depth >= 64 {
             return false;
         }
@@ -2297,21 +2415,32 @@ impl Scanner {
                 }
                 if TRANSFORMING_BUILTINS.contains(name) {
                     return argument.is_some_and(|argument| {
-                        self.text_must_be_empty(argument, visited, false, depth + 1)
+                        self.text_must_be_empty(argument, visited, param_empty, depth + 1)
                     });
                 }
                 match argument {
                     None => self.body_must_be_empty(name, visited, depth),
                     Some(argument) => {
                         if visited.iter().any(|seen| seen == name) {
+                            self.cycle_hits.set(self.cycle_hits.get() + 1);
                             return false;
                         }
                         let argument_empty =
                             self.text_must_be_empty(argument, visited, false, depth + 1);
                         visited.push((*name).to_owned());
+                        let parametric = self.parametric_bodies.get(*name);
                         let empty = self.bodies.get(*name).is_some_and(|bodies| {
-                            bodies.iter().all(|body| {
-                                self.text_must_be_empty(body, visited, argument_empty, depth + 1)
+                            bodies.iter().enumerate().all(|(index, body)| {
+                                let parametric = parametric
+                                    .and_then(|flags| flags.get(index))
+                                    .copied()
+                                    .unwrap_or(false);
+                                self.text_must_be_empty(
+                                    body,
+                                    visited,
+                                    argument_empty && parametric,
+                                    depth + 1,
+                                )
                             })
                         });
                         visited.pop();
@@ -2388,11 +2517,12 @@ impl Scanner {
                     };
                     continue;
                 }
-                if !self.construct_must_be_empty_depth(
+                if !self.construct_must_be_empty_param(
                     &construct.kind,
                     &text[index..construct.end],
                     visited,
                     depth + 1,
+                    param_empty,
                 ) {
                     return false;
                 }
@@ -2487,11 +2617,12 @@ impl Scanner {
                     };
                     continue;
                 }
-                if !self.construct_is_empty_depth(
+                if !self.construct_is_empty_param(
                     &construct.kind,
                     &text[index..construct.end],
                     visited,
                     depth,
+                    param_empty,
                 ) {
                     return false;
                 }
@@ -2634,6 +2765,14 @@ impl Scanner {
         depth: usize,
         visited: &mut Vec<String>,
     ) -> (String, bool) {
+        if depth >= 64 {
+            let mut fragments = String::new();
+            for target in SECTION_HEADERS.iter().chain(DIRECTIVES.iter()) {
+                fragments.push_str(target);
+                fragments.push(' ');
+            }
+            return (fragments, true);
+        }
         match kind {
             ConstructKind::Plain { name } => {
                 if let Some(fragments) = self.body_fragments(name, depth, visited) {
@@ -2785,7 +2924,7 @@ impl Scanner {
             if byte == b'%' {
                 let construct = parse_construct(text, index);
                 let (construct_fragments, construct_percent) =
-                    self.construct_fragments(&construct.kind, depth, visited);
+                    self.construct_fragments(&construct.kind, depth + 1, visited);
                 fragments.push_str(&construct_fragments);
                 percent |= construct_percent;
                 index = construct.end.max(index + 1);
@@ -2905,6 +3044,7 @@ impl Scanner {
             return;
         }
         self.add_taint_hazards(hazards, name);
+        self.add_newline_ending_hazards(hazards, name, rest);
         // The argument of a header-position invocation can
         // be placed at a header by the macro body. A defined
         // macro's argument is judged in full; an unknown
@@ -2977,7 +3117,7 @@ impl Scanner {
                 // A %global body expands at definition time,
                 // so its executed hazards count wherever the
                 // definition sits.
-                if let Some((_, body)) = brace_definition(argument) {
+                if let Some((_, body, _)) = brace_definition(argument) {
                     if position == Position::Body {
                         hazards.merge(self.analyse(body, Position::Body));
                     } else if name == "global" {
@@ -3066,6 +3206,34 @@ impl Scanner {
         }
     }
 
+    /// A body ending in a newline puts a directive or
+    /// section following the invocation at a line start.
+    fn add_newline_ending_hazards(&self, hazards: &mut Hazards, name: &str, rest: &str) {
+        if !self
+            .tainted
+            .get(name)
+            .is_some_and(|taint| taint.newline_ending)
+        {
+            return;
+        }
+        let rest = trim_ascii_start(rest);
+        if let Some((directive, _)) = directive_name(rest) {
+            if let Some(target) = name_target(directive) {
+                self.add_name_hazard(
+                    hazards,
+                    target,
+                    HazardKind::LiteralSection,
+                    format!("%{directive}"),
+                );
+            } else if SECTION_HEADERS
+                .iter()
+                .any(|header| header.eq_ignore_ascii_case(directive))
+            {
+                hazards.add_both(HazardKind::LiteralSection, format!("%{directive}"));
+            }
+        }
+    }
+
     /// Hazards from side effects invoking `name` performs
     /// and from section content after a newline in its
     /// body, counted at every invocation position.
@@ -3116,7 +3284,7 @@ impl Scanner {
 
 /// A brace definition argument (`name body`, parametric
 /// forms included): the defined name and its body.
-fn brace_definition(argument: &str) -> Option<(String, &str)> {
+fn brace_definition(argument: &str) -> Option<(String, &str, bool)> {
     let argument = trim_separator_start(argument);
     let end = argument
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -3125,13 +3293,13 @@ fn brace_definition(argument: &str) -> Option<(String, &str)> {
     if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
         return None;
     }
-    let body = if let Some(params) = tail.strip_prefix('(') {
+    let (body, parametric) = if let Some(params) = tail.strip_prefix('(') {
         let close = params.find(')')?;
-        trim_separator_start(&params[close + 1..])
+        (trim_separator_start(&params[close + 1..]), true)
     } else {
-        trim_separator_start(tail)
+        (trim_separator_start(tail), false)
     };
-    Some((name.to_owned(), body))
+    Some((name.to_owned(), body, parametric))
 }
 
 /// Whether every character of `needle` appears in
@@ -3765,6 +3933,52 @@ mod tests {
         }
         form.push('x');
         for _ in 0..40 {
+            form.push('}');
+        }
+        form.push('\n');
+        let _ = hazards(&spec(&form));
+    }
+
+    #[test]
+    fn dnl_literal_line_nested_undefine_param_and_newline_siblings_refuse() {
+        for form in [
+            "%define setter %{define:oldlog %changelog}\n%description\nfoo %dnl x \\\n%description %{echo:%setter}\n%oldlog\n- old\n",
+            "%description\nfoo %dnl x \\\n%{echo:%define oldlog %changelog}\n%oldlog\n- old\n",
+            "%{echo:%{undefine:foo}} %dnl x \\\n%include file\n",
+            "%define setter %{undefine:foo}\n%{?bar:%setter} %dnl x \\\n%include file\n",
+            "%define e x \\\n%{nil}\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e x \\\n%{nil}\n%{e} %include file\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+        let form = "%define x(y) %{a}\n%define a %{x:}\n%if 0\n%define x(y) %{nil}\n%endif\nURL: %{x:}\n%{a} %if 0\n%package sub\nSummary: sub\n%endif\n";
+        let (_, package, _) = hazards(&spec(form));
+        assert!(package, "parametric cache poisoning");
+        let form =
+            "%define e(x) %{lower:%1}\n%{nil} %{e:} %if 0\n%package sub\nSummary: sub\n%endif\n";
+        let (_, package, _) = hazards(&spec(form));
+        assert!(package, "transforming param empty");
+        let text = spec(
+            "%define e %1\n%files\n/usr/bin/demo\n%{e:}%dnl x \\\n%changelog\n/usr/bin/other\n",
+        );
+        assert!(
+            scan_spec(&text)
+                .lines
+                .iter()
+                .all(|line| line.section != Some("changelog")),
+            "plain body colon arg param literal"
+        );
+        let (changelog, package, include) = hazards(&spec(
+            "%description\nfoo %dnl x \\\nfoo %{lower:HELLO}\n%changelog\n- old\n",
+        ));
+        assert_eq!((changelog, package, include), (false, false, false));
+        let mut form = String::from("Summary: ");
+        for _ in 0..2000 {
+            form.push_str("%{lower:");
+        }
+        form.push('x');
+        for _ in 0..2000 {
             form.push('}');
         }
         form.push('\n');

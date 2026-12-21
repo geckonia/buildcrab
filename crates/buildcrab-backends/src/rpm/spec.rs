@@ -187,7 +187,12 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         .lines()
         .filter(|line| {
             let lower = line.to_ascii_lowercase();
-            lower.contains("requires:") || lower.contains("conflicts:")
+            lower.contains("requires")
+                || lower.contains("conflicts:")
+                || lower.contains("recommends:")
+                || lower.contains("suggests:")
+                || lower.contains("supplements:")
+                || lower.contains("enhances:")
         })
         .map(|line| {
             line.bytes()

@@ -1517,12 +1517,43 @@ impl Scanner {
                     }
             });
         visited.pop();
-        if self.cycle_hits.get() == cycle_hits {
+        if self.cycle_hits.get() == cycle_hits && !self.references_undefined(name) {
             self.defines_cache
                 .borrow_mut()
                 .insert(name.to_owned(), (self.bodies_hash(name), result));
         }
         result
+    }
+
+    /// Whether a tracked body references a macro that is
+    /// not defined yet: its judgement can change when that
+    /// name is first defined, so it must not be memoised.
+    fn references_undefined(&self, name: &str) -> bool {
+        let Some(bodies) = self.bodies.get(name) else {
+            return true;
+        };
+        bodies.iter().any(|body| {
+            let mut index = 0;
+            while index < body.len() {
+                if body.as_bytes()[index] == b'%' {
+                    let construct = parse_construct(body, index);
+                    if let ConstructKind::Plain { name } | ConstructKind::Brace { name, .. } =
+                        construct.kind
+                        && !self.bodies.contains_key(name)
+                        && !NON_TEXT_BUILTINS.contains(&name)
+                        && !TRANSFORMING_BUILTINS.contains(&name)
+                        && !DIRECTIVES.iter().any(|d| d.eq_ignore_ascii_case(name))
+                        && !SECTION_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
+                    {
+                        return true;
+                    }
+                    index = construct.end.max(index + 1);
+                } else {
+                    index += 1;
+                }
+            }
+            false
+        })
     }
 
     fn bodies_hash(&self, name: &str) -> u64 {
@@ -1875,8 +1906,31 @@ impl Scanner {
                                 .insert(format!("{name}:{conditional}:{}", self.bodies_hash(name)))
                             && let Some(bodies) = self.bodies.get(name).cloned()
                         {
+                            let argument = trim_ascii_start(&text[construct.end..]);
+                            let argument =
+                                argument.split('\n').next().unwrap_or_default().trim_end();
                             for body in &bodies {
-                                self.register_side_effects(body, conditional);
+                                let substituted = body
+                                    .replace("%{1}", argument)
+                                    .replace("%{*}", argument)
+                                    .replace("%**", argument)
+                                    .replace("%**", argument)
+                                    .replace("%1", argument)
+                                    .replace("%*", argument)
+                                    .replace("%%", "%");
+                                let parametric = self
+                                    .parametric_bodies
+                                    .get(name)
+                                    .is_some_and(|flags| flags.iter().any(|flag| *flag));
+                                if parametric && !argument.is_empty() {
+                                    self.local_define_depth
+                                        .set(self.local_define_depth.get() + 1);
+                                }
+                                self.register_side_effects(&substituted, conditional);
+                                if parametric && !argument.is_empty() {
+                                    self.local_define_depth
+                                        .set(self.local_define_depth.get() - 1);
+                                }
                             }
                         }
                     }
@@ -1948,6 +2002,7 @@ impl Scanner {
                                         Some(argument) => body
                                             .replace("%{1}", argument)
                                             .replace("%{*}", argument)
+                                            .replace("%**", argument)
                                             .replace("%1", argument)
                                             .replace("%*", argument),
                                         None => body.clone(),
@@ -2044,7 +2099,28 @@ impl Scanner {
         hazards.merge(self.comment_hazards(trimmed));
         // A newline-ending expansion escapes the comment:
         // what follows it sits at a line start.
-        hazards.merge(self.analyse(trimmed, Position::Midline));
+        if {
+            let mut index = 0;
+            let mut found = false;
+            while index < trimmed.len() {
+                if trimmed.as_bytes()[index] == b'%' {
+                    let construct = parse_construct(trimmed, index);
+                    if let ConstructKind::Plain { name } | ConstructKind::Brace { name, .. } =
+                        construct.kind
+                        && self.body_can_end_newline(name, &mut Vec::new())
+                    {
+                        found = true;
+                        break;
+                    }
+                    index = construct.end.max(index + 1);
+                } else {
+                    index += 1;
+                }
+            }
+            found
+        } {
+            hazards.merge(self.analyse(trimmed, Position::Midline));
+        }
         // Generation in a comment whose text defines a macro
         // or loads one persists; a brace definition inside it
         // is already registered above and needs no hazard.
@@ -2331,6 +2407,13 @@ impl Scanner {
                         self.add_taint_hazards(&mut hazards, name);
                     }
                     _ => {}
+                }
+                if let ConstructKind::Brace {
+                    argument: Some(argument),
+                    ..
+                } = &construct.kind
+                {
+                    hazards.merge(self.analyse(argument, Position::Header { represented: false }));
                 }
             }
             if newline_prefix
@@ -2766,7 +2849,7 @@ impl Scanner {
         });
         self.star_only.set(previous);
         visited.pop();
-        if self.cycle_hits.get() == cycle_hits {
+        if self.cycle_hits.get() == cycle_hits && !self.references_undefined(name) {
             self.must_cache
                 .borrow_mut()
                 .insert((name.to_owned(), true), empty);
@@ -2875,7 +2958,7 @@ impl Scanner {
         });
         self.star_allowed.set(previous);
         visited.pop();
-        if self.cycle_hits.get() == cycle_hits {
+        if self.cycle_hits.get() == cycle_hits && !self.references_undefined(name) {
             self.empty_cache.borrow_mut().insert(name.to_owned(), empty);
         }
         empty
@@ -3223,7 +3306,7 @@ impl Scanner {
             }
             percent = true;
         }
-        if self.cycle_hits.get() == cycle_hits {
+        if self.cycle_hits.get() == cycle_hits && !self.references_undefined(name) {
             self.fragment_cache
                 .borrow_mut()
                 .insert(name.to_owned(), (fragments.clone(), percent));
@@ -3553,7 +3636,7 @@ impl Scanner {
             .iter()
             .any(|body| self.text_can_end_newline(body, visited));
         visited.pop();
-        if self.cycle_hits.get() == cycle_hits {
+        if self.cycle_hits.get() == cycle_hits && !self.references_undefined(name) {
             self.newline_cache
                 .borrow_mut()
                 .insert(name.to_owned(), result);
@@ -4509,6 +4592,20 @@ mod tests {
             "%define setter(x) %{define:e %{nil}}\n%{setter:foo}\n%{e} %if 1\n%description\ndemo\n%endif\n",
         ));
         assert_eq!((changelog, package, include), (false, false, false));
+    }
+
+    #[test]
+    fn first_definition_plain_setter_and_newline_following_siblings() {
+        for form in [
+            "%define g %{e}\n%{g} %include file\n%define e %{nil}\n%{g} %include file\n",
+            "%define setter(x) %{global:e %*}\n%setter %{nil}\n%{e} %include file\n",
+            "%define setter %{global:e %%{nil}}\n%setter\n%{e} %include file\n",
+            "%define e x \\\n%{nil}\nfoo %{e} %{?foo:%include file}\n",
+            "%define use(x) %1\n%define e x \\\n%{nil}\nfoo %{e} %{use:%include file}\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
     }
 
     #[test]

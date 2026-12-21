@@ -548,15 +548,14 @@ fn dnl_continuation_hazards(
         if dnl_line.as_bytes()[index] == b'%' {
             let construct = parse_construct(dnl_line, index);
             match &construct.kind {
-                ConstructKind::Plain { name } | ConstructKind::Brace { name, .. } => {
-                    if *name == "undefine"
+                ConstructKind::Plain { name } | ConstructKind::Brace { name, .. }
+                    if (*name == "undefine"
                         || scanner
                             .tainted
                             .get(*name)
-                            .is_some_and(|taint| taint.defines)
-                    {
-                        undefines = true;
-                    }
+                            .is_some_and(|taint| taint.defines)) =>
+                {
+                    undefines = true;
                 }
                 _ => {}
             }

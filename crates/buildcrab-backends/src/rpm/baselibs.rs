@@ -603,10 +603,12 @@ fn parse_conf(text: &str) -> BaselibsConf {
         }
         // A dotted package name is outside the charset stock
         // collects rpm names in (the dot form is the deb
-        // variant), so naming it generates nothing; its
-        // section is inert. A bare dotted line is not this
-        // form and stays unrecognised below.
-        if tokens.len() == 2 && tokens[0] == "package" && is_dotted_package_name(tokens[1]) {
+        // variant), so naming it generates nothing in either
+        // the `package <name>` or the bare form stock rewrites
+        // to it; its section is inert.
+        if (tokens.len() == 2 && tokens[0] == "package" && is_dotted_package_name(tokens[1]))
+            || (tokens.len() == 1 && is_dotted_package_name(tokens[0]))
+        {
             section = BlockedSection::Inert;
             continue;
         }
@@ -637,26 +639,21 @@ fn parse_conf(text: &str) -> BaselibsConf {
 }
 
 /// The package-name charset `mkbaselibs` collects rpm names
-/// in (`get_pkgnames`): no dot — the dotted charset is the
+/// in (`get_pkgnames`): `[-+_a-zA-Z0-9]+`, no dot and no
+/// first-character restriction — the dotted charset is the
 /// deb variant (`get_debpkgnames`).
 fn is_package_name(value: &str) -> bool {
-    value
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric())
+    !value.is_empty()
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '_'))
 }
 
-/// A dotted name in the deb charset: a real package name
+/// A dotted name in the deb charset
+/// (`[-+_a-zA-Z0-9.]+` carrying a dot): a real package name
 /// stock's rpm collection never picks up.
 fn is_dotted_package_name(value: &str) -> bool {
     value.contains('.')
-        && value
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '_' | '.'))
@@ -1000,12 +997,53 @@ mod tests {
         // (the dot charset is the deb variant), so naming a
         // dotted built package generates nothing.
         let spec = "Name: demo.foo\nVersion: 1\nRelease: 1\n";
-        for conf in ["package demo.foo\n", "arch i586 package demo.foo\n"] {
+        for conf in [
+            "package demo.foo\n",
+            "arch i586 package demo.foo\n",
+            // The bare and prefixed-bare dotted forms collect
+            // nothing in stock either.
+            "demo.foo\n",
+            "arch i586 demo.foo\n",
+            "targettype 32bit demo.foo\n",
+            ".demo\n",
+            "package .demo\n",
+        ] {
             let (dir, summary) = fixture(spec, Some(conf));
             validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586")
                 .unwrap_or_else(|error| panic!("{conf:?}: {error}"));
             validate_baselibs_internal_recipe(dir.path(), Path::new("demo.spec"), "i586")
                 .unwrap_or_else(|error| panic!("{conf:?}: {error}"));
+        }
+    }
+
+    #[test]
+    fn stock_name_charset_is_collected_exactly() {
+        // Stock get_pkgnames collects [-+_a-zA-Z0-9]+ with no
+        // first-character restriction: naming an unbuilt
+        // package in that charset is a no-op, naming a built
+        // one generates and refuses.
+        for conf in [
+            "_other\n",
+            "package _other\n",
+            "+other\n",
+            "package +other\n",
+            "-other\n",
+            "package -other\n",
+        ] {
+            let (dir, summary) = fixture(SPEC, Some(conf));
+            validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586")
+                .unwrap_or_else(|error| panic!("{conf:?}: {error}"));
+            validate_baselibs_internal_recipe(dir.path(), Path::new("demo.spec"), "i586")
+                .unwrap_or_else(|error| panic!("{conf:?}: {error}"));
+        }
+        let spec = "Name: _demo\nVersion: 1\nRelease: 1\n";
+        for conf in ["_demo\n", "package _demo\n", "arch i586 _demo\n"] {
+            let (dir, summary) = fixture(spec, Some(conf));
+            assert!(
+                validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586")
+                    .is_err(),
+                "{conf:?}"
+            );
         }
     }
 

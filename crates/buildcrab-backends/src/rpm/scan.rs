@@ -557,6 +557,29 @@ fn dnl_continuation_hazards(
     if has_plain_definition(next_line) || has_brace_definition_or_load(next_line) {
         hazards.add_both(HazardKind::Generation, "%define".to_owned());
     }
+    if !indented_dnl && !empty_prefix_dnl(dnl_line, scanner, false) {
+        // A consuming `%dnl` guards the next line's section
+        // text; only its side effects execute.
+        let effects = scanner.body_effects(next_line);
+        if effects.changelog {
+            hazards.add(
+                Target::Changelog,
+                HazardKind::Generation,
+                "%define".to_owned(),
+            );
+        }
+        if effects.package {
+            hazards.add(
+                Target::Package,
+                HazardKind::Generation,
+                "%define".to_owned(),
+            );
+        }
+        if effects.include {
+            hazards.add_include("%load".to_owned());
+        }
+        return hazards;
+    }
     // A tainted invocation or plain load anywhere on the
     // next line.
     let mut index = 0;
@@ -1757,7 +1780,17 @@ impl Scanner {
                         index = skip_inert_lines(text, index);
                         continue;
                     }
-                    _ => {}
+                    _ => {
+                        // Invoking a defining macro executes
+                        // the definitions in its body.
+                        if self.tainted.get(name).is_some_and(|taint| taint.defines)
+                            && let Some(bodies) = self.bodies.get(name).cloned()
+                        {
+                            for body in &bodies {
+                                self.register_side_effects(body, conditional);
+                            }
+                        }
+                    }
                 },
                 ConstructKind::Brace {
                     name,
@@ -1799,11 +1832,27 @@ impl Scanner {
                         }
                     }
                     _ => {
-                        if let Some(argument) = argument
-                            && !matches!(name, "nil" | "dnl" | "verbose")
-                            && !case_variant_builtin(name)
+                        if !matches!(name, "nil" | "dnl" | "verbose") && !case_variant_builtin(name)
                         {
-                            self.register_side_effects(argument, true);
+                            if self.tainted.get(name).is_some_and(|taint| taint.defines)
+                                && let Some(bodies) = self.bodies.get(name).cloned()
+                            {
+                                for body in &bodies {
+                                    let substituted = match argument {
+                                        Some(argument) => {
+                                            body.replace("%{1}", argument).replace("%1", argument)
+                                        }
+                                        None => body.clone(),
+                                    };
+                                    self.register_side_effects(
+                                        &substituted,
+                                        conditional || is_conditional,
+                                    );
+                                }
+                            }
+                            if let Some(argument) = argument {
+                                self.register_side_effects(argument, true);
+                            }
                         }
                     }
                 },
@@ -2162,7 +2211,16 @@ impl Scanner {
                     hazards.add_both(HazardKind::LiteralSection, format!("%{name}"));
                 }
             }
-            if construct_name.is_some_and(|name| self.body_can_end_newline(name, &mut Vec::new())) {
+            let construct_newline = construct_name
+                .is_some_and(|name| self.body_can_end_newline(name, &mut Vec::new()))
+                || match &construct.kind {
+                    ConstructKind::Brace {
+                        argument: Some(argument),
+                        ..
+                    } => self.text_can_end_newline(argument, &mut Vec::new()),
+                    _ => false,
+                };
+            if construct_newline {
                 newline_prefix = true;
             } else if !empty_output {
                 newline_prefix = false;
@@ -2170,6 +2228,19 @@ impl Scanner {
             let rest = &text[construct.end..];
             match construct.kind {
                 ConstructKind::Escaped => {
+                    if newline_prefix {
+                        let word_end = rest
+                            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .unwrap_or(rest.len());
+                        if let Some(target) = name_target(&rest[..word_end]) {
+                            self.add_name_hazard(
+                                &mut hazards,
+                                target,
+                                HazardKind::LiteralSection,
+                                format!("%{}", &rest[..word_end]),
+                            );
+                        }
+                    }
                     // `%%section` expands to the section when
                     // rpm rescans it: at header position, in
                     // a body, or in an argument it is that
@@ -2515,14 +2586,9 @@ impl Scanner {
         }
         let cycle_hits = self.cycle_hits.get();
         visited.push(name.to_owned());
-        let parametric = self.parametric_bodies.get(name);
-        let empty = bodies.iter().enumerate().all(|(index, body)| {
-            let parametric = parametric
-                .and_then(|flags| flags.get(index))
-                .copied()
-                .unwrap_or(false);
-            self.text_must_be_empty(body, visited, parametric, depth + 1)
-        });
+        let empty = bodies
+            .iter()
+            .all(|body| self.text_must_be_empty(body, visited, false, depth + 1));
         visited.pop();
         if self.cycle_hits.get() == cycle_hits {
             self.must_cache
@@ -2550,6 +2616,11 @@ impl Scanner {
                 if matches!(next, Some(b'1'..=b'9') | Some(b'*'))
                     || text[index..].starts_with("%{1}")
                 {
+                    if !matches!(next, Some(b'1') | Some(b'*'))
+                        && !text[index..].starts_with("%{1}")
+                    {
+                        return false;
+                    }
                     if !param_empty {
                         return false;
                     }
@@ -2613,14 +2684,9 @@ impl Scanner {
         }
         let cycle_hits = self.cycle_hits.get();
         visited.push(name.to_owned());
-        let parametric = self.parametric_bodies.get(name);
-        let empty = bodies.iter().enumerate().any(|(index, body)| {
-            let parametric = parametric
-                .and_then(|flags| flags.get(index))
-                .copied()
-                .unwrap_or(true);
-            self.text_is_empty_depth(body, visited, parametric, depth + 1)
-        });
+        let empty = bodies
+            .iter()
+            .any(|body| self.text_is_empty_depth(body, visited, false, depth + 1));
         visited.pop();
         if self.cycle_hits.get() == cycle_hits {
             self.empty_cache.borrow_mut().insert(name.to_owned(), empty);
@@ -2651,6 +2717,11 @@ impl Scanner {
                 if matches!(next, Some(b'1'..=b'9') | Some(b'*'))
                     || text[index..].starts_with("%{1}")
                 {
+                    if !matches!(next, Some(b'1') | Some(b'*'))
+                        && !text[index..].starts_with("%{1}")
+                    {
+                        return false;
+                    }
                     if !param_empty {
                         return false;
                     }
@@ -4148,6 +4219,32 @@ mod tests {
         // Undefine clears caches.
         let (changelog, package, include) = hazards(&spec(
             "%define e %{nil}\nURL: %{e}\n%{undefine:e}\n%{e} %if 1\n%description\ndemo\n%endif\n",
+        ));
+        assert_eq!((changelog, package, include), (false, false, false));
+    }
+
+    #[test]
+    fn defining_macro_newline_wrapper_and_dnl_clean_siblings() {
+        for form in [
+            "%define setter %{define:e %{nil}}\n%setter\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define setter %{define:e %{nil}}\nSummary: %{echo:%setter}\n%{e} %include file\n",
+            "%define setter %{define:e %{nil}}\n# %setter\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e x \\\n%{nil}\nfoo %{expand:%{e}} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e x \\\n%{nil}\nfoo %{lower:%{e}} %include file\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+        // Clean section text under consuming %dnl passes.
+        for form in [
+            "%description\nfoo %dnl x \\\n%package sub\nSummary: sub\n%changelog\n- old\n",
+            "%define oldlog %changelog\n%description\nfoo %dnl x \\\n%oldlog\n%changelog\n- old\n",
+        ] {
+            assert_eq!(hazards(&spec(form)), (false, false, false), "{form:?}");
+        }
+        // Param arity over-refusal controls.
+        let (changelog, package, include) = hazards(&spec(
+            "%define e(x) %2\n%{e:} %if 1\n%description\ndemo\n%endif\n",
         ));
         assert_eq!((changelog, package, include), (false, false, false));
     }

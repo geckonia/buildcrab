@@ -58,9 +58,10 @@ fn physical_path_at_depth(path: &Path, depth: usize) -> io::Result<PathBuf> {
 /// its physical target (even when dangling), an existing path is
 /// canonicalized, and a nonexistent component is carried as-is.
 fn resolve_existing_component(current: PathBuf, depth: usize) -> io::Result<PathBuf> {
+    // A nonexistent or inaccessible component is carried as-is;
+    // only an existing symlink is replaced by its target.
     let metadata = match fs::symlink_metadata(&current) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(current),
         Err(_) => return Ok(current),
     };
     if metadata.file_type().is_symlink() {
@@ -177,5 +178,61 @@ mod tests {
             resolved,
             dir.path().canonicalize().unwrap().join("gone/other")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_depth_boundary_and_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        // Canonicalize once: a symlinked temp prefix (macOS
+        // /var) would otherwise spend one depth hop itself.
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        // A chain of exactly MAX_SYMLINK_DEPTH links resolves;
+        // one more link crosses the limit. This pins the
+        // boundary itself, not just that some limit exists.
+        let mut next = target.clone();
+        for index in (0..MAX_SYMLINK_DEPTH).rev() {
+            let link = root.join(format!("link{index}"));
+            std::os::unix::fs::symlink(&next, &link).unwrap();
+            next = link;
+        }
+        assert_eq!(
+            physical_path(&next).unwrap(),
+            target.canonicalize().unwrap()
+        );
+        let extra = root.join("extra");
+        std::os::unix::fs::symlink(&next, &extra).unwrap();
+        assert_eq!(
+            physical_path(&extra).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // A loop hits the same limit instead of recursing
+        // forever: depth must advance on every hop.
+        let a = root.join("a");
+        let b = root.join("b");
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        assert_eq!(
+            physical_path(&a).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn overlaps_and_is_within_are_strictness_exact() {
+        let root = Path::new("/root");
+        let child = Path::new("/root/child");
+        let sibling = Path::new("/rootish");
+        assert!(overlaps(root, root));
+        assert!(overlaps(root, child));
+        assert!(overlaps(child, root));
+        assert!(!overlaps(root, sibling));
+        assert!(!overlaps(sibling, root));
+        assert!(is_within(child, root));
+        assert!(!is_within(root, root));
+        assert!(!is_within(root, child));
+        assert!(!is_within(sibling, root));
     }
 }

@@ -383,4 +383,123 @@ Macros:
         assert_eq!(config.macros().get("dist"), Some(".example"));
         assert_eq!(hints.prefer, ["perl-DBI"]);
     }
+
+    const FULL: &str = "\
+Substitute: gcc gcc13 gcc14
+Prefer: perl-DBI
+Conflict: a b
+Support: rpm-build
+Ignore: demo-ignore
+VMinstall: filesystem
+Preinstall: glibc
+Runscripts: coreutils
+ExpandFlags: expand-one
+Keep: keep-one
+Release: 1.<CI_CNT>
+Patterntype: pattern-one
+Requiredforbuild: required-one
+FileProvides: /usr/bin/demo demo
+ExportFilter: export-one
+PublishFlags: publish-one
+Order: first second
+Binarytype: rpm
+Constraint: constraint-one constraint-two
+Type: spec
+BuildFlags: --with docs
+Macros:
+%dist .example
+:Macros
+";
+
+    #[test]
+    fn every_directive_parses_into_its_own_field() {
+        let config = parse_buildconfig(FULL).unwrap();
+        assert_eq!(config.substitutes.len(), 1);
+        assert_eq!(config.substitutes[0].package, "gcc");
+        assert_eq!(config.substitutes[0].replacements, ["gcc13", "gcc14"]);
+        assert_eq!(config.prefer, ["perl-DBI"]);
+        assert_eq!(config.conflicts, [["a", "b"]]);
+        assert_eq!(config.support, ["rpm-build"]);
+        assert_eq!(config.ignore, ["demo-ignore"]);
+        assert_eq!(config.vm_install, ["filesystem"]);
+        assert_eq!(config.preinstall, ["glibc"]);
+        assert_eq!(config.runscripts, ["coreutils"]);
+        assert_eq!(config.expand_flags, ["expand-one"]);
+        assert_eq!(config.keep, ["keep-one"]);
+        assert_eq!(config.release.as_deref(), Some("1.<CI_CNT>"));
+        assert_eq!(config.pattern_type.as_deref(), Some("pattern-one"));
+        assert_eq!(config.required_for_build, ["required-one"]);
+        assert_eq!(
+            config.file_provides,
+            [("/usr/bin/demo".to_owned(), "demo".to_owned())]
+        );
+        assert_eq!(config.export_filter, ["export-one"]);
+        assert_eq!(config.publish_flags, ["publish-one"]);
+        assert_eq!(config.order, [["first", "second"]]);
+        assert_eq!(config.binary_type.as_deref(), Some("rpm"));
+        assert_eq!(config.constraints, [["constraint-one", "constraint-two"]]);
+        assert_eq!(config.recipe_type.as_deref(), Some("spec"));
+        assert_eq!(config.build_flags, ["--with", "docs"]);
+        assert_eq!(config.macros.get("dist"), Some(".example"));
+        // Rendering carries every field back through the parser.
+        assert_eq!(parse_buildconfig(&config.render()).unwrap(), config);
+        // Solver hints carry the same fields, macros aside.
+        let hints = config.solver_hints();
+        assert_eq!(hints.substitutes, config.substitutes);
+        assert_eq!(hints.prefer, config.prefer);
+        assert_eq!(hints.conflicts, config.conflicts);
+        assert_eq!(hints.support, config.support);
+        assert_eq!(hints.ignore, config.ignore);
+        assert_eq!(hints.vm_install, config.vm_install);
+        assert_eq!(hints.preinstall, config.preinstall);
+        assert_eq!(hints.runscripts, config.runscripts);
+        assert_eq!(hints.expand_flags, config.expand_flags);
+        assert_eq!(hints.keep, config.keep);
+        assert_eq!(hints.release, config.release);
+        assert_eq!(hints.pattern_type, config.pattern_type);
+        assert_eq!(hints.required_for_build, config.required_for_build);
+        assert_eq!(hints.file_provides, config.file_provides);
+        assert_eq!(hints.export_filter, config.export_filter);
+        assert_eq!(hints.publish_flags, config.publish_flags);
+        assert_eq!(hints.order, config.order);
+        assert_eq!(hints.binary_type, config.binary_type);
+        assert_eq!(hints.constraints, config.constraints);
+        assert_eq!(hints.recipe_type, config.recipe_type);
+        assert_eq!(hints.build_flags, config.build_flags);
+        // Directive names are case-insensitive.
+        let lower = parse_buildconfig("prefer: x\nVMINSTALL: y\nfileprovides: /bin/x x\n").unwrap();
+        assert_eq!(lower.prefer, ["x"]);
+        assert_eq!(lower.vm_install, ["y"]);
+        assert_eq!(lower.file_provides, [("/bin/x".to_owned(), "x".to_owned())]);
+    }
+
+    #[test]
+    fn directive_shapes_fail_closed() {
+        for text in [
+            // Substitute needs a replacement, not just a package.
+            "Substitute: gcc\n",
+            // Group directives need at least two values.
+            "Conflict: only\n",
+            "Order: only\n",
+            "Constraint: only\n",
+            // Singleton directives take exactly one value, once.
+            "Release: 1 2\n",
+            "Patterntype: a b\n",
+            "Binarytype: a b\n",
+            "Type: a b\n",
+            "Patterntype: a\nPatterntype: b\n",
+            "Binarytype: a\nBinarytype: b\n",
+            "Type: a\nType: b\n",
+            // FileProvides is an absolute path plus a package.
+            "FileProvides: /usr/bin/demo\n",
+            "FileProvides: /usr/bin/demo demo extra\n",
+            "FileProvides: relative/demo demo\n",
+            // No directive accepts an empty value.
+            "Prefer:\n",
+            "Substitute:\n",
+            "FileProvides:\n",
+        ] {
+            assert!(parse_buildconfig(text).is_err(), "{text:?}");
+        }
+    }
 }

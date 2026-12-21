@@ -218,4 +218,153 @@ mod tests {
         );
         assert_eq!(kind(None, ""), FailureKind::Unknown);
     }
+
+    #[test]
+    fn failure_kind_names_are_stable() {
+        for (kind, name) in [
+            (
+                FailureKind::MissingBuildDependencies,
+                "missing-build-dependencies",
+            ),
+            (FailureKind::SpecError, "spec-error"),
+            (FailureKind::MacroError, "macro-error"),
+            (FailureKind::MissingSource, "missing-source"),
+            (FailureKind::PatchFailed, "patch-failed"),
+            (FailureKind::UnpackagedFiles, "unpackaged-files"),
+            (FailureKind::MissingFiles, "missing-files"),
+            (FailureKind::ArchExcluded, "arch-excluded"),
+            (FailureKind::BuildScriptFailed, "build-script-failed"),
+            (FailureKind::Unknown, "unknown"),
+        ] {
+            assert_eq!(kind.as_str(), name);
+        }
+    }
+
+    #[test]
+    fn every_signature_classifies_on_its_own() {
+        // Each marker alone: a signature that only fires when a
+        // sibling marker is also present is a misclassification.
+        for (output, expected) in [
+            (
+                "error: Failed build dependencies:\n",
+                FailureKind::MissingBuildDependencies,
+            ),
+            ("error: Unknown tag: Frobnicate\n", FailureKind::SpecError),
+            ("error: Failed to read spec file\n", FailureKind::SpecError),
+            ("error: line 12: bad preamble\n", FailureKind::SpecError),
+            ("error: macro expansion failed\n", FailureKind::MacroError),
+            ("error: Macro expansion failed\n", FailureKind::MacroError),
+            (
+                "error: Bad source: demo.tar.gz\n",
+                FailureKind::MissingSource,
+            ),
+            ("error: Bad patch: fix.patch\n", FailureKind::MissingSource),
+            (
+                "error: Installed (but unpackaged) file(s) found:\n",
+                FailureKind::UnpackagedFiles,
+            ),
+            (
+                "error: File not found: /usr/bin/demo\n",
+                FailureKind::MissingFiles,
+            ),
+            (
+                "error: No such file or directory\n",
+                FailureKind::MissingFiles,
+            ),
+            (
+                "error: Architecture is not included: demo\n",
+                FailureKind::ArchExcluded,
+            ),
+            (
+                "error: demo is not included in this architecture\n",
+                FailureKind::ArchExcluded,
+            ),
+            ("error: something else entirely\n", FailureKind::Unknown),
+        ] {
+            assert_eq!(kind(Some(1), output), expected, "{output:?}");
+        }
+        for section in SECTIONS {
+            let output = format!("error: Bad exit status from /var/tmp/rpm-tmp (%{section})\n");
+            match classify_rpmbuild(Some(1), &output) {
+                RpmbuildOutcome::Failed(failure) => {
+                    assert_eq!(failure.kind, FailureKind::BuildScriptFailed, "{section}");
+                    assert_eq!(failure.section.as_deref(), Some(*section));
+                }
+                RpmbuildOutcome::Success => panic!("expected failure for {section}"),
+            }
+        }
+    }
+
+    #[test]
+    fn patch_failure_needs_prep_and_a_patch_marker() {
+        // Either half alone is not a patch failure.
+        assert_eq!(
+            kind(Some(1), "Patch failed! Please fix.\n"),
+            FailureKind::Unknown
+        );
+        assert_eq!(
+            kind(
+                Some(1),
+                "error: Bad exit status from /var/tmp/rpm-tmp (%prep)\n"
+            ),
+            FailureKind::BuildScriptFailed
+        );
+        // A patch marker outside %prep stays a script failure,
+        // and a section outranks signatures elsewhere.
+        assert_eq!(
+            kind(
+                Some(1),
+                "hunk does not apply\nerror: Bad exit status from /var/tmp/rpm-tmp (%build)\n"
+            ),
+            FailureKind::BuildScriptFailed
+        );
+        assert_eq!(
+            kind(
+                Some(1),
+                "error: Failed build dependencies:\nerror: Bad exit status from /var/tmp/rpm-tmp (%install)\n"
+            ),
+            FailureKind::BuildScriptFailed
+        );
+        assert_eq!(
+            kind(
+                Some(1),
+                "hunk does not apply\nerror: Bad exit status from /var/tmp/rpm-tmp (%prep)\n"
+            ),
+            FailureKind::PatchFailed
+        );
+    }
+
+    #[test]
+    fn failure_details_are_the_anchored_error_lines() {
+        let output = "noise\n  ERROR: Bad source: demo.tar.gz  \n\
+                      prefixed error: Bad patch: fix.patch\nerror: second line\n";
+        match classify_rpmbuild(Some(2), output) {
+            RpmbuildOutcome::Failed(failure) => {
+                assert_eq!(failure.kind, FailureKind::MissingSource);
+                assert_eq!(failure.section, None);
+                assert_eq!(failure.exit_code, Some(2));
+                assert_eq!(
+                    failure.details,
+                    ["ERROR: Bad source: demo.tar.gz", "error: second line"]
+                );
+            }
+            RpmbuildOutcome::Success => panic!("expected failure"),
+        }
+        // Only the anchored Bad-exit-status error line names a
+        // section; lookalikes do not.
+        for output in [
+            "error: something failed (%build)\n",
+            "error: Bad exit status from /var/tmp/rpm-tmp (%frobnicate)\n",
+            "Bad exit status from /var/tmp/rpm-tmp (%build)\n",
+        ] {
+            match classify_rpmbuild(None, output) {
+                RpmbuildOutcome::Failed(failure) => {
+                    assert_eq!(failure.kind, FailureKind::Unknown, "{output:?}");
+                    assert_eq!(failure.section, None, "{output:?}");
+                    assert_eq!(failure.exit_code, None);
+                }
+                RpmbuildOutcome::Success => panic!("expected failure for {output:?}"),
+            }
+        }
+    }
 }

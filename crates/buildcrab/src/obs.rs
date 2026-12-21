@@ -2,10 +2,27 @@
 //! edge. Thin adapter: parse argv into one typed request, call the
 //! engine, render the verdict as exit code 0-4, TOPDIR root layout,
 //! timestamped log, and `_statistics`. No solving, fetching,
-//! signing, scheduling, VM, shell, or kill semantics live here:
-//! flags for unsupported isolation or caller-owned work refuse at
-//! init naming the flag; inert VM plumbing is accepted, ignored,
-//! and logged by name.
+//! signing, scheduling, VM, or shell semantics live here: flags
+//! for unsupported isolation or caller-owned work refuse at init
+//! naming the flag; inert VM plumbing is accepted, ignored, and
+//! logged by name. `--changelog` stamps the recipe's SUSE
+//! `.changes` onto the spec through the rpm backend.
+//! `--baselibs-internal` is honoured as the stock no-op it is
+//! where generation would create nothing (no `baselibs.conf`
+//! naming a built package for an architecture with a baselibs
+//! target); a naming config that would produce packages
+//! refuses at init, as generation is not honoured yet, and
+//! `--baselibs` refuses naming the capability. The lifecycle
+//! verbs are marker-safe: `--wipe` removes only a marked root
+//! with no build processes running in it, `--kill` signals
+//! only processes tied to a marked root, and `--sysrq`
+//! refuses — container isolation has no VM kernel to sysrq.
+//! Tied-process verification is Linux `/proc` only, so `--wipe`
+//! and `--kill` refuse on other platforms naming the platform
+//! instead of assuming nothing is running; they likewise
+//! refuse when a process started since the root was marked
+//! cannot be verified either way, whatever identity it runs
+//! as, and when hidepid hides other users' processes.
 //!
 //! Root ownership: a root is engine-owned when it carries a
 //! valid engine marker, is absent, or is empty apart from a
@@ -41,6 +58,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use buildcrab_backends::rpm::buildconfig::parse_buildconfig;
+use buildcrab_backends::rpm::{MacroSet, validate_baselibs_internal_recipe};
 use buildcrab_core::backend::{Registry, validate_backend_init};
 use buildcrab_core::contract::{
     BuildMetadata, BuildRequest, BuildUserRef, DepSet, DependencyRef, DistroConfig, Outcome,
@@ -223,6 +241,8 @@ pub struct ObsArgs {
     oldpackages: Vec<String>,
     staging: StagingMode,
     wipe: bool,
+    kill: bool,
+    sysrq: Option<String>,
     memory_bytes: Option<u64>,
     /// `--vm-disk-size` and `--vm-swap-size` are stored
     /// independently and added after parsing, so flag order
@@ -307,15 +327,13 @@ fn refused_flag(name: &str) -> Option<&'static str> {
         | "vm-server"
         | "vm-region"
         | "vm-openstack-flavor"
-        | "openstack-flavor"
-        | "sysrq" => {
+        | "openstack-flavor" => {
             "VM isolation is not supported; isolation is the container/Pod the caller runs"
         }
         // Interactive and lifecycle verbs with no engine consumer.
         "shell" | "shell-cmd" | "shell-after-fail" => {
             "an interactive shell inside the worker engine is not supported"
         }
-        "kill" => "the caller kills the container/Pod; there is no kill verb",
         // Caller-owned work the engine never does.
         "repo" | "repository" | "rpms" | "obs" | "list-state" | "liststate" => {
             "dependency solving and fetching are caller-owned; pass --rpmlist with placed files"
@@ -696,6 +714,19 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                 no_value(&inline)?;
                 out.wipe = true;
             }
+            "kill" => {
+                no_value(&inline)?;
+                out.kill = true;
+            }
+            "sysrq" => {
+                let value = take_value(&mut index)?;
+                if value.chars().count() != 1 {
+                    return Err(refuse(
+                        "--sysrq argument must be a single character".to_owned(),
+                    ));
+                }
+                out.sysrq = Some(value);
+            }
             "verbose" => {
                 let value = take_value(&mut index)?;
                 match value.as_str() {
@@ -794,6 +825,89 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
         ));
     }
     out.disk_bytes()?;
+    // Lifecycle verbs act on the root alone: a second verb, a
+    // recipe, or any build flag beside one refuses naming the
+    // combination instead of silently dropping it. Inert VM
+    // plumbing (`--vm-type=docker`, `--vm-disk`, ...) stays
+    // accepted, as bs_worker passes it with lifecycle calls.
+    let lifecycle: Vec<&str> = [
+        ("--wipe", out.wipe),
+        ("--kill", out.kill),
+        ("--sysrq", out.sysrq.is_some()),
+    ]
+    .iter()
+    .filter(|(_, set)| *set)
+    .map(|(flag, _)| *flag)
+    .collect();
+    if lifecycle.len() > 1 {
+        return Err(refuse(format!(
+            "{} disagree; refusing instead of dropping one",
+            lifecycle.join(" and ")
+        )));
+    }
+    if let [verb] = lifecycle.as_slice() {
+        let build_flags: Vec<&str> = [
+            ("a recipe", !out.recipes.is_empty()),
+            ("--clean", out.clean),
+            ("--no-init", out.no_init > 0),
+            ("--changelog", out.changelog),
+            ("--rpmlist", out.rpmlist.is_some()),
+            ("--dist", out.dist.is_some()),
+            ("--configdir", out.configdir.is_some()),
+            ("--arch", out.arch.is_some()),
+            ("--hostarch", out.hostarch.is_some()),
+            ("--logfile", out.logfile.is_some()),
+            ("--no-timestamps", out.no_timestamps),
+            ("--statistics", out.statistics),
+            ("--norootforbuild", out.norootforbuild),
+            ("--uid", out.uid.is_some()),
+            ("--release", out.release.is_some()),
+            ("--buildflavor", out.flavor.is_some()),
+            ("--obs-package", out.obs_package.is_some()),
+            ("--disturl", out.disturl.is_some()),
+            ("--incarnation", out.incarnation.is_some()),
+            ("--buildtime", out.buildtime.is_some()),
+            ("--vcs", out.vcs.is_some()),
+            ("--reason", out.reason.is_some()),
+            ("--jobs", out.jobs.is_some()),
+            ("--threads", out.threads.is_some()),
+            ("--define", !out.defines.is_empty()),
+            ("--with", !out.with_features.is_empty()),
+            ("--without", !out.without_features.is_empty()),
+            ("--extra-packs", !out.extra_packs.is_empty()),
+            ("--target", out.target.is_some()),
+            ("--stage", out.stage.is_some()),
+            ("--buildtool-opt", !out.buildtool_opts.is_empty()),
+            ("--debuginfo", out.debuginfo),
+            (
+                if out.baselibs == Some("baselibs-internal") {
+                    "--baselibs-internal"
+                } else {
+                    "--baselibs"
+                },
+                out.baselibs.is_some(),
+            ),
+            ("--checks/--no-checks", out.checks.is_some()),
+            ("--sccache", out.sccache || out.sccache_create_archive),
+            ("--oldpackages", !out.oldpackages.is_empty()),
+            (
+                "--copy-sources-asis/--linksources",
+                out.staging != StagingMode::Copy,
+            ),
+            ("--vm-memory", out.memory_bytes.is_some()),
+            ("--vm-disk-size/--vm-swap-size", out.disk_bytes()?.is_some()),
+        ]
+        .iter()
+        .filter(|(_, set)| *set)
+        .map(|(flag, _)| *flag)
+        .collect();
+        if !build_flags.is_empty() {
+            return Err(refuse(format!(
+                "{verb} with {} disagree; refusing instead of dropping one",
+                build_flags.join(", ")
+            )));
+        }
+    }
     Ok(out)
 }
 
@@ -815,7 +929,22 @@ fn help_text(env: &Env) -> String {
          Known Parameters:\n\n\
          \x20 --help      You already got it :)\n\n\
          \x20 --clean     Delete old build root before initializing it\n\n\
-         \x20 --wipe      Completely removes build environment and exits.\n\n\
+         \x20 --wipe      Completely removes build environment and exits.\n\
+         \x20             Only a root this engine created (valid marker)\n\
+         \x20             is removed, and only with no build running in it.\n\
+         \x20             Linux only; refuses elsewhere, and when build\n\
+         \x20             processes cannot be verified.\n\n\
+         \x20 --kill      Kill the build running in the build root and exit.\n\
+         \x20             Only processes tied to a marked root are signalled.\n\
+         \x20             Linux only; refuses elsewhere, and when build\n\
+         \x20             processes cannot be verified.\n\n\
+         \x20 --sysrq C   Refused: container isolation has no VM kernel.\n\n\
+         \x20 --changelog Stamp the recipe .changes file onto the spec.\n\n\
+         \x20 --baselibs-internal\n\
+         \x20             Accepted where stock baselibs generation\n\
+         \x20             creates nothing; a baselibs.conf naming a\n\
+         \x20             built package for an architecture with a\n\
+         \x20             baselibs target refuses.\n\n\
          \x20 --no-init   Skip initialization of build root and start with build\n\
          \x20             immediately. Given twice, also skip TOPDIR init.\n\n\
          \x20 --no-checks Do not run checks (postbuild and %check)\n\n\
@@ -832,8 +961,8 @@ fn help_text(env: &Env) -> String {
          \x20             Write OTHER/_statistics timing lines.\n\n\
          \x20 --norootforbuild\n\
          \x20             Force building with user 'abuild'.\n\n\
-         VM isolation, --shell, and --kill do not exist: isolation is the\n\
-         container/Pod the caller runs, and the caller stops it.\n\n\
+         VM isolation and --shell do not exist: isolation is the\n\
+         container/Pod the caller runs.\n\n\
          Remember to have fun!\n"
     )
 }
@@ -1996,55 +2125,866 @@ fn run_with_env(args: &[String], registry: &Registry, env: &Env) -> i32 {
     if parsed.wipe {
         return wipe(&parsed, env);
     }
+    if parsed.kill {
+        return kill(&parsed, env);
+    }
+    if parsed.sysrq.is_some() {
+        return sysrq(&parsed);
+    }
     build(&parsed, registry, env)
 }
 
-fn wipe(args: &ObsArgs, env: &Env) -> i32 {
+/// The marked root a lifecycle verb may act on, or the refusal
+/// message. The named root itself must not be a symlink, even
+/// though the canonical path would resolve it: lifecycle verbs
+/// act on the directory the caller named, proven engine-owned
+/// by its marker content. The check reads the name as named, so
+/// a trailing separator or dot component cannot hide the link.
+/// Nothing is created, deleted, or signalled on refusal.
+fn marked_lifecycle_root(args: &ObsArgs, env: &Env, verb: &str) -> Result<PathBuf, String> {
     let raw = raw_root_path(args, env);
-    let refuse = |message: String| {
-        eprintln!("{}", sanitize_log_field(&message));
-        1
-    };
-    let root = match physical_path(&raw) {
-        Ok(root) => root,
-        Err(error) => {
-            return refuse(format!(
-                "cannot resolve build root {}: {error}",
-                raw.display()
-            ));
-        }
-    };
+    let root = physical_path(&raw)
+        .map_err(|error| format!("cannot resolve build root {}: {error}", raw.display()))?;
     if root.parent().is_none() {
-        return refuse(format!("refusing to wipe {}", root.display()));
+        return Err(format!("refusing to {verb} {}", root.display()));
     }
-    // The named root itself must not be a symlink, even though
-    // the canonical path would resolve it: wipe acts on the
-    // directory the caller named, proven by its marker content.
-    // The check reads the name as named, so a trailing
-    // separator or dot component cannot hide the link.
     match named_symlink_metadata(&raw) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            return refuse(format!(
-                "refusing to wipe symlinked build root {}",
+            return Err(format!(
+                "refusing to {verb} symlinked build root {}",
                 raw.display()
             ));
         }
         Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return refuse(format!("build root {} is not a directory", raw.display())),
+        Ok(_) => return Err(format!("build root {} is not a directory", raw.display())),
         Err(error) => {
-            return refuse(format!("refusing to wipe {}: {error}", raw.display()));
+            return Err(format!("refusing to {verb} {}: {error}", raw.display()));
         }
     }
     if !marker_valid(&root) {
-        return refuse(format!(
+        return Err(format!(
+            "refusing to {verb} {}: no valid engine marker ({ENGINE_MARKER})",
+            root.display()
+        ));
+    }
+    Ok(root)
+}
+
+fn lifecycle_refusal(message: String) -> i32 {
+    eprintln!("{}", sanitize_log_field(&message));
+    1
+}
+
+fn wipe(args: &ObsArgs, env: &Env) -> i32 {
+    let root = match marked_lifecycle_root(args, env, "wipe") {
+        Ok(root) => root,
+        Err(message) => return lifecycle_refusal(message),
+    };
+    // A root with build processes still tied to it is not
+    // wiped from under them; the caller kills first. The
+    // caller chain itself counts here: wiping a root the
+    // caller is standing in deletes its own working
+    // directory, and --kill cannot fix that. Where tied
+    // processes cannot be verified (non-Linux, hidepid,
+    // unreadable processes), wipe refuses instead of assuming
+    // none are running.
+    let scan = match scan_processes(&root, "wipe") {
+        Ok(scan) => scan,
+        Err(message) => return lifecycle_refusal(message),
+    };
+    if !scan.tied.is_empty() {
+        return lifecycle_refusal(format!(
+            "refusing to wipe {}: {} build process(es) still running in it; \
+             pass --kill first",
+            root.display(),
+            scan.tied.len()
+        ));
+    }
+    if !scan.caller_tied.is_empty() {
+        return lifecycle_refusal(format!(
+            "refusing to wipe {}: the calling process chain is tied to it; \
+             change directory out of the root first",
+            root.display()
+        ));
+    }
+    if scan.unverifiable > 0 {
+        return lifecycle_refusal(format!(
+            "refusing to wipe {}: cannot verify {} process(es) started since \
+             the root was marked (their /proc links are unreadable); run as root",
+            root.display(),
+            scan.unverifiable
+        ));
+    }
+    // Deleting through a mount inside the root would delete
+    // the mounted tree, which is not the root's own content.
+    // An unreadable or malformed mountinfo proves nothing
+    // about mounts inside the root, so it refuses like an
+    // incomplete process enumeration.
+    #[cfg(target_os = "linux")]
+    {
+        let mountinfo = match fs::read_to_string("/proc/self/mountinfo") {
+            Ok(mountinfo) => mountinfo,
+            Err(error) => {
+                return lifecycle_refusal(format!(
+                    "refusing to wipe {}: cannot read /proc/self/mountinfo \
+                     to verify no mount sits inside it: {error}",
+                    root.display()
+                ));
+            }
+        };
+        match mount_under_root(&mountinfo, &root) {
+            Ok(Some(mount)) => {
+                return lifecycle_refusal(format!(
+                    "refusing to wipe {}: {} is a mount point inside it; \
+                     unmount it first",
+                    root.display(),
+                    mount.display()
+                ));
+            }
+            Ok(None) => {}
+            Err(message) => {
+                return lifecycle_refusal(format!(
+                    "refusing to wipe {}: {message}",
+                    root.display()
+                ));
+            }
+        }
+    }
+    // Revalidate the marker immediately before deleting: the
+    // scan-to-delete window is narrowed, not closed (no lock
+    // exists against a process entering the root meanwhile).
+    if !marker_valid(&root) {
+        return lifecycle_refusal(format!(
             "refusing to wipe {}: no valid engine marker ({ENGINE_MARKER})",
             root.display()
         ));
     }
     match fs::remove_dir_all(&root) {
         Ok(()) => 0,
-        Err(error) => refuse(format!("cannot wipe {}: {error}", root.display())),
+        Err(error) => lifecycle_refusal(format!("cannot wipe {}: {error}", root.display())),
     }
+}
+
+/// `--kill`: signal only processes tied to the marked root
+/// (working directory, chroot root, or executable inside it,
+/// or descended from such a process — the executor runs steps
+/// with the root as working directory), never an arbitrary
+/// pid. This process and its ancestors are never signalled:
+/// the caller chain is not the build. Signalling repeats per
+/// scan until no tied process remains, so a supervisor
+/// respawning a tied process between steps is signalled too,
+/// not just the first scan's set. A marked root with nothing
+/// running is already killed and exits 0, as the stock
+/// `killchroot` does; an unmarked or absent root refuses, so
+/// a mistyped root cannot kill anything.
+fn kill(args: &ObsArgs, env: &Env) -> i32 {
+    let root = match marked_lifecycle_root(args, env, "kill") {
+        Ok(root) => root,
+        Err(message) => return lifecycle_refusal(message),
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Tied-process verification is Linux /proc only; refuse
+        // naming the platform rather than exit 0 having
+        // signalled nothing.
+        match scan_processes(&root, "kill") {
+            Err(message) => lifecycle_refusal(message),
+            Ok(_) => {
+                lifecycle_refusal("--kill is not supported on this platform; refusing".to_owned())
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut signalled: std::collections::BTreeSet<ProcId> = Default::default();
+        let mut failures: BTreeMap<ProcId, String> = BTreeMap::new();
+        // One settle rescan after the first empty scan when
+        // something was killed, narrowing the window where a
+        // respawn lands just after the empty scan.
+        let mut settled = false;
+        loop {
+            let scan = match scan_processes(&root, "kill") {
+                Ok(scan) => scan,
+                Err(message) => return lifecycle_refusal(message),
+            };
+            if scan.tied.is_empty() {
+                if scan.unverifiable > 0 {
+                    return lifecycle_refusal(format!(
+                        "refusing to kill {}: cannot verify {} process(es) started \
+                         since the root was marked (their /proc links are \
+                         unreadable); run as root",
+                        root.display(),
+                        scan.unverifiable
+                    ));
+                }
+                if !signalled.is_empty() && !settled {
+                    settled = true;
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    continue;
+                }
+                return 0;
+            }
+            settled = false;
+            for proc in &scan.tied {
+                if signalled.contains(proc) {
+                    continue;
+                }
+                // Only a delivered signal (or a process proven
+                // gone) is recorded: a failure is retried on
+                // the next scan until the deadline, never
+                // dropped from the set still to signal.
+                match signal_tied(*proc) {
+                    Ok(()) => {
+                        signalled.insert(*proc);
+                        failures.remove(proc);
+                    }
+                    Err(message) => {
+                        failures.insert(*proc, message);
+                    }
+                }
+            }
+            // A failure for a process that has since gone or
+            // untied no longer blocks success.
+            failures.retain(|proc, _| scan.tied.contains(proc));
+            if Instant::now() >= deadline {
+                let mut message = format!(
+                    "could not kill build in {}: {} process(es) still running",
+                    root.display(),
+                    scan.tied.len()
+                );
+                if !failures.is_empty() {
+                    message.push_str("; ");
+                    message.push_str(&failures.values().cloned().collect::<Vec<_>>().join("; "));
+                }
+                if scan.unverifiable > 0 {
+                    message.push_str(&format!(
+                        "; {} process(es) cannot be verified",
+                        scan.unverifiable
+                    ));
+                }
+                return lifecycle_refusal(message);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+/// `--sysrq`: there is no VM kernel under container isolation,
+/// so the verb refuses naming that, before the root is touched.
+/// bs_worker only sends sysrq for VM types, which this engine
+/// refuses at parse time in the same argv.
+fn sysrq(args: &ObsArgs) -> i32 {
+    let key = args.sysrq.as_deref().unwrap_or_default();
+    lifecycle_refusal(format!(
+        "--sysrq {key} is not supported: can not send a sysrq to container \
+         builds; isolation is the container/Pod the caller runs"
+    ))
+}
+
+/// One process incarnation: pid plus start time in clock
+/// ticks, so a reused pid is a different process.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ProcId {
+    pid: u32,
+    start_ticks: u64,
+}
+
+/// The shared tied/unverifiable classification both lifecycle
+/// verbs consume; the verbs differ only in policy over it.
+/// `tied` never contains the caller chain; `caller_tied`
+/// does, so wipe can refuse what kill must not signal.
+#[derive(Debug, Default)]
+struct ProcessScan {
+    #[cfg(target_os = "linux")]
+    tied: Vec<ProcId>,
+    #[cfg(not(target_os = "linux"))]
+    tied: Vec<u32>,
+    #[cfg(target_os = "linux")]
+    caller_tied: Vec<ProcId>,
+    #[cfg(not(target_os = "linux"))]
+    caller_tied: Vec<u32>,
+    unverifiable: usize,
+}
+
+/// Classify processes against `root` in one `/proc` pass.
+///
+/// Tied: working directory, chroot root, or executable inside
+/// the root, or descended from a tied process (a child that
+/// chdir'd out is still the build). The caller chain (this
+/// process and its ancestors, snapshotted once) is classified
+/// separately and never signalled.
+///
+/// Signalling requires positive evidence, so a process whose
+/// links cannot be read is never tied; but neither is it
+/// proof that nothing is running. A non-kernel process
+/// started since the root was marked whose links are
+/// unreadable is unverifiable when it runs as a build
+/// identity (root, the default build user, the marker or
+/// root owner), when it is orphaned (a custom `--uid` build
+/// process whose parent is gone; `--uid` beside a lifecycle
+/// verb refuses at parse, so the caller cannot name it), or
+/// when it descends from a tied or unverifiable process.
+/// Unrelated fresh processes of other users on a shared host
+/// are not this root's build and do not block the verbs. The
+/// marker is refreshed at every build start, so the window
+/// is this build, not the root's lifetime. A process started
+/// before the marker that later enters the root, a daemon
+/// that escaped its tied parent and was reparented to a
+/// non-init subreaper, and processes hidden by a pid
+/// namespace remain outside what `/proc` can prove; they are
+/// residuals, not silently claimed covered.
+///
+/// Linux `/proc` only: on any other platform, when `/proc`
+/// cannot be read, or when hidepid makes enumeration
+/// incomplete for this caller, this refuses naming the cause
+/// instead of reporting an empty scan the caller would read
+/// as "nothing running".
+#[cfg(target_os = "linux")]
+fn scan_processes(root: &Path, verb: &str) -> Result<ProcessScan, String> {
+    let marker = fs::symlink_metadata(root.join(ENGINE_MARKER)).map_err(|error| {
+        format!(
+            "refusing to {verb} {}: cannot stat the engine marker to verify \
+             build processes tied to the marked root: {error}",
+            root.display()
+        )
+    })?;
+    let marker_modified = marker.modified().map_err(|error| {
+        format!(
+            "refusing to {verb} {}: cannot read the engine marker time to \
+             verify build processes tied to the marked root: {error}",
+            root.display()
+        )
+    })?;
+    // Hidepid enumeration silently omits other users'
+    // processes; an incomplete enumeration proves nothing.
+    // An unreadable or malformed mountinfo, no /proc mount
+    // listed, or an unmodelled hidepid value is unverifiable
+    // and refuses, never read as "no hiding".
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").map_err(|error| {
+        format!(
+            "refusing to {verb} {}: cannot read /proc/self/mountinfo to \
+             verify process enumeration is complete: {error}",
+            root.display()
+        )
+    })?;
+    let (hidepid, gid) = proc_hidepid(&mountinfo)
+        .map_err(|message| format!("refusing to {verb} {}: {message}", root.display()))?;
+    if hidepid > 0
+        && rustix::process::geteuid().as_raw() != 0
+        && !gid.is_some_and(|gid| {
+            rustix::process::getegid().as_raw() == gid
+                || rustix::process::getgroups()
+                    .is_ok_and(|groups| groups.iter().any(|group| group.as_raw() == gid))
+        })
+    {
+        return Err(format!(
+            "refusing to {verb} {}: /proc is mounted hidepid={hidepid}, so \
+             other users' build processes are invisible to this caller; run as root",
+            root.display()
+        ));
+    }
+    let boot_time = boot_time();
+    let caller = self_and_ancestors()
+        .map_err(|message| format!("refusing to {verb} {}: {message}", root.display()))?;
+    let identities = {
+        use std::os::unix::fs::MetadataExt;
+        let mut identities = std::collections::BTreeSet::from([0, DEFAULT_BUILD_UID, marker.uid()]);
+        let root_metadata = fs::metadata(root).map_err(|error| {
+            format!(
+                "refusing to {verb} {}: cannot stat the root to verify \
+                 build process identities: {error}",
+                root.display()
+            )
+        })?;
+        identities.insert(root_metadata.uid());
+        identities
+    };
+    let identity_of = |pid: u32| -> bool {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(format!("/proc/{pid}"))
+            .is_ok_and(|metadata| identities.contains(&metadata.uid()))
+    };
+    let entries = fs::read_dir("/proc").map_err(|error| {
+        format!(
+            "refusing to {verb} {}: cannot read /proc to verify build \
+             processes tied to the marked root: {error}",
+            root.display()
+        )
+    })?;
+    struct ProcInfo {
+        id: ProcId,
+        ppid: u32,
+        tie: ProcessTie,
+        unverifiable: bool,
+    }
+    let mut processes: Vec<ProcInfo> = Vec::new();
+    let mut stat_unverifiable = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "refusing to {verb} {}: cannot enumerate /proc to verify build \
+                 processes tied to the marked root: {error}",
+                root.display()
+            )
+        })?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            // Exited between enumeration and stat: not running.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                // Present but unreadable: neither tied nor
+                // proven untied, when it runs as a build
+                // identity. Other users' unreadable processes
+                // are not this root's build.
+                if identity_of(pid) && !caller.contains(&pid) {
+                    stat_unverifiable += 1;
+                }
+                continue;
+            }
+        };
+        let Some(parsed) = parse_proc_stat(&stat) else {
+            if identity_of(pid) && !caller.contains(&pid) {
+                stat_unverifiable += 1;
+            }
+            continue;
+        };
+        // Zombies and dead processes hold nothing.
+        if matches!(parsed.state, 'Z' | 'X' | 'x') {
+            continue;
+        }
+        let tie = process_tie(pid, root);
+        let unverifiable = tie == ProcessTie::Unreadable
+            && !parsed.kernel
+            && started_since_marker(parsed.start_ticks, boot_time, marker_modified)
+            && (parsed.ppid <= 1 || identity_of(pid));
+        processes.push(ProcInfo {
+            id: ProcId {
+                pid,
+                start_ticks: parsed.start_ticks,
+            },
+            ppid: parsed.ppid,
+            tie,
+            unverifiable,
+        });
+    }
+    // Descendant closure over the ppid graph: children of a
+    // tied process are the build even when their own links
+    // point elsewhere or cannot be read. The caller chain is
+    // never absorbed.
+    let mut tied_pids: std::collections::BTreeSet<u32> = processes
+        .iter()
+        .filter(|proc| proc.tie == ProcessTie::Tied && !caller.contains(&proc.id.pid))
+        .map(|proc| proc.id.pid)
+        .collect();
+    loop {
+        let mut grew = false;
+        for proc in &processes {
+            if !caller.contains(&proc.id.pid)
+                && !tied_pids.contains(&proc.id.pid)
+                && tied_pids.contains(&proc.ppid)
+            {
+                tied_pids.insert(proc.id.pid);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    // Descendants of an unverifiable process are unverifiable
+    // too: a custom-uid child of a root-owned build process
+    // whose links cannot be read is not proven untied by its
+    // own unreadable links.
+    let mut unverifiable_pids: std::collections::BTreeSet<u32> = processes
+        .iter()
+        .filter(|proc| {
+            proc.unverifiable && !caller.contains(&proc.id.pid) && !tied_pids.contains(&proc.id.pid)
+        })
+        .map(|proc| proc.id.pid)
+        .collect();
+    loop {
+        let mut grew = false;
+        for proc in &processes {
+            if !caller.contains(&proc.id.pid)
+                && !tied_pids.contains(&proc.id.pid)
+                && !unverifiable_pids.contains(&proc.id.pid)
+                && proc.tie == ProcessTie::Unreadable
+                && unverifiable_pids.contains(&proc.ppid)
+            {
+                unverifiable_pids.insert(proc.id.pid);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut scan = ProcessScan {
+        unverifiable: stat_unverifiable,
+        ..Default::default()
+    };
+    for proc in &processes {
+        if caller.contains(&proc.id.pid) {
+            // Positive evidence only: an unreadable ancestor
+            // is the normal shape (a root-owned supervisor),
+            // not proof the caller stands in the root.
+            if proc.tie == ProcessTie::Tied {
+                scan.caller_tied.push(proc.id);
+            }
+        } else if tied_pids.contains(&proc.id.pid) {
+            scan.tied.push(proc.id);
+        } else if unverifiable_pids.contains(&proc.id.pid) {
+            scan.unverifiable += 1;
+        }
+    }
+    scan.tied.sort_unstable();
+    scan.caller_tied.sort_unstable();
+    Ok(scan)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn scan_processes(root: &Path, verb: &str) -> Result<ProcessScan, String> {
+    Err(format!(
+        "--{verb} is not supported on {}: cannot verify build processes \
+         tied to {} (tied-process verification is Linux /proc only); \
+         refusing",
+        std::env::consts::OS,
+        root.display()
+    ))
+}
+
+/// Boot time from `/proc/stat`, for turning a process
+/// starttime (clock ticks since boot) into a wall time.
+#[cfg(target_os = "linux")]
+fn boot_time() -> Option<std::time::SystemTime> {
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let seconds: u64 = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+}
+
+/// Whether a process started since the marker was written
+/// (with slack for clock granularity). An unknown boot time
+/// cannot prove the process predates the marker, so it
+/// counts as since.
+#[cfg(target_os = "linux")]
+fn started_since_marker(
+    start_ticks: u64,
+    boot_time: Option<std::time::SystemTime>,
+    marker_modified: std::time::SystemTime,
+) -> bool {
+    let Some(boot_time) = boot_time else {
+        return true;
+    };
+    let ticks = rustix::param::clock_ticks_per_second().max(1);
+    let started = boot_time
+        + std::time::Duration::from_secs(start_ticks / ticks)
+        + std::time::Duration::from_nanos((start_ticks % ticks) * 1_000_000_000 / ticks);
+    started + std::time::Duration::from_secs(2) >= marker_modified
+}
+
+#[cfg(target_os = "linux")]
+struct ProcStat {
+    state: char,
+    ppid: u32,
+    kernel: bool,
+    start_ticks: u64,
+}
+
+/// `/proc/<pid>/stat` fields after the comm: state is field
+/// 3, ppid 4, flags 9, starttime 22. The comm may carry
+/// spaces and parentheses, so fields follow the final `)`.
+#[cfg(target_os = "linux")]
+fn parse_proc_stat(stat: &str) -> Option<ProcStat> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    const PF_KTHREAD: u64 = 0x0020_0000;
+    Some(ProcStat {
+        state: fields.first()?.chars().next()?,
+        ppid: fields.get(1)?.parse().ok()?,
+        kernel: fields
+            .get(6)
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|flags| flags & PF_KTHREAD != 0),
+        start_ticks: fields.get(19)?.parse().ok()?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessTie {
+    Tied,
+    Untied,
+    /// A link exists but cannot be read (another identity's
+    /// process): neither proven tied nor proven untied.
+    Unreadable,
+}
+
+#[cfg(target_os = "linux")]
+fn process_tie(pid: u32, root: &Path) -> ProcessTie {
+    let mut unreadable = false;
+    for link in ["cwd", "root", "exe"] {
+        match fs::read_link(format!("/proc/{pid}/{link}")) {
+            Ok(target) if link_tied(&target, root) => {
+                return ProcessTie::Tied;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                unreadable = true;
+            }
+            Err(_) => {}
+        }
+    }
+    if unreadable {
+        ProcessTie::Unreadable
+    } else {
+        ProcessTie::Untied
+    }
+}
+
+/// Whether a `/proc` link target lies in `root`. A deleted
+/// target reads back with a ` (deleted)` suffix; the path
+/// before it is still where the process stands.
+#[cfg(target_os = "linux")]
+fn link_tied(target: &Path, root: &Path) -> bool {
+    let target = target
+        .to_str()
+        .and_then(|target| target.strip_suffix(" (deleted)"))
+        .map_or_else(|| target.to_owned(), PathBuf::from);
+    target == root || target.starts_with(root)
+}
+
+/// Signal one incarnation the scan classified as tied. The
+/// scan's tied set is the descendant closure, so signalling
+/// follows that classification, not the process's own links:
+/// a descendant that chdir'd out of the root, or a directly
+/// tied process momentarily untied, is still the build the
+/// scan identified. Identity is the pid plus start time,
+/// re-verified after opening the pidfd that pins the
+/// incarnation, so neither KILL nor the following CONT can
+/// land on a reused pid. A process proven gone or replaced
+/// is done; an identity that cannot be read is an error the
+/// caller retries, never a silent skip. Where pidfd is
+/// unavailable (kernel before 5.3), the legacy signal path
+/// runs after the same identity check — the reuse window
+/// there is narrowed, not closed.
+#[cfg(target_os = "linux")]
+fn signal_tied(proc: ProcId) -> Result<(), String> {
+    let Ok(raw) = i32::try_from(proc.pid) else {
+        return Err(format!(
+            "cannot kill process {}: pid out of range",
+            proc.pid
+        ));
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+        return Ok(());
+    };
+    // Ok(true): this incarnation is alive. Ok(false): gone,
+    // replaced, or a zombie — nothing left to signal.
+    let incarnation_alive = |proc: ProcId| -> Result<bool, String> {
+        match fs::read_to_string(format!("/proc/{}/stat", proc.pid)) {
+            Ok(stat) => match parse_proc_stat(&stat) {
+                Some(parsed) => Ok(parsed.start_ticks == proc.start_ticks
+                    && !matches!(parsed.state, 'Z' | 'X' | 'x')),
+                None => Err(format!(
+                    "cannot kill process {}: its /proc stat is unparsable; \
+                     identity cannot be verified",
+                    proc.pid
+                )),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(format!(
+                "cannot kill process {}: cannot read its /proc stat to \
+                 verify identity: {error}",
+                proc.pid
+            )),
+        }
+    };
+    match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+        Ok(pidfd) => {
+            if !incarnation_alive(proc)? {
+                return Ok(());
+            }
+            match rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL) {
+                Ok(()) => {
+                    let _ =
+                        rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::CONT);
+                    Ok(())
+                }
+                Err(error) if error == rustix::io::Errno::SRCH => Ok(()),
+                Err(error) => Err(format!("cannot kill process {}: {error}", proc.pid)),
+            }
+        }
+        Err(error) if error == rustix::io::Errno::SRCH => Ok(()),
+        Err(error) if error == rustix::io::Errno::NOSYS => {
+            if !incarnation_alive(proc)? {
+                return Ok(());
+            }
+            match rustix::process::kill_process(pid, rustix::process::Signal::KILL) {
+                Ok(()) => {
+                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::CONT);
+                    Ok(())
+                }
+                Err(error) if error == rustix::io::Errno::SRCH => Ok(()),
+                Err(error) => Err(format!("cannot kill process {}: {error}", proc.pid)),
+            }
+        }
+        Err(error) => Err(format!("cannot kill process {}: {error}", proc.pid)),
+    }
+}
+
+/// Mount points and super options from `/proc/self/mountinfo`
+/// text: `(mountpoint, super_options)` per line, octal
+/// escapes in the mountpoint decoded. A malformed line is an
+/// error, not a dropped mount: the callers prove a negative
+/// (no mount inside the root, no hidepid) from this list.
+#[cfg(target_os = "linux")]
+fn mountinfo_entries(text: &str) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let malformed = || {
+            format!(
+                "cannot parse /proc/self/mountinfo line {line:?}; \
+                 enumeration cannot be verified"
+            )
+        };
+        let (left, right) = line.split_once(" - ").ok_or_else(malformed)?;
+        let left_fields: Vec<&str> = left.split_whitespace().collect();
+        let right_fields: Vec<&str> = right.split_whitespace().collect();
+        if left_fields.len() < 6 || right_fields.len() < 3 {
+            return Err(malformed());
+        }
+        entries.push((
+            PathBuf::from(unescape_mountinfo(left_fields[4])),
+            right_fields[2].to_owned(),
+        ));
+    }
+    Ok(entries)
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let octal: String = chars.by_ref().take(3).collect();
+            if octal.len() == 3
+                && let Ok(byte) = u8::from_str_radix(&octal, 8)
+            {
+                out.push(byte as char);
+                continue;
+            }
+            out.push('\\');
+            out.push_str(&octal);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The hidepid setting of the `/proc` mount this process
+/// sees (the last such mount wins), as `(hidepid, gid
+/// exception)`. No `/proc` mount listed, or a hidepid/gid
+/// value outside the kernel's grammar, is unverifiable and
+/// an error — never read as no hiding.
+#[cfg(target_os = "linux")]
+fn proc_hidepid(mountinfo: &str) -> Result<(u32, Option<u32>), String> {
+    let (_, options) = mountinfo_entries(mountinfo)?
+        .into_iter()
+        .rev()
+        .find(|(mountpoint, _)| mountpoint == Path::new("/proc"))
+        .ok_or_else(|| {
+            "no /proc mount is listed in /proc/self/mountinfo; process \
+             enumeration cannot be verified"
+                .to_owned()
+        })?;
+    let mut hidepid = 0;
+    let mut gid = None;
+    for option in options.split(',') {
+        if let Some(value) = option.strip_prefix("hidepid=") {
+            hidepid = match value {
+                "off" => 0,
+                "noaccess" => 1,
+                "invisible" => 2,
+                "ptraceable" => 4,
+                numeric => numeric.parse().map_err(|_| {
+                    format!(
+                        "unmodelled hidepid value {value:?} on /proc; process \
+                         enumeration cannot be verified"
+                    )
+                })?,
+            };
+        } else if let Some(value) = option.strip_prefix("gid=") {
+            gid = Some(value.parse().map_err(|_| {
+                format!(
+                    "unmodelled gid value {value:?} on /proc; process \
+                     enumeration cannot be verified"
+                )
+            })?);
+        }
+    }
+    Ok((hidepid, gid))
+}
+
+/// A mount point strictly inside `root`, if any: deleting
+/// through it would delete the mounted tree.
+#[cfg(target_os = "linux")]
+fn mount_under_root(mountinfo: &str, root: &Path) -> Result<Option<PathBuf>, String> {
+    Ok(mountinfo_entries(mountinfo)?
+        .into_iter()
+        .map(|(mountpoint, _)| mountpoint)
+        .find(|mountpoint| mountpoint != root && mountpoint.starts_with(root)))
+}
+
+/// This process and its ancestors, never signalled and never
+/// absorbed into the tied closure. An ancestor whose stat
+/// cannot be read makes the chain unverifiable — the unseen
+/// remainder could be tied and signalled — so it is an
+/// error, not the end of the chain.
+#[cfg(target_os = "linux")]
+fn self_and_ancestors() -> Result<std::collections::BTreeSet<u32>, String> {
+    let mut excluded = std::collections::BTreeSet::new();
+    let mut pid = std::process::id();
+    loop {
+        if !excluded.insert(pid) || pid <= 1 {
+            break;
+        }
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|error| {
+            format!(
+                "cannot read /proc/{pid}/stat to verify the calling \
+                 process chain: {error}"
+            )
+        })?;
+        let parsed = parse_proc_stat(&stat).ok_or_else(|| {
+            format!(
+                "cannot parse /proc/{pid}/stat to verify the calling \
+                 process chain"
+            )
+        })?;
+        if parsed.ppid == 0 {
+            break;
+        }
+        pid = parsed.ppid;
+    }
+    Ok(excluded)
 }
 
 struct BuildContext {
@@ -2437,7 +3377,10 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     }
     let (request, _merged_oldpackages) =
         match build_request(args, env, &context, &recipe, &view, distro, rpmlist) {
-            Ok(request) => request,
+            Ok((request, merged, warnings)) => {
+                context.extra_warnings.extend(warnings);
+                (request, merged)
+            }
             Err(message) => {
                 return init_failure(
                     args,
@@ -2510,7 +3453,11 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     // at entry (absent, adoptable, adopted, or marked).
     context.root_state = RootState::Marked;
     let (uid, gid) = args.uid.unwrap_or((DEFAULT_BUILD_UID, DEFAULT_BUILD_GID));
-    let mut executor = RootExecutor::new(root.clone(), root.join("home/abuild"), uid, gid);
+    // Engine Clean deletes the marker with the old root
+    // content; the executor replants it before the first step
+    // so --kill during the build finds a marked root.
+    let mut executor = RootExecutor::new(root.clone(), root.join("home/abuild"), uid, gid)
+        .with_engine_marker(PathBuf::from(ENGINE_MARKER), marker_content());
     let verdict = engine::run(&request, registry, &mut executor);
     finish(args, &context, &recipe, Some(&verdict), None)
 }
@@ -2551,9 +3498,13 @@ fn adopt_unmarked_root(root: &Path, raw: &Path) -> Result<(), String> {
 }
 
 /// Take ownership of the root for an engine run: create it when
-/// absent, ensure `.build`, write the marker when absent (a
-/// present marker must already be valid), and clear previous
-/// result markers.
+/// absent, ensure `.build`, write the marker when absent and
+/// refresh it when present (a present marker must already be
+/// valid), and clear previous result markers. The refresh
+/// makes the marker time this build's start, which is the
+/// window the lifecycle unverifiable check judges; it is
+/// best-effort, as a marker owned by the build user cannot
+/// always be rewritten by a non-root invoker.
 fn prepare_root(context: &BuildContext, recipe: &Recipe) -> Result<(), String> {
     let root = &context.root;
     ensure_dir_no_symlink(root, Path::new(".build"))?;
@@ -2573,6 +3524,7 @@ fn prepare_root(context: &BuildContext, recipe: &Recipe) -> Result<(), String> {
                     marker.display()
                 ));
             }
+            let _ = write_file_no_symlink(&marker, marker_content().as_bytes());
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             write_file_no_symlink(&marker, marker_content().as_bytes())?;
@@ -2584,6 +3536,208 @@ fn prepare_root(context: &BuildContext, recipe: &Recipe) -> Result<(), String> {
     clear_result_markers(root)
 }
 
+/// Whether the distro buildflags ask for full-timestamp
+/// changelog headings. A bare flag is value 1 and the last
+/// entry wins, as in the stock config parser; only value 1
+/// turns the form on.
+fn changelog_full_timestamps(distro: &DistroConfig) -> bool {
+    let mut value: Option<&str> = None;
+    if let Some(flags) = distro.settings().get("buildflags") {
+        for flag in flags {
+            match flag.split_once(':') {
+                Some(("changelogfulltimestamps", rest)) => value = Some(rest),
+                None if flag == "changelogfulltimestamps" => value = Some("1"),
+                _ => {}
+            }
+        }
+    }
+    value == Some("1")
+}
+
+/// Whether changelog headings keep only the mail address: the
+/// stock rule is a nonzero `suse_version`, no nonzero
+/// `is_opensuse` (SLE/ALP define it as 0), and no
+/// `fullname_in_changelog` definition at all. The last macro
+/// definition wins and `%undefine` removes one. A relevant
+/// macro whose value is not a plain number refuses instead of
+/// guessing the heading form from an unexpanded value.
+fn email_only_headings(distro: &DistroConfig) -> Result<bool, String> {
+    // The distro macro lines are read through the same
+    // MacroSet model the backend renders them with, so the
+    // canonical empty definition (`%suse_version %{nil}`)
+    // reads as empty here exactly as it does there, instead
+    // of a second hand parser diverging on it.
+    let mut macros = MacroSet::new();
+    if let Some(lines) = distro.settings().get("macros") {
+        for line in lines {
+            let trimmed = line.trim_start();
+            // A conditional or include can define the relevant
+            // macros where the set cannot see it; guessing the
+            // heading form from the visible lines would stamp
+            // the wrong one, so it refuses naming the construct.
+            if ["%if", "%else", "%endif", "%include", "%load"]
+                .iter()
+                .any(|keyword| {
+                    trimmed.strip_prefix(keyword).is_some_and(|rest| {
+                        rest.is_empty() || rest.starts_with(char::is_whitespace)
+                    })
+                })
+            {
+                return Err(
+                    "distro macros carry a conditional or include; refusing instead of \
+                     guessing the changelog heading form"
+                        .to_owned(),
+                );
+            }
+            macros
+                .verbatim_line(line.clone())
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    let nonzero = |name: &str| -> Result<bool, String> {
+        match macros.get(name) {
+            None => Ok(false),
+            Some(value) if value.chars().all(|c| c.is_ascii_digit()) => {
+                Ok(value.chars().any(|c| c != '0'))
+            }
+            Some(value) => Err(format!(
+                "distro macro {name} value {value:?} is not a plain number; \
+                 refusing instead of guessing the changelog heading form"
+            )),
+        }
+    };
+    Ok(macros.get("fullname_in_changelog").is_none()
+        && nonzero("suse_version")?
+        && !nonzero("is_opensuse")?)
+}
+
+/// The converted `.changes` text for an rpm recipe under
+/// `--changelog`, or `None` when no `.changes` sits beside the
+/// recipe. Selection is exact-stem first (`demo.spec` ->
+/// `demo.changes`), then a single `.changes` in the recipe
+/// directory; several non-exact candidates refuse as ambiguous
+/// instead of guessing. The distro macros decide the stock
+/// email-only heading form (SLE: nonzero `suse_version`,
+/// no nonzero `is_opensuse`, no `fullname_in_changelog`); a
+/// `changelogfulltimestamps` buildflag refuses naming it, as
+/// full-timestamp headings are not modelled.
+fn changelog_from_changes(
+    recipe: &Recipe,
+    view: &SourceView,
+    distro: &DistroConfig,
+    warnings: &mut Vec<String>,
+) -> Result<Option<String>, String> {
+    if changelog_full_timestamps(distro) {
+        return Err(
+            "buildflag changelogfulltimestamps is not supported; refusing              instead of stamping a different changelog heading form"
+                .to_owned(),
+        );
+    }
+    let recipe_dir = match recipe.relative.parent() {
+        Some(parent) => view.path.join(parent),
+        None => view.path.clone(),
+    };
+    let file_name = recipe
+        .relative
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = file_name
+        .strip_suffix(".src.rpm")
+        .or_else(|| file_name.strip_suffix(".spec"))
+        .unwrap_or(&file_name);
+    let exact = recipe_dir.join(format!("{stem}.changes"));
+    if exact.exists() && !exact.is_file() {
+        return Err(format!(
+            "{} is not a regular file; refusing",
+            exact
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ));
+    }
+    let changes_path = if exact.is_file() {
+        exact
+    } else {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let entries = fs::read_dir(&recipe_dir)
+            .map_err(|error| format!("cannot read {}: {error}", recipe_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("cannot read recipe directory: {error}"))?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(".changes"))
+            {
+                // A non-file candidate refuses like the exact
+                // stem does, instead of being silently excluded
+                // into the no-.changes warning.
+                if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    return Err(format!(
+                        "{} is not a regular file; refusing",
+                        entry.file_name().to_string_lossy()
+                    ));
+                }
+                candidates.push(entry.path());
+            }
+        }
+        candidates.sort();
+        match candidates.as_slice() {
+            [] => {
+                warnings.push(format!(
+                    "WARNING: --changelog given but no .changes file beside {}; building without a stamped changelog",
+                    recipe.file_name
+                ));
+                return Ok(None);
+            }
+            [one] => one.clone(),
+            many => {
+                return Err(format!(
+                    "ambiguous .changes for {}: {}; refusing instead of guessing",
+                    recipe.file_name,
+                    many.iter()
+                        .map(|path| {
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+    };
+    let text = fs::read_to_string(&changes_path).map_err(|error| {
+        format!(
+            "cannot read .changes {} as UTF-8 text: {error}; refusing",
+            changes_path.display()
+        )
+    })?;
+    let email_only = email_only_headings(distro)?;
+    let converted = crate::changes::convert_suse_changes(&text, email_only).map_err(|error| {
+        format!(
+            "{}: {error}",
+            changes_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        )
+    })?;
+    // An empty .changes converts to no text: the stock
+    // no-stamp build, logged like a missing file.
+    if converted.is_empty() {
+        warnings.push(format!(
+            "WARNING: --changelog given but {} carries no entries; building without a stamped changelog",
+            changes_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ));
+        return Ok(None);
+    }
+    Ok(Some(converted))
+}
+
 fn build_request(
     args: &ObsArgs,
     env: &Env,
@@ -2592,7 +3746,7 @@ fn build_request(
     view: &SourceView,
     distro: DistroConfig,
     rpmlist: Option<Rpmlist>,
-) -> Result<(BuildRequest, Option<tempfile::TempDir>), String> {
+) -> Result<(BuildRequest, Option<tempfile::TempDir>, Vec<String>), String> {
     let layout = RootLayout::new(context.root.clone())
         .and_then(|layout| layout.with_sources(format!("{TOPDIR}/SOURCES")))
         .and_then(|layout| layout.with_build(format!("{TOPDIR}/BUILD")))
@@ -2602,6 +3756,19 @@ fn build_request(
         .and_then(|layout| layout.with_home("home/abuild"))
         .map_err(|error| error.to_string())?;
     let backend = recipe.build_type.backend().expect("checked by caller");
+    // `--changelog`: the rpm backend stamps the recipe's SUSE
+    // `.changes` onto the spec. The converted text travels as
+    // the request changelog field plus the required capability,
+    // so a backend that does not declare it refuses at init
+    // naming it. No `.changes` beside the recipe is the stock
+    // no-changelog build, logged as a warning; a malformed or
+    // ambiguous `.changes` refuses here, before the root is
+    // adopted, laid out, or marked.
+    let mut warnings: Vec<String> = Vec::new();
+    let mut changelog_text: Option<String> = None;
+    if args.changelog && backend == "rpm" {
+        changelog_text = changelog_from_changes(recipe, view, &distro, &mut warnings)?;
+    }
     let mut request = BuildRequest::new(
         Some(backend.to_owned()),
         recipe.relative.clone(),
@@ -2681,13 +3848,18 @@ fn build_request(
     // backend declares the capability, naming it. No request field
     // carries these yet, so nothing is silently dropped.
     let mut capabilities: Vec<String> = Vec::new();
-    if args.changelog {
+    if args.changelog && (backend != "rpm" || changelog_text.is_some()) {
         capabilities.push("changelog".to_owned());
     }
     if args.debuginfo || env.build_debug()? {
         capabilities.push("debuginfo".to_owned());
     }
     if let Some(baselibs) = args.baselibs {
+        // `--baselibs-internal` travels as the request field
+        // plus the capability, so the rpm backend honours the
+        // stock no-op and refuses generation; `--baselibs`
+        // carries the capability alone and refuses naming it,
+        // as no backend declares it.
         capabilities.push(baselibs.to_owned());
     }
     if args.target.is_some() {
@@ -2720,6 +3892,23 @@ fn build_request(
         request = request
             .with_release(release.clone())
             .map_err(|error| error.to_string())?;
+    }
+    if let Some(changelog) = changelog_text {
+        request = request
+            .with_changelog(changelog)
+            .map_err(|error| error.to_string())?;
+    }
+    if args.baselibs == Some("baselibs-internal") {
+        request = request.with_baselibs_internal(true);
+        // Generation-triggering baselibs.conf refuses here,
+        // before the root is adopted, laid out, or marked; the
+        // backend plan re-checks the same rule for the JSON
+        // surface. Other backends refuse the field and the
+        // capability at init validation.
+        if backend == "rpm" {
+            validate_baselibs_internal_recipe(&view.path, &recipe.relative, &context.arch)
+                .map_err(|error| error.to_string())?;
+        }
     }
     if args.sccache {
         if let Some(store) = args.sccache_store() {
@@ -2784,7 +3973,7 @@ fn build_request(
     request = request
         .with_log_path(context.engine_logfile().to_owned())
         .map_err(|error| error.to_string())?;
-    Ok((request, merged_oldpackages))
+    Ok((request, merged_oldpackages, warnings))
 }
 
 fn merge_oldpackages(args: &ObsArgs, env: &Env) -> Result<(PathBuf, tempfile::TempDir), String> {
@@ -3477,6 +4666,15 @@ mod tests {
         assert_eq!(parsed.extra_packs, ["extra1", "extra2"]);
         assert_eq!(parsed.no_init, 2);
         assert_eq!(parsed.recipes, ["demo.spec"]);
+        // Baselibs forms are one stock setting: last flag wins.
+        assert_eq!(
+            parse_ok(&["--baselibs", "--baselibs-internal", "demo.spec"]).baselibs,
+            Some("baselibs-internal")
+        );
+        assert_eq!(
+            parse_ok(&["--baselibs-internal", "--baselibs", "demo.spec"]).baselibs,
+            Some("baselibs")
+        );
     }
 
     #[test]
@@ -3510,7 +4708,6 @@ mod tests {
             vec!["--kvm"],
             vec!["--shell"],
             vec!["--shell-cmd", "id"],
-            vec!["--kill"],
             vec!["--repo", "https://example.invalid/repo"],
             vec!["--rpms", "/rpms"],
             vec!["--obs", "https://example.invalid"],
@@ -3791,15 +4988,28 @@ mod tests {
         assert!(root.join(ENGINE_MARKER).is_file());
 
         // Wipe removes a marked root and refuses afterwards.
+        // Non-Linux cannot verify tied processes and refuses,
+        // leaving the marked root in place.
         let wipe_args: Vec<String> = ["--wipe", "--root", root.to_str().unwrap()]
             .iter()
             .map(|arg| (*arg).to_owned())
             .collect();
-        assert_eq!(
-            run_with_env(&wipe_args, &registry().unwrap(), &env(dir.path())),
-            0
-        );
-        assert!(!root.exists());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                run_with_env(&wipe_args, &registry().unwrap(), &env(dir.path())),
+                0
+            );
+            assert!(!root.exists());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                run_with_env(&wipe_args, &registry().unwrap(), &env(dir.path())),
+                1
+            );
+            assert!(root.exists());
+        }
         assert_eq!(
             run_with_env(&wipe_args, &registry().unwrap(), &env(dir.path())),
             1
@@ -3856,7 +5066,7 @@ mod tests {
         let sources = dir.join("sources");
         fs::create_dir_all(&sources).unwrap();
         let recipe = sources.join("demo.spec");
-        fs::write(&recipe, "Name: demo\nVersion: 1\n").unwrap();
+        fs::write(&recipe, "Name: demo\nVersion: 1\nRelease: 1\n").unwrap();
         recipe
     }
 
@@ -4073,12 +5283,24 @@ mod tests {
             "stock"
         );
         assert!(root.join(ENGINE_MARKER).is_file());
-        // The adopted root is engine-owned now: wipe works.
-        assert_eq!(
-            run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
-            0
-        );
-        assert!(!root.exists());
+        // The adopted root is engine-owned now: wipe works on
+        // Linux and refuses elsewhere (unverifiable processes).
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
+                0
+            );
+            assert!(!root.exists());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
+                1
+            );
+            assert!(root.exists());
+        }
     }
 
     #[test]
@@ -4105,7 +5327,6 @@ mod tests {
         // adapter init, before --clean adoption can delete the
         // unmarked root or the layout is created.
         let cases: Vec<(&str, Vec<&str>)> = vec![
-            ("changelog", vec!["--changelog"]),
             ("sccache", vec!["--sccache"]),
             ("sccache_store", vec!["--sccache-uri", "/cache.tar"]),
             ("metadata", vec!["--incarnation", "3"]),
@@ -4316,6 +5537,730 @@ mod tests {
             );
             assert!(root2.exists());
         }
+    }
+
+    #[test]
+    fn email_only_headings_follow_macro_values() {
+        let distro = |macros: Vec<&str>, flags: Vec<&str>| {
+            DistroConfig::new("default")
+                .unwrap()
+                .with_setting(
+                    "macros",
+                    macros.iter().map(|line| (*line).to_owned()).collect(),
+                )
+                .unwrap()
+                .with_setting(
+                    "buildflags",
+                    flags.iter().map(|flag| (*flag).to_owned()).collect(),
+                )
+                .unwrap()
+        };
+        // ALP/SLE shape: is_opensuse defined as 0 is email-only.
+        assert!(
+            email_only_headings(&distro(
+                vec!["%suse_version 1600", "%is_opensuse 0"],
+                vec![]
+            ))
+            .unwrap()
+        );
+        assert!(email_only_headings(&distro(vec!["%define suse_version 1500"], vec![])).unwrap());
+        // openSUSE shape and the fullname opt-out keep names.
+        assert!(
+            !email_only_headings(&distro(
+                vec!["%suse_version 1699", "%is_opensuse 1"],
+                vec![]
+            ))
+            .unwrap()
+        );
+        assert!(
+            !email_only_headings(&distro(
+                vec!["%suse_version 1500", "%fullname_in_changelog 0"],
+                vec![]
+            ))
+            .unwrap()
+        );
+        assert!(!email_only_headings(&distro(vec![], vec![])).unwrap());
+        // Last definition wins; %undefine removes one.
+        assert!(
+            email_only_headings(&distro(
+                vec![
+                    "%suse_version 1500",
+                    "%is_opensuse 1",
+                    "%is_opensuse 0",
+                    "%fullname_in_changelog 1",
+                    "%undefine fullname_in_changelog",
+                ],
+                vec![]
+            ))
+            .unwrap()
+        );
+        // An unexpanded value refuses instead of guessing.
+        assert!(
+            email_only_headings(&distro(vec!["%suse_version %{?sle_version}"], vec![])).is_err()
+        );
+        // The canonical empty definition reads as empty, not
+        // as an unexpanded value: %{nil} is MacroSet's render
+        // of an empty macro.
+        assert!(!email_only_headings(&distro(vec!["%suse_version %{nil}"], vec![])).unwrap());
+        assert!(
+            email_only_headings(&distro(
+                vec!["%suse_version 1600", "%is_opensuse %{nil}"],
+                vec![]
+            ))
+            .unwrap()
+        );
+        // A conditional definition refuses naming the construct.
+        assert!(
+            email_only_headings(&distro(
+                vec!["%if 1", "%suse_version 1600", "%endif"],
+                vec![]
+            ))
+            .is_err()
+        );
+        // Full timestamps: bare flag and value 1 on, value 0
+        // and a later 0 off.
+        assert!(changelog_full_timestamps(&distro(
+            vec![],
+            vec!["changelogfulltimestamps"]
+        )));
+        assert!(changelog_full_timestamps(&distro(
+            vec![],
+            vec!["changelogfulltimestamps:1"]
+        )));
+        assert!(!changelog_full_timestamps(&distro(
+            vec![],
+            vec!["changelogfulltimestamps:0"]
+        )));
+        assert!(!changelog_full_timestamps(&distro(
+            vec![],
+            vec!["changelogfulltimestamps:1", "changelogfulltimestamps:0"]
+        )));
+    }
+
+    #[test]
+    fn changelog_stamps_changes_and_adopts_under_clean() {
+        // bs_worker passes --clean --changelog unconditionally:
+        // with a .changes beside the spec the capability is
+        // honoured, init validation passes, the stock root is
+        // adopted, and the build then refuses only as unclaimed.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let recipe = write_recipe(dir.path());
+        fs::write(
+            recipe.with_file_name("demo.changes"),
+            "-------------------------------------------------------------------\n\
+             Mon Dec  1 10:00:00 UTC 2025 - a@example.com\n\n- fix thing\n",
+        )
+        .unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--changelog",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert!(root.join(ENGINE_MARKER).is_file());
+        assert!(!root.join("keep").exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(!log.contains("capability"), "{log}");
+        assert!(log.contains("does not claim"), "{log}");
+    }
+
+    #[test]
+    fn changelog_malformed_changes_refuses_before_adoption() {
+        // A .changes outside the accepted grammar refuses at
+        // init naming it; --clean deletes nothing, no marker.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let recipe = write_recipe(dir.path());
+        fs::write(recipe.with_file_name("demo.changes"), "not a changelog\n").unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--changelog",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "stock");
+        assert!(!root.join(ENGINE_MARKER).exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("demo.changes"), "{log}");
+    }
+
+    #[test]
+    fn changelog_malformed_second_entry_refuses_before_adoption() {
+        // A separator starts a new entry: a malformed heading
+        // after it is not body text of the previous entry, so
+        // init refuses and --clean deletes nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let recipe = write_recipe(dir.path());
+        fs::write(
+            recipe.with_file_name("demo.changes"),
+            "-------------------------------------------------------------------\n\
+             Mon Dec  1 10:00:00 UTC 2025 - a@example.com\n\n- first\n\n\
+             -------------------------------------------------------------------\n\
+             Bogus Dec 20 01:00:00 UTC 2026 - B <b@example.org>\n\n- second\n",
+        )
+        .unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--changelog",
+                "--baselibs-internal",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "stock");
+        assert!(!root.join(ENGINE_MARKER).exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("demo.changes"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
+    }
+
+    #[test]
+    fn changelog_without_changes_warns_and_builds() {
+        // No .changes beside the recipe is the stock
+        // no-changelog build: accepted, warned in the log.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let recipe = write_recipe(dir.path());
+        let code = run_args(
+            &[
+                "--clean",
+                "--changelog",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert!(root.join(ENGINE_MARKER).is_file());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("no .changes file beside demo.spec"), "{log}");
+    }
+
+    #[test]
+    fn changelog_for_deb_refuses_naming_the_capability() {
+        // Only the rpm backend declares the changelog capability;
+        // a deb build under --changelog refuses at init naming
+        // it, before --clean adoption deletes anything.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        let recipe = sources.join("demo.dsc");
+        fs::write(&recipe, "Format: 3.0 (quilt)\nSource: demo\n").unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--changelog",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "stock");
+        assert!(!root.join(ENGINE_MARKER).exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("changelog"), "{log}");
+    }
+
+    #[test]
+    fn baselibs_internal_without_naming_conf_adopts_under_clean() {
+        // bs_worker passes --clean --changelog
+        // --baselibs-internal unconditionally: with no
+        // baselibs.conf naming a built package the stock run
+        // creates nothing, init validation passes, the stock
+        // root is adopted, and the build refuses only as
+        // unclaimed. A config naming another package is the
+        // same no-op.
+        for conf in [None, Some("other\n")] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("keep"), "stock").unwrap();
+            let recipe = write_recipe(dir.path());
+            if let Some(conf) = conf {
+                fs::write(recipe.with_file_name("baselibs.conf"), conf).unwrap();
+            }
+            let code = run_args(
+                &[
+                    "--clean",
+                    "--changelog",
+                    "--baselibs-internal",
+                    "--arch",
+                    "x86_64",
+                    "--root",
+                    root.to_str().unwrap(),
+                    recipe.to_str().unwrap(),
+                ],
+                dir.path(),
+            );
+            assert_eq!(code, 1, "{conf:?}");
+            assert!(root.join(ENGINE_MARKER).is_file(), "{conf:?}");
+            assert!(!root.join("keep").exists(), "{conf:?}");
+            let log = fs::read_to_string(root.join(".build.log")).unwrap();
+            assert!(!log.contains("baselibs"), "{conf:?}: {log}");
+            assert!(log.contains("does not claim"), "{conf:?}: {log}");
+        }
+    }
+
+    #[test]
+    fn baselibs_internal_naming_conf_refuses_before_adoption() {
+        // A baselibs.conf naming the built package for an
+        // architecture with a baselibs target would make stock
+        // create baselibs packages; generation is not honoured,
+        // so init refuses naming it and --clean deletes nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let recipe = write_recipe(dir.path());
+        fs::write(recipe.with_file_name("baselibs.conf"), "demo\n").unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--baselibs-internal",
+                "--arch",
+                "i586",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "stock");
+        assert!(!root.join(ENGINE_MARKER).exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("baselibs.conf"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
+    }
+
+    #[test]
+    fn baselibs_internal_noarch_package_refuses_before_adoption() {
+        // BuildArch: noarch under an x86_64 request: the
+        // config declares a target for noarch and names the
+        // package, so generation would trigger. Init must
+        // refuse before adoption, agreeing with planning;
+        // --clean deletes nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let recipe = write_recipe(dir.path());
+        fs::write(
+            &recipe,
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: noarch\n",
+        )
+        .unwrap();
+        fs::write(
+            recipe.with_file_name("baselibs.conf"),
+            "arch noarch targets i586:32bit\ndemo\n",
+        )
+        .unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--baselibs-internal",
+                "--arch",
+                "x86_64",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "stock");
+        assert!(!root.join(ENGINE_MARKER).exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("baselibs.conf"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
+    }
+
+    #[test]
+    fn baselibs_internal_for_deb_refuses_naming_the_capability() {
+        // Only the rpm backend declares baselibs-internal; a
+        // deb build under it refuses at init naming it, before
+        // --clean adoption deletes anything.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        let recipe = sources.join("demo.dsc");
+        fs::write(&recipe, "Format: 3.0 (quilt)\nSource: demo\n").unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--baselibs-internal",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "stock");
+        assert!(!root.join(ENGINE_MARKER).exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("baselibs"), "{log}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unverifiable_needs_fresh_start_not_a_build_uid() {
+        // Freshness is the whole identity model: any unreadable
+        // process started since the marker is unverifiable,
+        // whatever uid it runs as; one started before is not.
+        let boot = std::time::SystemTime::UNIX_EPOCH;
+        let marker = boot + std::time::Duration::from_secs(1_000);
+        let ticks = rustix::param::clock_ticks_per_second();
+        assert!(started_since_marker(1_060 * ticks, Some(boot), marker));
+        assert!(!started_since_marker(900 * ticks, Some(boot), marker));
+        // Unknown boot time cannot prove predating.
+        assert!(started_since_marker(900 * ticks, None, marker));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn link_tie_and_mountinfo_parsing() {
+        let root = Path::new("/build/root");
+        assert!(link_tied(Path::new("/build/root"), root));
+        assert!(link_tied(Path::new("/build/root/usr"), root));
+        assert!(link_tied(Path::new("/build/root (deleted)"), root));
+        assert!(link_tied(Path::new("/build/root/usr (deleted)"), root));
+        assert!(!link_tied(Path::new("/build/rootx"), root));
+        assert!(!link_tied(Path::new("/build"), root));
+        let mountinfo = "22 1 0:21 / /proc rw,nosuid - proc proc rw,hidepid=2,gid=1000\n\
+                         23 1 8:1 / /build/root rw - ext4 /dev/sda rw\n\
+                         24 23 0:22 / /build/root/proc rw - proc proc rw\n\
+                         25 1 0:21 / /proc rw - proc proc rw,hidepid=off\n";
+        // The last /proc mount wins; hidepid=off is the kernel spelling of 0.
+        assert_eq!(proc_hidepid(mountinfo), Ok((0, None)));
+        let hidden = "22 1 0:21 / /proc rw - proc proc rw,hidepid=2,gid=1000\n";
+        assert_eq!(proc_hidepid(hidden), Ok((2, Some(1000))));
+        assert_eq!(
+            mount_under_root(mountinfo, root),
+            Ok(Some(PathBuf::from("/build/root/proc")))
+        );
+        assert_eq!(mount_under_root(hidden, root), Ok(None));
+    }
+
+    #[test]
+    fn lifecycle_combinations_refuse() {
+        for args in [
+            vec!["--wipe", "--kill"],
+            vec!["--kill", "--clean"],
+            vec!["--wipe", "demo.spec"],
+            vec!["--kill", "--changelog"],
+            vec!["--sysrq"],
+            vec!["--sysrq", "ab"],
+            vec!["--sysrq=s", "--root", "/r", "demo.spec"],
+        ] {
+            let exit = parse_err(&args);
+            assert_eq!(exit.code, 1, "{args:?}");
+        }
+        assert!(
+            parse_err(&["--kill", "--baselibs-internal"])
+                .message
+                .contains("--baselibs-internal")
+        );
+        // bs_worker lifecycle shapes parse: root plus inert VM
+        // plumbing only.
+        parse_ok(&["--root", "/r", "--vm-type", "docker", "--kill"]);
+        parse_ok(&["--root", "/r", "--vm-disk", "/disk", "--wipe"]);
+        parse_ok(&["--root", "/r", "--sysrq", "s"]);
+    }
+
+    #[test]
+    fn kill_and_sysrq_are_marker_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        // Unmarked root: kill refuses, nothing signalled.
+        let unmarked = dir.path().join("unmarked");
+        fs::create_dir_all(&unmarked).unwrap();
+        assert_eq!(
+            run_args(
+                &["--kill", "--root", unmarked.to_str().unwrap()],
+                dir.path()
+            ),
+            1
+        );
+        // Marked root with nothing running: already killed on
+        // Linux; non-Linux cannot verify tied processes and
+        // refuses kill and wipe, leaving the root in place.
+        let root = marked_root(dir.path());
+        // Sysrq refuses before touching the root.
+        assert_eq!(
+            run_args(
+                &["--sysrq", "s", "--root", root.to_str().unwrap()],
+                dir.path()
+            ),
+            1
+        );
+        assert!(root.join(ENGINE_MARKER).exists());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                run_args(&["--kill", "--root", root.to_str().unwrap()], dir.path()),
+                0
+            );
+            assert_eq!(
+                run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
+                0
+            );
+            assert!(!root.exists());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                run_args(&["--kill", "--root", root.to_str().unwrap()], dir.path()),
+                1
+            );
+            assert_eq!(
+                run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
+                1
+            );
+            assert!(root.join(ENGINE_MARKER).exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_signals_only_processes_tied_to_the_marked_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = marked_root(dir.path());
+        let mut tied = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(&root)
+            .spawn()
+            .unwrap();
+        let mut untied = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(dir.path())
+            .spawn()
+            .unwrap();
+        // Wipe refuses while the tied process runs.
+        let wipe_code = run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path());
+        let kill_code = run_args(
+            &[
+                "--kill",
+                "--vm-type",
+                "docker",
+                "--root",
+                root.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        let tied_status = tied.wait().unwrap();
+        let untied_alive = untied.try_wait().unwrap().is_none();
+        let _ = untied.kill();
+        let _ = untied.wait();
+        assert_eq!(wipe_code, 1);
+        assert!(root.exists());
+        assert_eq!(kill_code, 0);
+        assert!(!tied_status.success(), "{tied_status}");
+        assert!(untied_alive, "untied process was signalled");
+        // After the kill, wipe removes the marked root.
+        assert_eq!(
+            run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
+            0
+        );
+        assert!(!root.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_signals_descendants_whose_links_point_outside_the_root() {
+        // The child chdir'd out of the root: it is tied only by
+        // descent, and signalling must follow the scan's
+        // descendant closure, not the child's own links.
+        let dir = tempfile::tempdir().unwrap();
+        let root = marked_root(dir.path());
+        let pid_file = dir.path().join("child-pid");
+        let script = format!(
+            "cd /tmp && sleep 30 & echo $! > {}; wait",
+            pid_file.display()
+        );
+        let mut parent = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(&root)
+            .spawn()
+            .unwrap();
+        let mut child_pid = None;
+        for _ in 0..200 {
+            if let Ok(text) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                child_pid = Some(pid);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let child_pid = child_pid.expect("child pid recorded");
+        let kill_code = run_args(&["--kill", "--root", root.to_str().unwrap()], dir.path());
+        let _ = parent.kill();
+        let _ = parent.wait();
+        // The child is not ours to wait on; poll /proc for its
+        // exit (a zombie reparented to init is reaped there).
+        let mut child_gone = false;
+        for _ in 0..200 {
+            match fs::read_to_string(format!("/proc/{child_pid}/stat")) {
+                Err(_) => {
+                    child_gone = true;
+                    break;
+                }
+                Ok(stat)
+                    if parse_proc_stat(&stat)
+                        .is_some_and(|parsed| matches!(parsed.state, 'Z' | 'X' | 'x')) =>
+                {
+                    child_gone = true;
+                    break;
+                }
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        if !child_gone
+            && let Some(pid) = rustix::process::Pid::from_raw(i32::try_from(child_pid).unwrap_or(0))
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+        assert_eq!(kill_code, 0);
+        assert!(child_gone, "descendant {child_pid} survived --kill");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mountinfo_parsing_fails_closed() {
+        // No /proc mount listed, an unmodelled hidepid value,
+        // and a malformed line are all unverifiable, never
+        // read as "no hiding" or "no mount inside the root".
+        assert!(proc_hidepid("").is_err());
+        assert!(proc_hidepid("1 0 0:1 / /proc rw - proc proc rw,hidepid=banana\n").is_err());
+        assert_eq!(
+            proc_hidepid("1 0 0:1 / /proc rw - proc proc rw,hidepid=invisible,gid=100\n").unwrap(),
+            (2, Some(100))
+        );
+        assert!(mount_under_root("garbage\n", Path::new("/root")).is_err());
+        assert_eq!(
+            mount_under_root(
+                "1 0 0:1 / /root/sub rw - tmpfs tmpfs rw\n",
+                Path::new("/root")
+            )
+            .unwrap(),
+            Some(PathBuf::from("/root/sub"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_signals_respawned_tied_processes() {
+        // An untied supervisor respawns a tied child after the
+        // first is killed; signalling only the first scan
+        // would exit 0 with the respawn alive.
+        let dir = tempfile::tempdir().unwrap();
+        let root = marked_root(dir.path());
+        let count = dir.path().join("respawned");
+        let script = format!(
+            "(cd {} && sleep 30); echo x >> {}; (cd {} && sleep 30)",
+            root.display(),
+            count.display(),
+            root.display()
+        );
+        let mut supervisor = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(dir.path())
+            .spawn()
+            .unwrap();
+        // Let the first tied child start.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let kill_code = run_args(&["--kill", "--root", root.to_str().unwrap()], dir.path());
+        let _ = supervisor.kill();
+        let _ = supervisor.wait();
+        assert_eq!(kill_code, 0);
+        assert!(count.exists(), "supervisor never respawned");
+        assert_eq!(
+            run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
+            0
+        );
+        assert!(!root.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wipe_ignores_zombies_and_kill_takes_stopped_and_exe_tied() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = marked_root(dir.path());
+        // Zombie tied child: dead, holds nothing, wipe proceeds.
+        let mut zombie = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(&root)
+            .spawn()
+            .unwrap();
+        zombie.kill().unwrap();
+        for _ in 0..100 {
+            let state = fs::read_to_string(format!("/proc/{}/stat", zombie.id()))
+                .ok()
+                .and_then(|stat| parse_proc_stat(&stat))
+                .map(|parsed| parsed.state);
+            if state == Some('Z') {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
+            0
+        );
+        let _ = zombie.wait();
+        // Stopped tied process: SIGKILL still takes it.
+        let root = marked_root(dir.path());
+        let mut stopped = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(&root)
+            .spawn()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(i32::try_from(stopped.id()).unwrap()).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::STOP).unwrap();
+        assert_eq!(
+            run_args(&["--kill", "--root", root.to_str().unwrap()], dir.path()),
+            0
+        );
+        assert!(!stopped.wait().unwrap().success());
+        assert_eq!(
+            run_args(&["--wipe", "--root", root.to_str().unwrap()], dir.path()),
+            0
+        );
     }
 
     #[test]
@@ -4689,15 +6634,30 @@ mod tests {
         assert!(y_marked.join(".build.log").is_file());
         assert!(y_marked.join(TOPDIR).join("OTHER/_statistics").is_file());
         assert!(!x_marked.join(".build.log").exists());
-        // Wipe removes the physical root only.
-        assert_eq!(
-            run_args(
-                &["--wipe", "--root", via_link.to_str().unwrap()],
-                dir.path()
-            ),
-            0
-        );
-        assert!(!y_marked.exists());
+        // Wipe removes the physical root only (Linux; refuses
+        // elsewhere, leaving both roots in place).
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                run_args(
+                    &["--wipe", "--root", via_link.to_str().unwrap()],
+                    dir.path()
+                ),
+                0
+            );
+            assert!(!y_marked.exists());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                run_args(
+                    &["--wipe", "--root", via_link.to_str().unwrap()],
+                    dir.path()
+                ),
+                1
+            );
+            assert!(y_marked.exists());
+        }
         assert!(x_marked.join(ENGINE_MARKER).is_file());
     }
 

@@ -25,9 +25,38 @@ One engine, two caller surfaces:
   obs-build worker contract — argv, root layout, log shape,
   `_statistics`, exit semantics 0-4 — and is not versioned by the
   scheme below. Deleted isolation and caller-owned work (VM
-  types, shell, kill, fetching, signing) refuse at init naming
-  the flag; inert VM plumbing is accepted, ignored, and logged
-  by name.
+  types, shell, fetching, signing) refuse at init naming the
+  flag; inert VM plumbing is accepted, ignored, and logged by
+  name. `--changelog` stamps the recipe's SUSE `.changes` onto
+  the spec through the rpm backend (no `.changes`, or an empty
+  one, builds without a stamp, logged; a malformed or
+  ambiguous one refuses at init; entries order and render by
+  epoch, rendered in the first named zone, as stock converts them;
+  other backends refuse the capability naming it).
+  `--baselibs-internal`, also passed unconditionally, is
+  honoured through the rpm backend as the stock no-op it is
+  where generation would create nothing: no `baselibs.conf`
+  at the sources root (or beside a subdirectory recipe)
+  naming a built package (debuginfo/debugsource variants
+  included) for an architecture with a baselibs target, where
+  a conditional `BuildArch:` counts every architecture the
+  package can build for, a `block!` line suppresses the
+  package it sections, and each config location is judged
+  independently. A naming config that would produce
+  packages refuses at init naming it, as baselibs generation
+  is not honoured yet, and `--baselibs` and other backends
+  refuse naming the capability. Lifecycle verbs are
+  marker-safe: `--wipe` removes only a marked root with no
+  tied processes, no mount under it, and the caller standing
+  outside it; `--kill` signals tied processes and their
+  descendants, rescanning until none remain, so a respawned
+  tied process is signalled too; `--sysrq` refuses —
+  container isolation has no VM kernel. Tied-process
+  verification is Linux `/proc` only, so `--wipe` and
+  `--kill` refuse on other platforms naming the platform, and
+  likewise refuse when enumeration is incomplete (hidepid) or
+  a process that could be a build process started since the
+  root was marked cannot be verified either way.
 
 Both surfaces drive the same engine and report the same stage
 vocabulary: `init`, `install`, `scriptlet`, `build`, `artifacts`.
@@ -99,7 +128,7 @@ marked incomplete); stage timings and counters; log location.
   requiring an undeclared capability are refused at `init`,
   naming the unsupported thing. Nothing unsupported is silently
   ignored or approximated. A request field or dependency flag
-  no layer honours (for example `changelog`, `sccache_store`,
+  no layer honours (for example `sccache_store`,
   `preinstall_image`, or `metadata`) refuses naming the field,
   before the claimed-entry check; on the OBS surface that
   refusal happens before the build root is adopted, laid out,

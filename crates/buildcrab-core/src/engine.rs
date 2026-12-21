@@ -2973,6 +2973,10 @@ mod tests {
             ("release", base.clone().with_release("1").unwrap()),
             ("changelog", base.clone().with_changelog("entry").unwrap()),
             (
+                "baselibs_internal",
+                base.clone().with_baselibs_internal(true),
+            ),
+            (
                 "sccache_store",
                 base.clone()
                     .with_sccache_store(fixture.dir.path().join("cache.tar"))

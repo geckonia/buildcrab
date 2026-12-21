@@ -2919,14 +2919,109 @@ fn prepare_root(context: &BuildContext, recipe: &Recipe) -> Result<(), String> {
     clear_result_markers(root)
 }
 
+/// Whether the distro buildflags ask for full-timestamp
+/// changelog headings. A bare flag is value 1 and the last
+/// entry wins, as in the stock config parser; only value 1
+/// turns the form on.
+fn changelog_full_timestamps(distro: &DistroConfig) -> bool {
+    let mut value: Option<&str> = None;
+    if let Some(flags) = distro.settings().get("buildflags") {
+        for flag in flags {
+            match flag.split_once(':') {
+                Some(("changelogfulltimestamps", rest)) => value = Some(rest),
+                None if flag == "changelogfulltimestamps" => value = Some("1"),
+                _ => {}
+            }
+        }
+    }
+    value == Some("1")
+}
+
+/// Whether changelog headings keep only the mail address: the
+/// stock rule is a nonzero `suse_version`, no nonzero
+/// `is_opensuse` (SLE/ALP define it as 0), and no
+/// `fullname_in_changelog` definition at all. The last macro
+/// definition wins and `%undefine` removes one. A relevant
+/// macro whose value is not a plain number refuses instead of
+/// guessing the heading form from an unexpanded value.
+fn email_only_headings(distro: &DistroConfig) -> Result<bool, String> {
+    let mut values: Vec<(&str, Option<String>)> = Vec::new();
+    if let Some(macros) = distro.settings().get("macros") {
+        for line in macros {
+            let line = line.trim_start();
+            if line.starts_with('#') {
+                continue;
+            }
+            let keyword = |name: &str| {
+                line.strip_prefix(name)
+                    .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                    .map(str::trim_start)
+            };
+            let (rest, undefine) = if let Some(rest) = keyword("%undefine") {
+                (rest, true)
+            } else if let Some(rest) = keyword("%global").or_else(|| keyword("%define")) {
+                (rest, false)
+            } else if let Some(rest) = line.strip_prefix('%') {
+                (rest, false)
+            } else {
+                continue;
+            };
+            let name_len = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let (name, mut rest) = rest.split_at(name_len);
+            if !matches!(
+                name,
+                "suse_version" | "is_opensuse" | "fullname_in_changelog"
+            ) {
+                continue;
+            }
+            if let Some(params) = rest.strip_prefix('(') {
+                let Some(close) = params.find(')') else {
+                    continue;
+                };
+                rest = &params[close + 1..];
+            }
+            let value = if undefine {
+                None
+            } else {
+                Some(rest.trim().to_owned())
+            };
+            values.retain(|(seen, _)| *seen != name);
+            values.push((name, value));
+        }
+    }
+    let value_of = |name: &str| {
+        values
+            .iter()
+            .find(|(seen, _)| *seen == name)
+            .and_then(|(_, value)| value.as_deref())
+    };
+    let nonzero = |name: &str| -> Result<bool, String> {
+        match value_of(name) {
+            None => Ok(false),
+            Some(value) if value.chars().all(|c| c.is_ascii_digit()) => {
+                Ok(value.chars().any(|c| c != '0'))
+            }
+            Some(value) => Err(format!(
+                "distro macro {name} value {value:?} is not a plain number; \
+                 refusing instead of guessing the changelog heading form"
+            )),
+        }
+    };
+    Ok(value_of("fullname_in_changelog").is_none()
+        && nonzero("suse_version")?
+        && !nonzero("is_opensuse")?)
+}
+
 /// The converted `.changes` text for an rpm recipe under
 /// `--changelog`, or `None` when no `.changes` sits beside the
 /// recipe. Selection is exact-stem first (`demo.spec` ->
 /// `demo.changes`), then a single `.changes` in the recipe
 /// directory; several non-exact candidates refuse as ambiguous
 /// instead of guessing. The distro macros decide the stock
-/// email-only heading form (SLE: `suse_version` without
-/// `is_opensuse`/`fullname_in_changelog`); a
+/// email-only heading form (SLE: nonzero `suse_version`,
+/// no nonzero `is_opensuse`, no `fullname_in_changelog`); a
 /// `changelogfulltimestamps` buildflag refuses naming it, as
 /// full-timestamp headings are not modelled.
 fn changelog_from_changes(
@@ -2935,11 +3030,7 @@ fn changelog_from_changes(
     distro: &DistroConfig,
     warnings: &mut Vec<String>,
 ) -> Result<Option<String>, String> {
-    if distro.settings().get("buildflags").is_some_and(|flags| {
-        flags
-            .iter()
-            .any(|flag| flag.split(':').next() == Some("changelogfulltimestamps"))
-    }) {
+    if changelog_full_timestamps(distro) {
         return Err(
             "buildflag changelogfulltimestamps is not supported; refusing              instead of stamping a different changelog heading form"
                 .to_owned(),
@@ -3017,31 +3108,7 @@ fn changelog_from_changes(
             changes_path.display()
         )
     })?;
-    let email_only = {
-        let mut defined: Vec<String> = Vec::new();
-        if let Some(macros) = distro.settings().get("macros") {
-            for line in macros {
-                let line = line.trim_start();
-                let rest = match line
-                    .strip_prefix("%global")
-                    .or_else(|| line.strip_prefix("%define"))
-                {
-                    Some(rest) => rest.trim_start(),
-                    None => line.strip_prefix('%').unwrap_or(line),
-                };
-                let name: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                if !name.is_empty() {
-                    defined.push(name);
-                }
-            }
-        }
-        defined.iter().any(|name| name == "suse_version")
-            && !defined.iter().any(|name| name == "is_opensuse")
-            && !defined.iter().any(|name| name == "fullname_in_changelog")
-    };
+    let email_only = email_only_headings(distro)?;
     let converted = crate::changes::convert_suse_changes(&text, email_only).map_err(|error| {
         format!(
             "{}: {error}",
@@ -4853,6 +4920,85 @@ mod tests {
             );
             assert!(root2.exists());
         }
+    }
+
+    #[test]
+    fn email_only_headings_follow_macro_values() {
+        let distro = |macros: Vec<&str>, flags: Vec<&str>| {
+            DistroConfig::new("default")
+                .unwrap()
+                .with_setting(
+                    "macros",
+                    macros.iter().map(|line| (*line).to_owned()).collect(),
+                )
+                .unwrap()
+                .with_setting(
+                    "buildflags",
+                    flags.iter().map(|flag| (*flag).to_owned()).collect(),
+                )
+                .unwrap()
+        };
+        // ALP/SLE shape: is_opensuse defined as 0 is email-only.
+        assert!(
+            email_only_headings(&distro(
+                vec!["%suse_version 1600", "%is_opensuse 0"],
+                vec![]
+            ))
+            .unwrap()
+        );
+        assert!(email_only_headings(&distro(vec!["%define suse_version 1500"], vec![])).unwrap());
+        // openSUSE shape and the fullname opt-out keep names.
+        assert!(
+            !email_only_headings(&distro(
+                vec!["%suse_version 1699", "%is_opensuse 1"],
+                vec![]
+            ))
+            .unwrap()
+        );
+        assert!(
+            !email_only_headings(&distro(
+                vec!["%suse_version 1500", "%fullname_in_changelog 0"],
+                vec![]
+            ))
+            .unwrap()
+        );
+        assert!(!email_only_headings(&distro(vec![], vec![])).unwrap());
+        // Last definition wins; %undefine removes one.
+        assert!(
+            email_only_headings(&distro(
+                vec![
+                    "%suse_version 1500",
+                    "%is_opensuse 1",
+                    "%is_opensuse 0",
+                    "%fullname_in_changelog 1",
+                    "%undefine fullname_in_changelog",
+                ],
+                vec![]
+            ))
+            .unwrap()
+        );
+        // An unexpanded value refuses instead of guessing.
+        assert!(
+            email_only_headings(&distro(vec!["%suse_version %{?sle_version}"], vec![])).is_err()
+        );
+        // Full timestamps: bare flag and value 1 on, value 0
+        // and a later 0 off.
+        assert!(changelog_full_timestamps(&distro(
+            vec![],
+            vec!["changelogfulltimestamps"]
+        )));
+        assert!(changelog_full_timestamps(&distro(
+            vec![],
+            vec!["changelogfulltimestamps:1"]
+        )));
+        assert!(!changelog_full_timestamps(&distro(
+            vec![],
+            vec!["changelogfulltimestamps:0"]
+        )));
+        assert!(!changelog_full_timestamps(&distro(
+            vec![],
+            vec!["changelogfulltimestamps:1", "changelogfulltimestamps:0"]
+        )));
     }
 
     #[test]

@@ -280,12 +280,15 @@ fn render_date(heading: &Heading) -> Result<String, String> {
 /// One body line in rpm changelog shape: `- item` lines stay,
 /// indented items and continuations keep a two-space indent
 /// (four or more collapse to four), `%` is escaped, a leading
-/// `%%word` on the first line and a leading `#number` on any
+/// `%%word` on the first line and a leading `#` on any
 /// line are bracketed so rpm does not read them as macros or
 /// comments. Mirrors the stock converter's rendering.
 fn render_body_line(line: &str, first: bool) -> String {
     let trimmed = line.trim_end();
-    let rendered = if trimmed.starts_with('-') {
+    let rendered = if first && trimmed.trim_start().starts_with('-') {
+        // The stock converter dedents an indented first item.
+        trimmed.trim_start().to_owned()
+    } else if trimmed.starts_with('-') {
         trimmed.to_owned()
     } else if let Some(rest) = trimmed.trim_start().strip_prefix("- ") {
         format!("  - {rest}")
@@ -303,8 +306,11 @@ fn render_body_line(line: &str, first: bool) -> String {
         let word_end = tail.find(|c: char| c.is_whitespace()).unwrap_or(tail.len());
         return format!("{head}[{}]{}", &tail[..word_end], &tail[word_end..]);
     }
-    if tail.starts_with('#') && tail[1..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        let digits = tail[1..]
+    if let Some(rest) = tail.strip_prefix('#') {
+        // rpm reads an unbracketed leading # as a comment and
+        // drops the line, digits or not; the stock converter
+        // brackets the # and any digits after it.
+        let digits = rest
             .find(|c: char| !c.is_ascii_digit())
             .map(|index| index + 1)
             .unwrap_or(tail.len());
@@ -366,6 +372,17 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
             convert_suse_changes(text, false).unwrap(),
             "* Fri Jun  7 2013 First Last <first.last@example.com>\n\
              - top\n  - nested\n    deep\n"
+        );
+    }
+
+    #[test]
+    fn hash_lines_are_bracketed_and_first_item_dedents() {
+        let text = "Mon Dec  1 2025 - a@example.com\n\n  - first indented\n\
+                    #1234 reference\n#hashtag note\n  # indented\n";
+        assert_eq!(
+            convert_suse_changes(text, false).unwrap(),
+            "* Mon Dec  1 2025 a@example.com\n- first indented\n\
+             \x20\x20[#1234] reference\n  [#]hashtag note\n  [#] indented\n"
         );
     }
 

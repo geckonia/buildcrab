@@ -26,10 +26,7 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> 
     let mut text = serde_json::to_string_pretty(value)
         .map_err(|error| format!("cannot serialize {}: {error}", path.display()))?;
     text.push('\n');
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
+    let parent = parent_dir(path);
     let mut temp = tempfile::NamedTempFile::new_in(parent)
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     temp.write_all(text.as_bytes())
@@ -38,6 +35,16 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> 
     temp.persist(path)
         .map_err(|error| format!("cannot write {}: {}", path.display(), error.error))?;
     Ok(())
+}
+
+/// Directory the temporary file is created in: the target's
+/// parent, so the rename stays on one filesystem, or `.` for a
+/// bare file name with no parent component.
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 /// Write a stable refusal verdict for failures before the engine
@@ -247,5 +254,12 @@ mod tests {
                 .as_bool()
                 .is_none_or(|unchanged| !unchanged)
         );
+    }
+
+    #[test]
+    fn parent_dir_is_the_targets_directory() {
+        assert_eq!(parent_dir(Path::new("sub/info.json")), Path::new("sub"));
+        assert_eq!(parent_dir(Path::new("/info.json")), Path::new("/"));
+        assert_eq!(parent_dir(Path::new("info.json")), Path::new("."));
     }
 }

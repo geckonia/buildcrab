@@ -201,6 +201,15 @@ fn destination_name(origin: &InputSource) -> Option<String> {
             .to_owned(),
         InputSource::Generated => return None,
     };
+    literal_name(name)
+}
+
+/// A declared name is a literal staging file name only when it
+/// carries no macro, separator, or control character and is not
+/// a dot component. Extraction above cannot produce every one
+/// of these spellings today; the check is the contract for any
+/// origin that can.
+fn literal_name(name: String) -> Option<String> {
     if name.contains('%')
         || name.contains('/')
         || name.contains('\\')
@@ -374,5 +383,149 @@ mod tests {
         let report = plan.verify(&duplicated);
         assert!(!report.is_complete());
         assert_eq!(report.extra, [present[0].clone()]);
+    }
+
+    #[test]
+    fn layout_directories_and_arch_paths() {
+        let layout = TopdirLayout::new("topdir");
+        assert_eq!(
+            layout.directories(),
+            [
+                PathBuf::from("topdir/SOURCES"),
+                PathBuf::from("topdir/SPECS"),
+                PathBuf::from("topdir/BUILD"),
+                PathBuf::from("topdir/BUILDROOT"),
+                PathBuf::from("topdir/RPMS"),
+                PathBuf::from("topdir/SRPMS"),
+            ]
+        );
+        // A `.` topdir is the root itself: bare directory names.
+        let root = TopdirLayout::new(".");
+        assert_eq!(root.directories()[0], PathBuf::from("SOURCES"));
+        assert_eq!(
+            layout.rpms_for_arch("x86_64").unwrap(),
+            PathBuf::from("topdir/RPMS/x86_64")
+        );
+        for arch in ["", "../x86_64", "x86_64/sub", "-x86_64"] {
+            assert!(layout.rpms_for_arch(arch).is_err(), "{arch:?}");
+        }
+    }
+
+    #[test]
+    fn staged_kinds_and_labels() {
+        for (kind, name) in [
+            (StagedKind::Recipe, "recipe"),
+            (StagedKind::Source, "source"),
+            (StagedKind::Patch, "patch"),
+            (StagedKind::Include, "include"),
+        ] {
+            assert_eq!(kind.as_str(), name);
+        }
+        for (label, kind) in [
+            ("Patch0", StagedKind::Patch),
+            ("patchlist0", StagedKind::Patch),
+            ("include0", StagedKind::Include),
+            ("Source0", StagedKind::Source),
+            ("sourcelist0", StagedKind::Source),
+        ] {
+            assert_eq!(kind_for_label(label), kind, "{label}");
+        }
+    }
+
+    #[test]
+    fn destination_names_must_be_literal() {
+        for name in [
+            "%{name}-1.tar.gz",
+            "a/b.tar.gz",
+            "a\\b.tar.gz",
+            "a\u{1}b.tar.gz",
+            ".",
+            "..",
+        ] {
+            assert_eq!(literal_name(name.to_owned()), None, "{name:?}");
+        }
+        assert_eq!(
+            literal_name("demo-1.tar.gz".to_owned()).as_deref(),
+            Some("demo-1.tar.gz")
+        );
+        // The same contract through each origin kind.
+        assert_eq!(
+            destination_name(&InputSource::File(PathBuf::from("a/demo.tar.gz"))).as_deref(),
+            Some("demo.tar.gz")
+        );
+        // Backslash is a separator only on Windows, where
+        // file_name extraction already strips it; elsewhere
+        // the literal check refuses the spelling.
+        #[cfg(not(windows))]
+        assert_eq!(
+            destination_name(&InputSource::File(PathBuf::from("a\\b.tar.gz"))),
+            None
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            destination_name(&InputSource::File(PathBuf::from("a\\b.tar.gz"))).as_deref(),
+            Some("b.tar.gz")
+        );
+        assert_eq!(destination_name(&InputSource::Generated), None);
+        assert_eq!(
+            destination_name(&InputSource::Url("https://example.invalid/dir/".to_owned())),
+            None
+        );
+        assert_eq!(
+            destination_name(&InputSource::Url("not a url".to_owned())),
+            None
+        );
+    }
+
+    #[test]
+    fn excluded_inputs_stay_out_of_the_srpm() {
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\n\
+             Source0: demo.tar.gz\nSource1: extra.tar.gz\n\
+             Patch0: fix.patch\nPatch1: other.patch\n\
+             NoSource: 1\nNoPatch: 1\n",
+        )
+        .unwrap();
+        let plan = staging_plan(&RpmConfig::default(), &request(), &summary).unwrap();
+        let included: Vec<(&str, bool)> = plan
+            .entries
+            .iter()
+            .map(|entry| (entry.label.as_str(), entry.include_in_srpm))
+            .collect();
+        assert_eq!(
+            included,
+            [
+                ("recipe", true),
+                ("Source0", true),
+                ("Source1", false),
+                ("Patch0", true),
+                ("Patch1", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn verify_reports_missing_extra_and_unresolved() {
+        let summary =
+            parse_spec("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n").unwrap();
+        let plan = staging_plan(&RpmConfig::default(), &request(), &summary).unwrap();
+        let present: Vec<PathBuf> = plan
+            .entries
+            .iter()
+            .filter_map(|entry| entry.destination.clone())
+            .collect();
+        assert!(plan.verify(&present).is_complete());
+        let missing = plan.verify(&present[..1]);
+        assert_eq!(missing.missing, [present[1].clone()]);
+        assert!(missing.extra.is_empty() && missing.unresolved.is_empty());
+        assert!(!missing.is_complete());
+        let mut with_extra = present.clone();
+        with_extra.push(PathBuf::from("topdir/SOURCES/stray"));
+        let extra = plan.verify(&with_extra);
+        assert_eq!(extra.extra, [PathBuf::from("topdir/SOURCES/stray")]);
+        assert!(extra.missing.is_empty() && extra.unresolved.is_empty());
+        assert!(!extra.is_complete());
+        assert!(plan.unresolved().is_empty());
+        assert!(plan.entries.iter().all(|entry| !entry.unresolved()));
     }
 }

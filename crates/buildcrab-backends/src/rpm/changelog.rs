@@ -50,6 +50,11 @@ pub fn stamp_changelog(spec: &str, changelog: &str) -> Result<String, BackendErr
             if let Some(hazard) = &line.hazards.changelog {
                 return Err(refuse(hazard));
             }
+            if line.kind == LineKind::DefinitionContinuation {
+                // Consumed as definition or %dnl body text;
+                // it drops with the old section.
+                continue;
+            }
             // The old section ends only at a real section
             // header. Any other `%word` line inside it -- a
             // conditional, `%define`, `%include`, an unknown

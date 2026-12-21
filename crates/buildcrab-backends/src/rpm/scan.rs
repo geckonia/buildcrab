@@ -449,7 +449,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             // backslash continuation, consuming the next line
             // as body.
             let mut logical = trimmed.to_owned();
-            if has_plain_definition(trimmed) {
+            if has_plain_definition(trimmed) || has_top_level_dnl(trimmed) {
                 let mut lookahead = index;
                 let mut continues = definition_continues(text);
                 while continues && lookahead < physical.len() {
@@ -544,7 +544,9 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         // backslash continuation lines as body, like a
         // definition line.
         let mut logical = trimmed.to_owned();
-        if has_plain_definition(trimmed) && definition_continues(text) {
+        if (has_plain_definition(trimmed) || has_top_level_dnl(trimmed))
+            && definition_continues(text)
+        {
             let mut lookahead = index;
             let mut continues = definition_continues(text);
             while continues && lookahead < physical.len() {
@@ -597,15 +599,21 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
     }
 }
 
-/// rpm whitespace is ASCII whitespace: a non-ASCII space
-/// neither indents a section nor separates a directive from
-/// its argument.
+/// rpm whitespace is ASCII whitespace plus vertical tab:
+/// a non-ASCII space neither indents a section nor
+/// separates a directive from its argument, while VT and
+/// FF indent directives and glue empty expansions like a
+/// space.
+fn is_rpm_whitespace(c: char) -> bool {
+    c.is_ascii_whitespace() || c == '\u{b}'
+}
+
 fn trim_ascii_start(text: &str) -> &str {
-    text.trim_start_matches(|c: char| c.is_ascii_whitespace())
+    text.trim_start_matches(is_rpm_whitespace)
 }
 
 fn starts_ascii_whitespace(text: &str) -> bool {
-    text.starts_with(|c: char| c.is_ascii_whitespace())
+    text.starts_with(is_rpm_whitespace)
 }
 
 /// Whether a macro definition line continues on the next
@@ -687,6 +695,45 @@ fn definition_body_lines(body: &str) -> &str {
         offset += 1;
     }
     &body[..end]
+}
+
+/// End of the inert text a `%dnl` at `start` consumes:
+/// the rest of its line plus each backslash-continuation
+/// line, which rpm consumes with it when the `%dnl` is
+/// reached mid-text.
+fn skip_inert_lines(text: &str, start: usize) -> usize {
+    let mut end = start;
+    loop {
+        match text[end..].find('\n') {
+            Some(offset) if definition_continues(&text[end..end + offset]) => {
+                end += offset + 1;
+            }
+            Some(offset) => return end + offset,
+            None => return text.len(),
+        }
+    }
+}
+
+/// Whether `text` carries a top-level plain `%dnl`, whose
+/// backslash continuation line rpm consumes mid-text.
+fn has_top_level_dnl(text: &str) -> bool {
+    let mut index = 0;
+    while index < text.len() {
+        if text.as_bytes()[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        let construct = parse_construct(text, index);
+        if let ConstructKind::Plain { name } = construct.kind {
+            match name {
+                "dnl" => return true,
+                "define" | "global" => return false,
+                _ => {}
+            }
+        }
+        index = construct.end.max(index + 1);
+    }
+    false
 }
 
 /// Whether `text` carries a plain definition at the top
@@ -1197,11 +1244,9 @@ impl Scanner {
                         }
                     }
                     "dnl" => {
-                        // The rest of the line is inert.
-                        index = text[index..]
-                            .find('\n')
-                            .map(|offset| index + offset)
-                            .unwrap_or(text.len());
+                        // The rest of the line and its
+                        // continuation lines are inert.
+                        index = skip_inert_lines(text, index);
                         continue;
                     }
                     _ => {}
@@ -1220,7 +1265,7 @@ impl Scanner {
                         }
                     }
                     ("undefine", Some(argument)) => {
-                        let name = argument.trim_matches(|c: char| c.is_ascii_whitespace());
+                        let name = argument.trim_matches(is_rpm_whitespace);
                         if !conditional
                             && !is_conditional
                             && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -1445,7 +1490,7 @@ impl Scanner {
         let mut empty_prefix = matches!(position, Position::Header { .. });
         while index < text.len() {
             if text.as_bytes()[index] != b'%' {
-                if !text.as_bytes()[index].is_ascii_whitespace() {
+                if !is_rpm_whitespace(text.as_bytes()[index] as char) {
                     first = false;
                     empty_prefix = false;
                 }
@@ -1456,11 +1501,9 @@ impl Scanner {
             let construct = parse_construct(text, index);
             if let ConstructKind::Plain { name } = construct.kind {
                 if name == "dnl" {
-                    // The rest of the line is inert.
-                    index = text[construct.end..]
-                        .find('\n')
-                        .map(|offset| construct.end + offset)
-                        .unwrap_or(text.len());
+                    // The rest of the line and its
+                    // continuation lines are inert.
+                    index = skip_inert_lines(text, construct.end);
                     first = false;
                     empty_prefix = false;
                     continue;
@@ -1626,6 +1669,7 @@ impl Scanner {
         match kind {
             ConstructKind::Plain { name } => {
                 raw.starts_with("%?")
+                    || raw.starts_with("%!?")
                     || matches!(*name, "nil" | "dnl" | "verbose" | "echo" | "warn")
                     || self.body_is_empty(name, visited)
             }
@@ -1646,19 +1690,21 @@ impl Scanner {
                             | "global"
                             | "undefine"
                     )
-                    || self.body_is_empty(name, visited)
-                    || argument.is_some_and(|argument| {
-                        // A parameter-argument body expands
-                        // to its argument, which can be empty.
-                        self.bodies.get(*name).is_some_and(|bodies| {
-                            bodies.iter().any(|body| {
-                                matches!(
-                                    body.trim_matches(|c: char| c.is_ascii_whitespace()),
-                                    "%1" | "%*" | "%{1}"
-                                )
+                    || match argument {
+                        None => self.body_is_empty(name, visited),
+                        Some(argument) => {
+                            // The body expands with this
+                            // argument; a parameter reference
+                            // in it is empty only when the
+                            // argument can be.
+                            let argument_empty = self.text_is_empty(argument, visited, true);
+                            self.bodies.get(*name).is_some_and(|bodies| {
+                                bodies
+                                    .iter()
+                                    .any(|body| self.text_is_empty(body, visited, argument_empty))
                             })
-                        }) && self.text_is_empty(argument, visited)
-                    })
+                        }
+                    }
             }
             _ => false,
         }
@@ -1675,7 +1721,9 @@ impl Scanner {
             return false;
         }
         visited.push(name.to_owned());
-        let empty = bodies.iter().any(|body| self.text_is_empty(body, visited));
+        let empty = bodies
+            .iter()
+            .any(|body| self.text_is_empty(body, visited, true));
         visited.pop();
         empty
     }
@@ -1683,24 +1731,37 @@ impl Scanner {
     /// Whether text can expand to nothing: only empty
     /// constructs, whitespace, continuation joins, and
     /// `%dnl` line tails.
-    fn text_is_empty(&self, text: &str, visited: &mut Vec<String>) -> bool {
+    fn text_is_empty(&self, text: &str, visited: &mut Vec<String>, param_empty: bool) -> bool {
         let mut index = 0;
         while index < text.len() {
             let byte = text.as_bytes()[index];
             if byte == b'%' {
+                // A parameter reference expands to the
+                // invocation argument, which can be empty.
+                let next = text.as_bytes().get(index + 1).copied();
+                if matches!(next, Some(b'1'..=b'9') | Some(b'*'))
+                    || text[index..].starts_with("%{1}")
+                {
+                    if !param_empty {
+                        return false;
+                    }
+                    index += if text[index..].starts_with("%{1}") {
+                        4
+                    } else {
+                        2
+                    };
+                    continue;
+                }
                 let construct = parse_construct(text, index);
                 if let ConstructKind::Plain { name: "dnl" } = construct.kind {
-                    index = text[construct.end..]
-                        .find('\n')
-                        .map(|offset| construct.end + offset)
-                        .unwrap_or(text.len());
+                    index = skip_inert_lines(text, construct.end);
                     continue;
                 }
                 if !self.construct_is_empty(&construct.kind, &text[index..construct.end], visited) {
                     return false;
                 }
                 index = construct.end.max(index + 1);
-            } else if byte.is_ascii_whitespace() {
+            } else if is_rpm_whitespace(byte as char) {
                 index += 1;
             } else if byte == b'\\' && text[index + 1..].starts_with('\n') {
                 index += 2;
@@ -2604,6 +2665,49 @@ mod tests {
             "%define setter %{define:oldlog %changelog}\n%description\nfoo %global x y \\\n%setter\n%oldlog\n- old\n",
         ));
         assert!(changelog, "mid-text global continuation setter");
+    }
+
+    #[test]
+    fn empty_dnl_and_vt_siblings_refuse() {
+        for form in [
+            "%define e %!?undefzz\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e(x) %1%{nil}\n%{e:} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e(x) %{nil}%1\n%{e:} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e(x) %1 %1\n%{e:} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e(x) %*%{nil}\n%{e:} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%{nil}\u{b}%if 0\n%package sub\nSummary: sub\n%endif\n",
+        ] {
+            let (_, package, _) = hazards(&spec(form));
+            assert!(package, "package hazard for {form:?}");
+        }
+        // VT-indented %if is a literal conditional: depth counts.
+        let text = spec("\u{b}%if 0\n%package sub\nSummary: sub\n%endif\n");
+        assert_eq!(scan_spec(&text).package_headers, vec![true]);
+        let (_, _, include) = hazards(&spec("%{nil}\u{b}%include file\n"));
+        assert!(include, "VT empty glue include");
+        let (_, _, include) = hazards(&spec("\u{b}%include file\n"));
+        assert!(include, "VT indented include");
+        // Mid-text %dnl consumes its continuation line: the
+        // consumed %package is not a literal header.
+        for form in [
+            "%description\nfoo %dnl x \\\n%package sub\nSummary: sub\n",
+            "# foo %dnl x \\\n%package sub\nSummary: sub\n",
+            "%prep\nfoo %dnl x \\\n%package sub\nSummary: sub\n",
+        ] {
+            let text = spec(form);
+            assert!(
+                scan_spec(&text).package_headers.is_empty(),
+                "dnl-consumed package for {form:?}"
+            );
+        }
+        let text = spec("%files\n/usr/bin/demo\nfoo %dnl x \\\n%changelog\n- old\n");
+        assert!(
+            scan_spec(&text)
+                .lines
+                .iter()
+                .all(|line| line.section != Some("changelog")),
+            "dnl-consumed changelog is not a section"
+        );
     }
 
     #[test]

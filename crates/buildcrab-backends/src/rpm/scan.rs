@@ -68,6 +68,7 @@
 //!   scan has never heard of refuses instead of slipping a
 //!   spelling past an enumeration.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 /// Which unrepresentable declaration a hazard threatens.
@@ -379,6 +380,9 @@ impl Position {
 
 /// Sequential scan state: macro taint in definition order.
 struct Scanner {
+    /// Nested-argument descent depth, bounded so deeply
+    /// nested constructs refuse instead of overflowing.
+    recursion: Cell<usize>,
     tainted: HashMap<String, Taint>,
     defined: HashSet<String>,
     /// Definition bodies in order, for judging what a glued
@@ -388,9 +392,58 @@ struct Scanner {
     depth: i32,
 }
 
+/// Whether a line opens with an uncertain-empty expansion
+/// glued to `%dnl`: consumption depends on the actual
+/// expansion, so a following section/directive line
+/// refuses fail-closed.
+fn uncertain_glued_dnl(text: &str, scanner: &Scanner) -> bool {
+    if !text.starts_with('%') {
+        return false;
+    }
+    let first = parse_construct(text, 0);
+    if first.end >= text.len() {
+        return false;
+    }
+    let second = parse_construct(text, first.end);
+    matches!(second.kind, ConstructKind::Plain { name: "dnl" })
+        && scanner.construct_is_empty(&first.kind, &text[..first.end], &mut Vec::new())
+        && !scanner.construct_must_be_empty(&first.kind, &text[..first.end], &mut Vec::new())
+}
+
+/// Hazards when a `%dnl` continuation line is a directive,
+/// definition, or include line rpm still executes in this
+/// position: definitions and loads execute under every
+/// consuming `%dnl`, and an indented `%dnl` does not guard
+/// a following directive or include either.
+fn dnl_continuation_hazards(next_line: &str, indented_dnl: bool) -> Hazards {
+    let mut hazards = Hazards::default();
+    let trimmed = trim_ascii_start(next_line);
+    let Some((name, _)) = directive_name(trimmed) else {
+        return hazards;
+    };
+    let lowered = name.to_ascii_lowercase();
+    if matches!(lowered.as_str(), "define" | "global") {
+        hazards.add_both(HazardKind::Generation, format!("%{lowered}"));
+    } else if lowered == "load" {
+        hazards.add_include("%load".to_owned());
+    } else if indented_dnl
+        && DIRECTIVES
+            .iter()
+            .any(|directive| directive.eq_ignore_ascii_case(name))
+    {
+        if lowered == "include" {
+            hazards.add_include("%include".to_owned());
+        } else {
+            hazards.add_both(HazardKind::LiteralSection, format!("%{lowered}"));
+        }
+    }
+    hazards
+}
+
 pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
     let physical: Vec<&str> = source.lines().collect();
     let mut scanner = Scanner {
+        recursion: Cell::new(0),
         tainted: HashMap::new(),
         defined: HashSet::new(),
         bodies: HashMap::new(),
@@ -472,7 +525,21 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 in_continuation = definition_continues(text);
                 continuation_chains = chain;
             }
-            let hazards = scanner.scan_comment(&logical);
+            let mut hazards = scanner.scan_comment(&logical);
+            if !has_plain_definition(trimmed)
+                && has_top_level_dnl(trimmed, false, &scanner)
+                && definition_continues(text)
+                && index < physical.len()
+            {
+                hazards.merge(dnl_continuation_hazards(physical[index], false));
+            }
+            if uncertain_glued_dnl(trimmed, &scanner)
+                && definition_continues(text)
+                && index < physical.len()
+                && directive_name(trim_ascii_start(physical[index])).is_some()
+            {
+                hazards.add_both(HazardKind::Generation, "%dnl".to_owned());
+            }
             include_present |= hazards.include;
             lines.push(ScannedLine {
                 text,
@@ -577,7 +644,23 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         scanner.register_side_effects(&logical, depth_before > 0);
         // Analyse the logical line so a mid-text %global's
         // continuation lines are judged as executed.
-        let hazards = scanner.analyse(&logical, Position::Header { represented: true });
+        let mut hazards = scanner.analyse(&logical, Position::Header { represented: true });
+        if !has_plain_definition(trimmed)
+            && has_top_level_dnl(trimmed, text.starts_with(is_rpm_whitespace), &scanner)
+            && definition_continues(text)
+            && index < physical.len()
+        {
+            let indented_dnl = text.starts_with(is_rpm_whitespace)
+                && directive_name(trimmed).is_some_and(|(name, _)| name == "dnl");
+            hazards.merge(dnl_continuation_hazards(physical[index], indented_dnl));
+        }
+        if uncertain_glued_dnl(trimmed, &scanner)
+            && definition_continues(text)
+            && index < physical.len()
+            && directive_name(trim_ascii_start(physical[index])).is_some()
+        {
+            hazards.add_both(HazardKind::Generation, "%dnl".to_owned());
+        }
         include_present |= hazards.include;
         if section == Some("package") {
             package_headers.push(depth_before > 0);
@@ -810,7 +893,7 @@ fn has_top_level_dnl(text: &str, indented: bool, scanner: &Scanner) -> bool {
             previous = Some((
                 index,
                 construct.end,
-                scanner.construct_is_empty(
+                scanner.construct_must_be_empty(
                     &construct.kind,
                     &text[index..construct.end],
                     &mut Vec::new(),
@@ -820,8 +903,8 @@ fn has_top_level_dnl(text: &str, indented: bool, scanner: &Scanner) -> bool {
             previous = Some((
                 index,
                 construct.end,
-                &text[index..construct.end] == "%-"
-                    || scanner.construct_is_empty(
+                text[index..].starts_with("%-")
+                    || scanner.construct_must_be_empty(
                         &construct.kind,
                         &text[index..construct.end],
                         &mut Vec::new(),
@@ -916,6 +999,10 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
         return other;
     };
     match next {
+        b'-' => Construct {
+            end: start + 2,
+            kind: ConstructKind::Other,
+        },
         b'%' => Construct {
             end: start + 2,
             kind: ConstructKind::Escaped,
@@ -1075,6 +1162,17 @@ fn name_target(name: &str) -> Option<Option<Target>> {
 }
 
 impl Scanner {
+    /// Enter one nested-descent level; false past the bound.
+    fn enter(&self) -> bool {
+        let depth = self.recursion.get() + 1;
+        self.recursion.set(depth);
+        depth <= 64
+    }
+
+    fn leave(&self) {
+        self.recursion.set(self.recursion.get().saturating_sub(1));
+    }
+
     /// Register a definition's taint. A conditional
     /// definition may or may not take effect, so its taint
     /// ORs with whatever stands; an unconditional one
@@ -1122,6 +1220,21 @@ impl Scanner {
     /// definition happens at all, so an invocation argument
     /// can land in a defined body.
     fn body_effects(&self, text: &str) -> Taint {
+        if !self.enter() {
+            self.leave();
+            return Taint {
+                changelog: true,
+                package: true,
+                defines: true,
+                ..Taint::default()
+            };
+        }
+        let effects = self.body_effects_inner(text);
+        self.leave();
+        effects
+    }
+
+    fn body_effects_inner(&self, text: &str) -> Taint {
         let mut effects = Taint::default();
         let mut index = 0;
         while index < text.len() {
@@ -1296,6 +1409,15 @@ impl Scanner {
     /// inside a conditional value or a generation argument
     /// may or may not execute, so they OR their taint.
     fn register_side_effects(&mut self, text: &str, conditional: bool) {
+        if !self.enter() {
+            self.leave();
+            return;
+        }
+        self.register_side_effects_inner(text, conditional);
+        self.leave();
+    }
+
+    fn register_side_effects_inner(&mut self, text: &str, conditional: bool) {
         let mut index = 0;
         while index < text.len() {
             if text.as_bytes()[index] != b'%' {
@@ -1483,6 +1605,18 @@ impl Scanner {
     /// and generation without a definition path stay inert
     /// in a comment.
     fn comment_hazards(&self, text: &str) -> Hazards {
+        if !self.enter() {
+            self.leave();
+            let mut hazards = Hazards::default();
+            hazards.add_both(HazardKind::UnknownForm, "%{...}".to_owned());
+            return hazards;
+        }
+        let hazards = self.comment_hazards_inner(text);
+        self.leave();
+        hazards
+    }
+
+    fn comment_hazards_inner(&self, text: &str) -> Hazards {
         let mut hazards = Hazards::default();
         let mut index = 0;
         while index < text.len() {
@@ -1607,6 +1741,18 @@ impl Scanner {
 
     /// Analyse text in a position, returning its hazards.
     fn analyse(&self, text: &str, position: Position) -> Hazards {
+        if !self.enter() {
+            self.leave();
+            let mut hazards = Hazards::default();
+            hazards.add_both(HazardKind::UnknownForm, "%{...}".to_owned());
+            return hazards;
+        }
+        let hazards = self.analyse_inner(text, position);
+        self.leave();
+        hazards
+    }
+
+    fn analyse_inner(&self, text: &str, position: Position) -> Hazards {
         let mut hazards = Hazards::default();
         if matches!(position, Position::Header { .. }) || position.counts_anywhere() {
             hazards.merge(self.composition_hazards(text, position));
@@ -1665,7 +1811,8 @@ impl Scanner {
                 &construct.kind,
                 &text[index..construct.end],
                 &mut Vec::new(),
-            );
+            ) || (matches!(construct.kind, ConstructKind::Other)
+                && text[index..].starts_with("%-"));
             if !empty_output {
                 empty_prefix = false;
             }
@@ -1797,7 +1944,17 @@ impl Scanner {
         raw: &str,
         visited: &mut Vec<String>,
     ) -> bool {
-        if visited.len() >= 64 {
+        self.construct_is_empty_depth(kind, raw, visited, 0)
+    }
+
+    fn construct_is_empty_depth(
+        &self,
+        kind: &ConstructKind,
+        raw: &str,
+        visited: &mut Vec<String>,
+        depth: usize,
+    ) -> bool {
+        if depth >= 64 || visited.len() >= 64 {
             return true;
         }
         match kind {
@@ -1815,7 +1972,7 @@ impl Scanner {
                             | "global"
                             | "undefine"
                     )
-                    || self.body_is_empty(name, visited)
+                    || self.body_is_empty_depth(name, visited, depth)
             }
             ConstructKind::Brace {
                 name,
@@ -1834,8 +1991,12 @@ impl Scanner {
                             | "global"
                             | "undefine"
                     )
+                    || (TRANSFORMING_BUILTINS.contains(name)
+                        && argument.is_some_and(|argument| {
+                            self.text_is_empty_depth(argument, visited, true, depth + 1)
+                        }))
                     || match argument {
-                        None => self.body_is_empty(name, visited),
+                        None => self.body_is_empty_depth(name, visited, depth),
                         Some(argument) => {
                             // The body expands with this
                             // argument; a parameter reference
@@ -1847,26 +2008,181 @@ impl Scanner {
                             if visited.iter().any(|seen| seen == name) {
                                 return false;
                             }
+                            let argument_empty =
+                                self.text_is_empty_depth(argument, visited, true, depth + 1);
                             visited.push((*name).to_owned());
-                            let argument_empty = self.text_is_empty(argument, visited, true);
                             let empty = self.bodies.get(*name).is_some_and(|bodies| {
-                                bodies
-                                    .iter()
-                                    .any(|body| self.text_is_empty(body, visited, argument_empty))
+                                bodies.iter().any(|body| {
+                                    self.text_is_empty_depth(
+                                        body,
+                                        visited,
+                                        argument_empty,
+                                        depth + 1,
+                                    )
+                                })
                             });
                             visited.pop();
                             empty
                         }
                     }
             }
+            ConstructKind::Other => raw == "%-",
             _ => false,
         }
+    }
+
+    /// Whether a construct's expansion is certainly empty:
+    /// the glued-%dnl non-consumption judgement, where
+    /// can-be-empty is the wrong direction. Conditional
+    /// forms and any-body conditional definitions are
+    /// uncertain, not must-be-empty.
+    fn construct_must_be_empty(
+        &self,
+        kind: &ConstructKind,
+        raw: &str,
+        visited: &mut Vec<String>,
+    ) -> bool {
+        self.construct_must_be_empty_depth(kind, raw, visited, 0)
+    }
+
+    fn construct_must_be_empty_depth(
+        &self,
+        kind: &ConstructKind,
+        raw: &str,
+        visited: &mut Vec<String>,
+        depth: usize,
+    ) -> bool {
+        if depth >= 64 {
+            return false;
+        }
+        match kind {
+            ConstructKind::Plain { name } => {
+                matches!(
+                    *name,
+                    "nil" | "dnl" | "verbose" | "echo" | "warn" | "define" | "global" | "undefine"
+                ) || self.body_must_be_empty(name, visited, depth)
+            }
+            ConstructKind::Brace {
+                name,
+                conditional,
+                argument,
+            } => {
+                if *conditional {
+                    return false;
+                }
+                if matches!(
+                    *name,
+                    "nil" | "dnl" | "verbose" | "echo" | "warn" | "define" | "global" | "undefine"
+                ) {
+                    return true;
+                }
+                if TRANSFORMING_BUILTINS.contains(name) {
+                    return argument.is_some_and(|argument| {
+                        self.text_must_be_empty(argument, visited, true, depth + 1)
+                    });
+                }
+                match argument {
+                    None => self.body_must_be_empty(name, visited, depth),
+                    Some(argument) => {
+                        if visited.iter().any(|seen| seen == name) {
+                            return false;
+                        }
+                        let argument_empty =
+                            self.text_must_be_empty(argument, visited, true, depth + 1);
+                        visited.push((*name).to_owned());
+                        let empty = self.bodies.get(*name).is_some_and(|bodies| {
+                            bodies.iter().all(|body| {
+                                self.text_must_be_empty(body, visited, argument_empty, depth + 1)
+                            })
+                        });
+                        visited.pop();
+                        empty
+                    }
+                }
+            }
+            ConstructKind::Other => raw == "%-",
+            _ => false,
+        }
+    }
+
+    fn body_must_be_empty(&self, name: &str, visited: &mut Vec<String>, depth: usize) -> bool {
+        let Some(bodies) = self.bodies.get(name) else {
+            return false;
+        };
+        if visited.iter().any(|seen| seen == name) {
+            return false;
+        }
+        visited.push(name.to_owned());
+        let empty = bodies
+            .iter()
+            .all(|body| self.text_must_be_empty(body, visited, true, depth + 1));
+        visited.pop();
+        empty
+    }
+
+    fn text_must_be_empty(
+        &self,
+        text: &str,
+        visited: &mut Vec<String>,
+        param_empty: bool,
+        depth: usize,
+    ) -> bool {
+        if depth >= 64 {
+            return false;
+        }
+        let mut index = 0;
+        while index < text.len() {
+            let byte = text.as_bytes()[index];
+            if byte == b'%' {
+                let next = text.as_bytes().get(index + 1).copied();
+                if matches!(next, Some(b'1'..=b'9') | Some(b'*'))
+                    || text[index..].starts_with("%{1}")
+                {
+                    if !param_empty {
+                        return false;
+                    }
+                    index += if text[index..].starts_with("%{1}") {
+                        4
+                    } else {
+                        2
+                    };
+                    continue;
+                }
+                let construct = parse_construct(text, index);
+                if let ConstructKind::Plain { name } = construct.kind
+                    && matches!(name, "dnl" | "define" | "global" | "undefine")
+                {
+                    index = if name == "dnl" {
+                        skip_inert_lines(text, construct.end)
+                    } else {
+                        skip_definition_lines(text, construct.end)
+                    };
+                    continue;
+                }
+                if !self.construct_must_be_empty_depth(
+                    &construct.kind,
+                    &text[index..construct.end],
+                    visited,
+                    depth + 1,
+                ) {
+                    return false;
+                }
+                index = construct.end.max(index + 1);
+            } else if is_rpm_whitespace(byte as char) {
+                index += 1;
+            } else if byte == b'\\' && text[index + 1..].starts_with('\n') {
+                index += 2;
+            } else {
+                return false;
+            }
+        }
+        true
     }
 
     /// Whether any tracked body of `name` can expand to
     /// nothing. A conditional definition may or may not
     /// take effect, so can-be-empty is any body, not all.
-    fn body_is_empty(&self, name: &str, visited: &mut Vec<String>) -> bool {
+    fn body_is_empty_depth(&self, name: &str, visited: &mut Vec<String>, depth: usize) -> bool {
         if visited.len() >= 64 {
             // Past the bound the expansion cannot be ruled
             // non-empty; refuse as empty rather than recurse.
@@ -1881,7 +2197,7 @@ impl Scanner {
         visited.push(name.to_owned());
         let empty = bodies
             .iter()
-            .any(|body| self.text_is_empty(body, visited, true));
+            .any(|body| self.text_is_empty_depth(body, visited, true, depth + 1));
         visited.pop();
         empty
     }
@@ -1889,7 +2205,16 @@ impl Scanner {
     /// Whether text can expand to nothing: only empty
     /// constructs, whitespace, continuation joins, and
     /// `%dnl` line tails.
-    fn text_is_empty(&self, text: &str, visited: &mut Vec<String>, param_empty: bool) -> bool {
+    fn text_is_empty_depth(
+        &self,
+        text: &str,
+        visited: &mut Vec<String>,
+        param_empty: bool,
+        depth: usize,
+    ) -> bool {
+        if depth >= 64 {
+            return true;
+        }
         let mut index = 0;
         while index < text.len() {
             let byte = text.as_bytes()[index];
@@ -2080,7 +2405,7 @@ impl Scanner {
                 }
                 if *conditional {
                     return match argument {
-                        Some(value) => self.text_fragments(value, depth, visited),
+                        Some(value) => self.text_fragments(value, depth + 1, visited),
                         None => self
                             .body_fragments(name, depth, visited)
                             .unwrap_or_else(|| (name.to_ascii_lowercase(), false)),
@@ -2093,7 +2418,7 @@ impl Scanner {
                         || TRANSFORMING_BUILTINS.contains(name) =>
                     {
                         match argument {
-                            Some(argument) => self.text_fragments(argument, depth, visited),
+                            Some(argument) => self.text_fragments(argument, depth + 1, visited),
                             None => (String::new(), false),
                         }
                     }
@@ -2117,7 +2442,7 @@ impl Scanner {
                         // complete.
                         if let Some(argument) = argument {
                             let (argument_fragments, argument_percent) =
-                                self.text_fragments(argument, depth, visited);
+                                self.text_fragments(argument, depth + 1, visited);
                             fragments.push_str(&argument_fragments);
                             percent |= argument_percent;
                         }
@@ -2138,6 +2463,14 @@ impl Scanner {
         depth: usize,
         visited: &mut Vec<String>,
     ) -> Option<(String, bool)> {
+        if depth >= 64 {
+            let mut fragments = String::new();
+            for target in SECTION_HEADERS.iter().chain(DIRECTIVES.iter()) {
+                fragments.push_str(target);
+                fragments.push(' ');
+            }
+            return Some((fragments, true));
+        }
         let bodies = self.bodies.get(name)?;
         if depth >= 64 || visited.iter().any(|seen| seen == name) {
             // Composition that cannot be expanded to a
@@ -2903,14 +3236,8 @@ mod tests {
         }
         // Glued conditional %dnl does not consume; indented
         // %dnl in a section body does.
-        let text = spec("%?foo%dnl x \\\n%changelog\n- old\n");
-        assert!(
-            scan_spec(&text)
-                .lines
-                .iter()
-                .any(|line| line.section == Some("changelog")),
-            "glued conditional dnl does not consume"
-        );
+        let (changelog, _, _) = hazards(&spec("%?foo%dnl x \\\n%changelog\n- old\n"));
+        assert!(changelog, "uncertain glued conditional dnl refuses");
         let text = spec("%description\ndemo\n  %dnl x \\\n%package sub\nSummary: sub\n");
         assert!(
             scan_spec(&text).package_headers.is_empty(),
@@ -2995,6 +3322,54 @@ mod tests {
         form.push_str("%define e200(x) %{nil}\n%{e0:} %if 0\n%package sub\nSummary: sub\n%endif\n");
         let (_, package, _) = hazards(&spec(&form));
         assert!(package, "parametric deep empty chain");
+    }
+
+    #[test]
+    fn empty_dnl_directive_and_depth_siblings_refuse() {
+        for form in [
+            "%define e(x) %1\n%{e:%{e:%{nil}}} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%- %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%{nil} %{lower:} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%{nil} %{expand:%{nil}} %if 0\n%package sub\nSummary: sub\n%endif\n",
+        ] {
+            let (_, package, _) = hazards(&spec(form));
+            assert!(package, "package hazard for {form:?}");
+        }
+        // %dnl over a directive/definition line refuses.
+        for form in [
+            "%description\ndemo\n  %dnl x \\\n%if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%description\nfoo %dnl x \\\n%define oldlog %changelog\n%oldlog\n- old\n",
+            "# foo %dnl x \\\n%global oldlog %changelog\n%oldlog\n- old\n",
+        ] {
+            let (changelog, package, _) = hazards(&spec(form));
+            assert!(changelog || package, "hazard for {form:?}");
+        }
+        let (_, _, include) = hazards(&spec("%description\ndemo\n  %dnl x \\\n%include file\n"));
+        assert!(include, "indented dnl over include");
+        // Can-be-empty glued %dnl consumes: following line is
+        // body text, not a section.
+        let text = spec(
+            "%define e foo\n%if 0\n%define e %{nil}\n%endif\n%files\n/usr/bin/demo\n%{e}%dnl x \\\n%changelog\n/usr/bin/other\n",
+        );
+        assert!(
+            scan_spec(&text)
+                .lines
+                .iter()
+                .all(|line| line.section != Some("changelog")),
+            "uncertain-empty glued dnl consumes"
+        );
+        // Nested argument depth refuses instead of recursing.
+        let mut form = String::from("%define e(x) %1\nSummary: ");
+        for _ in 0..200 {
+            form.push_str("%{e:");
+        }
+        form.push_str("%{nil}");
+        for _ in 0..200 {
+            form.push('}');
+        }
+        form.push('\n');
+        let (changelog, package, _) = hazards(&spec(&form));
+        assert!(changelog || package, "nested depth hazard");
     }
 
     #[test]

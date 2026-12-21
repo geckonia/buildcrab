@@ -111,11 +111,11 @@ impl ArtifactSpec {
         self.required
     }
 
-    fn matches(&self, relative: &Path) -> bool {
+    pub(crate) fn matches(&self, relative: &Path) -> bool {
         self.matcher.is_match(relative)
     }
 
-    fn can_contain(&self, dir: &[&OsStr]) -> bool {
+    pub(crate) fn can_contain(&self, dir: &[&OsStr]) -> bool {
         self.alternatives.iter().any(|components| {
             let mut memo = vec![vec![None; dir.len() + 1]; components.len() + 1];
             can_contain_at(components, dir, 0, 0, &mut memo)

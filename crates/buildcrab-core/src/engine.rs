@@ -138,6 +138,9 @@ pub fn run(
                 let stage = failure.stage;
                 let exit_code = failure.exit_code;
                 state.mark_stages_before(stage, &plan);
+                if let Err(failure) = validate_created_sccache_archive(request) {
+                    state.log(&failure.diagnostic);
+                }
                 state.collect_partial(request, backend.id(), &plan);
                 return state.finish_failure(request, stage, failure.into(), exit_code);
             }
@@ -145,6 +148,9 @@ pub fn run(
     }
 
     if let Err(failure) = state.check_deadline(request, Stage::Build) {
+        if let Err(failure) = validate_created_sccache_archive(request) {
+            state.log(&failure.diagnostic);
+        }
         state.collect_partial(request, backend.id(), &plan);
         return state.finish_failure(request, Stage::Build, failure, None);
     }
@@ -157,9 +163,16 @@ pub fn run(
         Err(failure) => {
             let stage = failure.stage;
             let exit_code = failure.exit_code;
+            if let Err(failure) = validate_created_sccache_archive(request) {
+                state.log(&failure.diagnostic);
+            }
             state.collect_partial(request, backend.id(), &plan);
             return state.finish_failure(request, stage, failure.into(), exit_code);
         }
+    }
+    if let Err(failure) = validate_created_sccache_archive(request) {
+        state.collect_partial(request, backend.id(), &plan);
+        return state.finish_failure(request, Stage::Artifacts, failure, None);
     }
 
     // Artifacts: partial collection first, then the declared-output
@@ -1149,6 +1162,100 @@ fn validate_plan(request: &BuildRequest, plan: &BuildPlan) -> Result<(), Failure
 /// Plan directories get the same treatment against staged files
 /// and source files. All checks run before any write.
 fn validate_staging_destinations(request: &BuildRequest, plan: &BuildPlan) -> Result<(), Failure> {
+    // Reserved sccache paths refuse as staging/config
+    // destinations whether or not the capability is enabled:
+    // leftover clearing owns those names in every build.
+    let reserved = [
+        PathBuf::from(crate::sccache::STAGED_ARCHIVE),
+        PathBuf::from(crate::sccache::VALID_SENTINEL),
+        PathBuf::from(crate::sccache::NAMES_TMP),
+        request
+            .root_layout()
+            .other()
+            .join(crate::sccache::ARCHIVE_NAME),
+        request
+            .root_layout()
+            .other()
+            .join(format!("{}.tmp", crate::sccache::ARCHIVE_NAME)),
+    ];
+    for entry in plan.staging() {
+        if reserved.iter().any(|path| {
+            entry.destination == *path
+                || entry.destination.starts_with(path)
+                || path.starts_with(&entry.destination)
+        }) {
+            return Err(Failure::unsupported(format!(
+                "staging destination {:?} collides with a reserved sccache path",
+                entry.destination
+            )));
+        }
+    }
+    for file in plan.config_files() {
+        if reserved.iter().any(|path| {
+            file.path == *path || file.path.starts_with(path) || path.starts_with(&file.path)
+        }) {
+            return Err(Failure::unsupported(format!(
+                "config file path {:?} collides with a reserved sccache path",
+                file.path
+            )));
+        }
+    }
+    // Plan and layout directories at or under a reserved
+    // name refuse before any write; ancestors are ordinary.
+    let layout = request.root_layout();
+    let mut directories: Vec<&Path> = vec![
+        layout.sources(),
+        layout.build(),
+        layout.other(),
+        layout.rpms(),
+        layout.srpms(),
+        layout.home(),
+    ];
+    directories.extend(plan.directories().iter().map(PathBuf::as_path));
+    for directory in directories {
+        if reserved
+            .iter()
+            .any(|path| directory == path || directory.starts_with(path))
+        {
+            return Err(Failure::unsupported(format!(
+                "directory {directory:?} collides with a reserved sccache path"
+            )));
+        }
+    }
+    // Source-tree destinations strictly under a reserved
+    // name would turn it into a directory; the exact file
+    // shape is ordinary staging after the clear.
+    if layout.sources().starts_with(layout.other()) || layout.other().starts_with(layout.sources())
+    {
+        let mut stack = vec![PathBuf::new()];
+        while let Some(relative) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(request.sources().join(&relative)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let child = relative.join(entry.file_name());
+                let destination = layout.sources().join(&child);
+                let exact_reserved = reserved.contains(&destination);
+                let under_reserved = reserved
+                    .iter()
+                    .any(|path| destination.starts_with(path) && destination != *path);
+                let exact_not_file = exact_reserved
+                    && !entry
+                        .file_type()
+                        .map(|kind| kind.is_file() && !kind.is_symlink())
+                        .unwrap_or(false);
+                if under_reserved || exact_not_file {
+                    return Err(Failure::unsupported(format!(
+                        "source destination {destination:?} sits under a reserved \
+                         sccache path"
+                    )));
+                }
+                if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
     let layout = request.root_layout();
     let root = physical(layout.root(), "build root")?;
     let sources = physical(request.sources(), "source tree")?;
@@ -1333,6 +1440,10 @@ fn validate_caller_file(what: &str, path: &Path) -> Result<(), Failure> {
 /// caller files (dependencies, materialized inputs). A symlink
 /// plus `..` cannot alias one onto another.
 fn validate_paths(request: &BuildRequest) -> Result<(), Failure> {
+    // Sccache request shape refuses before backend selection,
+    // whether or not a store is present, so an unknown
+    // backend cannot mask an invalid field.
+    crate::sccache::validate(request).map_err(|error| Failure::unsupported(error.to_string()))?;
     let root = physical(request.root_layout().root(), "build root")?;
     if root.parent().is_none() {
         return Err(Failure::invalid(format!(
@@ -1392,6 +1503,38 @@ fn validate_paths(request: &BuildRequest) -> Result<(), Failure> {
     for input in request.materialized_inputs() {
         caller_files.push(("materialized input".to_owned(), input.file()));
     }
+    // The sccache store is checked separately below: it is a
+    // read-only caller file the engine copies, and the stock
+    // reuse shape places it inside oldpackages, so that one
+    // area does not refuse it. Root, log, and artifact areas
+    // still do.
+    if let Some(store) = request.sccache_store() {
+        if matches!(
+            request.root_preparation(),
+            RootPreparation::Reuse | RootPreparation::ReuseTopdir
+        ) {
+            return Err(Failure::unsupported(
+                "sccache store with reuse/no-init root preparation is not supported: \
+                 the existing cache stands and the store would never be unpacked",
+            ));
+        }
+        validate_caller_file("sccache store", store)?;
+        crate::sccache::validate_archive(store)
+            .map_err(|error| Failure::unsupported(error.to_string()))?;
+        let resolved = physical(store, "sccache store")?;
+        for (area_what, area_path, area_resolved) in &areas {
+            if *area_what == "source tree" || *area_what == "oldpackages directory" {
+                continue;
+            }
+            if crate::paths::overlaps(&resolved, area_resolved) {
+                return Err(Failure::invalid(format!(
+                    "sccache store {} overlaps {area_what} {}",
+                    store.display(),
+                    area_path.display()
+                )));
+            }
+        }
+    }
     for (what, path) in caller_files {
         let resolved = physical(path, &what)?;
         for (area_what, area_path, area_resolved) in &areas {
@@ -1406,6 +1549,139 @@ fn validate_paths(request: &BuildRequest) -> Result<(), Failure> {
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+/// The archive wrapup packed must pass the same model the
+/// next init applies to a store; an archive that would
+/// refuse there is deleted and named here instead.
+fn validate_created_sccache_archive(request: &BuildRequest) -> Result<(), Failure> {
+    if !crate::sccache::enabled(request) || !request.sccache_create_archive() {
+        return Ok(());
+    }
+    let root = request.root_layout().root();
+    let mut current = root.to_owned();
+    for component in request.root_layout().other().components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            _ => return Ok(()),
+        }
+    }
+    let archive = current.join(crate::sccache::ARCHIVE_NAME);
+    match std::fs::symlink_metadata(&archive) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(Failure::engine(format!(
+                "cannot stat created sccache archive {}: {error}",
+                archive.display()
+            )));
+        }
+    }
+    crate::sccache::validate_archive(&archive).map_err(|error| {
+        let _ = std::fs::remove_file(&archive);
+        Failure::unsupported(format!(
+            "created sccache archive does not validate: {error}"
+        ))
+    })
+}
+
+/// Clear stale staged/sentinel/created archives so nothing
+/// stale is packed or read as fresh. The other directory's
+/// targets clear only when every component is a plain
+/// directory, so clearing never deletes through a symlink.
+fn clear_sccache_leftovers(request: &BuildRequest, root_fs: &Path) -> Result<(), Failure> {
+    let other_plain = {
+        let mut current = root_fs.to_owned();
+        let mut plain = true;
+        for component in request.root_layout().other().components() {
+            current.push(component);
+            match std::fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+                _ => {
+                    plain = false;
+                    break;
+                }
+            }
+        }
+        plain
+    };
+    let mut targets = vec![
+        Path::new(crate::sccache::STAGED_ARCHIVE).to_owned(),
+        Path::new(crate::sccache::VALID_SENTINEL).to_owned(),
+        Path::new(crate::sccache::NAMES_TMP).to_owned(),
+    ];
+    if other_plain {
+        targets.push(
+            request
+                .root_layout()
+                .other()
+                .join(crate::sccache::ARCHIVE_NAME),
+        );
+        targets.push(
+            request
+                .root_layout()
+                .other()
+                .join(format!("{}.tmp", crate::sccache::ARCHIVE_NAME)),
+        );
+    }
+    for relative in targets {
+        let target = root_fs.join(&relative);
+        match std::fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                return Err(Failure::unsupported(format!(
+                    "reserved sccache path {} is a directory",
+                    target.display()
+                )));
+            }
+            Ok(_) => std::fs::remove_file(&target).map_err(|error| {
+                Failure::engine(format!(
+                    "cannot clear stale sccache path {}: {error}",
+                    target.display()
+                ))
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Failure::engine(format!(
+                    "cannot stat sccache path {}: {error}",
+                    target.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stage_sccache_store(request: &BuildRequest, root_fs: &Path) -> Result<(), Failure> {
+    if matches!(
+        request.root_preparation(),
+        RootPreparation::Reuse | RootPreparation::ReuseTopdir
+    ) {
+        // No-init: existing cache stands, store not unpacked.
+        return Ok(());
+    }
+    if let Some(store) = request.sccache_store() {
+        copy_file(
+            store,
+            root_fs,
+            Path::new(crate::sccache::STAGED_ARCHIVE),
+            StagingMode::Copy,
+        )?;
+        // validate_paths already scanned the store before
+        // planning (and the OBS adapter before root
+        // adoption); this second scan is over the staged
+        // copy, the exact bytes setup unpacks, so a store
+        // replaced or mutated between validation and staging
+        // cannot smuggle an unvalidated archive into the
+        // root. The guarantee is on the staged bytes, not on
+        // the caller path staying unchanged.
+        let staged = root_fs.join(crate::sccache::STAGED_ARCHIVE);
+        crate::sccache::validate_archive(&staged).map_err(|error| {
+            let _ = std::fs::remove_file(&staged);
+            Failure::unsupported(error.to_string())
+        })?;
     }
     Ok(())
 }
@@ -1430,6 +1706,34 @@ fn prepare_root(
                 )));
             }
             state.log("reusing prepared root and layout");
+            // Reuse is the no-init shape: the cache and
+            // profile already in the root stand (stock
+            // ccache_setup is DO_INIT-gated), so the store
+            // archive is not re-unpacked over newer cache
+            // entries. Stale staged/sentinel/created archives
+            // from the previous build are cleared so nothing
+            // stale is packed or read as fresh.
+            {
+                let root_fs = root.canonicalize().map_err(|error| {
+                    Failure::engine(format!(
+                        "cannot resolve build root {}: {error}",
+                        root.display()
+                    ))
+                })?;
+                if crate::sccache::enabled(request) {
+                    ensure_dir(&root_fs, Path::new(crate::sccache::CACHE_DIR))?;
+                }
+                // Enabled builds ensure the other directory
+                // (ensure_dir refuses symlink components);
+                // non-sccache builds rely on the clear's
+                // component-wise plain-directory check and a
+                // missing other directory stays missing.
+                let other = request.root_layout().other();
+                if crate::sccache::enabled(request) {
+                    ensure_dir(&root_fs, other)?;
+                }
+                clear_sccache_leftovers(request, &root_fs)?;
+            }
             return Ok(());
         }
         _ => {}
@@ -1451,6 +1755,10 @@ fn prepare_root(
         ensure_dir(&root_fs, directory)?;
     }
 
+    // Stale cache leftovers clear before staging so a legit
+    // staged file at a reserved name is never deleted after
+    // staging; destination collisions refuse in validation.
+    clear_sccache_leftovers(request, &root_fs)?;
     stage_source_tree(request, &root_fs)?;
     for entry in plan.staging() {
         let source = match &entry.source {
@@ -1483,6 +1791,7 @@ fn prepare_root(
     for file in plan.config_files() {
         write_config_file(&root_fs, file)?;
     }
+    stage_sccache_store(request, &root_fs)?;
     for (index, dependency) in request.dependencies().iter().enumerate() {
         let location = dependency.location().ok_or_else(|| {
             Failure::unsupported(format!(
@@ -1812,6 +2121,10 @@ fn detect_unchanged(request: &BuildRequest, manifest: &ArtifactManifest) -> Resu
     let Some(oldpackages) = request.oldpackages_dir() else {
         return Ok(false);
     };
+    // The cache archive rides in oldpackages but is not an
+    // artifact whenever the capability is enabled, whatever
+    // store shape was consumed.
+    let skip_archive = crate::sccache::enabled(request);
     let mut previous: BTreeMap<String, String> = BTreeMap::new();
     let mut previous_repeated = false;
     let mut stack = vec![oldpackages.to_owned()];
@@ -1831,6 +2144,14 @@ fn detect_unchanged(request: &BuildRequest, manifest: &ArtifactManifest) -> Resu
             let file_type = entry.file_type().map_err(|error| {
                 Failure::engine(format!("cannot stat {}: {error}", entry.path().display()))
             })?;
+            // Top-level cache archive only, any type: it
+            // rides in oldpackages but is not an artifact.
+            if skip_archive
+                && directory == oldpackages
+                && entry.file_name().to_str() == Some(crate::sccache::ARCHIVE_NAME)
+            {
+                continue;
+            }
             if file_type.is_dir() && !file_type.is_symlink() {
                 stack.push(entry.path());
             } else if file_type.is_file() && !file_type.is_symlink() {
@@ -1860,6 +2181,15 @@ fn detect_unchanged(request: &BuildRequest, manifest: &ArtifactManifest) -> Resu
         ) else {
             return Ok(false);
         };
+        if crate::sccache::enabled(request)
+            && artifact.path()
+                == request
+                    .root_layout()
+                    .other()
+                    .join(crate::sccache::ARCHIVE_NAME)
+        {
+            continue;
+        }
         if current.insert(name, sha256).is_some() {
             return Ok(false);
         }
@@ -2937,6 +3267,84 @@ mod tests {
     }
 
     #[test]
+    fn sccache_shape_refuses_before_backend_selection() {
+        // Create-archive without the capability and without a
+        // store names the field even when the backend is
+        // unknown; selection must not mask it.
+        let fixture = make_fixture();
+        let request = BuildRequest::new(
+            Some("no-such-backend".into()),
+            fixture.request.recipe(),
+            fixture.request.sources(),
+            fixture.request.arch(),
+            fixture.request.distro().clone(),
+            fixture.request.root_layout().clone(),
+        )
+        .unwrap()
+        .with_sccache_create_archive(true);
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        let diagnostic = verdict.diagnostic().unwrap_or_default();
+        assert!(
+            diagnostic.contains("sccache_create_archive"),
+            "{diagnostic}"
+        );
+        assert!(!diagnostic.contains("unknown backend"), "{diagnostic}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_sccache_archive_dangling_symlink_refuses() {
+        let fixture = make_fixture();
+        let request = fixture
+            .request
+            .clone()
+            .with_required_capabilities(vec![crate::sccache::CAPABILITY.into()])
+            .unwrap()
+            .with_sccache_create_archive(true);
+        let other = fixture
+            .request
+            .root_layout()
+            .root()
+            .join(fixture.request.root_layout().other());
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink("missing", other.join(crate::sccache::ARCHIVE_NAME)).unwrap();
+        let error = validate_created_sccache_archive(&request).unwrap_err();
+        assert!(
+            error.diagnostic.contains("created sccache archive"),
+            "{}",
+            error.diagnostic
+        );
+    }
+
+    #[test]
+    fn staged_sccache_store_validates_staged_bytes_and_clears_refusal() {
+        let fixture = make_fixture();
+        let store = fixture.dir.path().join("cache.tar");
+        std::fs::write(&store, b"not a tar archive").unwrap();
+        let request = fixture
+            .request
+            .clone()
+            .with_required_capabilities(vec![crate::sccache::CAPABILITY.into()])
+            .unwrap()
+            .with_sccache_store(&store)
+            .unwrap();
+        let root_fs = fixture.dir.path().join("rootfs");
+        std::fs::create_dir_all(&root_fs).unwrap();
+        let error = stage_sccache_store(&request, &root_fs).unwrap_err();
+        assert!(!error.diagnostic.is_empty(), "{error:?}");
+        assert!(
+            !root_fs.join(crate::sccache::STAGED_ARCHIVE).exists(),
+            "refused staged archive must be removed"
+        );
+    }
+
+    #[test]
     fn request_fields_enforced_for_every_backend() {
         let fixture = make_fixture();
         let request = fixture.request.clone().with_variant("flavor").unwrap();
@@ -3146,16 +3554,15 @@ mod tests {
         let request = fixture
             .request
             .clone()
-            .with_sccache_store(fixture.dir.path().join("cache.tar"))
-            .unwrap();
+            .with_memory_bytes(NonZeroU64::new(1024).unwrap());
         let mut backend = FakeBackend::new(Behavior::Success);
-        backend.supported_fields = &["sccache_store"];
+        backend.supported_fields = &["memory_bytes"];
         let mut executor = make_executor(&fixture, Behavior::Success);
         let verdict = run(&request, &registry(backend), &mut executor);
         assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
         let diagnostic = verdict.diagnostic().unwrap_or_default();
         assert!(
-            diagnostic.contains("sccache_store")
+            diagnostic.contains("memory_bytes")
                 && diagnostic.contains("not supported by the engine"),
             "{diagnostic}"
         );

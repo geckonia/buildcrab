@@ -236,7 +236,6 @@ pub struct ObsArgs {
     /// each flag names its own store instead of conflating them.
     sccache_uri: Option<String>,
     sccache_archive: Option<String>,
-    pkg_ccache: Option<String>,
     sccache_create_archive: bool,
     oldpackages: Vec<String>,
     staging: StagingMode,
@@ -264,7 +263,6 @@ impl ObsArgs {
         self.sccache_uri
             .as_deref()
             .or(self.sccache_archive.as_deref())
-            .or(self.pkg_ccache.as_deref())
     }
 
     /// Disk limit: disk size plus swap size, checked.
@@ -682,7 +680,16 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                     )));
                 }
             }
-            "sccache-uri" | "sccache-archive" | "ccache-archive" | "pkg-ccache" => {
+            "ccache-archive" | "pkg-ccache" => {
+                // Stock defaults these flags to ccache type;
+                // silently reinterpreting a ccache archive as
+                // sccache is refused at parse time.
+                return Err(refuse(format!(
+                    "--{name} is not supported: sccache only \
+                     (--sccache-archive for an sccache archive)"
+                )));
+            }
+            "sccache-uri" | "sccache-archive" => {
                 let value = take_value(&mut index)?;
                 if looks_like_url(&value) {
                     return Err(refuse(format!(
@@ -693,7 +700,6 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                 out.sccache = true;
                 match name.as_str() {
                     "sccache-uri" => out.sccache_uri = Some(value),
-                    "pkg-ccache" => out.pkg_ccache = Some(value),
                     _ => out.sccache_archive = Some(value),
                 }
             }
@@ -805,7 +811,6 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
     let store_sources = [
         ("--sccache-uri", &out.sccache_uri),
         ("--sccache-archive", &out.sccache_archive),
-        ("--pkg-ccache", &out.pkg_ccache),
     ]
     .iter()
     .filter(|(_, value)| value.is_some())
@@ -2029,10 +2034,17 @@ fn remove_file_no_follow(path: &Path) -> Result<(), String> {
 /// the root must not be symlinks; a marker symlink itself is
 /// removed as a link, never followed.
 fn clear_result_markers(root: &Path) -> Result<(), String> {
+    clear_result_markers_except(root, None)
+}
+
+fn clear_result_markers_except(root: &Path, skip: Option<&Path>) -> Result<(), String> {
     for rel in [
         Path::new(".build/.same_result_marker"),
         Path::new("usr/src/packages/same_result_marker"),
     ] {
+        if skip == Some(rel) {
+            continue;
+        }
         let mut current = root.to_owned();
         let mut parent_ok = true;
         if let Some(parent) = rel.parent() {
@@ -3007,6 +3019,9 @@ struct BuildContext {
     /// Absolutized --oldpackages directories, validated outside
     /// the root before it was touched.
     oldpackages: Vec<PathBuf>,
+    /// Caller working directory relative paths resolve
+    /// against, as injected; never the process cwd.
+    cwd: PathBuf,
 }
 
 impl BuildContext {
@@ -3097,7 +3112,9 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
                     "{}",
                     sanitize_log_field(&format!("cannot resolve logfile {logfile}: {error}"))
                 );
-                clear_statistics_if_marked(&root);
+                if !store_at_statistics_early(args, env, &root) {
+                    clear_statistics_if_marked(&root);
+                }
                 return 1;
             }
         },
@@ -3124,7 +3141,9 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
         Ok(file) => file,
         Err(error) => {
             eprintln!("cannot create engine log staging file: {error}");
-            clear_statistics_if_marked(&root);
+            if !store_at_statistics_early(args, env, &root) {
+                clear_statistics_if_marked(&root);
+            }
             return 1;
         }
     };
@@ -3153,6 +3172,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
                 physical_path(&dir).unwrap_or(dir)
             })
             .collect(),
+        cwd: env.cwd.clone(),
     };
     // Everything that can refuse at init is validated before the
     // root is touched. Init refusals write the log only (and
@@ -3871,8 +3891,8 @@ fn build_request(
     if !args.buildtool_opts.is_empty() {
         capabilities.push("rpm-buildtool-opt".to_owned());
     }
-    if args.sccache && args.sccache_store().is_none() && !args.sccache_create_archive {
-        capabilities.push("sccache".to_owned());
+    if args.sccache {
+        capabilities.push(buildcrab_core::sccache::CAPABILITY.to_owned());
     }
     if !capabilities.is_empty() {
         request = request
@@ -3911,9 +3931,58 @@ fn build_request(
         }
     }
     if args.sccache {
-        if let Some(store) = args.sccache_store() {
+        let store = match args.sccache_store() {
+            Some(store) => Some(absolutize(env, Path::new(store))),
+            // Stock obs-build reuses the previous build's cache
+            // archive from oldpackages when none was named.
+            None if args.no_init == 0 => oldpackages_sccache_archive(args, env)?,
+            None => None,
+        };
+        if let Some(store) = store {
+            if args.no_init > 0 {
+                return Err(
+                    "sccache store with --no-init is not supported: the existing \
+                     cache stands and the store would never be unpacked"
+                        .to_owned(),
+                );
+            }
+            let physical_store = store
+                .parent()
+                .and_then(|parent| parent.canonicalize().ok())
+                .map(|parent| parent.join(store.file_name().unwrap_or_default()))
+                .unwrap_or_else(|| store.clone());
+            let physical_root = request
+                .root_layout()
+                .root()
+                .canonicalize()
+                .unwrap_or_else(|_| request.root_layout().root().to_owned());
+            {
+                let logfile = &context.logfile;
+                let physical_log = logfile
+                    .parent()
+                    .and_then(|parent| parent.canonicalize().ok())
+                    .map(|parent| parent.join(logfile.file_name().unwrap_or_default()))
+                    .unwrap_or_else(|| logfile.clone());
+                if physical_store == physical_log {
+                    return Err(format!(
+                        "sccache store {} is the --logfile; refusing",
+                        store.display()
+                    ));
+                }
+            }
+            if physical_store.starts_with(&physical_root) {
+                return Err(format!(
+                    "sccache store {} is inside the build root {}; refusing",
+                    store.display(),
+                    request.root_layout().root().display()
+                ));
+            }
+            // Validated here, before the root is adopted,
+            // laid out, or marked, like every other init
+            // refusal on this surface.
+            buildcrab_core::sccache::validate_archive(&store).map_err(|error| error.to_string())?;
             request = request
-                .with_sccache_store(absolutize(env, Path::new(store)))
+                .with_sccache_store(store)
                 .map_err(|error| error.to_string())?;
         }
         request = request.with_sccache_create_archive(args.sccache_create_archive);
@@ -3921,15 +3990,23 @@ fn build_request(
     // Directory existence and inside-root checks happened in
     // `build` before the root was touched.
     let mut merged_oldpackages = None;
-    if let Some(first) = args.oldpackages.first() {
+    let oldpackages_dirs = deduped_oldpackages(args, env);
+    if let Some(first) = oldpackages_dirs.first() {
         // Unchanged detection reads one directory; with several
         // --oldpackages directories the adapter merges them into
         // a temporary directory (held by the caller until the
         // engine run finishes) and points the engine at the merge.
-        let dir = if args.oldpackages.len() == 1 {
-            absolutize(env, Path::new(first))
+        let dir = if oldpackages_dirs.len() == 1 {
+            first.clone()
         } else {
-            let (dir, guard) = merge_oldpackages(args, env)?;
+            // The cache archive is excluded from the merge
+            // whenever sccache is enabled: copying it would
+            // change its identity for unchanged detection,
+            // and several directories carrying one would
+            // collide instead of merging. It is never an
+            // artifact.
+            let exclude_archive = buildcrab_core::sccache::enabled(&request);
+            let (dir, guard) = merge_oldpackages(&oldpackages_dirs, exclude_archive)?;
             merged_oldpackages = Some(guard);
             dir
         };
@@ -3976,14 +4053,68 @@ fn build_request(
     Ok((request, merged_oldpackages, warnings))
 }
 
-fn merge_oldpackages(args: &ObsArgs, env: &Env) -> Result<(PathBuf, tempfile::TempDir), String> {
+/// Previous cache archive from `--oldpackages`, when exactly
+/// one directory carries a plain cache archive file. Several
+/// archives are ambiguous and a non-plain entry refuses,
+/// naming the construct instead of picking one silently.
+fn oldpackages_sccache_archive(args: &ObsArgs, env: &Env) -> Result<Option<PathBuf>, String> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for dir in &deduped_oldpackages(args, env) {
+        let archive = dir.join(buildcrab_core::sccache::ARCHIVE_NAME);
+        match fs::symlink_metadata(&archive) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                found.push(archive);
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "--oldpackages {} {} is not a plain file; refusing",
+                    buildcrab_core::sccache::ARCHIVE_NAME,
+                    archive.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot stat --oldpackages {} {}: {error}",
+                    buildcrab_core::sccache::ARCHIVE_NAME,
+                    archive.display()
+                ));
+            }
+        }
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.into_iter().next()),
+        _ => Err(
+            "several --oldpackages directories carry a sccache archive; refusing \
+             instead of picking one"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Oldpackages directories deduped on canonicalised paths,
+/// so the same directory named twice or through an alias is
+/// one directory for merge and archive selection.
+fn deduped_oldpackages(args: &ObsArgs, env: &Env) -> Vec<PathBuf> {
+    let dirs: Vec<PathBuf> = args
+        .oldpackages
+        .iter()
+        .map(|dir| absolutize(env, Path::new(dir)))
+        .collect();
+    deduped_oldpackages_paths(&dirs)
+}
+
+fn merge_oldpackages(
+    dirs: &[PathBuf],
+    exclude_archive: bool,
+) -> Result<(PathBuf, tempfile::TempDir), String> {
     let temp = tempfile::Builder::new()
         .prefix("buildcrab-oldpackages-")
         .tempdir()
         .map_err(|error| format!("cannot create merged oldpackages directory: {error}"))?;
-    for dir in &args.oldpackages {
-        let dir = absolutize(env, Path::new(dir));
-        copy_tree(&dir, temp.path())?;
+    for dir in dirs {
+        copy_tree(dir, temp.path(), exclude_archive)?;
     }
     Ok((temp.path().to_owned(), temp))
 }
@@ -3991,11 +4122,16 @@ fn merge_oldpackages(args: &ObsArgs, env: &Env) -> Result<(PathBuf, tempfile::Te
 /// Copy a tree of regular files and directories. A file that
 /// would overwrite an existing file refuses naming it, so merging
 /// several oldpackages directories cannot silently drop one.
-fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+fn copy_tree(from: &Path, to: &Path, exclude_archive: bool) -> Result<(), String> {
     for entry in
         fs::read_dir(from).map_err(|error| format!("cannot read {}: {error}", from.display()))?
     {
         let entry = entry.map_err(|error| format!("cannot read {}: {error}", from.display()))?;
+        if exclude_archive
+            && entry.file_name().to_str() == Some(buildcrab_core::sccache::ARCHIVE_NAME)
+        {
+            continue;
+        }
         let target = to.join(entry.file_name());
         let file_type = entry
             .file_type()
@@ -4015,7 +4151,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
                         .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
                 }
             }
-            copy_tree(&entry.path(), &target)?;
+            copy_tree(&entry.path(), &target, false)?;
         } else if file_type.is_file() && !file_type.is_symlink() {
             if target.exists() {
                 return Err(format!(
@@ -4098,10 +4234,28 @@ fn finish(
             // statistics only inside a marked root; an unmarked
             // root is untouched.
             if context.root_state == RootState::Marked {
-                if let Err(message) = clear_result_markers(&context.root) {
+                // Marker/statistics clearing must not delete
+                // or modify a store archive placed inside the
+                // root before the inside-root refusal runs.
+                let root_physical = context
+                    .root
+                    .canonicalize()
+                    .unwrap_or_else(|_| context.root.clone());
+                let stores = store_physical_paths(args, context);
+                let endangered = |rel: &str| stores.contains(&root_physical.join(rel));
+                let skip_marker = if endangered(".build/.same_result_marker") {
+                    Some(Path::new(".build/.same_result_marker"))
+                } else if endangered("usr/src/packages/same_result_marker") {
+                    Some(Path::new("usr/src/packages/same_result_marker"))
+                } else {
+                    None
+                };
+                if let Err(message) = clear_result_markers_except(&context.root, skip_marker) {
                     eprintln!("{message}");
                 }
-                if let Err(message) = clear_statistics(&context.root) {
+                if !endangered("usr/src/packages/OTHER/_statistics")
+                    && let Err(message) = clear_statistics(&context.root)
+                {
                     eprintln!("{message}");
                 }
             }
@@ -4207,7 +4361,7 @@ fn write_layout(
         }
         fs::create_dir_all(&target)
             .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
-        copy_tree(&context.oldpackages[index], &target)?;
+        copy_tree(&context.oldpackages[index], &target, false)?;
         let _ = dir;
         collect_paths(&target, &mut chown);
     }
@@ -4428,6 +4582,77 @@ fn write_statistics(context: &BuildContext, verdict: &Verdict) -> Result<(), Str
     atomic_write_no_symlink(&path, &text)
 }
 
+/// Physical store archive paths this run consumes: the
+/// explicit store, or the oldpackages-derived archive only
+/// when derivation actually applies.
+fn physical_path_fallback(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| {
+        path.parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .map(|parent| parent.join(path.file_name().unwrap_or_default()))
+            .unwrap_or_else(|| path.to_owned())
+    })
+}
+
+fn store_physical_paths(args: &ObsArgs, context: &BuildContext) -> Vec<PathBuf> {
+    if !args.sccache {
+        return Vec::new();
+    }
+    let physical = physical_path_fallback;
+    if let Some(store) = args.sccache_store() {
+        // Relative stores resolve against the injected cwd,
+        // the same base build_request used.
+        let store = if Path::new(store).is_absolute() {
+            PathBuf::from(store)
+        } else {
+            context.cwd.join(store)
+        };
+        return vec![physical(&store)];
+    }
+    if args.no_init > 0 {
+        return Vec::new();
+    }
+    // Preservation set, not selection: every derived archive
+    // present is protected from log/statistics/marker writes,
+    // including the ambiguous several-archives shape that
+    // derivation itself refuses.
+    let mut found: Vec<PathBuf> = Vec::new();
+    for dir in deduped_oldpackages_paths(&context.oldpackages) {
+        let archive = dir.join(buildcrab_core::sccache::ARCHIVE_NAME);
+        if fs::symlink_metadata(&archive).is_ok() {
+            found.push(physical(&archive));
+        }
+    }
+    found
+}
+
+fn deduped_oldpackages_paths(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        if !out
+            .iter()
+            .any(|seen| seen.canonicalize().unwrap_or_else(|_| seen.clone()) == canonical)
+        {
+            out.push(dir.clone());
+        }
+    }
+    out
+}
+
+fn store_at_statistics_early(args: &ObsArgs, env: &Env, root: &Path) -> bool {
+    if !args.sccache {
+        return false;
+    }
+    let Some(store) = args.sccache_store() else {
+        return false;
+    };
+    let store = absolutize(env, Path::new(store));
+    let physical = physical_path_fallback(&store);
+    let root_physical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    physical == root_physical.join("usr/src/packages/OTHER/_statistics")
+}
+
 fn write_log(
     args: &ObsArgs,
     context: &BuildContext,
@@ -4436,6 +4661,24 @@ fn write_log(
     code: u8,
     disk_full: bool,
 ) -> Result<(), String> {
+    // The final log write must never destroy the sccache
+    // store archive, including on init refusals that return
+    // through here: when the physical logfile is the store
+    // (explicit or oldpackages-derived), the write is
+    // suppressed and named instead.
+    {
+        let logfile = context
+            .logfile
+            .canonicalize()
+            .unwrap_or_else(|_| context.logfile.clone());
+        if store_physical_paths(args, context).contains(&logfile) {
+            return Err(format!(
+                "logfile {} is the sccache store archive; log write suppressed \
+                 to preserve it",
+                context.logfile.display()
+            ));
+        }
+    }
     let mut lines = context.header_lines(args, &recipe.file_name);
     // Engine lines already carry the [%5ds] prefix; the adapter is
     // the one timestamping layer around them and never re-prefixes.
@@ -5327,8 +5570,6 @@ mod tests {
         // adapter init, before --clean adoption can delete the
         // unmarked root or the layout is created.
         let cases: Vec<(&str, Vec<&str>)> = vec![
-            ("sccache", vec!["--sccache"]),
-            ("sccache_store", vec!["--sccache-uri", "/cache.tar"]),
             ("metadata", vec!["--incarnation", "3"]),
             ("metadata", vec!["--hostarch", "x86_64"]),
             ("variant", vec!["--buildflavor", "foo"]),
@@ -6457,6 +6698,105 @@ mod tests {
     }
 
     #[test]
+    fn oldpackages_sccache_archive_single_plain_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let args = parse_ok(&[
+            "--oldpackages",
+            a.to_str().unwrap(),
+            "--oldpackages",
+            b.to_str().unwrap(),
+        ]);
+        assert_eq!(
+            oldpackages_sccache_archive(&args, &env(dir.path())).unwrap(),
+            None
+        );
+        fs::write(a.join("_ccache.tar"), "cache").unwrap();
+        assert_eq!(
+            oldpackages_sccache_archive(&args, &env(dir.path())).unwrap(),
+            Some(a.join("_ccache.tar"))
+        );
+        fs::write(b.join("_ccache.tar"), "cache").unwrap();
+        let error = oldpackages_sccache_archive(&args, &env(dir.path())).unwrap_err();
+        assert!(error.contains("several"), "{error}");
+    }
+
+    #[test]
+    fn merged_oldpackages_exclude_selected_cache_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("_ccache.tar"), "cache").unwrap();
+        fs::write(a.join("demo.rpm"), "a").unwrap();
+        fs::write(b.join("other.rpm"), "b").unwrap();
+        let (merged, _guard) = merge_oldpackages(&[a, b], true).unwrap();
+        assert!(!merged.join("_ccache.tar").exists());
+        assert!(merged.join("demo.rpm").is_file());
+        assert!(merged.join("other.rpm").is_file());
+    }
+
+    #[test]
+    fn store_preservation_resolves_relative_store_and_all_derived() {
+        let dir = tempfile::tempdir().unwrap();
+        // Relative explicit store resolves against the
+        // injected cwd, not the process cwd.
+        let args = parse_ok(&["--sccache-archive", "rel.tar", "demo.spec"]);
+        let mut context = test_context(
+            dir.path().join("root"),
+            dir.path().join("build.log"),
+            RootState::Absent,
+        );
+        context.cwd = dir.path().to_owned();
+        assert_eq!(
+            store_physical_paths(&args, &context),
+            vec![physical_path_fallback(&dir.path().join("rel.tar"))]
+        );
+        // Every derived archive is preserved, including the
+        // ambiguous several-archives shape.
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("_ccache.tar"), "cache").unwrap();
+        fs::write(b.join("_ccache.tar"), "cache").unwrap();
+        let args = parse_ok(&["--sccache", "demo.spec"]);
+        context.oldpackages = vec![a.clone(), b.clone()];
+        let stores = store_physical_paths(&args, &context);
+        assert_eq!(stores.len(), 2, "{stores:?}");
+        assert!(stores.contains(&physical_path_fallback(&a.join("_ccache.tar"))));
+        assert!(stores.contains(&physical_path_fallback(&b.join("_ccache.tar"))));
+    }
+
+    #[test]
+    fn clean_invalid_sccache_store_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep.txt"), "keep").unwrap();
+        let store = dir.path().join("cache.tar");
+        fs::write(&store, "not a tar").unwrap();
+        let recipe = write_recipe(dir.path());
+        let code = run_args(
+            &[
+                "--clean",
+                "--root",
+                root.to_str().unwrap(),
+                "--sccache-archive",
+                store.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(root.join("keep.txt")).unwrap(), "keep");
+    }
+
+    #[test]
     fn oldpackages_inside_root_and_merge_collisions_refuse() {
         let dir = tempfile::tempdir().unwrap();
         let root = marked_root(dir.path());
@@ -6489,7 +6829,8 @@ mod tests {
             "--oldpackages",
             b.to_str().unwrap(),
         ]);
-        let error = merge_oldpackages(&args, &env(dir.path())).unwrap_err();
+        let error =
+            merge_oldpackages(&deduped_oldpackages(&args, &env(dir.path())), false).unwrap_err();
         assert!(error.contains("demo.rpm"), "{error}");
     }
 
@@ -6565,6 +6906,7 @@ mod tests {
 
     fn test_context(root: PathBuf, logfile: PathBuf, root_state: RootState) -> BuildContext {
         BuildContext {
+            cwd: root.clone(),
             root,
             logfile,
             engine_log: tempfile::NamedTempFile::new().unwrap(),

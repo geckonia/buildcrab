@@ -41,19 +41,29 @@ pub(crate) fn convert_suse_changes(text: &str, email_only: bool) -> Result<Strin
         return Err(".changes carries control characters; refusing".to_owned());
     }
     let mut entries: Vec<(Heading, Vec<String>)> = Vec::new();
+    // A separator rule is an entry boundary, not decoration:
+    // the next non-blank line after one (and the first line of
+    // the file) must start an entry with a valid heading.
+    // Discarding the rule would append a malformed next entry
+    // to the previous entry's body and accept it.
+    let mut expect_heading = true;
     for raw_line in text.lines() {
         let line = raw_line.trim_end_matches('\r').trim_end();
-        if line.trim().is_empty() || is_rule(line) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if is_rule(line) {
+            expect_heading = true;
             continue;
         }
         if let Some(heading) = parse_heading(line) {
             entries.push((heading?, Vec::new()));
+            expect_heading = false;
             continue;
         }
-        match entries.last_mut() {
-            Some((_, body)) => body.push(line.to_owned()),
-            None => {
-                return Err(if looks_like_debian_heading(line) {
+        if expect_heading {
+            return Err(if entries.is_empty() {
+                if looks_like_debian_heading(line) {
                     "Debian-format .changes is not supported for the rpm \
                      backend; refusing instead of approximating it"
                         .to_owned()
@@ -62,12 +72,25 @@ pub(crate) fn convert_suse_changes(text: &str, email_only: bool) -> Result<Strin
                         ".changes content before the first entry heading \
                          is not a SUSE changelog heading: {line:?}; refusing"
                     )
-                });
-            }
+                }
+            } else {
+                format!(
+                    ".changes content after a separator is not a SUSE \
+                     changelog heading: {line:?}; refusing"
+                )
+            });
         }
+        entries
+            .last_mut()
+            .expect("body text follows a heading")
+            .1
+            .push(line.to_owned());
     }
     if entries.is_empty() {
         return Err(".changes carries no changelog entries; refusing".to_owned());
+    }
+    if expect_heading {
+        return Err(".changes separator carries no following entry; refusing".to_owned());
     }
     let mut out = String::new();
     let mut previous: Option<(i32, u8, u8)> = None;
@@ -426,6 +449,33 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
             (
                 "Mon Dec  1 2025 - a@example.com\n\n- x\nMon Dec  1\n",
                 "incomplete .changes heading",
+            ),
+            // A separator is an entry boundary: the next entry
+            // must start with a valid heading. A malformed
+            // second entry is not body text of the first.
+            (
+                "-------------------------------------------------------------------\n\
+                 Mon Dec  1 10:00:00 UTC 2025 - a@example.com\n\n- first\n\n\
+                 -------------------------------------------------------------------\n\
+                 Bogus Dec 20 01:00:00 UTC 2026 - B <b@example.org>\n\n- second\n",
+                "after a separator",
+            ),
+            (
+                "Mon Dec  1 2025 - a@example.com\n\n- first\n\n\
+                 -------------------------------------------------------------------\n\
+                 - orphan body\n",
+                "after a separator",
+            ),
+            (
+                "Mon Dec  1 2025 - a@example.com\n\n- first\n\n\
+                 ===================================================================\n\
+                 Bogus Dec 20 01:00:00 UTC 2026 - B <b@example.org>\n\n- second\n",
+                "after a separator",
+            ),
+            (
+                "Mon Dec  1 2025 - a@example.com\n\n- first\n\n\
+                 -------------------------------------------------------------------\n",
+                "no following entry",
             ),
         ] {
             let error = convert_suse_changes(text, false).unwrap_err();

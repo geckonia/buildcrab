@@ -5211,6 +5211,43 @@ mod tests {
     }
 
     #[test]
+    fn changelog_malformed_second_entry_refuses_before_adoption() {
+        // A separator starts a new entry: a malformed heading
+        // after it is not body text of the previous entry, so
+        // init refuses and --clean deletes nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let recipe = write_recipe(dir.path());
+        fs::write(
+            recipe.with_file_name("demo.changes"),
+            "-------------------------------------------------------------------\n\
+             Mon Dec  1 10:00:00 UTC 2025 - a@example.com\n\n- first\n\n\
+             -------------------------------------------------------------------\n\
+             Bogus Dec 20 01:00:00 UTC 2026 - B <b@example.org>\n\n- second\n",
+        )
+        .unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--changelog",
+                "--baselibs-internal",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "stock");
+        assert!(!root.join(ENGINE_MARKER).exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("demo.changes"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
+    }
+
+    #[test]
     fn changelog_without_changes_warns_and_builds() {
         // No .changes beside the recipe is the stock
         // no-changelog build: accepted, warned in the log.

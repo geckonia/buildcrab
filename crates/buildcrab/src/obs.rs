@@ -8,16 +8,20 @@
 //! logged by name. `--changelog` stamps the recipe's SUSE
 //! `.changes` onto the spec through the rpm backend.
 //! `--baselibs-internal` is honoured as the stock no-op it is
-//! for a recipe whose `baselibs.conf` names no built package;
-//! a naming config refuses at init, as generation is not
-//! honoured yet, and `--baselibs` refuses naming the
-//! capability. The lifecycle verbs are marker-safe: `--wipe` removes only a
-//! marked root with no build processes running in it, `--kill`
-//! signals only processes tied to a marked root, and `--sysrq`
+//! where generation would create nothing (no `baselibs.conf`
+//! naming a built package for an architecture with a baselibs
+//! target); a naming config that would produce packages
+//! refuses at init, as generation is not honoured yet, and
+//! `--baselibs` refuses naming the capability. The lifecycle
+//! verbs are marker-safe: `--wipe` removes only a marked root
+//! with no build processes running in it, `--kill` signals
+//! only processes tied to a marked root, and `--sysrq`
 //! refuses — container isolation has no VM kernel to sysrq.
 //! Tied-process verification is Linux `/proc` only, so `--wipe`
 //! and `--kill` refuse on other platforms naming the platform
-//! instead of assuming nothing is running.
+//! instead of assuming nothing is running; they likewise
+//! refuse when a build-identity process started since the
+//! root was marked cannot be verified either way.
 //!
 //! Root ownership: a root is engine-owned when it carries a
 //! valid engine marker, is absent, or is empty apart from a
@@ -927,16 +931,19 @@ fn help_text(env: &Env) -> String {
          \x20 --wipe      Completely removes build environment and exits.\n\
          \x20             Only a root this engine created (valid marker)\n\
          \x20             is removed, and only with no build running in it.\n\
-         \x20             Linux only; refuses elsewhere.\n\n\
+         \x20             Linux only; refuses elsewhere, and when build\n\
+         \x20             processes cannot be verified.\n\n\
          \x20 --kill      Kill the build running in the build root and exit.\n\
          \x20             Only processes tied to a marked root are signalled.\n\
-         \x20             Linux only; refuses elsewhere.\n\n\
+         \x20             Linux only; refuses elsewhere, and when build\n\
+         \x20             processes cannot be verified.\n\n\
          \x20 --sysrq C   Refused: container isolation has no VM kernel.\n\n\
          \x20 --changelog Stamp the recipe .changes file onto the spec.\n\n\
          \x20 --baselibs-internal\n\
          \x20             Accepted where stock baselibs generation\n\
          \x20             creates nothing; a baselibs.conf naming a\n\
-         \x20             built package refuses.\n\n\
+         \x20             built package for an architecture with a\n\
+         \x20             baselibs target refuses.\n\n\
          \x20 --no-init   Skip initialization of build root and start with build\n\
          \x20             immediately. Given twice, also skip TOPDIR init.\n\n\
          \x20 --no-checks Do not run checks (postbuild and %check)\n\n\
@@ -3436,7 +3443,7 @@ fn build_request(
         // surface. Other backends refuse the field and the
         // capability at init validation.
         if backend == "rpm" {
-            validate_baselibs_internal_recipe(&view.path, &recipe.relative)
+            validate_baselibs_internal_recipe(&view.path, &recipe.relative, &context.arch)
                 .map_err(|error| error.to_string())?;
         }
     }
@@ -5325,6 +5332,8 @@ mod tests {
                     "--clean",
                     "--changelog",
                     "--baselibs-internal",
+                    "--arch",
+                    "x86_64",
                     "--root",
                     root.to_str().unwrap(),
                     recipe.to_str().unwrap(),
@@ -5342,10 +5351,10 @@ mod tests {
 
     #[test]
     fn baselibs_internal_naming_conf_refuses_before_adoption() {
-        // A baselibs.conf naming the built package would make
-        // stock create baselibs packages; generation is not
-        // honoured, so init refuses naming it and --clean
-        // deletes nothing.
+        // A baselibs.conf naming the built package for an
+        // architecture with a baselibs target would make stock
+        // create baselibs packages; generation is not honoured,
+        // so init refuses naming it and --clean deletes nothing.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -5356,6 +5365,50 @@ mod tests {
             &[
                 "--clean",
                 "--baselibs-internal",
+                "--arch",
+                "i586",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "stock");
+        assert!(!root.join(ENGINE_MARKER).exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("baselibs.conf"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
+    }
+
+    #[test]
+    fn baselibs_internal_noarch_package_refuses_before_adoption() {
+        // BuildArch: noarch under an x86_64 request: the
+        // config declares a target for noarch and names the
+        // package, so generation would trigger. Init must
+        // refuse before adoption, agreeing with planning;
+        // --clean deletes nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let recipe = write_recipe(dir.path());
+        fs::write(
+            &recipe,
+            "Name: demo\nVersion: 1\nRelease: 1\nBuildArch: noarch\n",
+        )
+        .unwrap();
+        fs::write(
+            recipe.with_file_name("baselibs.conf"),
+            "arch noarch targets i586:32bit\ndemo\n",
+        )
+        .unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--baselibs-internal",
+                "--arch",
+                "x86_64",
                 "--root",
                 root.to_str().unwrap(),
                 recipe.to_str().unwrap(),

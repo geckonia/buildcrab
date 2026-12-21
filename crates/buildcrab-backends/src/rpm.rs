@@ -353,10 +353,16 @@ impl RpmBackend {
         let summary = parse_spec(&source)?;
         // Internal baselibs generation is honoured only as the
         // stock no-op: a baselibs.conf naming a built package
-        // refuses naming it, never builds without the baselibs
-        // packages stock would create.
+        // for an architecture with a baselibs target refuses
+        // naming it, never builds without the baselibs packages
+        // stock would create.
         if request.baselibs_internal() {
-            baselibs::validate_baselibs_internal(request.sources(), request.recipe(), &summary)?;
+            baselibs::validate_baselibs_internal(
+                request.sources(),
+                request.recipe(),
+                &summary,
+                request.arch(),
+            )?;
         }
         let declaration = self.declaration(request, &summary)?;
 

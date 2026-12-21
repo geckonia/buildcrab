@@ -403,6 +403,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
     let mut package_build_arch_conditional: Vec<bool> = Vec::new();
     let mut unmatched_endif = false;
     let mut in_continuation = false;
+    let mut continuation_chains = true;
     let mut index = 0;
     while index < physical.len() {
         let text = physical[index];
@@ -441,7 +442,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             other => other,
         };
         if in_continuation {
-            in_continuation = definition_continues(text);
+            in_continuation = continuation_chains && definition_continues(text);
             lines.push(ScannedLine {
                 text,
                 kind: LineKind::DefinitionContinuation,
@@ -459,15 +460,17 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             // as body.
             let mut logical = trimmed.to_owned();
             if has_plain_definition(trimmed) || has_top_level_dnl(trimmed, false) {
+                let chain = has_plain_definition(trimmed);
                 let mut lookahead = index;
                 let mut continues = definition_continues(text);
                 while continues && lookahead < physical.len() {
                     logical.push('\n');
                     logical.push_str(physical[lookahead]);
-                    continues = definition_continues(physical[lookahead]);
+                    continues = chain && definition_continues(physical[lookahead]);
                     lookahead += 1;
                 }
                 in_continuation = definition_continues(text);
+                continuation_chains = chain;
             }
             let hazards = scanner.scan_comment(&logical);
             include_present |= hazards.include;
@@ -518,6 +521,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             };
             scanner.register(&definition.name, &logical, depth_before > 0);
             in_continuation = definition_continues(text);
+            continuation_chains = true;
             include_present |= hazards.include;
             lines.push(ScannedLine {
                 text,
@@ -558,15 +562,17 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             || has_top_level_dnl(trimmed, text.starts_with(is_rpm_whitespace)))
             && definition_continues(text)
         {
+            let chain = has_plain_definition(trimmed);
             let mut lookahead = index;
             let mut continues = definition_continues(text);
             while continues && lookahead < physical.len() {
                 logical.push('\n');
                 logical.push_str(physical[lookahead]);
-                continues = definition_continues(physical[lookahead]);
+                continues = chain && definition_continues(physical[lookahead]);
                 lookahead += 1;
             }
             in_continuation = definition_continues(text);
+            continuation_chains = chain;
         }
         scanner.register_side_effects(&logical, depth_before > 0);
         // Analyse the logical line so a mid-text %global's
@@ -734,10 +740,27 @@ fn definition_body_lines(body: &str) -> &str {
 }
 
 /// End of the inert text a `%dnl` at `start` consumes:
-/// the rest of its line plus each backslash-continuation
-/// line, which rpm consumes with it when the `%dnl` is
-/// reached mid-text.
+/// the rest of its line plus exactly one
+/// backslash-continuation line, which rpm consumes with
+/// it when the `%dnl` is reached mid-text. A definition
+/// body, by contrast, chains its continuation lines.
 fn skip_inert_lines(text: &str, start: usize) -> usize {
+    let Some(offset) = text[start..].find('\n') else {
+        return text.len();
+    };
+    if !definition_continues(&text[start..start + offset]) {
+        return start + offset;
+    }
+    let next = start + offset + 1;
+    match text[next..].find('\n') {
+        Some(offset) => next + offset,
+        None => text.len(),
+    }
+}
+
+/// End of a plain definition body starting at `start`:
+/// the rest of its line plus each continuation line.
+fn skip_definition_lines(text: &str, start: usize) -> usize {
     let mut end = start;
     loop {
         match text[end..].find('\n') {
@@ -750,10 +773,14 @@ fn skip_inert_lines(text: &str, start: usize) -> usize {
     }
 }
 
-/// Whether `text` carries a top-level plain `%dnl`, whose
-/// backslash continuation line rpm consumes mid-text.
+/// Whether `text` carries a top-level plain `%dnl` whose
+/// backslash continuation line rpm consumes: reached
+/// mid-text, in a comment, or indented in a section body.
+/// A `%dnl` at column 0 or glued to a line-start plain
+/// conditional does not consume.
 fn has_top_level_dnl(text: &str, indented: bool) -> bool {
     let mut index = 0;
+    let mut previous: Option<(usize, usize, bool)> = None;
     while index < text.len() {
         if text.as_bytes()[index] != b'%' {
             index += 1;
@@ -762,17 +789,31 @@ fn has_top_level_dnl(text: &str, indented: bool) -> bool {
         let construct = parse_construct(text, index);
         if let ConstructKind::Plain { name } = construct.kind {
             match name {
-                // A %dnl reached after whitespace (or
-                // indented in a section body) consumes its
-                // continuation; one glued to a preceding
-                // construct or at column 0 does not.
                 "dnl" => {
-                    return indented
-                        || (index > 0 && is_rpm_whitespace(text.as_bytes()[index - 1] as char));
+                    if indented {
+                        return true;
+                    }
+                    return match previous {
+                        // Glued to a line-start conditional:
+                        // no consumption.
+                        Some((start, end, conditional))
+                            if start == 0 && end == index && conditional =>
+                        {
+                            false
+                        }
+                        _ => index > 0,
+                    };
                 }
                 "define" | "global" => return false,
                 _ => {}
             }
+            previous = Some((
+                index,
+                construct.end,
+                text[index..].starts_with("%?") || text[index..].starts_with("%!?"),
+            ));
+        } else {
+            previous = Some((index, construct.end, false));
         }
         index = construct.end.max(index + 1);
     }
@@ -813,9 +854,13 @@ fn macro_undefinition(trimmed: &str) -> Option<String> {
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(rest.len());
-    let name = &rest[..end];
-    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        .then(|| name.to_owned())
+    let (name, tail) = rest.split_at(end);
+    // Trailing text separated by anything but space/tab
+    // means rpm does not undefine; extra words after a
+    // separator are likewise not modelled as an undefine.
+    (name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && tail.chars().all(is_separator_whitespace))
+    .then(|| name.to_owned())
 }
 
 /// One `%` construct in analysed text.
@@ -936,7 +981,12 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
                 None
             } else if let Some(arg) = tail.strip_prefix(':') {
                 Some(arg)
-            } else if starts_ascii_whitespace(tail) {
+            } else if starts_ascii_whitespace(tail)
+                && !matches!(name, "define" | "global" | "undefine" | "load")
+            {
+                // Only a colon separates a brace definition
+                // argument in rpm; a space form is an unknown
+                // tag, not a definition.
                 Some(trim_ascii_start(tail))
             } else {
                 return Construct {
@@ -1308,9 +1358,14 @@ impl Scanner {
                         }
                     }
                     ("undefine", Some(argument)) => {
-                        let name = argument.trim_matches(is_separator_whitespace);
+                        // The argument is the exact name: a
+                        // leading or trailing space means rpm
+                        // does not undefine.
+                        let name = argument;
                         if !conditional
                             && !is_conditional
+                            && !name.is_empty()
+                            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                             && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                         {
                             self.tainted.remove(name);
@@ -1776,6 +1831,11 @@ impl Scanner {
     /// nothing. A conditional definition may or may not
     /// take effect, so can-be-empty is any body, not all.
     fn body_is_empty(&self, name: &str, visited: &mut Vec<String>) -> bool {
+        if visited.len() >= 64 {
+            // Past the bound the expansion cannot be ruled
+            // non-empty; refuse as empty rather than recurse.
+            return true;
+        }
         let Some(bodies) = self.bodies.get(name) else {
             return false;
         };
@@ -1815,13 +1875,18 @@ impl Scanner {
                     continue;
                 }
                 let construct = parse_construct(text, index);
-                if let ConstructKind::Plain {
-                    name: "dnl" | "define" | "global" | "undefine",
-                } = construct.kind
+                if let ConstructKind::Plain { name } = construct.kind
+                    && matches!(name, "dnl" | "define" | "global" | "undefine")
                 {
                     // A plain definition returns nothing and
-                    // its body is the rest of the line.
-                    index = skip_inert_lines(text, construct.end);
+                    // its body is the rest of the line; a
+                    // %dnl tail is inert for one
+                    // continuation line.
+                    index = if name == "dnl" {
+                        skip_inert_lines(text, construct.end)
+                    } else {
+                        skip_definition_lines(text, construct.end)
+                    };
                     continue;
                 }
                 if !self.construct_is_empty(&construct.kind, &text[index..construct.end], visited) {
@@ -2815,6 +2880,49 @@ mod tests {
             scan_spec(&text).package_headers.is_empty(),
             "indented dnl consumes"
         );
+    }
+
+    #[test]
+    fn separator_dnl_and_depth_edges_refuse() {
+        for form in [
+            "%define oldlog %changelog\n%undefine oldlog\u{b}extra\n%oldlog\n- old\n",
+            "%define oldlog %changelog\n%undefine oldlog:extra\n%oldlog\n- old\n",
+            "%define oldlog %changelog\n%{undefine:oldlog }\n%oldlog\n- old\n",
+            "%define oldlog %changelog\n%{undefine: oldlog}\n%oldlog\n- old\n",
+            "%define oldlog %changelog\n%{define oldlog clean}\n%oldlog\n- old\n",
+            "%define oldlog %changelog\n%{define\toldlog clean}\n%oldlog\n- old\n",
+        ] {
+            let (changelog, _, _) = hazards(&spec(form));
+            assert!(changelog, "changelog hazard for {form:?}");
+        }
+        // %dnl glued to literal text or in a comment consumes
+        // exactly one continuation line.
+        for form in [
+            "%description\nfoo%dnl x \\\n%package sub\nSummary: sub\n",
+            "#%dnl x \\\n%package sub\nSummary: sub\n",
+            "# foo%dnl x \\\n%package sub\nSummary: sub\n",
+        ] {
+            assert!(
+                scan_spec(&spec(form)).package_headers.is_empty(),
+                "dnl consumes for {form:?}"
+            );
+        }
+        let text = spec("%description\nfoo %dnl x \\\nbar \\\n%changelog\n- old\n");
+        assert!(
+            scan_spec(&text)
+                .lines
+                .iter()
+                .any(|line| line.section == Some("changelog")),
+            "dnl eats exactly one continuation line"
+        );
+        // Deep empty chain refuses instead of recursing.
+        let mut form = String::new();
+        for i in 0..200 {
+            form.push_str(&format!("%define e{i} %{{e{}}}\n", i + 1));
+        }
+        form.push_str("%define e200 %{nil}\n%{e0} %if 0\n%package sub\nSummary: sub\n%endif\n");
+        let (_, package, _) = hazards(&spec(&form));
+        assert!(package, "deep empty chain");
     }
 
     #[test]

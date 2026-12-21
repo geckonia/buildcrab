@@ -4740,12 +4740,9 @@ mod tests {
 
     #[test]
     fn references_redefinition_and_nonparametric_substitution_siblings() {
-        for form in [
-            "%define e %{nil}\n%define g %{e}\n%{g} %include file\n%define e %{f}\n%define f %{nil}\n%{g} %include file\n",
-        ] {
-            let (changelog, package, include) = hazards(&spec(form));
-            assert!(changelog || package || include, "hazard for {form:?}");
-        }
+        let form = "%define e %{nil}\n%define g %{e}\n%{g} %include file\n%define e %{f}\n%define f %{nil}\n%{g} %include file\n";
+        let (changelog, package, include) = hazards(&spec(form));
+        assert!(changelog || package || include, "hazard for {form:?}");
         // Non-parametric following text is not substituted.
         let (changelog, package, include) = hazards(&spec(
             "%define setter %{global:e %1}\n%setter %{nil}\n%{e} %if 1\n%description\ndemo\n%endif\n",

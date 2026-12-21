@@ -540,14 +540,18 @@ impl ParamState {
 }
 
 /// One getopt tokenisation of an invocation argument, by
-/// the body option spec: present options with their values
-/// (combined and attached forms, `--` stops option parsing,
-/// options permute past positionals, a repeated option
-/// keeps its last value), the positional list, and whether
-/// an expansion token could carry an option the literal
-/// tokens do not show. A brace invocation with an empty
-/// argument carries one empty positional; a plain
-/// invocation with no argument carries none.
+/// the body option spec: present options with their values,
+/// the positional list, and whether an expansion token
+/// could carry an option the literal tokens do not show.
+/// A plain invocation tokenises on whitespace, `--` stops
+/// option parsing, options permute past positionals, and a
+/// repeated option keeps its last value. A brace invocation
+/// does not tokenise: an argument starting with an option
+/// cluster parses flags until a value option consumes the
+/// rest of the argument as its value, and any other
+/// argument is one positional whole. A brace invocation
+/// with an empty argument carries one empty positional; a
+/// plain invocation with no argument carries none.
 fn parse_invocation(
     spec: &str,
     argument: Option<&str>,
@@ -564,10 +568,51 @@ fn parse_invocation(
     let Some(argument) = argument else {
         return (present, positional, unknown);
     };
-    if brace_form && argument.trim().is_empty() {
-        // An empty brace argument is one empty positional;
-        // a whitespace argument is one whitespace positional.
-        positional.push(argument.to_owned());
+    if brace_form {
+        if argument.contains('%') && !matches!(argument, "%{nil}" | "%{verbose}" | "%nil") {
+            unknown = true;
+        }
+        if argument.trim().is_empty() {
+            // An empty brace argument is one empty
+            // positional; a whitespace argument is one
+            // whitespace positional.
+            positional.push(argument.to_owned());
+            return (present, positional, unknown);
+        }
+        let Some(cluster) = argument
+            .strip_prefix('-')
+            .filter(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic()))
+        else {
+            positional.push(argument.to_owned());
+            return (present, positional, unknown);
+        };
+        for (offset, option) in cluster.char_indices() {
+            if !spec.contains(option) {
+                unknown = true;
+                break;
+            }
+            let takes_value = spec
+                .split(option)
+                .nth(1)
+                .is_some_and(|tail| tail.starts_with(':'));
+            if takes_value {
+                let value = &cluster[offset + option.len_utf8()..];
+                present.insert(option, Some(value.to_owned()));
+                break;
+            }
+            present.insert(option, None);
+            let next = &cluster[offset + option.len_utf8()..];
+            if next.is_empty() {
+                break;
+            }
+            if !next.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                // A flag cluster followed by anything but
+                // another option letter is an invalid
+                // option in rpm.
+                unknown = true;
+                break;
+            }
+        }
         return (present, positional, unknown);
     }
     let mut tokens = argument.split_whitespace().peekable();
@@ -1524,6 +1569,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             scanner.consumed_package_positions.push(position);
         }
         if scanner.in_preamble
+            && !scanner.branch_dead()
             && let Some((tag, _)) = trimmed.split_once(':')
             && TAG_DEFINED.contains(&tag.trim().to_ascii_lowercase().as_str())
         {
@@ -1532,7 +1578,10 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             scanner.defined_certain.insert(tag);
             scanner.clear_caches();
         }
-        if section.is_some_and(|section| section != "package") {
+        if section.is_some() && !scanner.branch_dead() {
+            // A `%package` body is past the preamble for
+            // build-time names, which rpm already defines
+            // there.
             scanner.in_preamble = false;
         }
         match directive {
@@ -2210,12 +2259,22 @@ impl Scanner {
         let tracked = self.bodies.contains_key(name)
             || self.defined.contains(name)
             || (self.defined_certain.contains(name) && TAG_DEFINED.contains(&name));
+        // A tag-defined name survives `%undefine` once its
+        // tag has registered it; a build-time name does not
+        // survive one past the preamble.
+        let tag_survives = TAG_DEFINED.contains(&name) && self.defined_certain.contains(name);
+        let build_time_gone = BUILD_TIME_DEFINED.contains(&name) && !self.in_preamble;
         self.tainted.remove(name);
         self.defined.remove(name);
         self.bodies.remove(name);
         self.parametric_bodies.remove(name);
-        self.defined_certain.remove(name);
-        if BUILTIN_DEFINED.contains(&name)
+        if !tag_survives {
+            self.defined_certain.remove(name);
+        }
+        if build_time_gone {
+            self.undefined_certain.insert(name.to_owned());
+        } else if tag_survives
+            || BUILTIN_DEFINED.contains(&name)
             || NON_TEXT_BUILTINS.contains(&name)
             || TRANSFORMING_BUILTINS.contains(&name)
             || CONFIG_DEFINED.contains(&name)
@@ -2293,8 +2352,11 @@ impl Scanner {
         ParamState {
             parametric: true,
             positional_present: !positional.is_empty(),
-            positional_empty,
-            star_empty,
+            // An expansion in the argument can expand to an
+            // option or to nothing, so the positional list
+            // can be empty whatever the literal tokens say.
+            positional_empty: positional_empty || (unknown && !must),
+            star_empty: star_empty || (unknown && !must),
             options_present,
             options_unknown: unknown,
         }
@@ -2902,7 +2964,7 @@ impl Scanner {
                     conditional: is_conditional,
                     argument,
                 } => match (name, argument) {
-                    ("define" | "global", Some(argument)) => {
+                    ("define" | "global", Some(argument)) if !is_conditional => {
                         if name == "define" && self.local_define_depth.get() > 0 {
                             // Local to the parametric invocation.
                         } else if let Some((defined, body, options)) = brace_definition(argument) {
@@ -2912,7 +2974,7 @@ impl Scanner {
                             self.register(&defined, body, conditional || is_conditional, options);
                         }
                     }
-                    ("undefine", Some(argument)) => {
+                    ("undefine", Some(argument)) if !is_conditional => {
                         // The argument is the exact name: a
                         // leading or trailing space means rpm
                         // does not undefine.
@@ -3586,7 +3648,7 @@ impl Scanner {
                     // An empty brace form glued to a section
                     // name (`%{?foo}%changelog`) likewise.
                     if at_header
-                        && (conditional || matches!(name, "nil" | "dnl" | "verbose"))
+                        && (conditional || matches!(name, "nil" | "dnl" | "verbose" | "discard"))
                         && let Some((section, _)) = directive_name(rest)
                         && let Some(target) = name_target(section)
                     {
@@ -3682,15 +3744,7 @@ impl Scanner {
                 }
                 if matches!(
                     *name,
-                    "nil"
-                        | "dnl"
-                        | "verbose"
-                        | "echo"
-                        | "warn"
-                        | "discard"
-                        | "define"
-                        | "global"
-                        | "undefine"
+                    "nil" | "dnl" | "verbose" | "echo" | "warn" | "define" | "global" | "undefine"
                 ) {
                     return true;
                 }
@@ -3809,7 +3863,7 @@ impl Scanner {
             ConstructKind::Plain { name } => {
                 matches!(
                     *name,
-                    "nil" | "dnl" | "echo" | "warn" | "discard" | "define" | "global" | "undefine"
+                    "nil" | "dnl" | "echo" | "warn" | "define" | "global" | "undefine"
                 ) || self.body_must_be_empty(name, visited, depth)
             }
             ConstructKind::Brace {
@@ -3832,7 +3886,7 @@ impl Scanner {
                 }
                 if matches!(
                     *name,
-                    "nil" | "dnl" | "echo" | "warn" | "discard" | "define" | "global" | "undefine"
+                    "nil" | "dnl" | "echo" | "warn" | "define" | "global" | "undefine"
                 ) {
                     return true;
                 }
@@ -6114,9 +6168,35 @@ mod tests {
         for form in [
             "%define m(a) %-a\n%{m:-a} %include file\n",
             "%define m(a:) %-a*\n%{m:-a x} %include file\n",
-            "%define e %{nil}\n%{discard:%{undefine:e}}\n%{e} %include file\n",
+            "%define e %{nil}\n%{discard:%{undefine:e}}\n%{?e:%include file}\n",
             "%if 0\n%define e %{nil}\n%endif\n%{?e:%include file}\n",
             "%if 1\n%define e %{nil}\n%endif\n%{!?e:%include file}\n",
+        ] {
+            assert_eq!(hazards(&spec(form)), (false, false, false), "{form:?}");
+        }
+    }
+
+    #[test]
+    fn brace_getopt_definedness_class_and_dead_tag_siblings() {
+        for form in [
+            "%define m(a) %-a\n%{m:x -a} %include file\n",
+            "%define m(a:) %*\n%{m:-a -- x} %include file\n",
+            "%define m(a:) %*\n%{m:-a 'x y'} %include file\n",
+            "%define m(a) %*\n%define outer(a) %{m:%-a}\n%{outer:-a} %include file\n",
+            "# %{?define:%{define:e %{nil}}}\n%{e} %include file\n",
+            "%{?global:%{define:e %{nil}}}\n%{e} %include file\n",
+            "%package sub\nSummary: sub\n%define e x \\\n%{nil}\n%description sub\n# foo %{?buildroot:%{e}} %include file\n",
+            "%undefine name\n%define e x \\\n%{nil}\n%description\n# foo %{?name:%{e}} %include file\n",
+            "%description\n%undefine buildroot\n%define e x \\\n%{nil}\n# foo %{!?buildroot:%{e}} %include file\n",
+            "%if 0\nEpoch: 1\n%endif\n%{!?epoch:%{define:e %{nil}}}\n%{e} %include file\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+        for form in [
+            "%define m(a) %-a\n%{m:-a} %include file\n",
+            "%define m(a:) %-a*\n%{m:-a x} %include file\n",
+            "%{discard:foo} %include file\n",
         ] {
             assert_eq!(hazards(&spec(form)), (false, false, false), "{form:?}");
         }

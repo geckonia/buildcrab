@@ -76,6 +76,14 @@ pub struct Step {
     /// equivalent pod/host policy. Undeclared steps never
     /// get it.
     pub nested_userns: bool,
+    /// The step runs even after an earlier step failed without
+    /// `allow_failure` (wrapup semantics: stock obs-build still
+    /// packs the compiler-cache archive after a failed build).
+    /// The first failure remains the reported result; an
+    /// always-run step's own failure is recorded in the
+    /// completed list, never replacing it. The deadline still
+    /// bounds always-run steps.
+    pub always_run: bool,
 }
 
 impl Step {
@@ -91,6 +99,7 @@ impl Step {
             workdir: None,
             allow_failure: false,
             nested_userns: false,
+            always_run: false,
         }
     }
 
@@ -141,6 +150,11 @@ impl Step {
 
     pub fn with_nested_userns(mut self, nested: bool) -> Self {
         self.nested_userns = nested;
+        self
+    }
+
+    pub fn with_always_run(mut self, always_run: bool) -> Self {
+        self.always_run = always_run;
         self
     }
 }
@@ -398,8 +412,9 @@ pub struct StepReport {
     pub output: String,
     /// The step was killed at the timeout.
     pub timed_out: bool,
-    /// Executor failure for a step that could not run; set only on
-    /// an allowed failure, where no exit code or signal exists.
+    /// Executor failure for a step that could not run; set on an
+    /// allowed failure and on a post-failure always-run step,
+    /// where no exit code or signal exists.
     pub error: Option<ExecutorError>,
     pub duration: Duration,
     /// The step failed and the plan allowed continuing past it.
@@ -413,7 +428,10 @@ pub struct StepsReport {
 }
 
 /// Typed step failure. `completed` carries every step that ran
-/// before the failure, including allowed failures.
+/// before the failure, including allowed failures, plus every
+/// always-run step that ran or was skipped at the deadline
+/// after it; the primary failing step itself is never repeated
+/// there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepsError {
     StepFailed {
@@ -499,8 +517,10 @@ impl std::fmt::Display for StepsError {
 
 impl std::error::Error for StepsError {}
 
-/// Execute steps in order, failing fast on the first step that
-/// fails without `allow_failure`. Each stage times itself through
+/// Execute steps in order, failing on the first step that
+/// fails without `allow_failure`; later steps are skipped
+/// except `always_run` steps, which still execute (wrapup),
+/// with the first failure remaining the reported result. Each stage times itself through
 /// the shared stage timer; step results count by stage. `deadline`
 /// bounds the whole list: each step receives the remaining time
 /// as its timeout, and an expired deadline fails the next step as
@@ -514,52 +534,95 @@ pub fn execute_steps(
     let started = Instant::now();
     let mut completed: Vec<StepReport> = Vec::new();
     let mut stage_timer: Option<(Stage, Timer)> = None;
+    // First non-allowed failure, held while always-run steps
+    // still execute; constructed into StepsError at the end so
+    // `completed` carries every step that ran.
+    let mut first_failure: Option<StepsError> = None;
 
-    for step in steps {
+    for (index, step) in steps.iter().enumerate() {
+        if first_failure.is_some() && !step.always_run {
+            continue;
+        }
         if stage_timer.as_ref().map(|(stage, _)| *stage) != Some(step.stage) {
             // Dropping the previous guard records that stage segment.
             stage_timer = Some((step.stage, metrics.timer(&stage_metric(step.stage))));
         }
         let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         if timeout == Some(Duration::ZERO) {
-            metrics.increment(&format!("step.{}.timed_out", step.stage.name()));
-            return Err(StepsError::StepFailed {
-                step_id: step.id.clone(),
-                stage: step.stage,
-                phase: step.phase,
-                exit_code: None,
-                signal: None,
-                output: String::new(),
-                timed_out: true,
-                completed,
-            });
+            let became_primary = first_failure.is_none();
+            if became_primary {
+                metrics.increment(&format!("step.{}.timed_out", step.stage.name()));
+            }
+            if became_primary {
+                first_failure = Some(StepsError::StepFailed {
+                    step_id: step.id.clone(),
+                    stage: step.stage,
+                    phase: step.phase,
+                    exit_code: None,
+                    signal: None,
+                    output: String::new(),
+                    timed_out: true,
+                    completed: Vec::new(),
+                });
+            }
+            // Deadline expired: always-run steps get no time
+            // either; record every remaining always-run step
+            // so the verdict shows the wrapup never ran, then
+            // stop.
+            if first_failure.is_some() {
+                // The step that just became the primary failure
+                // is not also a completed wrapup; with an
+                // earlier failure it is one.
+                let start = if became_primary { index + 1 } else { index };
+                for remaining in &steps[start..] {
+                    if remaining.always_run {
+                        metrics.increment(&format!("step.{}.timed_out", remaining.stage.name()));
+                        completed.push(StepReport {
+                            id: remaining.id.clone(),
+                            stage: remaining.stage,
+                            phase: remaining.phase,
+                            exit_code: None,
+                            signal: None,
+                            output: String::new(),
+                            timed_out: true,
+                            error: None,
+                            duration: Duration::ZERO,
+                            allowed_failure: remaining.allow_failure,
+                        });
+                    }
+                }
+            }
+            break;
         }
         let step_started = Instant::now();
         let outcome = match executor.run_step(step, timeout) {
             Ok(outcome) => outcome,
             Err(error) => {
                 metrics.increment(&format!("step.{}.executor_failed", step.stage.name()));
-                if !step.allow_failure {
-                    return Err(StepsError::ExecutorFailed {
-                        step_id: step.id.clone(),
+                if step.allow_failure || first_failure.is_some() {
+                    if step.allow_failure {
+                        metrics.increment(&format!("step.{}.failed_allowed", step.stage.name()));
+                    }
+                    completed.push(StepReport {
+                        id: step.id.clone(),
                         stage: step.stage,
                         phase: step.phase,
-                        error,
-                        completed,
+                        exit_code: None,
+                        signal: None,
+                        output: String::new(),
+                        timed_out: false,
+                        error: Some(error),
+                        duration: step_started.elapsed(),
+                        allowed_failure: step.allow_failure,
                     });
+                    continue;
                 }
-                metrics.increment(&format!("step.{}.failed_allowed", step.stage.name()));
-                completed.push(StepReport {
-                    id: step.id.clone(),
+                first_failure = Some(StepsError::ExecutorFailed {
+                    step_id: step.id.clone(),
                     stage: step.stage,
                     phase: step.phase,
-                    exit_code: None,
-                    signal: None,
-                    output: String::new(),
-                    timed_out: false,
-                    error: Some(error),
-                    duration: step_started.elapsed(),
-                    allowed_failure: true,
+                    error,
+                    completed: Vec::new(),
                 });
                 continue;
             }
@@ -579,8 +642,16 @@ pub fn execute_steps(
                 duration,
                 allowed_failure: false,
             });
-        } else if step.allow_failure && !outcome.timed_out {
-            metrics.increment(&format!("step.{}.failed_allowed", step.stage.name()));
+        } else if (step.allow_failure && !outcome.timed_out) || first_failure.is_some() {
+            if outcome.timed_out {
+                metrics.increment(&format!("step.{}.timed_out", step.stage.name()));
+            } else if step.allow_failure {
+                metrics.increment(&format!("step.{}.failed_allowed", step.stage.name()));
+            } else {
+                // Post-failure always-run outcome counts too;
+                // the original failure stays primary.
+                metrics.increment(&format!("step.{}.failed", step.stage.name()));
+            }
             completed.push(StepReport {
                 id: step.id.clone(),
                 stage: step.stage,
@@ -591,7 +662,7 @@ pub fn execute_steps(
                 timed_out: outcome.timed_out,
                 error: None,
                 duration,
-                allowed_failure: true,
+                allowed_failure: step.allow_failure,
             });
         } else {
             metrics.increment(&format!(
@@ -603,24 +674,60 @@ pub fn execute_steps(
                     "failed"
                 }
             ));
-            return Err(StepsError::StepFailed {
-                step_id: step.id.clone(),
-                stage: step.stage,
-                phase: step.phase,
-                exit_code: outcome.exit_code,
-                signal: outcome.signal,
-                output: outcome.output,
-                timed_out: outcome.timed_out,
-                completed,
-            });
+            if first_failure.is_none() {
+                first_failure = Some(StepsError::StepFailed {
+                    step_id: step.id.clone(),
+                    stage: step.stage,
+                    phase: step.phase,
+                    exit_code: outcome.exit_code,
+                    signal: outcome.signal,
+                    output: outcome.output,
+                    timed_out: outcome.timed_out,
+                    completed: Vec::new(),
+                });
+            }
         }
     }
 
     drop(stage_timer);
-    Ok(StepsReport {
-        steps: completed,
-        duration: started.elapsed(),
-    })
+    match first_failure {
+        Some(StepsError::StepFailed {
+            step_id,
+            stage,
+            phase,
+            exit_code,
+            signal,
+            output,
+            timed_out,
+            ..
+        }) => Err(StepsError::StepFailed {
+            step_id,
+            stage,
+            phase,
+            exit_code,
+            signal,
+            output,
+            timed_out,
+            completed,
+        }),
+        Some(StepsError::ExecutorFailed {
+            step_id,
+            stage,
+            phase,
+            error,
+            ..
+        }) => Err(StepsError::ExecutorFailed {
+            step_id,
+            stage,
+            phase,
+            error,
+            completed,
+        }),
+        None => Ok(StepsReport {
+            steps: completed,
+            duration: started.elapsed(),
+        }),
+    }
 }
 
 /// Execute an install plan. See [`execute_steps`].
@@ -646,6 +753,7 @@ mod tests {
 
     struct ScriptedExecutor {
         outcomes: std::collections::VecDeque<Result<StepOutcome, ExecutorError>>,
+        delays: std::collections::VecDeque<Duration>,
         ran: Vec<String>,
     }
 
@@ -653,6 +761,18 @@ mod tests {
         fn new(outcomes: Vec<Result<StepOutcome, ExecutorError>>) -> Self {
             Self {
                 outcomes: outcomes.into(),
+                delays: std::collections::VecDeque::new(),
+                ran: Vec::new(),
+            }
+        }
+
+        fn with_delays(
+            outcomes: Vec<Result<StepOutcome, ExecutorError>>,
+            delays: Vec<Duration>,
+        ) -> Self {
+            Self {
+                outcomes: outcomes.into(),
+                delays: delays.into(),
                 ran: Vec::new(),
             }
         }
@@ -665,6 +785,9 @@ mod tests {
             _timeout: Option<Duration>,
         ) -> Result<StepOutcome, ExecutorError> {
             self.ran.push(step.id.clone());
+            if let Some(delay) = self.delays.pop_front() {
+                std::thread::sleep(delay);
+            }
             self.outcomes
                 .pop_front()
                 .unwrap_or(Ok(StepOutcome::exited(0)))
@@ -692,6 +815,115 @@ mod tests {
         assert_eq!(build.effective_workdir().as_str(), "/");
         let explicit = install.with_workdir(PosixPath::new("/home/abuild/src").unwrap());
         assert_eq!(explicit.effective_workdir().as_str(), "/home/abuild/src");
+    }
+
+    #[test]
+    fn always_run_step_runs_after_failure_and_first_failure_wins() {
+        let metrics = Metrics::new();
+        let steps = vec![
+            step("build", InstallPhase::Bulk),
+            step("skipped", InstallPhase::Bulk),
+            step("wrapup", InstallPhase::Finalize).with_always_run(true),
+        ];
+        let mut executor =
+            ScriptedExecutor::new(vec![Ok(StepOutcome::exited(1)), Ok(StepOutcome::exited(0))]);
+        let error = execute_steps(&steps, &mut executor, &metrics, None).unwrap_err();
+        assert_eq!(executor.ran, ["build", "wrapup"]);
+        assert_eq!(error.step_id(), "build");
+        let completed: Vec<&str> = error.completed().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(completed, ["wrapup"]);
+    }
+
+    #[test]
+    fn always_run_failure_is_recorded_not_reported() {
+        let metrics = Metrics::new();
+        let steps = vec![
+            step("build", InstallPhase::Bulk),
+            step("wrapup", InstallPhase::Finalize).with_always_run(true),
+        ];
+        let mut executor =
+            ScriptedExecutor::new(vec![Ok(StepOutcome::exited(2)), Ok(StepOutcome::exited(3))]);
+        let error = execute_steps(&steps, &mut executor, &metrics, None).unwrap_err();
+        assert_eq!(error.step_id(), "build");
+        assert_eq!(error.completed().len(), 1);
+        assert!(!error.completed()[0].allowed_failure);
+        assert_eq!(error.completed()[0].exit_code, Some(3));
+    }
+
+    #[test]
+    fn deadline_on_always_run_step_records_it_once() {
+        // Deadline first expires on the wrapup: it becomes the
+        // primary failure and is not repeated in completed.
+        let metrics = Metrics::new();
+        let steps = vec![step("wrapup", InstallPhase::Finalize).with_always_run(true)];
+        let mut executor = ScriptedExecutor::new(vec![]);
+        let error = execute_steps(
+            &steps,
+            &mut executor,
+            &metrics,
+            Some(Instant::now() - Duration::from_secs(1)),
+        )
+        .unwrap_err();
+        assert_eq!(error.step_id(), "wrapup");
+        assert!(error.completed().is_empty(), "{error:?}");
+        assert!(executor.ran.is_empty());
+        // With an earlier failure the skipped wrapup is a
+        // completed timed-out record.
+        let steps = vec![
+            step("build", InstallPhase::Bulk),
+            step("wrapup", InstallPhase::Finalize).with_always_run(true),
+        ];
+        // Controlled deadline: the build runs past it and
+        // fails, so the expired-deadline branch is reached
+        // with a prior failure. The build error stays primary
+        // and the unexecuted wrapup is recorded exactly once
+        // as timed out.
+        let metrics = Metrics::new();
+        let mut executor = ScriptedExecutor::with_delays(
+            vec![Ok(StepOutcome::exited(1))],
+            vec![Duration::from_millis(350)],
+        );
+        let error = execute_steps(
+            &steps,
+            &mut executor,
+            &metrics,
+            Some(Instant::now() + Duration::from_millis(200)),
+        )
+        .unwrap_err();
+        assert_eq!(error.step_id(), "build");
+        assert_eq!(executor.ran, ["build"]);
+        assert_eq!(error.completed().len(), 1, "{error:?}");
+        assert_eq!(error.completed()[0].id, "wrapup");
+        assert!(error.completed()[0].timed_out);
+        assert_eq!(counter(&metrics, "step.install.timed_out"), 1);
+    }
+
+    #[test]
+    fn post_failure_wrapup_failure_counts() {
+        let metrics = Metrics::new();
+        let steps = vec![
+            step("build", InstallPhase::Bulk),
+            step("wrapup", InstallPhase::Finalize).with_always_run(true),
+        ];
+        let mut executor =
+            ScriptedExecutor::new(vec![Ok(StepOutcome::exited(2)), Ok(StepOutcome::exited(3))]);
+        let error = execute_steps(&steps, &mut executor, &metrics, None).unwrap_err();
+        assert_eq!(error.step_id(), "build");
+        assert_eq!(counter(&metrics, "step.install.failed"), 2);
+        // Timed-out wrapup counts as timed out, not failed.
+        let metrics = Metrics::new();
+        let mut executor = ScriptedExecutor::new(vec![
+            Ok(StepOutcome::exited(2)),
+            Ok(StepOutcome {
+                exit_code: None,
+                timed_out: true,
+                ..StepOutcome::default()
+            }),
+        ]);
+        let error = execute_steps(&steps, &mut executor, &metrics, None).unwrap_err();
+        assert_eq!(error.step_id(), "build");
+        assert_eq!(counter(&metrics, "step.install.failed"), 1);
+        assert_eq!(counter(&metrics, "step.install.timed_out"), 1);
     }
 
     #[test]

@@ -1,0 +1,1446 @@
+//! sccache compiler-cache capability.
+//!
+//! One shared model for every backend that declares the
+//! `sccache` capability (rpm, deb, arch — the recipe types
+//! stock obs-build enables it for): the request must require
+//! the capability, the declaration gains the `sccache`
+//! dependency, and the plan gains the stock environment,
+//! profile script, cache directory, and archive
+//! unpack/pack steps. The wrapup step is always-run: stock
+//! obs-build still packs the cache archive after a failed
+//! build, so a failed build keeps its cache for the retry.
+//! Shapes outside the model — a store or create-archive flag
+//! without the capability, a URL/redis store (the engine
+//! never fetches and builds have no network), a build step
+//! already setting a cache variable to another value, a
+//! plan or layout path colliding with the reserved cache
+//! paths, a store archive whose entries are not plain
+//! files/directories under component-clean relative names —
+//! refuse as [`BackendError::Unsupported`] naming the
+//! construct.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::backend::{
+    BackendError, BuildCommand, BuildPlan, ConfigFile, Declaration, Dependency, posix_path,
+};
+use crate::contract::BuildRequest;
+use crate::install::Step;
+use crate::runner::{PosixPath, StepText};
+
+/// Capability name a backend declares and a request requires.
+pub const CAPABILITY: &str = "sccache";
+
+/// Request field naming the placed store archive.
+pub const FIELD_STORE: &str = "sccache_store";
+/// Request field asking for the created archive.
+pub const FIELD_CREATE_ARCHIVE: &str = "sccache_create_archive";
+/// Root-relative cache directory, as stock obs-build uses.
+pub const CACHE_DIR: &str = ".sccache";
+
+/// Root-relative staged archive the engine copies the store
+/// to before build steps run.
+pub const STAGED_ARCHIVE: &str = ".sccache-archive.tar";
+
+/// Archive file name created under the layout other directory.
+pub const ARCHIVE_NAME: &str = "_ccache.tar";
+
+/// Root-relative sentinel the setup step writes only after
+/// the cache is proven usable (archive unpacked, type marker
+/// verified, or no store requested). The always-run wrapup
+/// packs only when the sentinel exists, so a failed setup
+/// never repacks an unvalidated or partial cache labelled
+/// sccache.
+pub const VALID_SENTINEL: &str = ".sccache-valid";
+
+/// Root-relative wrapup scratch listing cache entry names
+/// for the pack name-length check.
+pub const NAMES_TMP: &str = ".sccache-valid.names";
+
+const PROFILE_PATH: &str = "etc/profile.d/build_sccache.sh";
+
+const PROFILE: &str = "\
+export CARGO_INCREMENTAL=false
+export RUSTC_WRAPPER=sccache
+export CC=\"sccache cc\"
+export CXX=\"sccache c++\"
+export SCCACHE_SERVER_UDS=\"/tmp/sccache.sock\"
+export SCCACHE_DIR=\"${SCCACHE_DIR:-/.sccache}\"
+export SCCACHE_CACHE_SIZE=\"1280M\"
+";
+
+/// Validated sccache request shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sccache {
+    create_archive: bool,
+}
+
+/// Whether the request requires the sccache capability.
+pub fn enabled(request: &BuildRequest) -> bool {
+    request
+        .required_capabilities()
+        .iter()
+        .any(|capability| capability == CAPABILITY)
+}
+
+/// Validate the sccache shape of a request. `Ok(None)` means
+/// sccache was not requested; a store or create-archive flag
+/// without the capability, and a URL store, refuse naming
+/// the construct instead of being dropped or fetched.
+pub fn validate(request: &BuildRequest) -> Result<Option<Sccache>, BackendError> {
+    if !enabled(request) {
+        if request.sccache_store().is_some() {
+            return Err(BackendError::Unsupported(
+                "request field sccache_store without required capability \"sccache\" \
+                 is not supported"
+                    .into(),
+            ));
+        }
+        if request.sccache_create_archive() {
+            return Err(BackendError::Unsupported(
+                "request field sccache_create_archive without required capability \
+                 \"sccache\" is not supported"
+                    .into(),
+            ));
+        }
+        return Ok(None);
+    }
+    if let Some(store) = request.sccache_store()
+        && store.to_str().is_some_and(|text| text.contains("://"))
+    {
+        return Err(BackendError::Unsupported(
+            "sccache_store URL (including redis://) is not supported: the engine \
+             never fetches and builds have no network; pass a placed archive file"
+                .into(),
+        ));
+    }
+    Ok(Some(Sccache {
+        create_archive: request.sccache_create_archive(),
+    }))
+}
+
+/// Add the `sccache` dependency to a declaration when the
+/// capability is requested, as stock obs-build adds the
+/// package to the build dependencies. An existing dependency
+/// of that name (any constraint) already covers it.
+pub fn declare_dependency(
+    declaration: &mut Declaration,
+    request: &BuildRequest,
+) -> Result<(), BackendError> {
+    if validate(request)?.is_some()
+        && !declaration
+            .dependencies
+            .iter()
+            .any(|dependency| dependency.name == CAPABILITY)
+    {
+        declaration.dependencies.push(Dependency {
+            name: CAPABILITY.into(),
+            constraint: None,
+        });
+    }
+    Ok(())
+}
+
+/// Profile script config file carrying the stock exports for
+/// login shells inside the root.
+pub fn profile_file() -> ConfigFile {
+    ConfigFile {
+        path: PathBuf::from(PROFILE_PATH),
+        contents: PROFILE.into(),
+        mode: 0o644,
+    }
+}
+
+fn env() -> Result<BTreeMap<String, StepText>, BackendError> {
+    let cache = PosixPath::new(format!("/{CACHE_DIR}"))
+        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+    Ok(BTreeMap::from([
+        ("CARGO_INCREMENTAL".into(), StepText::literal("false")),
+        ("RUSTC_WRAPPER".into(), StepText::literal("sccache")),
+        ("CC".into(), StepText::literal("sccache cc")),
+        ("CXX".into(), StepText::literal("sccache c++")),
+        (
+            "SCCACHE_SERVER_UDS".into(),
+            StepText::literal("/tmp/sccache.sock"),
+        ),
+        ("SCCACHE_DIR".into(), StepText::root_path(cache)),
+        ("SCCACHE_CACHE_SIZE".into(), StepText::literal("1280M")),
+    ]))
+}
+
+fn root_path(relative: &Path) -> Result<StepText, BackendError> {
+    let posix = posix_path(relative)?;
+    PosixPath::new(format!("/{posix}"))
+        .map(StepText::root_path)
+        .map_err(|error| BackendError::Unsupported(error.to_string()))
+}
+
+fn setup_step() -> Result<Step, BackendError> {
+    // Fixed script; paths arrive as argv, never interpolated.
+    // A staged archive is unpacked, the cache directory mode
+    // normalised (archive-controlled modes must not make the
+    // marker check silently skip), and the type marker stock
+    // writes into the archive verified by content before the
+    // cache is used. The sentinel is written only on success;
+    // without a staged archive (reuse/no-init, or no store)
+    // the existing cache stands. A ccache archive fed to
+    // sccache refuses instead of poisoning the cache dir, and
+    // the missing sentinel keeps wrapup from repacking it.
+    let script = "set -eu; rm -rf \"$3\"; \
+         p=\"$2\"; while [ \"$p\" != / ] && [ \"$p\" != . ]; do \
+           if [ -L \"$p\" ]; then echo \"sccache cache path is a symlink\" >&2; exit 1; fi; \
+           p=$(dirname \"$p\"); done; \
+         if { [ -e \"$1\" ] || [ -L \"$1\" ]; } && { [ ! -f \"$1\" ] || [ -L \"$1\" ]; }; then \
+           echo \"staged sccache archive is not a plain file\" >&2; exit 1; fi; \
+         if [ -f \"$1\" ]; then \
+           tar --no-same-owner --no-same-permissions -xf \"$1\" -C \"$2\"; \
+           chmod 755 \"$2\"; \
+           if [ -f \"$2/.build.ccache.type\" ] && [ ! -L \"$2/.build.ccache.type\" ]; then \
+             t=$(head -c 64 \"$2/.build.ccache.type\"); \
+             if [ \"$t\" != sccache ]; then \
+               echo \"sccache archive type is $t, not sccache\" >&2; exit 1; \
+             fi; \
+             rm -f \"$2/.build.ccache.type\"; \
+           elif [ -e \"$2/.build.ccache.type\" ] || [ -L \"$2/.build.ccache.type\" ]; then \
+             echo \"sccache archive type marker is not a regular file\" >&2; exit 1; \
+           fi; \
+           rm -f \"$1\"; \
+         elif [ -f \"$2/.build.ccache.type\" ] && [ ! -L \"$2/.build.ccache.type\" ]; then \
+           t=$(head -c 64 \"$2/.build.ccache.type\"); \
+           if [ \"$t\" != sccache ]; then \
+             echo \"existing cache type is $t, not sccache\" >&2; exit 1; \
+           fi; \
+           rm -f \"$2/.build.ccache.type\"; \
+         elif [ -e \"$2/.build.ccache.type\" ] || [ -L \"$2/.build.ccache.type\" ]; then \
+           echo \"existing cache type marker is not a regular file\" >&2; exit 1; \
+         fi; \
+         sccache -s; : > \"$3\"";
+    Ok(Step::build(
+        "sccache-setup",
+        BuildCommand::new_typed(
+            "sh",
+            vec![
+                StepText::literal("-c"),
+                StepText::literal(script),
+                StepText::literal("sccache-setup"),
+                root_path(Path::new(STAGED_ARCHIVE))?,
+                root_path(Path::new(CACHE_DIR))?,
+                root_path(Path::new(VALID_SENTINEL))?,
+            ],
+        )?,
+    )
+    .with_env(env()?))
+}
+
+fn wrapup_step(request: &BuildRequest, create_archive: bool) -> Result<Step, BackendError> {
+    if !create_archive {
+        let script = "set -eu; \
+                      p=\"$1\"; while [ \"$p\" != / ] && [ \"$p\" != . ]; do \
+                        if [ -L \"$p\" ]; then \
+                          echo \"sccache cache path is a symlink\" >&2; exit 1; fi; \
+                        p=$(dirname \"$p\"); done; \
+                      sccache -s";
+        return Ok(Step::build(
+            "sccache-wrapup",
+            BuildCommand::new_typed(
+                "sh",
+                vec![
+                    StepText::literal("-c"),
+                    StepText::literal(script),
+                    StepText::literal("sccache-wrapup"),
+                    root_path(Path::new(CACHE_DIR))?,
+                ],
+            )?,
+        )
+        .with_env(env()?)
+        .with_allow_failure(true)
+        .with_always_run(true));
+    }
+    let other = request.root_layout().other().to_owned();
+    // Pack only a cache setup proved valid (sentinel); a
+    // failed setup leaves no archive rather than a poisoned
+    // one. The target is removed first so a stale symlink
+    // there is never followed out of the other directory.
+    let script = "set -eu; \
+                  p=$(dirname \"$1\"); while [ \"$p\" != / ] && [ \"$p\" != . ]; do \
+                    if [ -L \"$p\" ]; then echo \"sccache archive directory is a symlink\" >&2; exit 1; fi; \
+                    p=$(dirname \"$p\"); done; \
+                  p=\"$2\"; while [ \"$p\" != / ] && [ \"$p\" != . ]; do \
+                    if [ -L \"$p\" ]; then echo \"sccache cache path is a symlink\" >&2; exit 1; fi; \
+                    p=$(dirname \"$p\"); done; \
+                  sccache -s; \
+                  if [ ! -e \"$3\" ]; then \
+                    echo \"sccache setup did not validate the cache; not packing archive\" >&2; \
+                    exit 0; \
+                  fi; \
+                  rm -f \"$1\" \"$1.tmp\"; rm -rf \"$3\"; \
+                  rm -f \"$4\"; \
+                  if ! find \"$2\" \\( -type l -o -type p -o -type s -o -type b -o -type c \\) -print > \"$4\"; then \
+                    rm -f \"$4\"; \
+                    echo \"sccache cache entry check failed; not packing\" >&2; exit 1; \
+                  fi; \
+                  if [ -s \"$4\" ]; then \
+                    rm -f \"$4\"; \
+                    echo \"sccache cache contains a non-regular entry; not packing\" >&2; exit 1; \
+                  fi; \
+                  rm -f \"$4\"; \
+                  if ! (cd \"$2\" && LC_ALL=C find . -exec sh -c 'm=$1; shift; for f; do n=${f#./}; if [ \"${#n}\" -gt 1024 ]; then : > \"$m\"; fi; done' sh \"$4\" {} +); then \
+                    rm -f \"$4\"; \
+                    echo \"sccache cache entry name check failed; not packing\" >&2; exit 1; \
+                  fi; \
+                  if [ -e \"$4\" ]; then \
+                    rm -f \"$4\"; \
+                    echo \"sccache cache entry name over 1024 bytes; not packing\" >&2; exit 1; \
+                  fi; \
+                  echo sccache > \"$2/.build.ccache.type\"; \
+                  tar -cf \"$1.tmp\" -C \"$2\" .; \
+                  rm -f \"$2/.build.ccache.type\"; \
+                  mv \"$1.tmp\" \"$1\"";
+    Ok(Step::build(
+        "sccache-wrapup",
+        BuildCommand::new_typed(
+            "sh",
+            vec![
+                StepText::literal("-c"),
+                StepText::literal(script),
+                StepText::literal("sccache-wrapup"),
+                root_path(&other.join(ARCHIVE_NAME))?,
+                root_path(Path::new(CACHE_DIR))?,
+                root_path(Path::new(VALID_SENTINEL))?,
+                root_path(Path::new(NAMES_TMP))?,
+            ],
+        )?,
+    )
+    .with_env(env()?)
+    .with_always_run(true))
+}
+
+/// Reserved root-relative paths the capability owns. A plan
+/// directory, staging/config destination, or root-layout
+/// directory overlapping any of these (equal, ancestor, or
+/// descendant) refuses: the cache directory, staged archive,
+/// and profile script must not alias build content. The
+/// layout `other` directory is the one exception by
+/// construction — the created archive and its pack tmp live
+/// inside it — so only those files are reserved there,
+/// checked through the staging/config destinations.
+fn reserved_paths(request: &BuildRequest) -> Vec<PathBuf> {
+    vec![
+        PathBuf::from(CACHE_DIR),
+        PathBuf::from(STAGED_ARCHIVE),
+        PathBuf::from(VALID_SENTINEL),
+        PathBuf::from(NAMES_TMP),
+        PathBuf::from(PROFILE_PATH),
+        request.root_layout().other().join(ARCHIVE_NAME),
+        request
+            .root_layout()
+            .other()
+            .join(format!("{ARCHIVE_NAME}.tmp")),
+    ]
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+fn validate_no_collision(
+    plan: &BuildPlan,
+    request: &BuildRequest,
+    create_archive: bool,
+) -> Result<(), BackendError> {
+    let reserved = reserved_paths(request);
+    let layout = request.root_layout();
+    // A pre-existing artifact spec matching the created
+    // archive would count it for that spec and could mask a
+    // missing real artifact; the archive spec is the
+    // capability's own.
+    let mut reserved_specs: Vec<PathBuf> = reserved.clone();
+    reserved_specs.push(PathBuf::from(CACHE_DIR).join("probe"));
+    for spec in plan.artifact_specs() {
+        if spec.can_contain(&[std::ffi::OsStr::new(CACHE_DIR)])
+            || spec.matches(Path::new(CACHE_DIR))
+        {
+            return Err(BackendError::Unsupported(format!(
+                "artifact spec {:?} pattern {:?} can match sccache cache content",
+                spec.kind(),
+                spec.pattern()
+            )));
+        }
+        for reserved_path in &reserved_specs {
+            let is_archive = reserved_path == &layout.other().join(ARCHIVE_NAME)
+                || reserved_path == &layout.other().join(format!("{ARCHIVE_NAME}.tmp"));
+            if is_archive && !create_archive {
+                continue;
+            }
+            if spec.matches(reserved_path) {
+                return Err(BackendError::Unsupported(format!(
+                    "artifact spec {:?} pattern {:?} also matches reserved \
+                     sccache path {reserved_path:?}",
+                    spec.kind(),
+                    spec.pattern()
+                )));
+            }
+        }
+    }
+    // Source staging onto the reserved archive path through
+    // a sources/other ancestor relationship is unchecked by
+    // destination lists, so the relationship itself refuses.
+    if overlaps(layout.sources(), layout.other()) {
+        return Err(BackendError::Unsupported(format!(
+            "root layout sources directory {:?} overlaps other directory {:?}; \
+             sccache archive staging cannot be proven clean",
+            layout.sources(),
+            layout.other()
+        )));
+    }
+    // Directories (layout and plan): an ancestor directory of
+    // a reserved path is ordinary (etc/, etc/profile.d/);
+    // aliasing is equality with a reserved file, or sitting
+    // inside a reserved path. The cache directory itself is
+    // the one directory a plan may already name.
+    let mut directories: Vec<(&str, &Path)> = vec![
+        ("root layout sources directory", layout.sources()),
+        ("root layout build directory", layout.build()),
+        ("root layout other directory", layout.other()),
+        ("root layout rpms directory", layout.rpms()),
+        ("root layout srpms directory", layout.srpms()),
+        ("root layout home directory", layout.home()),
+    ];
+    for directory in plan.directories() {
+        if directory != Path::new(CACHE_DIR) {
+            directories.push(("plan directory", directory));
+        }
+    }
+    for (what, path) in directories {
+        for reserved_path in &reserved {
+            if what == "root layout other directory"
+                && reserved_path == &layout.other().join(ARCHIVE_NAME)
+            {
+                continue;
+            }
+            if path == reserved_path || path.starts_with(reserved_path) {
+                return Err(BackendError::Unsupported(format!(
+                    "{what} {path:?} collides with reserved sccache path {reserved_path:?}"
+                )));
+            }
+        }
+    }
+    // File destinations (staging and config): any overlap in
+    // either direction aliases or blocks a reserved path.
+    let mut files: Vec<(&str, &Path)> = Vec::new();
+    for entry in plan.staging() {
+        files.push(("staging destination", &entry.destination));
+    }
+    for file in plan.config_files() {
+        files.push(("config file path", &file.path));
+    }
+    for (what, path) in files {
+        for reserved_path in &reserved {
+            if overlaps(path, reserved_path) {
+                return Err(BackendError::Unsupported(format!(
+                    "{what} {path:?} collides with reserved sccache path {reserved_path:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a caller-placed store archive before staging:
+/// a plain (uncompressed), non-empty tar whose every entry
+/// is a regular file or directory under a component-clean
+/// relative name, with usable modes, no duplicate or
+/// conflicting names, no sparse encoding, bounded total
+/// size and entry count, and a type marker (when present)
+/// naming sccache. Link, device, fifo, and other entry
+/// types, absolute or `..` names, and non-tar/compressed
+/// content refuse naming the entry — the setup step extracts
+/// with the system tar only after this shape is proven, so
+/// extraction can never write outside the cache directory
+/// through a link or an escaping name, and a ccache archive
+/// refuses at init instead of after extraction. Parsing is
+/// the dedicated `tar` crate, never a hand-rolled listing
+/// scrape. The store must be a plain file: a FIFO or device
+/// refuses instead of hanging the open.
+pub fn validate_archive(path: &Path) -> Result<(), BackendError> {
+    use std::io::Read as _;
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        BackendError::Unsupported(format!(
+            "sccache store archive {path:?} cannot be stat-ed: {error}"
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(BackendError::Unsupported(format!(
+            "sccache store archive {path:?} is not a plain file"
+        )));
+    }
+    // Headroom over the declared 1280M cache size: the
+    // archive the engine itself produces carries a 512-byte
+    // header, longname blocks (entry names are capped at
+    // 1024 bytes below), and padding per entry on top of
+    // entry bytes, so the file bound covers the entry-byte
+    // bound plus per-entry overhead at the entry cap (which
+    // itself carries headroom for the marker and root
+    // entries wrapup adds), and
+    // must validate at the next init. Far beyond that is not
+    // a cache this engine produced or honours.
+    const MAX_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+    const MAX_ENTRY_BYTES: u64 = 1536 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 2_000_016;
+    if metadata.len() > MAX_ARCHIVE_BYTES {
+        return Err(BackendError::Unsupported(format!(
+            "sccache store archive {path:?} is {} bytes, over the {MAX_ARCHIVE_BYTES} byte cache bound",
+            metadata.len()
+        )));
+    }
+    let file = std::fs::File::open(path).map_err(|error| {
+        BackendError::Unsupported(format!(
+            "sccache store archive {path:?} cannot be opened: {error}"
+        ))
+    })?;
+    let mut archive = tar::Archive::new(file);
+    let entries = archive.entries().map_err(|error| {
+        BackendError::Unsupported(format!(
+            "sccache store archive {path:?} is not a plain tar archive: {error}"
+        ))
+    })?;
+    // true = explicit entry, false = implied ancestor dir.
+    let mut seen: std::collections::BTreeMap<PathBuf, Option<bool>> =
+        std::collections::BTreeMap::new();
+    let mut total_size: u64 = 0;
+    let mut count: usize = 0;
+    for entry in entries {
+        let mut entry = entry.map_err(|error| {
+            BackendError::Unsupported(format!(
+                "sccache store archive {path:?} entry cannot be read: {error}"
+            ))
+        })?;
+        count += 1;
+        if count > MAX_ENTRIES {
+            return Err(BackendError::Unsupported(format!(
+                "sccache store archive {path:?} carries over {MAX_ENTRIES} entries"
+            )));
+        }
+        let header = entry.header().clone();
+        let entry_path = entry
+            .path()
+            .map(|path| path.into_owned())
+            .map_err(|error| {
+                BackendError::Unsupported(format!(
+                    "sccache store archive {path:?} entry name cannot be read: {error}"
+                ))
+            })?;
+        let kind = header.entry_type();
+        if !kind.is_file() && !kind.is_dir() {
+            return Err(BackendError::Unsupported(format!(
+                "sccache store archive {path:?} entry {entry_path:?} has type {kind:?}; \
+                 only regular files and directories are supported"
+            )));
+        }
+        // Sparse encoding amplifies apparent size beyond the
+        // archive bound, whatever the spelling (GNU or pax).
+        let sparse = kind == tar::EntryType::GNUSparse
+            || entry
+                .pax_extensions()
+                .ok()
+                .flatten()
+                .map(|extensions| {
+                    extensions.filter_map(Result::ok).any(|extension| {
+                        extension
+                            .key()
+                            .is_ok_and(|key| key.starts_with("GNU.sparse"))
+                    })
+                })
+                .unwrap_or(false);
+        if sparse {
+            return Err(BackendError::Unsupported(format!(
+                "sccache store archive {path:?} entry {entry_path:?} is sparse-encoded; \
+                 only plain entries are supported"
+            )));
+        }
+        // Current-dir components are the stock `tar -cf .`
+        // shape (`./`, `./name`) and extract inside the cache
+        // directory; parent, root, and prefix components
+        // escape it.
+        let clean = !entry_path.as_os_str().is_empty()
+            && entry_path.components().all(|component| {
+                matches!(
+                    component,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            });
+        if !clean {
+            return Err(BackendError::Unsupported(format!(
+                "sccache store archive {path:?} entry {entry_path:?} is not a \
+                 component-clean relative name"
+            )));
+        }
+        // Modes the build user cannot traverse or read would
+        // make the marker check and cache access silently
+        // skip; setuid/setgid/sticky bits are never cache
+        // content.
+        let mode = header.mode().unwrap_or(0);
+        let usable = if kind.is_dir() {
+            mode & 0o700 == 0o700
+        } else {
+            mode & 0o400 == 0o400
+        };
+        if !usable || mode & 0o7000 != 0 {
+            return Err(BackendError::Unsupported(format!(
+                "sccache store archive {path:?} entry {entry_path:?} mode {mode:o} \
+                 is not usable cache content"
+            )));
+        }
+        total_size = total_size.saturating_add(entry.size());
+        if total_size > MAX_ENTRY_BYTES {
+            return Err(BackendError::Unsupported(format!(
+                "sccache store archive {path:?} entries total over the \
+                 {MAX_ENTRY_BYTES} byte cache bound"
+            )));
+        }
+        // Normalised name (current-dir components dropped) for
+        // duplicate/conflict detection: the same name twice,
+        // or a file where a later entry needs a directory,
+        // extracts partially and must refuse up front.
+        let normalised: PathBuf = entry_path
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(part) => Some(part),
+                _ => None,
+            })
+            .collect();
+        // A file entry naming the cache directory itself or
+        // ending in a current-dir component extracts as an
+        // error or a mode change, never as cache content.
+        if normalised
+            .components()
+            .any(|component| component.as_os_str().len() > 255)
+        {
+            return Err(BackendError::Unsupported(format!(
+                "sccache store archive {path:?} entry {entry_path:?} has a \
+                 component over 255 bytes"
+            )));
+        }
+        if normalised.as_os_str().len() > 1024 {
+            return Err(BackendError::Unsupported(format!(
+                "sccache store archive {path:?} entry name over 1024 bytes is not \
+                 supported cache content"
+            )));
+        }
+        let raw = entry.path_bytes();
+        let ends_curdir = raw.ends_with(b"/.") || raw.ends_with(b"/");
+        if kind.is_file() && (normalised.as_os_str().is_empty() || ends_curdir) {
+            return Err(BackendError::Unsupported(format!(
+                "sccache store archive {path:?} entry {entry_path:?} is a file \
+                 naming a directory"
+            )));
+        }
+        if !normalised.as_os_str().is_empty() {
+            // Order-symmetric conflicts: a name already seen,
+            // a file where an earlier entry needed a directory
+            // (implied ancestors are recorded), or an entry
+            // under an earlier file all refuse.
+            match seen.get(&normalised) {
+                // Explicit directory after its contents is
+                // ordinary tar shape; anything else repeating
+                // a name refuses.
+                Some(None) if kind.is_dir() => {}
+                Some(_) => {
+                    return Err(BackendError::Unsupported(format!(
+                        "sccache store archive {path:?} entry {entry_path:?} repeats a name"
+                    )));
+                }
+                None => {}
+            }
+            let mut ancestor = normalised.parent();
+            while let Some(parent) = ancestor {
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                if seen.get(parent) == Some(&Some(false)) {
+                    return Err(BackendError::Unsupported(format!(
+                        "sccache store archive {path:?} entry {entry_path:?} \
+                         sits under file entry {parent:?}"
+                    )));
+                }
+                seen.entry(parent.to_owned()).or_insert(None);
+                ancestor = parent.parent();
+            }
+            seen.insert(normalised.clone(), Some(kind.is_dir()));
+        }
+        if normalised.starts_with(".build.ccache.type")
+            && normalised != Path::new(".build.ccache.type")
+        {
+            return Err(BackendError::Unsupported(format!(
+                "sccache store archive {path:?} entry {entry_path:?} sits under \
+                 the type marker name"
+            )));
+        }
+        if normalised == Path::new(".build.ccache.type") && kind.is_dir() {
+            return Err(BackendError::Unsupported(format!(
+                "sccache store archive {path:?} type marker is a directory"
+            )));
+        }
+        if normalised == Path::new(".build.ccache.type") {
+            // Bounded read, exact content (optional single
+            // trailing newline); setup accepts a superset
+            // only in the safe direction.
+            let mut marker = Vec::new();
+            entry
+                .by_ref()
+                .take(64)
+                .read_to_end(&mut marker)
+                .map_err(|error| {
+                    BackendError::Unsupported(format!(
+                        "sccache store archive {path:?} type marker cannot be read: {error}"
+                    ))
+                })?;
+            if marker != CAPABILITY.as_bytes() && marker != b"sccache\n" {
+                return Err(BackendError::Unsupported(format!(
+                    "sccache store archive {path:?} type marker is {:?}, not sccache",
+                    String::from_utf8_lossy(&marker)
+                )));
+            }
+        }
+    }
+    if count == 0 {
+        return Err(BackendError::Unsupported(format!(
+            "sccache store archive {path:?} is empty"
+        )));
+    }
+    Ok(())
+}
+
+/// Apply the sccache capability to a backend plan: profile
+/// script, cache directory, environment on every build step,
+/// archive unpack before and pack after. A plan without the
+/// capability requested is returned unchanged. A build step
+/// already setting a cache variable to a different value
+/// refuses naming the variable; the same value is kept.
+pub fn apply(plan: BuildPlan, request: &BuildRequest) -> Result<BuildPlan, BackendError> {
+    let Some(sccache) = validate(request)? else {
+        return Ok(plan);
+    };
+    if plan.mode() != crate::contract::ExecutionMode::EngineRoot {
+        return Err(BackendError::Unsupported(format!(
+            "capability \"sccache\" cannot be honoured in execution mode {}: \
+             cache directory and archive staging are engine-root preparation",
+            plan.mode().name()
+        )));
+    }
+    validate_no_collision(&plan, request, sccache.create_archive)?;
+    let cache_env = env()?;
+    let mut build_steps = vec![setup_step()?];
+    for step in plan.build_steps() {
+        let mut step = step.clone();
+        for (key, value) in &cache_env {
+            match step.env.get(key) {
+                Some(existing) if existing != value => {
+                    return Err(BackendError::Unsupported(format!(
+                        "build step {:?} already sets {key} to a different value; \
+                         sccache environment cannot both be honoured",
+                        step.id
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    step.env.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        build_steps.push(step);
+    }
+    build_steps.push(wrapup_step(request, sccache.create_archive)?);
+
+    let mut config_files = plan.config_files().to_vec();
+    config_files.push(profile_file());
+    let mut directories = plan.directories().to_vec();
+    if !directories.iter().any(|dir| dir == Path::new(CACHE_DIR)) {
+        directories.push(PathBuf::from(CACHE_DIR));
+    }
+    let mut artifact_specs = plan.artifact_specs().to_vec();
+    if sccache.create_archive {
+        // The created archive is a returned artifact like any
+        // other, so the manifest and artifact-dir copy carry
+        // it; optional because a failed setup packs nothing.
+        let other = request.root_layout().other();
+        // Check the rendered POSIX pattern, not the host
+        // spelling: on Windows a nested other directory
+        // (out\cache) carries a native separator, which
+        // posix_path renders as out/cache; only literal glob
+        // characters in the pattern refuse.
+        let pattern = posix_path(&other.join(ARCHIVE_NAME))?;
+        if pattern
+            .chars()
+            .any(|ch| matches!(ch, '*' | '?' | '[' | ']' | '{' | '}' | '\\'))
+        {
+            return Err(BackendError::Unsupported(format!(
+                "root layout other directory {other:?} contains glob characters; \
+                 the sccache archive artifact pattern cannot name it literally"
+            )));
+        }
+        artifact_specs.push(
+            crate::artifacts::ArtifactSpec::new("sccache-archive", pattern)
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?
+                .optional(),
+        );
+    }
+    let plan = BuildPlan::new(plan.declaration().clone(), plan.mode())
+        .with_install(plan.install().clone())
+        .with_config_files(config_files)
+        .with_staging(plan.staging().to_vec())
+        .with_directories(directories)
+        .with_build_steps(build_steps)
+        .with_artifact_specs(artifact_specs);
+    plan.validate()?;
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifacts::ArtifactSpec;
+    use crate::backend::{Declaration, Output};
+    use crate::contract::ExecutionMode;
+    use crate::contract::RootLayout;
+    use crate::install::Step;
+
+    fn request() -> BuildRequest {
+        BuildRequest::new(
+            Some("rpm".into()),
+            "demo.spec",
+            "/sources",
+            "x86_64",
+            crate::contract::DistroConfig::new("openSUSE:Factory").unwrap(),
+            RootLayout::new(if cfg!(windows) {
+                r"C:\build\root"
+            } else {
+                "/build/root"
+            })
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn plan() -> BuildPlan {
+        BuildPlan::new(
+            Declaration {
+                inputs: Vec::new(),
+                dependencies: Vec::new(),
+                outputs: vec![Output {
+                    name: "demo".into(),
+                    kind: "rpm".into(),
+                    name_is_placeholder: false,
+                }],
+            },
+            ExecutionMode::EngineRoot,
+        )
+        .with_build_steps(vec![Step::build(
+            "rpmbuild",
+            BuildCommand::new("rpmbuild", vec!["-ba".into()]).unwrap(),
+        )])
+        .with_artifact_specs(vec![ArtifactSpec::new("rpm", "RPMS/*.rpm").unwrap()])
+    }
+
+    #[test]
+    fn store_without_capability_refuses() {
+        let request = request().with_sccache_store("/cache.tar").unwrap();
+        let error = validate(&request).unwrap_err();
+        assert!(error.to_string().contains("sccache_store"), "{error}");
+    }
+
+    #[test]
+    fn create_archive_without_capability_refuses() {
+        let request = request().with_sccache_create_archive(true);
+        let error = validate(&request).unwrap_err();
+        assert!(
+            error.to_string().contains("sccache_create_archive"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn redis_store_refuses() {
+        let request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap()
+            .with_sccache_store("redis://cache.invalid:6379")
+            .unwrap();
+        let error = validate(&request).unwrap_err();
+        assert!(error.to_string().contains("redis"), "{error}");
+    }
+
+    #[test]
+    fn bare_capability_wires_env_profile_and_directory() {
+        let request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap();
+        let plan = apply(plan(), &request).unwrap();
+        let ids: Vec<&str> = plan.build_steps().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["sccache-setup", "rpmbuild", "sccache-wrapup"]);
+        let build = &plan.build_steps()[1];
+        assert_eq!(build.env["RUSTC_WRAPPER"].resolve(""), "sccache");
+        assert_eq!(build.env["CC"].resolve(""), "sccache cc");
+        assert_eq!(build.env["SCCACHE_DIR"].resolve(""), "/.sccache");
+        assert_eq!(
+            build.env["SCCACHE_DIR"].resolve("/buildroot"),
+            "/buildroot/.sccache"
+        );
+        assert!(plan.directories().contains(&PathBuf::from(CACHE_DIR)));
+        assert_eq!(plan.config_files()[0].path, Path::new(PROFILE_PATH));
+        assert!(
+            plan.config_files()[0]
+                .contents
+                .contains("RUSTC_WRAPPER=sccache")
+        );
+        // The profile preserves the executor-resolved cache
+        // directory (mount prefix included) and only defaults
+        // to the root-relative path for a bare login shell.
+        assert!(
+            plan.config_files()[0]
+                .contents
+                .contains(r#"SCCACHE_DIR="${SCCACHE_DIR:-/.sccache}""#),
+            "{}",
+            plan.config_files()[0].contents
+        );
+    }
+
+    #[test]
+    fn store_and_create_archive_plan_unpack_and_pack() {
+        let request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap()
+            .with_sccache_store("/cache.tar")
+            .unwrap()
+            .with_sccache_create_archive(true);
+        let plan = apply(plan(), &request).unwrap();
+        let setup = plan.build_steps()[0]
+            .command
+            .resolved_args("/buildroot")
+            .unwrap();
+        assert!(setup[1].contains(".build.ccache.type"), "{setup:?}");
+        assert_eq!(setup[3], "/buildroot/.sccache-archive.tar");
+        assert_eq!(setup[4], "/buildroot/.sccache");
+        assert_eq!(setup[5], "/buildroot/.sccache-valid");
+        assert!(setup[1].contains(".sccache-valid") || setup[1].contains("$3"));
+        let wrapup = plan.build_steps()[2]
+            .command
+            .resolved_args("/buildroot")
+            .unwrap();
+        assert_eq!(wrapup[3], "/buildroot/OTHER/_ccache.tar");
+        assert_eq!(wrapup[4], "/buildroot/.sccache");
+        assert_eq!(wrapup[5], "/buildroot/.sccache-valid");
+        // Created archive is a returned artifact.
+        assert!(
+            plan.artifact_specs()
+                .iter()
+                .any(|spec| spec.kind() == "sccache-archive"
+                    && spec.pattern() == "OTHER/_ccache.tar")
+        );
+    }
+
+    #[test]
+    fn nested_other_directory_pattern_is_posix_and_glob_refuses() {
+        // Host spelling of a nested other directory: native
+        // separator on Windows, forward slash elsewhere. The
+        // rendered pattern is out/cache/_ccache.tar either way.
+        let layout = RootLayout::new(if cfg!(windows) {
+            r"C:\build\root"
+        } else {
+            "/build/root"
+        })
+        .unwrap()
+        .with_other(PathBuf::from("out").join("cache"))
+        .unwrap();
+        let request = BuildRequest::new(
+            Some("rpm".into()),
+            "demo.spec",
+            "/sources",
+            "x86_64",
+            crate::contract::DistroConfig::new("openSUSE:Factory").unwrap(),
+            layout,
+        )
+        .unwrap()
+        .with_required_capabilities(vec![CAPABILITY.into()])
+        .unwrap()
+        .with_sccache_create_archive(true);
+        let applied = apply(plan(), &request).unwrap();
+        assert!(
+            applied
+                .artifact_specs()
+                .iter()
+                .any(|spec| spec.kind() == "sccache-archive"
+                    && spec.pattern() == "out/cache/_ccache.tar")
+        );
+        // Literal glob characters in the rendered pattern refuse.
+        let layout = RootLayout::new(if cfg!(windows) {
+            r"C:\build\root"
+        } else {
+            "/build/root"
+        })
+        .unwrap()
+        .with_other("out*")
+        .unwrap();
+        let request = BuildRequest::new(
+            Some("rpm".into()),
+            "demo.spec",
+            "/sources",
+            "x86_64",
+            crate::contract::DistroConfig::new("openSUSE:Factory").unwrap(),
+            layout,
+        )
+        .unwrap()
+        .with_required_capabilities(vec![CAPABILITY.into()])
+        .unwrap()
+        .with_sccache_create_archive(true);
+        let error = apply(plan(), &request).unwrap_err();
+        assert!(error.to_string().contains("glob"), "{error}");
+    }
+
+    #[test]
+    fn conflicting_step_env_refuses() {
+        let request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap();
+        let mut plan = plan();
+        plan = BuildPlan::new(plan.declaration().clone(), plan.mode())
+            .with_build_steps(vec![
+                Step::build("rpmbuild", BuildCommand::new("rpmbuild", vec![]).unwrap())
+                    .with_env(BTreeMap::from([("CC".into(), StepText::literal("gcc"))])),
+            ])
+            .with_artifact_specs(plan.artifact_specs().to_vec());
+        let error = apply(plan, &request).unwrap_err();
+        assert!(error.to_string().contains("CC"), "{error}");
+    }
+
+    #[test]
+    fn declaration_gains_sccache_dependency_once() {
+        let request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap();
+        let mut declaration = Declaration::default();
+        declare_dependency(&mut declaration, &request).unwrap();
+        declare_dependency(&mut declaration, &request).unwrap();
+        assert_eq!(declaration.dependencies.len(), 1);
+        assert_eq!(declaration.dependencies[0].name, "sccache");
+    }
+
+    #[test]
+    fn wrapup_is_always_run_so_failed_build_still_archives() {
+        let request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap()
+            .with_sccache_create_archive(true);
+        let plan = apply(plan(), &request).unwrap();
+        let wrapup = plan.build_steps().last().unwrap();
+        assert_eq!(wrapup.id, "sccache-wrapup");
+        assert!(wrapup.always_run);
+        assert!(!plan.build_steps()[0].always_run);
+    }
+
+    #[test]
+    fn layout_collision_refuses() {
+        // Layout build directory inside the cache directory.
+        let layout = RootLayout::new(if cfg!(windows) {
+            r"C:\build\root"
+        } else {
+            "/build/root"
+        })
+        .unwrap()
+        .with_build(".sccache/build")
+        .unwrap();
+        let request = BuildRequest::new(
+            Some("rpm".into()),
+            "demo.spec",
+            "/sources",
+            "x86_64",
+            crate::contract::DistroConfig::new("openSUSE:Factory").unwrap(),
+            layout,
+        )
+        .unwrap()
+        .with_required_capabilities(vec![CAPABILITY.into()])
+        .unwrap();
+        let error = apply(plan(), &request).unwrap_err();
+        assert!(error.to_string().contains(".sccache"), "{error}");
+    }
+
+    #[test]
+    fn plan_directory_collision_refuses() {
+        let request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap();
+        let plan = plan().with_directories(vec![PathBuf::from(".sccache/sub")]);
+        let error = apply(plan, &request).unwrap_err();
+        assert!(error.to_string().contains(".sccache"), "{error}");
+    }
+
+    fn write_archive(path: &Path, entries: &[(&str, tar::EntryType, &[u8])]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut builder = tar::Builder::new(file);
+        for (name, kind, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_size(data.len() as u64);
+            header.set_mode(if *kind == tar::EntryType::Directory {
+                0o755
+            } else {
+                0o644
+            });
+            if *kind == tar::EntryType::Symlink {
+                header.set_link_name("/etc").unwrap();
+            }
+            // Raw name bytes: the builder API refuses escaping
+            // names, which is exactly the shape under test.
+            let raw = header.as_old_mut();
+            raw.name[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_cksum();
+            builder.append(&header, *data).unwrap();
+        }
+        builder.finish().unwrap();
+    }
+
+    #[test]
+    fn archive_validation_accepts_files_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.tar");
+        write_archive(
+            &path,
+            &[
+                ("./", tar::EntryType::Directory, b""),
+                (
+                    "./.build.ccache.type",
+                    tar::EntryType::Regular,
+                    b"sccache\n",
+                ),
+                ("a/b/c", tar::EntryType::Regular, b"data"),
+            ],
+        );
+        // `./` and `./name` carry a current-dir component:
+        // stock tar -cf . produces them, and extraction stays
+        // inside the cache directory, so they must validate.
+        validate_archive(&path).unwrap();
+    }
+
+    #[test]
+    fn archive_validation_refuses_links_and_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, entries) in [
+            (
+                "link.tar",
+                vec![("link", tar::EntryType::Symlink, &b""[..])],
+            ),
+            (
+                "escape.tar",
+                vec![("../evil", tar::EntryType::Regular, &b"x"[..])],
+            ),
+            (
+                "absolute.tar",
+                vec![("/etc/passwd", tar::EntryType::Regular, &b"x"[..])],
+            ),
+        ] {
+            let path = dir.path().join(name);
+            write_archive(&path, &entries);
+            assert!(validate_archive(&path).is_err(), "{name}");
+        }
+        let not_tar = dir.path().join("not.tar");
+        std::fs::write(&not_tar, b"not a tar archive at all, plain text").unwrap();
+        assert!(validate_archive(&not_tar).is_err());
+    }
+
+    #[test]
+    fn other_archive_collision_refuses() {
+        let request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap()
+            .with_sccache_create_archive(true);
+        let plan = plan().with_directories(vec![PathBuf::from("OTHER/_ccache.tar")]);
+        assert!(apply(plan, &request).is_err());
+    }
+
+    #[test]
+    fn archive_validation_refuses_marker_empty_duplicate_and_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ccache = dir.path().join("ccache.tar");
+        write_archive(
+            &ccache,
+            &[("./.build.ccache.type", tar::EntryType::Regular, b"ccache\n")],
+        );
+        let error = validate_archive(&ccache).unwrap_err();
+        assert!(error.to_string().contains("ccache"), "{error}");
+
+        let empty = dir.path().join("empty.tar");
+        write_archive(&empty, &[]);
+        assert!(validate_archive(&empty).is_err());
+
+        let duplicate = dir.path().join("duplicate.tar");
+        write_archive(
+            &duplicate,
+            &[
+                ("a", tar::EntryType::Regular, b"x"),
+                ("./a", tar::EntryType::Regular, b"y"),
+            ],
+        );
+        assert!(validate_archive(&duplicate).is_err());
+
+        let conflict = dir.path().join("conflict.tar");
+        write_archive(
+            &conflict,
+            &[
+                ("a", tar::EntryType::Regular, b"x"),
+                ("a/b", tar::EntryType::Regular, b"y"),
+            ],
+        );
+        assert!(validate_archive(&conflict).is_err());
+    }
+
+    #[test]
+    fn archive_validation_name_limit_is_normalised() {
+        // One byte rule for normalised names in both
+        // directions: the generated `./name` shape at exactly
+        // 1024 normalised bytes validates (wrapup packs it),
+        // 1025 refuses.
+        let dir = tempfile::tempdir().unwrap();
+        let component = "a".repeat(200);
+        let name1024 = format!(
+            "{component}/{component}/{component}/{component}/{}",
+            "b".repeat(1024 - 4 * 201)
+        );
+        assert_eq!(name1024.len(), 1024);
+        for (file, entry, ok) in [
+            ("exact.tar", format!("./{name1024}"), true),
+            ("over.tar", format!("./{name1024}c"), false),
+        ] {
+            let path = dir.path().join(file);
+            // Long names ride the GNU longname entry the
+            // builder writes; write_archive raw name field is
+            // 100 bytes, so build these with the builder API.
+            let file_handle = std::fs::File::create(&path).unwrap();
+            let mut builder = tar::Builder::new(file_handle);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(1);
+            header.set_mode(0o644);
+            builder.append_data(&mut header, &entry, &b"x"[..]).unwrap();
+            builder.finish().unwrap();
+            assert_eq!(validate_archive(&path).is_ok(), ok, "{file}");
+        }
+        // A component over 255 bytes and an unwritable
+        // directory refuse at validation, not at extraction.
+        let path = dir.path().join("component.tar");
+        let file_handle = std::fs::File::create(&path).unwrap();
+        let mut builder = tar::Builder::new(file_handle);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(1);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "a".repeat(256), &b"x"[..])
+            .unwrap();
+        builder.finish().unwrap();
+        assert!(validate_archive(&path).is_err());
+        let path = dir.path().join("dir-mode.tar");
+        let file_handle = std::fs::File::create(&path).unwrap();
+        let mut builder = tar::Builder::new(file_handle);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o555);
+        builder.append_data(&mut header, "sub", &b""[..]).unwrap();
+        builder.finish().unwrap();
+        assert!(validate_archive(&path).is_err());
+    }
+
+    #[test]
+    fn archive_validation_accounts_pax_size_override() {
+        // A PAX size override is the logical entry size; raw
+        // header accounting would undercount it past the
+        // entry-byte bound.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pax.tar");
+        let record = {
+            let body = "size=2000000000\n";
+            let mut len = body.len() + 2;
+            loop {
+                let text = format!("{len} {body}");
+                if text.len() == len {
+                    break text;
+                }
+                len = text.len();
+            }
+        };
+        let mut bytes = Vec::new();
+        let mut pax = tar::Header::new_ustar();
+        pax.set_entry_type(tar::EntryType::XHeader);
+        pax.set_size(record.len() as u64);
+        pax.set_mode(0o644);
+        pax.set_path("pax").unwrap();
+        pax.set_cksum();
+        bytes.extend_from_slice(pax.as_bytes());
+        bytes.extend_from_slice(record.as_bytes());
+        bytes.resize(bytes.len().next_multiple_of(512), 0);
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(0);
+        header.set_mode(0o644);
+        header.set_path("a").unwrap();
+        header.set_cksum();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.resize(bytes.len() + 1024, 0);
+        std::fs::write(&path, bytes).unwrap();
+        let error = validate_archive(&path).unwrap_err();
+        assert!(error.to_string().contains("bound"), "{error}");
+    }
+
+    #[test]
+    fn setup_marker_check_is_lstat_and_bounded() {
+        let request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap();
+        let plan = apply(plan(), &request).unwrap();
+        let setup = plan.build_steps()[0]
+            .command
+            .resolved_args("/buildroot")
+            .unwrap();
+        assert!(setup[1].contains("[ ! -L"), "{setup:?}");
+        assert!(setup[1].contains("head -c 64"), "{setup:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_script_refuses_dangling_marker_and_symlinked_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("sccache"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(
+            bin.join("sccache"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::os::unix::fs::symlink("missing", cache.join(".build.ccache.type")).unwrap();
+        let request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap();
+        let plan = apply(plan(), &request).unwrap();
+        let args = plan.build_steps()[0]
+            .command
+            .resolved_args(dir.path().to_str().unwrap())
+            .unwrap();
+        // Point cache/sentinel args at the temp layout.
+        let run = |cache_arg: &std::path::Path| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&args[1])
+                .arg("sccache-setup")
+                .arg(dir.path().join("staged.tar"))
+                .arg(cache_arg)
+                .arg(dir.path().join("valid"))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .output()
+                .unwrap()
+        };
+        assert!(!run(&cache).status.success());
+        let linked = dir.path().join("linked-cache");
+        std::os::unix::fs::symlink(&cache, &linked).unwrap();
+        assert!(!run(&linked).status.success());
+    }
+
+    // Linux only: macOS PATH_MAX (1024) makes a 1024-byte
+    // cache entry under any prefix uncreatable there; the
+    // wrapup runs in the Linux build root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wrapup_script_packs_1024_byte_name_and_refuses_bad_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let write_bin = |name: &str, body: &str| {
+            std::fs::write(bin.join(name), body).unwrap();
+            std::fs::set_permissions(
+                bin.join(name),
+                std::os::unix::fs::PermissionsExt::from_mode(0o755),
+            )
+            .unwrap();
+        };
+        write_bin("sccache", "#!/bin/sh\nexit 0\n");
+        let cache = dir.path().join("cache");
+        let component = "a".repeat(200);
+        let deep = cache
+            .join(&component)
+            .join(&component)
+            .join(&component)
+            .join(&component);
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("b".repeat(220)), "data").unwrap();
+        let request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap()
+            .with_sccache_create_archive(true);
+        let plan = apply(plan(), &request).unwrap();
+        let args = plan.build_steps()[2]
+            .command
+            .resolved_args(dir.path().to_str().unwrap())
+            .unwrap();
+        let archive = dir.path().join("OTHER/_ccache.tar");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let run = || {
+            std::fs::write(dir.path().join(VALID_SENTINEL), "").unwrap();
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&args[1])
+                .arg("sccache-wrapup")
+                .arg(&archive)
+                .arg(&cache)
+                .arg(dir.path().join(VALID_SENTINEL))
+                .arg(dir.path().join(NAMES_TMP))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .output()
+                .unwrap()
+        };
+        let output = run();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        validate_archive(&archive).unwrap();
+        // A non-regular entry refuses packing.
+        std::os::unix::fs::symlink("/etc", cache.join("link")).unwrap();
+        std::fs::remove_file(&archive).unwrap();
+        let output = run();
+        assert!(!output.status.success());
+        assert!(!archive.exists());
+        std::fs::remove_file(cache.join("link")).unwrap();
+        // A name over 1024 normalised bytes containing a
+        // newline refuses too; the check is not line-based.
+        let long = deep.join(format!("{}\n{}", "c".repeat(200), "d".repeat(30)));
+        std::fs::write(&long, "data").unwrap();
+        let output = run();
+        assert!(!output.status.success());
+        assert!(!archive.exists());
+    }
+
+    #[test]
+    fn no_capability_leaves_plan_unchanged() {
+        let plan = apply(plan(), &request()).unwrap();
+        assert_eq!(plan.build_steps().len(), 1);
+        assert!(plan.config_files().is_empty());
+    }
+}

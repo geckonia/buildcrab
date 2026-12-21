@@ -754,7 +754,11 @@ impl RecipeBackend for DebBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
-        &["checks"]
+        &[
+            "checks",
+            buildcrab_core::sccache::FIELD_STORE,
+            buildcrab_core::sccache::FIELD_CREATE_ARCHIVE,
+        ]
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
@@ -763,14 +767,16 @@ impl RecipeBackend for DebBackend {
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         validate_request(request)?;
-        match recipe_form(request)? {
+        let mut declaration = match recipe_form(request)? {
             RecipeForm::Control => declare_control(request),
             RecipeForm::Dsc => declare_dsc(request),
-        }
+        }?;
+        buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
+        Ok(declaration)
     }
 
     fn capabilities(&self) -> &'static [&'static str] {
-        &["deb"]
+        &["deb", buildcrab_core::sccache::CAPABILITY]
     }
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
@@ -791,7 +797,7 @@ impl RecipeBackend for DebBackend {
                 "deb declaration is static; declaration-less mode is not supported".into(),
             ));
         }
-        validate_request_fields(request, &["checks"])?;
+        validate_request_fields(request, self.supported_request_fields())?;
         // apt/dpkg run maintainer scripts for every installed
         // package; there is no scriptlet pass to defer to, so
         // `runscripts` is refused rather than claimed.
@@ -929,6 +935,7 @@ impl RecipeBackend for DebBackend {
                 spec(&artifact_dir, "changes", "*.changes")?.optional(),
                 spec(&artifact_dir, "dsc", "*.dsc")?.optional(),
             ]);
+        let plan = buildcrab_core::sccache::apply(plan, request)?;
         plan.validate()?;
         Ok(plan)
     }

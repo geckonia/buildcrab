@@ -98,7 +98,7 @@ impl RecipeBackend for ApkBackend {
         validate_request(request)?;
         validate_recipe_name(request, "APKBUILD")?;
         recipe_inside_sources(request)?;
-        validate_request_fields(request, &["checks"])?;
+        validate_request_fields(request, self.supported_request_fields())?;
         validate_dependency_flags(request, &[])?;
         validate_distro_settings(request, &[])?;
         if !request.dependencies().is_empty() {

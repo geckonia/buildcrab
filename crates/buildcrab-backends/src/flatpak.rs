@@ -124,7 +124,7 @@ impl FlatpakBackend {
                 "flatpak declaration is static; declaration-less mode is not supported".into(),
             ));
         }
-        validate_request_fields(request, &["release"])?;
+        validate_request_fields(request, self.supported_request_fields())?;
         validate_dependency_flags(request, &[])?;
         validate_distro_settings(request, &[])?;
         let manifest = load_manifest(request)?;

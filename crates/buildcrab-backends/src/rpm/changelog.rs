@@ -21,6 +21,8 @@ use std::collections::HashMap;
 
 use buildcrab_core::backend::BackendError;
 
+use crate::rpm::spec::{invoked_macro_names, macro_definition_continues};
+
 /// The one changelog `%` rule, shared by the `.changes`
 /// converter (which escapes) and the stamp validator (which
 /// refuses anything unescaped): a literal `%` is written `%%`,
@@ -100,7 +102,7 @@ pub fn stamp_changelog(spec: &str, changelog: &str) -> Result<String, BackendErr
             let mut physical = vec![line];
             while physical
                 .last()
-                .is_some_and(|last| last.trim_end().ends_with('\\'))
+                .is_some_and(|last| macro_definition_continues(last))
                 && index < lines.len()
             {
                 logical.push('\n');
@@ -125,6 +127,14 @@ pub fn stamp_changelog(spec: &str, changelog: &str) -> Result<String, BackendErr
             }
             kept.push(line);
             continue;
+        }
+        for (name, body) in brace_definitions(trimmed) {
+            let body_tainted = macro_body_tainted(&body, &tainted);
+            if depth > 0 {
+                *tainted.entry(name).or_insert(false) |= body_tainted;
+            } else {
+                tainted.insert(name, body_tainted);
+            }
         }
         check_generated_section(trimmed, &tainted)?;
         if is_unrecognised_changelog_header(trimmed) {
@@ -225,92 +235,136 @@ fn macro_undefinition(trimmed: &str) -> Option<String> {
         .then(|| name.to_owned())
 }
 
-/// Macro names invoked in a line: `%name`, `%{name}`,
-/// `%{?name:...}`, nested forms included. `%%` is a literal
-/// percent and invokes nothing.
-fn invoked_macro_names(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let mut names = Vec::new();
+/// Builtins that construct text: their output can carry a
+/// section name no literal scan sees, nested or midline where
+/// a generated newline starts the section.
+const GENERATION_BUILTINS: &[&str] = &[
+    "expand", "lua", "gsub", "rep", "sub", "reverse", "quote", "lower", "upper", "expr", "load",
+    "basename", "dirname", "suffix", "getenv",
+];
+
+/// Whether a line carries arbitrary generation: a generation
+/// builtin, a shell macro, an expression, or a constructed
+/// invocation name (`%{%{o}}`).
+fn carries_generation(text: &str) -> Option<String> {
+    if text.contains("%[") || text.contains("%(") {
+        return Some("%[".to_owned());
+    }
+    if text.contains("%{%") || text.contains("%{?%") || text.contains("%{!%") {
+        return Some("%{".to_owned());
+    }
+    invoked_macro_names(text)
+        .into_iter()
+        .find(|name| GENERATION_BUILTINS.contains(&name.as_str()))
+}
+
+/// A macro body with invocation spans removed, so a section
+/// name spliced around an invocation (`%change%{nil}log`)
+/// reads as the section it expands to.
+fn spliced_body(body: &str) -> String {
+    let bytes = body.as_bytes();
+    let mut out = String::new();
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] != b'%' {
+        if bytes[index] == b'%' && bytes.get(index + 1) == Some(&b'{') {
             index += 1;
+            let mut depth = 0usize;
+            while index < bytes.len() {
+                match bytes[index] {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            index += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
             continue;
         }
-        index += 1;
-        if bytes.get(index) == Some(&b'%') {
-            index += 1;
-            continue;
-        }
-        if bytes.get(index) == Some(&b'{') {
-            index += 1;
-        }
-        while matches!(bytes.get(index), Some(b'?' | b'!')) {
-            index += 1;
-        }
-        let start = index;
-        while bytes
-            .get(index)
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        if body[index..].starts_with("%nil")
+            && !body[index + 4..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
         {
-            index += 1;
+            index += 4;
+            continue;
         }
-        if index > start && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
-            names.push(text[start..index].to_owned());
-        }
+        out.push(bytes[index] as char);
+        index += 1;
     }
-    names
+    out
 }
 
 /// Whether a macro body can introduce a `%changelog` section
 /// when invoked: the section name itself (`%%changelog` in a
-/// body expands to the section, as stock reads it), an
-/// include, a tainted macro, or arbitrary generation (Lua,
-/// shell, macro-file load) whose output cannot be ruled out.
+/// body expands to the section, as stock reads it), a spliced
+/// section name, an include, a tainted macro, or arbitrary
+/// generation whose output cannot be ruled out.
 fn macro_body_tainted(body: &str, tainted: &HashMap<String, bool>) -> bool {
-    let lowered = body.to_ascii_lowercase();
-    if lowered.contains("%changelog")
-        || lowered.contains("%{load:")
-        || lowered.contains("%{lua:")
-        || lowered.contains("%(")
+    if body.to_ascii_lowercase().contains("%changelog")
+        || spliced_body(body)
+            .to_ascii_lowercase()
+            .contains("%changelog")
+        || carries_generation(body).is_some()
     {
         return true;
     }
-    invoked_macro_names(body).iter().any(|name| {
-        name == "include"
-            || matches!(name.as_str(), "lua" | "gsub" | "rep" | "sub")
-            || tainted.get(name).copied().unwrap_or(false)
-    })
+    invoked_macro_names(body)
+        .iter()
+        .any(|name| name == "include" || tainted.get(name).copied().unwrap_or(false))
+}
+
+/// Brace definitions (`%{define:name body}` /
+/// `%{global:name body}`) anywhere in a line: name and body
+/// pairs to register like `%define` lines.
+fn brace_definitions(trimmed: &str) -> Vec<(String, String)> {
+    let mut definitions = Vec::new();
+    for keyword in ["%{define:", "%{global:"] {
+        let mut rest = trimmed;
+        while let Some(found) = rest.find(keyword) {
+            let after = &rest[found + keyword.len()..];
+            let after = after.trim_start();
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            let (name, body) = after.split_at(end);
+            if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                definitions.push((
+                    name.to_owned(),
+                    body.trim_end_matches('}').trim().to_owned(),
+                ));
+            }
+            rest = after;
+        }
+    }
+    definitions
 }
 
 /// Refuse a line that can introduce a `%changelog` section the
 /// literal scan cannot see: an include (the included text is
-/// not in the spec), a macro-file load, arbitrary generation
-/// at section position, or invocation of a macro defined in
-/// the spec with a tainted body.
+/// not in the spec), arbitrary generation, or invocation of a
+/// macro defined in the spec with a tainted body.
 fn check_generated_section(
     trimmed: &str,
     tainted: &HashMap<String, bool>,
 ) -> Result<(), BackendError> {
-    let lowered = trimmed.to_ascii_lowercase();
-    if lowered.contains("%{load:") {
+    if invoked_macro_names(trimmed)
+        .iter()
+        .any(|name| name == "include")
+    {
         return Err(BackendError::Unsupported(
-            "%{load:...} can define macros introducing a %changelog \
-             section the stamp cannot see; refusing"
+            "%include can introduce a %changelog section the \
+             stamp cannot see; refusing"
                 .into(),
         ));
     }
-    if trimmed.starts_with("%(")
-        || matches!(directive_name(trimmed).map(|(name, _)| name), Some("lua"))
-        || ["%{lua:", "%{gsub", "%{rep", "%{sub"]
-            .iter()
-            .any(|prefix| lowered.starts_with(prefix))
-    {
-        return Err(BackendError::Unsupported(
-            "%lua can generate a %changelog section the stamp \
-             cannot see; refusing"
-                .into(),
-        ));
+    if let Some(builtin) = carries_generation(trimmed) {
+        return Err(BackendError::Unsupported(format!(
+            "%{{{builtin}:...}} can generate a %changelog section \
+             the stamp cannot see; refusing"
+        )));
     }
     for name in invoked_macro_names(trimmed) {
         if name == "include" {
@@ -646,7 +700,10 @@ mod tests {
                 "Name: demo\n%{load:macros.specpart}\n%description\nDemo\n",
                 "%{load:",
             ),
-            ("Name: demo\n%description\nDemo\n%{lua:print(1)}\n", "%lua"),
+            (
+                "Name: demo\n%description\nDemo\n%{lua:print(1)}\n",
+                "%{lua:",
+            ),
         ] {
             let error = stamp_changelog(spec, CHANGELOG).unwrap_err();
             assert!(error.to_string().contains(needle), "{spec:?}: {error}");
@@ -665,6 +722,50 @@ mod tests {
              * Mon Jan 01 2024 o@e.c\n- fix %oldlog thing\n",
         ] {
             stamp_changelog(spec, CHANGELOG).unwrap();
+        }
+    }
+
+    #[test]
+    fn arbitrary_generation_refuses() {
+        // Generation builtins construct the section name where
+        // no literal scan sees it, nested or midline; macro
+        // bodies carrying them, spliced section names, brace
+        // definitions, and constructed invocation names refuse
+        // at the same layer.
+        for spec in [
+            "Name: demo\n%description\nDemo\n%{reverse:golegnahc%}\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%description\nDemo\n%{expand:%{lua:print(\"%change\"..\"log\")}}\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%description\nDemo\ntext %{lua:print(\"\\n%change\"..\"log\\n\")}\n",
+            "Name: demo\n%define oldlog %{reverse:golegnahc%}\n%description\nDemo\n%oldlog\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%define oldlog %change%{nil}log\n%description\nDemo\n%oldlog\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%define oldlog %changelog\n%description\nDemo\n%{expand:%%oldlog}\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%{define:oldlog %change%{nil}log}\n%description\nDemo\n%oldlog\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%description\nDemo\n%[\"%change\" + \"log\"]\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%description\nDemo\n%{quote:%change%{nil}log}\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%description\nDemo\n%{lower:%CHANGE%{nil}LOG}\n\
+             * Mon Jan 01 2024 o@e.c\n- old\n",
+            "Name: demo\n%define o oldlog\n%define oldlog %changelog\n%description\nDemo\n\
+             %{%{o}}\n* Mon Jan 01 2024 o@e.c\n- old\n",
+        ] {
+            assert!(stamp_changelog(spec, CHANGELOG).is_err(), "{spec:?}");
+        }
+        // A definition ending in backslash+space or a double
+        // backslash does not continue in rpm: the next line is
+        // scanned, and a tainted invocation there refuses.
+        for ending in ["\\ ", "\\\\"] {
+            let spec = format!(
+                "Name: demo\n%define oldlog %changelog\n%define clean x{ending}\n\
+                 %oldlog\n* Mon Jan 01 2024 o@e.c\n- old\n"
+            );
+            assert!(stamp_changelog(&spec, CHANGELOG).is_err(), "{spec:?}");
         }
     }
 
@@ -790,7 +891,7 @@ mod tests {
                 "Name: demo\n%description\nDemo\n%{expand:%%changelog}\n\
                  * Mon Jan 01 2024 o@e.c\n- old entry\n",
                 CHANGELOG,
-                "%changelog in a form",
+                "%{expand:",
             ),
             (
                 "Name: demo\n%description\nDemo\n%nil%Changelog\n\
@@ -802,7 +903,7 @@ mod tests {
                 "Name: demo\n%description\nDemo\n%{expand:%%CHANGELOG}\n\
                  * Mon Jan 01 2024 o@e.c\n- old entry\n",
                 CHANGELOG,
-                "%changelog in a form",
+                "%{expand:",
             ),
             // %verify is a %files directive, not a section: inside
             // the old section it keeps the old text after it.

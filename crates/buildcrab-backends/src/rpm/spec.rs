@@ -256,14 +256,27 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
     // cannot line up marks every package conditional rather
     // than guessing which one the conditional guards.
     let conditional_headers = conditional_package_headers(source);
-    if conditional_headers.len() == packages.len() {
-        for (package, conditional) in packages.iter_mut().zip(conditional_headers) {
-            package.conditional |= conditional;
-        }
-    } else {
-        for package in &mut packages {
-            package.conditional = true;
-        }
+    if conditional_headers.len() != packages.len() {
+        // A literal header the AST does not surface (a
+        // case-variant `%Package`, a conditional header after
+        // `%files`) is a package rpmspec builds and the summary
+        // cannot represent; predicting without it looks for the
+        // wrong artifacts.
+        return Err(BackendError::Unsupported(
+            "unsupported construct: %package declaration in a form \
+             the summary cannot represent; refusing"
+                .into(),
+        ));
+    }
+    for (package, conditional) in packages.iter_mut().zip(conditional_headers) {
+        package.conditional |= conditional;
+    }
+    if generated_package_invoked(source) {
+        return Err(BackendError::Unsupported(
+            "unsupported construct: macro-generated %package \
+             declaration; the summary cannot represent it"
+                .into(),
+        ));
     }
 
     Ok(SpecSummary {
@@ -306,7 +319,7 @@ fn conditional_package_headers(source: &str) -> Vec<bool> {
     for line in source.lines() {
         let trimmed = line.trim_start();
         if in_definition {
-            in_definition = line.trim_end().ends_with('\\');
+            in_definition = macro_definition_continues(line);
             continue;
         }
         if trimmed.starts_with('#') {
@@ -318,16 +331,106 @@ fn conditional_package_headers(source: &str) -> Vec<bool> {
         let spaced = rest.is_empty() || rest.starts_with(char::is_whitespace);
         match name {
             "define" | "global" if spaced => {
-                in_definition = line.trim_end().ends_with('\\');
+                in_definition = macro_definition_continues(line);
             }
             "dnl" => {}
             "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" if spaced => depth += 1,
             "endif" if spaced => depth = depth.saturating_sub(1),
-            "package" if spaced => headers.push(depth > 0),
+            name if spaced && name.eq_ignore_ascii_case("package") => headers.push(depth > 0),
             _ => {}
         }
     }
     headers
+}
+
+/// Whether a macro definition line continues on the next
+/// line: a single backslash at end of line. Backslash+space
+/// and a double backslash do not continue in rpm.
+pub(crate) fn macro_definition_continues(line: &str) -> bool {
+    let trailing = line.bytes().rev().take_while(|b| *b == b'\\').count();
+    trailing % 2 == 1
+}
+
+/// Macro names invoked in a line: `%name`, `%{name}`,
+/// `%{?name:...}`, nested forms included. `%%` is a literal
+/// percent and invokes nothing.
+pub(crate) fn invoked_macro_names(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut names = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if bytes.get(index) == Some(&b'%') {
+            index += 1;
+            continue;
+        }
+        if bytes.get(index) == Some(&b'{') {
+            index += 1;
+        }
+        while matches!(bytes.get(index), Some(b'?' | b'!')) {
+            index += 1;
+        }
+        let start = index;
+        while bytes
+            .get(index)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            index += 1;
+        }
+        if index > start && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
+            names.push(text[start..index].to_owned());
+        }
+    }
+    names
+}
+
+/// Whether the source invokes a macro defined in it whose body
+/// carries a `%package` section: the generated package never
+/// reaches the parser AST summary.
+fn generated_package_invoked(source: &str) -> bool {
+    use std::collections::HashMap;
+    let mut tainted: HashMap<String, bool> = HashMap::new();
+    let mut in_definition = false;
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if in_definition {
+            in_definition = macro_definition_continues(line);
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let definition = ["%define", "%global", "%{define:", "%{global:"]
+            .iter()
+            .find_map(|keyword| trimmed.strip_prefix(keyword));
+        if let Some(rest) = definition {
+            let rest = rest.trim_start();
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let (name, body) = rest.split_at(end);
+            if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                let body_tainted = body.to_ascii_lowercase().contains("%package")
+                    || invoked_macro_names(body)
+                        .iter()
+                        .any(|invoked| tainted.get(invoked).copied().unwrap_or(false));
+                *tainted.entry(name.to_owned()).or_insert(false) |= body_tainted;
+            }
+            in_definition = macro_definition_continues(line);
+            continue;
+        }
+        if invoked_macro_names(trimmed)
+            .iter()
+            .any(|name| tainted.get(name).copied().unwrap_or(false))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// One parser diagnostic as code and position. The parser's
@@ -1551,6 +1654,41 @@ echo gcc
         assert_eq!(summary.packages.len(), 2);
         assert!(!summary.packages[0].conditional);
         assert!(summary.packages[1].conditional);
+    }
+
+    #[test]
+    fn unrepresented_package_declarations_refuse() {
+        // Packages the parser AST does not surface cannot be
+        // summarised: a case-variant header, a conditional
+        // header after %files, and a macro-generated header
+        // refuse naming the form instead of predicting
+        // main-only artifacts.
+        for spec in [
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\n\
+             %description\ndemo\n%Package sub\nSummary: sub\n%description sub\nsub\n\
+             %files\n%files sub\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\n\
+             %description\ndemo\n%files\n%if 1\n%package sub\nSummary: sub\n\
+             %description sub\nsub\n%endif\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\
+             %define subpkg %package sub\n\n%description\ndemo\n%subpkg\nSummary: sub\n",
+        ] {
+            let error = parse_spec(spec).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{spec:?}: {error}"
+            );
+        }
+        // A clean definition ending in backslash+space does not
+        // continue, so the %if after it still guards the
+        // package.
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\n\
+             %description\ndemo\n%define clean x\\ \n%if 0\n%package sub\n\
+             Summary: sub\n%description sub\nsub\n%endif\n\n%files\n",
+        )
+        .unwrap();
+        assert!(summary.packages[0].conditional);
     }
 
     #[test]

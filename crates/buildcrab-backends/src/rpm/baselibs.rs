@@ -210,6 +210,19 @@ fn validate_conf(
     // literal names the config carries; when a naming line
     // applies to this architecture the overlap is unverifiable,
     // so it refuses instead of assuming none.
+    if (!conf.named.is_empty() || !conf.unrecognised.is_empty())
+        && summary
+            .inputs
+            .iter()
+            .any(|input| input.label.starts_with("include"))
+    {
+        return Err(BackendError::Unsupported(
+            "baselibs.conf names packages and the spec carries %include; \
+             included package declarations cannot be verified as a no-op \
+             and generation is not supported; refusing"
+                .into(),
+        ));
+    }
     let packages = package_arches(summary, arch);
     let naming: Vec<&Named> = packages
         .iter()

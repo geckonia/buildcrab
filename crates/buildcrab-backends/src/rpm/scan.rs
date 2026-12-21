@@ -40,8 +40,14 @@
 //!   section at a line start wherever it is invoked.
 //! - Plain `%define`/`%global` execute wherever expansion
 //!   reaches them, mid-comment and mid-text included, like
-//!   brace definitions; a `%global` body expands at
-//!   definition time in a comment as on a definition line.
+//!   brace definitions, and consume their backslash
+//!   continuation lines at every position; a `%global`
+//!   body expands at definition time in a comment as on a
+//!   definition line. Plain `%load` loads wherever
+//!   expansion reaches it, like `%{load:...}`. An escaped
+//!   `%%` glued to a section or directive name at header
+//!   position is that name in unrepresented form, since
+//!   rpm rescans the expansion.
 //! - Macro definitions are tracked in order, brace and
 //!   comment-line definitions included: rpm expands macros in
 //!   comments and definition side effects persist, while
@@ -288,7 +294,7 @@ const SECTION_HEADERS: &[&str] = &[
 /// spliced directive refuses instead of guessing.
 const DIRECTIVES: &[&str] = &[
     "define", "global", "undefine", "include", "load", "dnl", "if", "ifarch", "ifnarch", "ifos",
-    "ifnos", "else", "endif",
+    "ifnos", "elif", "elifarch", "elifos", "else", "endif",
 ];
 
 /// Builtins that produce no text: their argument, where rpm
@@ -442,9 +448,8 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             // definition line: rpm expands it with its
             // backslash continuation, consuming the next line
             // as body.
-            let comment_body = trim_ascii_start(trimmed.strip_prefix('#').unwrap_or(trimmed));
             let mut logical = trimmed.to_owned();
-            if macro_definition(comment_body).is_some() {
+            if has_plain_definition(trimmed) {
                 let mut lookahead = index;
                 let mut continues = definition_continues(text);
                 while continues && lookahead < physical.len() {
@@ -532,10 +537,25 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             });
             continue;
         }
-        // Brace definitions anywhere in the line register
-        // before its invocations are judged, so a definition
-        // and its invocation on one line refuse together.
-        scanner.register_side_effects(trimmed, depth_before > 0);
+        // Definitions anywhere in the line register before
+        // its invocations are judged, so a definition and
+        // its invocation on one line refuse together. A
+        // plain definition reached mid-text consumes its
+        // backslash continuation lines as body, like a
+        // definition line.
+        let mut logical = trimmed.to_owned();
+        if has_plain_definition(trimmed) && definition_continues(text) {
+            let mut lookahead = index;
+            let mut continues = definition_continues(text);
+            while continues && lookahead < physical.len() {
+                logical.push('\n');
+                logical.push_str(physical[lookahead]);
+                continues = definition_continues(physical[lookahead]);
+                lookahead += 1;
+            }
+            in_continuation = definition_continues(text);
+        }
+        scanner.register_side_effects(&logical, depth_before > 0);
         let hazards = scanner.analyse(trimmed, Position::Header { represented: true });
         include_present |= hazards.include;
         if section == Some("package") {
@@ -649,6 +669,63 @@ fn macro_definition(trimmed: &str) -> Option<Definition<'_>> {
         body,
         global,
     })
+}
+
+/// The lines of a plain definition body: the first line
+/// plus each backslash-continuation line it consumes.
+fn definition_body_lines(body: &str) -> &str {
+    let mut end = body.len();
+    let mut offset = 0;
+    for line in body.split('\n') {
+        offset += line.len();
+        if !definition_continues(line) {
+            end = offset;
+            break;
+        }
+        offset += 1;
+    }
+    &body[..end]
+}
+
+/// Whether `text` carries a plain definition at any
+/// expansion position, so a backslash continuation on the
+/// line is consumed as definition body.
+fn has_plain_definition(text: &str) -> bool {
+    let mut index = 0;
+    while index < text.len() {
+        if text.as_bytes()[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        let construct = parse_construct(text, index);
+        match construct.kind {
+            ConstructKind::Plain { name } => match name {
+                "define" | "global" => return true,
+                "dnl" => return false,
+                _ => {}
+            },
+            ConstructKind::ShellOrExpr { .. } => {
+                if construct.end > index + 2
+                    && has_plain_definition(&text[index + 2..construct.end - 1])
+                {
+                    return true;
+                }
+            }
+            ConstructKind::Brace {
+                name,
+                argument: Some(argument),
+                ..
+            } if !matches!(name, "nil" | "dnl" | "verbose")
+                && !case_variant_builtin(name)
+                && has_plain_definition(argument) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        index = construct.end.max(index + 1);
+    }
+    false
 }
 
 /// A `%undefine name` line.
@@ -917,13 +994,18 @@ impl Scanner {
                     effects.defines = true;
                 }
                 ConstructKind::Plain { name } => match name {
+                    "load" => {
+                        effects.defines = true;
+                        effects.include = true;
+                    }
                     "define" | "global" => {
-                        // The rest of the line is the defined
+                        // The rest of the line plus its
+                        // continuation lines is the defined
                         // body; its section content is what
                         // the definition can introduce.
                         effects.defines = true;
                         let rest = &text[construct.end..];
-                        let line = rest.split('\n').next().unwrap_or(rest);
+                        let line = definition_body_lines(rest);
                         let hazards = self.analyse(line, Position::Body);
                         effects.changelog |= hazards.changelog.is_some();
                         effects.package |= hazards.package.is_some();
@@ -1088,23 +1170,33 @@ impl Scanner {
                 ConstructKind::Plain { name } => match name {
                     "define" | "global" => {
                         if let Some(definition) = macro_definition(&text[index..]) {
-                            let body = definition
-                                .body
-                                .split('\n')
-                                .next()
-                                .unwrap_or(definition.body);
+                            let body = definition_body_lines(definition.body);
                             if definition.global {
                                 self.register_side_effects(body, true);
                             }
                             self.register(&definition.name, body, conditional);
                         }
                         // The definition body is the rest of
-                        // the line; it is not expanded here
+                        // the line plus its continuation
+                        // lines; it is not expanded here
                         // beyond the %global execution above.
-                        index = text[index..]
-                            .find('\n')
-                            .map(|offset| index + offset)
-                            .unwrap_or(text.len());
+                        let mut end = index;
+                        loop {
+                            match text[end..].find('\n') {
+                                Some(offset) if definition_continues(&text[end..end + offset]) => {
+                                    end += offset + 1;
+                                }
+                                Some(offset) => {
+                                    end += offset;
+                                    break;
+                                }
+                                None => {
+                                    end = text.len();
+                                    break;
+                                }
+                            }
+                        }
+                        index = end;
                         continue;
                     }
                     "undefine" => {
@@ -1266,6 +1358,9 @@ impl Scanner {
                     if name == "dnl" {
                         break;
                     }
+                    if name == "load" {
+                        hazards.add_include("%load".to_owned());
+                    }
                     if name == "global"
                         && let Some(definition) = macro_definition(&text[index..])
                     {
@@ -1396,25 +1491,24 @@ impl Scanner {
                     }
                 }
             }
-            let empty_output = match construct.kind {
-                ConstructKind::Plain { name } => {
-                    matches!(name, "nil" | "dnl" | "verbose" | "echo" | "warn")
-                }
-                ConstructKind::Brace {
-                    name, conditional, ..
-                } => conditional || matches!(name, "nil" | "dnl" | "verbose" | "echo" | "warn"),
-                _ => false,
-            };
+            if empty_prefix && !at_header {
+                // A name composed after an empty expansion
+                // plus whitespace is judged like one at
+                // header position.
+                hazards.merge(self.composition_hazards(&text[index..], Position::Argument));
+            }
+            let empty_output = self.construct_is_empty(&construct.kind, &mut Vec::new());
             if !empty_output {
                 empty_prefix = false;
             }
             let rest = &text[construct.end..];
             match construct.kind {
                 ConstructKind::Escaped => {
-                    // `%%section` is literal text on a line,
-                    // but in a body or an argument it expands
-                    // to the section when invoked or rescanned.
-                    if position.counts_anywhere() {
+                    // `%%section` expands to the section when
+                    // rpm rescans it: at header position, in
+                    // a body, or in an argument it is that
+                    // name in unrepresented form.
+                    if at_header || position.counts_anywhere() {
                         let word_end = rest
                             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                             .unwrap_or(rest.len());
@@ -1525,6 +1619,61 @@ impl Scanner {
         }
     }
 
+    /// Whether a construct's expansion can be empty: an
+    /// empty builtin, a conditional form, or a tracked
+    /// macro whose bodies all expand to nothing.
+    fn construct_is_empty(&self, kind: &ConstructKind, visited: &mut Vec<String>) -> bool {
+        match kind {
+            ConstructKind::Plain { name } => {
+                matches!(*name, "nil" | "dnl" | "verbose" | "echo" | "warn")
+                    || self.body_is_empty(name, visited)
+            }
+            ConstructKind::Brace {
+                name,
+                conditional,
+                argument,
+            } => {
+                *conditional
+                    || matches!(*name, "nil" | "dnl" | "verbose" | "echo" | "warn")
+                    || (argument.is_none() && self.body_is_empty(name, visited))
+            }
+            _ => false,
+        }
+    }
+
+    fn body_is_empty(&self, name: &str, visited: &mut Vec<String>) -> bool {
+        let Some(bodies) = self.bodies.get(name) else {
+            return false;
+        };
+        if visited.iter().any(|seen| seen == name) {
+            return false;
+        }
+        visited.push(name.to_owned());
+        let empty = bodies.iter().all(|body| {
+            let mut index = 0;
+            let mut empty = true;
+            while index < body.len() {
+                let byte = body.as_bytes()[index];
+                if byte == b'%' {
+                    let construct = parse_construct(body, index);
+                    if !self.construct_is_empty(&construct.kind, visited) {
+                        empty = false;
+                        break;
+                    }
+                    index = construct.end.max(index + 1);
+                } else if byte.is_ascii_whitespace() {
+                    index += 1;
+                } else {
+                    empty = false;
+                    break;
+                }
+            }
+            empty
+        });
+        visited.pop();
+        empty
+    }
+
     /// A section or directive name composed across glued
     /// fragments and expansions: `%cha%{nil}nge%{nil}log`,
     /// `%{?foo:%change}log`, `%{echo:}%changelog`. The line
@@ -1563,8 +1712,15 @@ impl Scanner {
             if byte == b'%' {
                 let construct = parse_construct(text, index);
                 match construct.kind {
-                    ConstructKind::Escaped | ConstructKind::Other => {
+                    ConstructKind::Other => {
                         evaluate!();
+                    }
+                    ConstructKind::Escaped => {
+                        // `%%` contributes the percent a
+                        // composed name needs; the fragments
+                        // after it spell the name.
+                        has_percent = true;
+                        constructs += 1;
                     }
                     _ => {
                         let (text_fragments, percent) =
@@ -1790,6 +1946,12 @@ impl Scanner {
         // comment and midline included, where section text
         // does not count.
         self.add_side_hazards(hazards, name);
+        if name == "load" {
+            // Plain %load loads the macro file wherever
+            // expansion reaches it, like %{load:...}.
+            hazards.add_include("%load".to_owned());
+            return;
+        }
         if name == "global" && position != Position::Body {
             let text = format!("%{name}{rest}");
             if let Some(definition) = macro_definition(&text) {
@@ -2315,6 +2477,44 @@ mod tests {
             assert_eq!(hazards(&text), (false, false, false), "{indent:?}");
             let text = spec(&format!("{indent}%package sub\nSummary: sub\n"));
             assert!(scan_spec(&text).package_headers.is_empty(), "{indent:?}");
+        }
+    }
+
+    #[test]
+    fn escaped_load_continuation_and_empty_glue_forms_refuse() {
+        for form in [
+            "%%changelog\n- old\n",
+            "%%cha%{nil}ngelog\n- old\n",
+            "%load macros.file\n%oldlog\n- old\n",
+            "# %load macros.file\n%oldlog\n- old\n",
+            "# foo %load macros.file\n%oldlog\n- old\n",
+            "Summary: demo %load macros.file\n%oldlog\n- old\n",
+            "%define setter %load macros.file\nSummary: demo %setter\n%oldlog\n- old\n",
+            "%description\nfoo %define oldlog x \\\n%changelog\n- first\n%oldlog\n- second\n",
+            "# foo %define oldlog x \\\n%changelog\n- first\n%oldlog\n- second\n",
+            "# foo %global oldlog x \\\n%changelog\n- first\n%oldlog\n- second\n",
+            "%description %define oldlog x \\\n%changelog\n- first\n%oldlog\n- second\n",
+        ] {
+            let (changelog, _, include) = hazards(&spec(form));
+            assert!(changelog || include, "hazard for {form:?}");
+        }
+        for form in [
+            "%%package sub\nSummary: sub\n",
+            "%%if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e %{nil}\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%{?foo} %i%{nil}f 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define c %elif 1\n%if 0\n%c\n%package sub\nSummary: sub\n%endif\n",
+        ] {
+            let (_, package, _) = hazards(&spec(form));
+            assert!(package, "package hazard for {form:?}");
+        }
+        for form in [
+            "%%include file\n",
+            "%define e %{nil}\n%{e} %include file\n",
+            concat!("%{?foo} %in%{nil}cl", "ude file\n"),
+        ] {
+            let (_, _, include) = hazards(&spec(form));
+            assert!(include, "include hazard for {form:?}");
         }
     }
 

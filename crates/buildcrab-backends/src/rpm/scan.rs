@@ -675,6 +675,25 @@ fn has_brace_definition_or_load(text: &str) -> bool {
     false
 }
 
+/// Substitute parametric option references (`%-a`) with
+/// the option value from the invocation argument.
+fn substitute_options(body: &str, argument: &str) -> String {
+    let mut result = body.to_owned();
+    for option in 'a'..='z' {
+        let needle = format!("%-{option}");
+        if result.contains(&needle) {
+            let flag = format!("-{option}");
+            let value = argument
+                .split_whitespace()
+                .skip_while(|word| *word != flag)
+                .nth(1)
+                .unwrap_or_default();
+            result = result.replace(&needle, value);
+        }
+    }
+    result
+}
+
 pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
     // Keep a trailing CR on each line: `lines()` strips
     // it, which would read backslash-CR as a continuation
@@ -1978,9 +1997,11 @@ impl Scanner {
                                 "{name}:{conditional}:{}:{}",
                                 self.bodies_hash(name),
                                 if self.bodies.get(name).is_some_and(|bodies| {
-                                    bodies
-                                        .iter()
-                                        .any(|body| body.contains("%1") || body.contains("%*"))
+                                    bodies.iter().any(|body| {
+                                        body.contains("%1")
+                                            || body.contains("%*")
+                                            || body.contains("%-")
+                                    })
                                 }) {
                                     trim_ascii_start(&text[construct.end..])
                                         .split('\n')
@@ -2012,6 +2033,7 @@ impl Scanner {
                                 } else {
                                     body.replace("%%", "%")
                                 };
+                                let substituted = substitute_options(&substituted, argument);
                                 let parametric = self
                                     .parametric_bodies
                                     .get(name)
@@ -2081,9 +2103,11 @@ impl Scanner {
                                 && self.executed_defining.borrow_mut().insert(format!(
                                     "{name}:{}:{conditional}:{}",
                                     if self.bodies.get(name).is_some_and(|bodies| {
-                                        bodies
-                                            .iter()
-                                            .any(|body| body.contains("%1") || body.contains("%*"))
+                                        bodies.iter().any(|body| {
+                                            body.contains("%1")
+                                                || body.contains("%*")
+                                                || body.contains("%-")
+                                        })
                                     }) {
                                         argument.unwrap_or_default()
                                     } else {
@@ -2107,7 +2131,10 @@ impl Scanner {
                                             .replace("%*", argument),
                                         _ => body.clone(),
                                     };
-                                    let substituted = substituted.replace("%%", "%");
+                                    let substituted = substitute_options(
+                                        &substituted.replace("%%", "%"),
+                                        argument.unwrap_or_default(),
+                                    );
                                     // A parametric body's plain
                                     // definitions are local; only
                                     // %global persists.
@@ -2535,9 +2562,9 @@ impl Scanner {
                         argument: Some(argument),
                         ..
                     } if self.bodies.get(*name).is_some_and(|bodies| {
-                        bodies
-                            .iter()
-                            .any(|body| body.contains("%1") || body.contains("%*"))
+                        bodies.iter().any(|body| {
+                            body.contains("%1") || body.contains("%*") || body.contains("%-")
+                        })
                     }) =>
                     {
                         self.text_can_end_newline(argument, &mut Vec::new())
@@ -3701,6 +3728,16 @@ impl Scanner {
     /// current definitions: a nested invocation or a
     /// late-bound tail counts as it stands now.
     fn text_has_newline_invocation(&self, text: &str) -> bool {
+        if !self.enter() {
+            self.leave();
+            return true;
+        }
+        let result = self.text_has_newline_invocation_inner(text);
+        self.leave();
+        result
+    }
+
+    fn text_has_newline_invocation_inner(&self, text: &str) -> bool {
         let mut index = 0;
         while index < text.len() {
             if text.as_bytes()[index] == b'%' {
@@ -3715,11 +3752,26 @@ impl Scanner {
                         name,
                         conditional,
                         argument: Some(argument),
-                    } if (!*conditional
-                        || self.bodies.contains_key(*name)
-                        || self.defined.contains(*name))
-                        && (self.text_has_newline_invocation(argument)
-                            || self.text_can_end_newline(argument, &mut Vec::new())) =>
+                    } if {
+                        let raw = &text[index..construct.end];
+                        let negated = raw.starts_with("%{!?") || raw.starts_with("%{?!");
+                        let defined = self.bodies.contains_key(*name)
+                            || self.defined.contains(*name)
+                            || NON_TEXT_BUILTINS.contains(name)
+                            || TRANSFORMING_BUILTINS.contains(name)
+                            || matches!(
+                                *name,
+                                "define"
+                                    | "global"
+                                    | "undefine"
+                                    | "load"
+                                    | "include"
+                                    | "name"
+                                    | "_target_cpu"
+                            );
+                        !*conditional || negated != defined
+                    } && (self.text_has_newline_invocation(argument)
+                        || self.text_can_end_newline(argument, &mut Vec::new())) =>
                     {
                         return true;
                     }
@@ -3797,9 +3849,9 @@ impl Scanner {
                         argument: Some(argument),
                         ..
                     } if self.bodies.get(*name).is_some_and(|bodies| {
-                        bodies
-                            .iter()
-                            .any(|body| body.contains("%1") || body.contains("%*"))
+                        bodies.iter().any(|body| {
+                            body.contains("%1") || body.contains("%*") || body.contains("%-")
+                        })
                     }) =>
                     {
                         self.text_can_end_newline(argument, visited)
@@ -4748,6 +4800,18 @@ mod tests {
             "%define setter %{global:e %1}\n%setter %{nil}\n%{e} %if 1\n%description\ndemo\n%endif\n",
         ));
         assert_eq!((changelog, package, include), (false, false, false));
+    }
+
+    #[test]
+    fn option_setter_and_comment_negation_siblings() {
+        for form in [
+            "%define setter(a) %{global:e %-a}\n%{setter:-a x}\n%{setter:x}\n%{e} %include file\n",
+            "%define e x \\\n%{nil}\n%description\n# foo %{!?undef:%{e}} %include file\n",
+            "%define e x \\\n%{nil}\n%description\n# foo %{?nil:%{e}} %include file\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
     }
 
     #[test]

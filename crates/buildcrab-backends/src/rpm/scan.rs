@@ -2099,26 +2099,8 @@ impl Scanner {
         hazards.merge(self.comment_hazards(trimmed));
         // A newline-ending expansion escapes the comment:
         // what follows it sits at a line start.
-        if {
-            let mut index = 0;
-            let mut found = false;
-            while index < trimmed.len() {
-                if trimmed.as_bytes()[index] == b'%' {
-                    let construct = parse_construct(trimmed, index);
-                    if let ConstructKind::Plain { name } | ConstructKind::Brace { name, .. } =
-                        construct.kind
-                        && self.body_can_end_newline(name, &mut Vec::new())
-                    {
-                        found = true;
-                        break;
-                    }
-                    index = construct.end.max(index + 1);
-                } else {
-                    index += 1;
-                }
-            }
-            found
-        } {
+        let newline_escape = self.text_has_newline_invocation(trimmed);
+        if newline_escape {
             hazards.merge(self.analyse(trimmed, Position::Midline));
         }
         // Generation in a comment whose text defines a macro
@@ -3616,6 +3598,25 @@ impl Scanner {
     /// with a newline plus empty text, judged against the
     /// current definitions: a nested invocation or a
     /// late-bound tail counts as it stands now.
+    fn text_has_newline_invocation(&self, text: &str) -> bool {
+        let mut index = 0;
+        while index < text.len() {
+            if text.as_bytes()[index] == b'%' {
+                let construct = parse_construct(text, index);
+                if let ConstructKind::Plain { name } | ConstructKind::Brace { name, .. } =
+                    construct.kind
+                    && self.body_can_end_newline(name, &mut Vec::new())
+                {
+                    return true;
+                }
+                index = construct.end.max(index + 1);
+            } else {
+                index += 1;
+            }
+        }
+        false
+    }
+
     fn body_can_end_newline(&self, name: &str, visited: &mut Vec<String>) -> bool {
         if visited.iter().any(|seen| seen == name) {
             self.cycle_hits.set(self.cycle_hits.get() + 1);

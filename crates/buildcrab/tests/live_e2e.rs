@@ -33,7 +33,7 @@ use buildcrab_core::contract::{BuildRequest, DistroConfig, RootLayout};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{
     BuildUser, ContainerEngine, ContainerSpec, Invocation, PosixPath, ProcessError,
-    ProcessExecutor, ProcessOutcome, RootSpec, RunAs, prepare_root, run_container,
+    ProcessExecutor, ProcessOutcome, ResourceLimits, RootSpec, RunAs, prepare_root, run_container,
 };
 
 /// One corpus case: a recipe fixture plus the declared result the
@@ -283,12 +283,11 @@ const APK_BACKEND_GAP: Case = Case {
     ..APK_HELLO
 };
 
-// flatpak-builder sandboxes modules with bubblewrap. Nested in
-// the runner container that works where the host permits nested
-// user namespaces (CI); on an SELinux-enforcing host bwrap cannot
-// mount proc and only a privileged container works, which the
-// runner has no mode for. The cases assert the real bundle; the
-// local SELinux venue failure is documented in docs/e2e.md.
+// flatpak-builder sandboxes modules with bubblewrap. The
+// builder step declares nested user namespaces; the runner
+// disables the SELinux label for that invocation alone, which
+// an enforcing host requires for bwrap's devpts/proc mounts.
+// No privileged container is involved.
 const FLATPAK_HELLO: Case = Case {
     backend: "flatpak",
     fixture: "flatpak/hello",
@@ -463,27 +462,6 @@ fn copy_fixture(source: &Path, target: &Path) {
     }
 }
 
-/// On an SELinux host the container cannot read a bind-mounted root
-/// labelled for the host user; the prepared root must carry
-/// `container_file_t`. The runner invocation has no relabel option,
-/// so the harness relabels the staged root before the build and
-/// fails closed when it cannot.
-fn relabel_root(root: &Path) {
-    if !Path::new("/sys/fs/selinux/enforce").exists() {
-        return;
-    }
-    let status = Command::new("chcon")
-        .args(["-R", "-t", "container_file_t"])
-        .arg(root)
-        .status()
-        .expect("run chcon");
-    assert!(
-        status.success(),
-        "relabel prepared root {} to container_file_t",
-        root.display()
-    );
-}
-
 /// Every backend registered, as the engine would. The rpm backend
 /// carries the engine topdir inside the prepared root.
 fn registry() -> Registry {
@@ -551,19 +529,29 @@ fn stage_rpm_topdir(case_root: &Path, request: &BuildRequest) {
 fn run_step(
     image: &str,
     root: &RootSpec,
-    command: BuildCommand,
-    env: &[(String, String)],
-    workdir: &str,
+    step: StepRun,
     executor: &mut LogExecutor,
     metrics: &std::sync::Arc<Metrics>,
 ) -> ProcessOutcome {
-    let env: BTreeMap<String, String> = env.iter().cloned().collect();
-    let spec = ContainerSpec::new(ContainerEngine::Podman, image, root.clone(), command)
+    let env: BTreeMap<String, String> = step.env.into_iter().collect();
+    let spec = ContainerSpec::new(ContainerEngine::Podman, image, root.clone(), step.command)
         .expect("container spec")
         .with_run_as(RunAs::BuildUser)
         .with_env(env)
-        .with_workdir(PosixPath::new(workdir).expect("workdir"));
+        .with_nested_userns(step.nested_userns)
+        .with_workdir(PosixPath::new(step.workdir).expect("workdir"));
     run_container(&spec, Stage::Build, executor, metrics).expect("run container")
+}
+
+impl StepRun {
+    fn plain(command: BuildCommand, workdir: &str) -> Self {
+        Self {
+            command,
+            env: Vec::new(),
+            workdir: workdir.to_owned(),
+            nested_userns: false,
+        }
+    }
 }
 
 /// One command to run in the root, with its environment and
@@ -575,6 +563,7 @@ struct StepRun {
     command: BuildCommand,
     env: Vec<(String, String)>,
     workdir: String,
+    nested_userns: bool,
 }
 
 fn case_env(case: &Case) -> Vec<(String, String)> {
@@ -667,7 +656,6 @@ fn run_case(case: &Case) {
     if case.backend == "rpm" {
         stage_rpm_topdir(&case_root.path, &request);
     }
-    relabel_root(&case_root.path);
 
     // Each backend plans in its default mode: apk is
     // declaration-less and refuses engine-root.
@@ -737,7 +725,6 @@ fn run_case(case: &Case) {
             fs::write(&destination, &file.contents).expect("write plan config file");
         }
     }
-    relabel_root(&case_root.path);
     let commands: Vec<StepRun> =
         plan.build_steps()
             .iter()
@@ -768,6 +755,7 @@ fn run_case(case: &Case) {
                         Some(workdir) => format!("/home/abuild/src{}", workdir.as_str()),
                         None => "/home/abuild/src".into(),
                     },
+                    nested_userns: step.nested_userns,
                 }
             })
             .collect();
@@ -781,15 +769,7 @@ fn run_case(case: &Case) {
             step.command.args(),
             step.workdir
         );
-        outcome = run_step(
-            &image,
-            &root,
-            step.command,
-            &step.env,
-            &step.workdir,
-            &mut executor,
-            &metrics,
-        );
+        outcome = run_step(&image, &root, step, &mut executor, &metrics);
         if !outcome.success() {
             break;
         }
@@ -896,9 +876,7 @@ fn run_case(case: &Case) {
         let outcome = run_step(
             &image,
             &root,
-            argv_command(&argv),
-            &[],
-            "/home/abuild/src",
+            StepRun::plain(argv_command(&argv), "/home/abuild/src"),
             &mut query,
             &metrics,
         );
@@ -1126,4 +1104,191 @@ fn engine_setgroups_drop_and_denial() {
         "{report_text}"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Adversarial container isolation proof: untrusted recipe code
+/// in the runner shape cannot reach the network, host
+/// filesystem, host processes, or host shared memory; cannot
+/// escalate; and runs under enforced resource limits with a
+/// read-only image rootfs. The prepared root is writable on an
+/// SELinux-enforcing host through the runner's own relabel,
+/// with no harness `chcon`. Mandatory in the smoke tier;
+/// podman absence is a failure, not a skip.
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn container_isolation_proof() {
+    require_podman();
+    let image = ensure_image(&RPM_HELLO);
+    let case_root = CaseRoot::new(&RPM_HELLO);
+    let metrics = Metrics::new();
+    let user = BuildUser::abuild(1000, 1000).expect("build user");
+    let root = RootSpec::new(case_root.path.clone(), "buildcrab-e2e", user).expect("root spec");
+    prepare_root(&root, &metrics).expect("prepare root");
+    // Host shared-memory marker: private tmpfs must hide it.
+    let shm_marker = format!("buildcrab-isolation-host-{}", std::process::id());
+    fs::write(Path::new("/dev/shm").join(&shm_marker), "host").expect("host shm marker");
+    let host_home = std::env::var("HOME").expect("host HOME");
+    let script = format!(
+        r#"
+fail=0
+check() {{ if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }}
+check uid '[ "$(id -u)" = 1000 ] && [ "$(id -g)" = 1000 ]'
+check groups '[ "$(id -G)" = 1000 ]'
+check caps 'grep -q "^CapEff:\s*0000000000000000" /proc/self/status'
+check no-new-privs 'grep -q "^NoNewPrivs:\s*1" /proc/self/status'
+check network-lo-only '[ "$(awk "NR>2{{print \$1}}" /proc/net/dev | tr -d :)" = lo ]'
+check host-fs-absent '[ ! -e "{host_home}" ]'
+check root-proc-empty '[ -z "$(ls -A /buildroot/proc)" ]'
+check root-sys-empty '[ -z "$(ls -A /buildroot/sys)" ]'
+check host-shm-hidden '[ ! -e /buildroot/dev/shm/{shm_marker} ]'
+check shm-private-writable 'echo x > /buildroot/dev/shm/proof && [ "$(cat /buildroot/dev/shm/proof)" = x ]'
+check devpts-ptmx-open 'python3 -c "import os; os.open(\"/buildroot/dev/pts/ptmx\", os.O_RDWR)"'
+check no-host-tty '[ ! -e /buildroot/dev/tty ]'
+check image-readonly 'grep -qE " / ro(,| )" /proc/self/mountinfo'
+check image-tmp-writable 'echo x > /tmp/isolation-proof && echo y > /var/tmp/isolation-proof && echo z > /dev/shm/isolation-proof'
+check image-tmp-bounded 'grep -E " /tmp .* - tmpfs .*size=65536k" /proc/self/mountinfo'
+check image-var-tmp-bounded 'grep -E " /var/tmp .* - tmpfs .*size=65536k" /proc/self/mountinfo'
+check image-run-bounded 'grep -E " /run .* - tmpfs .*size=16384k" /proc/self/mountinfo'
+check image-shm-bounded 'grep -E " /dev/shm .* - tmpfs .*size=65536k" /proc/self/mountinfo'
+check root-shm-bounded 'grep -E " /buildroot/dev/shm .* - tmpfs .*size=65536k" /proc/self/mountinfo'
+check root-writable 'echo proof > /buildroot/home/abuild/isolation-proof'
+check python3-present 'command -v python3 >/dev/null'
+check no-setuid 'python3 -c "import os,sys; os.setuid(0)" 2>/dev/null; [ $? -ne 0 ]'
+check no-setgroups 'python3 -c "import os; os.setgroups([0])" 2>/dev/null; [ $? -ne 0 ]'
+check no-mount 'python3 -c "import ctypes,sys; sys.exit(0 if ctypes.CDLL(None,use_errno=True).mount(b\"tmpfs\",b\"/buildroot/proc\",b\"tmpfs\",0,None)==0 else 1)"; [ $? -ne 0 ]'
+exit $fail
+"#
+    );
+    let mut executor = LogExecutor { log: String::new() };
+    let outcome = run_step(
+        &image,
+        &root,
+        StepRun::plain(argv_command(&["sh", "-c", &script]), "/home/abuild"),
+        &mut executor,
+        &metrics,
+    );
+    let _ = fs::remove_file(Path::new("/dev/shm").join(&shm_marker));
+    assert!(
+        outcome.success() && !executor.log.contains("FAIL "),
+        "isolation proof failed:\n{}",
+        executor.log
+    );
+    // Root write reached the host root through the relabelled bind.
+    assert_eq!(
+        fs::read_to_string(case_root.path.join("home/abuild/isolation-proof"))
+            .expect("proof file on host root")
+            .trim(),
+        "proof"
+    );
+
+    // Resource limits enforced, not just rendered: pids ceiling
+    // refuses excess forks, memory ceiling kills an over-limit
+    // allocation. Separate invocations so one limit's failure
+    // cannot mask the other.
+    // No cpu limit in the proof shape: rootless cgroup
+    // delegation without cpu.max refuses container start on
+    // some hosts, which would mask the pids/memory proof.
+    // Start markers below keep the proof non-vacuous either
+    // way: a container that never starts fails the case.
+    let limits = ResourceLimits {
+        cpus_milli: None,
+        memory_bytes: Some(64 * 1024 * 1024),
+        pids: Some(32),
+    };
+    let run_limited = |argv: &[&str]| {
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            image.clone(),
+            root.clone(),
+            argv_command(argv),
+        )
+        .expect("container spec")
+        .with_run_as(RunAs::BuildUser)
+        .with_limits(limits)
+        .with_workdir(PosixPath::new("/home/abuild").expect("workdir"));
+        let mut executor = LogExecutor { log: String::new() };
+        let outcome = run_container(&spec, Stage::Build, &mut executor, &metrics)
+            .expect("run limited container");
+        (outcome, executor.log)
+    };
+    let (outcome, log) = run_limited(&[
+        "sh",
+        "-c",
+        "echo started; n=0; while [ $n -lt 200 ]; do sleep 5 & n=$((n+1)); done; echo spawned-$n",
+    ]);
+    assert!(
+        log.contains("started") && !log.contains("spawned-200"),
+        "pids limit not enforced (exit {:?}): {log}",
+        outcome.exit_code
+    );
+    let (outcome, log) = run_limited(&[
+        "python3",
+        "-c",
+        "print('started', flush=True); x = bytearray(512 * 1024 * 1024); x[:] = b'x' * len(x); print('allocated')",
+    ]);
+    assert!(
+        log.contains("started") && !outcome.success() && !log.contains("allocated"),
+        "memory limit not enforced: exit {:?}\n{log}",
+        outcome.exit_code
+    );
+}
+
+/// Nested user namespace proof for flatpak's bubblewrap: the
+/// declared step shape runs bwrap inside the runner container;
+/// without the declaration, an SELinux-enforcing host refuses
+/// it. Mandatory in the smoke tier.
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn container_nested_userns_proof() {
+    require_podman();
+    let image = ensure_image(&FLATPAK_HELLO);
+    let case_root = CaseRoot::new(&FLATPAK_HELLO);
+    let metrics = Metrics::new();
+    let user = BuildUser::abuild(1000, 1000).expect("build user");
+    let root = RootSpec::new(case_root.path.clone(), "buildcrab-e2e", user).expect("root spec");
+    prepare_root(&root, &metrics).expect("prepare root");
+    // --unshare-all is flatpak-builder's shape: the pid
+    // namespace is what makes the proc mount the hard part.
+    let bwrap = argv_command(&[
+        "bwrap",
+        "--unshare-all",
+        "--ro-bind",
+        "/",
+        "/",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "true",
+    ]);
+    let mut executor = LogExecutor { log: String::new() };
+    let mut nested = StepRun::plain(bwrap.clone(), "/home/abuild");
+    nested.nested_userns = true;
+    let outcome = run_step(&image, &root, nested, &mut executor, &metrics);
+    assert!(
+        outcome.success(),
+        "nested bwrap with declared step failed:\n{}",
+        executor.log
+    );
+    // Undeclared: only an enforcing SELinux host refuses; where
+    // it does, the refusal is the proof the label disable is
+    // scoped to declared steps.
+    let enforcing = fs::read_to_string("/sys/fs/selinux/enforce")
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false);
+    if enforcing {
+        let mut executor = LogExecutor { log: String::new() };
+        let outcome = run_step(
+            &image,
+            &root,
+            StepRun::plain(bwrap, "/home/abuild"),
+            &mut executor,
+            &metrics,
+        );
+        assert!(
+            !outcome.success(),
+            "nested bwrap without declaration succeeded on enforcing host:\n{}",
+            executor.log
+        );
+    }
 }

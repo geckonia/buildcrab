@@ -1294,7 +1294,9 @@ mod tests {
             "{args:?}"
         );
         assert!(
-            args.contains(&"--mount=type=bind,source=/srv/root,target=/buildroot".to_owned()),
+            args.contains(
+                &"--mount=type=bind,source=/srv/root,target=/buildroot,relabel=shared".to_owned()
+            ),
             "{args:?}"
         );
         // The bind mount source names the engine root; no step

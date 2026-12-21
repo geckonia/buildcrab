@@ -96,16 +96,25 @@ supported (see `design.md`).
 The flatpak image carries the Freedesktop runtime/SDK, so its
 first preparation downloads both.
 
+## Isolation proof
+
+`container_isolation_proof` runs adversarial recipe code in
+the runner shape and asserts outcomes: loopback-only network,
+host filesystem/processes/shared memory unreachable (the
+root's `proc`/`sys` are empty directories, shared memory a
+private bounded tmpfs, `dev/pts` a fresh devpts), zero
+capabilities, `no-new-privileges`, setuid/setgroups/mount
+refused, read-only image rootfs, pids and memory limits
+enforced, and the prepared root writable on an
+SELinux-enforcing host through the runner's shared relabel
+with no harness `chcon`. Both proof cases run in the smoke
+tier.
+
 ## Gaps the corpus pins
 
 Each gap has a case or an explicit harness step, so fixing the
 engine turns the pin red and the workaround comes out.
 
-- **SELinux relabel.** The runner invocation carries no relabel
-  option; on an SELinux host the container cannot read the
-  bind-mounted root. The harness relabels the staged root to
-  `container_file_t` before the build and fails closed when it
-  cannot.
 - **apk `abuild -r`.** The backend command installs build
   dependencies through the setuid `abuild-apk` helper and requires
   `abuild` group membership; the runner drops all capabilities,
@@ -117,12 +126,16 @@ engine turns the pin red and the workaround comes out.
   generates the ephemeral key (`abuild-keygen -a -n`) and points
   `APK` at a keys directory so `apk index` trusts it.
 - **flatpak bubblewrap.** `flatpak-builder` sandboxes modules with
-  bwrap. Nested in the runner container that works where the host
-  permits nested user namespaces (CI builds the bundle); on an
-  SELinux-enforcing host bwrap cannot mount proc and only a
-  privileged container works, which the runner has no mode for, so
-  the flatpak cases fail locally on such a host at the bwrap step.
-  The plan carries both steps (`flatpak-builder`, then
+  bwrap. The builder step declares nested user namespaces and
+  the runner disables the SELinux label and unmasks /proc for
+  that invocation alone, which an enforcing host requires
+  for bwrap's devpts/proc mounts; no privileged container
+  is involved.
+  `container_nested_userns_proof` proves the declared shape
+  everywhere and the undeclared refusal on an enforcing host
+  (a permissive host needs no label change, so CI proves the
+  declared shape only). The
+  plan carries both steps (`flatpak-builder`, then
   `flatpak build-bundle`) and the harness runs the plan build
   steps at its forced workdir. `flatpak build-bundle` does not
   create the bundle directory, so the plan declares the layout

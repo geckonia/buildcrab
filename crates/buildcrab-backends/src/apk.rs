@@ -629,9 +629,12 @@ mod tests {
             "{env_args:?}"
         );
         assert!(
-            invocations.iter().all(|invocation| invocation
-                .args
-                .contains(&"--mount=type=bind,source=/srv/root,target=/buildroot".to_owned())),
+            invocations
+                .iter()
+                .all(|invocation| invocation.args.contains(
+                    &"--mount=type=bind,source=/srv/root,target=/buildroot,relabel=shared"
+                        .to_owned()
+                )),
             "{invocations:?}"
         );
         let host_root = super::super::test_root().display().to_string();

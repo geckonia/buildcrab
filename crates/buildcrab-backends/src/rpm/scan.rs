@@ -446,7 +446,8 @@ const TAG_DEFINED: &[&str] = &[
     "modularitylabel",
     "prefixes",
     "removepathpostfixes",
-    "buildarch",
+    "sourcelicense",
+    "disttag",
     "NAME",
     "VERSION",
     "RELEASE",
@@ -464,7 +465,8 @@ const TAG_DEFINED: &[&str] = &[
     "MODULARITYLABEL",
     "PREFIXES",
     "REMOVEPATHPOSTFIXES",
-    "BUILDARCH",
+    "SOURCELICENSE",
+    "DISTTAG",
     "SOURCE0",
     "PATCH0",
 ];
@@ -1400,12 +1402,37 @@ fn body_has_param_ref(body: &str) -> bool {
 /// A `Source<n>`/`Patch<n>` tag, registering the
 /// uppercase `SOURCE<n>`/`PATCH<n>` macro.
 fn is_source_patch_tag(tag: &str) -> bool {
+    source_patch_macro(tag).is_some()
+}
+
+/// The macro a `Source<n>`/`Patch<n>` tag registers:
+/// unnumbered is 0, leading zeros normalise away.
+fn source_patch_macro(tag: &str) -> Option<String> {
     let lower = tag.to_ascii_lowercase();
-    ["source", "patch"].iter().any(|prefix| {
-        lower
-            .strip_prefix(prefix)
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
-    })
+    for prefix in ["source", "patch"] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && (rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let number: u64 = if rest.is_empty() {
+                0
+            } else {
+                rest.parse().ok()?
+            };
+            return Some(format!("{}{number}", prefix.to_ascii_uppercase()));
+        }
+    }
+    None
+}
+
+/// A plain macro name, the only argument form whose
+/// `defined`/`with` return is certainly `0` or `1`.
+fn is_plain_macro_name(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
@@ -1713,6 +1740,36 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         }
         if scanner.in_preamble
             && !scanner.branch_dead()
+            && trimmed.split_once(':').is_some_and(|(tag, _)| {
+                matches!(
+                    tag.trim().to_ascii_lowercase().as_str(),
+                    "buildarch" | "buildarchitectures"
+                )
+            })
+        {
+            // A BuildArch tag restarts the preamble parse:
+            // every definition level so far is duplicated,
+            // and no buildarch macro is defined.
+            let conditional = scanner.registration_conditional();
+            let names: Vec<String> = scanner.body_levels.keys().cloned().collect();
+            for name in names {
+                if let Some(levels) = scanner.body_levels.get(&name).cloned() {
+                    scanner
+                        .body_levels
+                        .entry(name.clone())
+                        .or_default()
+                        .extend(levels.iter().cloned());
+                    let all = scanner.body_levels.get(&name).cloned().unwrap_or_default();
+                    scanner.restore_levels(&name, &all);
+                    if conditional {
+                        scanner.uncertain_names.insert(name);
+                    }
+                }
+            }
+            scanner.clear_caches();
+        }
+        if scanner.in_preamble
+            && !scanner.branch_dead()
             && let Some((tag, value)) = trimmed.split_once(':')
             && (TAG_DEFINED.contains(&tag.trim().to_ascii_lowercase().as_str())
                 || is_source_patch_tag(tag.trim()))
@@ -1720,8 +1777,8 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             // Registration is a stack level: a user level
             // below it resurfaces when it is popped.
             let tag = tag.trim().to_ascii_lowercase();
-            let names: Vec<String> = if is_source_patch_tag(&tag) {
-                vec![tag.to_ascii_uppercase()]
+            let names: Vec<String> = if let Some(name) = source_patch_macro(&tag) {
+                vec![name]
             } else {
                 vec![tag.clone(), tag.to_ascii_uppercase()]
             };
@@ -2541,9 +2598,8 @@ impl Scanner {
     }
 
     /// Restore the tracked bodies from the remaining stack
-    /// levels after a pop: the alternatives are the top
-    /// level and every conditional level below it down to
-    /// the first unconditional one.
+    /// levels after a pop: every level is a possible body
+    /// once conditional operations have touched the stack.
     fn restore_levels(&mut self, name: &str, levels: &[BodyLevel]) {
         // Every level is a possible body once conditional
         // operations have touched the stack.
@@ -4069,7 +4125,7 @@ impl Scanner {
                 }
                 if matches!(*name, "defined" | "undefined" | "with" | "without") {
                     return argument.is_none_or(|argument| {
-                        argument.chars().any(is_rpm_whitespace)
+                        !is_plain_macro_name(argument)
                             || self.text_is_empty_depth(argument, visited, state, depth + 1)
                     });
                 }
@@ -4233,7 +4289,7 @@ impl Scanner {
                 }
                 if matches!(*name, "defined" | "undefined" | "with" | "without") {
                     return argument.is_none_or(|argument| {
-                        argument.chars().any(is_rpm_whitespace)
+                        !is_plain_macro_name(argument)
                             || self.text_must_be_empty(argument, visited, state, depth + 1)
                     });
                 }
@@ -6710,6 +6766,21 @@ mod tests {
             "%define buildarch %{nil}\nBuildArch: noarch\n%undefine buildarch\n%description\n%{buildarch} %include file\n",
             "%description\n%{defined:foo bar} %include file\n",
             "%description\n%{with: foo} %include file\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+    }
+
+    #[test]
+    fn buildarch_restart_source_normalisation_and_builtin_argument_siblings() {
+        for form in [
+            "%define foo %{nil}\nBuildArch: noarch\n%undefine foo\n%description\n%{foo} %include file\n",
+            "BuildArch: noarch\n%description\n%{!?buildarch:%{define:e %{nil}}}\n%{e} %include file\n",
+            "Source: demo.tar.gz\n%define SOURCE0 x\n%undefine SOURCE0\n%define e x \\\n%{nil}\n%description\n# foo %{?SOURCE0:%{e}} %include file\n",
+            "Source01: demo.tar.gz\n%define SOURCE1 x\n%undefine SOURCE1\n%define e x \\\n%{nil}\n%description\n# foo %{?SOURCE1:%{e}} %include file\n",
+            "DistTag: .demo\n%define disttag x\n%undefine disttag\n%define e x \\\n%{nil}\n%description\n# foo %{?disttag:%{e}} %include file\n",
+            "%description\n%{defined:%{foo}} %include file\n",
         ] {
             let (changelog, package, include) = hazards(&spec(form));
             assert!(changelog || package || include, "hazard for {form:?}");

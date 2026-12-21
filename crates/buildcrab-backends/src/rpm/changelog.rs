@@ -44,6 +44,12 @@ pub fn stamp_changelog(spec: &str, changelog: &str) -> Result<String, BackendErr
     for line in &scan.lines {
         let trimmed = line.text.trim_start();
         if skipping {
+            // Side effects execute from inside the old
+            // section too; a hazard on a skipped line refuses
+            // like a hazard anywhere else.
+            if let Some(hazard) = &line.hazards.changelog {
+                return Err(refuse(hazard));
+            }
             // The old section ends only at a real section
             // header. Any other `%word` line inside it -- a
             // conditional, `%define`, `%include`, an unknown
@@ -271,6 +277,17 @@ mod tests {
     }
 
     #[test]
+    fn side_effects_inside_old_changelog_refuse() {
+        for spec in [
+            "Name: demo\nVersion: 1\n%define setter %{define:oldlog %changelog}\n%description\ndemo\n%changelog\n* Mon Jan 01 2024 o@e.c\n- entry %setter\n%files\n/usr/bin/demo\n%oldlog\n- old\n",
+            "Name: demo\nVersion: 1\n%define setter %{define:oldlog %changelog}\n%description\ndemo\n%changelog\n* Mon Jan 01 2024 o@e.c\n# %setter\n%files\n/usr/bin/demo\n%oldlog\n- old\n",
+            "Name: demo\nVersion: 1\n%description\ndemo\n%changelog\n* Mon Jan 01 2024 o@e.c\n- entry %load file\n%files\n/usr/bin/demo\n",
+        ] {
+            assert!(stamp_changelog(spec, CHANGELOG).is_err(), "{spec:?}");
+        }
+    }
+
+    #[test]
     fn escaped_percent_content_stamps_unescaped_refuses() {
         // Converter output: %% is content, not a section.
         let changelog = "* Mon Dec  1 2025 %%{lua:print(1)}@example.com\n\
@@ -465,7 +482,7 @@ mod tests {
                 "Name: demo\n%description\nDemo\n%changelog\n\
                  * Mon Jan 01 2024 o@e.c\n- old\n%include other.spec\n- old text\n",
                 CHANGELOG,
-                "%include inside %changelog",
+                "%include can introduce",
             ),
             (
                 "Name: demo\n%description\nDemo\n%changelog\n\
@@ -496,7 +513,7 @@ mod tests {
                 "Name: demo\n%description\nDemo\n%changelog\n\
                  * Mon Jan 01 2024 o@e.c\n- old\n%{?foo}%files\n/usr/bin/demo\n",
                 CHANGELOG,
-                "inside %changelog",
+                "cannot be replaced faithfully",
             ),
             (
                 "Name: demo\n%description\nDemo\n%changelog\n\
@@ -556,7 +573,7 @@ mod tests {
             ),
         ] {
             let error = stamp_changelog(spec, changelog).unwrap_err();
-            assert!(error.to_string().contains(needle), "{error}");
+            assert!(error.to_string().contains(needle), "{error} for {spec:?}");
         }
     }
 

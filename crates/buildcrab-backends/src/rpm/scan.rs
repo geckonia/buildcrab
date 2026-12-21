@@ -556,7 +556,9 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             in_continuation = definition_continues(text);
         }
         scanner.register_side_effects(&logical, depth_before > 0);
-        let hazards = scanner.analyse(trimmed, Position::Header { represented: true });
+        // Analyse the logical line so a mid-text %global's
+        // continuation lines are judged as executed.
+        let hazards = scanner.analyse(&logical, Position::Header { represented: true });
         include_present |= hazards.include;
         if section == Some("package") {
             package_headers.push(depth_before > 0);
@@ -687,9 +689,11 @@ fn definition_body_lines(body: &str) -> &str {
     &body[..end]
 }
 
-/// Whether `text` carries a plain definition at any
-/// expansion position, so a backslash continuation on the
-/// line is consumed as definition body.
+/// Whether `text` carries a plain definition at the top
+/// level of the line, so a backslash continuation on the
+/// line is consumed as definition body. A definition
+/// nested inside a construct argument does not reach the
+/// physical line end and consumes nothing.
 fn has_plain_definition(text: &str) -> bool {
     let mut index = 0;
     while index < text.len() {
@@ -698,30 +702,12 @@ fn has_plain_definition(text: &str) -> bool {
             continue;
         }
         let construct = parse_construct(text, index);
-        match construct.kind {
-            ConstructKind::Plain { name } => match name {
+        if let ConstructKind::Plain { name } = construct.kind {
+            match name {
                 "define" | "global" => return true,
                 "dnl" => return false,
                 _ => {}
-            },
-            ConstructKind::ShellOrExpr { .. } => {
-                if construct.end > index + 2
-                    && has_plain_definition(&text[index + 2..construct.end - 1])
-                {
-                    return true;
-                }
             }
-            ConstructKind::Brace {
-                name,
-                argument: Some(argument),
-                ..
-            } if !matches!(name, "nil" | "dnl" | "verbose")
-                && !case_variant_builtin(name)
-                && has_plain_definition(argument) =>
-            {
-                return true;
-            }
-            _ => {}
         }
         index = construct.end.max(index + 1);
     }
@@ -836,7 +822,10 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
                 text.len()
             };
             let inner = &text[start + 2..inner_end];
-            let (conditional, inner) = if let Some(rest) = inner.strip_prefix("!?") {
+            let (conditional, inner) = if let Some(rest) = inner
+                .strip_prefix("!?")
+                .or_else(|| inner.strip_prefix("?!"))
+            {
                 (true, rest)
             } else if let Some(rest) = inner.strip_prefix('?') {
                 (true, rest)
@@ -878,6 +867,7 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
             let rest = &text[start + 1..];
             let rest = rest
                 .strip_prefix("!?")
+                .or_else(|| rest.strip_prefix("?!"))
                 .or_else(|| rest.strip_prefix('?'))
                 .unwrap_or(rest);
             let end = rest
@@ -1497,7 +1487,11 @@ impl Scanner {
                 // header position.
                 hazards.merge(self.composition_hazards(&text[index..], Position::Argument));
             }
-            let empty_output = self.construct_is_empty(&construct.kind, &mut Vec::new());
+            let empty_output = self.construct_is_empty(
+                &construct.kind,
+                &text[index..construct.end],
+                &mut Vec::new(),
+            );
             if !empty_output {
                 empty_prefix = false;
             }
@@ -1620,12 +1614,19 @@ impl Scanner {
     }
 
     /// Whether a construct's expansion can be empty: an
-    /// empty builtin, a conditional form, or a tracked
-    /// macro whose bodies all expand to nothing.
-    fn construct_is_empty(&self, kind: &ConstructKind, visited: &mut Vec<String>) -> bool {
+    /// empty builtin, a conditional form, a brace
+    /// definition (which returns nothing), or a tracked
+    /// macro that can expand to nothing.
+    fn construct_is_empty(
+        &self,
+        kind: &ConstructKind,
+        raw: &str,
+        visited: &mut Vec<String>,
+    ) -> bool {
         match kind {
             ConstructKind::Plain { name } => {
-                matches!(*name, "nil" | "dnl" | "verbose" | "echo" | "warn")
+                raw.starts_with("%?")
+                    || matches!(*name, "nil" | "dnl" | "verbose" | "echo" | "warn")
                     || self.body_is_empty(name, visited)
             }
             ConstructKind::Brace {
@@ -1634,13 +1635,38 @@ impl Scanner {
                 argument,
             } => {
                 *conditional
-                    || matches!(*name, "nil" | "dnl" | "verbose" | "echo" | "warn")
-                    || (argument.is_none() && self.body_is_empty(name, visited))
+                    || matches!(
+                        *name,
+                        "nil"
+                            | "dnl"
+                            | "verbose"
+                            | "echo"
+                            | "warn"
+                            | "define"
+                            | "global"
+                            | "undefine"
+                    )
+                    || self.body_is_empty(name, visited)
+                    || argument.is_some_and(|argument| {
+                        // A parameter-argument body expands
+                        // to its argument, which can be empty.
+                        self.bodies.get(*name).is_some_and(|bodies| {
+                            bodies.iter().any(|body| {
+                                matches!(
+                                    body.trim_matches(|c: char| c.is_ascii_whitespace()),
+                                    "%1" | "%*" | "%{1}"
+                                )
+                            })
+                        }) && self.text_is_empty(argument, visited)
+                    })
             }
             _ => false,
         }
     }
 
+    /// Whether any tracked body of `name` can expand to
+    /// nothing. A conditional definition may or may not
+    /// take effect, so can-be-empty is any body, not all.
     fn body_is_empty(&self, name: &str, visited: &mut Vec<String>) -> bool {
         let Some(bodies) = self.bodies.get(name) else {
             return false;
@@ -1649,29 +1675,40 @@ impl Scanner {
             return false;
         }
         visited.push(name.to_owned());
-        let empty = bodies.iter().all(|body| {
-            let mut index = 0;
-            let mut empty = true;
-            while index < body.len() {
-                let byte = body.as_bytes()[index];
-                if byte == b'%' {
-                    let construct = parse_construct(body, index);
-                    if !self.construct_is_empty(&construct.kind, visited) {
-                        empty = false;
-                        break;
-                    }
-                    index = construct.end.max(index + 1);
-                } else if byte.is_ascii_whitespace() {
-                    index += 1;
-                } else {
-                    empty = false;
-                    break;
-                }
-            }
-            empty
-        });
+        let empty = bodies.iter().any(|body| self.text_is_empty(body, visited));
         visited.pop();
         empty
+    }
+
+    /// Whether text can expand to nothing: only empty
+    /// constructs, whitespace, continuation joins, and
+    /// `%dnl` line tails.
+    fn text_is_empty(&self, text: &str, visited: &mut Vec<String>) -> bool {
+        let mut index = 0;
+        while index < text.len() {
+            let byte = text.as_bytes()[index];
+            if byte == b'%' {
+                let construct = parse_construct(text, index);
+                if let ConstructKind::Plain { name: "dnl" } = construct.kind {
+                    index = text[construct.end..]
+                        .find('\n')
+                        .map(|offset| construct.end + offset)
+                        .unwrap_or(text.len());
+                    continue;
+                }
+                if !self.construct_is_empty(&construct.kind, &text[index..construct.end], visited) {
+                    return false;
+                }
+                index = construct.end.max(index + 1);
+            } else if byte.is_ascii_whitespace() {
+                index += 1;
+            } else if byte == b'\\' && text[index + 1..].starts_with('\n') {
+                index += 2;
+            } else {
+                return false;
+            }
+        }
+        true
     }
 
     /// A section or directive name composed across glued
@@ -2516,6 +2553,57 @@ mod tests {
             let (_, _, include) = hazards(&spec(form));
             assert!(include, "include hazard for {form:?}");
         }
+    }
+
+    #[test]
+    fn empty_and_continuation_siblings_refuse() {
+        for form in [
+            "%{define:x y} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%{global:x y} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%{undefine:x} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%{nil} %{define:x y} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e(x) %{nil}\n%{e:foo} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e(x) %1\n%{e:} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e(x) %1\n%{e:%{nil}} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e %{define:x y}\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e %?undefzz\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define foo bar\n%define e %?!foo\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e %dnl foo\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%?!undefzz %if 0\n%package sub\nSummary: sub\n%endif\n",
+            "%define e notempty\n%if 0\n%define e %{nil}\n%endif\n%{e} %if 0\n%package sub\nSummary: sub\n%endif\n",
+        ] {
+            let (_, package, _) = hazards(&spec(form));
+            assert!(package, "package hazard for {form:?}");
+        }
+        for form in [
+            "%{define:x y} %include file\n",
+            "%define e(x) %{nil}\n%{e:foo} %include file\n",
+            "%description\nfoo %global x y \\\n%load file\n",
+        ] {
+            let (_, _, include) = hazards(&spec(form));
+            assert!(include, "include hazard for {form:?}");
+        }
+        // Definition inside an argument does not consume the
+        // physical continuation: the next line is a section.
+        for form in [
+            "Summary: %{?undefzz:%define oldlog x} \\\n%changelog\n- old\n",
+            "Summary: %{echo:%define oldlog x} \\\n%changelog\n- old\n",
+            "# %(echo %define oldlog x) \\\n%changelog\n- old\n",
+        ] {
+            let text = spec(form);
+            let scan = scan_spec(&text);
+            assert!(
+                scan.lines
+                    .iter()
+                    .any(|line| line.section == Some("changelog")),
+                "continuation line is a real section for {form:?}"
+            );
+        }
+        // Mid-text %global continuation executes.
+        let (changelog, _, _) = hazards(&spec(
+            "%define setter %{define:oldlog %changelog}\n%description\nfoo %global x y \\\n%setter\n%oldlog\n- old\n",
+        ));
+        assert!(changelog, "mid-text global continuation setter");
     }
 
     #[test]

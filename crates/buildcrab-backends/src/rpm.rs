@@ -1560,8 +1560,9 @@ impl RecipeBackend for RpmBackend {
             mode: ExecutionMode::EngineRoot,
             // Comparator normalizations on this run that
             // are not engine behaviour, named in full: the
-            // scheduler release-counter incarnation (stock
-            // 1.1, engine 2.1) and everything it stamps, the
+            // scheduler release incarnation, counter and
+            // bcnt (fresh instance: stock 2.2, engine 4.1),
+            // and everything it stamps, the
             // worker timing/cache evidence compared by shape
             // or presence, and the build-time fields the
             // comparison drops. Everything else -- result,
@@ -1569,7 +1570,7 @@ impl RecipeBackend for RpmBackend {
             // digests, rpmlint findings, log markers --
             // compared exact.
             waived_differences: &[
-                "scheduler release-counter incarnation in binary names, log Wrote markers, and modelled meta fields",
+                "scheduler release incarnation (counter and bcnt) in binary names, log Wrote markers, and modelled meta fields",
                 "SRPM spec payload digest and size stamped with the scheduler incarnation",
                 "_statistics values and download subtree, shape compared and domain-checked per arm",
                 "_buildenv content beyond presence and per-arm identity checks",

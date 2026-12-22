@@ -26,9 +26,12 @@ shape-compared), `_buildenv` compares by presence in the binary
 list (its content names the build host and time), and the log
 compares by canonical stage markers rather than verbatim text
 (the Wrote set is packaging order, not a stage sequence). The
-scheduler release incarnation increments between the sequential
-arms on one instance (stock release 1.1, engine 2.1 for spec
-release 1): binary names, log Wrote markers, and the modelled
+scheduler release incarnation differs between the sequential
+arms on one instance (on a fresh instance stock settles at
+2.1 and its baseline rebuild lands at 2.2, while the engine
+arm's re-upload of the same srcmd5 dispatches no settle
+build and its baseline lands at 4.1, for spec release 1):
+binary names, log Wrote markers, and the modelled
 meta fields carrying the incarnation (RELEASE, SOURCERPM, and
 own-package dependency EVRs) compare by normalized identity
 with the incarnation dropped, and the SRPM spec payload digest
@@ -277,12 +280,14 @@ def release_incarnation(release):
     """(counter, bcnt) for an OBS release.
 
     The scheduler stamps release as <counter>.<bcnt>: the
-    counter starts at the spec release and increments on
-    rebuild (versrel carries it), bcnt is the build count
-    at that counter. Sequential arms on one instance carry
-    differing counters for the same spec. A release with no
-    numeric counter prefix is unmodelled scheduler shape
-    with counter None and compares exact.
+    counter increments on source upload (versrel carries
+    it), bcnt is the build count at that counter. Both are
+    scheduler state, not engine output: sequential arms on
+    one instance carry differing counter and bcnt for the
+    same spec, depending on which uploads dispatched a
+    settle build. A release with no numeric counter prefix
+    is unmodelled scheduler shape with counter None and
+    compares exact.
     """
     head, dot, rest = release.partition(".")
     if dot and canonical_int(head, 1, 10**6) is not None \
@@ -296,9 +301,11 @@ def normalized_rpm_name(name):
     parsed = parse_rpm_filename(name)
     if parsed is None:
         return name
-    _counter, bcnt = release_incarnation(parsed["release"])
+    counter, _bcnt = release_incarnation(parsed["release"])
+    if counter is None:
+        return name
     return (
-        f"{parsed['name']}-{parsed['version']}-{bcnt}"
+        f"{parsed['name']}-{parsed['version']}-incarnation"
         f".{parsed['arch']}.rpm"
     )
 
@@ -982,7 +989,7 @@ def buildenv_problems(snap, expected):
         problems.append("_buildenv bdep names are duplicated or out of order")
     # The scheduler-assigned release pins the arm: every rpm
     # the arm produced carries exactly the _buildenv release,
-    # its incarnation is the bcnt, and versrel is the spec
+    # its incarnation is counter.bcnt, and versrel is the spec
     # version-release. An engine rendering a release of its
     # own choosing diffs here even though the incarnation
     # drops out of the cross-arm comparison.
@@ -2293,15 +2300,15 @@ def normalized_meta(text, filename, package):
     parsed = parse_rpm_filename(filename)
     if parsed is None:
         return text
-    counter, bcnt = release_incarnation(parsed["release"])
+    counter, _bcnt = release_incarnation(parsed["release"])
     if counter is None:
         return text
     own_evr = f"{parsed['version']}-{parsed['release']}"
-    norm_evr = f"{parsed['version']}-{bcnt}"
+    norm_evr = f"{parsed['version']}-incarnation"
     out = []
     for line in text.splitlines():
         if line == f"RELEASE {parsed['release']}":
-            line = f"RELEASE {bcnt}"
+            line = "RELEASE incarnation"
         elif line.startswith("SOURCERPM "):
             line = "SOURCERPM " + normalized_rpm_name(
                 line[len("SOURCERPM "):]
@@ -2338,15 +2345,15 @@ def normalized_payload_rows(rows, filename, package):
     The stamped spec in the source rpm carries the arm
     release, so its digest differs by incarnation alone
     (proven: the spec diff is the Release line), and its
-    size differs by the counter digit count. The digest
-    drops and the size compares with the counter digits
-    removed; path, mode, and ownership still compare, and
+    size differs by the incarnation digit count. The digest
+    drops and the size compares with the counter and bcnt
+    digits removed; path, mode, and ownership still compare, and
     every other payload digest compares exact.
     """
     parsed = parse_rpm_filename(filename)
     if parsed is None or not parsed["src"]:
         return rows
-    counter, _bcnt = release_incarnation(parsed["release"])
+    counter, bcnt = release_incarnation(parsed["release"])
     if counter is None:
         return rows
     out = []
@@ -2354,7 +2361,9 @@ def normalized_payload_rows(rows, filename, package):
         fields = row.split(" ")
         if fields[0] == f"{package}.spec" and \
                 int(fields[3], 8) & 0o170000 == 0o100000:
-            fields[1] = str(int(fields[1]) - len(str(counter)))
+            fields[1] = str(
+                int(fields[1]) - len(str(counter)) - len(bcnt)
+            )
             fields[2] = "incarnation-stamped-spec"
             row = " ".join(fields)
         out.append(row)
@@ -2734,14 +2743,15 @@ def compare(
                     f"request (stale evidence)"
                 )
     # Binary identity drops the scheduler incarnation: the
-    # sequential arms rebuild at differing bcnt for the same
-    # spec release. One arm carrying two incarnations, or
+    # sequential arms rebuild at differing counter and bcnt
+    # for the same spec release. One arm carrying two
+    # incarnations, or
     # two names normalizing to one identity, is broken
     # evidence, not a pair to compare.
     normalized = {}
     for label, snap in (("stock", stock), ("engine", engine)):
         incarnations = {
-            release_incarnation(parsed["release"])[0]
+            release_incarnation(parsed["release"])
             for parsed in (
                 parse_rpm_filename(name)
                 for name in snap["binaries"]

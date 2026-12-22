@@ -4,7 +4,7 @@
 Each case mutates one dimension of an otherwise identical pair:
 the comparator must stay clean on the allowed normalizations
 (payload mtime, statistics values and download shape,
-scheduler release-counter incarnation, rpmlint timing)
+scheduler release incarnation, rpmlint timing)
 and report every real difference (result, exit, binary
 list, metadata, payload, statistics shape, log markers,
 failure/unresolvable shape, malformed snapshots). Run by
@@ -451,18 +451,19 @@ run_case(
     True,
 )
 
-def incarnation_overrides(inc, spec_digest="a" * 64, statistics=None):
-    """One arm at scheduler incarnation `inc` (release inc.1)."""
-    src = f"buildcrab-hello-1.0-{inc}.1.src.rpm"
+def incarnation_overrides(inc, bcnt=1, spec_digest="a" * 64,
+                          statistics=None):
+    """One arm at scheduler incarnation inc.bcnt."""
+    src = f"buildcrab-hello-1.0-{inc}.{bcnt}.src.rpm"
     meta = (
-        META.replace("RELEASE 1\n", f"RELEASE {inc}.1\n")
+        META.replace("RELEASE 1\n", f"RELEASE {inc}.{bcnt}\n")
         .replace(
             "SOURCERPM buildcrab-hello-1.0-1.src.rpm",
             f"SOURCERPM {src}",
         )
         .replace(
             "PROVIDES buildcrab-hello 8 1.0-1\n",
-            f"PROVIDES buildcrab-hello 8 1.0-{inc}.1\n",
+            f"PROVIDES buildcrab-hello 8 1.0-{inc}.{bcnt}\n",
         )
         .replace("GROUP Development/Tools", "GROUP Development/Debug")
     )
@@ -470,16 +471,16 @@ def incarnation_overrides(inc, spec_digest="a" * 64, statistics=None):
         "binaries": [
             "_buildenv",
             "_statistics",
-            f"buildcrab-hello-1.0-{inc}.1.noarch.rpm",
+            f"buildcrab-hello-1.0-{inc}.{bcnt}.noarch.rpm",
             src,
             "rpmlint.log",
         ],
-        "log": LOG.replace("1.0-1.", f"1.0-{inc}.1."),
+        "log": LOG.replace("1.0-1.", f"1.0-{inc}.{bcnt}."),
         "meta": meta,
         "buildenv": BUILDENV.replace(
             "<release>1</release>",
-            f"<versrel>1.0-{inc}</versrel><bcnt>1</bcnt>"
-            f"<release>{inc}.1</release>",
+            f"<versrel>1.0-{inc}</versrel><bcnt>{bcnt}</bcnt>"
+            f"<release>{inc}.{bcnt}</release>",
         ),
         "meta_by_name": {
             src: meta.replace(f"SOURCERPM {src}", "SOURCERPM (none)")
@@ -500,7 +501,10 @@ def incarnation_overrides(inc, spec_digest="a" * 64, statistics=None):
                 "/usr/share/doc/buildcrab-hello/README",
                 "buildcrab-hello.spec",
             )
-            .replace(" 24 ", f" {24 + len(str(inc)) - 1} ")
+            .replace(
+                " 24 ",
+                f" {24 + len(str(inc)) + len(str(bcnt)) - 2} ",
+            )
             .replace("a" * 64, spec_digest)
         },
     }
@@ -542,23 +546,18 @@ run_case(
     "rpm meta differs",
     stock_overrides=incarnation_overrides(1),
 )
-# The build count after the incarnation counter is engine
-# output, not scheduler state: stock 1.2 vs engine 2.1 diffs.
+# The build count is scheduler state too: on a fresh
+# instance the stock arm's provision dispatch settles at
+# 2.1 and its baseline rebuild lands at 2.2, while the
+# engine arm's re-upload of the same srcmd5 dispatches no
+# settle build and its baseline lands at 4.1. Neither bcnt
+# is engine behaviour; each arm's release stays pinned to
+# its _buildenv below.
 run_case(
-    "incarnation-bcnt-diff",
-    incarnation_overrides(2),
-    False,
-    "binary list differs",
-    stock_overrides={
-        **incarnation_overrides(1),
-        "binaries": [
-            "_buildenv",
-            "_statistics",
-            "buildcrab-hello-1.0-1.2.noarch.rpm",
-            "buildcrab-hello-1.0-1.2.src.rpm",
-            "rpmlint.log",
-        ],
-    },
+    "incarnation-bcnt-clean",
+    incarnation_overrides(4, bcnt=1),
+    True,
+    stock_overrides=incarnation_overrides(2, bcnt=2),
 )
 # The incarnation is scheduler-assigned: binaries whose
 # release disagrees with the _buildenv release diff.

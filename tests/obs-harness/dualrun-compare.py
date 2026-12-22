@@ -1019,12 +1019,65 @@ def buildenv_problems(snap, expected):
     return problems
 
 
+# The rpmlint check-time report shape: the exact header and
+# column line, zero or more per-check rows, one TOTAL row,
+# a blank line, then the summary. Only lines in this shape
+# are run timing; anything else inside the block is a
+# finding or garbage and must diff, never drop.
+RPMLINT_TIME_HEADER = "Check time report (>1% & >0.1s):"
+RPMLINT_TIME_COLUMNS = (
+    "    Check                            Duration (in s)"
+    "   Fraction (in %)  Checked files"
+)
+RPMLINT_TIME_ROW_RE = re.compile(
+    r"    ([A-Za-z][A-Za-z0-9]*Check|TOTAL) +"
+    r"([0-9]+\.[0-9]) +([0-9]+\.[0-9])(?: +([0-9]+))? *"
+)
+
+
+def rpmlint_time_report_problems(lines):
+    """Shape errors in the check-time report block, if any."""
+    headers = [
+        index for index, line in enumerate(lines)
+        if line.startswith("Check time report")
+    ]
+    if not headers:
+        return []
+    problem = ["rpmlint.log time report is not modelled"]
+    if len(headers) != 1:
+        return problem
+    start = headers[0]
+    # The block ends the log: TOTAL, blank, summary last.
+    if (
+        lines[start] != RPMLINT_TIME_HEADER
+        or len(lines) - start < 5
+        or lines[start + 1] != RPMLINT_TIME_COLUMNS
+        or lines[-2] != ""
+    ):
+        return problem
+    rows = lines[start + 2:-2]
+    matches = [RPMLINT_TIME_ROW_RE.fullmatch(row) for row in rows]
+    if not rows or not all(matches):
+        return problem
+    *check_rows, total_row = matches
+    if total_row.group(1) != "TOTAL" \
+            or float(total_row.group(3)) != 100.0:
+        return problem
+    for match in check_rows:
+        if match.group(1) == "TOTAL" \
+                or float(match.group(2)) < 0.1 \
+                or not 1.0 <= float(match.group(3)) <= 100.0:
+            return problem
+    return []
+
+
 def rpmlint_problems(text):
     """Shape errors in one rpmlint.log evidence text.
 
     The log content compares verbatim by digest; the frame
-    (session banner, version, checks line, summary) must
-    still be rpmlint output, not garbage both arms share.
+    (session banner, version, checks line, check-time
+    report, summary) must still be rpmlint output, not
+    garbage both arms share.
     """
     lines = text.splitlines()
     problems = []
@@ -1053,6 +1106,7 @@ def rpmlint_problems(text):
         summary,
     ):
         problems.append("rpmlint.log lacks the summary line")
+    problems.extend(rpmlint_time_report_problems(lines))
     return problems
 
 
@@ -2064,9 +2118,10 @@ def payload_problems_and_rows(text, filename, package):
     A row is exactly the eleven --dump fields, each in its
     value domain and consistent with the others: a binary
     rpm's paths are absolute, a source rpm's are relative
-    source names including the package spec, mode/digest/
-    size/rdev/symlink-target agree with the file type, and
-    rows are path-sorted without duplicates. Anything else
+    source names including the package spec as a regular
+    file, and mode/digest/size/rdev/symlink-target agree
+    with the file type, and rows are path-sorted without
+    duplicates. Anything else
     is a shape error for its arm, never retained verbatim:
     identical broken dumps in both arms are broken evidence,
     not parity. An empty payload is broken evidence too:
@@ -2082,6 +2137,7 @@ def payload_problems_and_rows(text, filename, package):
     seen = set()
     previous_path = None
     regular_rows = 0
+    spec_file_type = None
     for line in text.splitlines():
         if not line.strip():
             problems.append("payload carries a blank line")
@@ -2192,6 +2248,8 @@ def payload_problems_and_rows(text, filename, package):
             problems.append(f"payload rows are out of order at {path!r}")
         seen.add(path)
         previous_path = path
+        if parsed_file["src"] and path == f"{package}.spec":
+            spec_file_type = file_type
         if file_type == 0o100000:
             regular_rows += 1
         # Drop the mtime column: build-time file mtimes are not
@@ -2205,6 +2263,15 @@ def payload_problems_and_rows(text, filename, package):
     if parsed_file["src"] and rows and f"{package}.spec" not in seen:
         problems.append(
             f"payload lacks the source spec {package + '.spec'!r}"
+        )
+    elif parsed_file["src"] and rows \
+            and spec_file_type != 0o100000:
+        # A symlinked (or directory/device) spec is not a
+        # modelled SRPM shape, and the spec digest drop must
+        # not hide its row.
+        problems.append(
+            f"payload source spec {package + '.spec'!r} "
+            "is not a regular file"
         )
     return problems, rows
 
@@ -2270,9 +2337,11 @@ def normalized_payload_rows(rows, filename, package):
 
     The stamped spec in the source rpm carries the arm
     release, so its digest differs by incarnation alone
-    (proven: the spec diff is the Release line). Its path,
-    size, mode, and ownership still compare; every other
-    payload digest compares exact.
+    (proven: the spec diff is the Release line), and its
+    size differs by the counter digit count. The digest
+    drops and the size compares with the counter digits
+    removed; path, mode, and ownership still compare, and
+    every other payload digest compares exact.
     """
     parsed = parse_rpm_filename(filename)
     if parsed is None or not parsed["src"]:
@@ -2283,7 +2352,9 @@ def normalized_payload_rows(rows, filename, package):
     out = []
     for row in rows:
         fields = row.split(" ")
-        if fields[0] == f"{package}.spec":
+        if fields[0] == f"{package}.spec" and \
+                int(fields[3], 8) & 0o170000 == 0o100000:
+            fields[1] = str(int(fields[1]) - len(str(counter)))
             fields[2] = "incarnation-stamped-spec"
             row = " ".join(fields)
         out.append(row)
@@ -2294,20 +2365,28 @@ def normalized_rpmlint(text):
     """rpmlint.log with run timing dropped.
 
     The check-time report and the summary duration are how
-    long rpmlint took in each arm, not findings. Every
-    finding, count, and frame line compares verbatim.
+    long rpmlint took in each arm, not findings. Only the
+    modelled report lines drop; every finding, count, and
+    frame line -- including anything unmodelled inside the
+    report block -- compares verbatim.
     """
     out = []
     in_time_report = False
+    after_total = False
     for line in text.splitlines():
-        if line.startswith("Check time report"):
+        if line == RPMLINT_TIME_HEADER:
             in_time_report = True
+            after_total = False
             continue
-        if in_time_report:
-            if line.strip():
-                continue
+        row = RPMLINT_TIME_ROW_RE.fullmatch(line)
+        if in_time_report and (line == RPMLINT_TIME_COLUMNS or row):
+            after_total = bool(row) and row.group(1) == "TOTAL"
+            continue
+        if in_time_report and after_total and not line.strip():
             in_time_report = False
+            after_total = False
             continue
+        after_total = False
         line = re.sub(
             r"; has taken [0-9]+\.[0-9] s ?$",
             "; has taken <time> s",

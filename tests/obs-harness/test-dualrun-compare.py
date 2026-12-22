@@ -3,11 +3,13 @@
 
 Each case mutates one dimension of an otherwise identical pair:
 the comparator must stay clean on the allowed normalizations
-(exit 0 vs 2, payload mtime, statistics values) and report every
-real difference (result, exit, binary list, metadata, payload,
-statistics shape, log markers, failure/unresolvable shape,
-malformed snapshots). Run by the obs-harness CI job before the
-stack stand-up; no OBS needed.
+(payload mtime, statistics values and download shape,
+scheduler release-counter incarnation, rpmlint timing)
+and report every real difference (result, exit, binary
+list, metadata, payload, statistics shape, log markers,
+failure/unresolvable shape, malformed snapshots). Run by
+the obs-harness CI job before the stack stand-up; no OBS
+needed.
 """
 
 import importlib.util
@@ -497,7 +499,9 @@ def incarnation_overrides(inc, spec_digest="a" * 64, statistics=None):
             src: PAYLOAD.replace(
                 "/usr/share/doc/buildcrab-hello/README",
                 "buildcrab-hello.spec",
-            ).replace("a" * 64, spec_digest)
+            )
+            .replace(" 24 ", f" {24 + len(str(inc)) - 1} ")
+            .replace("a" * 64, spec_digest)
         },
     }
     if statistics is not None:
@@ -514,7 +518,7 @@ def incarnation_overrides(inc, spec_digest="a" * 64, statistics=None):
 run_case(
     "incarnation-clean",
     incarnation_overrides(
-        2,
+        10,
         spec_digest="b" * 64,
         statistics=STATISTICS_REAL.replace(
             "    <size unit=\"k\">182834</size>\n"
@@ -538,9 +542,10 @@ run_case(
     "rpm meta differs",
     stock_overrides=incarnation_overrides(1),
 )
-# The spec release after the incarnation must match exactly.
+# The build count after the incarnation counter is engine
+# output, not scheduler state: stock 1.2 vs engine 2.1 diffs.
 run_case(
-    "incarnation-spec-release-diff",
+    "incarnation-bcnt-diff",
     incarnation_overrides(2),
     False,
     "binary list differs",
@@ -628,6 +633,117 @@ run_case(
     False,
     "artifact content differs",
 )
+# Only modelled check-time rows drop: a per-check row is
+# timing, but a finding inside the report block diffs, and
+# an unmodelled report shape is a per-arm shape error even
+# when both arms share it.
+RPMLINT_TIME_REPORT = (
+    "Check time report (>1% & >0.1s):\n"
+    "    Check                            Duration (in s)"
+    "   Fraction (in %)  Checked files\n"
+    "    FilesCheck                       0.2"
+    "              50.0               3\n"
+    "    TOTAL                                        0.4"
+    "             100.0               3\n"
+    "\n"
+)
+run_case(
+    "rpmlint-check-row-timing",
+    {
+        "rpmlint": RPMLINT.replace(
+            " 2 packages and 0 specfiles checked;",
+            RPMLINT_TIME_REPORT
+            + " 2 packages and 0 specfiles checked;",
+        )
+    },
+    True,
+)
+for name, report in (
+    (
+        "rpmlint-hidden-finding-time-report",
+        RPMLINT_TIME_REPORT.replace(
+            "    TOTAL",
+            "buildcrab-hello.noarch: E: hidden-finding\n    TOTAL",
+        ),
+    ),
+    (
+        "rpmlint-garbage-time-header",
+        RPMLINT_TIME_REPORT.replace(
+            "Check time report (>1% & >0.1s):",
+            "Check time report garbage:",
+        ),
+    ),
+    (
+        "rpmlint-time-report-no-blank",
+        RPMLINT_TIME_REPORT.removesuffix("\n"),
+    ),
+    (
+        "rpmlint-time-report-no-total",
+        RPMLINT_TIME_REPORT.replace(
+            "    TOTAL                                        0.4"
+            "             100.0               3\n",
+            "",
+        ),
+    ),
+):
+    rpmlint = RPMLINT.replace(
+        " 2 packages and 0 specfiles checked;",
+        report + " 2 packages and 0 specfiles checked;",
+    )
+    run_case(
+        name,
+        {"rpmlint": rpmlint},
+        False,
+        "time report",
+    )
+    run_case(
+        name + "-identical",
+        {"rpmlint": rpmlint},
+        False,
+        "time report is not modelled",
+        stock_overrides={"rpmlint": rpmlint},
+    )
+# The SRPM spec row must be a regular file: a symlinked,
+# directory, fifo, or device spec is shaped garbage in
+# both arms, never parity the spec digest drop can hide.
+for name, spec_row in (
+    (
+        "payload-spec-symlink",
+        "buildcrab-hello.spec 11 1766000000 " + "0" * 64
+        + " 0120777 root root 0 0 0 evil-target\n",
+    ),
+    (
+        "payload-spec-directory",
+        "buildcrab-hello.spec 0 1766000000 " + "0" * 64
+        + " 040755 root root 0 0 0 X\n",
+    ),
+    (
+        "payload-spec-fifo",
+        "buildcrab-hello.spec 0 1766000000 " + "0" * 64
+        + " 010644 root root 0 0 0 X\n",
+    ),
+    (
+        "payload-spec-device",
+        "buildcrab-hello.spec 0 1766000000 " + "0" * 64
+        + " 020666 root root 0 0 259 X\n",
+    ),
+):
+    payload = spec_row + (
+        "buildcrab-hello.tar.gz 24 1766000000 " + "a" * 64
+        + " 0100644 root root 0 0 0 X\n"
+    )
+    overrides = {
+        "payload_by_name": {
+            "buildcrab-hello-1.0-1.src.rpm": payload
+        }
+    }
+    run_case(
+        name,
+        overrides,
+        False,
+        "is not a regular file",
+        stock_overrides=overrides,
+    )
 # Every real dimension diffs.
 run_case(
     "result-failed",

@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -31,6 +31,36 @@ use crate::metrics::Metrics;
 
 /// Manifest format version emitted by [`Manifest::to_json`].
 pub const MANIFEST_VERSION: u32 = 1;
+
+/// Copy `reader` to `writer`, returning the byte count and the
+/// lowercase hex SHA-256 of the bytes actually copied. The one
+/// hashing copy: collection digests a file through it (writer
+/// `io::sink`) and artifact staging verifies the copied bytes
+/// against the manifest digest through it, so the digest always
+/// covers exactly the bytes that moved.
+pub fn copy_hashing_sha256(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+) -> std::io::Result<(u64, String)> {
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..read])?;
+        hasher.update(&buffer[..read]);
+        size = size.saturating_add(read as u64);
+    }
+    let sha256 = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok((size, sha256))
+}
 
 #[derive(Debug, Clone)]
 enum PatternComponent {
@@ -890,22 +920,8 @@ fn hash_file(
             path: relative.to_owned(),
         });
     }
-    let mut hasher = Sha256::new();
-    let mut size = 0u64;
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(|err| io(relative, err))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        size = size.saturating_add(read as u64);
-    }
-    let sha256 = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let (size, sha256) =
+        copy_hashing_sha256(&mut file, &mut std::io::sink()).map_err(|err| io(relative, err))?;
     Ok(Artifact {
         path,
         kind: kind.to_owned(),

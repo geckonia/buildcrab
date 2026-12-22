@@ -1345,30 +1345,32 @@ impl RpmConfig {
     }
 
     /// Macro set staged for the build: caller macros plus the
-    /// jobs `_smp_mflags` define. Both staged outputs (the
+    /// jobs defines (`_smp_mflags` and `_smp_build_ncpus`,
+    /// the two spellings rpm consumers read: make flags and
+    /// find-debuginfo parallelism). Both staged outputs (the
     /// `.rpmmacros` file and the `--undefine` argv) derive
-    /// from this one final set, so a final `%undefine
-    /// _smp_mflags` beside jobs refuses instead of silently
-    /// losing the jobs setting when rpm applies the argv
-    /// undefine after the macro file. A caller `_smp_mflags`
-    /// definition (continued included) beside jobs refuses
-    /// the same way.
+    /// from this one final set, so a final `%undefine` of
+    /// either beside jobs refuses instead of silently losing
+    /// the jobs setting when rpm applies the argv undefine
+    /// after the macro file. A caller definition (continued
+    /// included) beside jobs refuses the same way.
     pub fn staged_macros(&self) -> Result<MacroSet, BackendError> {
         let mut macros = self.macros.clone();
         if let Some(jobs) = self.jobs {
-            if macros.is_defined("_smp_mflags") {
-                return Err(BackendError::Unsupported(
-                    "jobs and a caller _smp_mflags macro are both set; refusing to override either"
-                        .into(),
-                ));
-            }
-            if macros.is_undefined("_smp_mflags") {
-                return Err(BackendError::Unsupported(
-                    "jobs and a final %undefine _smp_mflags are both set; refusing to override either"
-                        .into(),
-                ));
+            for name in ["_smp_mflags", "_smp_build_ncpus"] {
+                if macros.is_defined(name) {
+                    return Err(BackendError::Unsupported(format!(
+                        "jobs and a caller {name} macro are both set; refusing to override either"
+                    )));
+                }
+                if macros.is_undefined(name) {
+                    return Err(BackendError::Unsupported(format!(
+                        "jobs and a final %undefine {name} are both set; refusing to override either"
+                    )));
+                }
             }
             macros.define("_smp_mflags", format!("-j{jobs}"))?;
+            macros.define("_smp_build_ncpus", jobs.to_string())?;
         }
         Ok(macros)
     }
@@ -1583,6 +1585,8 @@ mod tests {
             "%_smp_mflags -j2 \\\n-j3\n",
             "%_smp_mflags -j2\n%undefine _smp_mflags\n",
             "%undefine _smp_mflags\n",
+            "%_smp_build_ncpus 2\n",
+            "%undefine _smp_build_ncpus\n",
         ] {
             let mut config = RpmConfig::default();
             *config.macros_mut() = MacroSet::parse_rpmmacros(text).unwrap();
@@ -1596,8 +1600,10 @@ mod tests {
         config.set_jobs(NonZeroU32::new(4));
         let staged = config.staged_macros().unwrap();
         assert_eq!(staged.get("_smp_mflags"), Some("-j4"));
+        assert_eq!(staged.get("_smp_build_ncpus"), Some("4"));
         assert!(staged.undefines().is_empty());
         assert!(staged.render_rpmmacros().contains("%_smp_mflags -j4"));
+        assert!(staged.render_rpmmacros().contains("%_smp_build_ncpus 4"));
     }
 
     #[test]

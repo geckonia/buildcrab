@@ -3469,6 +3469,10 @@ mod tests {
             ("release", base.clone().with_release("1").unwrap()),
             ("changelog", base.clone().with_changelog("entry").unwrap()),
             (
+                "source_date_epoch",
+                base.clone().with_source_date_epoch(1_765_972_800).unwrap(),
+            ),
+            (
                 "baselibs_internal",
                 base.clone().with_baselibs_internal(true),
             ),

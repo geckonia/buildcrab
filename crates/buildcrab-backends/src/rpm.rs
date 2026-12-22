@@ -660,7 +660,23 @@ impl RpmBackend {
         // (SUSE_ZNOW/SUSE_ASNEEDED). Declare the login shell
         // so the executor reproduces that environment.
         let invocation = rpmbuild_command(&config, &staged_request)?;
-        let build_step = Step::build("rpmbuild", invocation.command.clone()).with_login_shell(true);
+        let mut build_step =
+            Step::build("rpmbuild", invocation.command.clone()).with_login_shell(true);
+        // Stock obs-build derives SOURCE_DATE_EPOCH from the
+        // latest .changes entry and clamps file mtimes to
+        // epoch+1; the caller carries that epoch in the
+        // request. Without it rpmbuild stamps build time
+        // into payload digests and build-id, and the same
+        // source builds differently in each arm.
+        if let Some(epoch) = request.source_date_epoch() {
+            let mtime = epoch.checked_add(1).ok_or_else(|| {
+                BackendError::Unsupported("source_date_epoch has no mtime successor".into())
+            })?;
+            build_step = build_step.with_env(std::collections::BTreeMap::from([
+                ("SOURCE_DATE_EPOCH".into(), epoch.to_string().into()),
+                ("SOURCE_DATE_EPOCH_MTIME".into(), mtime.to_string().into()),
+            ]));
+        }
 
         // Artifacts: exact expected paths only. A summary whose
         // expected names cannot be derived fails closed; no
@@ -1542,17 +1558,25 @@ impl RecipeBackend for RpmBackend {
             release: None,
             arches: &["x86_64"],
             mode: ExecutionMode::EngineRoot,
-            // Comparator differences on this run that are
-            // not engine behaviour: the scheduler release
-            // counter incarnation in binary names and log
-            // markers (stock 1.1, engine 2.1), the
-            // _statistics download shape, and the GROUP
-            // shape error present on both arms. Payload,
-            // metadata, and rpmlint compared equal.
+            // Comparator normalizations on this run that
+            // are not engine behaviour, named in full: the
+            // scheduler release-counter incarnation (stock
+            // 1.1, engine 2.1) and everything it stamps, the
+            // worker timing/cache evidence compared by shape
+            // or presence, and the build-time fields the
+            // comparison drops. Everything else -- result,
+            // job, exit, binary list, metadata, payload
+            // digests, rpmlint findings, log markers --
+            // compared exact.
             waived_differences: &[
-                "scheduler release-counter incarnation in binary names and log markers",
-                "_statistics download shape",
-                "GROUP shape error identical on both arms",
+                "scheduler release-counter incarnation in binary names, log Wrote markers, and modelled meta fields",
+                "SRPM spec payload digest and size stamped with the scheduler incarnation",
+                "_statistics values and download subtree, shape compared and domain-checked per arm",
+                "_buildenv content beyond presence and per-arm identity checks",
+                "build log text beyond canonical stage markers, and Wrote packaging order",
+                "payload mtimes",
+                "rpm buildhost and buildtime",
+                "rpmlint run timing",
             ],
         };
         static CLAIMED: &[Claimed] = &[Claimed {
@@ -1575,6 +1599,7 @@ impl RecipeBackend for RpmBackend {
             "release",
             "metadata",
             "changelog",
+            "source_date_epoch",
             "baselibs_internal",
             buildcrab_core::sccache::FIELD_STORE,
             buildcrab_core::sccache::FIELD_CREATE_ARCHIVE,
@@ -1716,6 +1741,26 @@ mod tests {
             .unwrap();
         assert_eq!(plan.build_steps()[0].command.program(), "rpmbuild");
         assert!(plan.build_steps()[0].login_shell);
+        // No epoch declared: no SOURCE_DATE_EPOCH invented.
+        assert!(!plan.build_steps()[0].env.contains_key("SOURCE_DATE_EPOCH"));
+        // Declared epoch: stock spelling, mtime clamped to
+        // epoch+1.
+        let epoch_request = request
+            .clone()
+            .with_source_date_epoch(1_765_972_800)
+            .unwrap();
+        let epoch_plan = RpmBackend::new()
+            .plan(&PlanContext::new(&epoch_request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let env = &epoch_plan.build_steps()[0].env;
+        assert_eq!(
+            env.get("SOURCE_DATE_EPOCH").map(|v| v.resolve("/")),
+            Some("1765972800".to_owned())
+        );
+        assert_eq!(
+            env.get("SOURCE_DATE_EPOCH_MTIME").map(|v| v.resolve("/")),
+            Some("1765972801".to_owned())
+        );
         assert_eq!(
             plan.build_steps()[0].effective_command().program(),
             "/bin/bash"

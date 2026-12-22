@@ -43,7 +43,19 @@ struct Heading {
 /// With `email_only`, a `Name <mail>` heading keeps only the
 /// address (the SLE stock behaviour); otherwise the heading's
 /// author text is kept verbatim.
+#[cfg(test)]
 pub(crate) fn convert_suse_changes(text: &str, email_only: bool) -> Result<String, String> {
+    convert_suse_changes_with_epoch(text, email_only).map(|(converted, _epoch)| converted)
+}
+
+/// Convert, and report the latest entry epoch: stock
+/// obs-build derives SOURCE_DATE_EPOCH from it, so the
+/// caller stamps it on the build beside the changelog
+/// text. An empty `.changes` has no epoch.
+pub(crate) fn convert_suse_changes_with_epoch(
+    text: &str,
+    email_only: bool,
+) -> Result<(String, Option<u64>), String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text
         .chars()
@@ -110,8 +122,14 @@ pub(crate) fn convert_suse_changes(text: &str, email_only: bool) -> Result<Strin
     // as the no-stamp build. A trailing separator after an
     // entry is likewise stock-accepted and dropped.
     if entries.is_empty() {
-        return Ok(String::new());
+        return Ok((String::new(), None));
     }
+    // Entries are descending; the first is the latest. A
+    // pre-epoch heading has no SOURCE_DATE_EPOCH spelling.
+    let latest_epoch = u64::try_from(entries[0].0.epoch).map_err(|_| {
+        ".changes latest entry predates the epoch; refusing instead of stamping a wrapped SOURCE_DATE_EPOCH"
+            .to_owned()
+    })?;
     let _ = expect_heading;
     let mut out = String::new();
     let mut previous: Option<i64> = None;
@@ -160,7 +178,7 @@ pub(crate) fn convert_suse_changes(text: &str, email_only: bool) -> Result<Strin
             out.push('\n');
         }
     }
-    Ok(out)
+    Ok((out, Some(latest_epoch)))
 }
 
 /// A separator rule between entries, in the stock shape: a
@@ -492,6 +510,14 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
             "* Mon Dec  1 2025 a@example.com\n\
              - fix thing\n  with a continuation\n- second %%done\n\
              * Fri Nov  1 2024 B Example <b@example.com>\n- old\n"
+        );
+        // The latest entry epoch rides along: stock derives
+        // SOURCE_DATE_EPOCH from it.
+        let (_converted, epoch) = convert_suse_changes_with_epoch(SAMPLE, false).unwrap();
+        assert_eq!(epoch, Some(1_764_583_200));
+        assert_eq!(
+            convert_suse_changes_with_epoch("", false).unwrap(),
+            (String::new(), None)
         );
         // Email-only keeps the address, drops the name.
         assert!(

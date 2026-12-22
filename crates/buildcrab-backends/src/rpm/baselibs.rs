@@ -1062,7 +1062,12 @@ mod tests {
         let error =
             validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586")
                 .unwrap_err();
-        assert!(error.to_string().contains("baselibs.conf"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("baselibs.conf is not a regular file"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1098,6 +1103,132 @@ mod tests {
         );
         assert!(
             validate_baselibs_internal_recipe(dir.path(), Path::new("demo.spec"), "i586").is_err()
+        );
+    }
+
+    #[test]
+    fn include_with_only_unrecognised_lines_refuses() {
+        let spec = "Name: demo\nVersion: 1\nRelease: 1\n\n%description\ndemo\n\
+                    %include other.specpart\n";
+        let (dir, summary) = fixture(spec, Some("foo bar\n"));
+        // x86_64 has no baselibs target, so only the include gate
+        // can refuse this config.
+        let error =
+            validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "x86_64")
+                .unwrap_err();
+        assert!(error.to_string().contains("%include"), "{error}");
+    }
+
+    #[test]
+    fn unrecognised_line_in_built_or_macro_section_refuses_as_unrecognised() {
+        for conf in [
+            "package demo\nfoo bar\n",
+            "package demo-debuginfo\nfoo bar\n",
+            "package demo-debugsource\nfoo bar\n",
+        ] {
+            let (dir, summary) = fixture(SPEC, Some(conf));
+            let error =
+                validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586")
+                    .unwrap_err();
+            assert!(
+                error.to_string().contains("outside the modelled grammar"),
+                "{conf:?}: {error}"
+            );
+        }
+        let spec = "Name: demo%{?flavor}\nVersion: 1\nRelease: 1\n";
+        let (dir, summary) = fixture(spec, Some("package other\nfoo bar\n"));
+        let error =
+            validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586")
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("outside the modelled grammar"),
+            "{error}"
+        );
+    }
+
+    // On Windows statting under a regular file reports
+    // ERROR_PATH_NOT_FOUND, which maps to NotFound, so the
+    // config is skipped there instead of refusing.
+    #[cfg(unix)]
+    #[test]
+    fn unstattable_conf_refuses() {
+        let (dir, summary) = fixture(SPEC, None);
+        // The sources path is a regular file, so statting the
+        // config under it fails with a kind other than NotFound.
+        let error = validate_baselibs_internal(
+            &dir.path().join("demo.spec"),
+            Path::new("demo.spec"),
+            &summary,
+            "i586",
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("cannot stat baselibs.conf"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_conf_refuses_as_not_regular() {
+        let (dir, summary) = fixture(SPEC, None);
+        std::fs::write(dir.path().join("real.conf"), "demo\n").unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("real.conf"),
+            dir.path().join("baselibs.conf"),
+        )
+        .unwrap();
+        let error =
+            validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586")
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("is not a regular file"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn malformed_targets_and_section_forms_are_unrecognised() {
+        for conf in [
+            "arch i586 targets\n",
+            "arch <arch> targets x86_64:32bit\n",
+            "foo demo.foo\n",
+            "package demo.foo extra\n",
+            "demo.foo extra\n",
+            "package //\n",
+            "package x/\n",
+            "package /x\n",
+            "package foo!\n",
+            "foo!\n",
+            "package demo.foo!\n",
+            "demo.foo!\n",
+        ] {
+            let (dir, summary) = fixture(SPEC, Some(conf));
+            let error =
+                validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586")
+                    .unwrap_err();
+            assert!(
+                error.to_string().contains("outside the modelled grammar"),
+                "{conf:?}: {error}"
+            );
+        }
+        // A regex section with a body between the slashes is inert.
+        let (dir, summary) = fixture(SPEC, Some("package /x/\n"));
+        validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586").unwrap();
+    }
+
+    #[test]
+    fn invalid_utf8_conf_refuses() {
+        let (dir, summary) = fixture(SPEC, None);
+        std::fs::write(dir.path().join("baselibs.conf"), [0xff, 0xfe, b'\n']).unwrap();
+        let error =
+            validate_baselibs_internal(dir.path(), Path::new("demo.spec"), &summary, "i586")
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot read baselibs.conf as UTF-8 text"),
+            "{error}"
         );
     }
 }

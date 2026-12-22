@@ -626,4 +626,53 @@ mod tests {
             stamp_changelog(spec, CHANGELOG).unwrap();
         }
     }
+
+    #[test]
+    fn escape_changelog_percent_doubles_every_percent() {
+        assert_eq!(escape_changelog_percent(""), "");
+        assert_eq!(escape_changelog_percent("no percent"), "no percent");
+        assert_eq!(escape_changelog_percent("100% done"), "100%% done");
+        assert_eq!(escape_changelog_percent("%% %x %"), "%%%% %%x %%");
+    }
+
+    #[test]
+    fn stamp_output_shape_is_exact() {
+        assert_eq!(
+            stamp_changelog(SPEC, CHANGELOG).unwrap(),
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%description\ndemo\n\n\
+             %changelog\n* Mon Dec  1 2025 a@example.com\n- fix thing\n"
+        );
+        assert_eq!(
+            stamp_changelog("Name: demo\nVersion: 1\n", CHANGELOG).unwrap(),
+            "Name: demo\nVersion: 1\n\n%changelog\n\
+             * Mon Dec  1 2025 a@example.com\n- fix thing\n"
+        );
+        assert_eq!(
+            stamp_changelog("Name: demo\nVersion: 1", CHANGELOG.trim_end()).unwrap(),
+            "Name: demo\nVersion: 1\n\n%changelog\n\
+             * Mon Dec  1 2025 a@example.com\n- fix thing\n"
+        );
+    }
+
+    #[test]
+    fn changelog_text_tab_blank_prefix_and_control_rules() {
+        let stamped =
+            stamp_changelog(SPEC, "* Mon Dec  1 2025 a@example.com\n- fix\tthing\n").unwrap();
+        assert!(stamped.contains("- fix\tthing\n"), "{stamped}");
+        // Blank lines before the first entry heading are allowed.
+        stamp_changelog(SPEC, "\n\n* Mon Dec  1 2025 a@example.com\n- fix\n").unwrap();
+        for (changelog, needle) in [
+            (
+                "* Mon Dec  1 2025 a@example.com\n- fix\u{7}thing\n",
+                "control characters",
+            ),
+            (
+                "junk\n* Mon Dec  1 2025 a@example.com\n- fix\n",
+                "does not start with an entry heading",
+            ),
+        ] {
+            let error = stamp_changelog(SPEC, changelog).unwrap_err();
+            assert!(error.to_string().contains(needle), "{changelog:?}: {error}");
+        }
+    }
 }

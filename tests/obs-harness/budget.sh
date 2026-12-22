@@ -1,0 +1,198 @@
+# The harness wait budget: one aggregate deadline per run,
+# shared by every wait in the driver, stand-up, and fixture
+# provision, so the sum of waits can never exceed the tier
+# budget however the corpus behaves. Sourced, not executed.
+#
+# run-harness.sh sets HARNESS_DEADLINE_EPOCH (now + tier
+# budget) and exports it; stand-up.sh and provision-fixture.sh
+# inherit it. A script run standalone without it gets its own
+# budget from HARNESS_BUDGET_SECONDS (default 900).
+#
+# Every bound that reaches arithmetic is a canonical decimal
+# positive integer (no leading zeros: bash arithmetic reads
+# them as octal while sleep/test read decimal, and 08 is an
+# arithmetic error) with a bounded magnitude, so no value can
+# wrap int64 and silently unbound a wait. Durations cap at
+# BUDGET_MAX_SECONDS; the deadline epoch caps at ten digits.
+# Poll sleeps, curl calls, and bounded commands all clamp to
+# the remaining aggregate budget, and diagnostics draw from
+# the same remaining budget instead of a fixed allowance
+# after it.
+# shellcheck shell=bash
+
+# A week: far above every tier budget (full is 5400s), far
+# below any arithmetic wrap.
+BUDGET_MAX_SECONDS=604800
+
+budget_positive_int() {
+    # $1 = name, $2 = value, $3 = optional maximum (default
+    # BUDGET_MAX_SECONDS). Refuses anything but a canonical
+    # decimal positive integer within the maximum: zero is
+    # not a bound, a leading zero is octal in arithmetic,
+    # and an unbounded magnitude wraps.
+    local max="${3:-$BUDGET_MAX_SECONDS}"
+    case "$2" in
+        ''|*[!0-9]*|0*)
+            echo "$1 must be a positive integer: got '$2'" >&2
+            return 1
+            ;;
+    esac
+    if [ "${#2}" -gt 10 ] || [ "$2" -gt "$max" ]; then
+        echo "$1 must be a positive integer no larger than $max: got '$2'" >&2
+        return 1
+    fi
+}
+
+budget_deadline_epoch_valid() {
+    # The inherited deadline must be canonical and bounded
+    # before any arithmetic touches it, whoever set it.
+    budget_positive_int HARNESS_DEADLINE_EPOCH \
+        "${HARNESS_DEADLINE_EPOCH:-}" 9999999999
+}
+
+budget_init() {
+    # $1 = default budget seconds when no deadline is inherited.
+    if [ -n "${HARNESS_DEADLINE_EPOCH:-}" ]; then
+        budget_deadline_epoch_valid || return 1
+        # An inherited deadline further out than the maximum
+        # budget is not a deadline this harness set; refuse
+        # it instead of waiting inside it. A past deadline is
+        # an exhausted budget and stays valid: waits then
+        # fail on their deadlines with diagnostics.
+        if [ "$HARNESS_DEADLINE_EPOCH" -gt \
+            $(( $(date +%s) + BUDGET_MAX_SECONDS )) ]; then
+            echo "HARNESS_DEADLINE_EPOCH is more than ${BUDGET_MAX_SECONDS}s in the future: got '$HARNESS_DEADLINE_EPOCH'" >&2
+            return 1
+        fi
+    else
+        local budget="${HARNESS_BUDGET_SECONDS:-$1}"
+        budget_positive_int HARNESS_BUDGET_SECONDS "$budget" || return 1
+        HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + budget ))
+        export HARNESS_DEADLINE_EPOCH
+    fi
+}
+
+budget_remaining() {
+    # Seconds until the aggregate deadline; may be negative.
+    # Refuses (no output) on an unvalidated deadline rather
+    # than computing a wrapped remainder.
+    budget_deadline_epoch_valid 2>/dev/null || return 1
+    echo $(( HARNESS_DEADLINE_EPOCH - $(date +%s) ))
+}
+
+budget_deadline() {
+    # $1 = per-wait cap seconds; prints the wait deadline as a
+    # SECONDS value: the earlier of now+cap and the aggregate
+    # deadline, so no wait outlives the tier budget. The cap
+    # is validated like every other bound; an invalid cap
+    # refuses instead of wrapping the deadline.
+    local cap="$1" remaining wait
+    budget_positive_int budget_deadline_cap "$cap" || return 1
+    remaining="$(budget_remaining)" || return 1
+    wait="$cap"
+    if [ "$remaining" -lt "$wait" ]; then
+        wait="$remaining"
+    fi
+    if [ "$wait" -lt 0 ]; then
+        wait=0
+    fi
+    echo $(( SECONDS + wait ))
+}
+
+budget_timeout_seconds() {
+    # Remaining budget for `timeout`: at least 1, because
+    # `timeout 0` disables the bound entirely, and at most
+    # the maximum budget, so a wrapped remainder cannot
+    # unbound the command either.
+    local remaining
+    remaining="$(budget_remaining)" || remaining=1
+    if [ "$remaining" -lt 1 ]; then
+        remaining=1
+    fi
+    if [ "$remaining" -gt "$BUDGET_MAX_SECONDS" ]; then
+        remaining="$BUDGET_MAX_SECONDS"
+    fi
+    echo "$remaining"
+}
+
+budget_poll_sleep() {
+    # $1 = wait deadline (SECONDS value from budget_deadline),
+    # $2 = poll interval seconds. Sleeps the earlier of the
+    # poll interval, the time left to the wait deadline, and
+    # the remaining aggregate budget, so one sleep can never
+    # overshoot either deadline by a whole poll interval.
+    # Returns nonzero without sleeping when no time is left;
+    # the caller's deadline check then fails the wait.
+    local deadline="$1" poll="$2" remaining span
+    case "$deadline" in
+        ''|*[!0-9]*|0?*)
+            echo "budget_poll_sleep deadline must be a non-negative integer: got '$deadline'" >&2
+            return 1
+            ;;
+    esac
+    if [ "${#deadline}" -gt 10 ]; then
+        echo "budget_poll_sleep deadline is out of range: got '$deadline'" >&2
+        return 1
+    fi
+    budget_positive_int budget_poll_seconds "$poll" || return 1
+    remaining="$(budget_remaining)" || return 1
+    span=$(( deadline - SECONDS ))
+    if [ "$remaining" -lt "$span" ]; then
+        span="$remaining"
+    fi
+    if [ "$poll" -lt "$span" ]; then
+        span="$poll"
+    fi
+    if [ "$span" -le 0 ]; then
+        return 1
+    fi
+    sleep "$span"
+}
+
+budget_run_bounded() {
+    # $1 = per-call cap seconds, rest = command. Runs the
+    # command under `timeout` with a bound no larger than
+    # the remaining aggregate budget: engine exec/logs and
+    # diagnostics cannot block past the deadline the waits
+    # drew from. An exhausted budget refuses the command
+    # instead of granting it a fresh allowance.
+    local cap="$1" remaining bound
+    shift
+    budget_positive_int budget_run_bounded_cap "$cap" || return 1
+    remaining="$(budget_remaining)" || return 1
+    if [ "$remaining" -le 0 ]; then
+        echo "budget_run_bounded: harness budget exhausted before command: $*" >&2
+        return 1
+    fi
+    bound="$cap"
+    if [ "$remaining" -lt "$bound" ]; then
+        bound="$remaining"
+    fi
+    timeout --foreground "$bound" "$@"
+}
+
+curl_bounded() {
+    # $1 = per-call cap seconds, rest = curl arguments. Every
+    # HTTP call carries --connect-timeout and a --max-time no
+    # larger than the remaining aggregate budget, so one hung
+    # request cannot block past every deadline silently. The
+    # cap is validated: cap 0 would emit --max-time 0, which
+    # disables curl's bound entirely.
+    local cap="$1" remaining max_time connect_time
+    shift
+    budget_positive_int curl_bounded_cap "$cap" || return 1
+    remaining="$(budget_remaining)" || return 1
+    if [ "$remaining" -le 0 ]; then
+        echo "curl_bounded: harness budget exhausted before request" >&2
+        return 1
+    fi
+    max_time="$cap"
+    if [ "$remaining" -lt "$max_time" ]; then
+        max_time="$remaining"
+    fi
+    connect_time=5
+    if [ "$max_time" -lt "$connect_time" ]; then
+        connect_time="$max_time"
+    fi
+    curl --connect-timeout "$connect_time" --max-time "$max_time" "$@"
+}

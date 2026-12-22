@@ -1,0 +1,3017 @@
+#!/usr/bin/env python3
+"""Compare stock and buildcrab OBS harness snapshots for one package.
+
+A snapshot directory (written by run-harness.sh) holds:
+
+    result.json     package, result_code, job_code, exit_code
+                    (exit_code is null only when no job dispatched),
+                    binaries_list_ok, log_ok (evidence fetch proof),
+                    requested_at, job_endtime (freshness window)
+    binaries.txt    sorted OBS binary list, one filename per line
+    binaries.tsv    filename, size, mtime per listed binary
+    log.txt         build log (empty when the API has none)
+    files/<name>    every downloaded binary, by listed filename
+    rpm/<name>.meta     `rpm -qp` metadata, buildhost/buildtime
+                        already excluded by the query format
+    rpm/<name>.payload  `rpm -qp --dump` output
+
+The comparison is exact after the normalizations the dual-run
+contract allows: payload dump
+mtimes are dropped, `_statistics` compares by key shape (values
+are timings; the modelled element tree is the worker's
+buildstatistics schema, in schema order, with the units the
+worker writes; the download subtree is worker cache state
+between the sequential arms, domain-checked per arm but not
+shape-compared), `_buildenv` compares by presence in the binary
+list (its content names the build host and time), and the log
+compares by canonical stage markers rather than verbatim text
+(the Wrote set is packaging order, not a stage sequence). The
+scheduler release incarnation increments between the sequential
+arms on one instance (stock release 1.1, engine 2.1 for spec
+release 1): binary names, log Wrote markers, and the modelled
+meta fields carrying the incarnation (RELEASE, SOURCERPM, and
+own-package dependency EVRs) compare by normalized identity
+with the incarnation dropped, and the SRPM spec payload digest
+is dropped because the stamped spec carries that release.
+The incarnation itself is pinned per arm: every rpm in an arm
+shares one incarnation and it must agree with the _buildenv
+release/bcnt the scheduler assigned, so an engine rendering a
+release of its own choosing still diffs. Meta and payload
+evidence pairs across arms by normalized identity, so a
+difference under a differing incarnation name cannot hide.
+Everything else -- result, failure shape, binary list including
+SRPM/debuginfo/_buildenv/_statistics/OTHER entries, rpm metadata,
+payload paths/sizes/modes/digests, non-rpm artifact content, and
+the marker sequence -- must match. A malformed snapshot is a
+difference, never a pass: missing evidence cannot prove parity.
+Every evidence kind has a declared valid shape, checked at
+one boundary layer (EVIDENCE_VALIDATORS) before comparison,
+and the shape is a value domain, not just structure: rpm
+meta fields, dependency flags/versions, changelog entries,
+and scriptlet blocks must carry plausible values consistent
+with the rpm filename and the snapshot package (NAME,
+VERSION, RELEASE, ARCH, and SOURCERPM are threaded from the
+filename; a binary rpm's payload paths are absolute and a
+source rpm's are relative source names), payload rows must
+parse as exact --dump rows whose mode, digest, size, rdev,
+owner, and symlink target agree with the file type, and a
+listed binary must be non-empty and a modelled name
+(_buildenv, _statistics, rpmlint.log, or an rpm of this
+package). _statistics and _buildenv values, the rpmlint
+log frame, and the build-log marker sequence are likewise
+domain-checked per arm. The XML evidence (_statistics,
+_buildenv) is parsed through the one strict byte/construct
+model in obs_model.py, shared with the shell parsers:
+UTF-8 only (UTF-16/32 with or without a BOM, a declaration
+naming another encoding, and non-UTF-8 bytes refuse), and
+comments, processing instructions, CDATA, DOCTYPE, other
+markup declarations, and namespace declarations or
+prefixed names are unmodelled. On top of that the XML
+evidence has one text/tail model: a container element
+carries whitespace text only, every element tail is
+whitespace only, and leaf text sits in its value domain.
+The _buildenv identity is exact, not plausible: root package/project/repository
+and the arch element (and every bdep's project/repository
+provenance, on the build arch or noarch) must name the
+expected corpus identity threaded into the comparison,
+and _statistics hostarch must name the expected arch.
+Presence is modelled, not just values: a succeeded arm
+must list all required evidence -- its own binary rpm
+(an SRPM, _buildenv, _statistics, or rpmlint.log alone is
+not the package), its own source rpm, _buildenv,
+_statistics, and the rpmlint.log the postchecks produce
+-- and its log must carry the building marker,
+the %prep/%build/%install sections, and Wrote lines for
+exactly the listed rpms. Free-text fields carry plausible
+domains too: a summary is words, a description or
+changelog body is text, a scriptlet body is script lines
+under a modelled interpreter, and LICENSE/GROUP name a
+known license expression and group taxonomy path.
+Shaped garbage identical in both arms is a per-arm shape
+error, never comparable-clean parity; unmodelled shapes
+refuse instead of comparing.
+Validation is total at load: every result.json field is
+type- and range-checked and an invalid value is replaced before
+comparison, binary names must be safe relative paths, downloaded
+sizes must match the binary list, and unlisted, symlinked, or
+non-regular files are differences -- so malformed evidence in
+either arm, or both, reports as differences instead of crashing
+or hanging the comparator or reading outside the snapshot.
+Directory enumeration is owned (scandir, never rglob, which
+suppresses permission errors): an unreadable directory or entry
+is a difference, never silently skipped evidence. Numeric
+evidence fields are ASCII digits only; unicode digits that
+int() rejects diff instead of crashing.
+Evidence-derived strings reach verdict lines only through repr,
+so a crafted name cannot forge a verdict line. Only the corpus
+shapes (succeeded, failed, unresolvable) are claimable results;
+any other terminal result is a difference, never parity.
+
+Usage: dualrun-compare.py <stock-snapshot> <engine-snapshot>
+Exit 0 when clean, 1 with one `dualrun: <package>: ...` line per
+difference otherwise.
+"""
+
+import errno
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+from urllib.parse import urlparse
+
+# The shared OBS evidence model lives beside this script
+# (run-harness.sh invokes the comparator from the harness
+# directory and copies obs_model.py with it); make the
+# import work however the comparator itself was loaded.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import obs_model
+
+# Binaries whose content is compared by shape or presence only.
+SHAPE_ONLY = {"_statistics"}
+PRESENCE_ONLY = {"_buildenv"}
+
+# The corpus shapes the comparison claims to measure. Other
+# OBS terminal results (broken, disabled, excluded) have no
+# corpus package and no defined internal shape here, so they
+# diff instead of comparing clean on inconsistent evidence.
+CLAIMABLE_RESULTS = {"succeeded", "failed", "unresolvable"}
+# Plausible epoch window for freshness evidence: 2020-01-01 to
+# 2100-01-01 UTC. Non-positive or far-future epochs defeat the
+# stale-evidence checks the fields exist for.
+EPOCH_MIN = 1577836800
+EPOCH_MAX = 4102444800
+# An unchanged job (exit 2) retains the previous build's
+# binaries and log: retained evidence is not this arm's
+# output and diffs, never compares as success.
+SUCCESS_JOBS = {"succeeded"}
+
+
+RESULT_FIELDS = {
+    "package",
+    "result_code",
+    "job_code",
+    "exit_code",
+    "binaries_list_ok",
+    "log_ok",
+    "requested_at",
+    "job_endtime",
+}
+PACKAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+# The modelled binary names: OBS bookkeeping files plus rpms
+# of the snapshot package. Anything else listed is unmodelled
+# evidence and diffs, however identical both arms are.
+NON_RPM_BINARIES = {"_buildenv", "_statistics", "rpmlint.log"}
+ARCHES = {
+    "noarch", "x86_64", "aarch64", "i386", "i486", "i586",
+    "i686", "armv6l", "armv7l", "ppc64", "ppc64le", "s390",
+    "s390x", "riscv64", "loongarch64",
+}
+# The corpus identity the harness provisions (run-harness.sh
+# PROJECT/REPO/ARCH): _buildenv and _statistics evidence must
+# name exactly this project/repository/arch, threaded through
+# compare() so a differing or wrong identity diffs per arm
+# instead of comparing clean by presence. The arch follows
+# the driver's FIXTURE_ARCH in main().
+EXPECTED_PROJECT = "buildcrab:stage2"
+EXPECTED_REPOSITORY = "standard"
+EXPECTED_ARCH = "x86_64"
+# A dispatched job that ends more than a week after the arm
+# asked for it, or binaries stamped after the job ended, are
+# not this arm's evidence.
+MAX_JOB_SPAN = 7 * 86400
+CHANGELOG_MIN = 631152000  # 1990-01-01 UTC
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~^]*[A-Za-z0-9]"
+                        r"|[A-Za-z0-9]")
+
+
+def canonical_int(text, low, high):
+    """Canonical decimal int in range, or None.
+
+    rpm and OBS print integers canonically: leading zeros,
+    signs, and out-of-range magnitudes are shaped garbage,
+    not values.
+    """
+    if not is_ascii_digits(text) or len(text) > 19:
+        return None
+    if len(text) > 1 and text.startswith("0"):
+        return None
+    value = int(text)
+    return value if low <= value <= high else None
+
+
+def version_ok(text):
+    """An rpm version or release: alnum-led, digit-bearing."""
+    return (
+        isinstance(text, str)
+        and len(text) <= 64
+        and bool(VERSION_RE.fullmatch(text))
+        and any("0" <= char <= "9" for char in text)
+    )
+
+
+def evr_ok(text):
+    """[epoch:]version[-release] with plausible components."""
+    if not text or len(text) > 128:
+        return False
+    epoch, colon, rest = text.partition(":")
+    if colon:
+        if canonical_int(epoch, 0, 2**31 - 1) is None:
+            return False
+        text = rest
+    version, dash, release = text.rpartition("-")
+    if dash:
+        return version_ok(version) and version_ok(release)
+    return version_ok(text)
+
+
+def printable_line(text):
+    return all(ord(char) >= 0x20 and ord(char) != 0x7F for char in text)
+
+
+def parse_rpm_filename(name):
+    """{name, version, release, arch, src} or None.
+
+    The filename is the context every rpm evidence kind is
+    checked against: NAME/VERSION/RELEASE/ARCH in meta and
+    absolute-vs-relative payload paths derive from it.
+    """
+    if "/" in name or not name.endswith(".rpm"):
+        return None
+    stem, dot, arch = name[:-4].rpartition(".")
+    if not dot or (arch != "src" and arch not in ARCHES):
+        return None
+    parts = stem.rsplit("-", 2)
+    if len(parts) != 3:
+        return None
+    pkg_name, version, release = parts
+    if not PACKAGE_RE.fullmatch(pkg_name):
+        return None
+    if not version_ok(version) or not version_ok(release):
+        return None
+    return {
+        "name": pkg_name,
+        "version": version,
+        "release": release,
+        "arch": arch,
+        "src": arch == "src",
+    }
+
+
+def binary_name_ok(name, package):
+    """A modelled binary name for this snapshot package."""
+    if name in NON_RPM_BINARIES:
+        return True
+    parsed = parse_rpm_filename(name)
+    if parsed is None or not package:
+        return False
+    return parsed["name"] == package or parsed["name"].startswith(
+        f"{package}-"
+    )
+
+
+def release_incarnation(release):
+    """(counter, bcnt) for an OBS release.
+
+    The scheduler stamps release as <counter>.<bcnt>: the
+    counter starts at the spec release and increments on
+    rebuild (versrel carries it), bcnt is the build count
+    at that counter. Sequential arms on one instance carry
+    differing counters for the same spec. A release with no
+    numeric counter prefix is unmodelled scheduler shape
+    with counter None and compares exact.
+    """
+    head, dot, rest = release.partition(".")
+    if dot and canonical_int(head, 1, 10**6) is not None \
+            and version_ok(rest):
+        return int(head), rest
+    return None, release
+
+
+def normalized_rpm_name(name):
+    """Rpm filename with the scheduler incarnation dropped."""
+    parsed = parse_rpm_filename(name)
+    if parsed is None:
+        return name
+    _counter, bcnt = release_incarnation(parsed["release"])
+    return (
+        f"{parsed['name']}-{parsed['version']}-{bcnt}"
+        f".{parsed['arch']}.rpm"
+    )
+
+
+def safe_binary_name(name):
+    """A listed binary is a relative path inside the snapshot.
+
+    Absolute names, empty or dot components, and control
+    characters (tab/newline would also corrupt the tsv and
+    verdict lines) escape or forge evidence and are rejected;
+    the caller records them as a difference and never opens
+    the path.
+    """
+    if not name or name.startswith("/"):
+        return False
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in name):
+        return False
+    return all(part not in ("", ".", "..") for part in name.split("/"))
+
+
+def is_ascii_digits(text):
+    """ASCII digits only.
+
+    str.isdigit admits unicode digits (superscript two) that
+    int() then rejects, so isdigit alone is not validation for
+    numeric evidence: the crash would escape to the
+    unattributed backstop in main().
+    """
+    return bool(text) and all("0" <= char <= "9" for char in text)
+
+
+def safe_lstat(path):
+    """(lstat result, None) or (None, OSError); never raises.
+
+    Path.is_symlink/is_file/exists suppress only some errnos
+    and raise on others (permission), crashing comparison to
+    the unattributed backstop. Every stat site goes through
+    here and records the error as a difference instead.
+    """
+    try:
+        return os.lstat(path), None
+    except OSError as error:
+        return None, error
+
+
+def walk_snapshot(base, prefix, problems):
+    """Relative paths of every non-directory entry under base.
+
+    Own iterative scandir walk: Path.rglob suppresses
+    permission errors, so unlisted evidence hidden in an
+    unreadable subdirectory would compare clean. Here an
+    unreadable directory or entry is recorded as a problem (a
+    difference) and the walk continues with the rest of the
+    snapshot. Symlinked directories are entries, never
+    descended, so the walk cannot leave the snapshot.
+    """
+    found = []
+    unreadable = []
+    stack = [(base, prefix)]
+    while stack:
+        dir_path, dir_relative = stack.pop()
+        try:
+            with os.scandir(dir_path) as scan:
+                entries = sorted(scan, key=lambda entry: entry.name)
+        except OSError as error:
+            unreadable.append((dir_relative, error))
+            continue
+        for entry in entries:
+            relative = f"{dir_relative}/{entry.name}"
+            info, error = safe_lstat(entry.path)
+            if error is not None:
+                unreadable.append((relative, error))
+            elif stat.S_ISDIR(info.st_mode):
+                stack.append((Path(entry.path), relative))
+            else:
+                found.append(relative)
+    for relative, error in sorted(unreadable, key=lambda item: item[0]):
+        problems.append(f"unreadable snapshot entry {relative!r}: {error!r}")
+    return sorted(found)
+
+
+def _open_regular(path):
+    """Open a regular non-symlink file, or raise.
+
+    The one open every snapshot read goes through: O_NOFOLLOW
+    refuses symlinks and O_NONBLOCK plus the fstat check refuse
+    FIFOs, devices, and sockets without blocking on them, so
+    malformed evidence diffs instead of hanging the comparator
+    (and the report loop behind it) forever.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError("is a symlink") from error
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("is not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def is_readable_regular(path):
+    """Openable regular non-symlink file; content not read.
+
+    A listed binary whose content compares by metadata or
+    presence (rpm, _buildenv) is still downloaded evidence:
+    an unreadable file is malformed, never clean parity.
+    """
+    try:
+        fd = _open_regular(path)
+    except (OSError, ValueError):
+        return False
+    os.close(fd)
+    return True
+
+
+def read_regular_bytes(path):
+    with os.fdopen(_open_regular(path), "rb") as handle:
+        return handle.read()
+
+
+def read_regular_text(path):
+    return read_regular_bytes(path).decode("utf-8")
+
+
+def load_snapshot(path):
+    """Return (snapshot dict, [problems]); never raises on bad input.
+
+    Every field is type-validated here and an invalid value is
+    replaced with a neutral one, so downstream comparison only
+    ever sees the declared types: a malformed field is a
+    recorded difference, never a crash hiding the corpus.
+    """
+    problems = []
+    snap = {"dir": Path(path)}
+    result_path = snap["dir"] / "result.json"
+    try:
+        result = json.loads(read_regular_text(result_path))
+        if not isinstance(result, dict):
+            raise ValueError("result.json is not an object")
+    except (OSError, ValueError, RecursionError) as error:
+        problems.append(f"unreadable result.json: {error!r}")
+        result = {}
+    for field in sorted(RESULT_FIELDS - set(result)):
+        problems.append(f"result.json lacks {field!r}")
+    for field in sorted(set(result) - RESULT_FIELDS):
+        problems.append(f"result.json carries unknown field {field!r}")
+    package = result.get("package")
+    if not isinstance(package, str) or not PACKAGE_RE.fullmatch(package):
+        problems.append(f"result.json package is not a package name: {package!r}")
+        result["package"] = None
+    result_code = result.get("result_code")
+    if not isinstance(result_code, str):
+        problems.append(
+            f"result.json result_code is not a string: {result_code!r}"
+        )
+        result["result_code"] = None
+    job_code = result.get("job_code")
+    if job_code is not None and not (
+        isinstance(job_code, str) and job_code in obs_model.JOB_CODES
+    ):
+        # Raw codes validate before any normalization: the
+        # normalized class "success" is not itself a job
+        # code, and accepting it would let a malformed
+        # success record compare as parity in one or both
+        # arms.
+        problems.append(
+            f"result.json job_code is not a job code or null: {job_code!r}"
+        )
+        result["job_code"] = None
+    exit_code = result.get("exit_code")
+    if exit_code is not None and (
+        isinstance(exit_code, bool)
+        or not isinstance(exit_code, int)
+        or not 0 <= exit_code <= 255
+    ):
+        problems.append(
+            f"result.json exit_code is not an exit code or null: {exit_code!r}"
+        )
+        result["exit_code"] = None
+    for field in ("binaries_list_ok", "log_ok"):
+        if not isinstance(result.get(field), bool):
+            problems.append(
+                f"result.json {field} is not a boolean: {result.get(field)!r}"
+            )
+            result[field] = False
+    for field in ("requested_at", "job_endtime"):
+        value = result.get(field)
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not EPOCH_MIN <= value <= EPOCH_MAX
+        ):
+            problems.append(
+                f"result.json {field} is not an epoch or null: {value!r}"
+            )
+            result[field] = None
+    snap["result"] = result
+    for name in ("binaries.txt", "log.txt"):
+        try:
+            snap[name] = read_regular_text(snap["dir"] / name)
+        except (OSError, ValueError) as error:
+            problems.append(f"unreadable {name}: {error!r}")
+            snap[name] = ""
+    # The driver writes exactly one name per line, newline
+    # terminated, or an empty file: blank lines and a missing
+    # final newline are malformed evidence, not formatting.
+    if snap["binaries.txt"] and not snap["binaries.txt"].endswith("\n"):
+        problems.append("binaries.txt lacks a final newline")
+    if any(not line for line in snap["binaries.txt"].splitlines()):
+        problems.append("binaries.txt carries a blank line")
+    snap["binaries"] = [line for line in snap["binaries.txt"].splitlines() if line]
+    for name in snap["binaries"]:
+        if not safe_binary_name(name):
+            problems.append(f"binary name is not a safe relative path: {name!r}")
+    snap["binary_mtimes"] = {}
+    snap["binary_sizes"] = {}
+    try:
+        tsv = read_regular_text(snap["dir"] / "binaries.tsv")
+    except (OSError, ValueError) as error:
+        problems.append(f"unreadable binaries.tsv: {error!r}")
+        tsv = ""
+    if tsv and not tsv.endswith("\n"):
+        problems.append("binaries.tsv lacks a final newline")
+    for line in tsv.splitlines():
+        if not line:
+            problems.append("binaries.tsv carries a blank line")
+            continue
+        fields = line.split("\t")
+        if (
+            len(fields) != 3
+            or canonical_int(fields[1], 0, 2**63 - 1) is None
+            or canonical_int(fields[2], 0, 2**63 - 1) is None
+        ):
+            problems.append(f"binaries.tsv row is not name/size/mtime: {line!r}")
+            continue
+        if fields[0] in snap["binary_mtimes"]:
+            problems.append(f"binaries.tsv duplicate row for {fields[0]!r}")
+            continue
+        snap["binary_sizes"][fields[0]] = int(fields[1])
+        snap["binary_mtimes"][fields[0]] = int(fields[2])
+        if not EPOCH_MIN <= snap["binary_mtimes"][fields[0]] <= EPOCH_MAX:
+            problems.append(
+                f"binaries.tsv mtime is not an epoch for "
+                f"{fields[0]!r}: {snap['binary_mtimes'][fields[0]]!r}"
+            )
+    if sorted(snap["binary_mtimes"]) != snap["binaries"]:
+        problems.append("binaries.tsv does not match binaries.txt")
+    if snap["binaries"] != sorted(set(snap["binaries"])):
+        problems.append("binaries.txt is not a sorted duplicate-free list")
+    # Evidence the binary list does not name is not parity
+    # evidence: an unlisted file in either snapshot diffs, so
+    # a snapshot cannot carry extra output past the comparison.
+    expected_files = {f"files/{name}" for name in snap["binaries"]}
+    expected_files |= {
+        f"rpm/{name}.{kind}"
+        for name in snap["binaries"]
+        if name.endswith(".rpm")
+        for kind in ("meta", "payload")
+    }
+    info, error = safe_lstat(snap["dir"])
+    if error is not None:
+        problems.append(f"snapshot directory is unreadable: {error!r}")
+    elif stat.S_ISLNK(info.st_mode):
+        problems.append("snapshot directory is a symlink")
+    elif not stat.S_ISDIR(info.st_mode):
+        problems.append("snapshot directory is not a directory")
+    else:
+        try:
+            with os.scandir(snap["dir"]) as scan:
+                entries = sorted(scan, key=lambda entry: entry.name)
+        except OSError as error:
+            problems.append(f"snapshot directory is unreadable: {error!r}")
+        else:
+            for entry in entries:
+                if entry.name not in (
+                    "result.json",
+                    "binaries.txt",
+                    "binaries.tsv",
+                    "log.txt",
+                    "files",
+                    "rpm",
+                ):
+                    problems.append(f"unlisted snapshot entry {entry.name!r}")
+    for sub in ("files", "rpm"):
+        base = snap["dir"] / sub
+        info, error = safe_lstat(base)
+        if error is not None:
+            if error.errno in (errno.ENOENT, errno.ENOTDIR):
+                if snap["binaries"]:
+                    problems.append(f"{sub}/ is missing")
+            else:
+                problems.append(f"{sub}/ is unreadable: {error!r}")
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            problems.append(f"{sub}/ is a symlink")
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            problems.append(f"{sub}/ is not a directory")
+            continue
+        for relative in walk_snapshot(base, sub, problems):
+            if relative not in expected_files:
+                problems.append(f"unlisted snapshot file {relative!r}")
+    return snap, problems
+
+
+def exit_class(code):
+    """0 success, other integers verbatim, null stays null."""
+    if code is None:
+        return None
+    if isinstance(code, bool) or not isinstance(code, int):
+        return f"invalid:{code!r}"
+    if code == 0:
+        return "success"
+    return code
+
+
+def job_class(code):
+    if code is None:
+        return None
+    if isinstance(code, str) and code in SUCCESS_JOBS:
+        return "success"
+    if isinstance(code, str) and code in obs_model.JOB_CODES:
+        return code
+    return f"invalid:{code!r}"
+
+
+def parse_xml_evidence(data, label):
+    """(root, problem) for one XML evidence document.
+
+    Bytes and constructs are judged by the shared strict
+    model in obs_model.parse_xml_document, the same one
+    the shell parsers judge the result, job-history,
+    binary-list, DOD and buildinfo documents through. The
+    comparator adds its one text/tail model on top: a
+    container element carries whitespace text only, every
+    element tail is whitespace only, and leaf text is left
+    to the caller's value domains.
+    """
+    root, problem = obs_model.parse_xml_document(data)
+    if problem:
+        return None, f"{label} {problem}"
+    stack = [(root, root.tag)]
+    while stack:
+        element, path_name = stack.pop()
+        if (element.tail or "").strip():
+            return None, f"{label} {path_name!r} carries tail text"
+        if len(element) and (element.text or "").strip():
+            return None, f"{label} {path_name!r} carries text"
+        stack.extend(
+            (child, f"{path_name}/{child.tag}")
+            for child in element
+        )
+    return root, None
+
+
+def statistics_shape(snap, package, arch=EXPECTED_ARCH):
+    """(shape, problem) for files/_statistics; absent is (None, None).
+
+    OBS serves _statistics as buildstatistics XML written by the
+    worker around the engine run. The shape is the element-path
+    and attribute-key set; values (times, sizes, ids, host) are
+    run-specific and ignored for comparison, but every value
+    must sit in its domain and every element must be modelled:
+    shaped garbage identical in both arms is broken evidence,
+    not parity. The total time element must be present and the
+    info file must name this package's spec.
+    """
+    path = snap["dir"] / "files" / "_statistics"
+    if "_statistics" not in snap["binaries"]:
+        info, error = safe_lstat(path)
+        if info is not None:
+            return None, "_statistics downloaded but not in binary list"
+        if error.errno not in (errno.ENOENT, errno.ENOTDIR):
+            return None, f"_statistics presence is unreadable: {error!r}"
+        return None, None
+    try:
+        data = read_regular_bytes(path)
+    except ValueError as error:
+        return None, f"_statistics {error}"
+    except OSError as error:
+        return None, f"_statistics listed but unreadable: {error!r}"
+    root, problem = parse_xml_evidence(data, "_statistics")
+    if problem:
+        return None, problem
+    if root.tag != "buildstatistics":
+        return None, f"_statistics root is {root.tag!r}, not buildstatistics"
+
+    # The worker's buildstatistics schema (BSXML
+    # $buildstatistics as bs_worker writes it): disk and
+    # memory usage from the VM stats file, the fixed times
+    # keys, the download size in k with its binary and
+    # cache-hit counts and preinstall image name, and the
+    # build result info. Children appear in schema order;
+    # an element outside the tree, or out of order, is
+    # unmodelled evidence, not a shape to compare.
+    children = {
+        "buildstatistics": (
+            "disk", "memory", "times", "download", "info",
+        ),
+        "buildstatistics/disk": ("usage",),
+        "buildstatistics/disk/usage": (
+            "size", "io_requests", "io_sectors",
+        ),
+        "buildstatistics/memory": ("usage",),
+        "buildstatistics/memory/usage": ("size",),
+        "buildstatistics/times": (
+            "total", "preinstall", "install", "main",
+            "postchecks", "rpmlint", "buildcmp", "deltarpms",
+            "download", "cpusteal",
+        ),
+        "buildstatistics/download": (
+            "size", "binaries", "cachehits", "preinstallimage",
+        ),
+        "buildstatistics/info": (
+            "workerid", "hostarch", "srcmd5", "verifymd5",
+            "rev", "vcs", "file", "buildtype", "readytime",
+            "starttime", "endtime", "jobid",
+        ),
+    }
+    for key in (
+        "total", "preinstall", "install", "main", "postchecks",
+        "rpmlint", "buildcmp", "deltarpms", "download",
+        "cpusteal",
+    ):
+        children[f"buildstatistics/times/{key}"] = ("time",)
+
+    def leaf_ok(path_name, element):
+        """Value domain for one modelled leaf element."""
+        text = (element.text or "").strip()
+        if element.tag == "time":
+            return (
+                element.attrib == {"unit": "s"}
+                and canonical_int(text, 0, MAX_JOB_SPAN) is not None
+            )
+        if element.tag == "size":
+            # The download size is in k, disk and memory
+            # usage in M; any other unit is not a size the
+            # worker wrote.
+            unit, high = (
+                ("k", 2**40)
+                if path_name == "buildstatistics/download/size"
+                else ("M", 2**30)
+            )
+            return (
+                element.attrib == {"unit": unit}
+                and canonical_int(text, 0, high) is not None
+            )
+        if element.attrib:
+            return False
+        if element.tag in ("binaries", "cachehits"):
+            return canonical_int(text, 0, 10**7) is not None
+        if element.tag in ("io_requests", "io_sectors"):
+            return canonical_int(text, 0, 10**12) is not None
+        if element.tag == "preinstallimage":
+            return bool(re.fullmatch(
+                r"preinstallimage\._?[A-Za-z0-9][A-Za-z0-9._+-]*",
+                text,
+            ))
+        if element.tag == "workerid":
+            return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:._-]*", text))
+        if element.tag == "hostarch":
+            # The expected build arch, exact: a plausible
+            # other arch is another cell's evidence.
+            return text == arch
+        if element.tag in ("srcmd5", "verifymd5", "jobid"):
+            return bool(re.fullmatch(r"[0-9a-f]{32}", text))
+        if element.tag == "rev":
+            return canonical_int(text, 0, 10**9) is not None
+        if element.tag == "vcs":
+            return bool(re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9:._/@+-]*", text
+            ))
+        if element.tag == "file":
+            return text == f"{package}.spec"
+        if element.tag == "buildtype":
+            return text == "spec"
+        if element.tag in ("readytime", "starttime", "endtime"):
+            return canonical_int(text, EPOCH_MIN, EPOCH_MAX) is not None
+        return False
+
+    shape = set()
+    seen_paths = set()
+    info_times = {}
+    stack = [(root, "")]
+    while stack:
+        element, prefix = stack.pop()
+        path_name = f"{prefix}/{element.tag}" if prefix else element.tag
+        shape.add(path_name)
+        for key in element.attrib:
+            shape.add(f"{path_name}@{key}")
+        if path_name in seen_paths:
+            return None, f"_statistics element is duplicated: {path_name!r}"
+        seen_paths.add(path_name)
+        if path_name not in children:
+            # A leaf: modelled only as a child of its schema
+            # parent, which the parent's child-order check
+            # below enforces; here the value domain decides.
+            if len(element):
+                return None, (
+                    f"_statistics {path_name!r} carries child elements"
+                )
+            if not leaf_ok(path_name, element):
+                return None, (
+                    f"_statistics {path_name!r} value is not numeric "
+                    f"or plausible: {(element.text or '').strip()!r}"
+                )
+            parts = path_name.split("/")
+            if parts[1] == "info" and parts[2].endswith("time"):
+                info_times[parts[2]] = int(element.text.strip())
+            continue
+        if element.attrib:
+            return None, f"_statistics {path_name!r} carries attributes"
+        # Container text and every tail are the shared XML
+        # text/tail model in parse_xml_evidence.
+        tags = [child.tag for child in element]
+        allowed = children[path_name]
+        if any(tag not in allowed for tag in tags):
+            bad = next(tag for tag in tags if tag not in allowed)
+            return None, (
+                f"_statistics element is unmodelled: "
+                f"{path_name + '/' + bad!r}"
+            )
+        if tags != sorted(tags, key=allowed.index):
+            return None, (
+                f"_statistics {path_name!r} elements are out of order"
+            )
+        stack.extend((child, path_name) for child in element)
+    if "buildstatistics/times/total/time" not in shape:
+        return None, "_statistics lacks times/total/time"
+    if "buildstatistics/info/file" not in shape:
+        return None, "_statistics lacks info/file"
+    ordered = [
+        info_times[name]
+        for name in ("readytime", "starttime", "endtime")
+        if name in info_times
+    ]
+    if ordered != sorted(ordered):
+        return None, "_statistics info times are out of order"
+    # The download subtree (size, binaries, cachehits,
+    # preinstallimage) records worker cache state, which
+    # differs between the sequential arms by construction:
+    # the second arm inherits the first arm's cache. Its
+    # values are domain-checked above per arm; its shape is
+    # not engine behaviour and does not compare.
+    return {
+        path for path in shape
+        if not path.startswith("buildstatistics/download")
+    }, None
+
+
+def project_path_ok(text):
+    """An OBS project path: colon-separated name segments."""
+    return bool(text) and all(
+        PACKAGE_RE.fullmatch(segment) for segment in text.split(":")
+    )
+
+
+def buildenv_problems(snap, expected):
+    """Shape errors in files/_buildenv; absent is no problem.
+
+    _buildenv compares by presence only (its content names the
+    build host and time), but the content must still be the
+    buildinfo document OBS serves for the expected identity
+    (package/project/repository/arch, threaded from compare):
+    garbage identical in both arms, or a plausible identity
+    for another cell, is broken evidence, not presence.
+    """
+    if "_buildenv" not in snap["binaries"]:
+        return []
+    path = snap["dir"] / "files" / "_buildenv"
+    try:
+        data = read_regular_bytes(path)
+    except (OSError, ValueError) as error:
+        return [f"_buildenv listed but unreadable: {error!r}"]
+    root, problem = parse_xml_evidence(data, "_buildenv")
+    if problem:
+        return [problem]
+    problems = []
+    if root.tag != "buildinfo":
+        return [f"_buildenv root is {root.tag!r}, not buildinfo"]
+    if set(root.attrib) != {"project", "repository", "package"}:
+        problems.append(f"_buildenv attributes are unmodelled: {root.attrib!r}")
+    else:
+        for field in ("package", "project", "repository"):
+            if root.attrib[field] != expected[field]:
+                problems.append(
+                    f"_buildenv {field} is {root.attrib[field]!r}, "
+                    f"not {expected[field]!r}"
+                )
+    # Modelled children in OBS order; bdep entries close the
+    # document, sorted by name.
+    order = ["arch", "srcmd5", "verifymd5", "versrel", "bcnt",
+             "release", "config"]
+    values = {}
+    seen = []
+    bdep_names = []
+    for child in root:
+        if child.tag == "bdep":
+            bdep_names.append(child.attrib.get("name", ""))
+            if set(child.attrib) != {
+                "name", "version", "release", "arch", "hdrmd5",
+                "project", "repository",
+            }:
+                problems.append(
+                    f"_buildenv bdep attributes are unmodelled: "
+                    f"{child.attrib!r}"
+                )
+                continue
+            if (
+                not PACKAGE_RE.fullmatch(child.attrib["name"])
+                or not version_ok(child.attrib["version"])
+                or not version_ok(child.attrib["release"])
+                # Provenance is the expected identity too: a
+                # dep from another project/repository, or on
+                # an arch that is neither the build arch nor
+                # noarch, is another cell's closure.
+                or child.attrib["arch"] not in (expected["arch"], "noarch")
+                or not re.fullmatch(r"[0-9a-f]{32}", child.attrib["hdrmd5"])
+                or child.attrib["project"] != expected["project"]
+                or child.attrib["repository"] != expected["repository"]
+                or len(child)
+                or (child.text or "").strip()
+            ):
+                problems.append(
+                    f"_buildenv bdep is implausible: {child.attrib!r}"
+                )
+            continue
+        if bdep_names or child.tag not in order:
+            problems.append(f"_buildenv element is unmodelled: {child.tag!r}")
+            continue
+        seen.append(child.tag)
+        text = (child.text or "").strip()
+        values[child.tag] = text
+        if child.tag == "arch" and (
+            child.attrib or len(child) or text != expected["arch"]
+        ):
+            problems.append(
+                f"_buildenv arch is {text!r}, not {expected['arch']!r}"
+            )
+            continue
+        ok = (
+            not child.attrib
+            and not len(child)
+            and (
+                child.tag == "arch"
+                or (
+                    child.tag in ("srcmd5", "verifymd5")
+                    and bool(re.fullmatch(r"[0-9a-f]{32}", text))
+                )
+                or (child.tag == "versrel" and evr_ok(text))
+                or (
+                    child.tag == "bcnt"
+                    and canonical_int(text, 1, 10**6) is not None
+                )
+                or (child.tag == "release" and version_ok(text))
+                or (
+                    child.tag == "config"
+                    and bool(text)
+                    and all(
+                        printable_line(line)
+                        for line in (child.text or "").splitlines()
+                    )
+                )
+            )
+        )
+        if not ok:
+            problems.append(f"_buildenv {child.tag} value is implausible")
+    if seen != sorted(seen, key=order.index) or len(seen) != len(set(seen)):
+        problems.append("_buildenv elements are duplicated or out of order")
+    for required in ("arch", "srcmd5", "release", "config"):
+        if required not in seen:
+            problems.append(f"_buildenv lacks {required} element")
+    if not bdep_names:
+        problems.append("_buildenv lacks bdep elements")
+    if bdep_names != sorted(set(bdep_names)):
+        problems.append("_buildenv bdep names are duplicated or out of order")
+    # The scheduler-assigned release pins the arm: every rpm
+    # the arm produced carries exactly the _buildenv release,
+    # its incarnation is the bcnt, and versrel is the spec
+    # version-release. An engine rendering a release of its
+    # own choosing diffs here even though the incarnation
+    # drops out of the cross-arm comparison.
+    rpm_parsed = [
+        parsed for parsed in (
+            parse_rpm_filename(name) for name in snap["binaries"]
+        ) if parsed is not None
+    ]
+    if rpm_parsed and "release" in values:
+        releases = {parsed["release"] for parsed in rpm_parsed}
+        if releases != {values["release"]}:
+            problems.append(
+                f"_buildenv release {values['release']!r} does "
+                f"not match binary releases {sorted(releases)!r}"
+            )
+        counter, bcnt = release_incarnation(values["release"])
+        if counter is not None and "bcnt" in values \
+                and values["bcnt"] != bcnt:
+            problems.append(
+                f"_buildenv bcnt {values['bcnt']!r} does not "
+                f"match release bcnt {bcnt!r}"
+            )
+        if counter is not None and "versrel" in values:
+            versrels = {
+                f"{parsed['version']}-{counter}"
+                for parsed in rpm_parsed
+            }
+            if versrels != {values["versrel"]}:
+                problems.append(
+                    f"_buildenv versrel {values['versrel']!r} "
+                    f"does not match version-counter "
+                    f"{sorted(versrels)!r}"
+                )
+    return problems
+
+
+def rpmlint_problems(text):
+    """Shape errors in one rpmlint.log evidence text.
+
+    The log content compares verbatim by digest; the frame
+    (session banner, version, checks line, summary) must
+    still be rpmlint output, not garbage both arms share.
+    """
+    lines = text.splitlines()
+    problems = []
+    if not text.endswith("\n") or not lines:
+        problems.append("rpmlint.log lacks a final newline")
+    if not all(printable_line(line) for line in lines):
+        problems.append("rpmlint.log carries control characters")
+    if not lines or not re.fullmatch(
+        r"={10,} rpmlint session starts ={10,}", lines[0]
+    ):
+        problems.append("rpmlint.log lacks the session banner")
+    if len(lines) < 2 or not re.fullmatch(
+        r"rpmlint: [0-9][A-Za-z0-9._+~^]*", lines[1]
+    ):
+        problems.append("rpmlint.log lacks the version line")
+    if not any(
+        re.fullmatch(r"checks: [0-9]+, packages: [0-9]+", line)
+        for line in lines
+    ):
+        problems.append("rpmlint.log lacks the checks line")
+    summary = next((line for line in reversed(lines) if line.strip()), "")
+    if not re.fullmatch(
+        r" ?[0-9]+ packages and [0-9]+ specfiles checked; "
+        r"[0-9]+ errors, [0-9]+ warnings, [0-9]+ filtered, "
+        r"[0-9]+ badness; has taken [0-9]+\.[0-9] s ?",
+        summary,
+    ):
+        problems.append("rpmlint.log lacks the summary line")
+    return problems
+
+
+# The declared rpm meta shape: the driver's RPM_QUERYFORMAT
+# head fields in order, dependency lines in query-format kind
+# order, changelog entries newest first, then the scriptlet
+# sections the driver appends. DESCRIPTION, changelog text,
+# and scriptlet bodies are free text within their blocks;
+# every other line must match its field's value domain, and
+# the identity fields must agree with the rpm filename and
+# the snapshot package they are evidence for.
+META_HEAD_FIELDS = (
+    "NAME",
+    "VERSION",
+    "RELEASE",
+    "EPOCH",
+    "ARCH",
+    "SOURCERPM",
+    "SUMMARY",
+)
+META_TAIL_FIELDS = (
+    "LICENSE",
+    "GROUP",
+    "URL",
+    "VENDOR",
+    "DISTRIBUTION",
+    "PACKAGER",
+    "PAYLOADFORMAT",
+    "PAYLOADCOMPRESSOR",
+    "PAYLOADFLAGS",
+)
+META_DEP_FIELDS = (
+    "REQUIRES",
+    "PROVIDES",
+    "CONFLICTS",
+    "OBSOLETES",
+    "RECOMMENDS",
+    "SUGGESTS",
+    "SUPPLEMENTS",
+    "ENHANCES",
+    "ORDER",
+    "FILETRIGGER",
+    "TRANSFILETRIGGER",
+)
+META_SECTIONS = ("SCRIPTS", "TRIGGERS", "FILETRIGGERS")
+# A line shaped like meta structure inside a free-text block
+# (description, changelog text, scriptlet body) is structure
+# leaking into text: the block boundary is unmodelled there,
+# so it refuses rather than absorbing trailing garbage.
+META_SHAPED_RE = re.compile(
+    r"(?:"
+    + "|".join(
+        META_HEAD_FIELDS
+        + ("DESCRIPTION",)
+        + META_TAIL_FIELDS
+        + META_DEP_FIELDS
+        + ("CHANGELOG",)
+        + META_SECTIONS
+    )
+    + r")(?: |$)"
+)
+TOKEN_RE = re.compile(r"[^\s\x00-\x1f\x7f]+")
+OWNER_RE = re.compile(r"[a-z_][a-z0-9_-]*")
+DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+# rpm dependency flag bits (rpmsenseFlags): LESS/GREATER/
+# EQUAL senses, then the qualifier bits rpm assigns per
+# dependency kind. A bit outside the known mask, or a known
+# bit on a kind it does not belong to (CONFIG on a REQUIRES,
+# FIND_PROVIDES on a REQUIRES, script/trigger bits on a
+# PROVIDES), is shaped garbage, not a dependency.
+DEP_SENSE_MASK = 0xE
+DEP_SENSES = {0, 2, 4, 8, 10, 12}
+DEP_POSTTRANS_BIT = 1 << 5
+DEP_PREREQ_BIT = 1 << 6
+DEP_PRETRANS_BIT = 1 << 7
+DEP_INTERP_BIT = 1 << 8
+DEP_SCRIPT_BITS = (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13)
+DEP_FIND_REQUIRES_BIT = 1 << 14
+DEP_FIND_PROVIDES_BIT = 1 << 15
+DEP_TRIGGER_BITS = (1 << 16) | (1 << 17) | (1 << 18) | (1 << 25)
+DEP_MISSINGOK_BIT = 1 << 19
+DEP_UNTRANS_BITS = (1 << 20) | (1 << 21)
+DEP_RPMLIB_BIT = 1 << 24
+DEP_KEYRING_BIT = 1 << 26
+DEP_CONFIG_BIT = 1 << 28
+DEP_META_BIT = 1 << 29
+DEP_TRANS_BITS = (
+    DEP_POSTTRANS_BIT | DEP_PRETRANS_BIT | DEP_UNTRANS_BITS
+)
+DEP_KNOWN_BITS = (
+    DEP_SENSE_MASK | DEP_TRANS_BITS | DEP_PREREQ_BIT
+    | DEP_INTERP_BIT | DEP_SCRIPT_BITS | DEP_FIND_REQUIRES_BIT
+    | DEP_FIND_PROVIDES_BIT | DEP_TRIGGER_BITS
+    | DEP_MISSINGOK_BIT | DEP_RPMLIB_BIT | DEP_KEYRING_BIT
+    | DEP_CONFIG_BIT | DEP_META_BIT
+)
+# Qualifier bits each dependency kind may carry beside the
+# sense. CONFIG belongs to the config(name) PROVIDES rpm
+# generates, RPMLIB to rpmlib(...) REQUIRES, FIND_* to the
+# side find-requires/find-provides generated, and the
+# script/trigger/interp/transaction bits to REQUIRES (and
+# ORDER, which orders the same requirements); weak kinds
+# carry only the missingok/meta hints.
+DEP_KIND_BITS = {
+    "REQUIRES": (
+        DEP_TRANS_BITS | DEP_PREREQ_BIT | DEP_INTERP_BIT
+        | DEP_SCRIPT_BITS | DEP_FIND_REQUIRES_BIT
+        | DEP_TRIGGER_BITS | DEP_MISSINGOK_BIT
+        | DEP_RPMLIB_BIT | DEP_KEYRING_BIT | DEP_META_BIT
+    ),
+    "PROVIDES": (
+        DEP_FIND_PROVIDES_BIT | DEP_CONFIG_BIT
+        | DEP_KEYRING_BIT | DEP_META_BIT
+    ),
+    "CONFLICTS": 0,
+    "OBSOLETES": 0,
+    "RECOMMENDS": DEP_MISSINGOK_BIT | DEP_META_BIT,
+    "SUGGESTS": DEP_MISSINGOK_BIT | DEP_META_BIT,
+    "SUPPLEMENTS": DEP_MISSINGOK_BIT | DEP_META_BIT,
+    "ENHANCES": DEP_MISSINGOK_BIT | DEP_META_BIT,
+    "ORDER": (
+        DEP_TRANS_BITS | DEP_PREREQ_BIT | DEP_INTERP_BIT
+        | DEP_SCRIPT_BITS | DEP_TRIGGER_BITS
+        | DEP_MISSINGOK_BIT | DEP_META_BIT
+    ),
+    "FILETRIGGER": DEP_TRIGGER_BITS,
+    "TRANSFILETRIGGER": DEP_TRIGGER_BITS,
+}
+SCRIPT_KINDS = (
+    "preinstall", "postinstall", "preuninstall", "postuninstall",
+    "pretrans", "posttrans", "verify",
+)
+TRIGGER_KINDS = (
+    "triggerprein", "triggerin", "triggerun", "triggerpostun",
+)
+FILETRIGGER_KINDS = (
+    "filetriggerin", "filetriggerun", "filetriggerpostun",
+    "transfiletriggerin", "transfiletriggerun",
+    "transfiletriggerpostun",
+)
+
+
+def author_ok(text):
+    """`Name <mail@host>` with an optional ` - EVR` suffix."""
+    match = re.fullmatch(
+        r"([A-Za-z][A-Za-z .'-]*) <([^<>\s]+@[^<>\s]+)>"
+        r"(?: - (.+))?",
+        text,
+    )
+    if not match:
+        return False
+    host = match.group(2).rpartition("@")[2]
+    if "." not in host or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]", host
+    ):
+        return False
+    return match.group(3) is None or evr_ok(match.group(3))
+
+
+# The modelled license identifiers: the SPDX ids and SUSE
+# legacy spellings a corpus or small Factory package carries.
+# An unmodelled identifier refuses rather than comparing as
+# a plausible license; widening the set is a modelling
+# change, not a comparison outcome.
+LICENSE_IDS = {
+    "0BSD", "AGPL-3.0-only", "AGPL-3.0-or-later", "Apache-2.0",
+    "Artistic-2.0", "BSD-1-Clause", "BSD-2-Clause",
+    "BSD-3-Clause", "BSD-3-Clause-Clear", "BSL-1.0",
+    "CC-BY-4.0", "CC-BY-SA-4.0", "CC0-1.0", "CDDL-1.0",
+    "CDDL-1.1", "CPL-1.0", "ECL-2.0", "EPL-1.0", "EPL-2.0",
+    "EUPL-1.1", "EUPL-1.2", "GFDL-1.2-only",
+    "GFDL-1.2-or-later", "GFDL-1.3-only", "GFDL-1.3-or-later",
+    "GPL-1.0-only", "GPL-1.0-or-later", "GPL-2.0-only",
+    "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later",
+    "ISC", "LGPL-2.0-only", "LGPL-2.0-or-later",
+    "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only",
+    "LGPL-3.0-or-later", "LicenseRef-Public-Domain",
+    "MIT", "MIT-0", "MPL-1.1", "MPL-2.0", "MS-PL", "NCSA",
+    "OFL-1.1", "OpenSSL", "PHP-3.0", "PHP-3.01",
+    "PostgreSQL", "Python-2.0", "Ruby", "SUSE-Freeware",
+    "SUSE-GPL-2.0-with-openssl-exception",
+    "SUSE-GPL-3.0-with-openssl-exception",
+    "SUSE-MIT-Modern-Variant", "SUSE-NonFree",
+    "SUSE-Permissive", "SUSE-Public-Domain", "SUSE-X11",
+    "Unicode-DFS-2016", "Unlicense", "UPL-1.0", "Vim",
+    "W3C", "X11", "Zlib",
+}
+LICENSE_EXCEPTIONS = {
+    "389-exception", "Asterisk-exception",
+    "Autoconf-exception-2.0", "Autoconf-exception-3.0",
+    "Bison-exception-2.2", "Classpath-exception-2.0",
+    "CLISP-exception-2.0", "cryptsetup-OpenSSL-exception",
+    "DigiRule-FOSS-exception", "eCos-exception-2.0",
+    "Fawkes-Runtime-exception", "FLTK-exception",
+    "Font-exception-2.0", "freertos-exception-2.0",
+    "GCC-exception-2.0", "GCC-exception-2.0-note",
+    "GCC-exception-3.1", "gnu-javamail-exception",
+    "GPL-3.0-389-ds-base-exception",
+    "GPL-CC-1.0", "GStreamer-exception-2005",
+    "GStreamer-exception-2008", "i2p-gpl-java-exception",
+    "KiCad-libraries-exception",
+    "LGPL-3.0-linking-exception",
+    "Libtool-exception", "Linux-syscall-note",
+    "LLVM-exception", "LZMA-exception",
+    "mif-exception", "Nokia-Qt-exception-1.1",
+    "OCaml-LGPL-linking-exception",
+    "OCCT-exception-1.0", "OpenJDK-assembly-exception-1.0",
+    "openvpn-openssl-exception", "PS-or-PDF-font-exception-20170817",
+    "Qt-GPL-exception-1.0", "Qt-LGPL-exception-1.1",
+    "Qwt-exception-1.0", "SHL-2.0", "SHL-2.1",
+    "stunnel-exception", "SWI-exception",
+    "Swift-exception", "u-boot-exception-2.0",
+    "Universal-FOSS-exception-1.0", "vsftpd-openssl-exception",
+    "WxWindows-exception-3.1", "x11vnc-openssl-exception",
+}
+
+
+def license_ok(text):
+    """A known-identifier SPDX-style license expression."""
+    tokens = re.findall(r"\(|\)|[^\s()]+", text)
+    if not tokens or " ".join(tokens).replace("( ", "(").replace(
+        " )", ")"
+    ) != text.replace("( ", "(").replace(" )", ")"):
+        return False
+    expect_operand = True
+    after_with = False
+    depth = 0
+    for token in tokens:
+        if token == "(":
+            if not expect_operand:
+                return False
+            depth += 1
+        elif token == ")":
+            if expect_operand or depth == 0:
+                return False
+            depth -= 1
+            expect_operand = False
+        elif token in ("AND", "OR", "WITH"):
+            if expect_operand:
+                return False
+            expect_operand = True
+            after_with = token == "WITH"
+        else:
+            # The operand after WITH is an exception id; every
+            # other operand is a license id. Either way the
+            # identifier must be modelled: a shaped word is
+            # not a license.
+            known = (
+                LICENSE_EXCEPTIONS if after_with else LICENSE_IDS
+            )
+            if not expect_operand or token not in known:
+                return False
+            expect_operand = False
+            after_with = False
+    return depth == 0 and not expect_operand
+
+
+# The modelled group taxonomy: the classic SUSE group tree
+# leaves. A group is Unspecified, a leaf, or an interior
+# node of the tree (a less-specific category on the path
+# to a leaf); a shaped path below a known top that is no
+# node of the tree is not a group. Widening the tree is a
+# modelling change, not a comparison outcome.
+GROUP_LEAVES = {
+    "Amusements/Games/3D/Other", "Amusements/Games/3D/Race",
+    "Amusements/Games/3D/Shoot", "Amusements/Games/3D/Simulation",
+    "Amusements/Games/Action/Arcade", "Amusements/Games/Action/Breakout",
+    "Amusements/Games/Action/Other", "Amusements/Games/Action/Race",
+    "Amusements/Games/Action/Shoot", "Amusements/Games/Board/Card",
+    "Amusements/Games/Board/Chess", "Amusements/Games/Board/Other",
+    "Amusements/Games/Board/Pool", "Amusements/Games/Board/Puzzle",
+    "Amusements/Games/Logic", "Amusements/Games/Other",
+    "Amusements/Games/RPG", "Amusements/Games/Strategy/Other",
+    "Amusements/Games/Strategy/Real Time",
+    "Amusements/Games/Strategy/Turn Based", "Amusements/Teaching/Language",
+    "Amusements/Teaching/Mathematics", "Amusements/Teaching/Other",
+    "Amusements/Toys/Background", "Amusements/Toys/Clocks",
+    "Amusements/Toys/Graphics", "Amusements/Toys/Other",
+    "Amusements/Toys/Screensavers", "Development/Debug", "Development/Languages/C and C++",
+    "Development/Languages/Fortran", "Development/Languages/Go",
+    "Development/Languages/Haskell", "Development/Languages/Java",
+    "Development/Languages/Lua", "Development/Languages/NodeJS",
+    "Development/Languages/OCaml", "Development/Languages/Other",
+    "Development/Languages/Perl", "Development/Languages/PHP",
+    "Development/Languages/Python", "Development/Languages/Ruby",
+    "Development/Languages/Rust", "Development/Languages/Scheme",
+    "Development/Languages/Tcl", "Development/Libraries/C and C++",
+    "Development/Libraries/Cross", "Development/Libraries/GNOME",
+    "Development/Libraries/Haskell", "Development/Libraries/Java",
+    "Development/Libraries/KDE", "Development/Libraries/Other",
+    "Development/Libraries/Parallel", "Development/Libraries/Perl",
+    "Development/Libraries/PHP", "Development/Libraries/Python",
+    "Development/Libraries/Rust", "Development/Libraries/Tcl",
+    "Development/Libraries/X11", "Development/Libraries/YaST",
+    "Development/Sources", "Development/Tools/Building",
+    "Development/Tools/Debuggers", "Development/Tools/Doc Generators",
+    "Development/Tools/GUI Builders", "Development/Tools/IDE",
+    "Development/Tools/Navigators", "Development/Tools/Other",
+    "Development/Tools/Version Control", "Documentation/Howto",
+    "Documentation/HTML", "Documentation/Man", "Documentation/Other",
+    "Documentation/SUSE", "Hardware/Camera", "Hardware/Fax", "Hardware/ISDN",
+    "Hardware/Joystick", "Hardware/Mobile", "Hardware/Modem",
+    "Hardware/Other", "Hardware/Palm", "Hardware/Printing", "Hardware/Psion",
+    "Hardware/Radio", "Hardware/Scanner", "Hardware/TV", "Hardware/UPS",
+    "Hardware/Wifi", "Metapackages", "Productivity/Archiving/Backup",
+    "Productivity/Archiving/Compression", "Productivity/Clustering/Computing",
+    "Productivity/Clustering/HA", "Productivity/Databases/Clients",
+    "Productivity/Databases/Servers", "Productivity/Databases/Tools",
+    "Productivity/File utilities", "Productivity/Graphics/3D Editors",
+    "Productivity/Graphics/Bitmap Editors", "Productivity/Graphics/CAD",
+    "Productivity/Graphics/Convertors", "Productivity/Graphics/Other",
+    "Productivity/Graphics/Vector Editors", "Productivity/Graphics/Viewers",
+    "Productivity/Graphics/Visualization/Graph",
+    "Productivity/Graphics/Visualization/Other",
+    "Productivity/Graphics/Visualization/Raytracers",
+    "Productivity/Hamradio/Fax", "Productivity/Hamradio/Logging",
+    "Productivity/Hamradio/Morse", "Productivity/Hamradio/Other",
+    "Productivity/Hamradio/Packet", "Productivity/Hamradio/Psk31",
+    "Productivity/Hamradio/Satellite", "Productivity/Multimedia/CD/Grabbers",
+    "Productivity/Multimedia/CD/Players", "Productivity/Multimedia/CD/Record",
+    "Productivity/Multimedia/Other",
+    "Productivity/Multimedia/Sound/Editors and Convertors",
+    "Productivity/Multimedia/Sound/Midi",
+    "Productivity/Multimedia/Sound/Mixers",
+    "Productivity/Multimedia/Sound/Players",
+    "Productivity/Multimedia/Sound/Utilities",
+    "Productivity/Multimedia/Sound/Visualization",
+    "Productivity/Multimedia/Video/Editors and Convertors",
+    "Productivity/Multimedia/Video/Players",
+    "Productivity/Networking/AOLInstantMessenger",
+    "Productivity/Networking/Archie", "Productivity/Networking/Boot/Clients",
+    "Productivity/Networking/Boot/Servers",
+    "Productivity/Networking/Boot/Utilities",
+    "Productivity/Networking/Diagnostic",
+    "Productivity/Networking/DNS/Servers",
+    "Productivity/Networking/DNS/Utilities",
+    "Productivity/Networking/Email/Clients",
+    "Productivity/Networking/Email/Mailinglists",
+    "Productivity/Networking/Email/Servers",
+    "Productivity/Networking/Email/Utilities",
+    "Productivity/Networking/File-Sharing",
+    "Productivity/Networking/Ftp/Clients",
+    "Productivity/Networking/Ftp/Servers", "Productivity/Networking/ICQ",
+    "Productivity/Networking/Instant Messenger",
+    "Productivity/Networking/IRC", "Productivity/Networking/LDAP/Clients",
+    "Productivity/Networking/LDAP/Servers",
+    "Productivity/Networking/LDAP/Utilities",
+    "Productivity/Networking/Napster", "Productivity/Networking/News/Clients",
+    "Productivity/Networking/News/Servers",
+    "Productivity/Networking/News/Utilities", "Productivity/Networking/NFS",
+    "Productivity/Networking/NIS", "Productivity/Networking/Novell",
+    "Productivity/Networking/Other", "Productivity/Networking/PPP",
+    "Productivity/Networking/Radius/Clients",
+    "Productivity/Networking/Radius/Servers",
+    "Productivity/Networking/Routing", "Productivity/Networking/Samba",
+    "Productivity/Networking/Security", "Productivity/Networking/SSH",
+    "Productivity/Networking/System", "Productivity/Networking/Talk/Clients",
+    "Productivity/Networking/Talk/Servers",
+    "Productivity/Networking/Web/Browsers",
+    "Productivity/Networking/Web/Frontends",
+    "Productivity/Networking/Web/Proxy",
+    "Productivity/Networking/Web/Servers",
+    "Productivity/Networking/Web/Utilities", "Productivity/Office/Dictionary",
+    "Productivity/Office/Finance", "Productivity/Office/Management",
+    "Productivity/Office/Organizers", "Productivity/Office/Other",
+    "Productivity/Office/Spreadsheets", "Productivity/Office/Suite",
+    "Productivity/Office/Word Processor", "Productivity/Other",
+    "Productivity/Publishing/DocBook", "Productivity/Publishing/HTML/Editors",
+    "Productivity/Publishing/HTML/Tools", "Productivity/Publishing/Other",
+    "Productivity/Publishing/PDF", "Productivity/Publishing/Presentation",
+    "Productivity/Publishing/PS", "Productivity/Publishing/SGML",
+    "Productivity/Publishing/TeX/Base", "Productivity/Publishing/TeX/Fonts",
+    "Productivity/Publishing/TeX/Frontends",
+    "Productivity/Publishing/TeX/Utilities",
+    "Productivity/Publishing/Texinfo", "Productivity/Publishing/Troff",
+    "Productivity/Publishing/Word", "Productivity/Publishing/XML",
+    "Productivity/Scientific/Astronomy", "Productivity/Scientific/Chemistry",
+    "Productivity/Scientific/Electronics", "Productivity/Scientific/Math",
+    "Productivity/Scientific/Other", "Productivity/Scientific/Physics",
+    "Productivity/Security", "Productivity/Telephony/Clients",
+    "Productivity/Telephony/H323/Clients",
+    "Productivity/Telephony/H323/Servers",
+    "Productivity/Telephony/H323/Utilities", "Productivity/Telephony/Servers",
+    "Productivity/Telephony/SIP/Clients",
+    "Productivity/Telephony/SIP/Servers",
+    "Productivity/Telephony/SIP/Utilities",
+    "Productivity/Telephony/Utilities", "Productivity/Text/Convertors",
+    "Productivity/Text/Editors", "Productivity/Text/Spell",
+    "Productivity/Text/Utilities", "System/Base", "System/Benchmark",
+    "System/Boot", "System/Console", "System/Daemons", "System/Fhs",
+    "System/Filesystems", "System/Kernel", "System/Libraries",
+    "System/Localization", "System/Management", "System/Monitoring",
+    "System/Packages", "System/Shells", "System/Sound Daemons",
+    "System/Emulators/Other", "System/Emulators/PC", "System/GUI/GNOME",
+    "System/GUI/KDE", "System/GUI/LXDE", "System/GUI/Other",
+    "System/GUI/XFCE", "System/I18n/Chinese", "System/I18n/Japanese",
+    "System/I18n/Korean", "System/X11/Displaymanagers", "System/X11/Fonts",
+    "System/X11/Icons", "System/X11/Servers/XF86_3",
+    "System/X11/Servers/XF86_4", "System/X11/Terminals",
+    "System/X11/Utilities", "System/YaST",
+}
+GROUP_NODES = {
+    "/".join(leaf.split("/")[:depth])
+    for leaf in GROUP_LEAVES
+    for depth in range(1, len(leaf.split("/")) + 1)
+}
+
+
+def group_ok(text):
+    """Unspecified, or a node of the modelled group tree."""
+    return text == "Unspecified" or text in GROUP_NODES
+
+
+def summary_ok(text):
+    """A summary is words: at least two word tokens, and no
+    punctuation-only token riding along."""
+    words = re.findall(r"[A-Za-z][A-Za-z'-]*", text)
+    return (
+        len(words) >= 2
+        and sum(len(word) >= 2 for word in words) >= 2
+        and all(
+            any(char.isalnum() for char in token)
+            or token in ("&", "+", "-")
+            for token in text.split(" ")
+        )
+    )
+
+
+# Punctuation-only tokens that occur in prose (bullets,
+# dashes, comparison and arrow operators, separators) and,
+# for script lines, shell operators. Any other token with
+# no alphanumeric content -- a ?? or !! cluster riding with
+# real words -- is shaped punctuation, not text or script.
+PROSE_PUNCT_TOKENS = {
+    "-", "--", "&", "+", "=", "<", ">", "<=", ">=", "==",
+    "!=", "..", "...", "*", "**", "|", "->", "=>", "::",
+    "/", "//", "/*", "*/", "#", ":", ";", "(", ")", "[",
+    "]", "{", "}", ",", ".", "'", '"', "`", "~", "^", "%",
+    "$", "@", "_", "\\",
+}
+SCRIPT_PUNCT_TOKENS = PROSE_PUNCT_TOKENS | {
+    "&&", "||", ">>", "<<", ";;", ";;&", ";&", "[[", "]]",
+    "((", "))", "$@", "$*", "$?", "$#", "$!", "$-", "$$",
+    "$_", "!", "&>", ">&", "<&", "*)", "+=", "-=", "*=",
+    "/=", "%=", ":=", "===", "!==", "##", "%%", "#!",
+}
+
+
+def punctuation_token_ok(token, script=False):
+    """One free-text token: alnum-bearing, or a modelled
+    punctuation token for its block kind."""
+    if not token or any(char.isalnum() for char in token):
+        return True
+    if re.fullmatch(r"([-_=*~.])\1{2,}", token):
+        return True
+    allowed = SCRIPT_PUNCT_TOKENS if script else PROSE_PUNCT_TOKENS
+    return token in allowed
+
+
+def text_block_ok(body, min_words):
+    """A free-text block (description, changelog text) is
+    text: every non-blank line carries alphanumeric content
+    (a separator rule aside), no line is meta-shaped, no
+    token is shaped punctuation, and the block carries at
+    least min_words real words. Punctuation alone, or one
+    shouted word, is not a description or a changelog."""
+    words = 0
+    for line in body:
+        if not printable_line(line) or META_SHAPED_RE.match(line):
+            return False
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if re.fullmatch(r"[-_=*~]{3,}", stripped):
+            continue
+        if not any(char.isalnum() for char in stripped):
+            return False
+        for token in stripped.split(" "):
+            if not punctuation_token_ok(token):
+                return False
+        words += len(re.findall(r"[A-Za-z]{2,}", stripped))
+    return words >= min_words
+
+
+def parsed_url(text):
+    """urlparse that never raises: a malformed bracketed host
+    (``http://[``) is a ValueError from urlparse/hostname, and
+    in a field validator that is simply an invalid value --
+    a per-arm metadata problem, never an exception aborting
+    the comparison and losing the remaining differences."""
+    try:
+        parsed = urlparse(text)
+        # hostname access itself raises on a malformed
+        # bracketed host; force it inside the guard.
+        _ = parsed.hostname
+    except ValueError:
+        return None
+    return parsed
+
+
+def url_ok(text):
+    if text == "(none)":
+        return True
+    if not printable_line(text) or " " in text:
+        return False
+    parsed = parsed_url(text)
+    return (
+        parsed is not None
+        and parsed.scheme in ("http", "https")
+        and bool(parsed.hostname)
+        and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", parsed.hostname))
+        and "." in parsed.hostname
+    )
+
+
+def vendor_ok(text):
+    if text == "(none)":
+        return True
+    parsed = parsed_url(text)
+    return (
+        parsed is not None
+        and parsed.scheme == "obs"
+        and bool(parsed.hostname)
+        and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", parsed.hostname))
+        and parsed.path.startswith("/")
+        and project_path_ok(parsed.path[1:])
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
+def dep_name_ok(name):
+    """A dependency capability name in its plausible domain."""
+    if name.startswith("/"):
+        return path_components_ok(name[1:].split("/"))
+    if name.startswith("rpmlib("):
+        return bool(re.fullmatch(r"rpmlib\([A-Za-z][A-Za-z0-9]*\)", name))
+    return bool(
+        re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._+~^-]*"
+            r"(?:\([A-Za-z0-9._+~^-]*\))?"
+            r"(?:\([A-Za-z0-9]+\))?",
+            name,
+        )
+    )
+
+
+def path_components_ok(components):
+    """Payload path components: name characters, alnum-bearing."""
+    return bool(components) and all(
+        component not in ("", ".", "..")
+        and re.fullmatch(r"[A-Za-z0-9._+~^@%-]+", component)
+        and any(char.isalnum() for char in component)
+        for component in components
+    )
+
+
+def meta_problems(text, filename, package):
+    """Shape errors in one rpm meta evidence text.
+
+    The head fields must appear exactly once, in query-format
+    order, with values in domain and agreeing with the rpm
+    filename and snapshot package; dependency lines must
+    parse in kind order without duplicates; changelog
+    entries must carry a plausible time and author, newest
+    first; scriptlet sections must parse as scriptlet blocks.
+    Garbage identical in both arms is broken evidence in its
+    arm, however identical the other arm is.
+    """
+    parsed_file = parse_rpm_filename(filename)
+    if parsed_file is None:
+        return [f"rpm filename does not parse: {filename!r}"]
+    problems = []
+    if not text.endswith("\n") or "\r" in text:
+        problems.append("meta lacks a final newline or carries CR")
+    lines = text.splitlines()
+    pos = 0
+    values = {}
+
+    class ShapeAbort(Exception):
+        """First structural failure ends meta validation: the
+        remaining lines are unmodelled, and reporting every
+        subsequent field as missing only buries the cause."""
+
+    def field(name, value_ok):
+        nonlocal pos
+        if pos >= len(lines) or not lines[pos].startswith(f"{name} "):
+            problems.append(f"meta lacks {name} field in order")
+            raise ShapeAbort
+        value = lines[pos][len(name) + 1:]
+        values[name] = value
+        if (
+            value != value.strip()
+            or not printable_line(value)
+            or not value_ok(value)
+        ):
+            problems.append(f"meta {name} value is implausible: {value!r}")
+        pos += 1
+
+    def sourcerpm_ok(value):
+        if parsed_file["src"]:
+            return value == "(none)"
+        source = parse_rpm_filename(value)
+        return (
+            source is not None
+            and source["src"]
+            and source["version"] == parsed_file["version"]
+            and source["release"] == parsed_file["release"]
+            and source["name"] == package
+        )
+
+    try:
+        field(
+            "NAME",
+            lambda v: v == parsed_file["name"]
+            and binary_name_ok(filename, package),
+        )
+        field("VERSION", lambda v: v == parsed_file["version"])
+        field("RELEASE", lambda v: v == parsed_file["release"])
+        field(
+            "EPOCH",
+            lambda v: v == "(none)"
+            or canonical_int(v, 0, 2**31 - 1) is not None,
+        )
+        field(
+            "ARCH",
+            lambda v: v in ARCHES
+            and (parsed_file["src"] or v == parsed_file["arch"]),
+        )
+        field("SOURCERPM", sourcerpm_ok)
+        field("SUMMARY", summary_ok)
+        if pos < len(lines) and lines[pos] == "DESCRIPTION":
+            pos += 1
+            body = []
+            # Free-text body until the LICENSE field; a body
+            # line shaped like meta structure ends the modelled
+            # description and refuses.
+            while pos < len(lines) and not lines[pos].startswith("LICENSE "):
+                body.append(lines[pos])
+                pos += 1
+            if not text_block_ok(body, 3):
+                problems.append("meta DESCRIPTION body is implausible")
+        else:
+            problems.append("meta lacks DESCRIPTION field in order")
+            return problems
+        field("LICENSE", license_ok)
+        field("GROUP", group_ok)
+        field("URL", url_ok)
+        field("VENDOR", vendor_ok)
+        field(
+            "DISTRIBUTION",
+            lambda v: v == "(none)" or project_path_ok(v),
+        )
+        field(
+            "PACKAGER",
+            lambda v: v == "(none)"
+            or author_ok(v)
+            or bool(re.fullmatch(r"[A-Za-z][A-Za-z .'-]*", v)),
+        )
+        field("PAYLOADFORMAT", lambda v: v == "cpio")
+        field(
+            "PAYLOADCOMPRESSOR",
+            lambda v: v in ("gzip", "zstd"),
+        )
+
+        def payloadflags_ok(value):
+            # The flag domain follows the compressor: a gzip
+            # level, or a zstd level with thread count.
+            if values.get("PAYLOADCOMPRESSOR") == "gzip":
+                return bool(re.fullmatch(r"[1-9]", value))
+            if values.get("PAYLOADCOMPRESSOR") == "zstd":
+                match = re.fullmatch(r"(2[0-2]|1[0-9]|[1-9])T([0-9]+)", value)
+                return bool(match) and canonical_int(
+                    match.group(2), 0, 1024
+                ) is not None
+            return False
+
+        field("PAYLOADFLAGS", payloadflags_ok)
+
+        deps = []
+        seen_deps = set()
+        kind_index = -1
+        while pos < len(lines):
+            line = lines[pos]
+            dep = next(
+                (name for name in META_DEP_FIELDS if line.startswith(f"{name} ")),
+                None,
+            )
+            if dep is None:
+                break
+            if META_DEP_FIELDS.index(dep) < kind_index:
+                problems.append(f"meta {dep} line is out of kind order")
+            kind_index = max(kind_index, META_DEP_FIELDS.index(dep))
+            if line in seen_deps:
+                problems.append(f"meta {dep} line is duplicated: {line!r}")
+            seen_deps.add(line)
+            parts = line[len(dep) + 1:].split(" ")
+            flags = (
+                canonical_int(parts[1], 0, 2**30 - 1)
+                if len(parts) in (2, 3)
+                else None
+            )
+            version = parts[2] if len(parts) == 3 else ""
+            sense = flags & DEP_SENSE_MASK if flags is not None else None
+            if (
+                len(parts) not in (2, 3)
+                or not dep_name_ok(parts[0])
+                or (
+                    dep in ("FILETRIGGER", "TRANSFILETRIGGER")
+                    and not parts[0].startswith("/")
+                )
+                or flags is None
+                or flags & ~DEP_KNOWN_BITS
+                or flags & ~(
+                    DEP_SENSE_MASK | DEP_KIND_BITS[dep]
+                )
+                or sense not in DEP_SENSES
+                or (sense == 0 and version)
+                or (sense != 0 and not evr_ok(version))
+                or (
+                    parts[0].startswith("rpmlib(")
+                    and not (flags & DEP_RPMLIB_BIT and sense == 10)
+                )
+                or (
+                    not parts[0].startswith("rpmlib(")
+                    and flags is not None
+                    and flags & DEP_RPMLIB_BIT
+                )
+                or (
+                    # rpm generates config(name) only as this
+                    # rpm's own PROVIDES at sense = with the
+                    # CONFIG bit; a config() name in any other
+                    # shape (another sense, kind, or package,
+                    # or without the bit), and the bit on any
+                    # other name, is shaped garbage.
+                    flags is not None
+                    and (
+                        parts[0].startswith("config(")
+                        or flags & DEP_CONFIG_BIT
+                    )
+                    and not (
+                        dep == "PROVIDES"
+                        and parts[0] == f"config({values.get('NAME')})"
+                        and sense == 8
+                        and flags & DEP_CONFIG_BIT
+                    )
+                )
+                or (
+                    flags is not None
+                    and flags & DEP_INTERP_BIT
+                    and not parts[0].startswith("/")
+                )
+            ):
+                problems.append(f"meta {dep} line does not parse: {line!r}")
+            else:
+                deps.append((dep, parts[0], flags, version))
+            pos += 1
+
+        # Cross-field domains: the rpm provides itself at its
+        # own EVR, and the rpmlib capabilities agree with the
+        # payload compressor and the binary/source shape.
+        epoch = values.get("EPOCH", "(none)")
+        own_evr = (
+            f"{values.get('VERSION')}-{values.get('RELEASE')}"
+            if epoch == "(none)"
+            else f"{epoch}:{values.get('VERSION')}-{values.get('RELEASE')}"
+        )
+        if not any(
+            dep == "PROVIDES"
+            and name == values.get("NAME")
+            and flags & DEP_SENSE_MASK == 8
+            and version == own_evr
+            for dep, name, flags, version in deps
+        ):
+            problems.append("meta lacks the self PROVIDES at its own EVR")
+        rpmlib_names = {
+            name for dep, name, _flags, _version in deps
+            if dep == "REQUIRES" and name.startswith("rpmlib(")
+        }
+        for required in (
+            "rpmlib(CompressedFileNames)",
+            "rpmlib(FileDigests)",
+        ):
+            if required not in rpmlib_names:
+                problems.append(f"meta lacks REQUIRES {required}")
+        if (values.get("PAYLOADCOMPRESSOR") == "zstd") != (
+            "rpmlib(PayloadIsZstd)" in rpmlib_names
+        ):
+            problems.append(
+                "meta PAYLOADCOMPRESSOR disagrees with rpmlib requires"
+            )
+        if any(
+            name.startswith("rpmlib(PayloadIs")
+            and name != "rpmlib(PayloadIsZstd)"
+            for name in rpmlib_names
+        ):
+            problems.append("meta rpmlib payload compressor is unmodelled")
+        if parsed_file["src"] == (
+            "rpmlib(PayloadFilesHavePrefix)" in rpmlib_names
+        ):
+            problems.append(
+                "meta rpmlib(PayloadFilesHavePrefix) disagrees "
+                "with the rpm shape"
+            )
+
+        changelog_times = []
+        seen_entries = set()
+        while pos < len(lines) and lines[pos].startswith("CHANGELOG "):
+            rest = lines[pos][len("CHANGELOG "):]
+            stamp, space, author = rest.partition(" ")
+            when = canonical_int(stamp, CHANGELOG_MIN, EPOCH_MAX)
+            if not space or when is None or not author_ok(author):
+                problems.append(
+                    f"meta CHANGELOG line does not parse: {lines[pos]!r}"
+                )
+            else:
+                if changelog_times and when > changelog_times[-1]:
+                    problems.append("meta CHANGELOG entries are out of order")
+                changelog_times.append(when)
+            pos += 1
+            body = []
+            while pos < len(lines) and not lines[pos].startswith(
+                "CHANGELOG "
+            ) and lines[pos] != "SCRIPTS":
+                body.append(lines[pos])
+                pos += 1
+            if not text_block_ok(body, 2):
+                problems.append("meta CHANGELOG text is implausible")
+            entry = (rest, "\n".join(body))
+            if entry in seen_entries:
+                problems.append("meta CHANGELOG entry is duplicated")
+            seen_entries.add(entry)
+
+        for section in META_SECTIONS:
+            if pos >= len(lines) or lines[pos] != section:
+                problems.append(f"meta lacks {section} section in order")
+                return problems
+            pos += 1
+            following = META_SECTIONS[META_SECTIONS.index(section) + 1:]
+            body = []
+            while pos < len(lines) and lines[pos] not in following:
+                body.append(lines[pos])
+                pos += 1
+            problems.extend(scriptlet_problems(section, body))
+        if pos != len(lines):
+            problems.append(f"meta has trailing unmodelled lines: {lines[pos]!r}")
+        return problems
+    except ShapeAbort:
+        return problems
+
+
+# The modelled scriptlet interpreters: a shell or language
+# interpreter in a system bin directory. A path elsewhere,
+# or an unmodelled basename, is not an interpreter rpm
+# generated the scriptlet for.
+INTERPRETER_NAMES = {
+    "sh", "bash", "dash", "zsh", "ksh", "python", "python3",
+    "perl", "ruby", "lua", "node", "php",
+}
+
+
+def interpreter_ok(path):
+    directory, _slash, name = path.rpartition("/")
+    return directory in ("/bin", "/usr/bin") and (
+        name in INTERPRETER_NAMES
+        or bool(re.fullmatch(r"(python3|perl|ruby|lua|php)[0-9.]*", name))
+    )
+
+
+# The modelled scriptlet programs, by directory: the
+# helper a %post -p program form names. An unmodelled
+# basename in a system directory is no more a program rpm
+# generated than an unmodelled interpreter; widening the
+# set is a modelling change, not a comparison outcome.
+PROGRAM_NAMES = {
+    "/sbin": {"ldconfig"},
+    "/usr/sbin": {"ldconfig"},
+}
+
+
+def program_ok(path):
+    """A scriptlet program: a modelled helper in its
+    system directory, not an arbitrary path."""
+    directory, _slash, name = path.rpartition("/")
+    return name in PROGRAM_NAMES.get(directory, set())
+
+
+def script_line_ok(line):
+    """One scriptlet body line is a script line: blank and
+    shell-structure lines aside, it carries alphanumeric
+    content and no shaped-punctuation token."""
+    if not printable_line(line) or META_SHAPED_RE.match(line):
+        return False
+    stripped = line.strip()
+    if not stripped or stripped in ("}", ")", ";;", "EOF"):
+        return True
+    if not any(char.isalnum() for char in stripped):
+        return False
+    return all(
+        punctuation_token_ok(token, script=True)
+        for token in stripped.split(" ")
+    )
+
+
+def scriptlet_problems(section, body):
+    """Shape errors in one scriptlet section body.
+
+    The body is scriptlet blocks: a modelled header line
+    (kind, interpreter, trigger condition) and free-text
+    script lines. Garbage before the first header, an
+    unmodelled kind, a duplicate kind, or a meta-shaped
+    script line refuses; trailing garbage after the last
+    section is a body without a header, not a script.
+    """
+    if section == "SCRIPTS":
+        kinds = SCRIPT_KINDS
+        header_re = re.compile(
+            r"(" + "|".join(kinds) + r") (scriptlet \(using "
+            r"(/[A-Za-z0-9._/-]+)\):|program: (/[A-Za-z0-9._/-]+))"
+        )
+    elif section == "TRIGGERS":
+        kinds = TRIGGER_KINDS
+        header_re = re.compile(
+            r"(" + "|".join(kinds) + r") scriptlet \(using "
+            r"(/[A-Za-z0-9._/-]+)\) -- (.+):"
+        )
+    else:
+        kinds = FILETRIGGER_KINDS
+        header_re = re.compile(
+            r"(" + "|".join(kinds) + r") scriptlet \(using "
+            r"(/[A-Za-z0-9._/-]+)\) -- (/[^\s:]+):"
+        )
+    problems = []
+    seen_kinds = set()
+    current = None
+    current_lines = []
+
+    def close_block():
+        if current is not None and not current.endswith(" program"):
+            if not any(line.strip() for line in current_lines):
+                problems.append(
+                    f"meta {section} scriptlet {current!r} has no body"
+                )
+
+    for line in body:
+        match = header_re.fullmatch(line)
+        if match:
+            close_block()
+            kind = match.group(1)
+            if section == "SCRIPTS" and match.group(4):
+                kind = f"{kind} program"
+            if kind in seen_kinds:
+                problems.append(
+                    f"meta {section} scriptlet kind is duplicated: {kind!r}"
+                )
+            seen_kinds.add(kind)
+            if section == "SCRIPTS":
+                path_ok = (
+                    program_ok(match.group(4))
+                    if match.group(4)
+                    else interpreter_ok(match.group(3))
+                )
+            else:
+                path_ok = interpreter_ok(match.group(2))
+            if not path_ok:
+                problems.append(
+                    f"meta {section} scriptlet interpreter is "
+                    f"unmodelled: {line!r}"
+                )
+            if section == "TRIGGERS":
+                condition = match.group(3).split(" ")
+                if not (
+                    len(condition) == 1 and dep_name_ok(condition[0])
+                    or len(condition) == 3
+                    and dep_name_ok(condition[0])
+                    and condition[1] in ("<", "<=", "=", ">=", ">")
+                    and evr_ok(condition[2])
+                ):
+                    problems.append(
+                        f"meta {section} trigger condition does not "
+                        f"parse: {line!r}"
+                    )
+            if section == "FILETRIGGERS" and not path_components_ok(
+                match.group(3)[1:].split("/")
+            ):
+                problems.append(
+                    f"meta {section} trigger path does not parse: {line!r}"
+                )
+            current = kind
+            current_lines = []
+            continue
+        if current is None:
+            problems.append(
+                f"meta {section} body is not a scriptlet block: {line!r}"
+            )
+            continue
+        if not script_line_ok(line):
+            problems.append(
+                f"meta {section} scriptlet line is implausible: {line!r}"
+            )
+        current_lines.append(line)
+    close_block()
+    return problems
+
+
+def payload_problems_and_rows(text, filename, package):
+    """(shape errors, normalized rows) for one --dump evidence.
+
+    A row is exactly the eleven --dump fields, each in its
+    value domain and consistent with the others: a binary
+    rpm's paths are absolute, a source rpm's are relative
+    source names including the package spec, mode/digest/
+    size/rdev/symlink-target agree with the file type, and
+    rows are path-sorted without duplicates. Anything else
+    is a shape error for its arm, never retained verbatim:
+    identical broken dumps in both arms are broken evidence,
+    not parity. An empty payload is broken evidence too:
+    every corpus rpm ships files.
+    """
+    parsed_file = parse_rpm_filename(filename)
+    if parsed_file is None:
+        return [f"rpm filename does not parse: {filename!r}"], []
+    problems = []
+    rows = []
+    if text and not text.endswith("\n"):
+        problems.append("payload lacks a final newline")
+    seen = set()
+    previous_path = None
+    regular_rows = 0
+    for line in text.splitlines():
+        if not line.strip():
+            problems.append("payload carries a blank line")
+            continue
+        fields = line.split()
+        # path size mtime digest mode owner group isconfig isdoc
+        # rdev symlink-target; paths carry no spaces in this
+        # corpus, so a twelfth field is unmodelled evidence.
+        if len(fields) != 11:
+            problems.append(f"payload row is not 11 fields: {line!r}")
+            continue
+        (path, size, mtime, digest, mode, owner, group,
+         isconfig, isdoc, rdev, symlink) = fields
+        size_value = canonical_int(size, 0, 2**34)
+        mtime_value = canonical_int(mtime, EPOCH_MIN, EPOCH_MAX)
+        mode_value = None
+        if re.fullmatch(r"0[0-7]+", mode):
+            candidate = int(mode, 8)
+            # --dump prints the mode as 0 followed by its octal
+            # form; any other spelling is shaped garbage.
+            if mode == "0" + format(candidate, "o"):
+                mode_value = candidate
+        file_type = mode_value & 0o170000 if mode_value is not None else None
+        perms = mode_value & 0o7777 if mode_value is not None else None
+        if parsed_file["src"]:
+            path_ok = (
+                "/" not in path and path_components_ok([path])
+            )
+        else:
+            path_ok = path.startswith("/") and path_components_ok(
+                path[1:].split("/")
+            )
+        target_ok = True
+        if file_type == 0o120000:
+            target_components = symlink.lstrip("/").split("/")
+            target_ok = (
+                symlink != "X"
+                and all(
+                    component == ".."
+                    or component == "."
+                    or (
+                        re.fullmatch(
+                            r"[A-Za-z0-9._+~^@%-]+", component
+                        )
+                        and any(char.isalnum() for char in component)
+                    )
+                    for component in target_components
+                )
+                and size_value == len(symlink)
+            )
+        bad = (
+            not path_ok
+            or size_value is None
+            or mtime_value is None
+            or not DIGEST_RE.fullmatch(digest)
+            or file_type
+            not in (0o100000, 0o040000, 0o120000, 0o010000,
+                    0o020000, 0o060000)
+            or not OWNER_RE.fullmatch(owner)
+            or not OWNER_RE.fullmatch(group)
+            or isconfig not in ("0", "1")
+            or isdoc not in ("0", "1")
+            or (isconfig == "1" and isdoc == "1")
+            or (isconfig == "1" and file_type != 0o100000)
+            or (isdoc == "1" and file_type not in (0o100000, 0o040000))
+            or not target_ok
+            or (
+                file_type == 0o100000
+                and (
+                    symlink != "X"
+                    or rdev != "0"
+                    or perms == 0
+                    or (size_value == 0 and digest != EMPTY_SHA256)
+                    or (
+                        size_value not in (None, 0)
+                        and digest in ("0" * 64, EMPTY_SHA256)
+                    )
+                )
+            )
+            or (
+                file_type in (0o040000, 0o010000, 0o020000, 0o060000)
+                and (
+                    symlink != "X"
+                    or size_value != 0
+                    or digest != "0" * 64
+                    or perms == 0
+                )
+            )
+            or (file_type == 0o040000 and not perms & 0o111)
+            or (
+                file_type in (0o040000, 0o010000)
+                and rdev != "0"
+            )
+            or (
+                file_type in (0o020000, 0o060000)
+                and canonical_int(rdev, 1, 2**32 - 1) is None
+            )
+            or (file_type == 0o120000 and (perms != 0o777 or rdev != "0"
+                                           or digest != "0" * 64))
+        )
+        if bad:
+            problems.append(f"payload row does not parse: {line!r}")
+            continue
+        if path in seen:
+            problems.append(f"payload path is duplicated: {path!r}")
+            continue
+        if previous_path is not None and path < previous_path:
+            problems.append(f"payload rows are out of order at {path!r}")
+        seen.add(path)
+        previous_path = path
+        if file_type == 0o100000:
+            regular_rows += 1
+        # Drop the mtime column: build-time file mtimes are not
+        # parity evidence.
+        rows.append(" ".join([path, size, digest, mode, owner, group,
+                              isconfig, isdoc, rdev, symlink]))
+    if not rows and not problems:
+        problems.append("payload is empty")
+    if rows and not regular_rows:
+        problems.append("payload carries no regular file")
+    if parsed_file["src"] and rows and f"{package}.spec" not in seen:
+        problems.append(
+            f"payload lacks the source spec {package + '.spec'!r}"
+        )
+    return problems, rows
+
+
+def token_ok(value):
+    return bool(TOKEN_RE.fullmatch(value))
+
+
+def normalized_meta(text, filename, package):
+    """Meta text with the scheduler incarnation dropped.
+
+    Only the modelled fields that carry the arm release
+    normalize: RELEASE, SOURCERPM, own-package dependency
+    EVRs at the arm EVR, and a changelog author EVR suffix
+    at the arm EVR. Every other line compares verbatim, so
+    an external dependency at a coincidental EVR, or any
+    other meta difference, still diffs.
+    """
+    parsed = parse_rpm_filename(filename)
+    if parsed is None:
+        return text
+    counter, bcnt = release_incarnation(parsed["release"])
+    if counter is None:
+        return text
+    own_evr = f"{parsed['version']}-{parsed['release']}"
+    norm_evr = f"{parsed['version']}-{bcnt}"
+    out = []
+    for line in text.splitlines():
+        if line == f"RELEASE {parsed['release']}":
+            line = f"RELEASE {bcnt}"
+        elif line.startswith("SOURCERPM "):
+            line = "SOURCERPM " + normalized_rpm_name(
+                line[len("SOURCERPM "):]
+            )
+        elif line.startswith("CHANGELOG ") \
+                and line.endswith(f" - {own_evr}"):
+            line = line[: -len(own_evr)] + norm_evr
+        else:
+            parts = line.split(" ")
+            if len(parts) == 4 and parts[0] in META_DEP_FIELDS:
+                dep_name = parts[1]
+                base = dep_name.split("(", 1)[0]
+                if base == "config" and dep_name.startswith(
+                    "config("
+                ):
+                    base = dep_name[len("config("):].split(")", 1)[0]
+                own = (
+                    base == package
+                    or base.startswith(f"{package}-")
+                )
+                epoch, colon, evr = parts[3].rpartition(":")
+                if own and (parts[3] == own_evr or evr == own_evr):
+                    version = (
+                        f"{epoch}:{norm_evr}" if colon else norm_evr
+                    )
+                    line = " ".join([parts[0], parts[1], parts[2], version])
+        out.append(line)
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+
+def normalized_payload_rows(rows, filename, package):
+    """Payload rows with the SRPM spec stamp dropped.
+
+    The stamped spec in the source rpm carries the arm
+    release, so its digest differs by incarnation alone
+    (proven: the spec diff is the Release line). Its path,
+    size, mode, and ownership still compare; every other
+    payload digest compares exact.
+    """
+    parsed = parse_rpm_filename(filename)
+    if parsed is None or not parsed["src"]:
+        return rows
+    counter, _bcnt = release_incarnation(parsed["release"])
+    if counter is None:
+        return rows
+    out = []
+    for row in rows:
+        fields = row.split(" ")
+        if fields[0] == f"{package}.spec":
+            fields[2] = "incarnation-stamped-spec"
+            row = " ".join(fields)
+        out.append(row)
+    return out
+
+
+def normalized_rpmlint(text):
+    """rpmlint.log with run timing dropped.
+
+    The check-time report and the summary duration are how
+    long rpmlint took in each arm, not findings. Every
+    finding, count, and frame line compares verbatim.
+    """
+    out = []
+    in_time_report = False
+    for line in text.splitlines():
+        if line.startswith("Check time report"):
+            in_time_report = True
+            continue
+        if in_time_report:
+            if line.strip():
+                continue
+            in_time_report = False
+            continue
+        line = re.sub(
+            r"; has taken [0-9]+\.[0-9] s ?$",
+            "; has taken <time> s",
+            line,
+        )
+        out.append(line)
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+
+def canonical_markers(markers):
+    """Log markers for cross-arm comparison.
+
+    Wrote names normalize by incarnation and the Wrote set
+    sorts: rpmbuild packaging order is not a stage
+    sequence. Every other marker keeps its exact order.
+    """
+    wrote = sorted(
+        "wrote " + normalized_rpm_name(name.split(" ", 1)[1])
+        for name in markers if name.startswith("wrote ")
+    )
+    out = []
+    inserted = False
+    for name in markers:
+        if name.startswith("wrote "):
+            if not inserted:
+                out.extend(wrote)
+                inserted = True
+            continue
+        out.append(name)
+    return out
+
+
+# The one evidence-shape boundary: every rpm evidence kind is
+# validated through here before comparison, with the rpm
+# filename and snapshot package as context, so a new kind
+# cannot compare verbatim without a declared shape.
+EVIDENCE_VALIDATORS = {
+    "meta": lambda text, filename, package: (
+        meta_problems(text, filename, package),
+        text,
+    ),
+    "payload": payload_problems_and_rows,
+}
+
+
+# Build-log stage sections in execution order. An Executing
+# line naming anything else is unmodelled log evidence.
+LOG_SECTIONS = {
+    "%mkbuilddir": 0,
+    "%prep": 1,
+    "%generate_buildrequires": 2,
+    "%build": 3,
+    "%install": 4,
+    "%check": 5,
+    "%clean": 6,
+    "rmbuild": 7,
+}
+
+
+def log_markers(text, package):
+    """(canonical stage markers, shape problems) for one log.
+
+    Markers compare across arms; the sequence itself must
+    also be a plausible build: one started first, sections
+    in execution order, Wrote lines naming this package's
+    rpms, and exactly one terminal marker last. A marker
+    line without the obs-build elapsed prefix, or naming
+    another package's spec, is shaped garbage, not a stage.
+    """
+    spec = f"{package}.spec"
+    markers = []
+    problems = []
+    for raw in text.splitlines():
+        prefix = re.match(r"^\[\s*[0-9]+s\]\s?", raw)
+        line = raw[prefix.end():] if prefix else raw
+
+        def marker(name):
+            if not prefix:
+                problems.append(
+                    f"log marker lacks the elapsed prefix: {raw!r}"
+                )
+            markers.append(name)
+
+        # An init refusal logs the generic recipe name before
+        # the spec is resolved; both spellings are the marker.
+        # Any other spec named in a stage line is not this
+        # package's build.
+        stage = re.search(
+            r'(started|finished|failed) "build ([^"]+)"', line
+        )
+        building = re.search(r"----- building (\S+)", line)
+        if stage:
+            if stage.group(2) in (spec, "recipe"):
+                marker(stage.group(1))
+            else:
+                problems.append(
+                    f"log stage names another spec: {raw!r}"
+                )
+        elif building:
+            if building.group(1) in (spec, "recipe"):
+                marker("building")
+            else:
+                problems.append(
+                    f"log building line names another spec: {raw!r}"
+                )
+        else:
+            section = re.search(r"Executing\((%?[A-Za-z0-9_]+)\):", line)
+            wrote = re.search(r"^Wrote:\s+(\S+)$", line.strip())
+            if section:
+                if section.group(1) in LOG_SECTIONS:
+                    marker(f"section {section.group(1)}")
+                else:
+                    problems.append(
+                        f"log section is unmodelled: {raw!r}"
+                    )
+            elif wrote:
+                basename = Path(wrote.group(1)).name
+                if binary_name_ok(basename, package) and basename.endswith(
+                    ".rpm"
+                ):
+                    marker(f"wrote {basename}")
+                else:
+                    problems.append(
+                        f"log Wrote line names another rpm: {raw!r}"
+                    )
+            elif "RPM build errors:" in line:
+                marker("rpm-build-errors")
+    if markers:
+        terminals = [
+            name for name in markers if name in ("finished", "failed")
+        ]
+        if markers[0] != "started" or markers.count("started") != 1:
+            problems.append("log markers do not start with one started")
+        if len(terminals) != 1 or markers[-1] not in (
+            "finished",
+            "failed",
+        ):
+            problems.append("log markers lack one terminal marker last")
+        if markers.count("building") > 1:
+            problems.append("log markers duplicate building")
+        if "building" in markers and markers.index("building") != 1:
+            problems.append("log building marker is out of place")
+        section_order = [
+            LOG_SECTIONS[name.split(" ", 1)[1]]
+            for name in markers
+            if name.startswith("section ")
+        ]
+        if section_order != sorted(set(section_order)):
+            problems.append("log section markers are duplicated or "
+                            "out of order")
+        wrote = [name for name in markers if name.startswith("wrote ")]
+        if len(wrote) != len(set(wrote)):
+            problems.append("log Wrote markers are duplicated")
+        # Wrote lines are the packaging step: after %install,
+        # and no build section follows them except the
+        # obs-build rmbuild cleanup. A Wrote before the build
+        # or a section after packaging is not this build.
+        if wrote:
+            first_wrote = min(
+                markers.index(name) for name in wrote
+            )
+            if "section %install" in markers and markers.index(
+                "section %install"
+            ) > first_wrote:
+                problems.append("log Wrote markers precede %install")
+            if any(
+                name.startswith("section ")
+                and name != "section rmbuild"
+                for name in markers[first_wrote:]
+            ):
+                problems.append("log section markers follow Wrote")
+        if markers.count("rpm-build-errors") > 1 or (
+            "rpm-build-errors" in markers
+            and terminals != ["failed"]
+        ):
+            problems.append("log rpm-build-errors marker is out of place")
+    return markers, problems
+
+
+def file_digest(path):
+    """Hex digest, or None when the file cannot be read."""
+    digest = hashlib.sha256()
+    try:
+        with os.fdopen(_open_regular(path), "rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+    except (OSError, ValueError):
+        return None
+    return digest.hexdigest()
+
+
+def compare(
+    stock_dir,
+    engine_dir,
+    project=EXPECTED_PROJECT,
+    repository=EXPECTED_REPOSITORY,
+    arch=EXPECTED_ARCH,
+):
+    """Return (package, differences); empty differences is clean.
+
+    project/repository/arch are the expected corpus identity
+    threaded into the _buildenv/_statistics evidence checks.
+    """
+    stock, stock_problems = load_snapshot(stock_dir)
+    engine, engine_problems = load_snapshot(engine_dir)
+    package = stock["result"].get("package") or engine["result"].get("package")
+    if not package:
+        # result.json unreadable in both arms: the driver layout
+        # names the snapshot directory for the package, so the
+        # verdict lines stay attributable to it. Validated like a
+        # package name, so a crafted directory cannot forge one.
+        for snap in (stock, engine):
+            if PACKAGE_RE.fullmatch(snap["dir"].name):
+                package = snap["dir"].name
+                break
+        else:
+            package = "?"
+    diffs = [f"stock snapshot: {p}" for p in stock_problems]
+    diffs += [f"engine snapshot: {p}" for p in engine_problems]
+
+    sres, eres = stock["result"], engine["result"]
+    if sres.get("package") != eres.get("package"):
+        diffs.append(
+            f"package differs: stock {sres.get('package')!r} "
+            f"engine {eres.get('package')!r}"
+        )
+    for label, snap in (("stock", stock), ("engine", engine)):
+        code = snap["result"].get("result_code")
+        if code not in CLAIMABLE_RESULTS:
+            diffs.append(
+                f"{label} result_code is not a claimable result: {code!r}"
+            )
+    if sres.get("result_code") != eres.get("result_code"):
+        diffs.append(
+            f"result differs: stock {sres.get('result_code')!r} "
+            f"engine {eres.get('result_code')!r}"
+        )
+    if job_class(sres.get("job_code")) != job_class(eres.get("job_code")):
+        diffs.append(
+            f"job code differs: stock {sres.get('job_code')!r} "
+            f"engine {eres.get('job_code')!r}"
+        )
+    if exit_class(sres.get("exit_code")) != exit_class(eres.get("exit_code")):
+        diffs.append(
+            f"engine exit differs: stock {sres.get('exit_code')!r} "
+            f"engine {eres.get('exit_code')!r}"
+        )
+    # Result, job, and exit must agree inside each arm: a success
+    # result backed by a failed job or exit is not evidence.
+    for label, snap in (("stock", stock), ("engine", engine)):
+        result = snap["result"]
+        code, job, exit_code = (
+            result.get("result_code"),
+            result.get("job_code"),
+            result.get("exit_code"),
+        )
+        if code == "succeeded" and (
+            job_class(job) != "success" or exit_class(exit_code) != "success"
+        ):
+            diffs.append(
+                f"{label} succeeded but job {job!r} exit {exit_code!r} disagree"
+            )
+        if code == "failed" and (
+            job != "failed" or exit_class(exit_code) in (None, "success")
+        ):
+            diffs.append(
+                f"{label} failed but job {job!r} exit {exit_code!r} disagree"
+            )
+        if code == "unresolvable" and (job is not None or exit_code is not None):
+            diffs.append(
+                f"{label} unresolvable but a job dispatched: "
+                f"job {job!r} exit {exit_code!r}"
+            )
+
+    for label, snap in (("stock", stock), ("engine", engine)):
+        # An unresolvable package dispatched no job and produced
+        # no binaries; its binary list may legitimately 404.
+        # The empty-list requirement below is the evidence.
+        if (
+            snap["result"].get("result_code") != "unresolvable"
+            and snap["result"].get("binaries_list_ok") is not True
+        ):
+            diffs.append(f"{label} binary list request failed")
+        if (
+            snap["result"].get("result_code") == "unresolvable"
+            and snap["binaries"]
+        ):
+            diffs.append(
+                f"{label} unresolvable but binaries exist: "
+                f"{snap['binaries']!r}"
+            )
+        # An unresolvable package has no log; every dispatched
+        # package must have fetched one.
+        if (
+            snap["result"].get("result_code") != "unresolvable"
+            and snap["result"].get("log_ok") is not True
+        ):
+            diffs.append(f"{label} log request failed")
+    # Binaries predating the arm's rebuild request are the
+    # previous arm's leftovers (OBS keeps the last successful
+    # binaries listed after a failure, and an unchanged job
+    # retains them), not this arm's output. The grace covers
+    # clock skew between the driver and OBS.
+    for label, snap in (("stock", stock), ("engine", engine)):
+        result = snap["result"]
+        requested_at = result.get("requested_at")
+        if not isinstance(requested_at, int) or isinstance(requested_at, bool):
+            diffs.append(f"{label} result.json lacks a requested_at epoch")
+            continue
+        job_endtime = result.get("job_endtime")
+        if result.get("result_code") == "unresolvable":
+            if job_endtime is not None:
+                diffs.append(
+                    f"{label} unresolvable but job_endtime is {job_endtime!r}"
+                )
+            continue
+        if not isinstance(job_endtime, int) or isinstance(job_endtime, bool):
+            diffs.append(f"{label} result.json lacks a job_endtime epoch")
+        elif job_endtime < requested_at - 5:
+            # The job backing this result ended before the arm
+            # asked for it: a previous run's job, not this
+            # arm's evidence. Grace covers clock skew.
+            diffs.append(
+                f"{label} job ended before the rebuild request "
+                f"(stale evidence)"
+            )
+        elif job_endtime - requested_at > MAX_JOB_SPAN:
+            diffs.append(
+                f"{label} job span is implausible "
+                f"(stale or shaped evidence)"
+            )
+        if isinstance(job_endtime, int) and not isinstance(
+            job_endtime, bool
+        ):
+            for name, mtime in sorted(snap["binary_mtimes"].items()):
+                if mtime > job_endtime + 300:
+                    diffs.append(
+                        f"{label} binary {name!r} postdates the job "
+                        f"end (shaped evidence)"
+                    )
+        for name, mtime in sorted(snap["binary_mtimes"].items()):
+            if mtime < requested_at - 5:
+                diffs.append(
+                    f"{label} binary {name!r} predates the rebuild "
+                    f"request (stale evidence)"
+                )
+    # Binary identity drops the scheduler incarnation: the
+    # sequential arms rebuild at differing bcnt for the same
+    # spec release. One arm carrying two incarnations, or
+    # two names normalizing to one identity, is broken
+    # evidence, not a pair to compare.
+    normalized = {}
+    for label, snap in (("stock", stock), ("engine", engine)):
+        incarnations = {
+            release_incarnation(parsed["release"])[0]
+            for parsed in (
+                parse_rpm_filename(name)
+                for name in snap["binaries"]
+            ) if parsed is not None
+        }
+        if len(incarnations) > 1:
+            diffs.append(
+                f"{label} binaries carry mixed release "
+                f"incarnations: {sorted(incarnations, key=str)!r}"
+            )
+        mapping = {}
+        for name in snap["binaries"]:
+            key = normalized_rpm_name(name)
+            if key in mapping:
+                diffs.append(
+                    f"{label} binaries {mapping[key]!r} and "
+                    f"{name!r} normalize to one identity"
+                )
+            mapping[key] = name
+        normalized[label] = mapping
+    if sorted(normalized["stock"]) != sorted(normalized["engine"]):
+        only_stock = sorted(
+            set(normalized["stock"]) - set(normalized["engine"])
+        )
+        only_engine = sorted(
+            set(normalized["engine"]) - set(normalized["stock"])
+        )
+        diffs.append(
+            f"binary list differs: only stock {only_stock!r} "
+            f"only engine {only_engine!r}"
+        )
+
+    # Every listed name must be modelled evidence for this
+    # package: bookkeeping files or this package's rpms.
+    for label, snap in (("stock", stock), ("engine", engine)):
+        arm_package = snap["result"].get("package") or package
+        for name in snap["binaries"]:
+            if safe_binary_name(name) and not binary_name_ok(
+                name, arm_package
+            ):
+                diffs.append(
+                    f"{label} binary name is not modelled evidence "
+                    f"for {arm_package!r}: {name!r}"
+                )
+
+    # Per-binary evidence for every identity either arm
+    # produced, paired by normalized name so meta and
+    # payload compare across the incarnation change.
+    for identity in sorted(
+        set(normalized["stock"]) | set(normalized["engine"])
+    ):
+        raw_names = {
+            label: normalized[label].get(identity)
+            for label in ("stock", "engine")
+        }
+        if any(
+            raw is not None and not safe_binary_name(raw)
+            for raw in raw_names.values()
+        ):
+            # Already a load problem in the arm listing it;
+            # the path is never opened, so it cannot read
+            # evidence from outside the snapshot.
+            continue
+        for label, snap in (("stock", stock), ("engine", engine)):
+            name = raw_names[label]
+            if name is None:
+                continue
+            path = snap["dir"] / "files" / name
+            info, error = safe_lstat(path)
+            if error is not None or not stat.S_ISREG(info.st_mode):
+                diffs.append(
+                    f"{label} binary {name!r} listed but not downloaded"
+                )
+            elif not is_readable_regular(path):
+                diffs.append(
+                    f"{label} binary {name!r} listed but unreadable"
+                )
+            elif info.st_size == 0:
+                diffs.append(f"{label} binary {name!r} listed but empty")
+            elif info.st_size != snap["binary_sizes"].get(name):
+                diffs.append(
+                    f"{label} binary {name!r} size {info.st_size} "
+                    f"does not match the binary list "
+                    f"{snap['binary_sizes'].get(name)}"
+                )
+        if identity in PRESENCE_ONLY or identity in SHAPE_ONLY:
+            continue
+        if identity.endswith(".rpm"):
+            for kind in ("meta", "payload"):
+                texts = {}
+                for label, snap in (
+                    ("stock", stock), ("engine", engine)
+                ):
+                    raw = raw_names[label]
+                    if raw is None:
+                        texts[label] = None
+                        continue
+                    path = snap["dir"] / "rpm" / f"{raw}.{kind}"
+                    try:
+                        texts[label] = read_regular_text(path)
+                    except (OSError, ValueError):
+                        texts[label] = None
+                        diffs.append(
+                            f"{label} rpm {kind} missing for {raw!r}"
+                        )
+                parsed = {}
+                for label in ("stock", "engine"):
+                    if texts[label] is None:
+                        parsed[label] = None
+                        continue
+                    raw = raw_names[label]
+                    problems, value = EVIDENCE_VALIDATORS[kind](
+                        texts[label], raw, package
+                    )
+                    for problem in problems:
+                        diffs.append(
+                            f"{label} rpm {kind} shape error "
+                            f"for {raw!r}: {problem}"
+                        )
+                    parsed[label] = (
+                        normalized_meta(value, raw, package)
+                        if kind == "meta"
+                        else normalized_payload_rows(
+                            value, raw, package
+                        )
+                    )
+                if parsed["stock"] is None or parsed["engine"] is None:
+                    continue
+                if parsed["stock"] != parsed["engine"]:
+                    diffs.append(
+                        f"rpm {kind} differs for {identity!r}"
+                    )
+        else:
+            contents = {}
+            for label, snap in (("stock", stock), ("engine", engine)):
+                raw = raw_names[label]
+                if raw is None:
+                    contents[label] = None
+                    continue
+                path = snap["dir"] / "files" / raw
+                info, error = safe_lstat(path)
+                if error is not None or not stat.S_ISREG(info.st_mode):
+                    contents[label] = None
+                    continue
+                if identity == "rpmlint.log":
+                    try:
+                        contents[label] = normalized_rpmlint(
+                            read_regular_text(path)
+                        )
+                    except (OSError, ValueError):
+                        contents[label] = None
+                else:
+                    contents[label] = file_digest(path)
+                if contents[label] is None:
+                    diffs.append(
+                        f"{label} binary {raw!r} listed but unreadable"
+                    )
+            if (
+                contents["stock"] is not None
+                and contents["engine"] is not None
+                and contents["stock"] != contents["engine"]
+            ):
+                diffs.append(
+                    f"artifact content differs for {identity!r}"
+                )
+
+    for label, snap in (("stock", stock), ("engine", engine)):
+        expected = {
+            "package": snap["result"].get("package") or package,
+            "project": project,
+            "repository": repository,
+            "arch": arch,
+        }
+        for problem in buildenv_problems(snap, expected):
+            diffs.append(f"{label} {problem}")
+        if "rpmlint.log" in snap["binaries"]:
+            try:
+                rpmlint_text = read_regular_text(
+                    snap["dir"] / "files" / "rpmlint.log"
+                )
+            except (OSError, ValueError):
+                rpmlint_text = None
+            if rpmlint_text is not None:
+                for problem in rpmlint_problems(rpmlint_text):
+                    diffs.append(f"{label} {problem}")
+
+    skeys, sproblem = statistics_shape(stock, package, arch)
+    ekeys, eproblem = statistics_shape(engine, package, arch)
+    if sproblem:
+        diffs.append(f"stock {sproblem}")
+    if eproblem:
+        diffs.append(f"engine {eproblem}")
+    if skeys != ekeys:
+        diffs.append(
+            f"_statistics shape differs: stock "
+            f"{sorted(skeys) if skeys is not None else None!r} engine "
+            f"{sorted(ekeys) if ekeys is not None else None!r}"
+        )
+
+    smarkers, s_log_problems = log_markers(stock["log.txt"], package)
+    emarkers, e_log_problems = log_markers(engine["log.txt"], package)
+    for problem in s_log_problems:
+        diffs.append(f"stock {problem}")
+    for problem in e_log_problems:
+        diffs.append(f"engine {problem}")
+    # An unresolvable package dispatched no job and has no
+    # log; log content identical in both arms is not parity.
+    for label, snap in (("stock", stock), ("engine", engine)):
+        if (
+            snap["result"].get("result_code") == "unresolvable"
+            and snap["log.txt"]
+        ):
+            diffs.append(f"{label} unresolvable but a log exists")
+    if sres.get("result_code") != "unresolvable" and not smarkers:
+        diffs.append("stock log has no stage markers")
+    if eres.get("result_code") != "unresolvable" and not emarkers:
+        diffs.append("engine log has no stage markers")
+    if canonical_markers(smarkers) != canonical_markers(emarkers):
+        diffs.append(
+            f"log markers differ: stock "
+            f"{canonical_markers(smarkers)!r} engine "
+            f"{canonical_markers(emarkers)!r}"
+        )
+    # The failing corpus package must fail at its fixture, in
+    # both arms: matching stage markers and status alone let an
+    # unrelated failure in the same section look equivalent.
+    if package == "buildcrab-failing":
+        for label, snap in (("stock", stock), ("engine", engine)):
+            if "buildcrab harness deliberate failure" not in snap["log.txt"]:
+                diffs.append(
+                    f"{label} log lacks the deliberate failure message"
+                )
+    # The terminal marker must agree with the result in each arm.
+    for label, snap, markers in (
+        ("stock", stock, smarkers),
+        ("engine", engine, emarkers),
+    ):
+        code = snap["result"].get("result_code")
+        if code in ("succeeded", "failed") and "started" not in markers:
+            diffs.append(f"{label} {code} but log lacks started marker")
+        if code == "succeeded" and "finished" not in markers:
+            diffs.append(f"{label} succeeded but log lacks finished marker")
+        if code == "failed" and "failed" not in markers:
+            diffs.append(f"{label} failed but log lacks failed marker")
+    # Presence on the success shape, per arm: succeeded means
+    # all required evidence is listed -- the package's own
+    # binary rpm, its own source rpm, _buildenv, _statistics,
+    # and the postchecks' rpmlint.log -- and the log shows
+    # the build that produced exactly the listed rpms. An
+    # SRPM/_buildenv/_statistics/rpmlint-only list, a
+    # binary-rpm/rpmlint-only list, a subpackage-only list,
+    # an empty list, or a started/finished-only log is
+    # absence in both arms, never parity.
+    for label, snap, markers in (
+        ("stock", stock, smarkers),
+        ("engine", engine, emarkers),
+    ):
+        if snap["result"].get("result_code") != "succeeded":
+            continue
+        arm_package = snap["result"].get("package") or package
+        rpms = [
+            name for name in snap["binaries"]
+            if parse_rpm_filename(name) is not None
+        ]
+        own_binary = [
+            name for name in rpms
+            if not parse_rpm_filename(name)["src"]
+            and parse_rpm_filename(name)["name"] == arm_package
+        ]
+        if not own_binary:
+            diffs.append(
+                f"{label} succeeded but lists no binary rpm of "
+                f"{arm_package!r}: {snap['binaries']!r}"
+            )
+        own_source = [
+            name for name in rpms
+            if parse_rpm_filename(name)["src"]
+            and parse_rpm_filename(name)["name"] == arm_package
+        ]
+        if not own_source:
+            diffs.append(
+                f"{label} succeeded but lists no source rpm of "
+                f"{arm_package!r}: {snap['binaries']!r}"
+            )
+        for required in ("_buildenv", "_statistics", "rpmlint.log"):
+            if required not in snap["binaries"]:
+                diffs.append(
+                    f"{label} succeeded but lists no {required}: "
+                    f"{snap['binaries']!r}"
+                )
+        if "building" not in markers:
+            diffs.append(f"{label} succeeded but log lacks building marker")
+        for section in ("%prep", "%build", "%install"):
+            if f"section {section}" not in markers:
+                diffs.append(
+                    f"{label} succeeded but log lacks {section} section"
+                )
+        wrote = [
+            name.split(" ", 1)[1]
+            for name in markers if name.startswith("wrote ")
+        ]
+        if not any(
+            not parse_rpm_filename(name)["src"] for name in wrote
+            if parse_rpm_filename(name) is not None
+        ):
+            diffs.append(
+                f"{label} succeeded but log lacks a Wrote binary rpm"
+            )
+        if sorted(wrote) != sorted(rpms):
+            diffs.append(
+                f"{label} succeeded but log Wrote rpms {sorted(wrote)!r} "
+                f"do not match listed rpms {sorted(rpms)!r}"
+            )
+
+    return package, diffs
+
+
+def main(argv):
+    if len(argv) != 3:
+        print(
+            "usage: dualrun-compare.py <stock-snapshot> <engine-snapshot>",
+            file=sys.stderr,
+        )
+        return 2
+    # The driver's arch knob (run-harness.sh ARCH): the
+    # expected identity arch follows it, fail-closed on an
+    # arch outside the modelled set.
+    arch = os.environ.get("FIXTURE_ARCH") or EXPECTED_ARCH
+    if arch not in ARCHES:
+        print(
+            f"dualrun: ?: FIXTURE_ARCH is not a modelled arch: {arch!r}"
+        )
+        return 1
+    try:
+        package, diffs = compare(argv[1], argv[2], arch=arch)
+    except Exception as error:  # noqa: BLE001 - verdict, never a crash
+        # Total validation should make this unreachable; if an
+        # unforeseen malformed shape still breaks comparison,
+        # it is a difference with a verdict line, never a
+        # traceback the report loop cannot attribute.
+        print(f"dualrun: ?: comparator failed on malformed evidence: {error!r}")
+        return 1
+    for diff in diffs:
+        print(f"dualrun: {package}: {diff}")
+    if diffs:
+        return 1
+    print(f"dualrun: {package}: clean")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

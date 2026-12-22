@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Unit checks for the harness shims and driver that do not need a
 # live OBS: capture-shim delegation/recording/redaction,
-# mknod-bind-shim argument forms, and run-harness.sh arm
-# selection/freshness/capture correlation against stubbed
-# stand-up and OBS responses. The live path is proven by
-# stand-up.sh against a real instance. CI runs this before the
-# stack stand-up.
+# mknod-bind-shim argument forms, and run-harness.sh dual-run
+# arm selection/freshness/capture correlation/comparison
+# against stubbed stand-up and OBS responses. The live path is
+# proven by stand-up.sh against a real instance. CI runs this
+# before the stack stand-up.
 set -euo pipefail
 
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 
 fail_test() {
     echo "test-shims: $*" >&2
@@ -172,6 +172,33 @@ for tool in sort mktemp rm; do
     rm "$tmp/fakebin/$tool"
 done
 
+# ENGINE_TARGET selects the delegation target (the engine arm);
+# the capture records which engine ran. A missing target fails
+# closed with a recorded exit 1, never a shell 127.
+set +e
+CAPTURE_DIR="$tmp/captures-engine" ENGINE_TARGET="$tmp/stock0" \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" "$tmp/recipe.spec" > "$tmp/out-engine"
+code=$?
+set -e
+[ "$code" -eq 0 ] || fail_test "capture-shim ENGINE_TARGET exit $code, want 0"
+grep -q "stock0:--root $tmp/root $tmp/recipe.spec" "$tmp/out-engine" \
+    || fail_test "capture-shim did not delegate to ENGINE_TARGET"
+capture="$(echo "$tmp"/captures-engine/*)"
+[ "$(cat "$capture/target")" = "$tmp/stock0" ] \
+    || fail_test "capture-shim did not record the engine target"
+set +e
+CAPTURE_DIR="$tmp/captures-missing" ENGINE_TARGET="$tmp/no-such-engine" \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" "$tmp/recipe.spec" > /dev/null 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] \
+    || fail_test "capture-shim missing target exited $code, want 1"
+capture="$(echo "$tmp"/captures-missing/*)"
+[ "$(cat "$capture/exit-code")" = "1" ] \
+    || fail_test "capture-shim missing target exit not recorded as 1"
+
 # mknod fallback: no container device -> plain file, exit 0, in
 # every argument form create_devs or a caller may use.
 mkdir -p "$tmp/dev"
@@ -281,194 +308,1355 @@ fi
 
 # Buildinfo resolution evidence: only a complete buildinfo
 # document with bdeps and no error element resolves; a
-# truncated prefix containing a bdep must not.
+# truncated prefix containing a bdep must not. The extracted
+# parsers judge through the shared obs_model.py beside the
+# harness scripts and draw from the aggregate budget, so the
+# budget and the model directory are set before first use.
+# The expected project/repository/arch/package identity the
+# parsers thread through is set the same way the harness
+# scripts set it; every document below must carry it exactly
+# unless the case is the identity defect itself.
+export PROJECT=buildcrab:stage2
+export REPO=standard
+export ARCH=x86_64
+export PACKAGE=buildcrab-hello
+# shellcheck disable=SC1091
+. "$HARNESS_DIR/budget.sh"
+export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 3600 ))
+export SCRIPT_DIR="$HARNESS_DIR"
 sed -n '/^buildinfo_resolved() {/,/^}/p' \
     "$HARNESS_DIR/provision-fixture.sh" > "$tmp/buildinfo-resolved.sh"
 # shellcheck disable=SC1091
 . "$tmp/buildinfo-resolved.sh"
-printf '%s' '<buildinfo><bdep name="gcc"/></buildinfo>' > "$tmp/bi-ok"
+printf '%s' '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc"/></buildinfo>' > "$tmp/bi-ok"
 [ "$(buildinfo_resolved "$tmp/bi-ok")" = "1" ] \
     || fail_test "complete buildinfo did not resolve"
-printf '%s' '<buildinfo><bdep name="gcc"/>' > "$tmp/bi-truncated"
+printf '%s' '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc"/>' > "$tmp/bi-truncated"
 if buildinfo_resolved "$tmp/bi-truncated" >/dev/null; then
     fail_test "truncated buildinfo resolved"
 fi
-printf '%s' '<buildinfo><bdep name="gcc"/><error>missing</error></buildinfo>' \
+printf '%s' '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc"/><error>missing</error></buildinfo>' \
     > "$tmp/bi-error"
 if buildinfo_resolved "$tmp/bi-error" >/dev/null; then
     fail_test "buildinfo with error element resolved"
 fi
-printf '%s' '<buildinfo/>' > "$tmp/bi-empty"
+printf '%s' '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch></buildinfo>' > "$tmp/bi-empty"
 if buildinfo_resolved "$tmp/bi-empty" >/dev/null; then
     fail_test "buildinfo without bdeps resolved"
 fi
+printf '%s' '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep/></buildinfo>' > "$tmp/bi-nameless"
+if buildinfo_resolved "$tmp/bi-nameless" >/dev/null; then
+    fail_test "buildinfo with nameless bdep resolved"
+fi
+printf '%s' '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc"><bdep name="make"/></bdep></buildinfo>' \
+    > "$tmp/bi-nested"
+if buildinfo_resolved "$tmp/bi-nested" >/dev/null; then
+    fail_test "buildinfo with nested bdep resolved"
+fi
+printf '%s' '<buildinfo project="buildcrab:stage2" repository="standard" package="other"><arch>x86_64</arch><bdep name="gcc"/></buildinfo>' \
+    > "$tmp/bi-other"
+if PACKAGE=buildcrab-hello buildinfo_resolved "$tmp/bi-other" >/dev/null; then
+    fail_test "buildinfo for another package resolved"
+fi
+for bad_identity_bi in \
+    '<buildinfo><arch>x86_64</arch><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard"><arch>x86_64</arch><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="other:proj" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="other" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>aarch64</arch><bdep name="gcc"/></buildinfo>' \
+    ; do
+    printf '%s' "$bad_identity_bi" > "$tmp/bi-bad-identity"
+    if buildinfo_resolved "$tmp/bi-bad-identity" >/dev/null; then
+        fail_test "buildinfo with absent/wrong identity resolved: $bad_identity_bi"
+    fi
+done
+if PROJECT='' buildinfo_resolved "$tmp/bi-ok" >/dev/null; then
+    fail_test "buildinfo resolved with an empty project expectation"
+fi
 
-# Driver checks: stub stand-up.sh and curl, run the real
-# run-harness.sh smoke tier. The stub OBS always reports a stale
-# succeeded result; only a rebuild that records a newer
-# job-history entry (and, for the capture arm, a new
-# buildcrab-hello.spec capture after stand-up) may pass.
-# Modes: happy, unchanged, fresh-failed, wrong-spec,
-# pre-rebuild, stale-stock, stale-capture, empty-history,
-# snapshot-fail-{stock,capture}, snapshot-garbage-capture,
-# snapshot-truncated-capture, snapshot-truncated-entry-stock,
-# snapshot-malformed-stock, snapshot-bare-capture,
-# result-truncated-stock, binaries-truncated-stock, and
-# captures-snapshot-fail: a failed snapshot (transport,
-# non-history body, unparsable or bare entry, unreadable
-# captures dir) must fail before that arm's rebuild request,
-# never baseline at 0 and accept the previous job.
-# Job-history lookups in order: stock snapshot, stock wait
-# poll, capture snapshot, capture wait poll.
+# The real resolved shape (stock _buildenv snapshot): root
+# naming project/repository/package, arch/srcmd5/verifymd5/
+# versrel/bcnt/release/config beside fully attributed bdeps
+# and a path tail. Every modelled field is domain-checked;
+# unknown fields, duplicates and out-of-domain values are
+# schema drift and must not resolve.
+printf '%s' '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><srcmd5>2f3cc7d08e0398ba9ab787286da73135</srcmd5><verifymd5>2f3cc7d08e0398ba9ab787286da73135</verifymd5><versrel>1.0-1</versrel><bcnt>1</bcnt><release>1.1</release><config>%define _project buildcrab:stage2</config><bdep name="aaa_base" version="84.87+git20261216.dc344c1" release="1.1" arch="x86_64" hdrmd5="411531d59e8b0ae3553dfd5a28ce3109" project="buildcrab:stage2" repository="standard"/><path project="buildcrab:stage2" repository="standard"/></buildinfo>' \
+    > "$tmp/bi-real"
+[ "$(PACKAGE=buildcrab-hello buildinfo_resolved "$tmp/bi-real")" = "1" ] \
+    || fail_test "real resolved buildinfo shape did not resolve"
+for bad_bi in \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc"/><mystery>1</mystery></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><arch>aarch64</arch><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><srcmd5>not-a-md5</srcmd5><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><debuginfo>2</debuginfo><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc" hdrmd5="xyz"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc" mystery="1"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc" arch="x86_64"/><bdep name="gcc" arch="x86_64"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><config><error>missing</error></config><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc"/><path project="buildcrab:stage2"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello" mystery="1"><arch>x86_64</arch><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>garbagearch</arch><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><hostarch>garbagearch</hostarch><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bcnt>99999999999999999999</bcnt><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bcnt>01</bcnt><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><release>garbage</release><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><versrel>garbage</versrel><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><versrel>1.0-garbage</versrel><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc" arch="garbagearch"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc" repoarch="garbagearch"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc" version="garbage"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc" release="garbage"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc" epoch="01"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><dep>???</dep><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><pdep>???</pdep><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><preinstallimage/><bdep name="gcc"/></buildinfo>' \
+    '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><preinstallimage project="buildcrab:stage2"></preinstallimage><bdep name="gcc"/></buildinfo>' \
+    ; do
+    printf '%s' "$bad_bi" > "$tmp/bi-bad"
+    if buildinfo_resolved "$tmp/bi-bad" >/dev/null; then
+        fail_test "unmodelled buildinfo resolved: $bad_bi"
+    fi
+done
+
+# Wait-budget model: positive-integer contract (zero refuses),
+# aggregate deadline caps every wait, bounded curl refuses an
+# exhausted budget instead of blocking past it.
+# shellcheck disable=SC1091
+. "$HARNESS_DIR/budget.sh"
+budget_positive_int TEST 5 || fail_test "budget_positive_int rejected 5"
+if budget_positive_int TEST 0 2>/dev/null; then
+    fail_test "budget_positive_int accepted 0"
+fi
+if budget_positive_int TEST abc 2>/dev/null; then
+    fail_test "budget_positive_int accepted abc"
+fi
+export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 10 ))
+deadline="$(budget_deadline 600)"
+[ "$deadline" -le $((SECONDS + 10)) ] \
+    || fail_test "budget_deadline exceeded the aggregate deadline: $deadline"
+[ "$(budget_timeout_seconds)" -ge 1 ] \
+    || fail_test "budget_timeout_seconds below 1"
+export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) - 5 ))
+[ "$(budget_timeout_seconds)" = "1" ] \
+    || fail_test "budget_timeout_seconds did not clamp to 1"
+if curl_bounded 5 -fsS http://127.0.0.1:1/ 2>/dev/null; then
+    fail_test "curl_bounded ran with an exhausted budget"
+fi
+unset HARNESS_DEADLINE_EPOCH
+# The driver refuses a zero wait/budget before any stand-up.
+for env_pair in "WAIT_TIMEOUT_SECONDS=0" "WAIT_POLL_SECONDS=0" \
+    "HARNESS_BUDGET_SECONDS=0" "WAIT_POLL_SECONDS=00" \
+    "WAIT_TIMEOUT_SECONDS=010" "WAIT_POLL_SECONDS=08" \
+    "WAIT_TIMEOUT_SECONDS=604801" \
+    "HARNESS_BUDGET_SECONDS=99999999999999999999"; do
+    set +e
+    env "$env_pair" bash "$HARNESS_DIR/run-harness.sh" smoke \
+        > "$tmp/budget-refusal.out" 2>&1
+    refusal_code=$?
+    set -e
+    [ "$refusal_code" -ne 0 ] \
+        || fail_test "run-harness accepted $env_pair"
+    grep -q "must be a positive integer" "$tmp/budget-refusal.out" \
+        || fail_test "run-harness $env_pair refusal lacks the contract: $(cat "$tmp/budget-refusal.out")"
+done
+
+# Canonical bounded integers: leading zeros are octal in
+# arithmetic and decimal in sleep/test, and an unbounded
+# magnitude wraps int64; both unbound the wait they cap.
+for bad_int in 00 000 010 08 01 604801 99999999999999999999 -1 +5 5.0; do
+    if budget_positive_int TEST "$bad_int" 2>/dev/null; then
+        fail_test "budget_positive_int accepted $bad_int"
+    fi
+done
+budget_positive_int TEST 604800 \
+    || fail_test "budget_positive_int rejected the maximum"
+if HARNESS_BUDGET_SECONDS=010 budget_init 900 2>/dev/null; then
+    fail_test "budget_init accepted a leading-zero budget"
+fi
+if HARNESS_DEADLINE_EPOCH=99999999999999999999 budget_init 900 2>/dev/null; then
+    fail_test "budget_init accepted a wrapping deadline epoch"
+fi
+if HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 999999 )) budget_init 900 2>/dev/null; then
+    fail_test "budget_init accepted a deadline beyond the maximum budget"
+fi
+export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 10 ))
+# curl_bounded validates its cap: cap 0 would emit
+# --max-time 0 and disable curl's bound entirely.
+# shellcheck disable=SC2329 # invoked indirectly by curl_bounded
+curl() { echo "stub-curl:$*"; }
+for bad_cap in 0 00 010 08 99999999999999999999 abc; do
+    if curl_bounded "$bad_cap" -fsS http://127.0.0.1/ >/dev/null 2>&1; then
+        fail_test "curl_bounded accepted cap $bad_cap"
+    fi
+done
+stub_out="$(curl_bounded 60 -fsS http://127.0.0.1/)"
+case "$stub_out" in
+    *"--max-time 10"*|*"--max-time 9"*) ;;
+    *) fail_test "curl_bounded did not clamp to remaining: $stub_out" ;;
+esac
+stub_out="$(curl_bounded 3 -fsS http://127.0.0.1/)"
+case "$stub_out" in
+    *"--connect-timeout 3"*"--max-time 3"*) ;;
+    *) fail_test "curl_bounded connect timeout above cap: $stub_out" ;;
+esac
+unset -f curl
+if budget_deadline 99999999999999999999 >/dev/null 2>&1; then
+    fail_test "budget_deadline accepted a wrapping cap"
+fi
+if budget_deadline 010 >/dev/null 2>&1; then
+    fail_test "budget_deadline accepted a leading-zero cap"
+fi
+# Poll sleeps clamp to the wait deadline and the aggregate
+# remaining, never overshooting by a whole poll interval.
+slept=""
+# shellcheck disable=SC2329 # invoked indirectly by budget_poll_sleep
+sleep() { slept="$1"; }
+budget_poll_sleep $((SECONDS + 2)) 10 \
+    || fail_test "budget_poll_sleep refused with time left"
+[ "$slept" = "2" ] \
+    || fail_test "budget_poll_sleep slept $slept, want 2 (deadline-capped)"
+export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 3 ))
+budget_poll_sleep $((SECONDS + 100)) 10 \
+    || fail_test "budget_poll_sleep refused with budget left"
+case "$slept" in
+    3|2) ;;
+    *) fail_test "budget_poll_sleep slept $slept, want budget-capped" ;;
+esac
+if budget_poll_sleep "$SECONDS" 10; then
+    fail_test "budget_poll_sleep slept past its deadline"
+fi
+if budget_poll_sleep $((SECONDS + 5)) 00 2>/dev/null; then
+    fail_test "budget_poll_sleep accepted a zero poll interval"
+fi
+unset -f sleep
+# Bounded commands draw from the remaining budget and
+# refuse an exhausted one instead of a fresh allowance.
+export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 1 ))
+bounded_started=$SECONDS
+if budget_run_bounded 60 sleep 5 2>/dev/null; then
+    fail_test "budget_run_bounded let sleep 5 finish inside 1s of budget"
+fi
+[ $((SECONDS - bounded_started)) -le 3 ] \
+    || fail_test "budget_run_bounded overshot the remaining budget"
+export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 10 ))
+if budget_run_bounded 0 true 2>/dev/null; then
+    fail_test "budget_run_bounded accepted cap 0"
+fi
+budget_run_bounded 5 true \
+    || fail_test "budget_run_bounded refused a bounded true"
+export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) - 5 ))
+if budget_run_bounded 5 true 2>/dev/null; then
+    fail_test "budget_run_bounded ran with an exhausted budget"
+fi
+unset HARNESS_DEADLINE_EPOCH
+# No raw poll sleep or unbounded diagnostics call survives
+# in the harness shell or the workflow diagnostics.
+if grep -nE '^[[:space:]]*sleep ' "$HARNESS_DIR/run-harness.sh" \
+    "$HARNESS_DIR/provision-fixture.sh" "$HARNESS_DIR/stand-up.sh"; then
+    fail_test "raw sleep outside budget_poll_sleep"
+fi
+grep -q 'curl_bounded 10' "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "driver diagnostics curl is not budget-bounded"
+if grep -nE '^[[:space:]]*curl --' "$HARNESS_DIR/run-harness.sh"; then
+    fail_test "unbounded curl in run-harness.sh"
+fi
+grep -q 'curl --connect-timeout 5 --max-time 10' \
+    "$HARNESS_DIR/../../.github/workflows/obs-harness.yml" \
+    || fail_test "workflow diagnostics curl is unbounded"
+# Snapshot rpm queries, the final comparator, the XML
+# parsers, and local evidence reads draw from the aggregate
+# budget: no raw evidence-read command starts a line in the
+# harness shell.
+if grep -nE '^[[:space:]]*(rpm|python3|grep|find|cat|tail|head|sort|cut|awk) ' \
+    "$HARNESS_DIR/run-harness.sh" \
+    "$HARNESS_DIR/provision-fixture.sh" \
+    "$HARNESS_DIR/stand-up.sh"; then
+    fail_test "unbounded evidence read outside budget_run_bounded"
+fi
+grep -q 'budget_run_bounded 60 rpm -qp' "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "snapshot rpm queries are not budget-bounded"
+grep -q "budget_run_bounded \"\$BUDGET_MAX_SECONDS\" python3" \
+    "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "final comparator is not budget-bounded"
+
+# Unresolvable buildinfo proof is the exact scheduler
+# diagnostic: prefixed, exact dependency, needed-by tail
+# naming only the dependent package, no second missing
+# dependency comma-joined into the same error, no bdeps
+# beside the error, no nested error, and the document
+# carrying the expected project/repository/arch/package
+# identity exactly (absence defeats the expectation).
+export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 3600 ))
+sed -n '/^obs_xml() {/,/^}/p' "$HARNESS_DIR/run-harness.sh" \
+    > "$tmp/obs-xml.sh"
+# shellcheck disable=SC1091
+. "$tmp/obs-xml.sh"
+dep=buildcrab-nonexistent-dependency
+printf '%s' "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    | obs_xml buildinfo-error "$dep" buildcrab-unresolvable >/dev/null \
+    || fail_test "exact unresolvable diagnostic refused"
+printf '%s' "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><error>unresolvable: nothing provides $dep needed by buildcrab-unresolvable</error></buildinfo>" \
+    | obs_xml buildinfo-error "$dep" buildcrab-unresolvable >/dev/null \
+    || fail_test "needed-by unresolvable diagnostic refused"
+# The exact live scheduler shape:
+# the error sits among arch/srcmd5/verifymd5/rev/specfile/
+# file/versrel/bcnt/release/debuginfo under a root naming
+# project/repository/package, with a modelled schema tail
+# (subpack/path) after debuginfo. Refusing it waited out
+# the full per-wait cap on a correct unresolvable result.
+real_bi="<buildinfo project=\"buildcrab:stage2\" repository=\"standard\" package=\"buildcrab-unresolvable\">"
+real_bi="$real_bi<arch>x86_64</arch>"
+real_bi="$real_bi<error>unresolvable: nothing provides $dep</error>"
+real_bi="$real_bi<srcmd5>d0af51e7664ca9bd8f24cf863aa7fd05</srcmd5>"
+real_bi="$real_bi<verifymd5>d0af51e7664ca9bd8f24cf863aa7fd05</verifymd5>"
+real_bi="$real_bi<rev>1</rev>"
+real_bi="$real_bi<specfile>buildcrab-unresolvable.spec</specfile>"
+real_bi="$real_bi<file>buildcrab-unresolvable.spec</file>"
+real_bi="$real_bi<versrel>1.0-1</versrel><bcnt>1</bcnt>"
+real_bi="$real_bi<release>1.1</release><debuginfo>0</debuginfo>"
+printf '%s' "$real_bi</buildinfo>" \
+    | obs_xml buildinfo-error "$dep" buildcrab-unresolvable >/dev/null \
+    || fail_test "real unresolvable buildinfo shape refused"
+printf '%s' "$real_bi<subpack>buildcrab-unresolvable</subpack><path project=\"buildcrab:stage2\" repository=\"standard\"/></buildinfo>" \
+    | obs_xml buildinfo-error "$dep" buildcrab-unresolvable >/dev/null \
+    || fail_test "real unresolvable shape with schema tail refused"
+for bad_body in \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><error>nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><error>unresolvable: nothing provides $dep, nothing provides libfoo</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><error>unresolvable: nothing provides libfoo, nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><error>unresolvable: nothing provides $dep needed by some-other-package</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><error>unresolvable: nothing provides $dep needed by !!! garbage tail</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><error>unresolvable: nothing provides $dep needed by buildcrab-unresolvable garbage</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><bdep name='gcc'><error>unresolvable: nothing provides $dep</error></bdep></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><bdep name='gcc'/><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><path><error>extra</error></path><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='other'><arch>x86_64</arch><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><error>unresolvable:  nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><mystery>1</mystery><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><arch>aarch64</arch><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><srcmd5>not-a-md5</srcmd5><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><rev>abc</rev><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><debuginfo>2</debuginfo><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><specfile>../escape.spec</specfile><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><release></release><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><subpack>buildcrab-unresolvable</subpack><subpack>buildcrab-unresolvable</subpack><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><subpack><error>extra</error></subpack><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><path project='buildcrab:stage2'/><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable' mystery='1'><arch>x86_64</arch><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><dep>gcc</dep><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>garbagearch</arch><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><bcnt>99999999999999999999</bcnt><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><release>garbage</release><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><versrel>garbage</versrel><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    ; do
+    if printf '%s' "$bad_body" \
+        | obs_xml buildinfo-error "$dep" buildcrab-unresolvable >/dev/null 2>&1; then
+        fail_test "unresolvable proof accepted: $bad_body"
+    fi
+done
+# Identity defects on an otherwise exact diagnostic, plus an
+# empty expectation, refuse the same way.
+for bad_identity_body in \
+    "<buildinfo><arch>x86_64</arch><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard'><arch>x86_64</arch><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='other:proj' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='other' package='buildcrab-unresolvable'><arch>x86_64</arch><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>aarch64</arch><error>unresolvable: nothing provides $dep</error></buildinfo>" \
+    ; do
+    if printf '%s' "$bad_identity_body" \
+        | obs_xml buildinfo-error "$dep" buildcrab-unresolvable >/dev/null 2>&1; then
+        fail_test "unresolvable proof with absent/wrong identity accepted: $bad_identity_body"
+    fi
+done
+if printf '%s' "$real_bi</buildinfo>" \
+    | REPO='' obs_xml buildinfo-error "$dep" buildcrab-unresolvable >/dev/null 2>&1; then
+    fail_test "unresolvable proof accepted with an empty repository expectation"
+fi
+
+# The result, job-history, and binary-list documents are
+# modelled whole by the same shared model: a duplicate or
+# nested status, a garbage code, a leading-zero or huge
+# integer, and a duplicated filename are not evidence,
+# however the downstream checks might have caught them.
+printf '%s' "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/></result></resultlist>" \
+    | obs_xml result-code buildcrab-hello >/dev/null \
+    || fail_test "modelled result list refused"
+for bad_result_xml in \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-hello' code='failed'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-hello' code='succeeded'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><mystery><status package='buildcrab-hello' code='succeeded'/></mystery></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='garbage'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='garbagearch'><status package='buildcrab-hello' code='succeeded'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded' mystery='1'/></result></resultlist>" \
+    ; do
+    if printf '%s' "$bad_result_xml" \
+        | obs_xml result-code buildcrab-hello >/dev/null 2>&1; then
+        fail_test "unmodelled result list accepted: $bad_result_xml"
+    fi
+done
+# Result identity defects: absent (whole or per attribute) or
+# wrong project/repository/arch, an empty result list, and an
+# empty expectation all refuse, however modelled the status.
+for bad_identity_result in \
+    "<resultlist><result><status package='buildcrab-hello' code='succeeded'/></result></resultlist>" \
+    "<resultlist><result repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard'><status package='buildcrab-hello' code='succeeded'/></result></resultlist>" \
+    "<resultlist><result project='other:proj' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='other' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='aarch64'><status package='buildcrab-hello' code='succeeded'/></result></resultlist>" \
+    "<resultlist/>" \
+    ; do
+    if printf '%s' "$bad_identity_result" \
+        | obs_xml result-code buildcrab-hello >/dev/null 2>&1; then
+        fail_test "result list with absent/wrong identity accepted: $bad_identity_result"
+    fi
+done
+if printf '%s' "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/></result></resultlist>" \
+    | PROJECT='' obs_xml result-code buildcrab-hello >/dev/null 2>&1; then
+    fail_test "result code accepted with an empty project expectation"
+fi
+printf '%s' "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' endtime='1766000000' code='succeeded'/></jobhistlist>" \
+    | obs_xml latest-job buildcrab-hello >/dev/null \
+    || fail_test "modelled job history refused"
+for bad_job_xml in \
+    "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' endtime='1766000000' code='garbage'/></jobhistlist>" \
+    "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' endtime='01766000000' code='succeeded'/></jobhistlist>" \
+    "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' endtime='99999999999999999999' code='succeeded'/></jobhistlist>" \
+    "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' endtime='1766000000' code='succeeded'/><jobhist package='buildcrab-hello' hostarch='x86_64' endtime='1766000000' code='failed'/></jobhistlist>" \
+    "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' endtime='1766000000' code='succeeded'/><jobhist package='buildcrab-hello' hostarch='x86_64' endtime='1766000000' code='succeeded'/></jobhistlist>" \
+    "<jobhistlist><mystery><jobhist package='buildcrab-hello' hostarch='x86_64' endtime='1766000000' code='succeeded'/></mystery></jobhistlist>" \
+    ; do
+    if printf '%s' "$bad_job_xml" \
+        | obs_xml latest-job buildcrab-hello >/dev/null 2>&1; then
+        fail_test "unmodelled job history accepted: $bad_job_xml"
+    fi
+done
+# Job-history identity defects: an entry naming no host arch,
+# the wrong host arch, or another package, and an empty arch
+# expectation, all refuse.
+for bad_identity_job in \
+    "<jobhistlist><jobhist package='buildcrab-hello' endtime='1766000000' code='succeeded'/></jobhistlist>" \
+    "<jobhistlist><jobhist package='buildcrab-hello' hostarch='aarch64' endtime='1766000000' code='succeeded'/></jobhistlist>" \
+    "<jobhistlist><jobhist package='other' hostarch='x86_64' endtime='1766000000' code='succeeded'/></jobhistlist>" \
+    ; do
+    if printf '%s' "$bad_identity_job" \
+        | obs_xml latest-job buildcrab-hello >/dev/null 2>&1; then
+        fail_test "job history with absent/wrong identity accepted: $bad_identity_job"
+    fi
+done
+if printf '%s' "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' endtime='1766000000' code='succeeded'/></jobhistlist>" \
+    | ARCH='' obs_xml latest-job buildcrab-hello >/dev/null 2>&1; then
+    fail_test "latest job accepted with an empty arch expectation"
+fi
+printf '%s' "<binarylist><binary filename='_buildenv' size='10' mtime='1766000000'/></binarylist>" \
+    | obs_xml binaries >/dev/null \
+    || fail_test "modelled binary list refused"
+for bad_binary_xml in \
+    "<binarylist><binary filename='a-1.0-1.noarch.rpm' size='1' mtime='1'/><binary filename='a-1.0-1.noarch.rpm' size='2' mtime='2'/></binarylist>" \
+    "<binarylist><binary filename='a-1.0-1.noarch.rpm' size='01' mtime='1'/></binarylist>" \
+    "<binarylist><binary filename='a-1.0-1.noarch.rpm' size='1' mtime='01'/></binarylist>" \
+    "<binarylist><binary filename='a-1.0-1.noarch.rpm' size='99999999999999999999' mtime='1'/></binarylist>" \
+    "<binarylist><binary filename='a-1.0-1.noarch.rpm' size='1' mtime='99999999999999999999'/></binarylist>" \
+    "<binarylist><binary filename='a-1.0-1.noarch.rpm' size='1' mtime='1' mystery='1'/></binarylist>" \
+    ; do
+    if printf '%s' "$bad_binary_xml" \
+        | obs_xml binaries >/dev/null 2>&1; then
+        fail_test "unmodelled binary list accepted: $bad_binary_xml"
+    fi
+done
+
+# The exact live shapes (sanitized values): a result list
+# whose root state is the contents md5 and whose result
+# carries the repository state as both code and state --
+# unpublished here, because the fixture disables publishing
+# -- and a job history carrying every field the
+# per-repository _jobhistory endpoint emits. The repository
+# and package code domains are distinct, dirty is only ever
+# "true", and fields from other endpoints (retryafter,
+# scmsync, repository/arch on a job history) fail closed.
+live_result="<resultlist state='0123456789abcdef0123456789abcdef'><result project='buildcrab:stage2' repository='standard' arch='x86_64' code='unpublished' state='unpublished'><status package='buildcrab-failing' code='failed'/><status package='buildcrab-hello' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'><details>nothing provides buildcrab-nonexistent-dependency</details></status></result></resultlist>"
+live_code="$(printf '%s' "$live_result" \
+    | obs_xml result-code buildcrab-hello)" \
+    || fail_test "live result list refused"
+[ "$live_code" = failed ] \
+    || fail_test "live result code is '$live_code', want failed"
+printf '%s' "<resultlist state='0123456789abcdef0123456789abcdef'><result project='buildcrab:stage2' repository='standard' arch='x86_64' code='scheduling' state='scheduling' details='no config (buildcrab:stage2)' dirty='true'><status package='buildcrab-hello' code='dispatching'/></result></resultlist>" \
+    | obs_xml result-code buildcrab-hello >/dev/null \
+    || fail_test "scheduling/dispatching result list refused"
+for bad_live_result in \
+    "<resultlist state='0123456789abcdef0123456789abcdef'><result project='buildcrab:stage2' repository='standard' arch='x86_64' code='unpublished' state='published'><status package='buildcrab-hello' code='failed'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64' code='succeeded' state='succeeded'><status package='buildcrab-hello' code='succeeded'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64' code='unpublished' state='unpublished'><status package='buildcrab-hello' code='unpublished'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64' code='scheduling' state='scheduling'><status package='buildcrab-hello' code='scheduling'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64' code='scheduling' state='scheduling' dirty='false'><status package='buildcrab-hello' code='scheduled'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64' code='scheduling' state='scheduling' dirty='1'><status package='buildcrab-hello' code='scheduled'/></result></resultlist>" \
+    "<resultlist state='not-a-md5'><result project='buildcrab:stage2' repository='standard' arch='x86_64' code='unpublished' state='unpublished'><status package='buildcrab-hello' code='failed'/></result></resultlist>" \
+    "<resultlist retryafter='60'><result project='buildcrab:stage2' repository='standard' arch='x86_64' code='unpublished' state='unpublished'><status package='buildcrab-hello' code='failed'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64' code='unpublished' state='unpublished' mystery='1'><status package='buildcrab-hello' code='failed'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64' code='unpublished' state='unpublished'><scmsync>https://example.invalid/repo</scmsync><status package='buildcrab-hello' code='failed'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64' code='blocked' state='blocked'><status package='buildcrab-hello' code='blocked'><details>waiting</details><details>downloading 3 dod packages</details></status></result></resultlist>" \
+    ; do
+    if printf '%s' "$bad_live_result" \
+        | obs_xml result-code buildcrab-hello >/dev/null 2>&1; then
+        fail_test "unmodelled live result list accepted: $bad_live_result"
+    fi
+done
+live_job="<jobhistlist><jobhist package='buildcrab-hello' rev='1' srcmd5='0123456789abcdef0123456789abcdef' versrel='1.0-1' bcnt='1' readytime='1766000000' starttime='1766000172' endtime='1766000181' code='succeeded' uri='http://worker.invalid:44853' workerid='abcdef012345:1' hostarch='x86_64' reason='new build' verifymd5='0123456789abcdef0123456789abcdef'/></jobhistlist>"
+live_latest="$(printf '%s' "$live_job" \
+    | obs_xml latest-job buildcrab-hello)" \
+    || fail_test "live job history refused"
+[ "$live_latest" = "1766000181 succeeded" ] \
+    || fail_test "live latest job is '$live_latest'"
+for bad_live_job in \
+    "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' repo='standard' endtime='1766000181' code='succeeded'/></jobhistlist>" \
+    "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' repository='standard' arch='x86_64' endtime='1766000181' code='succeeded'/></jobhistlist>" \
+    "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' rev='garbage' endtime='1766000181' code='succeeded'/></jobhistlist>" \
+    "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' rev='01' endtime='1766000181' code='succeeded'/></jobhistlist>" \
+    "<jobhistlist><jobhist package='buildcrab-hello' hostarch='garbagearch' endtime='1766000181' code='succeeded'/></jobhistlist>" \
+    "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' verifymd5='not-a-md5' endtime='1766000181' code='succeeded'/></jobhistlist>" \
+    "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' mystery='1' endtime='1766000181' code='succeeded'/></jobhistlist>" \
+    ; do
+    if printf '%s' "$bad_live_job" \
+        | obs_xml latest-job buildcrab-hello >/dev/null 2>&1; then
+        fail_test "unmodelled live job history accepted: $bad_live_job"
+    fi
+done
+
+# Provision readiness is positive proof: a numeric cookie
+# stamped after provision start, and a result list naming
+# every corpus package exactly once with no download block.
+sed -n '/^dod_cookie_proves_recheck() {/,/^}/p' \
+    "$HARNESS_DIR/provision-fixture.sh" > "$tmp/dod-cookie.sh"
+sed -n '/^dod_payload_state() {/,/^}/p' \
+    "$HARNESS_DIR/provision-fixture.sh" > "$tmp/dod-payload.sh"
+# shellcheck disable=SC1091
+. "$tmp/dod-cookie.sh"
+# shellcheck disable=SC1091
+. "$tmp/dod-payload.sh"
+dod_cookie_proves_recheck 100 200 201 300 \
+    || fail_test "numeric recheck cookie refused"
+dod_cookie_proves_recheck '' 200 201 300 \
+    || fail_test "first recheck cookie refused"
+for bad_cookie in "100 200 garbage 300" "100 200 100 300" \
+    "100 200 200 300" "250 200 250 300" "100 200 9999999999 300" \
+    "100 200 0201 300" "100 garbage 201 300"; do
+    # shellcheck disable=SC2086
+    if dod_cookie_proves_recheck $bad_cookie; then
+        fail_test "cookie proof accepted: $bad_cookie"
+    fi
+done
+payload_pkgs="buildcrab-hello buildcrab-failing buildcrab-unresolvable"
+# shellcheck disable=SC2086
+payload_out="$(printf '%s' "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='blocked'><details>waiting for buildcrab-hello</details></status><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" | dod_payload_state $payload_pkgs)"
+[ -z "$payload_out" ] \
+    || fail_test "proven payload not ready: $payload_out"
+for bad_result in \
+    "<resultlist/>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='blocked'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='blocked'><details>downloading 3 dod packages</details></status><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='garbage'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><status package='other' code='succeeded'/><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" \
+    "garbage" \
+    ; do
+    # shellcheck disable=SC2086
+    payload_out="$(printf '%s' "$bad_result" | dod_payload_state $payload_pkgs)" \
+        || payload_out="${payload_out:-lookup failed}"
+    [ -n "$payload_out" ] \
+        || fail_test "payload readiness accepted absence/garbage: $bad_result"
+done
+
+# The expected identity is threaded in unconditionally (as
+# provision sets it): absence or a wrong value for any of
+# project/repository/arch defeats the expectation, as does
+# an empty expectation; a download block in any details
+# element, however cased, and a corpus proving nothing
+# (all disabled/excluded/unknown) are not payload readiness.
+dod_result="<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'>"
+# shellcheck disable=SC2086
+payload_out="$(printf '%s' "$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" | dod_payload_state $payload_pkgs)"
+[ -z "$payload_out" ] \
+    || fail_test "expected-identity payload not ready: $payload_out"
+# shellcheck disable=SC2086
+payload_out="$(printf '%s' "$live_result" | dod_payload_state $payload_pkgs)"
+[ -z "$payload_out" ] \
+    || fail_test "live-shape payload not ready: $payload_out"
+for bad_dod in \
+    "<resultlist><result><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" \
+    "$dod_result<status package='buildcrab-hello' code='blocked'><details>Downloading 3 DOD packages</details></status><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" \
+    "$dod_result<status package='buildcrab-hello' code='blocked'><details>waiting</details><details>downloading 3 dod packages</details></status><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" \
+    "$dod_result<status package='buildcrab-hello' code='disabled'/><status package='buildcrab-failing' code='disabled'/><status package='buildcrab-unresolvable' code='disabled'/></result></resultlist>" \
+    "$dod_result<status package='buildcrab-hello' code='excluded'/><status package='buildcrab-failing' code='unknown'/><status package='buildcrab-unresolvable' code='disabled'/></result></resultlist>" \
+    "<resultlist><result project='other:proj' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='other' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" \
+    "<resultlist><result project='buildcrab:stage2' repository='standard' arch='aarch64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" \
+    ; do
+    # shellcheck disable=SC2086
+    payload_out="$(printf '%s' "$bad_dod" | dod_payload_state $payload_pkgs)" \
+        || payload_out="${payload_out:-lookup failed}"
+    [ -n "$payload_out" ] \
+        || fail_test "payload readiness accepted absence/garbage: $bad_dod"
+done
+# shellcheck disable=SC2086
+payload_out="$(printf '%s' "$live_result" | PROJECT='' dod_payload_state $payload_pkgs)" \
+    || payload_out="${payload_out:-lookup failed}"
+[ -n "$payload_out" ] \
+    || fail_test "payload readiness accepted an empty project expectation"
+
+# XML bytes and constructs are modelled whole by the one
+# strict parser in obs_model.py, for every shell evidence
+# kind (result, job history, binary list, buildinfo, DOD):
+# UTF-16/32 with or without a BOM, a declaration naming
+# another encoding, XML 1.1, DOCTYPE, comments, processing
+# instructions, CDATA and namespace constructs refuse even
+# when the element shape under them is exact, because a
+# lenient parser would decode, drop or merge them into
+# modelled-looking evidence. The modelled UTF-8
+# declaration (the job-history endpoint's shape) and a
+# UTF-8 BOM stay clean.
+xml_bytes() {
+    # $1 = encoding, $2 = document; bytes on stdout.
+    python3 -c 'import sys; sys.stdout.buffer.write(
+        sys.argv[2].encode(sys.argv[1]))' "$1" "$2"
+}
+xml_decl='<?xml version="1.0" encoding="UTF-8"?>'
+result_doc="<resultlist><result project='buildcrab:stage2' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/></result></resultlist>"
+job_doc="<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' endtime='1766000000' code='succeeded'/></jobhistlist>"
+binary_doc="<binarylist><binary filename='_buildenv' size='10' mtime='1766000000'/></binarylist>"
+printf '%s' "$xml_decl$result_doc" \
+    | obs_xml result-code buildcrab-hello >/dev/null \
+    || fail_test "UTF-8 declaration result list refused"
+printf '%s' "$xml_decl$job_doc" \
+    | obs_xml latest-job buildcrab-hello >/dev/null \
+    || fail_test "UTF-8 declaration job history refused"
+printf '%s' "$xml_decl$binary_doc" \
+    | obs_xml binaries >/dev/null \
+    || fail_test "UTF-8 declaration binary list refused"
+printf '%s' "$xml_decl$real_bi</buildinfo>" \
+    | obs_xml buildinfo-error "$dep" buildcrab-unresolvable \
+        >/dev/null \
+    || fail_test "UTF-8 declaration buildinfo refused"
+# shellcheck disable=SC2086
+payload_out="$(printf '%s' "$xml_decl$live_result" \
+    | dod_payload_state $payload_pkgs)"
+[ -z "$payload_out" ] \
+    || fail_test "UTF-8 declaration payload not ready: $payload_out"
+printf '%s' "$xml_decl" > "$tmp/bi-decl"
+cat "$tmp/bi-real" >> "$tmp/bi-decl"
+[ "$(buildinfo_resolved "$tmp/bi-decl")" = "1" ] \
+    || fail_test "UTF-8 declaration buildinfo did not resolve"
+xml_bytes utf-8-sig "$result_doc" \
+    | obs_xml result-code buildcrab-hello >/dev/null \
+    || fail_test "UTF-8 BOM result list refused"
+for bad_result_construct in \
+    "<!-- garbage -->$result_doc" \
+    "${result_doc%</resultlist>}<!-- garbage --></resultlist>" \
+    "$result_doc<!-- garbage -->" \
+    "<?garbage x?>$result_doc" \
+    "$result_doc<?garbage x?>" \
+    "<!DOCTYPE resultlist>$result_doc" \
+    '<resultlist><result project="buildcrab:stage2" repository="standard" arch="x86_64"><status package="buildcrab-hello" code="succeeded"><details><![CDATA[ok]]></details></status></result></resultlist>' \
+    "${result_doc/<resultlist>/<resultlist xmlns='urn:garbage'>}" \
+    "${result_doc/<resultlist>/<resultlist xmlns:p='urn:garbage'>}" \
+    "${result_doc/<resultlist>/<resultlist xml:lang='en'>}" \
+    "<?xml version=\"1.1\"?>$result_doc" \
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>$result_doc" \
+    ; do
+    if printf '%s' "$bad_result_construct" \
+        | obs_xml result-code buildcrab-hello >/dev/null 2>&1; then
+        fail_test "unmodelled XML construct accepted: $bad_result_construct"
+    fi
+done
+for bad_job_construct in \
+    "<!-- garbage -->$job_doc" \
+    "${job_doc/<jobhistlist>/<jobhistlist xmlns:p='urn:garbage'>}" \
+    "<?xml version=\"1.1\"?>$job_doc" \
+    ; do
+    if printf '%s' "$bad_job_construct" \
+        | obs_xml latest-job buildcrab-hello >/dev/null 2>&1; then
+        fail_test "unmodelled job XML construct accepted: $bad_job_construct"
+    fi
+done
+for bad_binary_construct in \
+    "${binary_doc%</binarylist>}<!-- garbage --></binarylist>" \
+    "${binary_doc/<binarylist>/<binarylist xmlns='urn:garbage'>}" \
+    "<!DOCTYPE binarylist>$binary_doc" \
+    ; do
+    if printf '%s' "$bad_binary_construct" \
+        | obs_xml binaries >/dev/null 2>&1; then
+        fail_test "unmodelled binary XML construct accepted: $bad_binary_construct"
+    fi
+done
+for bad_bi_construct in \
+    "<!-- garbage -->$real_bi</buildinfo>" \
+    "$real_bi<!-- garbage --></buildinfo>" \
+    "${real_bi/<buildinfo /<buildinfo xmlns:p='urn:garbage' }</buildinfo>" \
+    ; do
+    if printf '%s' "$bad_bi_construct" \
+        | obs_xml buildinfo-error "$dep" \
+            buildcrab-unresolvable >/dev/null 2>&1; then
+        fail_test "unmodelled buildinfo XML construct accepted: $bad_bi_construct"
+    fi
+    printf '%s' "$bad_bi_construct" > "$tmp/bi-construct"
+    if buildinfo_resolved "$tmp/bi-construct" >/dev/null 2>&1; then
+        fail_test "buildinfo XML construct resolved: $bad_bi_construct"
+    fi
+done
+# Encodings refuse for every kind, BOM or not; a Latin-1
+# declaration over Latin-1 bytes is not UTF-8 evidence.
+dod_doc="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+for bad_encoding in utf-16 utf-16-le utf-16-be \
+    utf-32 utf-32-le utf-32-be; do
+    if xml_bytes "$bad_encoding" "$result_doc" \
+        | obs_xml result-code buildcrab-hello >/dev/null 2>&1; then
+        fail_test "$bad_encoding result list accepted"
+    fi
+    if xml_bytes "$bad_encoding" "$job_doc" \
+        | obs_xml latest-job buildcrab-hello >/dev/null 2>&1; then
+        fail_test "$bad_encoding job history accepted"
+    fi
+    if xml_bytes "$bad_encoding" "$binary_doc" \
+        | obs_xml binaries >/dev/null 2>&1; then
+        fail_test "$bad_encoding binary list accepted"
+    fi
+    if xml_bytes "$bad_encoding" "$real_bi</buildinfo>" \
+        | obs_xml buildinfo-error "$dep" \
+            buildcrab-unresolvable >/dev/null 2>&1; then
+        fail_test "$bad_encoding buildinfo accepted"
+    fi
+    xml_bytes "$bad_encoding" "$(cat "$tmp/bi-real")" \
+        > "$tmp/bi-encoded"
+    if buildinfo_resolved "$tmp/bi-encoded" >/dev/null 2>&1; then
+        fail_test "$bad_encoding buildinfo resolved"
+    fi
+    # shellcheck disable=SC2086
+    payload_out="$(xml_bytes "$bad_encoding" "$dod_doc" \
+        | dod_payload_state $payload_pkgs)" \
+        || payload_out="${payload_out:-lookup failed}"
+    [ -n "$payload_out" ] \
+        || fail_test "$bad_encoding payload readiness accepted"
+done
+latin1_result='<?xml version="1.0" encoding="ISO-8859-1"?><resultlist><result project="buildcrab:stage2" repository="standard" arch="x86_64"><status package="buildcrab-hello" code="succeeded"><details>café</details></status></result></resultlist>'
+if xml_bytes iso-8859-1 "$latin1_result" \
+    | obs_xml result-code buildcrab-hello >/dev/null 2>&1; then
+    fail_test "Latin-1 declaration result list accepted"
+fi
+# shellcheck disable=SC2086
+payload_out="$(printf '%s' "<!-- garbage -->$dod_doc" \
+    | dod_payload_state $payload_pkgs)" \
+    || payload_out="${payload_out:-lookup failed}"
+[ -n "$payload_out" ] \
+    || fail_test "comment payload readiness accepted"
+
+# Progress on the capture grace and the backend-restart
+# wait, with the budget remaining in the failure.
+sed -n '/^find_capture() {/,/^}/p' "$HARNESS_DIR/run-harness.sh" \
+    > "$tmp/find-capture.sh"
+mkdir -p "$tmp/findcap/captures"
+set +e
+real_harness_dir="$HARNESS_DIR"
+# shellcheck disable=SC2016 # $1/$2 are the inner script parameters
+capture_out="$(
+    env HARNESS_DIR="$tmp/findcap" CAPTURES_BEFORE="" \
+        WAIT_TIMEOUT_SECONDS=2 WAIT_POLL_SECONDS=1 \
+        HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 60 )) \
+        bash -c '. "$1/budget.sh"; . "$2"; find_capture buildcrab-hello /usr/lib/build/build' \
+        _ "$real_harness_dir" "$tmp/find-capture.sh" 2>&1
+)"
+capture_code=$?
+set -e
+[ "$capture_code" -ne 0 ] \
+    || fail_test "find_capture succeeded with no capture"
+case "$capture_out" in
+    *"waiting for a new buildcrab-hello.spec capture"*"budget remaining"*) ;;
+    *) fail_test "find_capture lacks progress/budget: $capture_out" ;;
+esac
+sed -n '/^wait_backend_restart() {/,/^}/p' "$HARNESS_DIR/stand-up.sh" \
+    > "$tmp/wait-backend.sh"
+printf '%s\n' '#!/usr/bin/env bash' 'exit 1' > "$tmp/engine-stub"
+chmod +x "$tmp/engine-stub"
+set +e
+# shellcheck disable=SC2016 # $1/$2 are the inner script parameters
+backend_out="$(
+    env ENGINE="$tmp/engine-stub" BACKEND_CONTAINER=backend-1 \
+        BASE_URL="http://127.0.0.1:1" \
+        HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 60 )) \
+        bash -c '. "$1/budget.sh"; . "$2"; wait_backend_restart 2' \
+        _ "$real_harness_dir" "$tmp/wait-backend.sh" 2>&1
+)"
+backend_code=$?
+set -e
+[ "$backend_code" -ne 0 ] \
+    || fail_test "wait_backend_restart succeeded with no backend"
+case "$backend_out" in
+    *"waiting for the backend"*"budget remaining"*) ;;
+    *) fail_test "backend restart wait lacks progress/budget: $backend_out" ;;
+esac
+
+# Driver checks: stub stand-up.sh, curl, rpm, and the engine
+# binary, run the real run-harness.sh. The stub OBS reports
+# per-package result/job state that only a rebuild advances;
+# each rebuild also records a capture for the package's recipe
+# under the current arm's engine target, mirroring the shim.
+# Modes: happy, unchanged, engine-failed, metadata-diff,
+# stock-failed, stock-no-{binary-rpm,rpmlint}, wrong-spec,
+# pre-rebuild, provision-inflight-stock,
+# stale-{stock,engine},
+# empty-history, snapshot-fail-{stock,engine},
+# snapshot-{garbage,truncated,bare}-engine,
+# snapshot-{truncated-entry,malformed}-stock,
+# result-truncated-stock, binaries-truncated-stock,
+# captures-snapshot-fail, wrong-target, standup-fail-engine,
+# binaries-unicode-stock, capture-unreadable-unresolvable,
+# unresolvable-dispatched, and the unresolvable buildinfo
+# shapes. A failed snapshot must fail that package before its
+# rebuild request, never baseline at 0 and accept the
+# previous arm's job; every per-package failure is recorded
+# and the corpus, comparison, and report still cover every
+# package, so one blocker cannot hide the rest.
+# Job-history lookups in smoke order: stock hello snapshot/wait,
+# stock failing snapshot/wait, engine hello snapshot/wait, ...
 run_driver_case() {
     local mode="$1" want_exit="$2" want_text="$3" tier="${4:-smoke}"
     local dir="$tmp/driver-$mode"
-    mkdir -p "$dir/harness/captures" "$dir/bin"
-    cp "$HARNESS_DIR/run-harness.sh" "$dir/harness/"
-    echo 100 > "$dir/jobend"
-    echo 0 > "$dir/rebuilds"
-    echo 0 > "$dir/histcalls"
+    mkdir -p "$dir/harness/captures" "$dir/bin" "$dir/state"
+    cp "$HARNESS_DIR/run-harness.sh" "$HARNESS_DIR/dualrun-compare.py" \
+        "$HARNESS_DIR/obs_model.py" \
+        "$HARNESS_DIR/corpus.sh" "$HARNESS_DIR/budget.sh" "$dir/harness/"
+    echo 0 > "$dir/state/rebuilds"
+    echo 0 > "$dir/state/histcalls"
+    echo 0 > "$dir/state/resultcalls"
+    echo stock > "$dir/state/arm"
+    local pkg
+    for pkg in buildcrab-hello buildcrab-c buildcrab-python \
+        buildcrab-failing buildcrab-unresolvable; do
+        echo $(( $(date +%s) - 1000 )) > "$dir/state/jobend-$pkg"
+        echo 0 > "$dir/state/rebuilt-$pkg"
+        case "$pkg" in
+            buildcrab-failing)
+                echo failed > "$dir/state/result-$pkg"
+                echo failed > "$dir/state/jobcode-$pkg"
+                ;;
+            buildcrab-unresolvable)
+                echo unresolvable > "$dir/state/result-$pkg"
+                echo none > "$dir/state/jobcode-$pkg"
+                ;;
+            *)
+                echo succeeded > "$dir/state/result-$pkg"
+                echo succeeded > "$dir/state/jobcode-$pkg"
+                ;;
+        esac
+    done
     cat > "$dir/harness/stand-up.sh" <<EOF
 #!/usr/bin/env bash
-echo "BUILD_ENGINE=[\${BUILD_ENGINE-<unset>}]" >> "$dir/engines"
-if [ "\${BUILD_ENGINE:-}" = "/harness/capture-shim.sh" ] && [ "$mode" = "captures-snapshot-fail" ]; then
-    rmdir "$dir/harness/captures"
+echo "BUILD_ENGINE=[\${BUILD_ENGINE-<unset>}] ENGINE_TARGET=[\${ENGINE_TARGET-<unset>}]" >> "$dir/engines"
+if [ "\${ENGINE_TARGET:-}" = "/harness/buildcrab" ]; then
+    echo engine > "$dir/state/arm"
+else
+    echo stock > "$dir/state/arm"
 fi
-if [ "\${BUILD_ENGINE:-}" = "/harness/capture-shim.sh" ] && [ "$mode" = "pre-rebuild" ]; then
+if [ "\${ENGINE_TARGET:-}" = "/harness/buildcrab" ] && [ "$mode" = "standup-fail-engine" ]; then
+    echo "stub stand-up failure" >&2
+    exit 1
+fi
+if [ "\${ENGINE_TARGET:-}" = "/harness/buildcrab" ] && [ "$mode" = "captures-snapshot-fail" ]; then
+    rm -rf "$dir/harness/captures"
+fi
+if [ "\${ENGINE_TARGET:-}" = "/harness/buildcrab" ] && [ "$mode" = "unresolvable-early-dispatch" ]; then
+    mkdir -p "$dir/harness/captures/early1/inputs"
+    printf -- '--root\n/tmp/root\nbuildcrab-unresolvable.spec\n' > "$dir/harness/captures/early1/argv"
+    echo /harness/buildcrab > "$dir/harness/captures/early1/target"
+    echo 1 > "$dir/harness/captures/early1/exit-code"
+    echo x > "$dir/harness/captures/early1/inputs/.build.config"
+    echo x > "$dir/harness/captures/early1/inputs/.build.rpmlist"
+fi
+if [ "\${ENGINE_TARGET:-}" = "/usr/lib/build/build" ] && [ "$mode" = "provision-inflight-stock" ]; then
+    # Provision dispatched the failing package and it is
+    # still building when the arm starts: the capture
+    # directory exists (the shim creates it at engine entry)
+    # but has no exit code yet, and no job-history entry
+    # exists for the in-flight job.
+    echo building > "$dir/state/result-buildcrab-failing"
+    mkdir -p "$dir/harness/captures/cap-inflight/inputs"
+    printf -- '--root\n/tmp/root\nbuildcrab-failing.spec\n' > "$dir/harness/captures/cap-inflight/argv"
+    echo /usr/lib/build/build > "$dir/harness/captures/cap-inflight/target"
+    echo x > "$dir/harness/captures/cap-inflight/inputs/.build.config"
+    echo x > "$dir/harness/captures/cap-inflight/inputs/.build.rpmlist"
+fi
+if [ "\${ENGINE_TARGET:-}" = "/harness/buildcrab" ] && [ "$mode" = "pre-rebuild" ]; then
     mkdir -p "$dir/harness/captures/pre1/inputs"
     printf -- '--root\n/tmp/root\nbuildcrab-hello.spec\n' > "$dir/harness/captures/pre1/argv"
+    echo /harness/buildcrab > "$dir/harness/captures/pre1/target"
     echo 0 > "$dir/harness/captures/pre1/exit-code"
     echo x > "$dir/harness/captures/pre1/inputs/.build.config"
     echo x > "$dir/harness/captures/pre1/inputs/.build.rpmlist"
 fi
 EOF
+    # Prebuilt engine binary stub: answers the info surface.
+    cat > "$dir/bin/buildcrab-stub" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "info" ]; then
+    printf '{"backends":[{"id":"rpm","claimed":[]}]}\n' > "$2"
+    exit 0
+fi
+exit 0
+EOF
+    chmod +x "$dir/bin/buildcrab-stub"
+    # rpm stub: metadata is a valid query-format head whose
+    # DESCRIPTION body is the file content, so identical
+    # downloads compare clean and a content change diffs as
+    # metadata; payload is one valid --dump row. Broken-shaped
+    # evidence is a comparator shape error, so the stub must
+    # emit the declared shapes, not the raw content: identity
+    # (NAME/VERSION/RELEASE/ARCH/SOURCERPM) derives from the
+    # rpm filename, a source rpm carries no SOURCERPM, a gzip
+    # payload, no binary-only rpmlib capabilities, and a
+    # relative spec payload row, while a binary rpm carries
+    # the zstd rpmlib set and an absolute payload row.
+    echo "$mode" > "$dir/state/mode"
+    cat > "$dir/bin/rpm" <<EOF
+#!/usr/bin/env bash
+# A failed --queryformat with successful later queries must
+# record no metadata at all (chained queries in the driver).
+if [ "\$(cat "$dir/state/mode")" = "metadata-query-fail" ]; then
+    for arg in "\$@"; do
+        if [ "\$arg" = "--queryformat" ]; then
+            exit 1
+        fi
+    done
+fi
+for last; do :; done
+base="\${last##*/}"
+stem="\${base%.rpm}"
+arch="\${stem##*.}"
+rest="\${stem%.*}"
+release="\${rest##*-}"
+rest="\${rest%-*}"
+version="\${rest##*-}"
+name="\${rest%-*}"
+case "\$name" in
+    buildcrab-c-*) srcname=buildcrab-c ;;
+    *) srcname="\$name" ;;
+esac
+if [ "\$arch" = src ]; then
+    sourcerpm="(none)"
+    compressor=gzip
+    payloadflags=9
+    case "\$srcname" in
+        buildcrab-c) metaarch=x86_64 ;;
+        *) metaarch=noarch ;;
+    esac
+else
+    sourcerpm="\$srcname-\$version-\$release.src.rpm"
+    compressor=zstd
+    payloadflags=19T0
+    metaarch="\$arch"
+fi
+for arg in "\$@"; do
+    case "\$arg" in
+        --dump)
+            if [ "\$arch" = src ]; then
+                echo "\$srcname.spec 24 1766000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0100644 root root 0 0 0 X"
+            else
+                echo "/usr/share/doc/\$name/README 24 1766000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0100644 root root 0 0 0 X"
+            fi
+            exit 0
+            ;;
+        --queryformat)
+            cat <<META
+NAME \$name
+VERSION \$version
+RELEASE \$release
+EPOCH (none)
+ARCH \$metaarch
+SOURCERPM \$sourcerpm
+SUMMARY Tiny corpus package
+DESCRIPTION
+\$(cat "\$last")
+LICENSE MIT
+GROUP Development/Tools
+URL (none)
+VENDOR (none)
+DISTRIBUTION (none)
+PACKAGER (none)
+PAYLOADFORMAT cpio
+PAYLOADCOMPRESSOR \$compressor
+PAYLOADFLAGS \$payloadflags
+META
+            echo "REQUIRES rpmlib(CompressedFileNames) 16777226 3.0.4-1"
+            echo "REQUIRES rpmlib(FileDigests) 16777226 4.6.0-1"
+            if [ "\$arch" != src ]; then
+                echo "REQUIRES rpmlib(PayloadFilesHavePrefix) 16777226 4.0-1"
+                echo "REQUIRES rpmlib(PayloadIsZstd) 16777226 5.4.18-1"
+            fi
+            cat <<META
+PROVIDES \$name 8 \$version-\$release
+CHANGELOG 1766000000 Harness <harness@example.invalid>
+- corpus package
+META
+            exit 0
+            ;;
+        --scripts|--triggers|--filetriggers)
+            exit 0
+            ;;
+    esac
+done
+cat "\$last"
+EOF
+    chmod +x "$dir/bin/rpm"
     cat > "$dir/bin/curl" <<EOF
 #!/usr/bin/env bash
 url="\${@: -1}"
+state="$dir/state"
+arm="\$(cat "\$state/arm")"
+complete_inflight() {
+    # The provision-dispatched failing job ends: result and
+    # job history advance, the pre-existing capture gains
+    # its exit code, and no new capture is recorded.
+    echo failed > "\$state/result-buildcrab-failing"
+    old_end="\$(cat "\$state/jobend-buildcrab-failing")"
+    now_end="\$(date +%s)"
+    if [ "\$now_end" -le "\$old_end" ]; then
+        now_end=\$((old_end + 1))
+    fi
+    echo "\$now_end" > "\$state/jobend-buildcrab-failing"
+    echo 1 > "$dir/harness/captures/cap-inflight/exit-code"
+}
+binaries_for() {
+    case "\$1:\$arm:$mode" in
+        buildcrab-hello:engine:engine-failed)
+            printf '%s\n' _buildenv _statistics
+            ;;
+        buildcrab-hello:*:stock-no-binary-rpm)
+            printf '%s\n' _buildenv _statistics rpmlint.log \
+                buildcrab-hello-1.0-1.src.rpm
+            ;;
+        buildcrab-hello:stock:stock-no-rpmlint)
+            printf '%s\n' _buildenv _statistics \\
+                buildcrab-hello-1.0-1.noarch.rpm \\
+                buildcrab-hello-1.0-1.src.rpm
+            ;;
+        buildcrab-hello:*)
+            printf '%s\n' _buildenv _statistics rpmlint.log \\
+                buildcrab-hello-1.0-1.noarch.rpm \\
+                buildcrab-hello-1.0-1.src.rpm
+            ;;
+        buildcrab-c:*)
+            printf '%s\n' _buildenv _statistics rpmlint.log \\
+                buildcrab-c-1.0-1.src.rpm \\
+                buildcrab-c-1.0-1.x86_64.rpm \\
+                buildcrab-c-debuginfo-1.0-1.x86_64.rpm \\
+                buildcrab-c-devel-1.0-1.x86_64.rpm
+            ;;
+        buildcrab-python:*)
+            printf '%s\n' _buildenv _statistics rpmlint.log \\
+                buildcrab-python-1.0-1.noarch.rpm \\
+                buildcrab-python-1.0-1.src.rpm
+            ;;
+        buildcrab-failing:*)
+            printf '%s\n' _buildenv _statistics
+            ;;
+        *)
+            ;;
+    esac
+}
+content_for() {
+    # $1 = package, $2 = filename; the download body, whose
+    # length the binary list must name as its size.
+    case "\$2" in
+        _statistics)
+            printf '<buildstatistics><times><total><time unit="s">6</time></total></times><info><workerid>%s</workerid><file>%s.spec</file></info></buildstatistics>\n' "\$arm" "\$1"
+            ;;
+        _buildenv)
+            printf '<buildinfo project="buildcrab:stage2" repository="standard" package="%s"><arch>x86_64</arch><srcmd5>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</srcmd5><release>1</release><config>%%define _project buildcrab:stage2</config><bdep name="bash" version="5.3.20" release="11.1" arch="x86_64" hdrmd5="cccccccccccccccccccccccccccccccc" project="buildcrab:stage2" repository="standard"/></buildinfo>\n' "\$1"
+            ;;
+        rpmlint.log)
+            printf '%s\n' \
+                '============================ rpmlint session starts ============================' \
+                'rpmlint: 2.10.0' \
+                'checks: 43, packages: 2' \
+                ' 2 packages and 0 specfiles checked; 0 errors, 0 warnings, 0 filtered, 0 badness; has taken 0.0 s'
+            ;;
+        *.rpm)
+            printf 'rpm content %s\n' "\$2"
+            if [ "$mode" = "metadata-diff" ] && [ "\$arm" = engine ]; then
+                printf 'engine difference\n'
+            fi
+            ;;
+        *)
+            printf 'content %s %s\n' "\$1" "\$2"
+            ;;
+    esac
+}
+log_for() {
+    local pkg="\$1" result
+    result="\$(cat "\$state/result-\$pkg")"
+    if [ "\$pkg" = buildcrab-unresolvable ]; then
+        exit 22
+    fi
+    echo "[    0s] started \\"build \$pkg.spec\\" at Thu Dec 20 00:00:00 UTC 2026"
+    echo "[    1s] ----- building \$pkg.spec (user abuild)"
+    if [ "\$arm:$mode" = "engine:engine-failed" ] && [ "\$pkg" = buildcrab-hello ]; then
+        echo "[    2s] recipe type spec is not claimed by any backend; refusing"
+        echo "[    2s] failed \\"build \$pkg.spec\\" at Thu Dec 20 00:00:02 UTC 2026"
+        return
+    fi
+    echo "[    2s] Executing(%prep): /bin/sh -e /var/tmp/rpm-tmp.1"
+    echo "[    3s] Executing(%build): /bin/sh -e /var/tmp/rpm-tmp.2"
+    if [ "\$pkg" = buildcrab-failing ]; then
+        echo "buildcrab harness deliberate failure"
+        echo "[    4s] RPM build errors:"
+        echo "[    4s] failed \\"build \$pkg.spec\\" at Thu Dec 20 00:00:04 UTC 2026"
+        return
+    fi
+    echo "[    4s] Executing(%install): /bin/sh -e /var/tmp/rpm-tmp.3"
+    binaries_for "\$pkg" | while IFS= read -r name; do
+        case "\$name" in
+            *.rpm) echo "[    5s] Wrote: /usr/src/packages/RPMS/\$name" ;;
+        esac
+    done
+    if [ "\$result" = failed ]; then
+        echo "[    6s] failed \\"build \$pkg.spec\\" at Thu Dec 20 00:00:06 UTC 2026"
+    else
+        echo "[    6s] finished \\"build \$pkg.spec\\" at Thu Dec 20 00:00:06 UTC 2026"
+    fi
+}
 case "\$url" in
+    *cmd=wipe*)
+        exit 0
+        ;;
     *cmd=rebuild*)
-        n=\$((\$(cat "$dir/rebuilds") + 1))
-        echo "\$n" > "$dir/rebuilds"
-        case "$mode" in
-            stale-stock) ;;
-            stale-capture|snapshot-truncated-capture)
-                if [ "\$n" -eq 1 ]; then
-                    echo 200 > "$dir/jobend"
-                fi
-                ;;
+        pkg="\${url##*package=}"
+        pkg="\${pkg%%&*}"
+        n=\$((\$(cat "\$state/rebuilds") + 1))
+        echo "\$n" > "\$state/rebuilds"
+        echo 1 > "\$state/rebuilt-\$pkg"
+        if [ "$mode" = "provision-inflight-stock" ] && [ "\$arm" = stock ] \
+            && [ "\$pkg" = buildcrab-failing ] \
+            && [ "\$(cat "\$state/result-\$pkg")" = building ]; then
+            # A rebuild request against a building package
+            # coalesces into the in-flight job: it completes
+            # with no second dispatch and no new capture.
+            complete_inflight
+            exit 0
+        fi
+        if [ "\$pkg" = buildcrab-unresolvable ]; then
+            if [ "$mode" = "unresolvable-dispatched" ]; then
+                mkdir -p "$dir/harness/captures/cap-\$n/inputs"
+                printf -- '--root\n/tmp/root\n%s.spec\n' "\$pkg" > "$dir/harness/captures/cap-\$n/argv"
+                echo 1 > "$dir/harness/captures/cap-\$n/exit-code"
+            fi
+            if [ "$mode" = "capture-unreadable-unresolvable" ]; then
+                mkdir -p "$dir/harness/captures/cap-\$n"
+                printf -- '--root\n/tmp/root\n%s.spec\n' "\$pkg" > "$dir/harness/captures/cap-\$n/argv"
+                chmod 000 "$dir/harness/captures/cap-\$n"
+            fi
+            if [ "$mode" = "capture-argv-unreadable-unresolvable" ]; then
+                mkdir -p "$dir/harness/captures/cap-\$n"
+                printf -- '--root\n/tmp/root\n%s.spec\n' "\$pkg" > "$dir/harness/captures/cap-\$n/argv"
+                chmod 000 "$dir/harness/captures/cap-\$n/argv"
+            fi
+            exit 0
+        fi
+        case "$mode:\$arm" in
+            stale-stock:stock|stale-engine:engine) ;;
             *)
-                echo \$((\$(cat "$dir/jobend") + 100)) > "$dir/jobend"
+                old_end="\$(cat "\$state/jobend-\$pkg")"
+                now_end="\$(date +%s)"
+                if [ "\$now_end" -le "\$old_end" ]; then
+                    now_end=\$((old_end + 1))
+                fi
+                echo "\$now_end" > "\$state/jobend-\$pkg"
                 ;;
         esac
-        if [ "\$n" -ge 2 ]; then
-            recipe=
-            case "\$url" in
-                *package=buildcrab-hello*)
-                    case "$mode" in
-                        wrong-spec) recipe=buildcrab-c.spec ;;
-                        pre-rebuild) recipe= ;;
-                        *) recipe=buildcrab-hello.spec ;;
-                    esac
-                    ;;
-            esac
-            if [ -n "\$recipe" ]; then
-                mkdir -p "$dir/harness/captures/new1/inputs"
-                printf -- '--root\n/tmp/root\n%s\n' "\$recipe" > "$dir/harness/captures/new1/argv"
-                if [ "$mode" = "unchanged" ]; then
-                    echo 2 > "$dir/harness/captures/new1/exit-code"
-                else
-                    echo 0 > "$dir/harness/captures/new1/exit-code"
-                fi
-                echo x > "$dir/harness/captures/new1/inputs/.build.config"
-                echo x > "$dir/harness/captures/new1/inputs/.build.rpmlist"
-            fi
+        exit_code=0
+        case "\$pkg" in
+            buildcrab-failing) exit_code=1 ;;
+        esac
+        case "$mode:\$arm:\$pkg" in
+            engine-failed:engine:buildcrab-hello)
+                echo failed > "\$state/result-\$pkg"
+                echo failed > "\$state/jobcode-\$pkg"
+                exit_code=1
+                ;;
+            stock-failed:stock:buildcrab-hello)
+                echo failed > "\$state/result-\$pkg"
+                echo failed > "\$state/jobcode-\$pkg"
+                exit_code=1
+                ;;
+            unchanged:engine:buildcrab-hello)
+                echo unchanged > "\$state/jobcode-\$pkg"
+                exit_code=2
+                ;;
+        esac
+        if [ "$mode" = "pre-rebuild" ] && [ "\$arm" = engine ]; then
+            exit 0
         fi
+        recipe="\$pkg.spec"
+        if [ "$mode" = "wrong-spec" ] && [ "\$arm" = engine ]; then
+            recipe=buildcrab-c.spec
+        fi
+        if [ "$mode" = "wrong-target" ] && [ "\$arm" = engine ] && [ "\$pkg" = buildcrab-hello ]; then
+            mkdir -p "$dir/harness/captures/cap-wrong-\$n/inputs"
+            printf -- '--root\n/tmp/root\n%s.spec\n' "\$pkg" > "$dir/harness/captures/cap-wrong-\$n/argv"
+            echo /usr/lib/build/build > "$dir/harness/captures/cap-wrong-\$n/target"
+            echo 0 > "$dir/harness/captures/cap-wrong-\$n/exit-code"
+            echo x > "$dir/harness/captures/cap-wrong-\$n/inputs/.build.config"
+            echo x > "$dir/harness/captures/cap-wrong-\$n/inputs/.build.rpmlist"
+        fi
+        mkdir -p "$dir/harness/captures/cap-\$n/inputs"
+        printf -- '--root\n/tmp/root\n%s\n' "\$recipe" > "$dir/harness/captures/cap-\$n/argv"
+        if [ "\$arm" = engine ]; then
+            echo /harness/buildcrab > "$dir/harness/captures/cap-\$n/target"
+        else
+            echo /usr/lib/build/build > "$dir/harness/captures/cap-\$n/target"
+        fi
+        echo "\$exit_code" > "$dir/harness/captures/cap-\$n/exit-code"
+        echo x > "$dir/harness/captures/cap-\$n/inputs/.build.config"
+        echo x > "$dir/harness/captures/cap-\$n/inputs/.build.rpmlist"
         ;;
     *_jobhistory*)
-        c=\$((\$(cat "$dir/histcalls") + 1))
-        echo "\$c" > "$dir/histcalls"
+        c=\$((\$(cat "\$state/histcalls") + 1))
+        echo "\$c" > "\$state/histcalls"
         case "$mode:\$c" in
-            snapshot-fail-stock:1|snapshot-fail-capture:3) exit 28 ;;
-            snapshot-garbage-capture:3)
+            snapshot-fail-stock:1|snapshot-fail-engine:5) exit 28 ;;
+            snapshot-garbage-engine:5)
                 echo 'error <jobhistlist unavailable'
                 exit 0
                 ;;
-            snapshot-truncated-capture:3)
+            snapshot-truncated-engine:5)
                 echo '<jobhistlist>'
                 exit 0
                 ;;
             snapshot-truncated-entry-stock:1)
-                echo "<jobhistlist><jobhist package='buildcrab-hello' endtime='100' code='succeeded'/>"
+                echo "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' endtime='100' code='succeeded'/>"
                 exit 0
                 ;;
-            snapshot-bare-capture:3)
+            snapshot-bare-engine:5)
                 echo '<jobhistlist><jobhist/></jobhistlist>'
                 exit 0
                 ;;
             snapshot-malformed-stock:1)
-                echo "<jobhistlist><jobhist package='buildcrab-hello'/></jobhistlist>"
+                echo "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64'/></jobhistlist>"
                 exit 0
                 ;;
         esac
-        if [ "$mode" = "empty-history" ] \
-            && [ "\$(cat "$dir/rebuilds")" -eq 0 ]; then
+        pkg="\${url##*package=}"
+        pkg="\${pkg%%&*}"
+        # No job was ever dispatched for the unresolvable
+        # control: its history is the empty list, never a
+        # placeholder job code.
+        if [ "\$(cat "\$state/jobcode-\$pkg")" = "none" ]; then
             echo '<jobhistlist/>'
             exit 0
         fi
-        pkg=\${url##*package=}
-        pkg=\${pkg%%&*}
-        case "$mode:\$pkg" in
-            unchanged:*) jcode=unchanged ;;
-            fresh-failed:*|*:buildcrab-failing) jcode=failed ;;
-            *) jcode=succeeded ;;
-        esac
-        echo "<?xml version=\"1.0\" encoding=\"UTF-8\"?><jobhistlist><jobhist package='\$pkg' endtime='\$(cat "$dir/jobend")' code='\$jcode'/></jobhistlist>"
+        if [ "$mode" = "empty-history" ] \\
+            && { [ "\$(cat "\$state/rebuilt-\$pkg")" -eq 0 ] \\
+                || [ "\$pkg" = buildcrab-unresolvable ]; }; then
+            echo '<jobhistlist/>'
+            exit 0
+        fi
+        echo "<?xml version=\\"1.0\\" encoding=\\"UTF-8\\"?><jobhistlist><jobhist package='\$pkg' hostarch='x86_64' endtime='\$(cat "\$state/jobend-\$pkg")' code='\$(cat "\$state/jobcode-\$pkg")'/></jobhistlist>"
         ;;
     *_result)
-        if [ "$mode" = "result-truncated-stock" ]; then
-            echo '<resultlist><result><status package="buildcrab-hello" code="succeeded"/>'
+        if [ "$mode" = "provision-inflight-stock" ] && [ "\$arm" = stock ]; then
+            c=\$((\$(cat "\$state/resultcalls") + 1))
+            echo "\$c" > "\$state/resultcalls"
+            # Stock result polls in driver order: hello
+            # present/settled/terminal, failing present, then
+            # the settle wait. The in-flight provision job
+            # completes on the second settle poll, so a driver
+            # that baselines without settling first reaches
+            # the rebuild (and coalesces) before it can
+            # complete here.
+            if [ "\$c" -ge 6 ] \
+                && [ "\$(cat "\$state/result-buildcrab-failing")" = building ]; then
+                complete_inflight
+            fi
+        fi
+        if [ "$mode" = "result-truncated-stock" ] && [ "\$arm" = stock ]; then
+            echo '<resultlist><result project="buildcrab:stage2" repository="standard" arch="x86_64"><status package="buildcrab-hello" code="succeeded"/>'
         else
-            echo '<resultlist><result><status package="buildcrab-hello" code="succeeded"/><status package="buildcrab-c" code="succeeded"/><status package="buildcrab-python" code="succeeded"/><status package="buildcrab-failing" code="failed"/><status package="buildcrab-unresolvable" code="unresolvable"/></result></resultlist>'
+            printf '<resultlist><result project="buildcrab:stage2" repository="standard" arch="x86_64">'
+            for p in buildcrab-hello buildcrab-c buildcrab-python buildcrab-failing buildcrab-unresolvable; do
+                printf '<status package="%s" code="%s"/>' "\$p" "\$(cat "\$state/result-\$p")"
+            done
+            printf '</result></resultlist>\n'
         fi
         ;;
     *_buildinfo)
         case "$mode" in
             unresolvable-truncated)
-                echo '<buildinfo><error>nothing provides buildcrab-nonexistent-dependency'
+                echo '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-unresolvable"><arch>x86_64</arch><error>unresolvable: nothing provides buildcrab-nonexistent-dependency'
                 ;;
             unresolvable-unrelated)
-                echo '<buildinfo><error>nothing provides some-other-dependency</error></buildinfo>'
+                echo '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-unresolvable"><arch>x86_64</arch><error>unresolvable: nothing provides some-other-dependency</error></buildinfo>'
                 ;;
             unresolvable-outside-error)
-                echo '<buildinfo><bdep name="buildcrab-nonexistent-dependency"/><error>nothing provides some-other-dependency</error></buildinfo>'
+                echo '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-unresolvable"><arch>x86_64</arch><bdep name="buildcrab-nonexistent-dependency"/><error>unresolvable: nothing provides some-other-dependency</error></buildinfo>'
                 ;;
             unresolvable-suffix)
-                echo '<buildinfo><error>nothing provides buildcrab-nonexistent-dependency-devel</error></buildinfo>'
+                echo '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-unresolvable"><arch>x86_64</arch><error>unresolvable: nothing provides buildcrab-nonexistent-dependency-devel</error></buildinfo>'
                 ;;
             unresolvable-dependent)
-                echo '<buildinfo><error>nothing provides libfoo needed by buildcrab-nonexistent-dependency</error></buildinfo>'
+                echo '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-unresolvable"><arch>x86_64</arch><error>unresolvable: nothing provides libfoo needed by buildcrab-nonexistent-dependency</error></buildinfo>'
+                ;;
+            unresolvable-extra-error)
+                echo '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-unresolvable"><arch>x86_64</arch><error>unresolvable: nothing provides buildcrab-nonexistent-dependency</error><error>unresolvable: nothing provides some-other-dependency</error></buildinfo>'
+                ;;
+            unresolvable-wrong-prefix)
+                echo '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-unresolvable"><arch>x86_64</arch><error>broken: nothing provides buildcrab-nonexistent-dependency</error></buildinfo>'
                 ;;
             unresolvable-needed-by)
-                echo '<buildinfo><error>nothing provides buildcrab-nonexistent-dependency needed by buildcrab-unresolvable</error></buildinfo>'
+                echo '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-unresolvable"><arch>x86_64</arch><error>unresolvable: nothing provides buildcrab-nonexistent-dependency needed by buildcrab-unresolvable</error></buildinfo>'
                 ;;
             *)
-                echo '<buildinfo><error>nothing provides buildcrab-nonexistent-dependency</error></buildinfo>'
+                echo '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-unresolvable"><arch>x86_64</arch><error>unresolvable: nothing provides buildcrab-nonexistent-dependency</error></buildinfo>'
                 ;;
         esac
         ;;
-    *_log) echo "build log" ;;
-    *)
-        if [ "$mode" = "binaries-truncated-stock" ]; then
-            echo '<binarylist><binary filename="_buildenv"/><binary filename="_statistics"/><binary filename="x.rpm"/>'
+    */_log)
+        pkg="\${url%/_log}"
+        pkg="\${pkg##*/}"
+        log_for "\$pkg"
+        ;;
+    */buildcrab-hello|*/buildcrab-c|*/buildcrab-python|*/buildcrab-failing|*/buildcrab-unresolvable)
+        pkg="\${url##*/}"
+        if [ "$mode" = "binaries-unicode-stock" ] && [ "\$arm" = stock ]; then
+            printf '<binarylist><binary filename="_buildenv" size="\\xc2\\xb2" mtime="1"/></binarylist>\\n'
+        elif [ "$mode" = "binaries-wrong-tag-stock" ] && [ "\$arm" = stock ]; then
+            echo '<binarylist><notbinary filename="_buildenv" size="1" mtime="1"/></binarylist>'
+        elif [ "$mode" = "binaries-truncated-stock" ] && [ "\$arm" = stock ]; then
+            echo '<binarylist><binary filename="_buildenv" size="1" mtime="1"/><binary filename="_statistics" size="1" mtime="1"/><binary filename="x.rpm" size="1" mtime="1"/>'
         else
-            echo '<binarylist><binary filename="_buildenv"/><binary filename="_statistics"/><binary filename="x.rpm"/></binarylist>'
+            printf '<binarylist>'
+            binaries_for "\$pkg" | while IFS= read -r name; do
+                size="\$(content_for "\$pkg" "\$name" | wc -c)"
+                printf '<binary filename="%s" size="%s" mtime="%s"/>' "\$name" "\${size// /}" "\$(date +%s)"
+            done
+            printf '</binarylist>\n'
         fi
+        ;;
+    *)
+        # Binary download: .../<package>/<filename>
+        name="\${url##*/}"
+        rest="\${url%/*}"
+        pkg="\${rest##*/}"
+        content_for "\$pkg" "\$name"
         ;;
 esac
 EOF
     chmod +x "$dir/bin/curl"
     set +e
     PATH="$dir/bin:$PATH" BUILD_ENGINE=/harness/capture-shim.sh \
+        ENGINE_TARGET=/harness/buildcrab \
+        BUILDCRAB_BIN="$dir/bin/buildcrab-stub" \
         COMPOSE="true compose" WAIT_TIMEOUT_SECONDS=3 \
         WAIT_POLL_SECONDS=1 \
         bash "$dir/harness/run-harness.sh" "$tier" > "$dir/out" 2>&1
@@ -486,60 +1674,108 @@ EOF
         cat "$dir/out" >&2
         fail_test "driver case $mode output lacks '$want_text'"
     }
-    # A failed snapshot fails before that arm's rebuild request:
-    # no rebuild at all for the stock arm, only the stock
-    # rebuild for the capture arm.
+    # Every case, pass or fail, assembles the diff report
+    # with its summary: a per-package failure records and
+    # continues, it never aborts before the report.
+    grep -q "packages with differences:" \
+        "$dir/harness/dualrun/dualrun-report.txt" || {
+        cat "$dir/out" >&2
+        fail_test "driver case $mode assembled no diff report"
+    }
+    # A failed snapshot fails that package before its rebuild
+    # request; the rest of the corpus still runs (smoke tier:
+    # 3 rebuilds per arm when every package is attempted).
     case "$mode" in
-        snapshot-*-stock|result-*-stock)
-            [ "$(cat "$dir/rebuilds")" -eq 0 ] \
-                || fail_test "driver case $mode requested a rebuild after a failed snapshot"
+        snapshot-*-stock|snapshot-*-engine)
+            # Hello is not attempted in one arm; failing and
+            # unresolvable rebuild in both: 5, never 6.
+            [ "$(cat "$dir/state/rebuilds")" -eq 5 ] \
+                || fail_test "driver case $mode rebuilds $(cat "$dir/state/rebuilds"), want 5 (failed package not rebuilt, corpus continued)"
             ;;
-        snapshot-*-capture|captures-snapshot-fail)
-            [ "$(cat "$dir/rebuilds")" -eq 1 ] \
-                || fail_test "driver case $mode requested the capture rebuild after a failed snapshot"
+        result-*-stock)
+            # No stock package has a result; only the engine
+            # arm rebuilds: 3.
+            [ "$(cat "$dir/state/rebuilds")" -eq 3 ] \
+                || fail_test "driver case $mode rebuilds $(cat "$dir/state/rebuilds"), want 3"
+            ;;
+        captures-snapshot-fail)
+            # The engine captures dir is gone, so no engine
+            # package is attempted; stock rebuilds: 3.
+            [ "$(cat "$dir/state/rebuilds")" -eq 3 ] \
+                || fail_test "driver case $mode rebuilds $(cat "$dir/state/rebuilds"), want 3"
             ;;
     esac
-    # Inherited BUILD_ENGINE must not leak into the stock arm.
-    [ "$(sed -n 1p "$dir/engines")" = "BUILD_ENGINE=[]" ] \
+    # Inherited BUILD_ENGINE/ENGINE_TARGET must not leak into
+    # either arm: stock delegates to the stock engine, engine
+    # to the copied buildcrab binary, both behind the shim.
+    [ "$(sed -n 1p "$dir/engines")" = "BUILD_ENGINE=[/harness/capture-shim.sh] ENGINE_TARGET=[/usr/lib/build/build]" ] \
         || fail_test "driver case $mode stock arm engine: $(sed -n 1p "$dir/engines")"
     if [ "$(wc -l < "$dir/engines")" -ge 2 ]; then
-        [ "$(sed -n 2p "$dir/engines")" = "BUILD_ENGINE=[/harness/capture-shim.sh]" ] \
-            || fail_test "driver case $mode capture arm engine: $(sed -n 2p "$dir/engines")"
+        [ "$(sed -n 2p "$dir/engines")" = "BUILD_ENGINE=[/harness/capture-shim.sh] ENGINE_TARGET=[/harness/buildcrab]" ] \
+            || fail_test "driver case $mode engine arm engine: $(sed -n 2p "$dir/engines")"
     fi
 }
 
-run_driver_case happy pass "smoke tier passed"
-run_driver_case unchanged pass "smoke tier passed"
-run_driver_case fresh-failed fail "fresh job ended 'failed'"
+run_driver_case happy pass "dual-run clean"
+run_driver_case unchanged fail "job code differs"
+run_driver_case engine-failed fail "dualrun: buildcrab-hello: result differs"
+run_driver_case metadata-diff fail "rpm meta differs"
+run_driver_case stock-failed fail "stock buildcrab-hello reached failed, expected succeeded"
+run_driver_case stock-no-binary-rpm fail "stock buildcrab-hello binaries lack a binary rpm"
+run_driver_case stock-no-rpmlint fail "stock buildcrab-hello binaries lack rpmlint.log"
 run_driver_case wrong-spec fail "no new buildcrab-hello.spec capture"
 run_driver_case pre-rebuild fail "no new buildcrab-hello.spec capture"
+# Provision dispatch still in flight when the failing
+# package's turn comes: its capture predates any per-package
+# baseline while its job endtime postdates it, and the
+# rebuild coalesces into it. The driver must settle the
+# package before baselining so the rebuild is the dispatch
+# that creates both the fresh job and the new capture;
+# baselining across the in-flight job accepts a terminal
+# job whose capture can never be new.
+run_driver_case provision-inflight-stock pass "dual-run clean"
 run_driver_case stale-stock fail "no fresh job"
-run_driver_case stale-capture fail "no fresh job"
-run_driver_case empty-history pass "smoke tier passed"
+run_driver_case stale-engine fail "no fresh job"
+run_driver_case empty-history pass "dual-run clean"
 run_driver_case snapshot-fail-stock fail "job-history snapshot failed"
-run_driver_case snapshot-fail-capture fail "job-history snapshot failed"
-run_driver_case snapshot-garbage-capture fail "job-history snapshot failed"
-run_driver_case snapshot-truncated-capture fail "job-history snapshot failed"
+run_driver_case snapshot-fail-engine fail "job-history snapshot failed"
+run_driver_case snapshot-garbage-engine fail "job-history snapshot failed"
+run_driver_case snapshot-truncated-engine fail "job-history snapshot failed"
 run_driver_case snapshot-truncated-entry-stock fail "job-history snapshot failed"
 run_driver_case result-truncated-stock fail "has no build result"
-run_driver_case binaries-truncated-stock fail "binaries"
+run_driver_case binaries-truncated-stock fail "binaries lack _buildenv"
+run_driver_case binaries-wrong-tag-stock fail "binaries lack _buildenv"
+run_driver_case binaries-unicode-stock fail "binaries lack _buildenv"
 run_driver_case snapshot-malformed-stock fail "job-history snapshot failed"
-run_driver_case snapshot-bare-capture fail "job-history snapshot failed"
+run_driver_case snapshot-bare-engine fail "job-history snapshot failed"
 run_driver_case captures-snapshot-fail fail "capture snapshot failed"
-# Full tier: the unresolvable proof is a complete buildinfo
-# document whose error field names the exact missing
-# capability. A truncated body, an unrelated error, the
-# dependency named outside the error field, a different
-# dependency sharing its name as a prefix, or the dependency
-# named as the dependent package is not that evidence. The
-# scheduler's "needed by" form naming it as the missing
-# capability is.
-run_driver_case full-happy pass "full tier passed" full
+run_driver_case wrong-target fail "package step failures: 1"
+run_driver_case standup-fail-engine fail "stand-up failed"
+# Full tier: the whole corpus dual-runs, including the failing
+# shape and the unresolvable control. The unresolvable proof is
+# a complete buildinfo document whose error field names the
+# exact missing capability. A truncated body, an unrelated
+# error, the dependency named outside the error field, a
+# different dependency sharing its name as a prefix, or the
+# dependency named as the dependent package is not that
+# evidence. The scheduler's "needed by" form naming it as the
+# missing capability is. A dispatched unresolvable package
+# fails as a dispatch, in either arm.
+run_driver_case full-happy pass "dual-run clean" full
+run_driver_case unresolvable-dispatched fail "dispatched in this arm" full
+run_driver_case unresolvable-early-dispatch fail "dispatched in this arm"
+run_driver_case metadata-query-fail fail "rpm meta missing"
+if [ "$(id -u)" -ne 0 ]; then
+    run_driver_case capture-unreadable-unresolvable fail "dispatch cannot be disproven" full
+    run_driver_case capture-argv-unreadable-unresolvable fail "dispatch cannot be disproven" full
+fi
 run_driver_case unresolvable-truncated fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-unrelated fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-outside-error fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-suffix fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-dependent fail "expected unresolvable with buildinfo naming" full
-run_driver_case unresolvable-needed-by pass "full tier passed" full
+run_driver_case unresolvable-extra-error fail "expected unresolvable with buildinfo naming" full
+run_driver_case unresolvable-needed-by pass "dual-run clean" full
+run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with buildinfo naming" full
 
 echo "shim tests passed"

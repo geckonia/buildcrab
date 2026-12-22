@@ -21,14 +21,17 @@
 # Usage:
 #   GEECTL_DIR=/path/to/geectl HARNESS_STATE=$HOME/scratch/obs-harness \
 #     bash stand-up.sh
-#   BUILD_ENGINE=/harness/capture-shim.sh bash stand-up.sh
-#     (capture arm; default is the stock engine)
+#   BUILD_ENGINE=/harness/capture-shim.sh \
+#   ENGINE_TARGET=/harness/buildcrab bash stand-up.sh
+#     (engine arm; ENGINE_TARGET=/usr/lib/build/build is the
+#     stock arm, and no BUILD_ENGINE is stock directly)
 #   COMPOSE="docker compose" bash stand-up.sh
 #     (CI venue; the default is rootless podman. The worker is
 #     privileged under either engine: rootless podman maps that
 #     into a user namespace, docker on a CI runner does not.)
 #   FIXTURE_TIER=full bash stand-up.sh
-#     (whole corpus; the default smoke tier is buildcrab-hello)
+#     (whole corpus; the default smoke tier is
+#     hello/failing/unresolvable)
 #
 # State (OBS checkout, captures) lives under HARNESS_STATE.
 # The instance is loopback-only on FRONTEND_PORT (default 3000)
@@ -61,6 +64,19 @@ case "$ENGINE" in
         exit 1
         ;;
 esac
+# shellcheck disable=SC1091 # corpus.sh beside this script
+. "$HARNESS_DIR/corpus.sh"
+# shellcheck disable=SC1091 # budget.sh beside this script
+. "$HARNESS_DIR/budget.sh"
+# Standalone, the deadline defaults from the fixture tier
+# (full exports the full budget, not smoke's 900s, so the
+# provision waits it hands to can run); an inherited
+# deadline from the driver is respected untouched.
+if ! tier_budget="$(tier_budget_seconds "${FIXTURE_TIER:-smoke}")"; then
+    echo "FIXTURE_TIER must be smoke or full: got '${FIXTURE_TIER:-}'" >&2
+    exit 1
+fi
+budget_init "$tier_budget" || exit 1
 BASE_URL="http://127.0.0.1:$FRONTEND_PORT"
 BACKEND_CONTAINER="$COMPOSE_PROJECT_NAME-backend-1"
 WORKER_CONTAINER="$COMPOSE_PROJECT_NAME-worker-1"
@@ -75,8 +91,40 @@ compose() {
     fi
     files+=(-f "$HARNESS_DIR/docker-compose.worker.yml")
     # COMPOSE is a word list (e.g. `docker compose`), split on purpose.
+    # Every compose call is bounded by the remaining budget: a
+    # hung pull or recreate fails inside the tier, not at the
+    # step timeout.
     # shellcheck disable=SC2086
-    $COMPOSE "${files[@]}" "$@"
+    budget_run_bounded "$BUDGET_MAX_SECONDS" $COMPOSE "${files[@]}" "$@"
+}
+
+wait_backend_restart() {
+    # $1 = cap seconds. The backend source server must be
+    # back after the signing-config restart before fixture
+    # writes go through it. Progress while waiting and a
+    # deadline diagnostic with the budget remaining, like
+    # every other harness wait; poll sleeps and engine
+    # calls draw from the same aggregate budget.
+    local cap="$1" started=$SECONDS last_report=$SECONDS deadline
+    deadline="$(budget_deadline "$cap")" || return 1
+    echo "waiting for the backend to come back after restart (cap ${cap}s, budget remaining $(budget_remaining)s) ..."
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if curl_bounded 10 -fsS -o /dev/null "$BASE_URL/about" 2>/dev/null \
+            && budget_run_bounded 10 "$ENGINE" exec "$BACKEND_CONTAINER" \
+                sh -c 'ps aux | grep -q "[b]s_srcserver"'; then
+            echo "Backend is back after $((SECONDS - started))s."
+            return 0
+        fi
+        if [ $((SECONDS - last_report)) -ge 60 ]; then
+            last_report=$SECONDS
+            echo "still waiting for the backend ($((SECONDS - started))s, cap ${cap}s, budget remaining $(budget_remaining)s) ..."
+        fi
+        budget_poll_sleep "$deadline" 5 || true
+    done
+    echo "stand-up: backend did not come back after restart (no /about or no bs_srcserver within ${cap}s cap, budget remaining $(budget_remaining)s)" >&2
+    budget_run_bounded 30 "$ENGINE" logs --tail 40 \
+        "$BACKEND_CONTAINER" >&2 2>&1 || true
+    return 1
 }
 
 mkdir -p "$HARNESS_STATE" "$HARNESS_DIR/captures"
@@ -85,60 +133,50 @@ echo "Provisioning OBS instance (project $COMPOSE_PROJECT_NAME, engine $ENGINE) 
 # provision.sh refuses to run over a stack that is already up;
 # a rerun of this script (new engine arm, fixture refresh) skips
 # straight to the worker/fixture steps when the API answers.
-if curl -fsS -o /dev/null "$BASE_URL/about" 2>/dev/null \
-    && "$ENGINE" container inspect "$BACKEND_CONTAINER" >/dev/null 2>&1; then
+if curl_bounded 10 -fsS -o /dev/null "$BASE_URL/about" 2>/dev/null \
+    && budget_run_bounded 30 "$ENGINE" container inspect "$BACKEND_CONTAINER" >/dev/null 2>&1; then
     echo "Instance already up at $BASE_URL; skipping provision."
 else
-    LIVE_ENABLE_DOD=1 bash "$GEECTL_DIR/tests/live/provision.sh"
+    export LIVE_ENABLE_DOD=1
+    budget_run_bounded "$BUDGET_MAX_SECONDS" \
+        bash "$GEECTL_DIR/tests/live/provision.sh"
 fi
 
 bsconfig="$OBS_SOURCE_DIR/src/backend/BSConfig.pm"
 # shellcheck disable=SC2016 # literal Perl, no shell expansion
-if ! grep -q '^\$BSConfig::sign = undef;' "$bsconfig"; then
+if ! budget_run_bounded 30 grep -q '^\$BSConfig::sign = undef;' "$bsconfig"; then
     # shellcheck disable=SC2016 # literal Perl, no shell expansion
     printf '%s\n' '$BSConfig::sign = undef;' '1;' >> "$bsconfig"
     echo "Signing disabled in backend config; restarting backend ..."
-    "$ENGINE" restart "$BACKEND_CONTAINER" >/dev/null
+    budget_run_bounded 60 "$ENGINE" restart "$BACKEND_CONTAINER" >/dev/null
     # The worker wedges when the backend restarts under it; it is
     # (re)created below, after the backend is back.
     # /about needs only frontend+db; also wait for the backend
     # source server process, which fixture writes go through.
-    backend_ready=
-    for _ in $(seq 1 30); do
-        if curl -fsS -o /dev/null "$BASE_URL/about" 2>/dev/null \
-            && "$ENGINE" exec "$BACKEND_CONTAINER" sh -c 'ps aux | grep -q "[b]s_srcserver"'; then
-            backend_ready=1
-            break
-        fi
-        sleep 5
-    done
-    if [ -z "$backend_ready" ]; then
-        echo "stand-up: backend did not come back after restart (no /about or no bs_srcserver within 150s)" >&2
-        "$ENGINE" logs --tail 40 "$BACKEND_CONTAINER" >&2 2>&1 || true
-        exit 1
-    fi
+    wait_backend_restart 150 || exit 1
 fi
 
-if ! "$ENGINE" exec "$BACKEND_CONTAINER" sh -c 'ps aux | grep -q "[b]s_dodup"'; then
+if ! budget_run_bounded 30 "$ENGINE" exec "$BACKEND_CONTAINER" sh -c 'ps aux | grep -q "[b]s_dodup"'; then
     echo "Starting bs_dodup ..."
-    "$ENGINE" exec -d "$BACKEND_CONTAINER" \
+    budget_run_bounded 30 "$ENGINE" exec -d "$BACKEND_CONTAINER" \
         /obs/src/backend/bs_dodup --logfile /srv/obs/log/bs_dodup.log
 fi
 
-echo "Starting worker (engine: ${BUILD_ENGINE:-stock}) ..."
+echo "Starting worker (engine: ${BUILD_ENGINE:-stock}, target: ${ENGINE_TARGET:-stock}) ..."
 compose up -d --force-recreate worker
-if [ "$("$ENGINE" container inspect -f '{{.State.Running}}' "$WORKER_CONTAINER" 2>/dev/null)" != "true" ]; then
+if [ "$(budget_run_bounded 30 "$ENGINE" container inspect -f '{{.State.Running}}' "$WORKER_CONTAINER" 2>/dev/null)" != "true" ]; then
     echo "stand-up: worker container $WORKER_CONTAINER is not running after start" >&2
-    "$ENGINE" logs --tail 40 "$WORKER_CONTAINER" >&2 2>&1 || true
+    budget_run_bounded 30 "$ENGINE" logs --tail 40 "$WORKER_CONTAINER" >&2 2>&1 || true
     exit 1
 fi
 
 echo "Creating fixture project ..."
-ENGINE="$ENGINE" \
-FIXTURE_TIER="${FIXTURE_TIER:-smoke}" \
-GEECTL_LIVE_URL="$BASE_URL" \
-BACKEND_CONTAINER="$BACKEND_CONTAINER" \
-TUMBLEWEED_CONF="${TUMBLEWEED_CONF:-$GEECTL_DIR/tests/local_build_e2e/tumbleweed.conf}" \
+budget_run_bounded "$BUDGET_MAX_SECONDS" env \
+    ENGINE="$ENGINE" \
+    FIXTURE_TIER="${FIXTURE_TIER:-smoke}" \
+    GEECTL_LIVE_URL="$BASE_URL" \
+    BACKEND_CONTAINER="$BACKEND_CONTAINER" \
+    TUMBLEWEED_CONF="${TUMBLEWEED_CONF:-$GEECTL_DIR/tests/local_build_e2e/tumbleweed.conf}" \
     bash "$HARNESS_DIR/provision-fixture.sh"
 
 echo "Harness is up: $BASE_URL (project buildcrab:stage2, worker $WORKER_CONTAINER)"

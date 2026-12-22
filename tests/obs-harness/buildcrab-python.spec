@@ -35,4 +35,3 @@ echo "buildcrab-python removed" >/dev/null
 %files
 %dir %{_datadir}/buildcrab-python
 %{_datadir}/buildcrab-python/buildcrab_python.py
-

@@ -122,11 +122,18 @@ pub fn stamp_changelog(spec: &str, changelog: &str) -> Result<String, BackendErr
             "spec carries an unclosed conditional; refusing to stamp a changelog".into(),
         ));
     }
+    let trailing_blank = kept.last().is_some_and(|line| line.is_empty());
     let mut out = kept.join("\n");
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str("\n%changelog\n");
+    // Stock appends the section directly after the last
+    // kept line, preserving a trailing blank line the spec
+    // already carried and adding none of its own.
+    if trailing_blank {
+        out.push('\n');
+    }
+    out.push_str("%changelog\n");
     out.push_str(changelog);
     if !out.ends_with('\n') {
         out.push('\n');
@@ -227,7 +234,10 @@ mod tests {
         );
         // A spec without a changelog section gains one at the end.
         let bare = stamp_changelog("Name: demo\nVersion: 1\n", CHANGELOG).unwrap();
-        assert!(bare.ends_with("%changelog\n* Mon Dec  1 2025 a@example.com\n- fix thing\n"));
+        assert_eq!(
+            bare,
+            "Name: demo\nVersion: 1\n%changelog\n* Mon Dec  1 2025 a@example.com\n- fix thing\n"
+        );
         // A section after the old changelog survives.
         let with_tail = format!("{SPEC}\n%files\n/usr/bin/demo\n");
         let stamped = stamp_changelog(&with_tail, CHANGELOG).unwrap();
@@ -644,12 +654,12 @@ mod tests {
         );
         assert_eq!(
             stamp_changelog("Name: demo\nVersion: 1\n", CHANGELOG).unwrap(),
-            "Name: demo\nVersion: 1\n\n%changelog\n\
+            "Name: demo\nVersion: 1\n%changelog\n\
              * Mon Dec  1 2025 a@example.com\n- fix thing\n"
         );
         assert_eq!(
             stamp_changelog("Name: demo\nVersion: 1", CHANGELOG.trim_end()).unwrap(),
-            "Name: demo\nVersion: 1\n\n%changelog\n\
+            "Name: demo\nVersion: 1\n%changelog\n\
              * Mon Dec  1 2025 a@example.com\n- fix thing\n"
         );
     }

@@ -34,7 +34,13 @@ One engine, two caller surfaces:
   one, builds without a stamp, logged; a malformed or
   ambiguous one refuses at init; entries order and render by
   epoch, rendered in the first named zone, as stock converts them;
-  other backends refuse the capability naming it).
+  the latest entry epoch also stamps `SOURCE_DATE_EPOCH` on the
+  rpmbuild step, with file mtimes clamped to epoch+1, as stock
+  obs-build derives it; other backends refuse the capability
+  naming it). The rpm layout is the stock rpmbuild topdir
+  (`home/abuild/rpmbuild` in the root, so build paths match
+  stock); produced artifacts stage into the collection
+  TOPDIR (`usr/src/packages`) bs_worker reads.
   `--baselibs-internal`, also passed unconditionally, is
   honoured through the rpm backend as the stock no-op it is
   where generation would create nothing: no `baselibs.conf`

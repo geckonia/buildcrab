@@ -207,9 +207,9 @@ pub struct ClaimEvidence {
     pub release: Option<&'static str>,
     pub arches: &'static [&'static str],
     pub mode: ExecutionMode,
-    /// Comparator differences waived as not engine
-    /// behaviour, named in the record; empty only when the
-    /// comparator printed clean.
+    /// Comparator normalizations waived as not engine
+    /// behaviour, named in the record in full; empty only
+    /// when the comparison needed no normalization.
     pub waived_differences: &'static [&'static str],
 }
 
@@ -825,11 +825,12 @@ pub fn validate_dependency_flags(
 /// whether each is set. One list drives both
 /// [`validate_request_fields`] and the engine-level refusal in
 /// [`validate_backend_init`], so the two cannot drift.
-fn request_field_set(request: &BuildRequest) -> [(&'static str, bool); 15] {
+fn request_field_set(request: &BuildRequest) -> [(&'static str, bool); 16] {
     [
         ("variant", request.variant().is_some()),
         ("release", request.release().is_some()),
         ("changelog", request.changelog().is_some()),
+        ("source_date_epoch", request.source_date_epoch().is_some()),
         ("baselibs_internal", request.baselibs_internal()),
         (
             crate::sccache::FIELD_STORE,

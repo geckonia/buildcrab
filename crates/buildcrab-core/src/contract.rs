@@ -2578,6 +2578,12 @@ pub struct BuildRequest {
     /// Changelog text the caller stamps on the build.
     #[serde(skip_serializing_if = "Option::is_none")]
     changelog: Option<String>,
+    /// Source date epoch the caller stamps on the build:
+    /// the reproducible-build timestamp (the latest
+    /// `.changes` entry on the OBS surface, as stock
+    /// obs-build derives it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_date_epoch: Option<u64>,
     /// Internal baselibs generation requested: the backend
     /// honours it only where stock generation would produce
     /// nothing, and refuses where it would produce packages.
@@ -2669,6 +2675,8 @@ struct RawBuildRequest {
     #[serde(default)]
     changelog: Option<String>,
     #[serde(default)]
+    source_date_epoch: Option<u64>,
+    #[serde(default)]
     baselibs_internal: bool,
     #[serde(default)]
     sccache_store: Option<PathBuf>,
@@ -2737,6 +2745,9 @@ impl TryFrom<RawBuildRequest> for BuildRequest {
         }
         if let Some(changelog) = raw.changelog {
             request = request.with_changelog(changelog)?;
+        }
+        if let Some(epoch) = raw.source_date_epoch {
+            request = request.with_source_date_epoch(epoch)?;
         }
         request.baselibs_internal = raw.baselibs_internal;
         if let Some(sccache_store) = raw.sccache_store {
@@ -2817,6 +2828,7 @@ impl BuildRequest {
             root_preparation: RootPreparation::default(),
             release: None,
             changelog: None,
+            source_date_epoch: None,
             baselibs_internal: false,
             sccache_store: None,
             sccache_create_archive: false,
@@ -2969,6 +2981,22 @@ impl BuildRequest {
         let changelog = changelog.into();
         validate_multiline("changelog", &changelog)?;
         self.changelog = Some(changelog);
+        Ok(self)
+    }
+
+    /// Set the source date epoch stamped on the build. The
+    /// epoch is a real build timestamp: zero and far-future
+    /// values are shaped input, not a reproducible-build
+    /// epoch, and refuse.
+    pub fn with_source_date_epoch(mut self, epoch: u64) -> Result<Self, ContractError> {
+        // 2100-01-01 UTC, the plausible-evidence ceiling.
+        if epoch == 0 || epoch > 4_102_444_800 {
+            return Err(ContractError::InvalidField {
+                field: "source_date_epoch",
+                reason: "must be a plausible epoch timestamp",
+            });
+        }
+        self.source_date_epoch = Some(epoch);
         Ok(self)
     }
 
@@ -3204,6 +3232,11 @@ impl BuildRequest {
     /// Changelog text stamped on the build, when declared.
     pub fn changelog(&self) -> Option<&str> {
         self.changelog.as_deref()
+    }
+
+    /// Source date epoch stamped on the build, when declared.
+    pub fn source_date_epoch(&self) -> Option<u64> {
+        self.source_date_epoch
     }
 
     /// Whether internal baselibs generation was requested.
@@ -3995,11 +4028,12 @@ pub struct ClaimEvidenceRecord {
     release: Option<String>,
     arches: Vec<String>,
     mode: ExecutionMode,
-    /// Comparator differences the corpus run reported that
-    /// are not engine behaviour (scheduler incarnation,
-    /// identical-on-both-arms shape errors), named so the
-    /// `Clean` verdict is auditable triage, not a claim the
-    /// comparator printed clean. Empty when it did.
+    /// Comparator normalizations the corpus run applied
+    /// that are not engine behaviour (scheduler
+    /// incarnation, worker timing and cache state), named
+    /// in full so the `Clean` verdict is auditable triage,
+    /// not a claim the arms compared verbatim. Empty only
+    /// when the comparison needed no normalization.
     waived_differences: Vec<String>,
 }
 
@@ -4167,9 +4201,8 @@ impl ClaimEvidenceRecord {
         self.mode
     }
 
-    /// Comparator differences waived as not engine
-    /// behaviour; see the field. Empty when the comparator
-    /// printed clean.
+    /// Comparator normalizations waived as not engine
+    /// behaviour; see the field.
     pub fn waived_differences(&self) -> &[String] {
         &self.waived_differences
     }
@@ -5835,6 +5868,8 @@ mod tests {
             .with_release("1.1")
             .unwrap()
             .with_changelog("* change\n- fix")
+            .unwrap()
+            .with_source_date_epoch(1_765_972_800)
             .unwrap()
             .with_baselibs_internal(true)
             .with_sccache_store("cache/sccache.tar")

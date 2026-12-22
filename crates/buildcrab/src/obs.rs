@@ -94,10 +94,16 @@ fn marker_content_valid(content: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
 }
-/// TOPDIR relative to the root for every backend; the rpm backend
-/// asks the root's rpm for `%_topdir` once a claimed entry exists,
-/// and the request layout already names this directory.
+/// Collection TOPDIR relative to the root: where bs_worker
+/// reads results (`.build.packages`), `_statistics`, and the
+/// same-result marker.
 const TOPDIR: &str = "usr/src/packages";
+/// Stock rpmbuild topdir relative to the root: obs-build runs
+/// rpmbuild as the build user with rpm's default `%_topdir`
+/// under its home, so build paths (and the LTO symbol hash
+/// seeded from them) name this directory. The rpm request
+/// layout names it; artifacts stage into TOPDIR afterwards.
+const RPM_TOPDIR: &str = "home/abuild/rpmbuild";
 
 /// Environment variables the adapter consumes. Only these are
 /// read, each via `vars_os`, so an unrelated non-UTF-8 variable
@@ -2322,6 +2328,299 @@ fn write_plain_file_relative(base: &Path, rel: &Path, bytes: &[u8]) -> Result<()
     }
 }
 
+/// Copy `base/src_rel` to `base/dest_rel` without ever
+/// resolving a path twice. Both parents are opened
+/// component by component with no symlink traversal and
+/// pinned as directory descriptors; the source is opened
+/// relative to its pinned parent with `O_NOFOLLOW`, the
+/// opened descriptor is verified a regular file of the
+/// expected size when one is recorded, the copied bytes are
+/// verified against the manifest SHA-256 when one is
+/// recorded (size alone cannot detect a same-length byte
+/// swap after collection), and the copy is
+/// published atomically by renaming a new file created in
+/// the pinned destination directory over the destination
+/// name. The build user owns these trees, so a path
+/// component swapped for a symlink between a metadata
+/// check and a path-based copy must not redirect either
+/// side. A missing source is an error naming it: it was
+/// collected into the manifest, so its absence at staging
+/// is an incomplete collection, never a skip that leaves
+/// an older destination in place.
+fn copy_plain_file_relative(
+    base: &Path,
+    src_rel: &Path,
+    dest_rel: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, Mode, OFlags};
+        use std::io::Read;
+        let src_parent = src_rel.parent().unwrap_or_else(|| Path::new(""));
+        let src_name = src_rel.file_name().ok_or_else(|| {
+            format!(
+                "artifact {} is not a plain relative path",
+                src_rel.display()
+            )
+        })?;
+        let Some(src_dir) = open_dir_relative(base, src_parent)? else {
+            return Err(format!(
+                "artifact {} is missing; refusing to stage an incomplete collection",
+                src_rel.display()
+            ));
+        };
+        let fd = match rustix::fs::openat(
+            &src_dir,
+            src_name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => {
+                return Err(format!(
+                    "artifact {} is missing; refusing to stage an incomplete collection",
+                    src_rel.display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "artifact {} is not a regular file; refusing to stage it ({error})",
+                    src_rel.display()
+                ));
+            }
+        };
+        let mut source = fs::File::from(fd);
+        let metadata = source
+            .metadata()
+            .map_err(|error| format!("cannot stat artifact {}: {error}", src_rel.display()))?;
+        if !metadata.is_file() {
+            return Err(format!(
+                "artifact {} is not a regular file; refusing to stage it",
+                src_rel.display()
+            ));
+        }
+        if let Some(expected) = expected_size
+            && metadata.len() != expected
+        {
+            return Err(format!(
+                "artifact {} is {} bytes, manifest records {expected}; refusing to stage it",
+                src_rel.display(),
+                metadata.len()
+            ));
+        }
+        let dest_parent = dest_rel.parent().unwrap_or_else(|| Path::new(""));
+        let dest_name = dest_rel.file_name().ok_or_else(|| {
+            format!(
+                "destination {} is not a plain relative path",
+                dest_rel.display()
+            )
+        })?;
+        let Some(dest_dir) = open_dir_relative(base, dest_parent)? else {
+            return Err(format!(
+                "cannot stage artifact {} to {}: destination directory is absent",
+                src_rel.display(),
+                dest_rel.display()
+            ));
+        };
+        match rustix::fs::statat(&dest_dir, dest_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_dir() => {
+                return Err(format!("{} is a directory", dest_rel.display()));
+            }
+            Ok(_) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => {
+                return Err(format!("cannot stat {}: {error}", dest_rel.display()));
+            }
+        }
+        static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temp_name = format!(
+            ".buildcrab-tmp-{}-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        );
+        let fd = rustix::fs::openat(
+            &dest_dir,
+            temp_name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o644),
+        )
+        .map_err(|error| {
+            format!(
+                "cannot stage artifact {} to {}: {error}",
+                src_rel.display(),
+                dest_rel.display()
+            )
+        })?;
+        let mut temp = fs::File::from(fd);
+        let copied = (|| -> Result<u64, String> {
+            let mut limited = Read::by_ref(&mut source).take(metadata.len() + 1);
+            let (copied, digest) =
+                buildcrab_core::artifacts::copy_hashing_sha256(&mut limited, &mut temp).map_err(
+                    |error| {
+                        format!(
+                            "cannot stage artifact {} to {}: {error}",
+                            src_rel.display(),
+                            dest_rel.display()
+                        )
+                    },
+                )?;
+            if copied != metadata.len() {
+                return Err(format!(
+                    "artifact {} changed size while staging; refusing to publish it",
+                    src_rel.display()
+                ));
+            }
+            if let Some(expected) = expected_sha256
+                && digest != expected
+            {
+                return Err(format!(
+                    "artifact {} digest {digest} does not match manifest sha256 \
+                     {expected}; refusing to publish it",
+                    src_rel.display()
+                ));
+            }
+            use std::os::unix::fs::PermissionsExt;
+            temp.set_permissions(fs::Permissions::from_mode(
+                metadata.permissions().mode() & 0o7777,
+            ))
+            .and_then(|()| temp.sync_all())
+            .map_err(|error| {
+                format!(
+                    "cannot stage artifact {} to {}: {error}",
+                    src_rel.display(),
+                    dest_rel.display()
+                )
+            })?;
+            Ok(copied)
+        })();
+        drop(temp);
+        if let Err(error) = copied {
+            let _ = rustix::fs::unlinkat(&dest_dir, temp_name.as_str(), AtFlags::empty());
+            return Err(error);
+        }
+        rustix::fs::renameat(&dest_dir, temp_name.as_str(), &dest_dir, dest_name).map_err(|error| {
+            let _ = rustix::fs::unlinkat(&dest_dir, temp_name.as_str(), AtFlags::empty());
+            format!(
+                "cannot stage artifact {} to {}: {error}",
+                src_rel.display(),
+                dest_rel.display()
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Read;
+        let source_path = base.join(src_rel);
+        let metadata = match fs::symlink_metadata(&source_path) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => metadata,
+            Ok(_) => {
+                return Err(format!(
+                    "artifact {} is not a regular file; refusing to stage it",
+                    src_rel.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "artifact {} is missing; refusing to stage an incomplete collection",
+                    src_rel.display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot stat artifact {}: {error}",
+                    src_rel.display()
+                ));
+            }
+        };
+        if let Some(expected) = expected_size
+            && metadata.len() != expected
+        {
+            return Err(format!(
+                "artifact {} is {} bytes, manifest records {expected}; refusing to stage it",
+                src_rel.display(),
+                metadata.len()
+            ));
+        }
+        let mut source = fs::File::open(&source_path)
+            .map_err(|error| format!("cannot stage artifact {}: {error}", src_rel.display()))?;
+        // Copy to a new temporary in the destination directory
+        // and publish only after size and digest verify, like
+        // the unix path: a same-size replacement never lands
+        // on the destination name.
+        let dest = base.join(dest_rel);
+        let dest_parent = dest.parent().unwrap_or(base);
+        static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temp = dest_parent.join(format!(
+            ".buildcrab-tmp-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let staged = (|| -> Result<(), String> {
+            let mut temp_file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .map_err(|error| {
+                    format!(
+                        "cannot stage artifact {} to {}: {error}",
+                        src_rel.display(),
+                        dest_rel.display()
+                    )
+                })?;
+            let mut limited = Read::by_ref(&mut source).take(metadata.len() + 1);
+            let (copied, digest) =
+                buildcrab_core::artifacts::copy_hashing_sha256(&mut limited, &mut temp_file)
+                    .map_err(|error| {
+                        format!(
+                            "cannot stage artifact {} to {}: {error}",
+                            src_rel.display(),
+                            dest_rel.display()
+                        )
+                    })?;
+            if copied != metadata.len() {
+                return Err(format!(
+                    "artifact {} changed size while staging; refusing to publish it",
+                    src_rel.display()
+                ));
+            }
+            if let Some(expected) = expected_sha256
+                && digest != expected
+            {
+                return Err(format!(
+                    "artifact {} digest {digest} does not match manifest sha256 \
+                     {expected}; refusing to publish it",
+                    src_rel.display()
+                ));
+            }
+            temp_file.sync_all().map_err(|error| {
+                format!(
+                    "cannot stage artifact {} to {}: {error}",
+                    src_rel.display(),
+                    dest_rel.display()
+                )
+            })?;
+            drop(temp_file);
+            remove_file_no_follow(&dest)?;
+            fs::rename(&temp, &dest).map_err(|error| {
+                format!(
+                    "cannot stage artifact {} to {}: {error}",
+                    src_rel.display(),
+                    dest_rel.display()
+                )
+            })
+        })();
+        if staged.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        staged
+    }
+}
+
 /// Remove `base/rel` relative to a trusted directory
 /// descriptor (`unlinkat` in the opened parent), so a
 /// swapped parent symlink cannot redirect the delete. A
@@ -4201,7 +4500,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     // so --kill during the build finds a marked root.
     let mut executor = RootExecutor::new(root.clone(), root.join("home/abuild"), uid, gid)
         .with_engine_marker(PathBuf::from(ENGINE_MARKER), marker_content())
-        .with_chroot_build_steps(vec![root.join(TOPDIR)]);
+        .with_chroot_build_steps(vec![root.join(TOPDIR), root.join(RPM_TOPDIR)]);
     let verdict = engine::run(&request, registry, &mut executor);
     finish(args, &context, &recipe, Some(&verdict), None)
 }
@@ -4257,6 +4556,9 @@ fn prepare_root(context: &BuildContext, recipe: &Recipe) -> Result<(), String> {
     // instead of being written through during the build.
     for dir in recipe.build_type.topdir_dirs(&context.host_arch) {
         ensure_dir_no_symlink(root, &Path::new(TOPDIR).join(&dir))?;
+        if recipe.build_type == BuildType::Spec {
+            ensure_dir_no_symlink(root, &Path::new(RPM_TOPDIR).join(&dir))?;
+        }
     }
     ensure_dir_no_symlink(root, Path::new("home/abuild"))?;
     let marker = root.join(ENGINE_MARKER);
@@ -4376,7 +4678,7 @@ fn changelog_from_changes(
     view: &SourceView,
     distro: &DistroConfig,
     warnings: &mut Vec<String>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, u64)>, String> {
     if changelog_full_timestamps(distro) {
         return Err(
             "buildflag changelogfulltimestamps is not supported; refusing              instead of stamping a different changelog heading form"
@@ -4464,15 +4766,16 @@ fn changelog_from_changes(
         )
     })?;
     let email_only = email_only_headings(distro)?;
-    let converted = crate::changes::convert_suse_changes(&text, email_only).map_err(|error| {
-        format!(
-            "{}: {error}",
-            changes_path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        )
-    })?;
+    let (converted, epoch) = crate::changes::convert_suse_changes_with_epoch(&text, email_only)
+        .map_err(|error| {
+            format!(
+                "{}: {error}",
+                changes_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            )
+        })?;
     // An empty .changes converts to no text: the stock
     // no-stamp build, logged like a missing file.
     if converted.is_empty() {
@@ -4485,7 +4788,8 @@ fn changelog_from_changes(
         ));
         return Ok(None);
     }
-    Ok(Some(converted))
+    let epoch = epoch.expect("non-empty .changes carries a latest epoch");
+    Ok(Some((converted, epoch)))
 }
 
 fn build_request(
@@ -4497,15 +4801,20 @@ fn build_request(
     distro: DistroConfig,
     rpmlist: Option<Rpmlist>,
 ) -> Result<(BuildRequest, Option<tempfile::TempDir>, Vec<String>), String> {
+    let backend = recipe.build_type.backend().expect("checked by caller");
+    // The rpm layout is the stock rpmbuild topdir under the
+    // build user's home; every other backend keeps the
+    // collection TOPDIR shape. OTHER stays in TOPDIR either
+    // way: `_statistics` and rpmlint collection read it there.
+    let topdir = if backend == "rpm" { RPM_TOPDIR } else { TOPDIR };
     let layout = RootLayout::new(context.root.clone())
-        .and_then(|layout| layout.with_sources(format!("{TOPDIR}/SOURCES")))
-        .and_then(|layout| layout.with_build(format!("{TOPDIR}/BUILD")))
+        .and_then(|layout| layout.with_sources(format!("{topdir}/SOURCES")))
+        .and_then(|layout| layout.with_build(format!("{topdir}/BUILD")))
         .and_then(|layout| layout.with_other(format!("{TOPDIR}/OTHER")))
-        .and_then(|layout| layout.with_rpms(format!("{TOPDIR}/RPMS")))
-        .and_then(|layout| layout.with_srpms(format!("{TOPDIR}/SRPMS")))
+        .and_then(|layout| layout.with_rpms(format!("{topdir}/RPMS")))
+        .and_then(|layout| layout.with_srpms(format!("{topdir}/SRPMS")))
         .and_then(|layout| layout.with_home("home/abuild"))
         .map_err(|error| error.to_string())?;
-    let backend = recipe.build_type.backend().expect("checked by caller");
     // `--changelog`: the rpm backend stamps the recipe's SUSE
     // `.changes` onto the spec. The converted text travels as
     // the request changelog field plus the required capability,
@@ -4515,7 +4824,7 @@ fn build_request(
     // ambiguous `.changes` refuses here, before the root is
     // adopted, laid out, or marked.
     let mut warnings: Vec<String> = Vec::new();
-    let mut changelog_text: Option<String> = None;
+    let mut changelog_text: Option<(String, u64)> = None;
     if args.changelog && backend == "rpm" {
         changelog_text = changelog_from_changes(recipe, view, &distro, &mut warnings)?;
     }
@@ -4643,9 +4952,13 @@ fn build_request(
             .with_release(release.clone())
             .map_err(|error| error.to_string())?;
     }
-    if let Some(changelog) = changelog_text {
+    if let Some((changelog, epoch)) = changelog_text {
+        // Stock obs-build stamps SOURCE_DATE_EPOCH from the
+        // latest .changes entry beside the changelog text;
+        // carrying only the text would build at build time.
         request = request
             .with_changelog(changelog)
+            .and_then(|request| request.with_source_date_epoch(epoch))
             .map_err(|error| error.to_string())?;
     }
     if args.baselibs == Some("baselibs-internal") {
@@ -4915,11 +5228,17 @@ fn init_failure(
 /// Render the verdict (or init refusal) as layout, log,
 /// statistics, and exit code.
 ///
-/// Exit-code semantics: the code is a pure function of the
-/// verdict (or 1 for an init refusal, converted to 3 when the
-/// root filesystem is full). Layout and log rendering failures
-/// are reported on stderr and never mask the verdict code or its
-/// retry hint.
+/// Exit-code semantics: the code is a function of the verdict
+/// (or 1 for an init refusal, converted to 3 when the root
+/// filesystem is full) and of layout rendering. A layout
+/// failure -- artifact staging included -- on a success verdict
+/// is a failure (1, or 3 when the root filesystem is full):
+/// the collection bs_worker reads is incomplete or stale, so
+/// reporting the verdict's 0/2 would claim a success that was
+/// never staged. On a failure verdict the verdict code and its
+/// retry hint stand. Either way the layout error is named in
+/// the log and on stderr. Log rendering failures are reported
+/// on stderr and never mask the code.
 fn finish(
     args: &ObsArgs,
     context: &BuildContext,
@@ -4931,10 +5250,11 @@ fn finish(
         Some(verdict) => exit_code(verdict, args.reason.as_deref()),
         None => 1,
     };
-    let disk_full = code == 1 && root_filesystem_full(&context.root);
+    let mut disk_full = code == 1 && root_filesystem_full(&context.root);
     if disk_full {
         code = 3;
     }
+    let mut layout_error: Option<String> = None;
     match verdict {
         Some(verdict) => {
             // The root was taken for this run: clear the
@@ -4947,6 +5267,17 @@ fn finish(
             }
             if let Err(message) = write_layout(args, context, recipe, verdict) {
                 eprintln!("{message}");
+                if matches!(code, 0 | 2) {
+                    // Success was never staged: fail, as a
+                    // retry when the root filesystem is full.
+                    if root_filesystem_full(&context.root) {
+                        code = 3;
+                        disk_full = true;
+                    } else {
+                        code = 1;
+                    }
+                }
+                layout_error = Some(message);
             }
         }
         None => {
@@ -4986,7 +5317,7 @@ fn finish(
         args,
         context,
         recipe,
-        init_error,
+        init_error.or(layout_error.as_deref()),
         code,
         disk_full,
         &mut stdout,
@@ -5108,12 +5439,48 @@ fn write_layout(
     } else {
         clear_result_markers(root)?;
     }
+    stage_rpm_artifacts(root, verdict, &mut chown)?;
     if args.statistics {
         write_statistics(context, verdict)?;
         chown.push(topdir.join("OTHER/_statistics"));
     }
     let (uid, gid) = args.uid.unwrap_or((DEFAULT_BUILD_UID, DEFAULT_BUILD_GID));
     chown_paths(&chown, uid, gid)
+}
+
+/// Stage rpm artifacts from the stock rpmbuild topdir into
+/// the collection TOPDIR bs_worker reads, preserving the
+/// RPMS/SRPMS/OTHER suffix. Every artifact in the verdict
+/// manifest must stage: a source that disappears between
+/// collection and staging errors naming it instead of
+/// silently leaving the collection incomplete (or an older
+/// destination in place), and the copy itself is
+/// directory-relative and no-follow on both sides (see
+/// `copy_plain_file_relative`), because the build user
+/// owns both trees.
+fn stage_rpm_artifacts(
+    root: &Path,
+    verdict: &Verdict,
+    chown: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    for artifact in verdict.manifest().artifacts() {
+        let Ok(suffix) = artifact.path().strip_prefix(RPM_TOPDIR) else {
+            continue;
+        };
+        let dest_rel = Path::new(TOPDIR).join(suffix);
+        if let Some(parent) = dest_rel.parent() {
+            ensure_dir_no_symlink(root, parent)?;
+        }
+        copy_plain_file_relative(
+            root,
+            artifact.path(),
+            &dest_rel,
+            artifact.size_bytes(),
+            artifact.sha256(),
+        )?;
+        chown.push(root.join(&dest_rel));
+    }
+    Ok(())
 }
 
 fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
@@ -6812,6 +7179,232 @@ mod tests {
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(!log.contains("capability"), "{log}");
         assert!(log.contains("does not claim"), "{log}");
+    }
+
+    #[test]
+    fn stage_rpm_artifacts_into_collection_topdir() {
+        // rpmbuild writes under the stock topdir in the build
+        // user's home; bs_worker collects from TOPDIR.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let rpm_path = "home/abuild/rpmbuild/RPMS/x86_64/demo-1-1.x86_64.rpm";
+        let log_path = "home/abuild/rpmbuild/OTHER/rpmlint.log";
+        for path in [rpm_path, log_path] {
+            let full = root.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, b"artifact").unwrap();
+        }
+        let manifest = ArtifactManifest::new(
+            vec![
+                ArtifactRef::new("rpm", rpm_path)
+                    .unwrap()
+                    .with_size_bytes(8)
+                    .with_sha256("c7c5c1d70c5dec4416ab6158afd0b223ef40c29b1dc1f97ed9428b94d4cadb1c")
+                    .unwrap(),
+                ArtifactRef::new("rpmlint", log_path)
+                    .unwrap()
+                    .with_size_bytes(8)
+                    .with_sha256("c7c5c1d70c5dec4416ab6158afd0b223ef40c29b1dc1f97ed9428b94d4cadb1c")
+                    .unwrap(),
+            ],
+            true,
+        )
+        .unwrap();
+        let stages = [Stage::Init, Stage::Build, Stage::Artifacts]
+            .into_iter()
+            .map(|stage| StageResult::succeeded(stage, std::time::Duration::ZERO))
+            .collect();
+        let verdict = Verdict::success(
+            "0.1.0",
+            Some("rpm".to_owned()),
+            manifest,
+            stages,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let mut chown = Vec::new();
+        stage_rpm_artifacts(&root, &verdict, &mut chown).unwrap();
+        assert_eq!(
+            fs::read(root.join(TOPDIR).join("RPMS/x86_64/demo-1-1.x86_64.rpm")).unwrap(),
+            b"artifact"
+        );
+        assert_eq!(
+            fs::read(root.join(TOPDIR).join("OTHER/rpmlint.log")).unwrap(),
+            b"artifact"
+        );
+        assert_eq!(chown.len(), 2);
+    }
+
+    fn verdict_with_artifact(path: &str, size: u64) -> Verdict {
+        verdict_with_artifact_digest(path, size, ARTIFACT_SHA256)
+    }
+
+    const ARTIFACT_SHA256: &str =
+        "c7c5c1d70c5dec4416ab6158afd0b223ef40c29b1dc1f97ed9428b94d4cadb1c";
+
+    fn verdict_with_artifact_digest(path: &str, size: u64, sha256: &str) -> Verdict {
+        let manifest = ArtifactManifest::new(
+            vec![
+                ArtifactRef::new("rpm", path)
+                    .unwrap()
+                    .with_size_bytes(size)
+                    .with_sha256(sha256)
+                    .unwrap(),
+            ],
+            true,
+        )
+        .unwrap();
+        let stages = [Stage::Init, Stage::Build, Stage::Artifacts]
+            .into_iter()
+            .map(|stage| StageResult::succeeded(stage, std::time::Duration::ZERO))
+            .collect();
+        Verdict::success(
+            "0.1.0",
+            Some("rpm".to_owned()),
+            manifest,
+            stages,
+            Vec::new(),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn stage_rpm_artifacts_missing_source_errors_naming_it() {
+        // Collected into the manifest, then removed before
+        // staging: an error naming the artifact, never a
+        // silent skip leaving the older destination in
+        // place as if it were this build's output.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let rpm_path = "home/abuild/rpmbuild/RPMS/x86_64/demo-1-1.x86_64.rpm";
+        let dest = root.join(TOPDIR).join("RPMS/x86_64/demo-1-1.x86_64.rpm");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"older").unwrap();
+        let verdict = verdict_with_artifact(rpm_path, 8);
+        let mut chown = Vec::new();
+        let error = stage_rpm_artifacts(&root, &verdict, &mut chown).unwrap_err();
+        assert!(error.contains(rpm_path), "{error}");
+        assert!(error.contains("missing"), "{error}");
+        assert_eq!(fs::read(&dest).unwrap(), b"older");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_rpm_artifacts_refuses_symlinked_source() {
+        // The build user owns the rpmbuild tree: a source
+        // (or a component of it) swapped for a symlink must
+        // not stage a file from outside the topdir.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside.rpm");
+        fs::write(&outside, b"artifact").unwrap();
+        let rpm_path = "home/abuild/rpmbuild/RPMS/x86_64/demo-1-1.x86_64.rpm";
+        let source = root.join(rpm_path);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &source).unwrap();
+        let verdict = verdict_with_artifact(rpm_path, 8);
+        let mut chown = Vec::new();
+        let error = stage_rpm_artifacts(&root, &verdict, &mut chown).unwrap_err();
+        assert!(error.contains(rpm_path), "{error}");
+        assert!(
+            !root
+                .join(TOPDIR)
+                .join("RPMS/x86_64/demo-1-1.x86_64.rpm")
+                .exists()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_rpm_artifacts_replaces_symlinked_destination() {
+        // A destination symlink is replaced as a link by the
+        // atomic publish in the pinned directory; the file
+        // it pointed at is never written through.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let rpm_path = "home/abuild/rpmbuild/RPMS/x86_64/demo-1-1.x86_64.rpm";
+        let source = root.join(rpm_path);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"artifact").unwrap();
+        let outside = dir.path().join("outside.rpm");
+        fs::write(&outside, b"outside").unwrap();
+        let dest = root.join(TOPDIR).join("RPMS/x86_64/demo-1-1.x86_64.rpm");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &dest).unwrap();
+        let verdict = verdict_with_artifact(rpm_path, 8);
+        let mut chown = Vec::new();
+        stage_rpm_artifacts(&root, &verdict, &mut chown).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"artifact");
+        assert!(
+            !fs::symlink_metadata(&dest)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+    }
+
+    #[test]
+    fn stage_rpm_artifacts_same_size_replacement_fails_unpublished() {
+        // Same length, different bytes after collection: size
+        // alone passes, the manifest digest must refuse, and
+        // the destination keeps its previous content with no
+        // temporary published over it.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let rpm_path = "home/abuild/rpmbuild/RPMS/x86_64/demo-1-1.x86_64.rpm";
+        let source = root.join(rpm_path);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"artefact").unwrap();
+        let dest = root.join(TOPDIR).join("RPMS/x86_64/demo-1-1.x86_64.rpm");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"older").unwrap();
+        // Manifest records the digest of "artifact" (8 bytes,
+        // the source's length) -- the collected bytes.
+        let verdict = verdict_with_artifact(rpm_path, 8);
+        let mut chown = Vec::new();
+        let error = stage_rpm_artifacts(&root, &verdict, &mut chown).unwrap_err();
+        assert!(error.contains(rpm_path), "{error}");
+        assert!(error.contains("digest"), "{error}");
+        assert_eq!(fs::read(&dest).unwrap(), b"older");
+        let leftovers: Vec<_> = fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().contains("buildcrab-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp published/left: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_staging_failure_fails_success_verdict_and_logs_it() {
+        // Through finish, not only the staging helper: a
+        // success verdict whose manifest artifact is missing
+        // at staging exits 1 (never the verdict's 0) and the
+        // log names the staging failure as a failed build.
+        let dir = tempfile::tempdir().unwrap();
+        let root = marked_root(dir.path());
+        let logfile = root.join(".build.log");
+        let context = test_context(root.clone(), logfile.clone(), RootState::Marked);
+        let args = parse_ok(&["--root", root.to_str().unwrap(), "demo.spec"]);
+        let recipe = Recipe {
+            build_type: BuildType::Spec,
+            relative: PathBuf::from("demo.spec"),
+            file_name: "demo.spec".to_owned(),
+            sources: dir.path().to_owned(),
+        };
+        let rpm_path = "home/abuild/rpmbuild/RPMS/x86_64/demo-1-1.x86_64.rpm";
+        let verdict = verdict_with_artifact(rpm_path, 8);
+        let code = finish(&args, &context, &recipe, Some(&verdict), None);
+        assert_eq!(code, 1);
+        let log = fs::read_to_string(&logfile).unwrap();
+        assert!(log.contains(rpm_path), "{log}");
+        assert!(log.contains("missing"), "{log}");
+        assert!(log.contains("failed \"build demo.spec\""), "{log}");
+        assert!(!log.contains("finished \"build demo.spec\""), "{log}");
     }
 
     #[test]

@@ -148,7 +148,7 @@ consumers audit the same claim. Claiming a target is therefore
 one entry plus its evidence record, added only when the corpus run
 it names compared clean for the packages it lists, with any
 comparator differences waived as not engine behaviour (scheduler
-incarnation, identical-on-both-arms shape errors) named in the
+incarnation, worker timing and cache state) named in the
 record's `waived_differences`, never silently triaged. A claim
 also audits the stock login environment: stock obs-build runs
 the build tool through `su - <build user>`, so distro build
@@ -208,7 +208,9 @@ stage, naming the capability.
 ### Worker contract
 
 - bs_worker subprocess contract byte-compatible: argv, root layout
-  (`TOPDIR/{SOURCES,OTHER,RPMS,SRPMS}`), log shape, `_statistics`,
+  (collection `TOPDIR/{SOURCES,OTHER,RPMS,SRPMS}`; rpmbuild itself
+  runs in the stock topdir under the build user's home and its
+  artifacts stage into TOPDIR), log shape, `_statistics`,
   exit semantics.
 - Worker-grade: untrusted-source isolation, multi-arch native
   (x86_64/aarch64/ppc64le/s390x/riscv64) + qemu-user emulation,

@@ -39,4 +39,3 @@ install -m 0644 hello.h %{buildroot}%{_includedir}/hello.h
 
 %files devel
 %{_includedir}/hello.h
-

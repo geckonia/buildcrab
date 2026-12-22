@@ -19,4 +19,3 @@ printf 'never built\n' > %{buildroot}/usr/share/doc/%{name}/README
 %files
 %dir /usr/share/doc/%{name}
 /usr/share/doc/%{name}/README
-

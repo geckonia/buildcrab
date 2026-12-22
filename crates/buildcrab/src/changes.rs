@@ -414,7 +414,7 @@ fn civil_from_days(days: i64) -> (i32, u8, u8) {
 fn render_date(shifted_epoch: i64) -> String {
     let days = shifted_epoch.div_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
-    if (year, month, day) < (1997, 1, 2) {
+    if (year, month, day) <= (1997, 1, 1) {
         return "Thu Jan  2 1997".to_owned();
     }
     // 1970-01-01 was a Thursday.
@@ -728,6 +728,217 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
         ] {
             let error = convert_suse_changes(text, false).unwrap_err();
             assert!(error.contains(needle), "{text:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn equal_epoch_entries_are_accepted() {
+        let text = "Mon Dec  1 10:00:00 UTC 2025 - a@example.com\n\n- first\n\n\
+                    -------------------------------------------------------------------\n\
+                    Mon Dec  1 10:00:00 UTC 2025 - a@example.com\n\n- second\n";
+        let out = convert_suse_changes(text, false).unwrap();
+        assert_eq!(
+            out.matches("* Mon Dec  1 2025 a@example.com\n").count(),
+            2,
+            "{out}"
+        );
+        assert!(out.contains("- first\n"), "{out}");
+        assert!(out.contains("- second\n"), "{out}");
+    }
+
+    #[test]
+    fn january_and_february_dates_render_in_their_year() {
+        for (text, heading) in [
+            (
+                "Wed Jan 15 2025 - a@example.com\n\n- x\n",
+                "* Wed Jan 15 2025 a@example.com\n",
+            ),
+            (
+                "Sat Feb 15 2025 - a@example.com\n\n- x\n",
+                "* Sat Feb 15 2025 a@example.com\n",
+            ),
+        ] {
+            let out = convert_suse_changes(text, false).unwrap();
+            assert!(out.contains(heading), "{out}");
+        }
+        assert_eq!(civil_from_days(days_from_civil(2025, 1, 15)), (2025, 1, 15));
+        assert_eq!(civil_from_days(days_from_civil(2025, 2, 15)), (2025, 2, 15));
+        assert_eq!(civil_from_days(days_from_civil(2025, 12, 1)), (2025, 12, 1));
+    }
+
+    #[test]
+    fn parse_time_is_seconds_of_day() {
+        assert_eq!(parse_time("00:00:00"), Some(0));
+        assert_eq!(parse_time("01:02:03"), Some(3600 + 2 * 60 + 3));
+        assert_eq!(parse_time("23:59:59"), Some(23 * 3600 + 59 * 60 + 59));
+        assert_eq!(parse_time("23:59:60"), Some(23 * 3600 + 59 * 60 + 59));
+        assert_eq!(parse_time("24:00:00"), None);
+        assert_eq!(parse_time("12:60:00"), None);
+        assert_eq!(parse_time("12:00:61"), None);
+    }
+
+    #[test]
+    fn zone_offsets_are_exact() {
+        for (zone, offset) in [
+            ("UTC", 0),
+            ("GMT", 0),
+            ("UT", 0),
+            ("WET", 0),
+            ("CET", 3600),
+            ("BST", 3600),
+            ("CEST", 2 * 3600),
+            ("EET", 2 * 3600),
+            ("EEST", 3 * 3600),
+            ("MSK", 3 * 3600),
+            ("IST", 5 * 3600 + 1800),
+            ("EST", -5 * 3600),
+            ("EDT", -4 * 3600),
+            ("AST", -4 * 3600),
+            ("CST", -6 * 3600),
+            ("CDT", -5 * 3600),
+            ("MST", -7 * 3600),
+            ("PDT", -7 * 3600),
+            ("MDT", -6 * 3600),
+            ("PST", -8 * 3600),
+            ("AKDT", -8 * 3600),
+            ("AKST", -9 * 3600),
+            ("HST", -10 * 3600),
+            ("JST", 9 * 3600),
+            ("KST", 9 * 3600),
+            ("AEST", 10 * 3600),
+            ("AEDT", 11 * 3600),
+            ("NZST", 12 * 3600),
+            ("NZDT", 13 * 3600),
+        ] {
+            assert_eq!(
+                zone_offset_seconds(zone),
+                Some((offset, Some(offset))),
+                "{zone}"
+            );
+        }
+        assert_eq!(zone_offset_seconds("+1400"), Some((14 * 3600, None)));
+        assert_eq!(zone_offset_seconds("-1400"), Some((-14 * 3600, None)));
+        assert_eq!(zone_offset_seconds("+0530"), Some((5 * 3600 + 1800, None)));
+        assert_eq!(
+            zone_offset_seconds("-0530"),
+            Some((-(5 * 3600 + 1800), None))
+        );
+        assert_eq!(zone_offset_seconds("+0059"), Some((59 * 60, None)));
+        assert_eq!(zone_offset_seconds("-0059"), Some((-59 * 60, None)));
+        assert_eq!(zone_offset_seconds("+1500"), None);
+        assert_eq!(zone_offset_seconds("+1460"), None);
+        // Named zones are case-insensitive.
+        assert_eq!(zone_offset_seconds("cet"), Some((3600, Some(3600))));
+        assert_eq!(zone_offset_seconds("utc"), Some((0, Some(0))));
+        assert_eq!(zone_offset_seconds("+0060"), None);
+        assert_eq!(zone_offset_seconds("+05300"), None);
+        assert_eq!(zone_offset_seconds("-05300"), None);
+        assert_eq!(zone_offset_seconds("XYZ"), None);
+        let out = convert_suse_changes(
+            "Mon Dec  1 00:30:00 +1400 2025 - a@example.com\n\n- x\n",
+            false,
+        )
+        .unwrap();
+        assert!(out.contains("* Sun Nov 30 2025"), "{out}");
+        let error = convert_suse_changes(
+            "Mon Dec  1 00:30:00 +05300 2025 - a@example.com\n\n- x\n",
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("no modelled offset"), "{error}");
+    }
+
+    #[test]
+    fn email_only_keeps_author_without_mail_in_angle_brackets() {
+        let text = "Mon Dec  1 2025 - Name <not-mail> a@example.com\n\n- x\n";
+        let out = convert_suse_changes(text, true).unwrap();
+        assert!(
+            out.contains("* Mon Dec  1 2025 Name <not-mail> a@example.com\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn missing_time_is_noon_utc_for_ordering() {
+        // Noon exactly: a no-time entry after 11:59:59 breaks
+        // descending order, and one after 12:00:00 is the equal
+        // epoch and is accepted.
+        let text = "Mon Dec  1 11:59:59 UTC 2025 - a@example.com\n\n- first\n\n\
+                    -------------------------------------------------------------------\n\
+                    Mon Dec  1 2025 - a@example.com\n\n- second\n";
+        let error = convert_suse_changes(text, false).unwrap_err();
+        assert!(error.contains("descending epoch order"), "{error}");
+        let text = "Mon Dec  1 12:00:00 UTC 2025 - a@example.com\n\n- first\n\n\
+                    -------------------------------------------------------------------\n\
+                    Mon Dec  1 2025 - a@example.com\n\n- second\n";
+        let out = convert_suse_changes(text, false).unwrap();
+        assert!(out.contains("- first\n"), "{out}");
+        assert!(out.contains("- second\n"), "{out}");
+    }
+
+    #[test]
+    fn civil_date_conversion_is_exact() {
+        for ((year, month, day), days) in [
+            ((1900, 1, 1), -25_567),
+            ((1900, 3, 1), -25_508),
+            ((1970, 1, 1), 0),
+            ((1997, 1, 2), 9_863),
+            ((2000, 1, 1), 10_957),
+            ((2000, 2, 29), 11_016),
+            ((2025, 1, 15), 20_103),
+            ((2100, 3, 1), 47_541),
+            ((2400, 2, 29), 157_113),
+        ] {
+            assert_eq!(
+                days_from_civil(year, month, day),
+                days,
+                "{year}-{month}-{day}"
+            );
+            assert_eq!(civil_from_days(days), (year, month, day), "{days}");
+        }
+        for year in 1900..=2500 {
+            for month in 1..=12_u8 {
+                for day in [1_u8, 15, 28] {
+                    assert_eq!(
+                        civil_from_days(days_from_civil(year, month, day)),
+                        (year, month, day),
+                        "{year}-{month}-{day}"
+                    );
+                }
+            }
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            if leap {
+                assert_eq!(
+                    civil_from_days(days_from_civil(year, 2, 29)),
+                    (year, 2, 29),
+                    "{year}-2-29"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pre_1997_fold_boundary() {
+        for (text, heading) in [
+            (
+                "Tue Dec 31 1996 - a@example.com\n\n- x\n",
+                "* Thu Jan  2 1997 a@example.com\n",
+            ),
+            (
+                "Wed Jan  1 1997 - a@example.com\n\n- x\n",
+                "* Thu Jan  2 1997 a@example.com\n",
+            ),
+            (
+                "Thu Jan  2 1997 - a@example.com\n\n- x\n",
+                "* Thu Jan  2 1997 a@example.com\n",
+            ),
+            (
+                "Fri Jan  3 1997 - a@example.com\n\n- x\n",
+                "* Fri Jan  3 1997 a@example.com\n",
+            ),
+        ] {
+            let out = convert_suse_changes(text, false).unwrap();
+            assert!(out.contains(heading), "{text:?}: {out}");
         }
     }
 }

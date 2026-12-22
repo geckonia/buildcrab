@@ -6603,14 +6603,14 @@ mod tests {
         let dep = dep
             .with_constraint(">= 2.0")
             .unwrap()
-            .with_hdrmd5("0123abcd")
+            .with_hdrmd5("0123456789abcdef0123456789abcdef")
             .unwrap()
             .with_origin("solver")
             .unwrap()
             .with_installonly(true)
             .with_sysroot(true);
         assert_eq!(dep.constraint(), Some(">= 2.0"));
-        assert_eq!(dep.hdrmd5(), Some("0123abcd"));
+        assert_eq!(dep.hdrmd5(), Some("0123456789abcdef0123456789abcdef"));
         assert_eq!(dep.origin(), Some("solver"));
         assert!(dep.is_installonly());
         assert!(dep.is_sysroot());
@@ -6807,6 +6807,24 @@ mod tests {
             .unwrap();
         assert_eq!(entry.release(), Some("16.0"));
         assert_eq!(entry.arches(), ["x86_64", "aarch64"]);
+        let entry = entry
+            .with_evidence(
+                ClaimEvidenceRecord::new(
+                    "run-1",
+                    ClaimEvidenceVerdict::Clean,
+                    vec!["hello".into()],
+                    "2026-12-21",
+                    BuildRequest::CONTRACT_VERSION,
+                    "rpm",
+                    "openSUSE:Leap",
+                    Some("16.0".into()),
+                    vec!["x86_64".into(), "aarch64".into()],
+                    ExecutionMode::EngineRoot,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(entry.evidence().is_some());
         let info = BackendInfo::new("rpm")
             .unwrap()
             .with_capabilities(vec!["sccache".into(), "baselibs".into()])

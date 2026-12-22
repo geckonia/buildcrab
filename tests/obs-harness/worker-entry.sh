@@ -23,6 +23,25 @@
 # remaining arguments mirror start_development_worker -w 1.
 set -euo pipefail
 
+# obs-build detects a container by /run/.containerenv: podman
+# writes it, docker does not. Only with the marker does
+# init_buildsystem bind-mount the buildroot devices itself
+# (create_dev_binds) and unmount them again in
+# clean_build_root (remove_dev_binds). Without it, the
+# mknod shim's binds survive the clean, dev/null stays a
+# character device, the next sequential build on the same
+# root skips create_devs, loses the dev/fd symlink the clean
+# removed, and brp scripts fail on /dev/fd/63. The worker is
+# a container under either engine, so ensure the marker;
+# never overwrite the runtime's own file.
+ensure_container_marker() {
+    if [ ! -e "$1" ]; then
+        touch "$1"
+        echo "worker-entry: created container marker $1"
+    fi
+}
+ensure_container_marker /run/.containerenv
+
 statedir=/srv/obs/run/worker/1
 rm -rf "$statedir/build"
 mkdir -p "$statedir/build" /var/cache/obs/worker/root_1 /var/cache/obs/worker/cache

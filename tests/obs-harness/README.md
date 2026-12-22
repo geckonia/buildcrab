@@ -162,15 +162,24 @@ Two conditions make the swap stick:
   overwriting the swapped engine. `contrib/start_development_worker`
   cannot pass the flag, so `worker-entry.sh` execs `bs_worker`
   directly with the same remaining arguments.
-- Device nodes come from `mknod-bind-shim.sh`, installed as
-  `$statedir/build/mknod` (the engine puts `$BUILD_DIR` first in
-  `PATH`). A rootless user namespace forbids `mknod`, so
-  obs-build's `create_devs` fails and the buildroot `/dev/null`
-  ends up a root-owned regular file that breaks the build user
-  and rpmlint. The shim bind-mounts the matching device from the
-  worker container's `/dev` instead. Targets with no container
-  device (loop nodes) become plain files, announced in the build
-  log.
+- Device nodes are bind-mounted, never `mknod`ed: a rootless
+  user namespace forbids `mknod`, and a real node would break
+  the build user and rpmlint in the rootless venue.
+  `mknod-bind-shim.sh`, installed as `$statedir/build/mknod`
+  (the engine puts `$BUILD_DIR` first in `PATH`), bind-mounts
+  the matching device from the worker container's `/dev`;
+  targets with no container device (loop nodes) become plain
+  files, announced in the build log. obs-build's own
+  container path does the same binds and, critically,
+  unmounts them in `clean_build_root` — but it gates both on
+  `/run/.containerenv`, which podman writes and docker does
+  not. Without the marker the binds survive the clean, the
+  next sequential build on the same root skips `create_devs`,
+  loses the `dev/fd` symlink, and brp scripts fail on
+  `/dev/fd/63`.
+  `worker-entry.sh` therefore ensures the marker exists —
+  the worker is a container under either engine — without
+  overwriting the runtime's own file.
 
 ## Backend config the harness sets
 

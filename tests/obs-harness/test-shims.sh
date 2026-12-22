@@ -306,6 +306,32 @@ if unshare -rm true 2>/dev/null; then
         || fail_test "mknod bind symbolic mode mismatch not announced"
 fi
 
+# Worker container marker: obs-build only bind-mounts and
+# unmounts buildroot devices when /run/.containerenv exists
+# (podman writes it, docker does not); without it the binds
+# survive clean_build_root, the next sequential build skips
+# create_devs, loses dev/fd, and brp fails on /dev/fd/63.
+# worker-entry must create the marker when absent and never
+# overwrite the runtime's own file.
+sed -n '/^ensure_container_marker() {/,/^}/p' \
+    "$HARNESS_DIR/worker-entry.sh" > "$tmp/container-marker.sh"
+[ -s "$tmp/container-marker.sh" ] \
+    || fail_test "worker-entry has no ensure_container_marker"
+# shellcheck disable=SC1091
+. "$tmp/container-marker.sh"
+ensure_container_marker "$tmp/containerenv" \
+    || fail_test "ensure_container_marker failed on absent marker"
+[ -f "$tmp/containerenv" ] \
+    || fail_test "ensure_container_marker did not create the marker"
+echo runtime-owned > "$tmp/containerenv"
+ensure_container_marker "$tmp/containerenv" \
+    || fail_test "ensure_container_marker failed on existing marker"
+[ "$(cat "$tmp/containerenv")" = runtime-owned ] \
+    || fail_test "ensure_container_marker overwrote the runtime marker"
+grep -q '^ensure_container_marker /run/.containerenv$' \
+    "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry does not ensure /run/.containerenv"
+
 # Buildinfo resolution evidence: only a complete buildinfo
 # document with bdeps and no error element resolves; a
 # truncated prefix containing a bdep must not. The extracted

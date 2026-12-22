@@ -573,6 +573,34 @@ run_case(
     "_buildenv release",
     stock_overrides=incarnation_overrides(1),
 )
+# A non-canonical bcnt is not scheduler shape: with no
+# <bcnt> element to pin it, a release like 2.01 must not
+# normalize away against a canonical incarnation.
+_noncanonical = incarnation_overrides(2, bcnt="01")
+_noncanonical["buildenv"] = _noncanonical["buildenv"].replace(
+    "<bcnt>01</bcnt>", ""
+)
+run_case(
+    "incarnation-bcnt-noncanonical-no-element",
+    _noncanonical,
+    False,
+    "binary list differs",
+    stock_overrides=incarnation_overrides(1),
+)
+# The <bcnt> element alone disagreeing with the release
+# bcnt diffs, even when versrel and release agree with
+# the binaries.
+_bcnt_only = incarnation_overrides(2)
+_bcnt_only["buildenv"] = _bcnt_only["buildenv"].replace(
+    "<bcnt>1</bcnt>", "<bcnt>2</bcnt>"
+)
+run_case(
+    "incarnation-bcnt-element-mismatch",
+    _bcnt_only,
+    False,
+    "_buildenv bcnt",
+    stock_overrides=incarnation_overrides(1),
+)
 # Wrote order is rpmbuild packaging order, not a stage
 # sequence: the same Wrote set in another order is clean.
 run_case(

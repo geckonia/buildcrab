@@ -7284,6 +7284,799 @@ mod tests {
         }
     }
 
+    fn hazard_pair(hazard: &Option<Hazard>) -> Option<(HazardKind, &str)> {
+        hazard
+            .as_ref()
+            .map(|hazard| (hazard.kind, hazard.construct.as_str()))
+    }
+
+    /// Assert the exact hazards (kind and construct, per
+    /// target, plus the include flag) of one body line of
+    /// `spec(form)`: presence-only assertions let taint
+    /// mutants hide behind a hazard on another line or
+    /// another target.
+    fn assert_line_hazards(
+        form: &str,
+        offset: usize,
+        changelog: Option<(HazardKind, &str)>,
+        package: Option<(HazardKind, &str)>,
+        include: bool,
+    ) {
+        let text = spec(form);
+        let scan = scan_spec(&text);
+        let line = &scan.lines[5 + offset];
+        assert_eq!(
+            hazard_pair(&line.hazards.changelog),
+            changelog,
+            "changelog hazard line {offset} of {form:?}"
+        );
+        assert_eq!(
+            hazard_pair(&line.hazards.package),
+            package,
+            "package hazard line {offset} of {form:?}"
+        );
+        assert_eq!(
+            line.hazards.include, include,
+            "include flag line {offset} of {form:?}"
+        );
+    }
+
+    type LineCase = (
+        &'static str,
+        usize,
+        Option<(HazardKind, &'static str)>,
+        Option<(HazardKind, &'static str)>,
+        bool,
+    );
+
+    fn run_line_cases(cases: &[LineCase]) {
+        for (form, offset, changelog, package, include) in cases {
+            assert_line_hazards(form, *offset, *changelog, *package, *include);
+        }
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn analyse_exact_hazards() {
+        // Header/midline analysis: empty and newline prefixes, escaped and spliced names, plain and brace forms.
+        run_line_cases(&[
+            ("%{nil} %if 0\n%package sub\n%endif\n", 0, Some((HazardKind::LiteralSection, "%if")), Some((HazardKind::LiteralSection, "%if")), false), // an-empty-directive
+            ("%{nil} %include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // an-empty-include
+            ("%{nil} %changelog\n- x\n", 1, None, None, false), // an-empty-section-sp
+            ("%{nil}%changelog\n- x\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // an-glued-section
+            ("%define t %changelog\n%{nil}%t\n", 1, Some((HazardKind::SplicedName, "%changelog")), None, false), // an-glued-tainted
+            ("%define e x\n%{e} %if 0\n%package sub\n%endif\n", 3, None, None, false), // an-nonempty-prefix
+            ("x %{nil} %if 0\n%package sub\n%endif\n", 2, None, None, false), // an-text-prefix
+            ("%%changelog\n- x\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // an-escaped-header
+            ("Summary: %%changelog\n", 0, None, None, false), // an-escaped-midline
+            ("%%package sub\n", 0, None, Some((HazardKind::SplicedName, "%package")), false), // an-escaped-pkg
+            ("%%include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // an-escaped-include
+            ("%%if 0\n%package sub\n%endif\n", 0, Some((HazardKind::SplicedName, "%if")), Some((HazardKind::SplicedName, "%if")), false), // an-escaped-directive
+            ("%(echo hi)\n", 0, Some((HazardKind::Generation, "%(...)")), Some((HazardKind::Generation, "%(...)")), false), // an-shell-header
+            ("Summary: %(echo hi)\n", 0, Some((HazardKind::Generation, "%(...)")), Some((HazardKind::Generation, "%(...)")), false), // an-shell-midline
+            ("%{foo bar}\n", 0, Some((HazardKind::UnknownForm, "%{foo:...}")), Some((HazardKind::UnknownForm, "%{foo:...}")), false), // an-constructed
+            ("Summary: %{foo bar}\n", 0, Some((HazardKind::UnknownForm, "%{foo:...}")), Some((HazardKind::UnknownForm, "%{foo:...}")), false), // an-constructed-mid
+            ("%define m(x) %1\n%{m:%changelog}\n", 1, Some((HazardKind::LiteralSection, "%changelog")), None, false), // an-param-header
+            ("%cha%{nil}ngelog\n- x\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // an-spliced
+            ("%cha%{nil}ngelo\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // an-spliced-clean
+            ("%nil%changelog\n- x\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // an-nil-glued
+            ("%{?foo}%changelog\n- x\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // an-cond-glued
+            ("%{discard:x}%package sub\n", 0, None, Some((HazardKind::SplicedName, "%package")), false), // an-discard-glued
+            ("%define e x \\\n%{nil}\n%e %if 0\n%package sub\n%endif\n", 2, Some((HazardKind::LiteralSection, "%if")), Some((HazardKind::LiteralSection, "%if")), false), // an-newline-directive
+            ("%define e x \\\n%{nil}\n%e%changelog\n- x\n", 2, Some((HazardKind::LiteralSection, "%changelog")), Some((HazardKind::LiteralSection, "%changelog")), false), // an-newline-section
+            ("%define e x \\\n%{nil}\n%e %changelog\n- x\n", 2, Some((HazardKind::LiteralSection, "%changelog")), None, false), // an-newline-section-sp
+            ("%define e x \\\n%{nil}\n%e %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // an-newline-include
+            ("%define e x \\\n%{nil}\n%e%{?foo:%changelog}\n", 2, Some((HazardKind::LiteralSection, "%changelog")), None, false), // an-newline-brace-arg
+            ("%define e x \\\n%{nil}\n%e%{nil:%changelog}\n", 2, None, None, false), // an-newline-nil-arg
+            ("%define m(x) %1\n%define e x \\\n%{nil}\n%e%{m:%changelog}\n", 3, Some((HazardKind::LiteralSection, "%changelog")), None, false), // an-newline-defined-arg
+            ("%define m(x) hello\n%define e x \\\n%{nil}\n%e%{m:%changelog}\n", 3, None, None, false), // an-newline-discard-arg
+            ("%define e x \\\n%{nil}\n%e%{frobnicate:%changelog}\n", 2, Some((HazardKind::LiteralSection, "%changelog")), Some((HazardKind::UnknownForm, "%{frobnicate:...}")), false), // an-newline-unknown-arg
+            ("Summary: x %dnl %changelog\n", 0, None, None, false), // an-dnl-mid
+            ("%-%changelog\n- x\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // an-percent-minus
+            ("%- %if 0\n%package sub\n%endif\n", 0, Some((HazardKind::LiteralSection, "%if")), Some((HazardKind::LiteralSection, "%if")), false), // an-percent-minus-sp
+            ("Summary: %load f\n", 0, Some((HazardKind::Include, "%load")), None, true), // ap-load-mid
+            ("Summary: %global t %(echo x)\n", 0, Some((HazardKind::Generation, "%(...)")), Some((HazardKind::Generation, "%(...)")), false), // ap-global-mid-gen
+            ("%package %{lua:print(1)}\n", 0, Some((HazardKind::Generation, "%{lua:...}")), Some((HazardKind::Generation, "%{lua:...}")), false), // ap-section-arg-gen
+            ("%changelog\n- x\n", 1, None, None, false), // ap-section-represented
+            ("%if 1\n%description\ndemo\n%endif\n", 3, None, None, false), // ap-directive-represented
+            ("%lua{print(1)}\n", 0, Some((HazardKind::Generation, "%{lua:...}")), Some((HazardKind::Generation, "%{lua:...}")), false), // ap-transform-brace-plain
+            ("%define m(x) %{global:e %1}\nSummary: %m %changelog\n", 1, Some((HazardKind::LiteralSection, "%changelog")), None, false), // ap-defining-arg-mid
+            ("%define m hello\nSummary: %m %changelog\n", 1, None, None, false), // ap-clean-arg-mid
+            ("%define m(x) hello %1\n%m %changelog\n", 1, Some((HazardKind::LiteralSection, "%changelog")), None, false), // ap-header-arg-defined
+            ("%frobnicate %changelog\n", 0, Some((HazardKind::LiteralSection, "%changelog")), None, false), // ap-header-arg-unknown
+            ("%define s %{define:t %changelog}\n%s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // ab-define-body
+            ("Summary: %{global:t %(echo x)}\n", 0, Some((HazardKind::Generation, "%(...)")), Some((HazardKind::Generation, "%(...)")), false), // ab-global-executed
+            ("%description\n%{defined:foo:%changelog}\n", 1, Some((HazardKind::LiteralSection, "%changelog")), None, false), // ab-defined-colon-tail
+            ("%description\n%{defined:%{foo}:%changelog}\n", 1, Some((HazardKind::UnknownForm, "%{defined:...}")), Some((HazardKind::UnknownForm, "%{defined:...}")), false), // ab-defined-weird-name
+            ("Summary: %{expand:%include f}\n", 0, Some((HazardKind::Include, "%include")), None, true), // ab-transform-arg-include
+            ("Summary: %{expand:%changelog}\n", 0, Some((HazardKind::Generation, "%{expand:...}")), None, false), // ab-transform-arg-section
+            ("%{lower:HELLO}\n", 0, Some((HazardKind::Generation, "%{lower:...}")), Some((HazardKind::Generation, "%{lower:...}")), false), // ab-transform-header
+            ("Summary: %{lower:HELLO}\n", 0, None, None, false), // ab-transform-mid-clean
+            ("Summary: %{lua:print(1)}\n", 0, Some((HazardKind::Generation, "%{lua:...}")), Some((HazardKind::Generation, "%{lua:...}")), false), // ab-lua-mid
+            ("Summary: %{frobnicate:x}\n", 0, Some((HazardKind::UnknownForm, "%{frobnicate:...}")), Some((HazardKind::UnknownForm, "%{frobnicate:...}")), false), // ab-unknown-mid
+            ("Summary: %{frobnicate}\n", 0, None, None, false), // ab-unknown-noarg-mid
+            ("Summary: %{Lower:HELLO}\n", 0, None, None, false), // ab-casevar-mid
+        ]);
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn body_effects_exact_hazards() {
+        // Side-effect taint of a defined body, read off the comment invocation line: each construct form, both targets, accumulation in both orders, and the inert-argument counterparts.
+        run_line_cases(&[
+            ("%define s %define t %changelog\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-plain-def-cl
+            ("%define s %define t %package sub\n# %s\n", 1, None, Some((HazardKind::TaintedInvocation, "%s")), false), // be-plain-def-pkg
+            ("%define s %define t %include f\n# %s\n", 1, Some((HazardKind::Include, "%s")), None, true), // be-plain-def-inc
+            ("%define s %global t %changelog\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-plain-global-cl
+            ("%define s %undefine t\n# %s\n%description\n%{!?t:%include f}\n", 3, Some((HazardKind::Include, "%include")), None, true), // be-plain-undef
+            ("%define s %dnl %changelog\n# %s\n", 1, None, None, false), // be-plain-dnl
+            ("%define s %load f\n# %s\n", 1, Some((HazardKind::Include, "%s")), None, true), // be-plain-load
+            ("%define s %(echo hi)\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), Some((HazardKind::TaintedInvocation, "%s")), false), // be-shell
+            ("%define s %[1+1]\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), Some((HazardKind::TaintedInvocation, "%s")), false), // be-expr
+            ("%define s %{define:t %changelog}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-brace-def-cl
+            ("%define s %{define:t %package sub}\n# %s\n", 1, None, Some((HazardKind::TaintedInvocation, "%s")), false), // be-brace-def-pkg
+            ("%define s %{global:t %(echo x)}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), Some((HazardKind::TaintedInvocation, "%s")), false), // be-brace-global-gen
+            ("%define s %{global:t %changelog}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-brace-global-cl
+            ("%define s %{undefine:t}\n# %s\n", 1, None, None, false), // be-brace-undef
+            ("%define s %{load:f}\n# %s\n", 1, Some((HazardKind::Include, "%s")), None, true), // be-brace-load
+            ("%define s %{nil:%{define:t %changelog}}\n# %s\n", 1, None, None, false), // be-nil-arg
+            ("%define s %{dnl:%{define:t %changelog}}\n# %s\n", 1, None, None, false), // be-dnl-arg
+            ("%define s %{verbose:%{define:t %changelog}}\n# %s\n", 1, None, None, false), // be-verbose-arg
+            ("%define s %{echo:%{define:t %changelog}}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-echo-arg
+            ("%define s %{defined:%{define:t %changelog}}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-defined-arg
+            ("%define s %{with:%{define:t %changelog}}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-with-arg
+            ("%define s %{lower:HELLO}\n# %s\n", 1, None, None, false), // be-lower
+            ("%define s %{lua:print(1)}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), Some((HazardKind::TaintedInvocation, "%s")), false), // be-lua
+            ("%define s %{getenv:HOME}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), Some((HazardKind::TaintedInvocation, "%s")), false), // be-getenv
+            ("%define s %{frobnicate:x}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), Some((HazardKind::TaintedInvocation, "%s")), false), // be-unknown
+            ("%define s %{Define:t %changelog}\n# %s\n", 1, None, None, false), // be-casevar
+            ("%define s %{?foo:%{define:t %changelog}}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-cond-maybe
+            ("%define foo 1\n%define s %{?foo:%{define:t %changelog}}\n# %s\n", 2, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-cond-defined
+            ("%define s %{!?epoch:%{define:t %changelog}}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-cond-undef-neg
+            ("%define foo 1\n%define s %{!?foo:%{define:t %changelog}}\n# %s\n", 2, None, None, false), // be-cond-defined-neg
+            ("%define t %{define:u %changelog}\n%define s %{?t}\n# %s\n", 2, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-cond-noarg-tainted
+            ("%define t %{define:u %changelog}\n%define s %t\n# %s\n", 2, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-plain-tainted
+            ("%define t %{define:u %package sub}\n%define s %{t}\n# %s\n", 2, None, Some((HazardKind::TaintedInvocation, "%s")), false), // be-brace-noarg-tainted
+            ("%define t() %{define:u %changelog}\n%define s %{t:x}\n# %s\n", 2, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-defined-arg-tainted
+            ("%define t() hello %1\n%define s %{t:%changelog}\n# %s\n", 2, None, None, false), // be-defined-arg-clean
+            ("%define s %{define:a %changelog} %{define:b %package sub}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), Some((HazardKind::TaintedInvocation, "%s")), false), // be-two-cl-pkg
+            ("%define s %{define:b %package sub} %{define:a %changelog}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), Some((HazardKind::TaintedInvocation, "%s")), false), // be-two-pkg-cl
+            ("%define s %{define:a %changelog} %{define:b %changelog}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-two-cl-cl
+            ("%define s %{define:a %changelog} %{lower:X}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-cl-then-clean
+            ("%define s %{lower:X} %{define:a %changelog}\n# %s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // be-clean-then-cl
+            ("%define s(x) %{define:t %1}\n# %s %changelog\n", 1, Some((HazardKind::LiteralSection, "%changelog")), None, false), // be-param
+        ]);
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn comment_hazards_exact() {
+        // Comment-line side effects: setter invocations through every expanding wrapper, inert wrappers clean.
+        run_line_cases(&[
+            ("%define s %{define:t %changelog}\n# %(echo %s)\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // ch-shell-setter
+            ("%define s %{define:t %changelog}\n# %[ %s ]\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // ch-expr-setter
+            ("# %load f\n", 0, Some((HazardKind::Include, "%load")), None, true), // ch-plain-load
+            ("# %global t %(echo x)\n", 0, Some((HazardKind::Generation, "%(...)")), Some((HazardKind::Generation, "%(...)")), false), // ch-plain-global-gen
+            ("# %global t %changelog\n", 0, None, None, false), // ch-plain-global-cl
+            ("%define s %{define:t %changelog}\n# %dnl %s\n", 1, None, None, false), // ch-dnl-tail
+            ("# %{global:t %(echo x)}\n", 0, Some((HazardKind::Generation, "%(...)")), Some((HazardKind::Generation, "%(...)")), false), // ch-brace-global
+            ("# %{define:t %changelog}\n", 0, None, None, false), // ch-brace-define
+            ("# %{load:f}\n", 0, Some((HazardKind::Include, "%{load:...}")), None, true), // ch-brace-load
+            ("%define s %{define:t %changelog}\n# %{nil:%s}\n", 1, None, None, false), // ch-nil-arg
+            ("%define s %{define:t %changelog}\n# %{echo:%s}\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // ch-echo-arg
+            ("%define s %{define:t %changelog}\n# %{defined:%s}\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // ch-defined-arg
+            ("%define s %{define:t %changelog}\n# %{lower:%s}\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // ch-lower-arg
+            ("%define s %{define:t %changelog}\n# %{frobnicate:%s}\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // ch-unknown-arg
+            ("%define s %{define:t %changelog}\n# %{?foo:%s}\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // ch-cond-maybe
+            ("%define foo 1\n%define s %{define:t %changelog}\n# %{!?foo:%s}\n", 2, None, None, false), // ch-cond-defined-neg
+            ("%define s %{define:t %changelog}\n# %{?s}\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // ch-cond-noarg
+            ("%define m(x) hello\n%define s %{define:t %changelog}\n# %{m:%s}\n", 2, Some((HazardKind::TaintedInvocation, "%s")), None, false), // ch-defined-macro-arg
+            ("%define m(x) %{global:e %1}\n# %{m:%changelog}\n", 1, Some((HazardKind::LiteralSection, "%changelog")), None, false), // ch-defining-macro-arg
+            ("# %{define t %changelog}\n", 0, Some((HazardKind::Generation, "%{define...}")), Some((HazardKind::Generation, "%{define...}")), false), // ch-constructed-define
+            ("# %{global t %changelog}\n", 0, Some((HazardKind::Generation, "%{global...}")), Some((HazardKind::Generation, "%{global...}")), false), // ch-constructed-global
+            ("# %{load f}\n", 0, Some((HazardKind::Include, "%{load ...}")), None, true), // ch-constructed-load
+            ("%define m(x) %{global:e %1}\n# %m %changelog\n", 1, Some((HazardKind::LiteralSection, "%changelog")), None, false), // ch-plain-defining-arg
+            ("%define m hello\n# %m %changelog\n", 1, None, None, false), // ch-plain-clean-arg
+            ("%define s %{define:t %changelog}\n# %{Echo:%s}\n", 1, None, None, false), // ch-casevar
+        ]);
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn dnl_continuation_exact_hazards() {
+        // %dnl continuation lines: consumed section text, executed definitions and setters.
+        run_line_cases(&[
+            ("foo %dnl x \\\n%define e %{nil}\n%{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // dnl-next-define
+            ("foo %dnl x \\\n%load f\n", 0, Some((HazardKind::Include, "%load")), None, true), // dnl-next-load
+            ("%define s %{define:t %changelog}\nfoo %dnl x \\\n%s\n", 1, Some((HazardKind::Generation, "%define")), None, false), // dnl-next-setter
+            ("foo %dnl x \\\n%changelog\n- x\n", 2, None, None, false), // dnl-next-section
+            (" %dnl x \\\n%if 0\n%package sub\n%endif\n", 0, Some((HazardKind::LiteralSection, "%if")), Some((HazardKind::LiteralSection, "%if")), false), // dnl-indented-next-if
+            (" %dnl x \\\n%include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // dnl-indented-next-include
+            (" %dnl x \\\n%define e %{nil}\n", 0, Some((HazardKind::Generation, "%define")), Some((HazardKind::Generation, "%define")), false), // dnl-indented-next-define
+            ("Summary: x %define e y \\\n%changelog\n%e\n", 2, Some((HazardKind::TaintedInvocation, "%e")), None, false), // mid-define-cont
+            ("Summary: x %dnl y \\\n%define e %{nil}\n%{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // mid-dnl-cont-define
+        ]);
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn emptiness_exact_hazards() {
+        // Can-be-empty judgements, probed by an include after an empty expansion plus whitespace, with non-empty counterparts.
+        run_line_cases(&[
+            ("%nil %include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // em-plain-nil
+            ("%echo %include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // em-plain-echo
+            ("%verbose %include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // em-plain-verbose
+            ("%{trace} %include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // em-brace-trace
+            ("%{dump} %include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // em-brace-dump
+            ("%description\n%{defined:foo} %include f\n", 1, None, None, false), // em-defined-plain
+            ("%description\n%{defined:foo:bar} %include f\n", 1, None, None, false), // em-defined-colon
+            ("%description\n%{defined:foo bar} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // em-defined-weird
+            ("%description\n%{with:foo} %include f\n", 1, None, None, false), // em-with-plain
+            ("%{lower:} %include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // em-lower-empty
+            ("%{lower:X} %include f\n", 0, Some((HazardKind::Generation, "%{lower:...}")), Some((HazardKind::Generation, "%{lower:...}")), false), // em-lower-nonempty
+            ("%{lower:%{nil}} %include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // em-lower-nil
+            ("%{?foo:%{nil}} %include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // em-cond-maybe-empty
+            ("%{?foo:x} %include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // em-cond-maybe-nonempty
+            ("%define foo 1\n%{?foo:%{nil}} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // em-cond-defined-empty
+            ("%define foo 1\n%{?foo:x} %include f\n", 1, None, None, false), // em-cond-defined-nonempty
+            ("%{!?epoch:%{nil}} %include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // em-cond-neg-undef-empty
+            ("%define e %{nil}\n%{e} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // em-macro-empty
+            ("%define e x\n%{e} %include f\n", 1, None, None, false), // em-macro-nonempty
+            ("%if %{?x}\n%define e %{nil}\n%endif\n%{e} %include f\n", 3, Some((HazardKind::Include, "%include")), None, true), // em-macro-cond-def
+            ("%define e x\n%if %{?x}\n%define e %{nil}\n%endif\n%{e} %include f\n", 4, Some((HazardKind::Include, "%include")), None, true), // em-macro-two-bodies
+            ("%define m(a) %*\n%{m:} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // em-param-star-empty
+            ("%define m(a) %*\n%{m:x} %include f\n", 1, None, None, false), // em-param-star-nonempty
+            ("%define m(a) %1\n%{m:} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // em-param-pos-empty
+            ("%define m(a) %1\n%{m:x} %include f\n", 1, None, None, false), // em-param-pos-nonempty
+            ("%define m(a) %{#}\n%{m:} %include f\n", 1, None, None, false), // em-param-hash
+            ("%define m(a) %-a\n%{m:-a} %include f\n", 1, None, None, false), // em-param-opt
+            ("%define m(a) %-a\n%{m:} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // em-param-opt-absent
+            ("%define m(a:) %-a*\n%{m:-a x} %include f\n", 1, None, None, false), // em-param-optval
+            ("%define m(a:) %-a*\n%{m:-a} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // em-param-optval-empty
+            ("%define m(a) %-a\n%m -a %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // em-plain-param
+            ("%define m(a) %*\n%m x %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // em-plain-param-nonempty
+            ("%define e %{e}\n%{e} %include f\n", 1, None, None, false), // em-recursive
+            ("%define e  \n%{e} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // em-ws-body
+            ("%define e %dnl hi\n%{e} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // em-dnl-body
+            ("%define e %{define:t x}\n%{e} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // em-define-body
+            ("%{trace:x} %include f\n", 0, Some((HazardKind::UnknownForm, "%{trace:...}")), Some((HazardKind::UnknownForm, "%{trace:...}")), true), // cie-trace-arg
+            ("%{dump:x} %include f\n", 0, Some((HazardKind::UnknownForm, "%{dump:...}")), Some((HazardKind::UnknownForm, "%{dump:...}")), true), // cie-dump-arg
+            ("%{error:x} %include f\n", 0, None, None, false), // cie-error-arg
+            ("%{discard:x} %include f\n", 0, None, None, false), // cie-discard-arg
+            ("%description\n%{undefined:foo} %include f\n", 1, None, None, false), // cie-undefined-plain
+            ("%description\n%{without:foo:bar} %include f\n", 1, None, None, false), // cie-without-colon
+            ("%define e %{nil}\n%{?e} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // cie-cond-noarg-defined
+            ("%define e x\n%{?e} %include f\n", 1, None, None, false), // cie-cond-noarg-nonempty
+            ("%{?foo} %include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // cie-cond-noarg-maybe
+            ("%?foo %include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // cie-plain-cond
+            ("%!?foo %include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // cie-plain-neg-cond
+        ]);
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn fragments_composition_exact_hazards() {
+        // Composed section/directive/include names across fragments, macros, conditionals, and transforms.
+        run_line_cases(&[
+            ("%define f %change\n%f%{nil}log\n- x\n", 1, Some((HazardKind::SplicedName, "%changelog")), None, false), // frag-macro
+            ("%define f change\n%%f%{nil}log\n", 1, None, None, false), // frag-macro2
+            ("%{?foo:%change}log\n- x\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // frag-cond
+            ("%{!?epoch:%change}log\n- x\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // frag-cond-neg
+            ("%{lower:%CHANGE}log\n- x\n", 0, Some((HazardKind::SplicedName, "%changelog")), Some((HazardKind::Generation, "%{lower:...}")), false), // frag-transform
+            ("%define m(x) %1log\n%{m:%change}\n- x\n", 1, Some((HazardKind::TaintedInvocation, "%m")), None, false), // frag-param
+            ("%define a %cha\n%define b nge\n%a%{b}log\n- x\n", 2, Some((HazardKind::SplicedName, "%changelog")), None, false), // frag-two-macros
+            ("%define f %change\n%f%{nil}xyz\n", 1, None, None, false), // frag-clean
+            ("%define f %pack\n%f%{nil}age sub\n", 1, None, Some((HazardKind::SplicedName, "%package")), false), // frag-pkg
+            ("%define f %incl\n%f%{nil}ude f\n", 1, Some((HazardKind::Include, "%include")), None, true), // frag-include
+            ("%define f %i\n%f%{nil}f 0\n%package sub\n%endif\n", 1, Some((HazardKind::SplicedName, "%if")), Some((HazardKind::SplicedName, "%if")), false), // frag-directive
+            ("Summary: %cha%{nil}ngelog\n", 0, None, None, false), // frag-midline
+            ("%define s %cha%{nil}ngelog\n%s\n- x\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // frag-body
+            ("%CHA%{nil}NGELOG\n- x\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // comp-upper
+            ("%Cha%{nil}ngeLog\n- x\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // comp-mixed
+            ("%PACK%{nil}AGE sub\n", 0, None, Some((HazardKind::SplicedName, "%package")), false), // comp-pkg-upper
+            ("%IN%{nil}CLUDE f\n", 0, Some((HazardKind::Include, "%include")), None, true), // comp-include-upper
+            ("%I%{nil}F 0\n%package sub\n%endif\n", 0, Some((HazardKind::SplicedName, "%if")), Some((HazardKind::SplicedName, "%if")), false), // comp-directive-upper
+            ("%define e x\n%{e}%cha%{nil}ngelog\n", 1, None, None, false), // comp-nonempty-prefix
+            ("%{nil}%cha%{nil}ngelog\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // comp-empty-prefix
+            ("%{nil}%{nil}%changelog\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // comp-two-empty
+            ("%changelog\n- x\n", 1, None, None, false), // comp-literal-only
+            ("%define e %changelog\n%e\n", 1, Some((HazardKind::TaintedInvocation, "%e")), None, false), // comp-single-macro
+            ("%{frobnicate}%changelog\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // comp-unknown-glued
+            ("%(echo x)%changelog\n", 0, Some((HazardKind::SplicedName, "%changelog")), Some((HazardKind::Generation, "%(...)")), false), // comp-shell-glued
+            ("%{expand:%change}log\n", 0, Some((HazardKind::SplicedName, "%changelog")), Some((HazardKind::Generation, "%{expand:...}")), false), // frag-expand
+            ("%{quote:%change}log\n", 0, Some((HazardKind::SplicedName, "%changelog")), Some((HazardKind::Generation, "%{quote:...}")), false), // frag-quote
+            ("%define m(x) %change\n%{m:x}log\n", 1, Some((HazardKind::SplicedName, "%changelog")), None, false), // frag-defined-macro-frag
+            ("%define s %{?foo:%change}log\n%s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), None, false), // frag-body-cond
+            ("%define s %{lower:%CHANGE}log\n%s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), Some((HazardKind::TaintedInvocation, "%s")), false), // frag-body-transform
+            ("%define a %cha\n%define b %a\n%b%{nil}ngelog\n", 2, Some((HazardKind::SplicedName, "%changelog")), None, false), // frag-nested-macro
+            ("%define m(x) %*log\n%{m:%change}\n", 1, Some((HazardKind::TaintedInvocation, "%m")), None, false), // frag-param-star
+            ("%define m(a) %-alog\n%{m:-a}\n", 1, Some((HazardKind::TaintedInvocation, "%m")), None, false), // frag-opt
+        ]);
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn must_empty_exact_hazards() {
+        // Must-be-empty judgements, probed by identity transforms of a certainly-empty argument staying clean.
+        run_line_cases(&[
+            ("Summary: %{expand:%{define:e x}}\n", 0, None, None, false), // must-expand-def
+            ("Summary: %{expand:%{undefine:e}}\n", 0, None, None, false), // must-expand-undef
+            ("Summary: %{expand:%{nil}}\n", 0, None, None, false), // must-expand-nil
+            ("Summary: %{expand:x}\n", 0, None, None, false), // must-expand-x
+            ("%description\n%{lower:%{define:e x}} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // must-lower-def
+            ("%description\n%{expand:%{?foo:%{nil}}}\n", 1, Some((HazardKind::Generation, "%{expand:...}")), Some((HazardKind::Generation, "%{expand:...}")), false), // must-cond-maybe
+            ("%define e %{nil}\n%description\n%{expand:%{e}}\n", 2, None, None, false), // must-macro-clean
+            ("%{nil}%dnl x \\\n%changelog\n- x\n", 0, Some((HazardKind::SplicedName, "%dnl")), Some((HazardKind::SplicedName, "%dnl")), false), // must-dnl-nil
+            ("%define e %{nil}\n%{e}%dnl x \\\n%changelog\n- x\n", 1, Some((HazardKind::SplicedName, "%dnl")), Some((HazardKind::SplicedName, "%dnl")), false), // must-dnl-macro
+            ("%{?foo}%dnl x \\\n%changelog\n- x\n", 0, Some((HazardKind::SplicedName, "%dnl")), Some((HazardKind::SplicedName, "%dnl")), false), // must-dnl-cond
+            ("x%dnl y \\\n%changelog\n- x\n", 2, None, None, false), // must-dnl-text
+            ("%{define:e x}%dnl y \\\n%changelog\n- x\n", 0, Some((HazardKind::SplicedName, "%dnl")), Some((HazardKind::SplicedName, "%dnl")), false), // must-dnl-define
+            ("%define foo 1\n%description\n%{expand:%{?foo:%{nil}}}\n", 2, None, None, false), // must2-cond-defined
+            ("%description\n%{expand:%{!?epoch:%{nil}}}\n", 1, Some((HazardKind::Generation, "%{expand:...}")), Some((HazardKind::Generation, "%{expand:...}")), false), // must2-cond-neg-undef
+            ("%description\n%{expand:%{defined:foo bar}}\n", 1, Some((HazardKind::Generation, "%{expand:...}")), Some((HazardKind::Generation, "%{expand:...}")), false), // must2-defined-weird
+            ("%description\n%{expand:%{defined:foo}}\n", 1, Some((HazardKind::Generation, "%{expand:...}")), Some((HazardKind::Generation, "%{expand:...}")), false), // must2-defined-plain
+            ("%description\n%{expand:%{lower:%{nil}}}\n", 1, None, None, false), // must2-transform-nil
+            ("%description\n%{expand:%{lower:X}}\n", 1, Some((HazardKind::Generation, "%{lower:...}")), Some((HazardKind::Generation, "%{lower:...}")), false), // must2-transform-x
+            ("%define m(a) %*\n%description\n%{expand:%{m:}}\n", 2, None, None, false), // must2-param-star
+            ("%define m(a) %*\n%description\n%{expand:%{m:x}}\n", 2, Some((HazardKind::Generation, "%{expand:...}")), Some((HazardKind::Generation, "%{expand:...}")), false), // must2-param-star-x
+            ("%define m(a) %-a\n%description\n%{expand:%{m:-a}}\n", 2, Some((HazardKind::Generation, "%{expand:...}")), Some((HazardKind::Generation, "%{expand:...}")), false), // must2-param-opt
+            ("%define m(a) %-a\n%description\n%{expand:%{m:}}\n", 2, None, None, false), // must2-param-opt-absent
+            ("%define e %dnl hi\n%description\n%{expand:%{e}}\n", 2, None, None, false), // must2-dnl-body
+            ("%define e %define t x\n%description\n%{expand:%{e}}\n", 2, None, None, false), // must2-define-body
+            ("%define e %{nil}\n%if %{?x}\n%define e x\n%endif\n%description\n%{expand:%{e}}\n", 5, Some((HazardKind::Generation, "%{expand:...}")), Some((HazardKind::Generation, "%{expand:...}")), false), // must2-two-bodies
+            ("%define e %{e}\n%description\n%{expand:%{e}}\n", 2, Some((HazardKind::Generation, "%{expand:...}")), Some((HazardKind::Generation, "%{expand:...}")), false), // must2-recursive
+        ]);
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn newline_exact_hazards() {
+        // Newline-ending bodies and wrappers putting a following include at a line start.
+        run_line_cases(&[
+            ("%define e x \\\n%{nil}\n%e %changelog\n", 2, Some((HazardKind::LiteralSection, "%changelog")), None, false), // nl-body-tail-empty
+            ("%define e x \\\n%{nil}\n%{expand:%e} %changelog\n", 2, Some((HazardKind::Generation, "%{expand:...}")), Some((HazardKind::Generation, "%{expand:...}")), false), // nl-wrapper-expand
+            ("%define e x \\\n%{nil}\n%{lower:%e} %changelog\n", 2, Some((HazardKind::Generation, "%{lower:...}")), Some((HazardKind::Generation, "%{lower:...}")), false), // nl-wrapper-lower
+            ("%define e hello\n# %e %changelog\n", 1, None, None, false), // nl-comment-clean
+            ("%define e x \\\n%{nil}\n# %{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // nl-comment-brace
+            ("%define e x \\\n%{nil}\n# %{?foo:%e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // nl-comment-cond-arg
+            ("%define e x \\\n%{nil}\n# %{nil:%e} %include f\n", 2, None, None, false), // nl-comment-nil-arg
+            ("%define e x \\\n%{nil}\n%{expand:%e} %include f\n", 2, Some((HazardKind::Generation, "%{expand:...}")), Some((HazardKind::Generation, "%{expand:...}")), true), // nlw-expand-inc
+            ("%define e x \\\n%{nil}\n%{lower:%e} %include f\n", 2, Some((HazardKind::Generation, "%{lower:...}")), Some((HazardKind::Generation, "%{lower:...}")), true), // nlw-lower-inc
+            ("%define e x \\\n%{nil}\n%{upper:%e} %include f\n", 2, Some((HazardKind::Generation, "%{upper:...}")), Some((HazardKind::Generation, "%{upper:...}")), true), // nlw-upper-inc
+            ("%define e x \\\n%{nil}\n%{quote:%e} %include f\n", 2, Some((HazardKind::Generation, "%{quote:...}")), Some((HazardKind::Generation, "%{quote:...}")), true), // nlw-quote-inc
+            ("%define e x \\\n%{nil}\n%{url2path:%e} %include f\n", 2, Some((HazardKind::Generation, "%{url2path:...}")), Some((HazardKind::Generation, "%{url2path:...}")), true), // nlw-url2path-inc
+            ("%define e x \\\n%{nil}\n%{basename:%e} %include f\n", 2, Some((HazardKind::Generation, "%{basename:...}")), Some((HazardKind::Generation, "%{basename:...}")), true), // nlw-basename-inc
+            ("%define e x \\\n%{nil}\n%{?foo:%e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // nlw-cond-inc
+            ("%define m(x) %1\n%define e x \\\n%{nil}\n%{m:%e} %include f\n", 3, Some((HazardKind::Include, "%include")), None, true), // nlw-defined-param-inc
+            ("%define m(x) hello\n%define e x \\\n%{nil}\n%{m:%e} %include f\n", 3, None, None, false), // nlw-defined-noparam-inc
+            ("%define m(x) x \\\n%1\n%{m:%{nil}} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // nlw-param-empty-inc
+            ("%define m(x) x \\\n%1\n%{m:y} %include f\n", 2, None, None, false), // nlw-param-text-inc
+            ("%define m(x) x \\\n%1\n%m %{nil} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // nlw-plain-arg-inc
+            ("%define e x \\\n%{nil}\n# %e %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // nhi-plain
+            ("%define e x \\\n%{nil}\n# %{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // nhi-brace
+            ("%define e x \\\n%{nil}\n# %{?foo:%e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // nhi-cond
+            ("%define foo 1\n%define e x \\\n%{nil}\n# %{!?foo:%e} %include f\n", 3, None, None, false), // nhi-cond-neg-defined
+            ("%define e x \\\n%{nil}\n# %{nil:%e} %include f\n", 2, None, None, false), // nhi-nil
+            ("%define e x \\\n%{nil}\n# %{echo:%e} %include f\n", 2, None, None, false), // nhi-echo
+            ("%define m(x) x \\\n%1\n# %{m:%{nil}} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // nhi-param
+            ("%define e hello\n# %{e} %include f\n", 1, None, None, false), // nhi-clean
+        ]);
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn param_state_exact_hazards() {
+        // Parametric invocation state: options, positionals, star, conditional options, plain form.
+        run_line_cases(&[
+            ("%define m(a) %*\n%{m:%{nil} %{nil}} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // ps-star-two
+            ("%define m(a) %*\n%{m:x y} %include f\n", 1, None, None, false), // ps-star-two-text
+            ("%define m(a) %*\n%{m:%{?foo}} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // ps-star-unknown
+            ("%define m(a) %1\n%{m:%{?foo}} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // ps-pos-unknown
+            ("%define m(ab) %-b\n%{m:-ab} %include f\n", 1, None, None, false), // ps-opt-combined
+            ("%define m(a:) %-a*\n%{m:-ax} %include f\n", 1, None, None, false), // ps-opt-attached
+            ("%define m(a:) %-a*\n%{m:-a} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // ps-opt-attached-empty
+            ("%define m(a) %*\n%{m:-- x} %include f\n", 1, None, None, false), // ps-dashdash
+            ("%define m(a) %*\n%{m:--} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // ps-dashdash-empty
+            ("%define m(a) %1\n%{m:x -a} %include f\n", 1, None, None, false), // ps-permute
+            ("%define m(a) %{?-a:%{nil}}\n%{m:-a} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // ps-cond-opt-present
+            ("%define m(a) %{?-a:x}\n%{m:} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // ps-cond-opt-absent
+            ("%define m(a) %{!?-a:x}\n%{m:-a} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // ps-cond-opt-neg-present
+            ("%define m(a) %{!?-a:%{nil}}\n%{m:} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // ps-cond-opt-neg-absent
+            ("%define m(a) %*\n%m x\n%description\ndemo\n", 3, None, None, false), // ps-plain-star
+            ("%define m(a) %-a\n%m -a\n%description\ndemo\n", 3, None, None, false), // ps-plain-opt-empty
+            ("%define m(a) %-a\n%define e %m -a\n%{e} %include f\n", 2, None, None, false), // pie-outer
+            ("%define m(a) %*\n%define e %m x\n%{e} %include f\n", 2, None, None, false), // pie-outer-nonempty
+            ("%define m(a) %-a\n%define e %m -a \\\n%{nil}\n%{e} %include f\n", 3, Some((HazardKind::Include, "%include")), None, true), // pie-outer-suffix
+            ("%define m(a) %-a\n%define e %m -a \\\nx\n%{e} %include f\n", 3, None, None, false), // pie-outer-suffix-text
+            ("%define m(a) %{?-a:x}\n%{m:-a} %include f\n", 1, None, None, false), // cond-opt-present-x
+            ("%define m(a) %{!?-a:x}\n%{m:} %include f\n", 1, None, None, false), // cond-opt-neg-absent-x
+            ("%define m(a) %{?-a:x}\n%{m:%{?foo}} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // cond-opt-unknown
+            ("%define m(a:) %-a*\n%{m:-a %{nil}} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // opt-val-nil
+            ("%define m(a) %*\n%description\n%{expand:%{m:%{nil} %{nil}}}\n", 2, Some((HazardKind::Generation, "%{expand:...}")), Some((HazardKind::Generation, "%{expand:...}")), false), // star-must-two-nil
+            ("%define m(a) %*\n%description\n%{expand:%{m:%{nil}}}\n", 2, None, None, false), // star-must-one-nil
+            ("%define m(a) %1\n%description\n%{expand:%{m:%{nil}}}\n", 2, None, None, false), // pos-must-nil
+        ]);
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn register_side_effects_exact_hazards() {
+        // Definitions and undefinitions that actually execute, probed by the definedness/emptiness of the name afterwards.
+        run_line_cases(&[
+            ("Summary: %(echo %{define:e %{nil}})\n%{e} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // rs-shell
+            ("Summary: %[ %{define:e %{nil}} ]\n%{e} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // rs-expr
+            ("%define e %{nil}\nSummary: x %undefine e\n%{!?e:%include f}\n", 2, Some((HazardKind::Include, "%include")), None, true), // rs-plain-undef
+            ("Summary: x %dnl %{define:e %{nil}}\n%{!?e:%include f}\n", 1, Some((HazardKind::Include, "%include")), None, true), // rs-plain-dnl
+            ("%define e %{nil}\n%{undefine: e}\n%{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // rs-brace-undef-space
+            ("%define e %{nil}\n%{undefine:e }\n%{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // rs-brace-undef-trail
+            ("%define e %{nil}\n%{undefine:1e}\n%{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // rs-brace-undef-digit
+            ("%define e %{nil}\n%if %{?x}\n%{undefine:e}\n%endif\n%{e} %include f\n%{!?e:%include f}\n", 5, Some((HazardKind::Include, "%include")), None, true), // rs-brace-undef-cond
+            ("%{?foo:%{define:e %{nil}}}\n%{e} %include f\n%{!?e:%include f}\n", 2, Some((HazardKind::Include, "%include")), None, true), // rs-cond-def-maybe
+            ("%define foo 1\n%{?foo:%{define:e %{nil}}}\n%{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // rs-cond-def-defined
+            ("%{!?epoch:%{define:e %{nil}}}\n%{e} %include f\n", 1, Some((HazardKind::Include, "%include")), None, true), // rs-cond-def-neg-undef
+            ("%{nil:%{define:e %{nil}}}\n%{!?e:%include f}\n", 1, Some((HazardKind::Include, "%include")), None, true), // rs-nil-arg-def
+            ("%{Define:e %{nil}}\n%{!?e:%include f}\n", 1, Some((HazardKind::Include, "%include")), None, true), // rs-casevar-def
+            ("%define m(x) %{global:e %1}\n%{m:%{nil}}\n%{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // rs-param-def
+            ("%define m(x) %define e %{nil}\n%m hi\n%{!?e:%include f}\n", 2, Some((HazardKind::Include, "%include")), None, true), // rs-plain-param-local
+            ("%define m(x) %global e %{nil}\n%m hi\n%{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // rs-plain-global-in-param
+            ("%define m(x) %{global:e %1}\n%m %{nil}\n%{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // rs-defining-plain-arg
+            ("%define m(x) %{global:e %1}\n%{m:%{nil}}\n%{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // rs-defining-brace-arg
+            ("Summary: x %define e %{nil} \\\n%changelog\n%{e} %include f\n", 2, Some((HazardKind::TaintedInvocation, "%e")), None, false), // rs-continuation
+            ("%define s %define e %{nil}\n%s \\\n%changelog\n", 2, None, None, false), // rs-continuation2
+        ]);
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn registration_exact_hazards() {
+        // Registration, undefine stack, source/patch indices, list entries, and branch certainty.
+        run_line_cases(&[
+            ("%define a %b\n%define b %{define:e %{nil}}\n%a\n%{e} %include f\n", 3, Some((HazardKind::Include, "%include")), None, true), // dd-forward
+            ("%define a %b\n%a\n%define b %{define:e %{nil}}\n%{!?e:%include f}\n", 3, Some((HazardKind::Include, "%include")), None, true), // dd-forward-clean
+            ("%define b hello\n%define a %b\n%a\n%define b %{define:e %{nil}}\n%a\n%{e} %include f\n", 5, Some((HazardKind::Include, "%include")), None, true), // dd-redefine
+            ("%define a %b\n%define b %a\n%a\n%description\ndemo\n", 4, None, None, false), // dd-cycle
+            ("%define a %define e %{nil}\n%a\n%{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // dd-plain-define-in-body
+            ("%define a %load f\n%a\n", 1, Some((HazardKind::Include, "%a")), None, true), // dd-load-in-body
+            ("%define e %{nil}\n%define e x\n%undefine e\n%{e} %include f\n", 3, Some((HazardKind::Include, "%include")), None, true), // undefine-restore
+            ("%define e %{nil}\n%undefine e\n%{!?e:%include f}\n", 2, Some((HazardKind::Include, "%include")), None, true), // undefine-gone
+            ("%if %{?x}\n%define e %{nil}\n%endif\n%undefine e\n%{e} %include f\n%{!?e:%include f}\n", 5, Some((HazardKind::Include, "%include")), None, true), // undefine-cond-def
+            ("%description\n%undefine name\n%{!?name:%include f}\n", 2, Some((HazardKind::Include, "%include")), None, true), // undefine-tag
+            ("%undefine suse_version\n%{!?suse_version:%include f}\n", 1, Some((HazardKind::Include, "%include")), None, true), // undefine-config1
+            ("%undefine _mandir\n%undefine _mandir\n%{?_mandir:%include f}\n%undefine _mandir\n%{!?_mandir:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // undefine-config3
+            ("%undefine frobnicate\n%{?frobnicate:%include f}\n%{!?frobnicate:%include f}\n", 2, Some((HazardKind::Include, "%include")), None, true), // undefine-unknown
+            ("%define e %changelog\n%if %{?x}\n%define e hello\n%endif\n%e\n", 4, Some((HazardKind::TaintedInvocation, "%e")), None, false), // register-cond-or
+            ("%define e %changelog\n%define e hello\n%e\n%description\ndemo\n", 4, None, None, false), // register-replace
+            ("%if 0\n%define e %{nil}\n%endif\n%{!?e:%include f}\n", 3, Some((HazardKind::Include, "%include")), None, true), // register-dead
+            ("%define e x\n%if 0\n%define e %{nil}\n%endif\n%{e} %include f\n", 4, None, None, false), // register-dead-redef
+            ("Source: a\nSource: b\n%description\n%{?SOURCE1:%include f}\n%{!?SOURCE2:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // src-next
+            ("Source5: a\nSource: b\n%description\n%{?SOURCE6:%include f}\n", 3, Some((HazardKind::Include, "%include")), None, true), // src-numbered-then-next
+            ("%if %{?x}\nSource: a\n%endif\nSource: b\n%description\n%{?SOURCE0:%include f}\n%{?SOURCE1:%include f}\n", 6, Some((HazardKind::Include, "%include")), None, true), // src-cond
+            ("Patch: a\nPatch: b\n%description\n%{?PATCH1:%include f}\n", 3, Some((HazardKind::Include, "%include")), None, true), // patch-next
+            ("%package sub\nSource: a\n%description sub\n%{?SOURCE0:%include f}\n", 3, Some((HazardKind::Include, "%include")), None, true), // src-in-package
+            ("# foo %dnl x \\\n%changelog\n- x\n", 2, None, None, false), // comment-dnl-next
+            ("# %define e x \\\n%changelog\n%e\n", 2, Some((HazardKind::TaintedInvocation, "%e")), None, false), // comment-define-cont
+            ("# %global e %(echo x) \\\n%changelog\n", 0, Some((HazardKind::Generation, "%(...)")), Some((HazardKind::Generation, "%(...)")), false), // comment-global-cont
+            ("%global e x \\\n%changelog\n", 0, Some((HazardKind::LiteralSection, "%changelog")), None, false), // global-cont
+            ("%define e x \\\ny \\\n%changelog\n%e\n", 3, Some((HazardKind::TaintedInvocation, "%e")), None, false), // define-cont-chain
+            ("%if %{?x}\nSource: a\n%endif\n%description\n%{?SOURCE0:%include f}\n%{!?SOURCE0:%include f}\n", 5, Some((HazardKind::Include, "%include")), None, true), // rnp-cond-src
+            ("%sourcelist\n%if %{?x}\na.tar.gz\n%endif\n%description\n%{?SOURCE0:%include f}\n", 5, Some((HazardKind::Include, "%include")), None, true), // rnp-list-cond
+            ("%sourcelist\n%if 0\na.tar.gz\n%endif\n%description\n%{!?SOURCE0:%include f}\n", 5, Some((HazardKind::Include, "%include")), None, true), // rnp-list-dead
+            ("%sourcelist\na.tar.gz\n%description\nSource: b\n", 3, None, None, false), // rnp-src-after-list
+            ("%if %{?x}\nPatch: a\n%endif\nPatch: b\n%description\n%{?PATCH0:%include f}\n%{?PATCH1:%include f}\n", 6, Some((HazardKind::Include, "%include")), None, true), // rnp-patch-cond
+            ("%define e %{nil}\n%{undefine:e}\n%{!?e:%include f}\n", 2, Some((HazardKind::Include, "%include")), None, true), // und-brace
+            ("%define e %{nil}\n%if %{?x}\n%undefine e\n%endif\n%{e} %include f\n%{!?e:%include f}\n", 5, Some((HazardKind::Include, "%include")), None, true), // und-plain-cond
+            ("%define e %{nil}\n# %undefine e\n%{!?e:%include f}\n", 2, Some((HazardKind::Include, "%include")), None, true), // und-comment
+            ("%define e %{nil}\n%if %{?x}\n# %undefine e\n%endif\n%{e} %include f\n", 4, Some((HazardKind::Include, "%include")), None, true), // und-comment-cond
+            ("%define e %{nil}\n%if 0\n%undefine e\n%endif\n%{e} %include f\n", 4, Some((HazardKind::Include, "%include")), None, true), // und-dead
+            ("%define _foo %{nil}\n%undefine _foo\n%{?_foo:%include f}\n%{!?_foo:%include f}\n", 3, Some((HazardKind::Include, "%include")), None, true), // und-underscore
+            ("%undefine nil\n%{!?nil:%include f}\n", 1, Some((HazardKind::Include, "%include")), None, true), // und-builtin
+            ("%undefine lower\n%undefine lower\n%{!?lower:%include f}\n", 2, Some((HazardKind::Include, "%include")), None, true), // und-transforming
+            ("Epoch: 1\n%undefine epoch\n%{!?epoch:%include f}\n", 2, Some((HazardKind::Include, "%include")), None, true), // und-tag-registered
+            ("Source0: a\n%undefine SOURCE0\n%{!?SOURCE0:%include f}\n", 2, Some((HazardKind::Include, "%include")), None, true), // und-source-registered
+            ("%define b %{define:e %{nil}}\n%define a %{b}\n%a\n%{e} %include f\n", 3, Some((HazardKind::Include, "%include")), None, true), // dd-brace
+            ("%define b %{define:e %{nil}}\n%define a %{?b}\n%a\n%{e} %include f\n", 3, Some((HazardKind::Include, "%include")), None, true), // dd-cond
+            ("%define e %{nil}\n%define a %undefine e\n%a\n%{!?e:%include f}\n", 3, Some((HazardKind::Include, "%include")), None, true), // dd-undefine-in-body
+            ("%define a %global e %{nil}\n%a\n%{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // dd-global-in-body
+            ("%define a hello\n%a\n%description\ndemo\n", 3, None, None, false), // dd-clean-body
+            ("%define m(x) %{global:e %1}\n%{m:%{nil}}\n%{e} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // dd-arg-define
+            ("%define a %{b}\n%{a} %include f\n%define b %{nil}\n%{a} %include f\n", 3, Some((HazardKind::Include, "%include")), None, true), // ru-empty-before
+            ("%define a %{b}\n%define b x\n%{a} %include f\n", 2, None, None, false), // ru-empty-after-nonempty
+            ("%define a %b\n%a\n%define b %changelog\n%a\n", 3, None, None, false), // ru-taint-before
+            ("%define a %cha\n%a%{nil}ngelog\n", 1, Some((HazardKind::SplicedName, "%changelog")), None, false), // ru-frag-before
+            ("%sourcelist\n%warn hi\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n%{!?SOURCE1:%include f}\n", 5, Some((HazardKind::Include, "%include")), None, true), // list-warn
+            ("%sourcelist\n%dnl hi\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // list-dnl
+            ("%sourcelist\n%bcond_with foo\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // list-bcond
+            ("%sourcelist\n%trace hi\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // list-trace-arg
+            ("%sourcelist\n%nil hi\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // list-nil-arg
+            ("%sourcelist\n%undefine foo\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // list-undefine
+            ("%sourcelist\n%load f\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // list-load
+            ("%sourcelist\n%if 1\na.tar.gz\n%endif\n%description\n%{?SOURCE0:%include f}\n", 5, Some((HazardKind::Include, "%include")), None, true), // list-cond-directive
+            ("%sourcelist\n%if 0\na.tar.gz\n%else\nb.tar.gz\n%endif\n%description\n%{?SOURCE0:%include f}\n", 7, Some((HazardKind::Include, "%include")), None, true), // list-else
+            ("%define f a.tar.gz\n%sourcelist\n%f\n%description\n%{?SOURCE0:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // list-macro-entry
+            ("%define f %{nil}\n%sourcelist\n%f\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n%{!?SOURCE1:%include f}\n", 6, Some((HazardKind::Include, "%include")), None, true), // list-empty-macro-entry
+            ("%define f %{?foo}\n%sourcelist\n%f\n%description\n%{?SOURCE0:%include f}\n%{!?SOURCE0:%include f}\n", 5, Some((HazardKind::Include, "%include")), None, true), // list-unc-entry2
+            ("%if 1\n%define e %{nil}\n%else\n%define e x\n%endif\n%{e} %include f\n", 5, Some((HazardKind::Include, "%include")), None, true), // branch-else-dead
+            ("%if 0\n%define e x\n%else\n%define e %{nil}\n%endif\n%{e} %include f\n", 5, Some((HazardKind::Include, "%include")), None, true), // branch-else-taken
+            ("%if 0\n%define e x\n%elif 1\n%define e %{nil}\n%endif\n%{e} %include f\n", 5, Some((HazardKind::Include, "%include")), None, true), // branch-elif
+            ("%if 1\n%if 0\n%define e x\n%endif\n%else\n%define e y\n%endif\n%{!?e:%include f}\n", 7, Some((HazardKind::Include, "%include")), None, true), // branch-nested-dead
+            ("%if 1\n%endifx\n%package sub\n", 2, None, None, false), // depth-endif-rest
+            ("%if 1\n%endif \n%package sub\n", 2, None, None, false), // depth-endif-sp
+            ("%if 0\n%elsex\n%define e %{nil}\n%endif\n%{e} %include f\n", 4, None, None, false), // depth-else-rest
+            ("Source: %{nil}\n%description\n%{SOURCE0} %include f\n", 2, Some((HazardKind::Include, "%include")), None, true), // src-body-empty
+            ("Source: x\n%description\n%{SOURCE0} %include f\n", 2, None, None, false), // src-body-text
+            ("Source: %{nil}\nSource: x\n%description\n%{SOURCE0} %include f\n%{SOURCE1} %include f\n", 3, Some((HazardKind::Include, "%include")), None, true), // src-body-second
+            ("Source5: %{nil}\nSource: x\n%description\n%{SOURCE5} %include f\n%{SOURCE6} %include f\n", 3, Some((HazardKind::Include, "%include")), None, true), // src-body-numbered
+            ("Patch: %{nil}\nPatch: x\n%description\n%{PATCH0} %include f\n%{PATCH1} %include f\n", 3, Some((HazardKind::Include, "%include")), None, true), // patch-body
+            ("%if %{?x}\nSource: %{nil}\n%endif\nSource: x\n%description\n%{SOURCE0} %include f\n%{SOURCE1} %include f\n", 5, Some((HazardKind::Include, "%include")), None, true), // src-cond-body
+            ("%sourcelist\n%{nil}\n%description\n%{SOURCE0} %include f\n", 3, None, None, false), // src-list-body
+            ("%define f %{nil}\n%sourcelist\n%f\nx.tar.gz\n%description\n%{SOURCE0} %include f\n", 5, None, None, false), // src-list-entry-empty-macro
+            ("%define f x.tar.gz\n%sourcelist\n%f\n%description\n%{SOURCE0} %include f\n", 4, None, None, false), // src-list-entry-text-macro
+            ("%global e %{load:f}\n", 0, Some((HazardKind::Include, "%{load:...}")), None, true), // global-executed-include
+            ("%global e x \\\n%changelog\n", 0, Some((HazardKind::LiteralSection, "%changelog")), None, false), // global-executed-cl
+            ("%define e %(echo x)\n%description\ndemo\n", 2, None, None, false), // define-not-executed
+            ("%global e %(echo x)\n", 0, Some((HazardKind::Generation, "%(...)")), Some((HazardKind::Generation, "%(...)")), false), // global-shell-line
+            ("# %global e %(echo x)\n", 0, Some((HazardKind::Generation, "%(...)")), Some((HazardKind::Generation, "%(...)")), false), // comment-global-shell
+            ("# %define e %(echo x)\n%description\ndemo\n", 2, None, None, false), // comment-define-shell
+            ("%define e %{nil}\n%if 1\n# %undefine e\n%endif\n%{!?e:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // undefine-in-comment-cond-depth
+            ("%if 0\n# %define e %{nil}\n%endif\n%{!?e:%include f}\n", 3, Some((HazardKind::Include, "%include")), None, true), // register-in-dead-comment
+            ("Source%{nil}0: a\nSource: b\n%description\n%{SOURCE0} %include f\n%{SOURCE1} %include f\n", 4, None, None, false), // spliced-tag-src
+            ("%description\n%{name} %include f\n", 1, None, None, false), // tag-body-name
+            ("%description\n%{summary} %include f\n", 1, None, None, false), // tag-body-summary
+            ("%description\n%{?buildroot:%include f}\n%{!?buildroot:%include f}\n", 1, Some((HazardKind::Include, "%include")), None, true), // build-time-after-section
+            ("%{?buildroot:%include f}\n%{!?buildroot:%include f}\n", 1, Some((HazardKind::Include, "%include")), None, true), // build-time-in-preamble
+        ]);
+    }
+
+    #[test]
+    fn scan_spec_structure_exact() {
+        // Sections are column-0, case-insensitive, and need
+        // a separator; indented section names are body text
+        // with no directive reading either.
+        let text = spec(
+            "%description\ndemo\n%package sub\nSummary: s\n%CHANGELOG\n- x\n%changelogx\n %package other\n\t%description\n",
+        );
+        let scan = scan_spec(&text);
+        let sections: Vec<Option<&str>> =
+            scan.lines.iter().skip(5).map(|line| line.section).collect();
+        assert_eq!(
+            sections,
+            vec![
+                Some("description"),
+                None,
+                Some("package"),
+                None,
+                Some("changelog"),
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+        assert_eq!(scan.lines[9].directive, Some(("CHANGELOG", "")));
+        assert_eq!(scan.lines[12].directive, None);
+        assert_eq!(scan.lines[13].directive, None);
+        assert_eq!(scan.package_headers, vec![false]);
+        assert_eq!(scan.package_build_arch_conditional, vec![false]);
+        assert!(!scan.build_arch_conditional);
+        assert!(!scan.include_present);
+        assert_eq!(scan.first_package_hazard(), None);
+
+        // Conditional depth is the depth before each line;
+        // %else/%elif keep it, %endif drops it, an unmatched
+        // %endif is recorded without going negative, and a
+        // lookalike directive changes nothing.
+        let text = spec(
+            "%if 1\n%package a\n%else\n%package b\n%endif\n%package c\n%endif\n%ifarch x86_64\n%package d\n%ifx 1\n%endifx\n",
+        );
+        let scan = scan_spec(&text);
+        let depths: Vec<i32> = scan
+            .lines
+            .iter()
+            .skip(5)
+            .map(|line| line.conditional_depth)
+            .collect();
+        assert_eq!(depths, vec![0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1]);
+        assert_eq!(scan.package_headers, vec![true, true, false, true]);
+        assert_eq!(scan.final_depth, 1);
+        assert!(scan.unmatched_endif);
+
+        // Line kinds: comment, %dnl, definition and its
+        // continuation chain; %dnlx is an ordinary line.
+        let text =
+            spec("# hi\n%dnl gone\n%dnlx hi\n%define a b \\\ncont \\\nmore\n%global g h\nplain\n");
+        let scan = scan_spec(&text);
+        let kinds: Vec<LineKind> = scan.lines.iter().skip(5).map(|line| line.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                LineKind::Comment,
+                LineKind::Dnl,
+                LineKind::Normal,
+                LineKind::Definition,
+                LineKind::DefinitionContinuation,
+                LineKind::DefinitionContinuation,
+                LineKind::Definition,
+                LineKind::Normal,
+            ]
+        );
+        assert_eq!(scan.lines[6].directive, Some(("dnl", " gone")));
+        assert_eq!(scan.lines[9].directive, None);
+        assert_eq!(scan.lines[9].section, None);
+
+        // BuildArch inside a conditional: the main package
+        // before any %package, then per-package slots; a
+        // VT/FF-indented %if still opens the conditional.
+        let text = spec(
+            "%if %{?x}\nBuildArch: noarch\n%endif\n%package sub\n%if %{?x}\nBuildArch: noarch\n%endif\n%package other\nBuildArch: x86_64\n",
+        );
+        let scan = scan_spec(&text);
+        assert!(scan.build_arch_conditional);
+        assert_eq!(scan.package_build_arch_conditional, vec![true, false]);
+        for indent in ["\u{b}", "\u{c}"] {
+            let text = spec(&format!("{indent}%if %{{?x}}\nBuildArch: noarch\n%endif\n"));
+            assert!(scan_spec(&text).build_arch_conditional, "{indent:?}");
+            let text = spec(&format!("{indent}%if %{{?x}}\n%package sub\n%endif\n"));
+            assert_eq!(scan_spec(&text).package_headers, vec![true], "{indent:?}");
+        }
+        let text = spec("BuildArch: noarch\n%package sub\nBuildArch: noarch\n");
+        let scan = scan_spec(&text);
+        assert!(!scan.build_arch_conditional);
+        assert_eq!(scan.package_build_arch_conditional, vec![false]);
+
+        // A %dnl-consumed %package is recorded at its
+        // literal position and is not a package header; the
+        // following literal header is.
+        for (form, consumed) in [
+            (
+                "%description\nfoo %dnl x \\\n%package sub\nSummary: s\n%package other\n",
+                vec![0],
+            ),
+            (
+                "%package a\nSummary: s\nfoo %dnl x \\\n%package sub\n%package other\n",
+                vec![1],
+            ),
+            ("# foo %dnl x \\\n%package sub\n%package other\n", vec![0]),
+        ] {
+            let text = spec(form);
+            let scan = scan_spec(&text);
+            assert_eq!(scan.consumed_package_positions, consumed, "{form:?}");
+            assert_eq!(
+                scan.package_headers.len(),
+                if consumed == vec![1] { 2 } else { 1 },
+                "{form:?}"
+            );
+        }
+
+        // Include hazards name their construct per line;
+        // midline and comment %include are inert, a brace
+        // load is not.
+        let text = spec("%include a\nSummary: x %include b\n# %include c\n%{load:d}\n");
+        let scan = scan_spec(&text);
+        assert!(scan.include_present);
+        assert_eq!(
+            hazard_pair(&scan.lines[5].hazards.changelog),
+            Some((HazardKind::Include, "%include"))
+        );
+        assert_eq!(hazard_pair(&scan.lines[6].hazards.changelog), None);
+        assert_eq!(hazard_pair(&scan.lines[7].hazards.changelog), None);
+        assert_eq!(
+            hazard_pair(&scan.lines[8].hazards.changelog),
+            Some((HazardKind::Include, "%{load:...}"))
+        );
+        assert!(scan.lines[5].hazards.include);
+        assert!(!scan.lines[6].hazards.include);
+
+        // %sourcelist/%patchlist are sections; entries
+        // register the next index (probed by body emptiness
+        // in the registration cases).
+        let text = spec("%sourcelist\na.tar.gz\n%patchlist\na.patch\n%description\ndemo\n");
+        let scan = scan_spec(&text);
+        assert_eq!(scan.lines[5].section, Some("sourcelist"));
+        assert_eq!(scan.lines[7].section, Some("patchlist"));
+        assert_eq!(scan.lines[9].section, Some("description"));
+    }
+
+    #[test]
+    fn scan_spec_sequence_exact() {
+        // A judgement that referenced an undefined name is
+        // not memoised: defining the inner name empty makes
+        // the outer invocation empty afterwards, and only
+        // afterwards.
+        assert_line_hazards(
+            "%define a %{b}\n%{a} %include f\n%define b %{nil}\n%{a} %include f\n",
+            1,
+            None,
+            None,
+            false,
+        );
+        assert_line_hazards(
+            "%define a %{b}\n%{a} %include f\n%define b %{nil}\n%{a} %include f\n",
+            3,
+            Some((HazardKind::Include, "%include")),
+            None,
+            true,
+        );
+        // Source/patch indices advance in order and after a
+        // numbered tag; each index keeps its own body.
+        for form in [
+            "Source: %{nil}\nSource: x\n%description\n%{SOURCE0} %include f\n%{SOURCE1} %include f\n",
+            "Patch: %{nil}\nPatch: x\n%description\n%{PATCH0} %include f\n%{PATCH1} %include f\n",
+        ] {
+            assert_line_hazards(form, 3, Some((HazardKind::Include, "%include")), None, true);
+            assert_line_hazards(form, 4, None, None, false);
+        }
+        assert_line_hazards(
+            "Source5: %{nil}\nSource: x\n%description\n%{SOURCE5} %include f\n%{SOURCE6} %include f\n",
+            3,
+            Some((HazardKind::Include, "%include")),
+            None,
+            true,
+        );
+        assert_line_hazards(
+            "Source5: %{nil}\nSource: x\n%description\n%{SOURCE5} %include f\n%{SOURCE6} %include f\n",
+            4,
+            None,
+            None,
+            false,
+        );
+        // A conditional first source still takes index 0.
+        assert_line_hazards(
+            "%if %{?x}\nSource: %{nil}\n%endif\nSource: x\n%description\n%{SOURCE0} %include f\n%{SOURCE1} %include f\n",
+            5,
+            Some((HazardKind::Include, "%include")),
+            None,
+            true,
+        );
+        assert_line_hazards(
+            "%if %{?x}\nSource: %{nil}\n%endif\nSource: x\n%description\n%{SOURCE0} %include f\n%{SOURCE1} %include f\n",
+            6,
+            None,
+            None,
+            false,
+        );
+        // Build-time names: undefined in the preamble,
+        // defined after the first section.
+        assert_line_hazards(
+            "%{?buildroot:%include f}\n%{!?buildroot:%include f}\n",
+            0,
+            None,
+            None,
+            false,
+        );
+        assert_line_hazards(
+            "%{?buildroot:%include f}\n%{!?buildroot:%include f}\n",
+            1,
+            Some((HazardKind::Include, "%include")),
+            None,
+            true,
+        );
+        assert_line_hazards(
+            "%description\n%{?buildroot:%include f}\n%{!?buildroot:%include f}\n",
+            1,
+            Some((HazardKind::Include, "%include")),
+            None,
+            true,
+        );
+        assert_line_hazards(
+            "%description\n%{?buildroot:%include f}\n%{!?buildroot:%include f}\n",
+            2,
+            None,
+            None,
+            false,
+        );
+        // The first package hazard is the first line's, in
+        // file order, with its kind and construct.
+        let text = spec("%define s %{define:t %package sub}\n# %s\n%{lua:print(1)}\n");
+        let scan = scan_spec(&text);
+        assert_eq!(
+            scan.first_package_hazard(),
+            Some(&Hazard {
+                kind: HazardKind::TaintedInvocation,
+                construct: "%s".to_owned(),
+            })
+        );
+    }
+
     #[test]
     fn controls_stay_clean() {
         for form in [

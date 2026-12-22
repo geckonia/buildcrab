@@ -285,13 +285,13 @@ def release_incarnation(release):
     scheduler state, not engine output: sequential arms on
     one instance carry differing counter and bcnt for the
     same spec, depending on which uploads dispatched a
-    settle build. A release with no numeric counter prefix
-    is unmodelled scheduler shape with counter None and
-    compares exact.
+    settle build. A release whose counter or bcnt is not
+    a canonical int in range is unmodelled scheduler
+    shape with counter None and compares exact.
     """
     head, dot, rest = release.partition(".")
     if dot and canonical_int(head, 1, 10**6) is not None \
-            and version_ok(rest):
+            and canonical_int(rest, 1, 10**6) is not None:
         return int(head), rest
     return None, release
 

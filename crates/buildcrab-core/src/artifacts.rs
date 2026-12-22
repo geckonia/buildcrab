@@ -77,7 +77,7 @@ impl ArtifactSpec {
         let pattern = pattern.into();
         validate_token(&kind).map_err(|reason| ArtifactError::InvalidSpec {
             pattern: pattern.clone(),
-            reason: format!("kind {kind:?}: {reason}"),
+            reason: format!("kind: {reason}"),
         })?;
         let matcher = compile_pattern(&pattern)?;
         let alternatives = pattern_alternatives(&pattern)?;
@@ -124,13 +124,7 @@ impl ArtifactSpec {
 }
 
 fn validate_token(token: &str) -> Result<(), &'static str> {
-    if token.is_empty() {
-        return Err("must not be empty");
-    }
-    if token.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("must not contain whitespace or control characters");
-    }
-    Ok(())
+    crate::contract::validate_identifier("kind", token).map_err(|_| "must be a bounded identifier")
 }
 
 fn invalid(pattern: &str, reason: impl Into<String>) -> ArtifactError {
@@ -471,8 +465,8 @@ impl std::fmt::Display for ArtifactError {
                 write!(f, "invalid artifact spec {pattern:?}: {reason}")
             }
             ArtifactError::EmptyDeclaration => write!(f, "no artifact specs declared"),
-            ArtifactError::InvalidBackend { backend, reason } => {
-                write!(f, "invalid backend id {backend:?}: {reason}")
+            ArtifactError::InvalidBackend { backend: _, reason } => {
+                write!(f, "invalid backend id: {reason}")
             }
             ArtifactError::RootNotDirectory { root } => {
                 write!(f, "artifact root is not a directory: {}", root.display())
@@ -663,17 +657,12 @@ fn collect_partial_snapshot(
 }
 
 fn validate_backend(backend: &str) -> Result<(), ArtifactError> {
-    if backend.is_empty()
-        || !backend
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-    {
-        return Err(ArtifactError::InvalidBackend {
+    crate::contract::validate_identifier("backend", backend).map_err(|_| {
+        ArtifactError::InvalidBackend {
             backend: backend.to_owned(),
-            reason: "must be ASCII alphanumeric, `-`, or `_`".to_owned(),
-        });
-    }
-    Ok(())
+            reason: "must be a bounded identifier".to_owned(),
+        }
+    })
 }
 
 fn collect_inner(
@@ -1134,9 +1123,10 @@ mod tests {
             ArtifactError::InvalidBackend { .. }
         ));
         assert!(matches!(
-            collect(dir.path(), "a.b", &[spec("pkg", "*")], &Metrics::new()).unwrap_err(),
+            collect(dir.path(), "a/b", &[spec("pkg", "*")], &Metrics::new()).unwrap_err(),
             ArtifactError::InvalidBackend { .. }
         ));
+        assert!(collect(dir.path(), "a.b", &[spec("pkg", "*")], &Metrics::new()).is_ok());
     }
 
     #[test]

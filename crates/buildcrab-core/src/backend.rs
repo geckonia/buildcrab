@@ -15,8 +15,9 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::artifacts::ArtifactSpec;
 use crate::contract::{
-    BackendInfo, BuildRequest, ClaimedEntry, DependencyRef, ErrorKind, ExecutionMode,
-    RootPreparation, Stage,
+    BackendInfo, BuildRequest, ClaimEvidenceRecord, ClaimEvidenceVerdict, ClaimedEntry,
+    DependencyRef, ErrorKind, ExecutionMode, RootPreparation, Stage,
+    validate_declaration_constraint, validate_declaration_name,
 };
 use crate::install::{InstallPlan, Step, validate_steps};
 use crate::runner::StepText;
@@ -92,6 +93,10 @@ pub struct BuildCommand {
     args: Vec<StepText>,
 }
 
+fn is_blank(value: &str) -> bool {
+    value.chars().all(|c| c.is_whitespace())
+}
+
 impl BuildCommand {
     /// A command naming `program` with literal `args` passed
     /// verbatim (no shell). An empty program is rejected.
@@ -106,9 +111,9 @@ impl BuildCommand {
         args: Vec<StepText>,
     ) -> Result<Self, BackendError> {
         let program = program.into();
-        if program.is_empty() || program.chars().any(|c| c.is_control()) {
+        if is_blank(&program) || program.chars().any(|c| c.is_control()) {
             return Err(BackendError::Unsupported(
-                "build command program must not be empty or carry control characters".into(),
+                "build command program must not be blank or carry control characters".into(),
             ));
         }
         if args.iter().any(|arg| arg.contains("\0")) {
@@ -177,6 +182,84 @@ impl<'a> PlanContext<'a> {
     }
 }
 
+/// Dual-run evidence backing one claimed entry. An entry
+/// without valid evidence never matches a request and fails
+/// info conversion: claiming is evidence-gated, not a bare
+/// declaration. `contract_version` pins the evidence to the
+/// contract it was proven under; evidence proven under another
+/// contract version is stale and refuses until re-proven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimEvidence {
+    /// Corpus run identifier (CI run or local run record).
+    pub corpus_run: &'static str,
+    /// Comparator verdict for that run; only `Clean` claims.
+    pub verdict: ClaimVerdict,
+    /// Packages the corpus covered for this entry.
+    pub packages: &'static [&'static str],
+    /// Date the corpus run completed, `YYYY-MM-DD`.
+    pub date: &'static str,
+    /// Contract version the evidence was proven under.
+    pub contract_version: u32,
+    /// Entry tuple this evidence proves; an entry whose tuple
+    /// differs is not claimed by this evidence.
+    pub format: &'static str,
+    pub distro: &'static str,
+    pub release: Option<&'static str>,
+    pub arches: &'static [&'static str],
+    pub mode: ExecutionMode,
+    /// Comparator differences waived as not engine
+    /// behaviour, named in the record; empty only when the
+    /// comparator printed clean.
+    pub waived_differences: &'static [&'static str],
+}
+
+/// Comparator outcome recorded in [`ClaimEvidence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimVerdict {
+    /// Dual-run corpus compared clean against stock, modulo
+    /// any waived differences the evidence names.
+    Clean,
+    /// Corpus ran with differences; does not claim.
+    Differences,
+}
+
+impl ClaimEvidence {
+    /// Why this evidence does not claim, when it does not.
+    pub fn refusal(&self) -> Option<String> {
+        self.record().err()
+    }
+
+    fn record(&self) -> Result<ClaimEvidenceRecord, String> {
+        ClaimEvidenceRecord::new(
+            self.corpus_run,
+            match self.verdict {
+                ClaimVerdict::Clean => ClaimEvidenceVerdict::Clean,
+                ClaimVerdict::Differences => ClaimEvidenceVerdict::Differences,
+            },
+            self.packages
+                .iter()
+                .map(|package| (*package).to_owned())
+                .collect(),
+            self.date,
+            self.contract_version,
+            self.format,
+            self.distro,
+            self.release.map(str::to_owned),
+            self.arches.iter().map(|arch| (*arch).to_owned()).collect(),
+            self.mode,
+        )
+        .and_then(|record| {
+            record.with_waived_differences(
+                self.waived_differences
+                    .iter()
+                    .map(|waived| (*waived).to_owned())
+                    .collect(),
+            )
+        })
+        .map_err(|error| error.to_string())
+    }
+}
+
 /// One claimed entry as static backend data; converted to the
 /// contract [`ClaimedEntry`] for info output. `distro` and
 /// `release` are canonical
@@ -191,33 +274,54 @@ pub struct Claimed {
     pub release: Option<&'static str>,
     pub arches: &'static [&'static str],
     pub mode: ExecutionMode,
+    /// Evidence gating this claim; see [`ClaimEvidence`].
+    pub evidence: &'static ClaimEvidence,
 }
 
 impl Claimed {
-    fn contract_entry(&self) -> Result<ClaimedEntry, BackendError> {
+    /// Why this entry does not claim, when it does not: invalid
+    /// evidence, evidence naming another entry tuple, or an
+    /// entry the contract builders refuse. One validation path
+    /// per entry: refusal is exactly this entry's
+    /// info-conversion failure. Set-level failures (duplicates,
+    /// foreign format, undeclared mode) are validated over the
+    /// whole claimed set before matching.
+    pub fn refusal(&self) -> Option<String> {
+        self.build_contract_entry().err()
+    }
+
+    fn build_contract_entry(&self) -> Result<ClaimedEntry, String> {
+        let mut evidence_arches = self.evidence.arches.to_vec();
+        evidence_arches.sort_unstable();
+        let mut entry_arches = self.arches.to_vec();
+        entry_arches.sort_unstable();
+        if self.evidence.format != self.format
+            || self.evidence.distro != self.distro
+            || self.evidence.release != self.release
+            || evidence_arches != entry_arches
+            || self.evidence.mode != self.mode
+        {
+            return Err("claim evidence names another entry".into());
+        }
+        let evidence = self.evidence.record()?;
         let mut entry = ClaimedEntry::new(self.format, self.distro, self.mode)
-            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+            .map_err(|error| error.to_string())?;
         if let Some(release) = self.release {
             entry = entry
                 .with_release(release)
-                .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+                .map_err(|error| error.to_string())?;
         }
-        entry
+        entry = entry
             .with_arches(self.arches.iter().map(|arch| (*arch).to_owned()).collect())
-            .map_err(|error| BackendError::Unsupported(error.to_string()))
+            .map_err(|error| error.to_string())?;
+        entry
+            .with_evidence(evidence)
+            .map_err(|error| error.to_string())
     }
 
-    /// Whether this entry claims the request target in `mode`.
-    /// `format` is the claiming backend's id: an entry for another
-    /// format never claims this backend's target.
-    pub fn matches(&self, format: &str, request: &BuildRequest, mode: ExecutionMode) -> bool {
-        self.format == format
-            && self.distro == request.distro().id()
-            && self.mode == mode
-            && self
-                .release
-                .is_none_or(|release| Some(release) == request.distro().release())
-            && (self.arches.is_empty() || self.arches.contains(&request.arch()))
+    fn contract_entry(&self) -> Result<ClaimedEntry, BackendError> {
+        self.build_contract_entry()
+            .map_err(|reason| BackendError::Unsupported(format!("claimed entry refused: {reason}")))
     }
 }
 
@@ -333,9 +437,9 @@ impl BuildPlan {
         }
         let mut input_names = std::collections::BTreeSet::new();
         for input in &self.declaration.inputs {
-            if input.name.is_empty() || input.name.chars().any(|c| c.is_control()) {
+            if is_blank(&input.name) || input.name.chars().any(|c| c.is_control()) {
                 return Err(unsupported(format!(
-                    "declared input name {:?} is empty or carries control characters",
+                    "declared input name {:?} is blank or carries control characters",
                     input.name
                 )));
             }
@@ -356,14 +460,18 @@ impl BuildPlan {
         }
         let mut dependency_names = std::collections::BTreeSet::new();
         for dependency in &self.declaration.dependencies {
-            if dependency.name.is_empty()
-                || dependency
-                    .name
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control())
+            if validate_declaration_name("name", &dependency.name).is_err() {
+                // The name itself is never echoed: a refused
+                // name can carry credentials.
+                return Err(unsupported(
+                    "declared dependency name is not a bounded opaque name".to_owned(),
+                ));
+            }
+            if let Some(constraint) = &dependency.constraint
+                && validate_declaration_constraint(constraint).is_err()
             {
                 return Err(unsupported(format!(
-                    "declared dependency name {:?} is empty or carries whitespace",
+                    "declared dependency {:?} carries an invalid constraint",
                     dependency.name
                 )));
             }
@@ -376,9 +484,9 @@ impl BuildPlan {
         }
         let mut outputs = std::collections::BTreeSet::new();
         for output in &self.declaration.outputs {
-            if output.name.is_empty() || output.name.chars().any(|c| c.is_control()) {
+            if is_blank(&output.name) || output.name.chars().any(|c| c.is_control()) {
                 return Err(unsupported(format!(
-                    "declared output name {:?} is empty or carries control characters",
+                    "declared output name {:?} is blank or carries control characters",
                     output.name
                 )));
             }
@@ -440,9 +548,9 @@ impl BuildPlan {
         }
         let mut destinations: Vec<PathBuf> = Vec::new();
         for entry in &self.staging {
-            if entry.label.is_empty() || entry.label.chars().any(|c| c.is_control()) {
+            if is_blank(&entry.label) || entry.label.chars().any(|c| c.is_control()) {
                 return Err(unsupported(format!(
-                    "staging label {:?} is empty or carries control characters",
+                    "staging label {:?} is blank or carries control characters",
                     entry.label
                 )));
             }
@@ -667,8 +775,7 @@ pub fn dependency_staging_path(index: usize, dependency: &DependencyRef) -> Path
 }
 
 /// Refuse dependency flags the backend cannot honour, naming the
-/// flag and dependency. `vminstall` is refused for every backend:
-/// container isolation has no VM to install into.
+/// flag and dependency.
 pub fn validate_dependency_flags(
     request: &BuildRequest,
     supported: &[&str],
@@ -693,10 +800,15 @@ pub fn validate_dependency_flags(
         // Contradictory combinations refuse here, at init, even
         // when the backend declares both flags: a staged-only
         // dependency is never installed, so it cannot also be
-        // preinstalled or run its scripts in the root.
+        // installed in any form or run its scripts in the
+        // root. noinstall never silently wins over an install
+        // flag.
         for (flag, set) in [
             ("preinstall", dependency.is_preinstall()),
             ("runscripts", dependency.is_runscripts()),
+            ("vminstall", dependency.is_vminstall()),
+            ("installonly", dependency.is_installonly()),
+            ("sysroot", dependency.is_sysroot()),
         ] {
             if dependency.is_noinstall() && set {
                 return Err(BackendError::Unsupported(format!(
@@ -764,10 +876,13 @@ pub fn validate_request_fields(
     }
     // Extra packages are dependency names the caller placed files
     // for; one outside the resolved set cannot be installed, and
-    // one whose dependency is staged-only (`noinstall`) or
-    // VM-image-only (`vminstall`) would never be installed into
-    // the root either: refuse the combination naming both flags
-    // instead of silently dropping the extra-packs request.
+    // one whose dependency is staged-only (`noinstall`) would
+    // never be installed into the root either: refuse the
+    // combination naming both flags instead of silently
+    // dropping the extra-packs request. `vminstall` installs
+    // into the root (the rpm plan's preinstall phase), so an
+    // extra package naming it is honoured; a backend that
+    // cannot honour vminstall refuses the flag itself.
     let mut seen_extra = std::collections::BTreeSet::new();
     for extra in request.extra_packages() {
         if !seen_extra.insert(extra.as_str()) {
@@ -781,16 +896,11 @@ pub fn validate_request_fields(
                 continue;
             }
             found = true;
-            for (flag, set) in [
-                ("noinstall", dependency.is_noinstall()),
-                ("vminstall", dependency.is_vminstall()),
-            ] {
-                if set {
-                    return Err(BackendError::Unsupported(format!(
-                        "extra package {extra:?} sets {flag}, which cannot both be honoured: \
-                         an extra package is installed, a {flag} dependency is not"
-                    )));
-                }
+            if dependency.is_noinstall() {
+                return Err(BackendError::Unsupported(format!(
+                    "extra package {extra:?} sets noinstall, which cannot both be honoured: \
+                     an extra package is installed, a noinstall dependency is not"
+                )));
             }
         }
         if !found {
@@ -890,42 +1000,140 @@ pub fn validate_recipe_name(request: &BuildRequest, expected: &str) -> Result<()
 /// the shared init validation: the engine runs it before the
 /// claimed-entry check, so an unclaimed target cannot mask a
 /// refused field, and caller adapters run it before touching a
-/// build root. Returns the selected execution mode.
+/// build root. Returns the selected execution mode. The
+/// selection carries the registry key the caller selected by;
+/// only [`Registry`] constructs one, so the identity binding
+/// cannot be made vacuous by passing `backend.id()` back in.
 pub fn validate_backend_init(
     request: &BuildRequest,
-    backend: &dyn RecipeBackend,
+    selected: &SelectedBackend<'_>,
 ) -> Result<ExecutionMode, BackendError> {
+    let snapshot = backend_snapshot(selected.backend);
+    if snapshot.id != selected.key {
+        return Err(BackendError::Unsupported(
+            "backend identity does not match the selected backend".into(),
+        ));
+    }
+    let mode = validate_backend_init_snapshot(request, &snapshot)?;
+    // Backend-specific value refusals (a buildflag or metadata
+    // subfield the backend cannot honour) run here too, so an
+    // adapter validating before it touches a root refuses
+    // before adoption, not at plan time. Refusal-only: the
+    // hook cannot widen what the snapshot claimed, and the
+    // plan re-checks the same values for engine callers.
+    selected.backend.validate_init(request)?;
+    snapshot.info()?;
+    Ok(mode)
+}
+
+/// One snapshot of a backend's declarations: id, capabilities,
+/// modes, claimed set, and the init-check declarations, each
+/// read from the trait once for the snapshot (a default
+/// `default_mode` may re-read modes; the mode-in-snapshot check
+/// fails closed on divergence). The engine validates and
+/// matches against the snapshot, so a stateful backend cannot
+/// present one declaration set to validation and another to
+/// matching or discovery.
+pub(crate) struct BackendSnapshot {
+    pub(crate) id: &'static str,
+    capabilities: &'static [&'static str],
+    modes: &'static [ExecutionMode],
+    claimed: &'static [Claimed],
+    recipe_name: Option<&'static str>,
+    supported_fields: &'static [&'static str],
+    supported_flags: &'static [&'static str],
+    distro_setting_keys: &'static [&'static str],
+    default_mode: ExecutionMode,
+}
+
+pub(crate) fn backend_snapshot<B: RecipeBackend + ?Sized>(backend: &B) -> BackendSnapshot {
+    BackendSnapshot {
+        id: backend.id(),
+        capabilities: backend.capabilities(),
+        modes: backend.execution_modes(),
+        claimed: backend.claimed(),
+        recipe_name: backend.recipe_name(),
+        supported_fields: backend.supported_request_fields(),
+        supported_flags: backend.supported_dependency_flags(),
+        distro_setting_keys: backend.distro_setting_keys(),
+        default_mode: backend.default_mode(),
+    }
+}
+
+impl BackendSnapshot {
+    /// Validated info form: the whole claimed set converts and
+    /// validates, or the snapshot does not claim at all.
+    pub(crate) fn info(&self) -> Result<BackendInfo, BackendError> {
+        crate::contract::validate_identifier("id", self.id)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+        if self.modes.is_empty() {
+            return Err(BackendError::Unsupported(format!(
+                "backend {:?} declares no execution modes",
+                self.id
+            )));
+        }
+        for entry in self.claimed {
+            if entry.format != self.id {
+                return Err(BackendError::Unsupported(
+                    "claimed entry format does not name its backend".into(),
+                ));
+            }
+        }
+        let claimed = self
+            .claimed
+            .iter()
+            .map(Claimed::contract_entry)
+            .collect::<Result<Vec<_>, _>>()?;
+        BackendInfo::new(self.id)
+            .and_then(|info| {
+                info.with_capabilities(
+                    self.capabilities
+                        .iter()
+                        .map(|capability| (*capability).to_owned())
+                        .collect(),
+                )
+            })
+            .and_then(|info| info.with_execution_modes(self.modes.to_vec()))
+            .and_then(|info| info.with_claimed(claimed))
+            .map_err(|error| BackendError::Unsupported(error.to_string()))
+    }
+}
+
+pub(crate) fn validate_backend_init_snapshot(
+    request: &BuildRequest,
+    snapshot: &BackendSnapshot,
+) -> Result<ExecutionMode, BackendError> {
+    crate::contract::validate_identifier("id", snapshot.id)
+        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
     validate_engine_fields(request)?;
     validate_request_shape(request)?;
-    if let Some(expected) = backend.recipe_name() {
+    if let Some(expected) = snapshot.recipe_name {
         validate_recipe_name(request, expected)?;
     }
     crate::sccache::validate(request)?;
-    validate_request_fields(request, backend.supported_request_fields())?;
-    validate_dependency_flags(request, backend.supported_dependency_flags())?;
+    validate_request_fields(request, snapshot.supported_fields)?;
+    validate_dependency_flags(request, snapshot.supported_flags)?;
     for capability in request.required_capabilities() {
-        if !backend.capabilities().contains(&capability.as_str()) {
+        if !snapshot.capabilities.contains(&capability.as_str()) {
             return Err(BackendError::Unsupported(format!(
                 "backend {:?} does not declare required capability {capability:?}",
-                backend.id()
+                snapshot.id
             )));
         }
     }
     for key in request.distro().settings().keys() {
-        if !backend.distro_setting_keys().contains(&key.as_str()) {
+        if !snapshot.distro_setting_keys.contains(&key.as_str()) {
             return Err(BackendError::Unsupported(format!(
                 "backend {:?} does not understand distro setting {key:?}",
-                backend.id()
+                snapshot.id
             )));
         }
     }
-    let mode = request
-        .execution_mode()
-        .unwrap_or_else(|| backend.default_mode());
-    if !backend.execution_modes().contains(&mode) {
+    let mode = request.execution_mode().unwrap_or(snapshot.default_mode);
+    if !snapshot.modes.contains(&mode) {
         return Err(BackendError::Unsupported(format!(
             "backend {:?} does not support execution mode {}",
-            backend.id(),
+            snapshot.id,
             mode.name()
         )));
     }
@@ -1043,9 +1251,19 @@ pub trait RecipeBackend: Send + Sync {
 
     /// Dependency flags this backend honours, by flag name. The
     /// engine refuses every set flag outside this list at init
-    /// for every backend (`vminstall` is refused regardless).
+    /// for every backend.
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// Refuse request values this backend cannot honour (a
+    /// distro-setting value, a metadata subfield) naming the
+    /// value. Runs at init through [`validate_backend_init`]
+    /// and again in `plan`, so neither surface builds with a
+    /// silently dropped value. The default honours everything
+    /// the declared fields and setting keys already passed.
+    fn validate_init(&self, _request: &BuildRequest) -> Result<(), BackendError> {
+        Ok(())
     }
 
     /// Declare inputs/deps/outputs for a request without building,
@@ -1076,42 +1294,6 @@ pub trait RecipeBackend: Send + Sync {
                 None => "build tool was killed by a signal".into(),
             },
         }
-    }
-
-    /// Info-output form of this backend.
-    fn info(&self) -> Result<BackendInfo, BackendError> {
-        if self.execution_modes().is_empty() {
-            return Err(BackendError::Unsupported(format!(
-                "backend {:?} declares no execution modes",
-                self.id()
-            )));
-        }
-        for entry in self.claimed() {
-            if entry.format != self.id() {
-                return Err(BackendError::Unsupported(format!(
-                    "claimed entry format {:?} does not name backend {:?}",
-                    entry.format,
-                    self.id()
-                )));
-            }
-        }
-        let claimed = self
-            .claimed()
-            .iter()
-            .map(Claimed::contract_entry)
-            .collect::<Result<Vec<_>, _>>()?;
-        BackendInfo::new(self.id())
-            .and_then(|info| {
-                info.with_capabilities(
-                    self.capabilities()
-                        .iter()
-                        .map(|capability| (*capability).to_owned())
-                        .collect(),
-                )
-            })
-            .and_then(|info| info.with_execution_modes(self.execution_modes().to_vec()))
-            .and_then(|info| info.with_claimed(claimed))
-            .map_err(|error| BackendError::Unsupported(error.to_string()))
     }
 }
 
@@ -1162,6 +1344,29 @@ pub struct Registry {
     backends: BTreeMap<&'static str, Box<dyn RecipeBackend>>,
 }
 
+/// A backend together with the registry key it was selected by.
+/// Only [`Registry`] constructs one, from its own map key, so a
+/// caller cannot fabricate a selection whose key is merely
+/// `backend.id()` re-read at the call site: identity binding in
+/// [`validate_backend_init`] always compares against the key
+/// selection actually used.
+pub struct SelectedBackend<'a> {
+    key: &'static str,
+    backend: &'a dyn RecipeBackend,
+}
+
+impl<'a> SelectedBackend<'a> {
+    /// The registry key this backend was selected by.
+    pub fn key(&self) -> &'static str {
+        self.key
+    }
+
+    /// The selected backend.
+    pub fn backend(&self) -> &'a dyn RecipeBackend {
+        self.backend
+    }
+}
+
 impl Registry {
     pub fn new() -> Self {
         Self::default()
@@ -1171,6 +1376,8 @@ impl Registry {
     /// silent replacement.
     pub fn register(&mut self, backend: Box<dyn RecipeBackend>) -> Result<(), BackendError> {
         let id = backend.id();
+        crate::contract::validate_identifier("id", id)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
         if self.backends.contains_key(id) {
             return Err(BackendError::DuplicateBackend { id });
         }
@@ -1182,6 +1389,25 @@ impl Registry {
         self.backends.get(id).map(|b| b.as_ref())
     }
 
+    /// Select a backend by registry key, keeping the key bound
+    /// to the backend for identity validation.
+    pub fn select(&self, id: &str) -> Option<SelectedBackend<'_>> {
+        self.get_entry(id)
+            .map(|(key, backend)| SelectedBackend { key, backend })
+    }
+
+    /// Detect the backend claiming a recipe name, keeping the
+    /// registry key bound to it. Same ambiguity rules as
+    /// [`Registry::detect`].
+    pub fn detect_selection(
+        &self,
+        recipe_file_name: &str,
+    ) -> Result<Option<SelectedBackend<'_>>, BackendError> {
+        Ok(self
+            .detect_entry(recipe_file_name)?
+            .map(|(key, backend)| SelectedBackend { key, backend }))
+    }
+
     /// Registered backend ids, sorted.
     pub fn ids(&self) -> Vec<&'static str> {
         self.backends.keys().copied().collect()
@@ -1190,6 +1416,19 @@ impl Registry {
     /// Registered backends, sorted by id.
     pub fn backends(&self) -> impl Iterator<Item = &dyn RecipeBackend> {
         self.backends.values().map(|b| b.as_ref())
+    }
+
+    /// Registered backends with their registry keys, sorted by
+    /// key. The key is the identity selection binds to; a
+    /// backend whose `id()` later disagrees with its key refuses.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&'static str, &dyn RecipeBackend)> {
+        self.backends.iter().map(|(id, b)| (*id, b.as_ref()))
+    }
+
+    pub(crate) fn get_entry(&self, id: &str) -> Option<(&'static str, &dyn RecipeBackend)> {
+        self.backends
+            .get_key_value(id)
+            .map(|(key, b)| (*key, b.as_ref()))
     }
 
     /// Backend claiming a recipe name: `Ok(Some(_))` only for
@@ -1206,7 +1445,16 @@ impl Registry {
         &self,
         recipe_file_name: &str,
     ) -> Result<Option<&dyn RecipeBackend>, BackendError> {
-        let mut matches = self.backends.values().map(|b| b.as_ref()).filter(|b| {
+        Ok(self
+            .detect_entry(recipe_file_name)?
+            .map(|(_, backend)| backend))
+    }
+
+    pub(crate) fn detect_entry(
+        &self,
+        recipe_file_name: &str,
+    ) -> Result<Option<(&'static str, &dyn RecipeBackend)>, BackendError> {
+        let mut matches = self.entries().filter(|(_, b)| {
             b.recipe_patterns().iter().any(|pattern| {
                 pattern
                     .strip_prefix('*')
@@ -1223,8 +1471,8 @@ impl Registry {
             (None, _) => Ok(None),
             (Some(only), None) => Ok(Some(only)),
             (Some(first), Some(second)) => {
-                let mut backends = vec![first.id(), second.id()];
-                backends.extend(matches.map(|b| b.id()));
+                let mut backends = vec![first.0, second.0];
+                backends.extend(matches.map(|(id, _)| id));
                 Err(BackendError::AmbiguousBackend {
                     recipe: recipe_file_name.to_owned(),
                     backends,
@@ -1351,26 +1599,75 @@ mod tests {
     }
 
     #[test]
-    fn extra_package_on_noinstall_or_vminstall_dependency_refuses() {
+    fn noinstall_contradicts_every_install_flag() {
         use crate::contract::DependencyRef;
-        for (flag, dependency) in [
-            (
-                "noinstall",
-                DependencyRef::new("gcc").unwrap().with_noinstall(true),
-            ),
-            (
-                "vminstall",
-                DependencyRef::new("gcc").unwrap().with_vminstall(true),
-            ),
+        // A staged-only dependency cannot also be installed
+        // in any form; noinstall must not silently win.
+        for dependency in [
+            DependencyRef::new("gcc")
+                .unwrap()
+                .with_noinstall(true)
+                .with_preinstall(true),
+            DependencyRef::new("gcc")
+                .unwrap()
+                .with_noinstall(true)
+                .with_runscripts(true),
+            DependencyRef::new("gcc")
+                .unwrap()
+                .with_noinstall(true)
+                .with_vminstall(true),
+            DependencyRef::new("gcc")
+                .unwrap()
+                .with_noinstall(true)
+                .with_installonly(true),
+            DependencyRef::new("gcc")
+                .unwrap()
+                .with_noinstall(true)
+                .with_sysroot(true),
         ] {
-            let request = request()
-                .with_dependencies([dependency].into_iter().collect())
-                .with_extra_packages(vec!["gcc".into()])
-                .unwrap();
-            let error = validate_request_fields(&request, &[]).unwrap_err();
-            assert!(error.to_string().contains("extra package"), "{error}");
-            assert!(error.to_string().contains(flag), "{error}");
+            let req = request().with_dependencies([dependency].into_iter().collect());
+            let error = validate_dependency_flags(
+                &req,
+                &[
+                    "preinstall",
+                    "runscripts",
+                    "noinstall",
+                    "vminstall",
+                    "installonly",
+                    "sysroot",
+                ],
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("noinstall"), "{error}");
         }
+    }
+
+    #[test]
+    fn extra_package_on_noinstall_dependency_refuses() {
+        use crate::contract::DependencyRef;
+        // vminstall installs into the root (the rpm plan's
+        // preinstall phase), so an extra package naming a
+        // vminstall dependency is honoured, not refused.
+        let req = request()
+            .with_dependencies(
+                [DependencyRef::new("gcc").unwrap().with_vminstall(true)]
+                    .into_iter()
+                    .collect(),
+            )
+            .with_extra_packages(vec!["gcc".into()])
+            .unwrap();
+        assert!(validate_request_fields(&req, &[]).is_ok());
+        let req = request()
+            .with_dependencies(
+                [DependencyRef::new("gcc").unwrap().with_noinstall(true)]
+                    .into_iter()
+                    .collect(),
+            )
+            .with_extra_packages(vec!["gcc".into()])
+            .unwrap();
+        let error = validate_request_fields(&req, &[]).unwrap_err();
+        assert!(error.to_string().contains("extra package"), "{error}");
+        assert!(error.to_string().contains("noinstall"), "{error}");
         // An installable extra package passes; a repeated extra
         // name refuses in the builder.
         let request = request()
@@ -1405,6 +1702,49 @@ mod tests {
         assert_eq!(registry.ids(), vec!["stub"]);
         assert_eq!(detected_id(&registry, "x.stub"), Some("stub"));
         assert_eq!(detected_id(&registry, "x.other"), None);
+    }
+
+    #[test]
+    fn selection_binds_identity_to_the_registry_key() {
+        // A backend whose id() changes after registration: the
+        // selection key comes from the registry map, so init
+        // validation refuses instead of comparing id() to itself.
+        struct FlippingBackend(std::sync::atomic::AtomicUsize);
+        impl RecipeBackend for FlippingBackend {
+            fn id(&self) -> &'static str {
+                if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    "stub"
+                } else {
+                    "other"
+                }
+            }
+            fn recipe_patterns(&self) -> &'static [&'static str] {
+                &["*.stub"]
+            }
+            fn declare(&self, _request: &BuildRequest) -> Result<Declaration, BackendError> {
+                unreachable!("init validation refuses before declare")
+            }
+        }
+        let mut registry = Registry::new();
+        registry
+            .register(Box::new(FlippingBackend(
+                std::sync::atomic::AtomicUsize::new(0),
+            )))
+            .unwrap();
+        let selected = registry.select("stub").unwrap();
+        assert_eq!(selected.key(), "stub");
+        assert!(validate_backend_init(&request(), &selected).is_err());
+        // A stable backend selected by key (or detected) passes.
+        let mut registry = Registry::new();
+        registry.register(Box::new(StubBackend::stub())).unwrap();
+        let selected = registry.select("stub").unwrap();
+        assert_eq!(
+            validate_backend_init(&request(), &selected).unwrap(),
+            ExecutionMode::EngineRoot
+        );
+        let detected = registry.detect_selection("x.stub").unwrap().unwrap();
+        assert_eq!(detected.key(), "stub");
+        assert!(validate_backend_init(&request(), &detected).is_ok());
     }
 
     #[test]
@@ -1483,6 +1823,12 @@ mod tests {
     #[test]
     fn build_command_rejects_empty_program() {
         assert!(BuildCommand::new("", vec![]).is_err());
+        for program in ["   ", "\u{a0}", "\u{2007}"] {
+            assert!(
+                BuildCommand::new(program, vec![]).is_err(),
+                "accepted program {program:?}"
+            );
+        }
         let command = BuildCommand::new("rpmbuild", vec!["--define".into()]).unwrap();
         assert_eq!(command.program(), "rpmbuild");
         assert_eq!(command.args(), ["--define"]);
@@ -1563,6 +1909,113 @@ mod tests {
             name_is_placeholder: false,
         });
         assert!(plan.validate().is_err());
+        // Blank declared names and constraints.
+        for name in ["   ", "\u{a0}", "\u{2007}"] {
+            let mut plan = valid_plan();
+            plan.declaration.inputs[0].name = name.into();
+            assert!(plan.validate().is_err(), "accepted input name {name:?}");
+            let mut plan = valid_plan();
+            plan.declaration.outputs[0].name = name.into();
+            assert!(plan.validate().is_err(), "accepted output name {name:?}");
+        }
+        for constraint in ["   ", "\u{a0}", "\u{2007}", "  >= 1.0 ", "\u{2007}>= 1.0"] {
+            let mut plan = valid_plan();
+            plan.declaration.dependencies[0].constraint = Some(constraint.into());
+            assert!(
+                plan.validate().is_err(),
+                "accepted constraint {constraint:?}"
+            );
+        }
+        // Declaration constraints carry the entry verbatim:
+        // multiarch qualifiers are legitimate there.
+        let mut plan = valid_plan();
+        plan.declaration.dependencies[0].name = "libc6".into();
+        plan.declaration.dependencies[0].constraint = Some("libc6:amd64 (>= 2.36)".into());
+        assert!(plan.validate().is_ok());
+        plan.declaration.dependencies[0].constraint = Some("libc6\t(>= 2.36)".into());
+        assert!(plan.validate().is_ok());
+        plan.declaration.dependencies[0].constraint = Some("libc6\n(>= 2.36)".into());
+        assert!(plan.validate().is_ok());
+        // Unexpanded macro references in a declaration name
+        // are legitimate (`BuildRequires: %{name}-devel`);
+        // credential and percent-encoded shapes still refuse.
+        for name in [
+            "%{name}-devel",
+            "%name-devel",
+            "%{?name}-devel",
+            "%%-devel",
+            "%{?with_foo:foo-devel}",
+            "%{!?name:foo}",
+            "%{?with_foo:%{name}-devel}",
+            "(gcc or clang)",
+            "(gcc >= 1:12.0 or clang)",
+            "(gcc >= 1:2.0)",
+            "pkgconfig(foo)",
+            "perl(Net::FTP)",
+            "foo(x86_64)",
+            "(perl(Net::FTP) or foo)",
+            "(pkgconfig(foo) >= 1:2.0 or bar)",
+            "(foo or (bar >= 1:2.0))",
+            "(389-ds-base >= 1.0)",
+            "(7zip or 0ad)",
+        ] {
+            let mut plan = valid_plan();
+            plan.declaration.dependencies[0].name = name.into();
+            assert!(plan.validate().is_ok(), "refused dependency {name:?}");
+        }
+        // Declared dependency names refuse credential shapes.
+        for name in [
+            "token:SECRET",
+            "user@host",
+            "%{name}@host",
+            "https://user:pass@host/pkg",
+            "%73ecret",
+            "%{name:pass}@host",
+            "%{?with_foo:user@host}",
+            "(gcc or user@host)",
+            "(gcc >= 1:secret)",
+            "(foo or (1:secret))",
+            "(foo or (user:secret))",
+            "((foo)(1:secret))",
+            "(foo or(1:secret))",
+            "(foo and(user:secret))",
+            "(or(1:secret))",
+            "(not(user:secret))",
+            "(foo or bar))",
+            "((foo or bar)",
+            "(foo))((bar)",
+            "(foo or (bar)",
+            "(libfoo.so.1 ()(64bit) or bar)",
+            "gcc or clang",
+            "()",
+            "(or)",
+            "( or )",
+            "( >= 1.0 )",
+            "( > 1.0 )",
+            "(>)",
+            "(%{?foo:or})",
+            "(%{?foo:})",
+            "(%{?foo:> 1.0})",
+            "(>1.0)",
+            "(<2)",
+        ] {
+            let mut plan = valid_plan();
+            plan.declaration.dependencies[0].name = name.into();
+            let error = plan.validate().unwrap_err();
+            assert!(
+                !error.to_string().contains(name),
+                "diagnostic echoes refused dependency name"
+            );
+        }
+        // Blank staging labels.
+        for label in ["   ", "\u{a0}", "\u{2007}"] {
+            let plan = valid_plan().with_staging(vec![StagingEntry {
+                label: label.into(),
+                source: StagingSource::File(PathBuf::from("a")),
+                destination: PathBuf::from("SOURCES/a"),
+            }]);
+            assert!(plan.validate().is_err(), "accepted label {label:?}");
+        }
         // Duplicate dependencies.
         let mut plan = valid_plan();
         plan.declaration.dependencies.push(Dependency {
@@ -1602,5 +2055,135 @@ mod tests {
             },
         ]);
         assert!(plan.validate().is_err());
+    }
+
+    #[test]
+    fn claim_evidence_gates_the_claim() {
+        const CLEAN: ClaimEvidence = ClaimEvidence {
+            corpus_run: "run-1",
+            verdict: ClaimVerdict::Clean,
+            packages: &["hello", "failing"],
+            date: "2026-12-21",
+            contract_version: crate::contract::BuildRequest::CONTRACT_VERSION,
+            format: "rpm",
+            distro: "openSUSE:Factory",
+            release: None,
+            arches: &["x86_64"],
+            mode: ExecutionMode::EngineRoot,
+            waived_differences: &[],
+        };
+        assert_eq!(CLEAN.refusal(), None);
+        for evidence in [
+            ClaimEvidence {
+                verdict: ClaimVerdict::Differences,
+                ..CLEAN
+            },
+            ClaimEvidence {
+                corpus_run: "",
+                ..CLEAN
+            },
+            ClaimEvidence {
+                packages: &[],
+                ..CLEAN
+            },
+            ClaimEvidence {
+                packages: &[""],
+                ..CLEAN
+            },
+            ClaimEvidence {
+                date: "21-12-2026",
+                ..CLEAN
+            },
+            ClaimEvidence {
+                date: "2026-13-01",
+                ..CLEAN
+            },
+            ClaimEvidence {
+                date: "2026-12-32",
+                ..CLEAN
+            },
+            ClaimEvidence {
+                contract_version: crate::contract::BuildRequest::CONTRACT_VERSION + 1,
+                ..CLEAN
+            },
+            ClaimEvidence {
+                date: "9999-12-31",
+                ..CLEAN
+            },
+        ] {
+            assert!(evidence.refusal().is_some(), "{evidence:?}");
+        }
+        // An entry whose evidence refuses never converts for info.
+        const STALE: ClaimEvidence = ClaimEvidence {
+            contract_version: 0,
+            ..CLEAN
+        };
+        let claimed = Claimed {
+            format: "rpm",
+            distro: "openSUSE:Factory",
+            release: None,
+            arches: &["x86_64"],
+            mode: ExecutionMode::EngineRoot,
+            evidence: &STALE,
+        };
+        assert!(claimed.contract_entry().is_err());
+        let claimed = Claimed {
+            evidence: &CLEAN,
+            ..claimed
+        };
+        assert!(claimed.contract_entry().is_ok());
+        assert_eq!(claimed.refusal(), None);
+        // Evidence naming another tuple refuses, every field.
+        const OTHER_DISTRO: ClaimEvidence = ClaimEvidence {
+            distro: "openSUSE:Leap",
+            ..CLEAN
+        };
+        const OTHER_FORMAT: ClaimEvidence = ClaimEvidence {
+            format: "deb",
+            ..CLEAN
+        };
+        const OTHER_RELEASE: ClaimEvidence = ClaimEvidence {
+            release: Some("16.0"),
+            ..CLEAN
+        };
+        const OTHER_ARCHES: ClaimEvidence = ClaimEvidence {
+            arches: &["aarch64"],
+            ..CLEAN
+        };
+        const OTHER_MODE: ClaimEvidence = ClaimEvidence {
+            mode: ExecutionMode::ProviderOwnsRoot,
+            ..CLEAN
+        };
+        for other in [
+            &OTHER_DISTRO,
+            &OTHER_FORMAT,
+            &OTHER_RELEASE,
+            &OTHER_ARCHES,
+            &OTHER_MODE,
+        ] {
+            let claimed = Claimed {
+                evidence: other,
+                ..claimed
+            };
+            assert!(claimed.refusal().is_some(), "{other:?}");
+            assert!(claimed.contract_entry().is_err(), "{other:?}");
+        }
+        let claimed = Claimed {
+            evidence: &OTHER_DISTRO,
+            ..claimed
+        };
+        // Entry well-formedness is part of refusal: duplicate
+        // arches with bound clean evidence never claim.
+        const DUP_ARCH: ClaimEvidence = ClaimEvidence {
+            arches: &["x86_64", "x86_64"],
+            ..CLEAN
+        };
+        let claimed = Claimed {
+            arches: &["x86_64", "x86_64"],
+            evidence: &DUP_ARCH,
+            ..claimed
+        };
+        assert!(claimed.refusal().is_some());
+        assert!(claimed.contract_entry().is_err());
     }
 }

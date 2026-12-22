@@ -49,7 +49,7 @@ impl MacroDefine {
         validate_single_line("macro value", &value)?;
         Ok(Self {
             name,
-            value: value.trim().to_owned(),
+            value: value.trim_ascii().to_owned(),
             eager: false,
         })
     }
@@ -101,16 +101,125 @@ enum VerbatimKind {
     Other,
 }
 
+/// Continuation state over physical macro lines, matching
+/// rpm: a standalone comment or %dnl line does not continue
+/// whatever it ends with, but inside a continued body every
+/// line continues physically on a trailing backslash,
+/// comments included. %dnl needs a word boundary: %dnlfoo
+/// is a macro named dnlfoo.
+/// Macro-name boundary: the next character is not a name
+/// character. Whitespace-only boundaries let %dnl\\ and
+/// %define-foo spellings past every check while rpm still
+/// reads the built-in/directive head.
+fn name_boundary(rest: &str) -> bool {
+    rest.chars()
+        .next()
+        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// rpm built-in macro names: defining or undefining one in
+/// a macro file errors in rpm and silently leaves it unset.
+/// Definable lookalikes (nil, defined, with, if, include)
+/// are not listed.
+const RPM_BUILTINS: &[&str] = &[
+    "define",
+    "global",
+    "undefine",
+    "dnl",
+    "load",
+    "verbose",
+    "expand",
+    "lua",
+    "echo",
+    "warn",
+    "error",
+    "trace",
+    "dump",
+    "getncpus",
+    "u2p",
+    "uncompress",
+    "expr",
+    "getenv",
+    "P",
+    "S",
+    "basename",
+    "dirname",
+    "exists",
+    "getconfdir",
+    "gsub",
+    "len",
+    "lower",
+    "macrobody",
+    "quote",
+    "rep",
+    "reverse",
+    "rpmversion",
+    "shescape",
+    "shrink",
+    "sub",
+    "suffix",
+    "upper",
+    "url2path",
+];
+
+fn is_dnl_line(trimmed: &str) -> bool {
+    trimmed.strip_prefix("%dnl").is_some_and(name_boundary)
+}
+
+#[derive(Default)]
+struct Continuation {
+    in_body: bool,
+}
+
+impl Continuation {
+    /// Feed one physical line; returns whether it is body
+    /// text of a continued definition (not a top-level
+    /// entry).
+    fn advance(&mut self, line: &str) -> bool {
+        let was_body = self.in_body;
+        self.in_body = if was_body {
+            line.ends_with('\\')
+        } else {
+            let trimmed = line.trim_ascii_start();
+            let comment = trimmed.starts_with('#') || is_dnl_line(trimmed);
+            line.ends_with('\\') && !comment
+        };
+        was_body
+    }
+
+    fn dangling(&self) -> bool {
+        self.in_body
+    }
+}
+
+fn line_continues(line: &str) -> bool {
+    let mut state = Continuation::default();
+    state.advance(line);
+    state.dangling()
+}
+
+/// The directive head and tail of a verbatim line:
+/// `%endif # done` is `("endif", "# done")`. `None` for
+/// comments, blanks, and non-directive lines.
+fn verbatim_head(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim_ascii();
+    let rest = trimmed.strip_prefix('%')?;
+    Some(match rest.split_once(|c: char| c.is_ascii_whitespace()) {
+        Some((head, tail)) => (head, tail.trim_ascii()),
+        None => (rest, ""),
+    })
+}
+
 fn classify_verbatim(line: &str) -> VerbatimKind {
-    let trimmed = line.trim();
+    let trimmed = line.trim_ascii();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return VerbatimKind::Comment;
     }
     let Some(rest) = trimmed.strip_prefix('%') else {
         return VerbatimKind::Other;
     };
-    let (head, tail) = match rest.split_once(|c: char| c.is_whitespace()) {
-        Some((head, tail)) => (head, tail.trim()),
+    let (head, tail) = match rest.split_once(|c: char| c.is_ascii_whitespace()) {
+        Some((head, tail)) => (head, tail.trim_ascii()),
         None => (rest, ""),
     };
     let define = |name_opts: &str, value: &str, eager: bool| {
@@ -142,8 +251,8 @@ fn classify_verbatim(line: &str) -> VerbatimKind {
         // file; it is not a definition of a macro named `dnl`.
         "dnl" => VerbatimKind::Comment,
         "define" | "global" => {
-            let (name_opts, value) = match tail.split_once(|c: char| c.is_whitespace()) {
-                Some((name_opts, value)) => (name_opts, value.trim()),
+            let (name_opts, value) = match tail.split_once(|c: char| c.is_ascii_whitespace()) {
+                Some((name_opts, value)) => (name_opts, value.trim_ascii()),
                 None => (tail, ""),
             };
             if name_opts.is_empty() {
@@ -161,9 +270,8 @@ fn classify_verbatim(line: &str) -> VerbatimKind {
         }
         // Macro-file directives are not definitions; argv cannot
         // reproduce them.
-        "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "else" | "endif" | "include" | "load" => {
-            VerbatimKind::Other
-        }
+        "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "elif" | "elifarch" | "elifnarch"
+        | "elifos" | "elifnos" | "else" | "endif" | "include" | "load" => VerbatimKind::Other,
         _ => define(head, tail, false),
     }
 }
@@ -233,7 +341,25 @@ impl MacroSet {
     /// only they define is not reported.
     pub fn get(&self, name: &str) -> Option<&str> {
         let mut value = None;
+        let mut continuation = Continuation::default();
         for entry in &self.entries {
+            if let MacroEntry::Verbatim(line) = entry {
+                let was_body = continuation.advance(line);
+                if was_body {
+                    continue;
+                }
+                if continuation.dangling()
+                    && matches!(
+                        classify_verbatim(line),
+                        VerbatimKind::Define { name: defined, .. } if defined == name
+                    )
+                {
+                    // Continued head: the first-line fragment
+                    // is not the macro value.
+                    value = None;
+                    continue;
+                }
+            }
             match entry {
                 MacroEntry::Define(define) if define.name == name => {
                     value = Some(define.value.as_str());
@@ -253,6 +379,43 @@ impl MacroSet {
         value
     }
 
+    /// Whether the final entry for `name` defines it, even
+    /// when no single-line value is available (a continued
+    /// definition): definedness is tracked independently of
+    /// [`MacroSet::get`], so presence checks never read a
+    /// continued definition as absent. A final `%undefine`
+    /// is not defined.
+    pub fn is_defined(&self, name: &str) -> bool {
+        let mut defined = false;
+        let mut continuation = Continuation::default();
+        for entry in &self.entries {
+            if let MacroEntry::Verbatim(line) = entry
+                && continuation.advance(line)
+            {
+                continue;
+            }
+            match entry {
+                MacroEntry::Define(define) if define.name == name => defined = true,
+                MacroEntry::Verbatim(line) => match classify_verbatim(line) {
+                    VerbatimKind::Define {
+                        name: defined_name, ..
+                    } if defined_name == name => {
+                        defined = true;
+                    }
+                    VerbatimKind::Undefine(undefined) if undefined == name => defined = false,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        defined
+    }
+
+    /// Whether the final entry for `name` is `%undefine`.
+    pub fn is_undefined(&self, name: &str) -> bool {
+        self.undefines().iter().any(|undefined| undefined == name)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -261,16 +424,29 @@ impl MacroSet {
     /// returning whether any was present.
     pub fn remove(&mut self, name: &str) -> bool {
         let before = self.entries.len();
+        let mut continuation = Continuation::default();
+        let mut removing_body = false;
         self.entries.retain(|entry| match entry {
             MacroEntry::Define(define) => define.name != name,
             MacroEntry::Verbatim(line) => {
-                !matches!(
+                let was_body = continuation.advance(line);
+                if was_body {
+                    // Body text is never a top-level entry;
+                    // it goes only with its removed head.
+                    return !removing_body;
+                }
+                removing_body = false;
+                let matches_name = matches!(
                     classify_verbatim(line),
                     VerbatimKind::Define { name: defined, .. } if defined == name
-                ) && !matches!(
+                ) || matches!(
                     classify_verbatim(line),
                     VerbatimKind::Undefine(undefined) if undefined == name
-                )
+                );
+                if matches_name && continuation.dangling() {
+                    removing_body = true;
+                }
+                !matches_name
             }
         });
         self.entries.len() != before
@@ -280,6 +456,19 @@ impl MacroSet {
     /// in order, so they override earlier entries of the same
     /// name, verbatim lines included.
     pub fn merge(&mut self, other: &MacroSet) {
+        // A dangling continued body at the boundary would
+        // swallow the first merged entry as body text; a
+        // blank terminator keeps the sets separate, as rpm
+        // reads separate macro files.
+        let mut continuation = Continuation::default();
+        for entry in &self.entries {
+            if let MacroEntry::Verbatim(line) = entry {
+                continuation.advance(line);
+            }
+        }
+        if continuation.dangling() && !other.entries.is_empty() {
+            self.entries.push(MacroEntry::Verbatim(String::new()));
+        }
         self.entries.extend(other.entries.iter().cloned());
     }
 
@@ -289,24 +478,21 @@ impl MacroSet {
     /// Anything else is an error with its line number.
     pub fn parse_rpmmacros(text: &str) -> Result<Self, BackendError> {
         let mut set = Self::new();
-        // Join backslash-continued lines first. A standalone
-        // comment does not continue: rpm reads the next line as
-        // its own entry even when the comment ends in a
-        // backslash.
-        let mut logical: Vec<(usize, String)> = Vec::new();
+        // Backslash-continued definitions stay as physical
+        // verbatim lines: joining them to single-line form
+        // changes expansion (a %global in the body consumes
+        // the rest of a single line; the stock debuginfo
+        // insertion only declares its subpackages continued).
+        // A standalone comment does not continue.
+        let mut continuation = Continuation::default();
         for (index, line) in text.lines().enumerate() {
-            if let Some((_, previous)) = logical.last_mut()
-                && previous.ends_with('\\')
-                && !previous.trim_start().starts_with('#')
-            {
-                previous.pop();
-                previous.push_str(line.trim_start());
-            } else {
-                logical.push((index + 1, line.to_owned()));
+            let line_number = index + 1;
+            let line = line.to_owned();
+            if continuation.advance(&line) || continuation.dangling() {
+                set.verbatim_line(line)?;
+                continue;
             }
-        }
-        for (line_number, line) in logical {
-            let trimmed = line.trim();
+            let trimmed = line.trim_ascii();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 set.verbatim_line(line)?;
                 continue;
@@ -335,19 +521,91 @@ impl MacroSet {
                 }
             }
         }
+        if continuation.dangling() {
+            return Err(BackendError::InvalidRecipe(
+                "rpmmacros: dangling macro continuation at end of input".into(),
+            ));
+        }
         Ok(set)
     }
 
     /// Render `.rpmmacros` content in entry order.
+    ///
+    /// Macro-file syntax is `%name value` only: `%global`,
+    /// `%define`, and `%undefine` are spec directives and
+    /// rpm rejects them in a macro file ("Macro %global is
+    /// a built-in"), so verbatim spec-style lines normalize
+    /// to the macro-file form. An undefine is omitted here
+    /// and transported as `--undefine` argv instead
+    /// ([`MacroSet::undefines`]): a nil definition flips
+    /// conditional presence (`%{?name:...}` sees it set),
+    /// the opposite of the undefine intent. An eager body
+    /// carrying macro references renders in `%global` form
+    /// so downstream validation still refuses it after a
+    /// render/reparse round trip; it is never staged.
+    /// Conditional directives pass through verbatim.
     pub fn render_rpmmacros(&self) -> String {
+        self.render_macro_lines_inner(false)
+    }
+
+    /// Render for line transport (distro setting values):
+    /// like [`MacroSet::render_rpmmacros`] but `%undefine`
+    /// lines stay, so the receiving plan can transport them
+    /// as `--undefine` argv. Staging this text as a macro
+    /// file would be wrong; the plan reparses it.
+    pub fn render_macro_lines(&self) -> String {
+        self.render_macro_lines_inner(true)
+    }
+
+    fn render_macro_lines_inner(&self, keep_undefines: bool) -> String {
         let mut rendered = String::new();
+        let mut continuation = Continuation::default();
         for entry in &self.entries {
-            match entry {
-                MacroEntry::Verbatim(line) => {
+            // A backslash-continued definition renders
+            // verbatim, first line and continuations alike:
+            // normalizing a continuation line (%global ...)
+            // would break the definition it continues, and
+            // the stock debuginfo insertion only declares
+            // its subpackages in the continued form.
+            if let MacroEntry::Verbatim(line) = entry {
+                let was_body = continuation.advance(line);
+                if was_body || continuation.dangling() {
                     rendered.push_str(line);
                     rendered.push('\n');
+                    continue;
                 }
-                MacroEntry::Define(define) if define.eager => {
+            }
+            match entry {
+                MacroEntry::Verbatim(line) => match classify_verbatim(line) {
+                    VerbatimKind::Define {
+                        rendered: define,
+                        value,
+                        eager,
+                        ..
+                    } => {
+                        // Eager verbatim keeps %global so a
+                        // render/reparse round trip still
+                        // refuses macro-reference bodies.
+                        if eager && value.contains('%') {
+                            rendered.push_str("%global ");
+                            rendered.push_str(&define);
+                        } else {
+                            rendered.push('%');
+                            rendered.push_str(&define);
+                        }
+                        rendered.push('\n');
+                    }
+                    VerbatimKind::Undefine(name) => {
+                        if keep_undefines {
+                            rendered.push_str(&format!("%undefine {name}\n"));
+                        }
+                    }
+                    VerbatimKind::Comment | VerbatimKind::Other => {
+                        rendered.push_str(line);
+                        rendered.push('\n');
+                    }
+                },
+                MacroEntry::Define(define) if define.eager && define.value.contains('%') => {
                     rendered.push_str("%global ");
                     rendered.push_str(&define.render());
                     rendered.push('\n');
@@ -360,6 +618,296 @@ impl MacroSet {
             }
         }
         rendered
+    }
+
+    /// Names whose final operation is `%undefine`, for
+    /// `--undefine` argv transport: rpm applies argv
+    /// undefines after the macro files, so a name defined
+    /// again after its undefine is not listed, and a name
+    /// undefined last is removed even when the platform
+    /// macros define it.
+    pub fn undefines(&self) -> Vec<String> {
+        let mut state: Vec<(String, bool)> = Vec::new();
+        let mut continuation = Continuation::default();
+        for entry in &self.entries {
+            if let MacroEntry::Verbatim(line) = entry
+                && continuation.advance(line)
+            {
+                continue;
+            }
+            match entry {
+                MacroEntry::Define(define) => {
+                    state.retain(|(name, _)| name != &define.name);
+                    state.push((define.name.clone(), false));
+                }
+                MacroEntry::Verbatim(line) => {
+                    if continuation.dangling() {
+                        if let VerbatimKind::Define { name, .. } = classify_verbatim(line) {
+                            state.retain(|(n, _)| n != &name);
+                            state.push((name, false));
+                        }
+                        continue;
+                    }
+                    match classify_verbatim(line) {
+                        VerbatimKind::Define { name, .. } => {
+                            state.retain(|(n, _)| n != &name);
+                            state.push((name, false));
+                        }
+                        VerbatimKind::Undefine(name) => {
+                            state.retain(|(n, _)| n != &name);
+                            state.push((name, true));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        state
+            .into_iter()
+            .filter(|(_, undefined)| *undefined)
+            .map(|(name, _)| name)
+            .collect()
+    }
+
+    /// Refuse entries a macro file cannot reproduce: an
+    /// eager (`%global`) body carrying macro references
+    /// expands at definition time in a spec, but a macro
+    /// file definition is lazy, so staging it would change
+    /// what rpmbuild expands. A dangling continuation would
+    /// swallow the next staged line into its body. A macro
+    /// rpmbuild reloads from the platform macros for
+    /// `--target` (optflags, _target_cpu) staged in
+    /// rpmmacros is silently overwritten, so it refuses
+    /// instead of pretending to apply.
+    pub fn validate_rpmmacros(&self) -> Result<(), BackendError> {
+        let mut continuation = Continuation::default();
+        let mut conditional_depth = 0usize;
+        for entry in &self.entries {
+            if continuation.dangling() {
+                match entry {
+                    MacroEntry::Verbatim(line) => {
+                        continuation.advance(line);
+                        continue;
+                    }
+                    MacroEntry::Define(_) => {
+                        return Err(BackendError::Unsupported(
+                            "dangling macro continuation would swallow the next definition; refusing"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            // Conditional scope: %else/%endif take no
+            // operand, blocks must balance, and a
+            // conditional %undefine refuses — rendering
+            // omits undefines and argv transport would make
+            // it unconditional, so its scope cannot be
+            // preserved.
+            if let MacroEntry::Verbatim(line) = entry
+                && !continuation.dangling()
+            {
+                match verbatim_head(line) {
+                    Some(("if" | "ifarch" | "ifnarch" | "ifos" | "ifnos", _)) => {
+                        conditional_depth += 1;
+                    }
+                    Some((
+                        "elif" | "elifarch" | "elifnarch" | "elifos" | "elifnos" | "else",
+                        _,
+                    )) if conditional_depth == 0 => {
+                        return Err(BackendError::Unsupported(
+                            "unbalanced macro conditional cannot be staged in rpmmacros faithfully; refusing"
+                                .into(),
+                        ));
+                    }
+                    Some(("endif", _)) => {
+                        if conditional_depth == 0 {
+                            return Err(BackendError::Unsupported(
+                                "unbalanced macro conditional cannot be staged in rpmmacros faithfully; refusing"
+                                    .into(),
+                            ));
+                        }
+                        conditional_depth -= 1;
+                    }
+                    _ => {}
+                }
+                if conditional_depth > 0
+                    && matches!(classify_verbatim(line), VerbatimKind::Undefine(_))
+                {
+                    return Err(BackendError::Unsupported(
+                        "conditional %undefine cannot be staged in rpmmacros faithfully; refusing"
+                            .into(),
+                    ));
+                }
+            }
+            if let MacroEntry::Define(define) = entry
+                && define.value.ends_with('\\')
+            {
+                return Err(BackendError::Unsupported(
+                    "macro value ends in a continuation that would swallow the next definition; refusing"
+                        .into(),
+                ));
+            }
+            let (eager_macro, defined_name) = match entry {
+                MacroEntry::Define(define) => (
+                    define.eager && define.value.contains('%'),
+                    Some(define.name.clone()),
+                ),
+                MacroEntry::Verbatim(line) => {
+                    let continued_line = line_continues(line);
+                    if continued_line {
+                        continuation.advance(line);
+                        // A continued %define/%global/%undefine
+                        // directive staged verbatim is rejected
+                        // by rpm in a macro file and the macro
+                        // silently ends up unset. Refuse; the
+                        // single-line forms normalize or travel
+                        // as argv instead.
+                        let head: String = line
+                            .trim_ascii_start()
+                            .strip_prefix('%')
+                            .unwrap_or_default()
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if matches!(head.as_str(), "define" | "global" | "undefine" | "dnl")
+                            || matches!(classify_verbatim(line), VerbatimKind::Other)
+                        {
+                            return Err(BackendError::Unsupported(
+                                "continued macro directive cannot be staged in rpmmacros faithfully; refusing"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    match classify_verbatim(line) {
+                        VerbatimKind::Define {
+                            name, value, eager, ..
+                        } => (eager && value.contains('%'), Some(name)),
+                        _ => (false, None),
+                    }
+                }
+            };
+            if eager_macro {
+                return Err(BackendError::Unsupported(
+                    "eager macro definition cannot be staged in rpmmacros faithfully; refusing"
+                        .into(),
+                ));
+            }
+            if let MacroEntry::Verbatim(line) = entry
+                && is_dnl_line(line.trim_ascii_start())
+            {
+                return Err(BackendError::Unsupported(
+                    "%dnl is not a macro-file comment and would swallow the next definition; refusing"
+                        .into(),
+                ));
+            }
+            if defined_name
+                .as_deref()
+                .is_some_and(|name| RPM_BUILTINS.contains(&name))
+            {
+                return Err(BackendError::Unsupported(
+                    "rpm built-in macro cannot be defined or undefined; refusing".into(),
+                ));
+            }
+            if let MacroEntry::Verbatim(line) = entry {
+                match classify_verbatim(line) {
+                    VerbatimKind::Undefine(name) if RPM_BUILTINS.contains(&name.as_str()) => {
+                        return Err(BackendError::Unsupported(
+                            "rpm built-in macro cannot be defined or undefined; refusing".into(),
+                        ));
+                    }
+                    VerbatimKind::Other => {
+                        let head: String = line
+                            .trim_ascii_start()
+                            .strip_prefix('%')
+                            .unwrap_or_default()
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        // %else/%endif take no operand: a
+                        // tail comment cannot change whether
+                        // the block is accepted. Every other
+                        // directive needs its operand.
+                        let exact = line
+                            .trim_ascii_start()
+                            .strip_prefix('%')
+                            .is_some_and(|rest| {
+                                rest.strip_prefix(head.as_str()).is_some_and(|tail| {
+                                    if matches!(head.as_str(), "else" | "endif") {
+                                        tail.trim_ascii().is_empty()
+                                    } else {
+                                        tail.starts_with(|c: char| c.is_ascii_whitespace())
+                                            && !tail.trim_ascii().is_empty()
+                                    }
+                                })
+                            });
+                        if !exact
+                            || !matches!(
+                                head.as_str(),
+                                "if" | "else"
+                                    | "endif"
+                                    | "include"
+                                    | "ifarch"
+                                    | "ifnarch"
+                                    | "elif"
+                                    | "elifarch"
+                                    | "elifnarch"
+                                    | "ifos"
+                                    | "ifnos"
+                                    | "elifos"
+                                    | "elifnos"
+                            )
+                        {
+                            return Err(BackendError::Unsupported(
+                                "illegal macro head cannot be staged in rpmmacros faithfully; refusing"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let MacroEntry::Verbatim(line) = entry
+                && !continuation.dangling()
+                && let VerbatimKind::Define { value, .. } = classify_verbatim(line)
+                && value.trim_ascii_end().ends_with('\\')
+            {
+                return Err(BackendError::Unsupported(
+                    "macro value ends in a continuation that would swallow the next definition; refusing"
+                        .into(),
+                ));
+            }
+            if let MacroEntry::Verbatim(line) = entry
+                && let VerbatimKind::Undefine(name) = classify_verbatim(line)
+                && matches!(
+                    name.as_str(),
+                    "optflags" | "_target_cpu" | "_target_os" | "_target"
+                )
+            {
+                return Err(BackendError::Unsupported(format!(
+                    "undefine of platform macro {name} is overwritten by the target reload; refusing"
+                )));
+            }
+            if let Some(name) = defined_name
+                .as_deref()
+                .filter(|n| matches!(*n, "optflags" | "_target_cpu" | "_target_os" | "_target"))
+            {
+                return Err(BackendError::Unsupported(format!(
+                    "macro {name} is reloaded from the platform macros and cannot be staged in rpmmacros; refusing"
+                )));
+            }
+        }
+        if continuation.dangling() {
+            return Err(BackendError::Unsupported(
+                "dangling macro continuation at end of macro set; refusing".into(),
+            ));
+        }
+        if conditional_depth != 0 {
+            return Err(BackendError::Unsupported(
+                "unbalanced macro conditional cannot be staged in rpmmacros faithfully; refusing"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Render `--define`/`--undefine` argument pairs for an argv
@@ -380,7 +928,40 @@ impl MacroSet {
             Some((_, slot)) => *slot = state,
             None => pending.push((name, state)),
         };
+        let mut continuation = Continuation::default();
         for entry in &self.entries {
+            let builtin = match entry {
+                MacroEntry::Define(define) => RPM_BUILTINS.contains(&define.name.as_str()),
+                MacroEntry::Verbatim(line) => match classify_verbatim(line) {
+                    VerbatimKind::Define { name, .. } | VerbatimKind::Undefine(name) => {
+                        RPM_BUILTINS.contains(&name.as_str())
+                    }
+                    _ => false,
+                },
+            };
+            if builtin {
+                return Err(BackendError::Unsupported(
+                    "rpm built-in macro cannot be defined or undefined; refusing".into(),
+                ));
+            }
+            if let MacroEntry::Verbatim(line) = entry
+                && let VerbatimKind::Define { value, .. } = classify_verbatim(line)
+                && value.trim_ascii_end().ends_with('\\')
+            {
+                return Err(BackendError::Unsupported(
+                    "macro value ends in a continuation that argv cannot reproduce; refusing"
+                        .into(),
+                ));
+            }
+            if let MacroEntry::Verbatim(line) = entry {
+                let was_body = continuation.advance(line);
+                if was_body || continuation.dangling() {
+                    return Err(BackendError::Unsupported(
+                        "backslash-continued macro definition cannot be passed to rpmbuild as --define"
+                            .into(),
+                    ));
+                }
+            }
             match entry {
                 MacroEntry::Define(define) => put(
                     define.name.clone(),
@@ -435,19 +1016,19 @@ impl MacroSet {
 
 /// Body of a verbatim definition line, as a slice of the line.
 fn verbatim_value(line: &str) -> &str {
-    let trimmed = line.trim();
+    let trimmed = line.trim_ascii();
     // Only called for a definition line, which starts with `%`;
     // anything else has no definition body.
     let Some(rest) = trimmed.strip_prefix('%') else {
         return "";
     };
-    let (head, tail) = match rest.split_once(|c: char| c.is_whitespace()) {
-        Some((head, tail)) => (head, tail.trim()),
+    let (head, tail) = match rest.split_once(|c: char| c.is_ascii_whitespace()) {
+        Some((head, tail)) => (head, tail.trim_ascii()),
         None => (rest, ""),
     };
     let value = if matches!(head, "define" | "global") {
-        match tail.split_once(|c: char| c.is_whitespace()) {
-            Some((_, value)) => value.trim(),
+        match tail.split_once(|c: char| c.is_ascii_whitespace()) {
+            Some((_, value)) => value.trim_ascii(),
             None => "",
         }
     } else {
@@ -763,16 +1344,46 @@ impl RpmConfig {
         self
     }
 
-    /// Macro environment for argv: caller macros plus the engine
-    /// `_topdir` define, which the caller must not also set.
+    /// Macro set staged for the build: caller macros plus the
+    /// jobs `_smp_mflags` define. Both staged outputs (the
+    /// `.rpmmacros` file and the `--undefine` argv) derive
+    /// from this one final set, so a final `%undefine
+    /// _smp_mflags` beside jobs refuses instead of silently
+    /// losing the jobs setting when rpm applies the argv
+    /// undefine after the macro file. A caller `_smp_mflags`
+    /// definition (continued included) beside jobs refuses
+    /// the same way.
+    pub fn staged_macros(&self) -> Result<MacroSet, BackendError> {
+        let mut macros = self.macros.clone();
+        if let Some(jobs) = self.jobs {
+            if macros.is_defined("_smp_mflags") {
+                return Err(BackendError::Unsupported(
+                    "jobs and a caller _smp_mflags macro are both set; refusing to override either"
+                        .into(),
+                ));
+            }
+            if macros.is_undefined("_smp_mflags") {
+                return Err(BackendError::Unsupported(
+                    "jobs and a final %undefine _smp_mflags are both set; refusing to override either"
+                        .into(),
+                ));
+            }
+            macros.define("_smp_mflags", format!("-j{jobs}"))?;
+        }
+        Ok(macros)
+    }
+
+    /// Macro environment for argv: staged macros plus the
+    /// engine `_topdir` define, which the caller must not
+    /// also define (continued included) or finally undefine.
     pub fn effective_macros(&self) -> Result<MacroSet, BackendError> {
-        if self.macros.get("_topdir").is_some() {
+        if self.macros.is_defined("_topdir") || self.macros.is_undefined("_topdir") {
             return Err(BackendError::Unsupported(
                 "caller _topdir macro conflicts with the engine topdir; refusing to override either"
                     .into(),
             ));
         }
-        let mut macros = self.macros.clone();
+        let mut macros = self.staged_macros()?;
         // `validate_path` already holds the topdir to UTF-8;
         // fail closed rather than lossy-rewriting it here.
         let topdir = self
@@ -810,10 +1421,99 @@ mod tests {
         .unwrap();
         assert_eq!(set.get("dist"), Some(".example"));
         assert_eq!(set.get("flavor"), Some("plain"));
+        // Rendering normalizes spec directives to macro-file
+        // syntax (%global/%undefine are rejected in a macro
+        // file); the normalized form round-trips exactly.
         let rendered = set.render_rpmmacros();
-        assert_eq!(MacroSet::parse_rpmmacros(&rendered).unwrap(), set);
+        assert!(rendered.contains("%flavor plain"), "{rendered}");
+        assert!(!rendered.contains("old"), "{rendered}");
+        assert_eq!(set.undefines(), ["old"]);
+        let reparsed = MacroSet::parse_rpmmacros(&rendered).unwrap();
+        assert_eq!(reparsed.render_rpmmacros(), rendered);
         assert!(MacroSet::parse_rpmmacros("not a macro\n").is_err());
         assert!(MacroSet::parse_rpmmacros("%define good(x v\n").is_err());
+    }
+
+    #[test]
+    fn undefine_transports_as_argv_not_nil() {
+        // A nil definition flips conditional presence; the
+        // undefine must travel as --undefine argv instead.
+        let set = MacroSet::parse_rpmmacros(
+            "%foo bar\n%undefine foo\n%undefine _enable_debug_packages\n",
+        )
+        .unwrap();
+        assert_eq!(set.undefines(), ["foo", "_enable_debug_packages"]);
+        assert!(!set.render_rpmmacros().contains("undefine"));
+        assert!(set.render_macro_lines().contains("%undefine foo"));
+        // Redefined after undefine: no argv undefine.
+        let set = MacroSet::parse_rpmmacros("%undefine foo\n%foo bar\n").unwrap();
+        assert!(set.undefines().is_empty());
+    }
+
+    #[test]
+    fn eager_and_continued_forms_survive_transport_or_refuse() {
+        // Eager body with references: render/reparse must
+        // still refuse, not silently become lazy.
+        let set = MacroSet::parse_rpmmacros("%global foo %{bar}\n").unwrap();
+        assert!(set.validate_rpmmacros().is_err());
+        let reparsed = MacroSet::parse_rpmmacros(&set.render_macro_lines()).unwrap();
+        assert!(reparsed.validate_rpmmacros().is_err());
+        // Continued definition stays continued, byte for byte.
+        let text = "%foo first \\\n%global bar 1 \\\nsecond\n";
+        let set = MacroSet::parse_rpmmacros(text).unwrap();
+        assert_eq!(set.render_rpmmacros(), text);
+        assert!(set.validate_rpmmacros().is_ok());
+        // Dangling continuation refuses at parse, so a merge
+        // boundary cannot swallow the next entry as its body.
+        assert!(MacroSet::parse_rpmmacros("%foo dangling\\\n").is_err());
+        // Platform-reloaded macros refuse.
+        for text in [
+            "%optflags -O1\n",
+            "%_target_cpu custom\n",
+            "%_target_os custom\n",
+            "%_target custom\n",
+        ] {
+            let set = MacroSet::parse_rpmmacros(text).unwrap();
+            assert!(set.validate_rpmmacros().is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn continued_directives_refuse() {
+        // rpm rejects %define/%global/%undefine in a macro
+        // file and the macro silently ends up unset.
+        for text in [
+            "%global foo \\\n%{bar}\n",
+            "%define foo first \\\nsecond\n",
+            "%undefine foo \\\nbar\n",
+        ] {
+            let set = MacroSet::parse_rpmmacros(text).unwrap();
+            assert!(set.validate_rpmmacros().is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn continuation_model_matches_rpm() {
+        // Comment inside a continued body continues
+        // physically; the undefine is body text, not argv.
+        let set = MacroSet::parse_rpmmacros("%foo first \\\n# comment \\\n%undefine foo\n%bar x\n")
+            .unwrap();
+        assert!(set.validate_rpmmacros().is_ok());
+        assert!(set.undefines().is_empty());
+        assert!(set.render_rpmmacros().contains("%undefine foo"));
+        assert_eq!(set.get("bar"), Some("x"));
+        // Standalone %dnl does not continue: platform
+        // undefine after it still refuses.
+        let set = MacroSet::parse_rpmmacros("%dnl c \\\n%undefine optflags\n").unwrap();
+        assert!(set.validate_rpmmacros().is_err());
+        // %dnlfoo is a macro named dnlfoo and continues.
+        let set = MacroSet::parse_rpmmacros("%dnlfoo \\\n%undefine foo\n%bar x\n").unwrap();
+        assert!(set.undefines().is_empty());
+        assert_eq!(set.get("bar"), Some("x"));
+        // Parametric verbatim trailing backslash-space
+        // would swallow the next definition on render.
+        let set = MacroSet::parse_rpmmacros("%foo(x) bar\\ \n%baz x\n").unwrap();
+        assert!(set.validate_rpmmacros().is_err());
     }
 
     #[test]
@@ -843,8 +1543,99 @@ mod tests {
         assert_eq!(set.get("flavor"), Some("plain"));
         assert_eq!(set.get("dnl"), None);
         assert_eq!(set.define_args().unwrap(), ["--define", "flavor plain"]);
-        let rendered = set.render_rpmmacros();
-        assert_eq!(MacroSet::parse_rpmmacros(&rendered).unwrap(), set);
+        assert!(
+            set.render_rpmmacros()
+                .contains("%dnl %define flavor secret")
+        );
+    }
+
+    #[test]
+    fn continued_definition_is_defined_without_a_value() {
+        // Presence checks must not read a continued
+        // definition as absent: get has no single-line
+        // value, is_defined still reports it, and a final
+        // undefine clears both.
+        let set = MacroSet::parse_rpmmacros("%_topdir /first \\\n/second\n").unwrap();
+        assert_eq!(set.get("_topdir"), None);
+        assert!(set.is_defined("_topdir"));
+        assert!(!set.is_undefined("_topdir"));
+        let mut set = set;
+        set.verbatim_line("%undefine _topdir").unwrap();
+        assert!(!set.is_defined("_topdir"));
+        assert!(set.is_undefined("_topdir"));
+    }
+
+    #[test]
+    fn continued_conflicts_and_jobs_undefine_refuse() {
+        use std::num::NonZeroU32;
+        // Continued caller _topdir conflicts with the engine
+        // topdir exactly like a single-line one; a final
+        // caller undefine of it refuses too.
+        for text in ["%_topdir /first \\\n/second\n", "%undefine _topdir\n"] {
+            let mut config = RpmConfig::default();
+            *config.macros_mut() = MacroSet::parse_rpmmacros(text).unwrap();
+            assert!(config.effective_macros().is_err(), "{text}");
+        }
+        // Jobs beside a continued _smp_mflags definition, or
+        // beside a final %undefine _smp_mflags, refuses:
+        // neither output may silently lose the other.
+        for text in [
+            "%_smp_mflags -j2 \\\n-j3\n",
+            "%_smp_mflags -j2\n%undefine _smp_mflags\n",
+            "%undefine _smp_mflags\n",
+        ] {
+            let mut config = RpmConfig::default();
+            *config.macros_mut() = MacroSet::parse_rpmmacros(text).unwrap();
+            config.set_jobs(NonZeroU32::new(4));
+            assert!(config.staged_macros().is_err(), "{text}");
+            assert!(config.effective_macros().is_err(), "{text}");
+        }
+        // Jobs alone stages -jN in the one final set, with
+        // no _smp_mflags undefine left for argv.
+        let mut config = RpmConfig::default();
+        config.set_jobs(NonZeroU32::new(4));
+        let staged = config.staged_macros().unwrap();
+        assert_eq!(staged.get("_smp_mflags"), Some("-j4"));
+        assert!(staged.undefines().is_empty());
+        assert!(staged.render_rpmmacros().contains("%_smp_mflags -j4"));
+    }
+
+    #[test]
+    fn conditional_undefine_and_directive_tails_refuse() {
+        // Conditional lines enter verbatim (buildconfig
+        // Macros: content), not through parse_rpmmacros.
+        let verbatim = |text: &str| {
+            let mut set = MacroSet::new();
+            set.verbatim_lines(text.lines()).unwrap();
+            set
+        };
+        // Bare %else/%endif are the modelled conditional
+        // shape; a tail comment cannot change acceptance,
+        // and operand directives still need their operand.
+        let set = verbatim("%if 1\n%foo bar\n%else\n%foo baz\n%endif\n");
+        assert!(set.validate_rpmmacros().is_ok());
+        for text in [
+            "%if 1\n%foo bar\n%endif # done\n",
+            "%if 1\n%foo bar\n%else # done\n%foo baz\n%endif\n",
+            "%if\n%foo bar\n%endif\n",
+            "%include\n",
+            // Unbalanced conditionals refuse: a lone %endif
+            // and an unclosed %if are not staged verbatim.
+            "%endif\n",
+            "%if 1\n%foo bar\n",
+            // A conditional %undefine disappears from the
+            // rendered file and would become unconditional
+            // argv; its scope cannot be preserved, so it
+            // refuses instead.
+            "%if 0\n%undefine foo\n%endif\n",
+            "%if 1\n%else\n%undefine foo\n%endif\n",
+        ] {
+            let set = verbatim(text);
+            assert!(set.validate_rpmmacros().is_err(), "{text}");
+        }
+        // An unconditional undefine still transports.
+        let set = verbatim("%if 1\n%foo bar\n%endif\n%undefine foo\n");
+        assert!(set.validate_rpmmacros().is_ok());
     }
 
     #[test]

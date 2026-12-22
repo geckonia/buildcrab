@@ -23,6 +23,7 @@ pub struct TopdirLayout {
     pub buildroot: PathBuf,
     pub rpms: PathBuf,
     pub srpms: PathBuf,
+    pub other: PathBuf,
 }
 
 impl TopdirLayout {
@@ -44,6 +45,7 @@ impl TopdirLayout {
             buildroot: join("BUILDROOT"),
             rpms: join("RPMS"),
             srpms: join("SRPMS"),
+            other: join("OTHER"),
             topdir,
         }
     }
@@ -60,6 +62,7 @@ impl TopdirLayout {
             self.buildroot.clone(),
             self.rpms.clone(),
             self.srpms.clone(),
+            self.other.clone(),
         ]
     }
 
@@ -397,6 +400,7 @@ mod tests {
                 PathBuf::from("topdir/BUILDROOT"),
                 PathBuf::from("topdir/RPMS"),
                 PathBuf::from("topdir/SRPMS"),
+                PathBuf::from("topdir/OTHER"),
             ]
         );
         // A `.` topdir is the root itself: bare directory names.

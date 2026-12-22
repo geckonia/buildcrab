@@ -144,7 +144,7 @@ Smallest first, same instance and project config, sequential
 arms (stock, then capture/engine) at the same srcmd5:
 
 1. `buildcrab-hello` — smoke tier, both arms.
-2. `buildcrab-c` — C compile with subpackage and debuginfo.
+2. `buildcrab-c` — C compile with subpackage, debuginfo, and debugsource (fixture project enables debuginfo).
 3. `buildcrab-python` — noarch Python with scriptlets.
 4. `buildcrab-failing` — `%build` exits 1; failure shape.
 5. `buildcrab-unresolvable` — scheduler-side control, no

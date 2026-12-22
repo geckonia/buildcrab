@@ -25,14 +25,15 @@ use std::sync::Arc;
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, ConfigFile, Declaration, Dependency,
-    FailureClassification, Input, InputSource, Output, PlanContext, RecipeBackend, StagingEntry,
-    StagingSource, recipe_inside_sources, staged_dependencies, validate_dependency_flags,
-    validate_request_fields,
+    BackendError, BuildCommand, BuildPlan, ClaimEvidence, ClaimVerdict, Claimed, ConfigFile,
+    Declaration, Dependency, FailureClassification, Input, InputSource, Output, PlanContext,
+    RecipeBackend, StagingEntry, StagingSource, recipe_inside_sources, staged_dependencies,
+    validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ErrorKind, ExecutionMode, Stage as ContractStage};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::metrics::Metrics;
+use buildcrab_core::runner::{PosixPath, StepText};
 
 use super::validate_declared_source_url;
 
@@ -41,8 +42,11 @@ pub use artifacts::{
     expected_artifacts, parse_rpm_file_name, scan_artifacts,
 };
 pub use baselibs::{validate_baselibs_internal, validate_baselibs_internal_recipe};
-pub use build::{is_spec_recipe, rpmbuild_command, rpmbuild_command_for_stage};
-pub use buildconfig::{BuildConfig, SolverHints, Substitute, apply_buildconfig, parse_buildconfig};
+pub use build::{RpmbuildInvocation, is_spec_recipe, rpmbuild_command, rpmbuild_command_for_stage};
+pub use buildconfig::{
+    BuildConfig, SolverHints, Substitute, apply_buildconfig, parse_buildconfig,
+    parse_buildconfig_for_arch,
+};
 pub use changelog::{escape_changelog_percent, stamp_changelog};
 pub use config::{BuildMode, MacroDefine, MacroSet, RpmConfig, Stage, Verbosity};
 pub use failure::{FailureKind, RpmbuildFailure, RpmbuildOutcome, classify_rpmbuild};
@@ -86,14 +90,17 @@ impl RpmBackend {
         &self.metrics
     }
 
-    /// `rpmbuild` command for one explicit stage (for example
-    /// [`Stage::BuildRequires`] when the spec declares dynamic
-    /// build-requires).
+    /// `rpmbuild` invocation for one explicit stage (for
+    /// example [`Stage::BuildRequires`] when the spec
+    /// declares dynamic build-requires): the command plus
+    /// the config files to stage into the root before it
+    /// runs. Running the command without staging them
+    /// loses the configured macro definitions.
     pub fn stage_command(
         &self,
         request: &BuildRequest,
         stage: Stage,
-    ) -> Result<BuildCommand, BackendError> {
+    ) -> Result<RpmbuildInvocation, BackendError> {
         let _timer = self.metrics.timer("backend.rpm.stage_command");
         let result = rpmbuild_command_for_stage(&self.config, request, stage);
         self.metrics.increment(&format!(
@@ -252,11 +259,24 @@ impl RpmBackend {
                 kind: "rpm".into(),
                 name_is_placeholder: false,
             }));
+            // Debug packages are not declared outputs: they
+            // exist only for packages carrying debuginfo, so a
+            // data/noarch subpackage produces none and a
+            // declared output would fail a successful build.
+            // The plan's exact optional specs collect the debug
+            // packages rpmbuild writes.
         }
         if self.config.effective_stage().produces_source() {
             outputs.push(Output {
                 name: summary.name.clone(),
                 kind: "srpm".into(),
+                name_is_placeholder: false,
+            });
+        }
+        if self.config.effective_stage().produces_binary() {
+            outputs.push(Output {
+                name: "rpmlint.log".into(),
+                kind: "rpmlint".into(),
                 name_is_placeholder: false,
             });
         }
@@ -278,31 +298,45 @@ impl RpmBackend {
             )));
         }
         validate_request_fields(request, self.supported_request_fields())?;
-        // `installonly` has no differentiated install step;
-        // it is refused rather than claimed.
-        validate_dependency_flags(request, &["preinstall", "runscripts", "noinstall"])?;
+        // vminstall/installonly install into the engine root:
+        // the container root is the VM image equivalent, and
+        // the scheduler lists base-system packages (grep,
+        // util-linux) as vminstall only.
+        validate_dependency_flags(
+            request,
+            &[
+                "preinstall",
+                "runscripts",
+                "noinstall",
+                "vminstall",
+                "installonly",
+            ],
+        )?;
 
         // Effective config: backend config, topdir from the
         // request layout, distro macros, caller defines/features.
         let mut config = self.config.clone();
         config.set_topdir(topdir_from_layout(request)?)?;
-        // Only `macros` and `release` are applied; every other
+        // Only `macros`, `optflags`, `release`, and
+        // `buildflags` are applied; every other
         // setting is refused naming the key, never dropped
         // unverified. Solver-side buildconfig directives belong
         // in the resolved dependency set the caller sends.
         let mut distro_release: Option<&str> = None;
+        let mut distro_optflags: Option<String> = None;
         for (key, values) in request.distro().settings() {
             match key.as_str() {
                 "macros" => {
-                    if values.is_empty() || values.iter().any(|value| value.trim().is_empty()) {
+                    if values.iter().all(|value| value.trim_ascii().is_empty()) {
                         return Err(BackendError::Unsupported(
                             "distro setting \"macros\" carries no macro definitions".into(),
                         ));
                     }
-                    for value in values {
-                        let macros = MacroSet::parse_rpmmacros(value)?;
-                        config.macros_mut().merge(&macros);
-                    }
+                    // Values are physical macro lines; parse
+                    // them joined so backslash continuations
+                    // stay one definition.
+                    let macros = MacroSet::parse_rpmmacros(&format!("{}\n", values.join("\n")))?;
+                    config.macros_mut().merge(&macros);
                 }
                 "release" => {
                     let [setting] = values.as_slice() else {
@@ -310,15 +344,63 @@ impl RpmBackend {
                             "distro setting \"release\" must carry exactly one value".into(),
                         ));
                     };
-                    if let Some(release) = request.release()
-                        && setting != release
-                    {
+                    if setting.contains('<') {
+                        // A buildconfig Release template
+                        // (`<CI_CNT>.<B_CNT>`): honoured against
+                        // the scheduler-substituted concrete
+                        // request release it must match, never
+                        // stamped or defined as-is.
+                        match request.release() {
+                            Some(release) if release_template_matches(setting, release) => {}
+                            Some(_) => {
+                                return Err(BackendError::Unsupported(
+                                    "request release does not match the distro release \
+                                     template; refusing"
+                                        .into(),
+                                ));
+                            }
+                            None => {
+                                return Err(BackendError::Unsupported(
+                                    "distro release is a template needing the \
+                                     scheduler-substituted concrete release; refusing"
+                                        .into(),
+                                ));
+                            }
+                        }
+                    } else {
+                        if let Some(release) = request.release()
+                            && setting != release
+                        {
+                            return Err(BackendError::Unsupported(
+                                "distro release setting conflicts with the request release".into(),
+                            ));
+                        }
+                        distro_release = Some(setting);
+                    }
+                }
+                "optflags" => {
+                    let [setting] = values.as_slice() else {
                         return Err(BackendError::Unsupported(
-                            "distro release setting conflicts with the request release".into(),
+                            "distro setting \"optflags\" must carry exactly one value".into(),
+                        ));
+                    };
+                    // rpmrc form: `<arch> <flags>`. The arch
+                    // must be the request arch; flags are
+                    // rpmrc text carried verbatim into
+                    // ~/.rpmrc, never echoed on refusal.
+                    let (arch, flags) = setting
+                        .split_once(|c: char| c.is_ascii_whitespace())
+                        .map(|(arch, flags)| (arch, flags.trim_ascii()))
+                        .unwrap_or((setting.as_str(), ""));
+                    if arch != request.arch() || flags.is_empty() || flags.contains('\n') {
+                        return Err(BackendError::Unsupported(
+                            "distro optflags do not name the request arch with flags; refusing"
+                                .into(),
                         ));
                     }
-                    distro_release = Some(setting);
+                    distro_optflags = Some(setting.clone());
                 }
+                "buildflags" => validate_buildflags(request, values)?,
                 _ => {
                     return Err(BackendError::Unsupported(format!(
                         "distro setting {key:?} is not supported by this backend"
@@ -328,12 +410,15 @@ impl RpmBackend {
         }
         for define in request.defines() {
             let (name, value) = match define.split_once([' ', '\t']) {
-                Some((name, value)) => (name, value.trim()),
+                Some((name, value)) => (name, value.trim_ascii()),
                 None => (define.as_str(), ""),
             };
             config.macros_mut().define(name, value)?;
         }
-        if let Some(release) = request.release().or(distro_release) {
+        let effective_release = request.release().or(distro_release);
+        if let Some(release) = effective_release {
+            buildcrab_core::contract::validate_canonical_release(release)
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?;
             config.macros_mut().define("release", release)?;
         }
         for feature in request.with_features() {
@@ -348,12 +433,84 @@ impl RpmBackend {
         if let Some(jobs) = request.jobs() {
             config.set_jobs(Some(jobs));
         }
+        // Metadata stamps, each consumed: disturl/vcs are rpm
+        // macros, incarnation/buildtime/disturl/release render
+        // into the stock `.buildenv` config file below, the
+        // package stamp substitutes `@OBS_PACKAGE@` in the
+        // recipe, and a host arch differing from the target is
+        // a cross build and refuses.
+        validate_metadata(request)?;
+        if let Some(disturl) = request.metadata().disturl() {
+            config.macros_mut().define("disturl", disturl)?;
+        }
+        if let Some(vcs) = request.metadata().vcs() {
+            config.macros_mut().define("vcs", vcs)?;
+        }
+        // A dangling distro continuation would swallow the
+        // plan's own appended macro lines into its body;
+        // refuse it before appending anything.
+        config.macros().validate_rpmmacros()?;
+        if request
+            .required_capabilities()
+            .iter()
+            .any(|capability| capability == "debuginfo")
+        {
+            // The stock debuginfo insertion macros, as the
+            // stock rpmmacros carries them: %prep/%package
+            // expand the debug-package insertion once, and
+            // _build_create_debug arms it. The staged spec
+            // stays byte-identical to stock staging; no
+            // %debug_package line is inserted into it.
+            // Without the capability the caller undefines
+            // _enable_debug_packages instead (OBS adapter).
+            config.macros_mut().define("_build_create_debug", "1")?;
+            config.macros_mut().verbatim_lines([
+                "%prep %{?!__debug_package:%{?_build_create_debug:%?_build_insert_debug_package}}%%prep",
+                "%package %{?!__debug_package:%{?_build_create_debug:%?_build_insert_debug_package}}%%package",
+                // Backslash-continued, as stock writes it:
+                // the single-line form does not declare the
+                // debuginfo subpackages (proven in the corpus:
+                // debug files generated, then unpackaged).
+                "%_build_insert_debug_package \\",
+                "%global __debug_package 1 \\",
+                "%undefine _enable_debug_packages \\",
+                "%debug_package",
+            ])?;
+        } else {
+            config
+                .macros_mut()
+                .verbatim_line("%undefine _enable_debug_packages")?;
+        }
 
         build::validate_recipe_path(request.recipe())?;
         let path = recipe_inside_sources(request)?;
-        let source = std::fs::read_to_string(&path)
+        let raw_source = std::fs::read_to_string(&path)
             .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
+        let source = substitute_obs_package(&raw_source, request)?;
         let summary = parse_spec(&source)?;
+        // The scheduler release stamps the build, as stock
+        // obs-build stamps it: defining the %release macro
+        // alone does not move the spec Release tag, so a
+        // differing effective release rewrites the staged
+        // spec's main Release line and the summary (hence
+        // the expected artifact names) is re-derived from
+        // the stamped spec.
+        let (source, summary) = match effective_release {
+            Some(release) if release != summary.release => {
+                let stamped = stamp_release(&source, release)?;
+                let stamped_summary = parse_spec(&stamped)?;
+                if stamped_summary.release != release
+                    || stamped_summary.name != summary.name
+                    || stamped_summary.version != summary.version
+                {
+                    return Err(BackendError::Unsupported(
+                        "stamping the release changed the spec identity; refusing".into(),
+                    ));
+                }
+                (stamped, stamped_summary)
+            }
+            _ => (source, summary),
+        };
         // Internal baselibs generation is honoured only as the
         // stock no-op: a baselibs.conf naming a built package
         // for an architecture with a baselibs target refuses
@@ -416,45 +573,70 @@ impl RpmBackend {
         let recipe_destination = recipe_destination
             .ok_or_else(|| BackendError::Unsupported("staging plan carries no recipe".into()))?;
 
-        // Install: rpm into the root, scripts deferred to the
-        // scriptlet pass for runscripts dependencies.
+        // Install: rpm into the root. Stock obs-build unpacks
+        // the preinstall set, then installs every cumulated
+        // package in one dependency-ordered transaction with
+        // scriptlets running; scriptlet-created state (alts
+        // configs, ldconfig cache, user/group entries, gcc
+        // defaults) is part of the root the build sees. The
+        // preinstall bootstrap therefore installs without
+        // scriptlets (no shell exists in the empty root yet),
+        // then one transaction installs every dependency
+        // with scriptlets running, preinstall packages
+        // included via --replacepkgs, so scriptlets and
+        // triggers fire once, in rpm dependency order, as in
+        // the stock cumulated transaction. The runscripts
+        // flag selects nothing in this mode: stock runs
+        // every cumulated package's scriptlets in the chroot
+        // transaction, so the flag is redundant here.
         let staged = staged_dependencies(request)?;
         let mut install_steps = Vec::new();
         for (id, phase, select) in [
             ("preinstall", InstallPhase::Bulk, 0),
             ("install", InstallPhase::Bulk, 1),
-            ("scriptlets", InstallPhase::Scriptlet, 2),
         ] {
-            let files: Vec<String> = staged
+            let files: Vec<StepText> = staged
                 .iter()
                 .filter(|(_, dependency, _)| {
                     if dependency.is_noinstall() {
                         return false;
                     }
                     match select {
-                        0 => dependency.is_preinstall(),
-                        1 => !dependency.is_preinstall(),
-                        _ => dependency.is_runscripts(),
+                        0 => dependency.is_preinstall() || dependency.is_vminstall(),
+                        _ => true,
                     }
                 })
-                .map(|(_, _, path)| buildcrab_core::backend::posix_path(path))
+                .map(|(_, _, path)| {
+                    buildcrab_core::backend::posix_path(path).and_then(|path| {
+                        PosixPath::new(format!("/{path}"))
+                            .map(StepText::root_path)
+                            .map_err(|error| BackendError::Unsupported(error.to_string()))
+                    })
+                })
                 .collect::<Result<_, _>>()?;
             if files.is_empty() {
                 continue;
             }
+            // rpm requires an absolute --root; the root path
+            // segment resolves to the prepared root as the
+            // executor sees it.
             let mut args = vec![
-                "--root".into(),
-                ".".into(),
-                "--install".into(),
-                "--nodeps".into(),
+                StepText::literal("--root"),
+                StepText::root_path(PosixPath::new("/").unwrap()),
+                StepText::literal("--install"),
+                StepText::literal("--nodeps"),
             ];
-            if phase == InstallPhase::Scriptlet {
-                args.push("--replacepkgs".into());
+            if id == "preinstall" {
+                args.push(StepText::literal("--noscripts"));
             } else {
-                args.push("--noscripts".into());
+                args.push(StepText::literal("--replacepkgs"));
             }
             args.extend(files);
-            install_steps.push(Step::install(id, phase, BuildCommand::new("rpm", args)?));
+            install_steps.push(Step::install(
+                id,
+                phase,
+                BuildCommand::new_typed("rpm", args)?,
+            ));
         }
         let install = InstallPlan::new(install_steps)
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
@@ -472,7 +654,13 @@ impl RpmBackend {
         // layout root. The config topdir stays root-relative
         // here; the command carries it as a root-relative path
         // for the executor to resolve.
-        let build_step = Step::build("rpmbuild", rpmbuild_command(&config, &staged_request)?);
+        // Stock obs-build runs rpmbuild through
+        // `su - <build user>`: the root profile is sourced
+        // first and distro build policy travels in it
+        // (SUSE_ZNOW/SUSE_ASNEEDED). Declare the login shell
+        // so the executor reproduces that environment.
+        let invocation = rpmbuild_command(&config, &staged_request)?;
+        let build_step = Step::build("rpmbuild", invocation.command.clone()).with_login_shell(true);
 
         // Artifacts: exact expected paths only. A summary whose
         // expected names cannot be derived fails closed; no
@@ -496,6 +684,36 @@ impl RpmBackend {
                 )
                 .map_err(|error| BackendError::Unsupported(error.to_string()))?,
             );
+            // Debug packages are produced only for packages
+            // carrying debuginfo; exact optional specs collect
+            // them when rpmbuild writes them and never glob.
+            if artifact.kind == ArtifactKind::Binary
+                && artifact.arch != "noarch"
+                && request
+                    .required_capabilities()
+                    .iter()
+                    .any(|capability| capability == "debuginfo")
+            {
+                for kind in ["debuginfo", "debugsource"] {
+                    let file_name = artifact.file_name.replacen(
+                        &format!("{}-", artifact.package),
+                        &format!("{}-{kind}-", artifact.package),
+                        1,
+                    );
+                    specs.push(
+                        ArtifactSpec::new(
+                            kind,
+                            format!(
+                                "{}/{}",
+                                buildcrab_core::backend::posix_path(&artifact.directory)?,
+                                file_name
+                            ),
+                        )
+                        .map_err(|error| BackendError::Unsupported(error.to_string()))?
+                        .optional(),
+                    );
+                }
+            }
         }
 
         // A stamped changelog replaces the staged recipe with
@@ -504,7 +722,11 @@ impl RpmBackend {
         // so stamping can never change what is built beyond the
         // changelog itself.
         let mut config_files = Vec::new();
-        if let Some(changelog) = request.changelog() {
+        // A recipe the plan rewrote (changelog stamped, or
+        // `@OBS_PACKAGE@` substituted) travels as a config file
+        // at the recipe destination, never as the staged
+        // original beside it.
+        let recipe_contents = if let Some(changelog) = request.changelog() {
             let stamped = changelog::stamp_changelog(&source, changelog)?;
             let stamped_summary = parse_spec(&stamped)?;
             let stamped_declaration = self.declaration(request, &stamped_summary)?;
@@ -513,13 +735,147 @@ impl RpmBackend {
                     "stamping the changelog changed the spec declaration; refusing".into(),
                 ));
             }
+            Some(stamped)
+        } else if source != raw_source {
+            Some(source.clone())
+        } else {
+            None
+        };
+        if let Some(contents) = recipe_contents {
             staging.retain(|entry| entry.destination != recipe_destination);
             config_files.push(ConfigFile {
                 path: recipe_destination.clone(),
-                contents: stamped,
+                contents,
                 mode: 0o644,
             });
         }
+        // Macro transport rides the invocation's staged
+        // config files (the stock rpmmacros file in the
+        // build user's home; see `rpmbuild_command`).
+        // Optflags ride ~/.rpmrc in stock queryconfig form
+        // for the same platform-reload reason.
+        config_files.extend(invocation.config_files.iter().cloned());
+        if let Some(optflags) = &distro_optflags {
+            // Stock queryconfig appends ` -g` to the
+            // optflags line under BUILD_DEBUG; without
+            // it the compiler line differs from stock
+            // by one -g and the binary payload with it.
+            let debug = if request
+                .required_capabilities()
+                .iter()
+                .any(|capability| capability == "debuginfo")
+            {
+                " -g"
+            } else {
+                ""
+            };
+            config_files.push(ConfigFile {
+                path: request.root_layout().home().join(".rpmrc"),
+                contents: format!("optflags: {optflags}{debug}\n"),
+                mode: 0o644,
+            });
+        }
+        if request.metadata().has_buildenv_stamps() || effective_release.is_some() {
+            config_files.push(ConfigFile {
+                path: PathBuf::from(".buildenv"),
+                contents: buildcrab_core::contract::render_buildenv(
+                    request.metadata(),
+                    effective_release,
+                ),
+                mode: 0o644,
+            });
+        }
+
+        // rpmlint over the produced packages (debuginfo and
+        // debugsource excluded, as stock), log in OTHER.
+        let layout = TopdirLayout::from_config(&config);
+        // (path, already executor-absolute): a relative layout
+        // path travels root-relative for the executor to
+        // resolve against the prepared root or mount point.
+        let mut lint_files: Vec<(String, bool)> = Vec::new();
+        for artifact in expected_artifacts(&config, request, &summary)? {
+            if artifact.kind == ArtifactKind::Binary
+                && (artifact.package.ends_with("-debuginfo")
+                    || artifact.package.ends_with("-debugsource"))
+            {
+                continue;
+            }
+            let directory = artifact.directory.to_string_lossy();
+            lint_files.push(if directory.starts_with('/') {
+                (format!("{directory}/{}", artifact.file_name), true)
+            } else {
+                (
+                    format!(
+                        "/{}/{}",
+                        buildcrab_core::backend::posix_path(&artifact.directory)?,
+                        artifact.file_name
+                    ),
+                    false,
+                )
+            });
+        }
+        let other = layout.other.clone();
+        let rpmlint_log = if other.is_absolute() {
+            format!("{}/rpmlint.log", other.to_string_lossy())
+        } else {
+            format!(
+                "/{}/rpmlint.log",
+                buildcrab_core::backend::posix_path(&other)?
+            )
+        };
+        // rpmlint.log is a declared output, so the spec is
+        // required and the step always writes the log. No
+        // binary packages is noted in the log; absent rpmlint
+        // fails the step, since the claimed distro installs
+        // rpmlint-mini as a support package and its absence
+        // means the root is not the claimed one.
+        specs.push(
+            ArtifactSpec::new("rpmlint", rpmlint_log.trim_start_matches('/').to_owned())
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+        );
+        let log_dir = rpmlint_log
+            .rsplit_once('/')
+            .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
+            .unwrap_or(".");
+        // Paths travel as argv values the executor resolves
+        // (root-relative, or already executor-absolute for an
+        // absolute layout); the script text itself is literal
+        // and reads them from its positional parameters, so
+        // no literal /OTHER path is baked in for a container
+        // executor whose root is a mount point.
+        let step_path = |path: &str, absolute: bool| -> Result<StepText, BackendError> {
+            if absolute {
+                Ok(StepText::literal(path.to_owned()))
+            } else {
+                PosixPath::new(path.to_owned())
+                    .map(StepText::root_path)
+                    .map_err(|error| BackendError::Unsupported(error.to_string()))
+            }
+        };
+        let script = "log=$1; dir=$2; shift 2; \
+            rpmlint=/opt/testing/bin/rpmlint; \
+            [ -x \"$rpmlint\" ] || rpmlint=/usr/bin/rpmlint; \
+            mkdir -p \"$dir\" || exit 1; \
+            if [ $# -eq 0 ]; then \
+            echo 'no binary packages to lint' > \"$log\"; cat \"$log\"; exit 0; fi; \
+            if [ ! -x \"$rpmlint\" ]; then \
+            echo 'rpmlint not installed in build root' > \"$log\"; \
+            cat \"$log\"; exit 1; fi; \
+            echo; echo \"RPMLINT report:\"; echo \"===============\"; \
+            \"$rpmlint\" --info \"$@\" > \"$log\" 2>&1; ret=$?; \
+            cat \"$log\"; echo; exit $ret";
+        let mut rpmlint_args = vec![
+            StepText::literal("-c"),
+            StepText::literal(script),
+            StepText::literal("buildcrab-rpmlint"),
+            step_path(&rpmlint_log, other.is_absolute())?,
+            step_path(log_dir, other.is_absolute())?,
+        ];
+        for (file, absolute) in &lint_files {
+            rpmlint_args.push(step_path(file, *absolute)?);
+        }
+        let rpmlint_step =
+            Step::build("rpmlint", BuildCommand::new_typed("/bin/sh", rpmlint_args)?);
 
         let directories = TopdirLayout::from_config(&config).directories();
         let plan = BuildPlan::new(declaration, context.mode())
@@ -527,7 +883,7 @@ impl RpmBackend {
             .with_config_files(config_files)
             .with_staging(staging)
             .with_directories(directories)
-            .with_build_steps(vec![build_step])
+            .with_build_steps(vec![build_step, rpmlint_step])
             .with_artifact_specs(specs);
         let plan = buildcrab_core::sccache::apply(plan, request)?;
         plan.validate()?;
@@ -537,11 +893,370 @@ impl RpmBackend {
     fn declare_inner(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         build::validate_recipe_path(request.recipe())?;
         let path = recipe_inside_sources(request)?;
-        let source = std::fs::read_to_string(&path)
+        let raw_source = std::fs::read_to_string(&path)
             .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
+        let source = substitute_obs_package(&raw_source, request)?;
         let summary = parse_spec(&source)?;
         self.declaration(request, &summary)
     }
+}
+
+/// Metadata subfields this backend cannot honour refuse
+/// naming the field: a host arch differing from the target
+/// arch is a cross build, which no claimed entry covers.
+/// Every other stamp is consumed by the plan (macros,
+/// `.buildenv`, `@OBS_PACKAGE@` substitution).
+fn validate_metadata(request: &BuildRequest) -> Result<(), BackendError> {
+    if let Some(host_arch) = request.metadata().host_arch()
+        && host_arch != request.arch()
+    {
+        return Err(BackendError::Unsupported(
+            "metadata host_arch differs from the target architecture; \
+             cross builds are not supported"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Stock `substitutedeps` replaces `@OBS_PACKAGE@` in the
+/// recipe with the OBS package name and dies when the token
+/// is present with no package set. The same substitution
+/// runs before declaration and planning, so both see the
+/// recipe rpmbuild builds.
+fn substitute_obs_package(source: &str, request: &BuildRequest) -> Result<String, BackendError> {
+    if !source.contains("@OBS_PACKAGE@") {
+        return Ok(source.to_owned());
+    }
+    let Some(package) = request.metadata().package() else {
+        return Err(BackendError::Unsupported(
+            "recipe contains @OBS_PACKAGE@ but no metadata package is set; refusing".into(),
+        ));
+    };
+    Ok(source.replace("@OBS_PACKAGE@", package))
+}
+
+/// The `%directive` name a trimmed spec line carries, if any.
+fn spec_directive(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix('%')?;
+    let name_len = rest
+        .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+        .unwrap_or(rest.len());
+    if name_len == 0 {
+        return None;
+    }
+    Some(&rest[..name_len])
+}
+
+/// Spec section directives: the preamble ends at the first
+/// one. Scriptlet/trigger families match by prefix.
+fn is_spec_section(name: &str) -> bool {
+    matches!(
+        name,
+        "description"
+            | "package"
+            | "prep"
+            | "build"
+            | "install"
+            | "check"
+            | "clean"
+            | "files"
+            | "changelog"
+            | "generate_buildrequires"
+            | "patchlist"
+            | "sourcelist"
+            | "conf"
+            | "verifyscript"
+            | "pre"
+            | "post"
+            | "preun"
+            | "postun"
+            | "pretrans"
+            | "posttrans"
+    ) || name.starts_with("trigger")
+        || name.starts_with("filetrigger")
+        || name.starts_with("transfiletrigger")
+}
+
+/// Whether a concrete release matches a buildconfig Release
+/// template: `<CI_CNT>`/`<B_CNT>` placeholders consume digit
+/// runs, every other character is literal. Any other
+/// placeholder form does not match.
+fn release_template_matches(template: &str, release: &str) -> bool {
+    let mut rest = release;
+    let mut template = template;
+    loop {
+        match template.find('<') {
+            None => return template == rest,
+            Some(index) => {
+                let (literal, placeholder) = template.split_at(index);
+                let Some(stripped) = rest.strip_prefix(literal) else {
+                    return false;
+                };
+                rest = stripped;
+                let Some(end) = placeholder.find('>') else {
+                    return false;
+                };
+                if !matches!(&placeholder[..=end], "<CI_CNT>" | "<B_CNT>") {
+                    return false;
+                }
+                let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+                if digits == 0 {
+                    return false;
+                }
+                rest = &rest[digits..];
+                template = &placeholder[end + 1..];
+            }
+        }
+    }
+}
+
+/// Rewrite the main `Release:` line in the spec preamble to
+/// the stamped release. Macro directives (`%define`,
+/// `%global`, `%bcond`/`%bcond_with`, conditional macro blocks) are
+/// preamble and do not end it; the first section directive
+/// does. Exactly one literal main Release line at
+/// conditional depth zero is the modelled shape; a missing,
+/// repeated, conditional, or macro-bearing Release refuses
+/// instead of guessing which line stock would stamp.
+fn stamp_release(source: &str, release: &str) -> Result<String, BackendError> {
+    let mut stamped = String::with_capacity(source.len());
+    let mut found = 0usize;
+    let mut in_preamble = true;
+    let mut depth = 0usize;
+    for line in source.split_inclusive('\n') {
+        let (body, ending) = match line.strip_suffix("\r\n") {
+            Some(body) => (body, "\r\n"),
+            None => match line.strip_suffix('\n') {
+                Some(body) => (body, "\n"),
+                None => (line, ""),
+            },
+        };
+        let trimmed = body.trim_start_matches([' ', '\t']);
+        if in_preamble && let Some(name) = spec_directive(trimmed) {
+            match name {
+                "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" => depth += 1,
+                "elif" | "elifarch" | "elifnarch" | "elifos" | "elifnos" | "else" => {
+                    if depth == 0 {
+                        return Err(BackendError::Unsupported(
+                            "spec preamble conditional is malformed; refusing to stamp it".into(),
+                        ));
+                    }
+                }
+                "endif" => {
+                    if depth == 0 {
+                        return Err(BackendError::Unsupported(
+                            "spec preamble conditional is malformed; refusing to stamp it".into(),
+                        ));
+                    }
+                    depth -= 1;
+                }
+                _ if is_spec_section(name) => in_preamble = false,
+                "define" | "global" | "undefine" | "bcond" | "bcond_with" | "bcond_without"
+                | "debug_package" => {}
+                _ if depth > 0 => {}
+                _ => {
+                    return Err(BackendError::Unsupported(
+                        "spec preamble carries an unmodelled directive; refusing to stamp it"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        let is_release = in_preamble
+            && trimmed.split_once(':').is_some_and(|(tag, _)| {
+                tag.trim_end_matches([' ', '\t'])
+                    .eq_ignore_ascii_case("release")
+            });
+        if is_release && depth > 0 {
+            return Err(BackendError::Unsupported(
+                "spec Release is inside a conditional; refusing to stamp it".into(),
+            ));
+        }
+        if is_release {
+            found += 1;
+            let value = trimmed
+                .split_once(':')
+                .map(|(_, value)| value.trim_ascii())
+                .unwrap_or("");
+            if value.is_empty()
+                || value.contains('%')
+                || value.split_ascii_whitespace().count() != 1
+            {
+                return Err(BackendError::Unsupported(
+                    "spec Release is not a single literal token; refusing to stamp it".into(),
+                ));
+            }
+            // Byte parity with stock staging: only the value
+            // token changes; tag spelling, alignment spacing,
+            // and trailing whitespace stay as written.
+            let colon = body.find(':').unwrap_or(0);
+            let after = &body[colon + 1..];
+            // Unicode whitespace counts in bytes: trim() above
+            // is Unicode-aware, so the lead must be too, or a
+            // non-breaking space before the value slices
+            // mid-character.
+            let lead = after.len() - after.trim_ascii_start().len();
+            let value_start = colon + 1 + lead;
+            stamped.push_str(&body[..value_start]);
+            stamped.push_str(release);
+            stamped.push_str(&body[value_start + value.len()..]);
+            stamped.push_str(ending);
+        } else {
+            stamped.push_str(line);
+        }
+    }
+    if depth != 0 {
+        return Err(BackendError::Unsupported(
+            "spec preamble conditional is not closed; refusing to stamp it".into(),
+        ));
+    }
+    if found != 1 {
+        return Err(BackendError::Unsupported(format!(
+            "spec carries {found} main Release lines in the preamble; refusing to stamp it"
+        )));
+    }
+    Ok(stamped)
+}
+
+/// The OBS package identity for package-scoped buildflags:
+/// the metadata package when the caller named it, else the
+/// package the scheduler stamped into the disturl tail
+/// (`obs://host/project/repository/<srcmd5>-<package>`).
+/// The recipe stem is never identity: a flavor spec stem
+/// differs from the OBS package name. Unknown identity is
+/// `None` and package-scoped flags refuse on it.
+fn package_identity(request: &BuildRequest) -> Option<&str> {
+    if let Some(package) = request.metadata().package() {
+        return Some(package);
+    }
+    let disturl = request.metadata().disturl()?;
+    let tail = disturl.rsplit('/').next()?;
+    let (srcmd5, package) = tail.split_once('-')?;
+    if srcmd5.len() == 32 && srcmd5.chars().all(|c| c.is_ascii_hexdigit()) && !package.is_empty() {
+        Some(package)
+    } else {
+        None
+    }
+}
+
+/// Buildflags the plan honours. Scheduler/publisher-decided
+/// flags (already reflected in the dispatch, the resolved
+/// dependency set, or a later publishing/signing stage) pass;
+/// flags honoured through another request field pass only
+/// when that field carries them; anything that changes what
+/// the build produces, and every unknown flag, refuses
+/// naming the flag instead of building claimed with
+/// different semantics. Package-scoped flags resolve
+/// identity through [`package_identity`]: `excludebuild`
+/// refuses unknown identity outright, while `useccache`
+/// treats unknown identity as applying and so requires
+/// sccache enabled — both fail closed, in the direction
+/// each flag's semantics demand.
+fn validate_buildflags(request: &BuildRequest, values: &[String]) -> Result<(), BackendError> {
+    let mut full_timestamps: Option<&str> = None;
+    for flag in values {
+        let (name, value) = match flag.split_once(':') {
+            Some((name, value)) => (name, Some(value)),
+            None => (flag.as_str(), None),
+        };
+        // A known name with a malformed value is not honoured:
+        // the value shape is part of the flag, so an empty
+        // argument, a non-numeric numeric flag, or a value on
+        // a bare flag refuses like an unknown flag.
+        let numeric = value
+            .is_some_and(|value| !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()));
+        let argument = value.is_some_and(|value| !value.is_empty());
+        let honoured = match name {
+            "changelogfulltimestamps" => {
+                full_timestamps = Some(value.unwrap_or("1"));
+                matches!(value, None | Some("0" | "1"))
+            }
+            // Decided before dispatch or after the build:
+            // meta generation, build exclusion, VM filesystem,
+            // publisher diff, signing flavor, worker idle
+            // limit, and docker-recipe arguments change
+            // nothing rpmbuild produces here.
+            "genmetaalgo" | "logidlelimit" => numeric,
+            // excludebuild naming this package excludes it
+            // from this repository/arch: building it claimed
+            // would contradict the prjconf. Naming another
+            // package does not apply here; unknown identity
+            // refuses rather than guessing.
+            "excludebuild" => {
+                let package = package_identity(request);
+                argument && package.is_some_and(|package| value != Some(package))
+            }
+            "vmfstype" | "vmfsoptions" | "signflavor" | "dockerarg" => argument,
+            "obsgendiff" => matches!(value, None | Some("0" | "1")),
+            // SBOM files for an rpm repository are generated
+            // by the publisher, and onlydirectrepos constrains
+            // product composition; neither changes what
+            // rpmbuild produces for a spec recipe.
+            "sbom" => matches!(value, Some("spdx" | "cyclonedx")),
+            "productcompose-onlydirectrepos" => value.is_none(),
+            // setvcs asks the scheduler to set the vcs stamp,
+            // consumed as the %vcs macro when present; with no
+            // stamp there is nothing to define, as stock.
+            // useccache may name the package it applies to
+            // (optionally with a flavor): naming another
+            // package does not apply to this build, naming
+            // this one is honoured through sccache.
+            "setvcs" => value.is_none(),
+            "useccache" => {
+                // `useccache:<package>[:<flavor>]`: the package
+                // is the first segment only; a flavor named
+                // like this package does not make another
+                // package's flag apply here.
+                let well_formed = value.is_none_or(|value| {
+                    let mut segments = value.split(':');
+                    segments.next().is_some_and(|package| !package.is_empty())
+                        && segments.all(|segment| !segment.is_empty())
+                });
+                let applies = match value {
+                    None => true,
+                    Some(value) => {
+                        let package = package_identity(request);
+                        let named = value.split(':').next().unwrap_or_default();
+                        package.is_none_or(|package| named == package)
+                    }
+                };
+                well_formed && (!applies || buildcrab_core::sccache::enabled(request))
+            }
+            "maxjobs" => value
+                .and_then(|value| value.parse::<u32>().ok())
+                .is_some_and(|max| request.jobs().is_some_and(|jobs| jobs.get() <= max)),
+            _ => false,
+        };
+        if !honoured {
+            // The flag name is echoed only in its identifier
+            // form; a value carrying anything else is refused
+            // without echo.
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(BackendError::Unsupported(format!(
+                    "buildflag {name} is not supported by this backend; refusing \
+                     instead of dropping it"
+                )));
+            }
+            return Err(BackendError::Unsupported(
+                "a buildflag value is not supported by this backend; refusing \
+                 instead of dropping it"
+                    .into(),
+            ));
+        }
+    }
+    if full_timestamps == Some("1") && request.changelog().is_some() {
+        return Err(BackendError::Unsupported(
+            "buildflag changelogfulltimestamps is not supported; refusing \
+             instead of stamping a different changelog heading form"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn dedup_dependencies(dependencies: &[Dependency]) -> Vec<Dependency> {
@@ -679,7 +1394,11 @@ fn check_build_arch(arch: &str, tag: &str, values: &[String]) -> Result<(), Back
 /// credentials.
 pub(crate) fn input_source(sources: &Path, value: &str) -> Result<InputSource, BackendError> {
     let unsupported = |what: &str| BackendError::Unsupported(what.to_owned());
-    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || c.is_control())
+    {
         return Err(unsupported("invalid source input"));
     }
     if value.contains("://") {
@@ -789,6 +1508,7 @@ impl RecipeBackend for RpmBackend {
         &[
             "rpm-spec",
             "changelog",
+            "debuginfo",
             "baselibs-internal",
             buildcrab_core::sccache::CAPABILITY,
         ]
@@ -798,6 +1518,54 @@ impl RecipeBackend for RpmBackend {
         &[ExecutionMode::EngineRoot]
     }
 
+    fn claimed(&self) -> &'static [Claimed] {
+        // First claimed entry: rpm on Tumbleweed
+        // (openSUSE:Factory) x86_64, proven by the full
+        // dual-run corpus against stock obs-build. The
+        // evidence tuple is the entry tuple; a corpus
+        // difference or contract change unclaims it until
+        // re-proven.
+        static EVIDENCE: ClaimEvidence = ClaimEvidence {
+            corpus_run: "obs-harness-full-2026-12-22",
+            verdict: ClaimVerdict::Clean,
+            packages: &[
+                "buildcrab-hello",
+                "buildcrab-c",
+                "buildcrab-python",
+                "buildcrab-failing",
+                "buildcrab-unresolvable",
+            ],
+            date: "2026-12-22",
+            contract_version: 1,
+            format: "rpm",
+            distro: "openSUSE:Factory",
+            release: None,
+            arches: &["x86_64"],
+            mode: ExecutionMode::EngineRoot,
+            // Comparator differences on this run that are
+            // not engine behaviour: the scheduler release
+            // counter incarnation in binary names and log
+            // markers (stock 1.1, engine 2.1), the
+            // _statistics download shape, and the GROUP
+            // shape error present on both arms. Payload,
+            // metadata, and rpmlint compared equal.
+            waived_differences: &[
+                "scheduler release-counter incarnation in binary names and log markers",
+                "_statistics download shape",
+                "GROUP shape error identical on both arms",
+            ],
+        };
+        static CLAIMED: &[Claimed] = &[Claimed {
+            format: "rpm",
+            distro: "openSUSE:Factory",
+            release: None,
+            arches: &["x86_64"],
+            mode: ExecutionMode::EngineRoot,
+            evidence: &EVIDENCE,
+        }];
+        CLAIMED
+    }
+
     fn supported_request_fields(&self) -> &'static [&'static str] {
         &[
             "defines",
@@ -805,6 +1573,7 @@ impl RecipeBackend for RpmBackend {
             "without_features",
             "checks",
             "release",
+            "metadata",
             "changelog",
             "baselibs_internal",
             buildcrab_core::sccache::FIELD_STORE,
@@ -813,7 +1582,13 @@ impl RecipeBackend for RpmBackend {
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
-        &["preinstall", "runscripts", "noinstall"]
+        &[
+            "preinstall",
+            "runscripts",
+            "noinstall",
+            "vminstall",
+            "installonly",
+        ]
     }
 
     fn distro_setting_keys(&self) -> &'static [&'static str] {
@@ -821,7 +1596,15 @@ impl RecipeBackend for RpmBackend {
         // buildconfig directives are caller data already
         // reflected in the resolved dependency set; carrying
         // them as settings is refused, not dropped unverified.
-        &["macros", "release"]
+        &["macros", "optflags", "release", "buildflags"]
+    }
+
+    fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
+        validate_metadata(request)?;
+        if let Some(values) = request.distro().settings().get("buildflags") {
+            validate_buildflags(request, values)?;
+        }
+        Ok(())
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
@@ -908,7 +1691,12 @@ mod tests {
                 .iter()
                 .map(|o| (o.name.as_str(), o.kind.as_str()))
                 .collect::<Vec<_>>(),
-            [("demo", "rpm"), ("demo-devel", "rpm"), ("demo", "srpm")]
+            [
+                ("demo", "rpm"),
+                ("demo-devel", "rpm"),
+                ("demo", "srpm"),
+                ("rpmlint.log", "rpmlint")
+            ]
         );
     }
 
@@ -927,6 +1715,11 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         assert_eq!(plan.build_steps()[0].command.program(), "rpmbuild");
+        assert!(plan.build_steps()[0].login_shell);
+        assert_eq!(
+            plan.build_steps()[0].effective_command().program(),
+            "/bin/bash"
+        );
         assert!(
             plan.build_steps()[0]
                 .command
@@ -934,8 +1727,69 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "SPECS/demo.spec")
         );
-        assert_eq!(plan.artifact_specs().len(), 2);
+        assert_eq!(plan.artifact_specs().len(), 3);
         assert_eq!(plan.staging().len(), 2);
+        // Without debuginfo the only macro operation is the
+        // _enable_debug_packages undefine, transported as
+        // argv --undefine (a macro file cannot undefine).
+        assert!(
+            plan.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg == "--undefine=_enable_debug_packages"),
+            "{:?}",
+            plan.build_steps()[0].command.args()
+        );
+        // Debuginfo capability: insertion macros, declared
+        // debug outputs, and exact optional debug specs.
+        let debug_request = request
+            .clone()
+            .with_required_capabilities(vec!["debuginfo".to_owned()])
+            .unwrap();
+        let debug_plan = RpmBackend::new()
+            .plan(&PlanContext::new(&debug_request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let rpmmacros = debug_plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with(".rpmmacros"))
+            .expect("rpmmacros config file");
+        assert!(
+            rpmmacros.contents.contains("%_build_create_debug 1"),
+            "{}",
+            rpmmacros.contents
+        );
+        assert!(
+            rpmmacros.contents.contains("%debug_package"),
+            "{}",
+            rpmmacros.contents
+        );
+        // Debug outputs are not declared: a data/noarch
+        // subpackage produces none, so declaring them would
+        // fail a successful build at the artifacts stage. The
+        // optional specs below collect what rpmbuild writes.
+        assert!(
+            debug_plan
+                .declaration()
+                .outputs
+                .iter()
+                .all(|output| output.kind != "debuginfo" && output.kind != "debugsource"),
+            "{:?}",
+            debug_plan.declaration().outputs
+        );
+        assert_eq!(debug_plan.artifact_specs().len(), 5);
+        // Only the debug specs are optional; rpmlint.log is
+        // declared and always written, so it is required.
+        assert_eq!(
+            debug_plan
+                .artifact_specs()
+                .iter()
+                .filter(|spec| !spec.required())
+                .count(),
+            2
+        );
+        assert!(RpmBackend::new().capabilities().contains(&"debuginfo"));
         // BuildConflicts and dynamic build-requires fail closed.
         for spec in [
             "Name: demo\nVersion: 1\nRelease: 1\nBuildConflicts: bad\n",
@@ -969,8 +1823,11 @@ mod tests {
             .unwrap();
         // The stamped spec is a config file at the recipe
         // destination; no staging entry also claims it.
-        assert_eq!(plan.config_files().len(), 1);
-        let stamped = &plan.config_files()[0];
+        let stamped = plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with("SPECS/demo.spec"))
+            .expect("stamped recipe config file");
         assert!(
             stamped.path.ends_with("SPECS/demo.spec"),
             "{:?}",
@@ -1024,38 +1881,31 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.install().steps();
-        assert_eq!(steps.len(), 3);
-        let expected: [&[&str]; 3] = [
+        assert_eq!(steps.len(), 2);
+        let expected: [&[&str]; 2] = [
             &[
                 "--root",
-                ".",
+                "/",
                 "--install",
                 "--nodeps",
                 "--noscripts",
-                "deps/0-gcc.rpm",
+                "/deps/0-gcc.rpm",
             ],
             &[
                 "--root",
-                ".",
-                "--install",
-                "--nodeps",
-                "--noscripts",
-                "deps/1-glibc.rpm",
-            ],
-            &[
-                "--root",
-                ".",
+                "/",
                 "--install",
                 "--nodeps",
                 "--replacepkgs",
-                "deps/1-glibc.rpm",
+                "/deps/0-gcc.rpm",
+                "/deps/1-glibc.rpm",
             ],
         ];
         for (step, args) in steps.iter().zip(expected) {
             assert_eq!(step.command.program(), "rpm");
             assert_eq!(step.command.args(), args);
-            // `--root .` and `deps/...` only name the prepared
-            // root from the root itself.
+            // `--root /` and `/deps/...` are root-relative
+            // paths the executor resolves against the root.
             assert_eq!(step.workdir, None);
             assert_eq!(step.effective_workdir().as_str(), "/");
         }
@@ -1281,14 +2131,23 @@ mod tests {
         );
         let built = plan(&good).unwrap();
         assert!(
-            built.build_steps()[0]
-                .command
-                .args()
+            built
+                .config_files()
                 .iter()
-                .any(|arg| arg.contains("release 2")),
+                .any(|file| file.path.ends_with(".rpmmacros")
+                    && file.contents.contains("%release 2")),
             "{:?}",
-            built.build_steps()[0].command.args()
+            built.config_files()
         );
+        // A release template without the scheduler-substituted
+        // concrete release refuses naming the template.
+        let template = request.clone().with_distro(
+            DistroConfig::new("example")
+                .unwrap()
+                .with_setting("release", vec!["1.<CI_CNT>".into()])
+                .unwrap(),
+        );
+        assert!(plan(&template).is_err());
         // Empty macros are refused, not dropped.
         let bad = request.with_distro(
             DistroConfig::new("example")
@@ -1301,7 +2160,392 @@ mod tests {
     }
 
     #[test]
-    fn installonly_dependency_refused() {
+    fn metadata_stamps_rendered_and_package_substituted() {
+        use buildcrab_core::contract::BuildMetadata;
+        let (dir, request) = plan_fixture(
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n%define obs_package @OBS_PACKAGE@\n",
+        );
+        let backend = RpmBackend::new();
+        let plan = |request: &BuildRequest| {
+            backend.plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+        };
+        // The token without a package stamp refuses, as stock
+        // substitutedeps dies on it.
+        let error = plan(&request).unwrap_err();
+        assert!(error.to_string().contains("OBS_PACKAGE"), "{error}");
+        assert!(backend.declare(&request).is_err());
+        let metadata = BuildMetadata::default()
+            .with_package("demo-obs")
+            .unwrap()
+            .with_disturl("obs://example.invalid/demo")
+            .unwrap()
+            .with_incarnation(3)
+            .with_buildtime(1_700_000_000)
+            .with_host_arch("x86_64")
+            .unwrap();
+        let stamped = request.clone().with_metadata(metadata);
+        assert!(backend.declare(&stamped).is_ok());
+        let built = plan(&stamped).unwrap();
+        let buildenv = built
+            .config_files()
+            .iter()
+            .find(|file| file.path == Path::new(".buildenv"))
+            .expect("metadata stamps render .buildenv");
+        assert!(
+            buildenv.contents.contains("BUILD_INCARNATION=3\n"),
+            "{}",
+            buildenv.contents
+        );
+        assert!(
+            buildenv
+                .contents
+                .contains("BUILD_DISTURL='obs://example.invalid/demo'\n"),
+            "{}",
+            buildenv.contents
+        );
+        assert!(
+            buildenv.contents.contains("BUILD_BUILDTIME=1700000000\n"),
+            "{}",
+            buildenv.contents
+        );
+        let recipe = built
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with("SPECS/demo.spec"))
+            .expect("substituted recipe is a config file");
+        assert!(recipe.contents.contains("demo-obs"), "{}", recipe.contents);
+        assert!(
+            !recipe.contents.contains("@OBS_PACKAGE@"),
+            "{}",
+            recipe.contents
+        );
+        // A host arch differing from the target is a cross
+        // build, not claimed; it refuses naming the field.
+        let cross = request.with_metadata(
+            BuildMetadata::default()
+                .with_package("demo-obs")
+                .unwrap()
+                .with_host_arch("aarch64")
+                .unwrap(),
+        );
+        let error = plan(&cross).unwrap_err();
+        assert!(error.to_string().contains("host_arch"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn release_stamp_rewrites_spec_release_and_artifacts() {
+        // Stock obs-build stamps the scheduler release onto
+        // the build: a spec carrying Release: 1 built with
+        // --release 6.1 produces -6.1 packages. Defining the
+        // %release macro alone does not move the Release tag,
+        // so the staged spec and the expected artifact names
+        // must carry the stamped release.
+        let (dir, request) = plan_fixture(
+            "Name:           demo\nVersion:        1\nRelease:        1\nSource0:        demo.tar.gz\n",
+        );
+        let backend = RpmBackend::new();
+        let stamped = request.with_release("6.1").unwrap();
+        let built = backend
+            .plan(&PlanContext::new(&stamped, ExecutionMode::EngineRoot))
+            .unwrap();
+        let recipe = built
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with("SPECS/demo.spec"))
+            .expect("release-stamped recipe is a config file");
+        // Byte parity with stock staging: the aligned
+        // Release line keeps its alignment, only the value
+        // token changes.
+        assert!(
+            recipe.contents.contains("Release:        6.1\n"),
+            "{}",
+            recipe.contents
+        );
+        let specs = format!("{:?}", built.artifact_specs());
+        assert!(specs.contains("demo-1-6.1"), "{specs}");
+        assert!(!specs.contains("demo-1-1."), "{specs}");
+        // A macro-bearing Release is not a literal line to
+        // stamp; it refuses instead of guessing.
+        std::fs::write(
+            dir.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1%{?dist}\nSource0: demo.tar.gz\n",
+        )
+        .unwrap();
+        assert!(
+            backend
+                .plan(&PlanContext::new(&stamped, ExecutionMode::EngineRoot))
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preamble_macros_stamp_and_debuginfo_keeps_spec_bytes() {
+        use buildcrab_core::contract::DistroConfig;
+        let backend = RpmBackend::new();
+        // %define/%global/%bcond and conditional macro blocks
+        // before Release: are common preamble shapes; stamping
+        // the scheduler release must not refuse them.
+        for prefix in [
+            "%define foo bar\n",
+            "%global foo bar\n",
+            "%bcond_with docs\n",
+            "%bcond_without docs\n",
+            "%bcond tests 1\n",
+            "%bcond tests 0\n",
+            "%if \"a\" == \"a\"\n%define foo bar\n%endif\n",
+        ] {
+            let (dir, request) = plan_fixture(&format!(
+                "{prefix}Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n"
+            ));
+            let stamped = request.with_release("6.1").unwrap();
+            let built = backend
+                .plan(&PlanContext::new(&stamped, ExecutionMode::EngineRoot))
+                .unwrap_or_else(|error| panic!("{prefix}: {error}"));
+            let recipe = built
+                .config_files()
+                .iter()
+                .find(|file| file.path.ends_with("SPECS/demo.spec"))
+                .expect("stamped recipe");
+            assert!(
+                recipe.contents.contains("Release: 6.1\n"),
+                "{}",
+                recipe.contents
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // Debuginfo never rewrites the staged spec: stock
+        // staging is byte-identical apart from the Release
+        // stamp, and the insertion macros carry the debug
+        // package declaration. An unstamped debuginfo plan
+        // stages the original recipe, no config-file copy.
+        for spec in [
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n  %description\ndemo\n%files\n/usr/bin/demo\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n%build\nmake\n%files\n/usr/bin/demo\n",
+        ] {
+            let (dir, request) = plan_fixture(spec);
+            let request = request
+                .with_required_capabilities(vec!["debuginfo".to_owned()])
+                .unwrap();
+            let built = backend
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap();
+            assert!(
+                built
+                    .config_files()
+                    .iter()
+                    .all(|file| !file.path.ends_with("SPECS/demo.spec")),
+                "{:?}",
+                built.config_files()
+            );
+            assert!(
+                built.config_files().iter().any(|file| {
+                    file.path.ends_with(".rpmmacros") && file.contents.contains("%debug_package")
+                }),
+                "{:?}",
+                built.config_files()
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // rpmlint.log is a declared output, so the step always
+        // writes it (failing on absence) and the spec requires it.
+        let (dir, request) =
+            plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let built = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let lint = built
+            .artifact_specs()
+            .iter()
+            .find(|spec| spec.kind() == "rpmlint")
+            .expect("rpmlint spec");
+        assert!(lint.required(), "rpmlint.log must be required: {lint:?}");
+        let script = format!("{:?}", built.build_steps()[1].command.args());
+        assert!(script.contains("rpmlint not installed"), "{script}");
+        assert!(script.contains("rpmlint.log"), "{script}");
+        // The log path travels as a root-relative argv value
+        // the executor resolves, never a literal /OTHER path
+        // baked into the script.
+        assert!(
+            built.build_steps()[1]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg.has_root_path()),
+            "{script}"
+        );
+        // A buildconfig Release template is honoured against
+        // the scheduler-substituted concrete release, and
+        // refuses clearly without one or on mismatch.
+        let templated = |release: Option<&str>| {
+            let request = request.clone().with_distro(
+                DistroConfig::new("example")
+                    .unwrap()
+                    .with_setting("release", vec!["<CI_CNT>.<B_CNT>".into()])
+                    .unwrap(),
+            );
+            match release {
+                Some(release) => request.with_release(release).unwrap(),
+                None => request,
+            }
+        };
+        assert!(
+            backend
+                .plan(&PlanContext::new(
+                    &templated(Some("3.2")),
+                    ExecutionMode::EngineRoot
+                ))
+                .is_ok()
+        );
+        let error = backend
+            .plan(&PlanContext::new(
+                &templated(None),
+                ExecutionMode::EngineRoot,
+            ))
+            .unwrap_err();
+        assert!(error.to_string().contains("template"), "{error}");
+        let error = backend
+            .plan(&PlanContext::new(
+                &templated(Some("3.2.1")),
+                ExecutionMode::EngineRoot,
+            ))
+            .unwrap_err();
+        assert!(error.to_string().contains("template"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unknown_buildflags_refuse_by_name() {
+        use buildcrab_core::contract::{BuildMetadata, DistroConfig};
+        let (dir, request) =
+            plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let backend = RpmBackend::new();
+        let plan = |request: &BuildRequest| {
+            backend.plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+        };
+        let flagged = |flags: Vec<&str>| {
+            request.clone().with_distro(
+                DistroConfig::new("example")
+                    .unwrap()
+                    .with_setting(
+                        "buildflags",
+                        flags.iter().map(|flag| (*flag).to_owned()).collect(),
+                    )
+                    .unwrap(),
+            )
+        };
+        // Scheduler/publisher-decided flags pass; anything that
+        // changes what the build produces, or is unknown,
+        // refuses naming the flag.
+        assert!(plan(&flagged(vec!["genmetaalgo:1"])).is_ok());
+        // Publisher/product-compose flags change nothing
+        // rpmbuild produces for a spec recipe: SBOM files are
+        // generated by the publisher from the repository, and
+        // onlydirectrepos constrains product composition.
+        assert!(plan(&flagged(vec!["sbom:spdx"])).is_ok());
+        assert!(plan(&flagged(vec!["sbom:cyclonedx"])).is_ok());
+        assert!(plan(&flagged(vec!["productcompose-onlydirectrepos"])).is_ok());
+        for flag in [
+            "sbom:banana",
+            "productcompose-onlydirectrepos:x",
+            "frobnicate:1",
+            "cumulaterpms",
+        ] {
+            let error = plan(&flagged(vec![flag])).unwrap_err();
+            let name = flag.split(':').next().unwrap();
+            assert!(error.to_string().contains(name), "{flag}: {error}");
+        }
+        // setvcs asks the scheduler to set the vcs stamp; with
+        // no stamp there is nothing to define, as stock.
+        // useccache naming another package does not apply to
+        // this build; naming this package needs sccache.
+        assert!(plan(&flagged(vec!["setvcs"])).is_ok());
+        assert!(plan(&flagged(vec!["setvcs:x"])).is_err());
+        // Package-scoped flags need a known identity: the
+        // metadata package here, the disturl stamp below.
+        let named = |flag: &str| {
+            flagged(vec![flag])
+                .with_metadata(BuildMetadata::default().with_package("demo").unwrap())
+        };
+        assert!(plan(&named("useccache:other")).is_ok());
+        assert!(plan(&named("useccache:webkitgtk:gtk3")).is_ok());
+        assert!(plan(&flagged(vec!["useccache:other"])).is_err());
+        let with_vcs = flagged(vec!["setvcs"])
+            .with_metadata(BuildMetadata::default().with_vcs("abc123").unwrap());
+        assert!(plan(&with_vcs).is_ok());
+        assert!(plan(&named("useccache:demo")).is_err());
+        // useccache:<package>:<flavor> names the package in
+        // the first segment only: another package's flavor
+        // named like this package does not apply, and this
+        // package with a flavor does.
+        assert!(plan(&named("useccache:other:demo")).is_ok());
+        assert!(plan(&named("useccache:demo:other")).is_err());
+        // A known flag name with a malformed value refuses
+        // naming the flag instead of passing on the name alone:
+        // empty values where a value is the flag's argument,
+        // non-numeric numeric flags, a value on the bare
+        // setvcs flag, and a changelogfulltimestamps value
+        // other than 0 or 1.
+        for flag in [
+            "genmetaalgo:",
+            "genmetaalgo:banana",
+            "excludebuild",
+            "excludebuild:",
+            "vmfstype:",
+            "vmfsoptions:",
+            "signflavor:",
+            "dockerarg:",
+            "logidlelimit:",
+            "logidlelimit:banana",
+            "obsgendiff:banana",
+            "changelogfulltimestamps:banana",
+            "changelogfulltimestamps:2",
+            "useccache:",
+        ] {
+            let error = plan(&flagged(vec![flag])).unwrap_err();
+            let name = flag.split(':').next().unwrap();
+            assert!(error.to_string().contains(name), "{flag}: {error}");
+        }
+        // excludebuild naming this package refuses; naming
+        // another passes only with a known package identity,
+        // unknown identity refuses instead of guessing from
+        // the recipe stem.
+        let error = plan(&named("excludebuild:demo")).unwrap_err();
+        assert!(error.to_string().contains("excludebuild"), "{error}");
+        assert!(plan(&named("excludebuild:other")).is_ok());
+        assert!(plan(&flagged(vec!["excludebuild:other"])).is_err());
+        let stamped = |flag: &str| {
+            flagged(vec![flag]).with_metadata(
+                BuildMetadata::default()
+                    .with_disturl(
+                        "obs://build.example.invalid/prj/standard/0123456789abcdef0123456789abcdef-demo",
+                    )
+                    .unwrap(),
+            )
+        };
+        assert!(plan(&stamped("excludebuild:other")).is_ok());
+        assert!(plan(&stamped("excludebuild:demo")).is_err());
+        let setvcs_value = flagged(vec!["setvcs:abc123"])
+            .with_metadata(BuildMetadata::default().with_vcs("abc123").unwrap());
+        assert!(plan(&setvcs_value).is_err());
+        // Well-formed scheduler/publisher values pass.
+        for flag in [
+            "vmfstype:ext4",
+            "vmfsoptions:noatime",
+            "signflavor:demo",
+            "dockerarg:TARGETARCH=amd64",
+            "logidlelimit:5400",
+            "obsgendiff",
+            "changelogfulltimestamps:0",
+        ] {
+            assert!(plan(&flagged(vec![flag])).is_ok(), "{flag}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn installonly_and_vminstall_dependencies_install() {
         use buildcrab_core::contract::DependencyRef;
         let (dir, request) =
             plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
@@ -1311,10 +2555,20 @@ mod tests {
             .with_location("gcc.rpm")
             .unwrap();
         let request = request.with_dependencies([dependency].into_iter().collect());
-        let error = RpmBackend::new()
+        let plan = RpmBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
-            .unwrap_err();
-        assert!(error.to_string().contains("installonly"), "{error}");
+            .unwrap();
+        assert!(!plan.install().is_empty());
+        let dependency = DependencyRef::new("grep")
+            .unwrap()
+            .with_vminstall(true)
+            .with_location("grep.rpm")
+            .unwrap();
+        let request = request.with_dependencies([dependency].into_iter().collect());
+        let plan = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(!plan.install().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1385,7 +2639,17 @@ mod tests {
             Box::new(recording.clone()),
         )
         .unwrap();
-        executor.run_step(&built.build_steps()[0], None).unwrap();
+        // The rpmbuild step declares a login shell, which
+        // the container executor refuses (image profile, not
+        // root profile); topdir resolution is exercised on
+        // the same step without the declaration.
+        let error = executor
+            .run_step(&built.build_steps()[0], None)
+            .unwrap_err();
+        assert!(error.message.contains("login shell"), "{}", error.message);
+        assert!(recording.0.lock().unwrap().is_empty());
+        let step = built.build_steps()[0].clone().with_login_shell(false);
+        executor.run_step(&step, None).unwrap();
         let invocations = recording.0.lock().unwrap();
         let args = &invocations[0].args;
         assert!(
@@ -1483,9 +2747,8 @@ mod tests {
                 Box::new(recording.clone()),
             )
             .unwrap();
-            let error = executor
-                .run_step(&built.build_steps()[0], None)
-                .unwrap_err();
+            let step = built.build_steps()[0].clone().with_login_shell(false);
+            let error = executor.run_step(&step, None).unwrap_err();
             assert!(
                 error.message.contains("expansion-safe"),
                 "{mount}: {}",

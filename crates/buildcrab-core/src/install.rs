@@ -17,7 +17,7 @@ use crate::metrics::{Metrics, Timer, stage_metric};
 use crate::runner::{PosixPath, RunAs, StepText, validate_env};
 
 /// Install phase. Phases run in declaration order: preparation,
-/// bulk install without scriptlets, the scriptlet pass, then
+/// bulk install, the scriptlet pass, then
 /// finalization. A plan that goes backwards is rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum InstallPhase {
@@ -84,6 +84,17 @@ pub struct Step {
     /// completed list, never replacing it. The deadline still
     /// bounds always-run steps.
     pub always_run: bool,
+    /// The step runs under a login shell, so the root's
+    /// profile (`/etc/profile`, `/etc/profile.d/*.sh`, the
+    /// build user's profile) is sourced before the command,
+    /// as stock obs-build's `su - <user>` does. Distro build
+    /// policy travels there (openSUSE exports `SUSE_ZNOW=1`
+    /// and `SUSE_ASNEEDED=1` from
+    /// `/etc/profile.d/suse-buildsystem.sh`, which the
+    /// compiler driver reads); a step that skips the profile
+    /// silently builds with different flags. Undeclared
+    /// steps run the command directly.
+    pub login_shell: bool,
 }
 
 impl Step {
@@ -100,6 +111,7 @@ impl Step {
             allow_failure: false,
             nested_userns: false,
             always_run: false,
+            login_shell: false,
         }
     }
 
@@ -156,6 +168,33 @@ impl Step {
     pub fn with_always_run(mut self, always_run: bool) -> Self {
         self.always_run = always_run;
         self
+    }
+
+    pub fn with_login_shell(mut self, login_shell: bool) -> Self {
+        self.login_shell = login_shell;
+        self
+    }
+
+    /// The command as executed: the planned command, wrapped
+    /// in a login shell when the step declares one. The
+    /// wrapper is `bash -l -c 'exec "$@"' <name> <program>
+    /// <args...>`, so argv reaches the program verbatim and
+    /// the shell replaces itself with it; only the profile
+    /// environment is added. Every executor runs this, never
+    /// the bare planned command.
+    pub fn effective_command(&self) -> BuildCommand {
+        if !self.login_shell {
+            return self.command.clone();
+        }
+        let mut args = vec![
+            StepText::literal("-l"),
+            StepText::literal("-c"),
+            StepText::literal("exec \"$@\""),
+            StepText::literal("buildcrab-login-shell"),
+            StepText::literal(self.command.program()),
+        ];
+        args.extend(self.command.args().iter().cloned());
+        BuildCommand::new_typed("/bin/bash", args).expect("login shell wrapper is well-formed")
     }
 }
 
@@ -392,8 +431,20 @@ impl std::error::Error for ExecutorError {}
 /// combined output, and kill the step at `timeout` when given;
 /// the plan executor owns ordering, timing, and failure typing.
 /// The step runs in [`Step::effective_workdir`]: `None` is the
-/// root itself in every executor.
+/// root itself in every executor. Implementations run
+/// [`Step::effective_command`], never the bare planned
+/// command; a `login_shell` step must source the prepared
+/// root's profile, and an executor that cannot do that
+/// refuses the step instead of sourcing an image or host
+/// profile.
 pub trait StepExecutor {
+    /// Root-relative directories the plan declares for the
+    /// build steps (layout, plan, and cache directories),
+    /// announced before the first build step. An executor
+    /// that hands root trees to the build user includes
+    /// these; the default ignores them.
+    fn declare_build_directories(&mut self, _directories: &[std::path::PathBuf]) {}
+
     fn run_step(
         &mut self,
         step: &Step,

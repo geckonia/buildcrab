@@ -80,15 +80,17 @@ scriptlets, build, artifact collection, partial manifest, log, and
 timeout) are implemented in `buildcrab-core`. Caller surface
 adapters (OBS-compat argv and the JSON info/run argv) are
 implemented in the standalone binary. The container isolation
-shape is proven by the live e2e proof cases; every format
-claim remains unimplemented. The table below is remaining scope, not a claim.
+shape is proven by the live e2e proof cases; rpm on
+Tumbleweed x86_64 is claimed on dual-run corpus evidence,
+every other format/distro/arch refuses fail-closed. The
+table below is remaining scope.
 
 ### Engine core
 
 | Piece | What it does |
 |---|---|
 | Root prep | Container root bind (shared SELinux relabel), fresh devpts and private tmpfs shared memory, empty proc/sys, device subset, hostname, `abuild` user, fixed uid/gid mapping. No host proc/sys/pts/shm binds, no mount-ownership assumptions. |
-| Dep install | Backend-owned mechanism inside the prepared root (rpm backend: `rpm --root` two-pass, `--noscripts` bulk install in rpmlist order, then `runscripts:` scriptlet pass). Preinstall-image tar extraction into fresh root. |
+| Dep install | Backend-owned mechanism inside the prepared root (rpm backend: `rpm --root` preinstall bootstrap `--noscripts`, then one dependency-ordered transaction installing every dependency with scriptlets, like stock obs-build). Preinstall-image tar extraction into fresh root. |
 | Macro environment | Backend-owned (rpm backend: `.rpmmacros` from buildconfig `Macros:` verbatim + engine defines — topdir, dist, release, flavor, changelog, sccache). No macro evaluation in Rust. |
 | Build invocation | Recipe tool run as `abuild` in root, jobs from host/dispatcher, log streamed with timestamp prefix, `_statistics` emitted. |
 | Return | Artifacts collected from root, structured failure stage (init/install/scriptlet/build/artifacts) instead of shell exit codes. |
@@ -136,7 +138,26 @@ apk plug in through the same trait without core changes. That
 pluggability is a requirement, not a nicety: an engine that only
 builds rpm will not be picked up by OBS or anyone else. Backends are
 not implemented in the core crate, and a backend's format is claimed
-only when its dual-run corpus is clean. The core owns the root,
+only when its dual-run corpus is clean. A claimed entry carries its
+evidence (`ClaimEvidence`: corpus run, comparator verdict, package
+set, date, contract version, and the entry tuple it proves); an
+entry whose evidence is not clean, names another tuple, or was
+proven under another contract version never matches a request and
+fails info conversion. Info output carries the evidence record, so
+consumers audit the same claim. Claiming a target is therefore
+one entry plus its evidence record, added only when the corpus run
+it names compared clean for the packages it lists, with any
+comparator differences waived as not engine behaviour (scheduler
+incarnation, identical-on-both-arms shape errors) named in the
+record's `waived_differences`, never silently triaged. A claim
+also audits the stock login environment: stock obs-build runs
+the build tool through `su - <build user>`, so distro build
+policy in the root profile (`SUSE_ZNOW`/`SUSE_ASNEEDED` on
+openSUSE) is part of the build semantics; a backend whose stock
+tool has profile semantics declares `Step::login_shell`, and
+executors that cannot source the prepared root's profile refuse
+the step instead of sourcing an image or host profile. Each
+future claim repeats that audit for its own tool. The core owns the root,
 isolation, invocation, and artifact return; distro-specific
 environment preparation (dep-install mechanism, macro/config files,
 scriptlet handling) is the backend's, declared through the trait —

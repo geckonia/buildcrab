@@ -1289,7 +1289,7 @@ mod tests {
         // form before declare/plan can classify it. Other
         // names stay refused by declare/plan (covered by
         // recipe_name_must_be_control_or_dsc).
-        use buildcrab_core::backend::validate_backend_init;
+        use buildcrab_core::backend::{Registry, validate_backend_init};
         let control = "Source: hello\n\nPackage: hello\nArchitecture: amd64\n";
         let (dir, mut request) = fixture(control);
         for recipe in [
@@ -1299,8 +1299,11 @@ mod tests {
             "sub/hello_1.0.dsc",
         ] {
             request = request.with_recipe(PathBuf::from(recipe)).unwrap();
+            let mut registry = Registry::new();
+            registry.register(Box::new(DebBackend::new())).unwrap();
+            let selected = registry.select("deb").unwrap();
             assert_eq!(
-                validate_backend_init(&request, &DebBackend::new()).unwrap(),
+                validate_backend_init(&request, &selected).unwrap(),
                 ExecutionMode::EngineRoot,
                 "{recipe}"
             );

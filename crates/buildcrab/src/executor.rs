@@ -40,6 +40,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -77,10 +79,494 @@ pub struct RootExecutor {
     /// lifecycle verbs need a marked root during the build.
     /// `None` on surfaces that do not mark roots.
     engine_marker: Option<(PathBuf, String)>,
+    /// Build steps chroot into the prepared root (the root
+    /// is a chroot directory, rpmbuild and its libraries
+    /// live inside it). Install steps stay on the host with
+    /// an absolute --root. The value is the trees handed to
+    /// the build user before the first chrooted build step
+    /// (the OBS topdir, or the JSON layout directories),
+    /// beside the build user's home.
+    chroot_build_steps: Option<Vec<PathBuf>>,
+    /// The ownership hand-over ran; it runs once, not before
+    /// every build step.
+    ownership_prepared: bool,
     /// This binary, re-executed as the identity-drop helper.
     /// Linux-only, like the identity drop itself.
     #[cfg(target_os = "linux")]
     helper: Option<PathBuf>,
+}
+
+/// Device nodes a chrooted build step needs with real device
+/// semantics. Plain files are only bind-mount targets: the
+/// identity-drop helper bind-mounts the host nodes over them
+/// in its private mount namespace, and refuses the step when
+/// it cannot, so a build never sees a regular file standing
+/// in for `/dev/null` & friends.
+#[cfg(unix)]
+const DEV_NODES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"];
+
+/// Ensure `root/rel` exists as a directory, refusing any
+/// symlinked or non-directory component instead of writing
+/// through it. Install scriptlets run before the first build
+/// step and can plant intermediate symlinks (`usr -> /etc`);
+/// every component is checked, not just the final one.
+#[cfg(unix)]
+fn ensure_dir_no_symlink(root: &std::path::Path, rel: &std::path::Path) -> Result<PathBuf, String> {
+    let mut current = root.to_owned();
+    for component in rel.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(format!(
+                "build ownership hand-over refuses non-relative path {}",
+                rel.display()
+            ));
+        };
+        current.push(name);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "build ownership hand-over refuses symlinked path {}",
+                    current.display()
+                ));
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "build ownership hand-over refuses non-directory {}",
+                    current.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current).map_err(|error| {
+                    format!(
+                        "build ownership hand-over cannot create {}: {error}",
+                        current.display()
+                    )
+                })?;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "build ownership hand-over cannot stat {}: {error}",
+                    current.display()
+                ));
+            }
+        }
+    }
+    Ok(current)
+}
+
+/// Refuse a tree whose path from the root crosses a symlink
+/// or a non-directory, or that sits outside the root: the
+/// chown walk must never be redirected out of the root by an
+/// intermediate component a scriptlet planted.
+#[cfg(unix)]
+fn validate_tree_components(root: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    let rel = path.strip_prefix(root).map_err(|_| {
+        format!(
+            "build ownership hand-over refuses tree {} outside the root {}",
+            path.display(),
+            root.display()
+        )
+    })?;
+    let mut current = root.to_owned();
+    let components: Vec<_> = rel.components().collect();
+    for (index, component) in components.iter().enumerate() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(format!(
+                "build ownership hand-over refuses non-relative path {}",
+                path.display()
+            ));
+        };
+        current.push(name);
+        let metadata = std::fs::symlink_metadata(&current).map_err(|error| {
+            format!(
+                "build ownership hand-over cannot stat {}: {error}",
+                current.display()
+            )
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "build ownership hand-over refuses symlinked path {}",
+                current.display()
+            ));
+        }
+        if index + 1 < components.len() && !metadata.is_dir() {
+            return Err(format!(
+                "build ownership hand-over refuses non-directory {}",
+                current.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Prepare `<root>/dev` and `<root>/proc` for chrooted steps:
+/// both directories component-checked and root-owned, device
+/// bind targets present as plain files or real nodes (never
+/// symlinks, never chmodded through a link), and the
+/// `fd`/`stdin`/`stdout`/`stderr` links exactly as modelled.
+/// Every failure surfaces; nothing is best-effort.
+#[cfg(unix)]
+fn prepare_dev_and_proc(root: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let dev = ensure_dir_no_symlink(root, std::path::Path::new("dev"))?;
+    let proc = ensure_dir_no_symlink(root, std::path::Path::new("proc"))?;
+    for dir in [&dev, &proc] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).map_err(|error| {
+            format!(
+                "build ownership hand-over cannot chmod {}: {error}",
+                dir.display()
+            )
+        })?;
+        // Root-owned, so the build user cannot replace entries
+        // between steps; a non-root engine cannot chroot steps
+        // anyway and the helper refuses there.
+        if rustix::process::geteuid().as_raw() == 0 {
+            rustix::fs::chownat(
+                rustix::fs::CWD,
+                dir,
+                Some(rustix::process::Uid::from_raw(0)),
+                Some(rustix::process::Gid::from_raw(0)),
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .map_err(|error| {
+                format!(
+                    "build ownership hand-over cannot chown {}: {error}",
+                    dir.display()
+                )
+            })?;
+        }
+    }
+    for name in DEV_NODES {
+        let path = dev.join(name);
+        // Mode changes happen on the opened descriptor for
+        // plain placeholders, never by path after a check.
+        let mut chmodded = false;
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map_err(|error| {
+                        format!(
+                            "build ownership hand-over cannot create {}: {error}",
+                            path.display()
+                        )
+                    })?;
+                file.set_permissions(std::fs::Permissions::from_mode(0o666))
+                    .map_err(|error| {
+                        format!(
+                            "build ownership hand-over cannot chmod {}: {error}",
+                            path.display()
+                        )
+                    })?;
+                chmodded = true;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "build ownership hand-over cannot stat {}: {error}",
+                    path.display()
+                ));
+            }
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "build ownership hand-over refuses symlinked path {}",
+                    path.display()
+                ));
+            }
+            Ok(metadata) if metadata.file_type().is_char_device() => {
+                // The path chmod below must not reach a host
+                // device node through a hard link.
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 {
+                    return Err(format!(
+                        "build ownership hand-over refuses placeholder {} with a hard link outside the root",
+                        path.display()
+                    ));
+                }
+            }
+            Ok(metadata) if metadata.is_file() => {
+                // A plain bind target left by an earlier build:
+                // truncate whatever a previous plain-file era or
+                // a scriptlet wrote into it. Open without
+                // truncation and verify the descriptor is a
+                // private regular file first: a placeholder
+                // hard-linked outside the root shares its
+                // inode, and truncating or chmodding it would
+                // modify the external file.
+                use std::os::unix::fs::MetadataExt;
+                let fd = rustix::fs::open(
+                    &path,
+                    rustix::fs::OFlags::WRONLY
+                        | rustix::fs::OFlags::NOFOLLOW
+                        | rustix::fs::OFlags::NONBLOCK
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .map_err(|error| {
+                    format!(
+                        "build ownership hand-over cannot open {}: {error}",
+                        path.display()
+                    )
+                })?;
+                let file = std::fs::File::from(fd);
+                let opened = file.metadata().map_err(|error| {
+                    format!(
+                        "build ownership hand-over cannot stat {}: {error}",
+                        path.display()
+                    )
+                })?;
+                if !opened.is_file() || opened.nlink() != 1 {
+                    return Err(format!(
+                        "build ownership hand-over refuses placeholder {} with a hard link outside the root",
+                        path.display()
+                    ));
+                }
+                file.set_len(0).map_err(|error| {
+                    format!(
+                        "build ownership hand-over cannot truncate {}: {error}",
+                        path.display()
+                    )
+                })?;
+                file.set_permissions(std::fs::Permissions::from_mode(0o666))
+                    .map_err(|error| {
+                        format!(
+                            "build ownership hand-over cannot chmod {}: {error}",
+                            path.display()
+                        )
+                    })?;
+                chmodded = true;
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "build ownership hand-over refuses non-device {}",
+                    path.display()
+                ));
+            }
+        }
+        // The bind mount carries the host node's mode; the
+        // target mode only matters if the bind is refused, in
+        // which case the step does not run. Plain placeholders
+        // were chmodded on their descriptor above; only a
+        // real device node reaches the path chmod.
+        if !chmodded {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).map_err(
+                |error| {
+                    format!(
+                        "build ownership hand-over cannot chmod {}: {error}",
+                        path.display()
+                    )
+                },
+            )?;
+        }
+    }
+    for (name, target) in [
+        ("fd", "../proc/self/fd"),
+        ("stdin", "fd/0"),
+        ("stdout", "fd/1"),
+        ("stderr", "fd/2"),
+    ] {
+        let path = dev.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::os::unix::fs::symlink(target, &path).map_err(|error| {
+                    format!(
+                        "build ownership hand-over cannot link {}: {error}",
+                        path.display()
+                    )
+                })?;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "build ownership hand-over cannot stat {}: {error}",
+                    path.display()
+                ));
+            }
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let existing = std::fs::read_link(&path).map_err(|error| {
+                    format!(
+                        "build ownership hand-over cannot read link {}: {error}",
+                        path.display()
+                    )
+                })?;
+                if existing != std::path::Path::new(target) {
+                    return Err(format!(
+                        "build ownership hand-over refuses symlinked path {} with an unmodelled target",
+                        path.display()
+                    ));
+                }
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "build ownership hand-over refuses non-symlink {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Mount points in this process's mount namespace. On
+/// Linux the table must read and parse: an unreadable or
+/// malformed mountinfo proves nothing about same-device
+/// bind mounts, so it refuses instead of returning an
+/// empty set the walk would read as no crossings. Other
+/// Unix platforms have no mount table here; the
+/// device-change check in the walk still applies.
+#[cfg(unix)]
+fn mount_points() -> Result<std::collections::BTreeSet<PathBuf>, ExecutorError> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/mountinfo").map_err(|error| {
+            ExecutorError::other(format!(
+                "build ownership hand-over cannot read /proc/self/mountinfo \
+                 to verify no mount crossing: {error}"
+            ))
+        })?;
+        let entries = crate::obs::mountinfo_entries(&text).map_err(|message| {
+            ExecutorError::other(format!("build ownership hand-over refuses: {message}"))
+        })?;
+        Ok(entries
+            .into_iter()
+            .map(|(mountpoint, _)| mountpoint)
+            .collect())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(std::collections::BTreeSet::new())
+    }
+}
+
+// Collect one tree before any chown: a symlinked
+// tree root, a mount crossing (a mounted subtree,
+// same-device bind mounts included), or a device
+// change refuses the whole hand-over instead of
+// chowning part of the tree and extending
+// ownership outside it. Links inside the tree are
+// collected as links, never followed.
+#[cfg(unix)]
+fn collect_ownership_tree(
+    path: &std::path::Path,
+    mounts: &std::collections::BTreeSet<PathBuf>,
+    entries: &mut Vec<PathBuf>,
+) -> Result<(), ExecutorError> {
+    use std::os::unix::fs::MetadataExt;
+    let root_meta = std::fs::symlink_metadata(path).map_err(|error| {
+        ExecutorError::other(format!(
+            "build ownership hand-over cannot stat {}: {error}",
+            path.display()
+        ))
+    })?;
+    if root_meta.file_type().is_symlink() {
+        return Err(ExecutorError::other(format!(
+            "build ownership hand-over refuses symlinked tree {}",
+            path.display()
+        )));
+    }
+    fn walk(
+        path: &std::path::Path,
+        is_root: bool,
+        root_dev: u64,
+        mounts: &std::collections::BTreeSet<PathBuf>,
+        entries: &mut Vec<PathBuf>,
+    ) -> Result<(), ExecutorError> {
+        let meta = std::fs::symlink_metadata(path).map_err(|error| {
+            ExecutorError::other(format!(
+                "build ownership hand-over cannot stat {}: {error}",
+                path.display()
+            ))
+        })?;
+        if meta.dev() != root_dev {
+            return Err(ExecutorError::other(format!(
+                "build ownership hand-over refuses mount crossing at {}",
+                path.display()
+            )));
+        }
+        // A same-device bind mount keeps the device
+        // number; the mount table is the only witness.
+        // Every entry is checked, files included: a
+        // bind-mounted file chowns its external target.
+        // Only the tree root itself may be a mount point;
+        // a subdir bind-mounted to the root or an ancestor
+        // is a crossing, not the root.
+        if !is_root && !meta.file_type().is_symlink() {
+            let canonical = path.canonicalize().map_err(|error| {
+                ExecutorError::other(format!(
+                    "build ownership hand-over cannot resolve {}: {error}",
+                    path.display()
+                ))
+            })?;
+            if mounts.contains(&canonical) {
+                return Err(ExecutorError::other(format!(
+                    "build ownership hand-over refuses mount crossing at {}",
+                    path.display()
+                )));
+            }
+        }
+        entries.push(path.to_owned());
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let children = std::fs::read_dir(path).map_err(|error| {
+                ExecutorError::other(format!(
+                    "build ownership hand-over cannot read {}: {error}",
+                    path.display()
+                ))
+            })?;
+            for entry in children {
+                let entry = entry.map_err(|error| {
+                    ExecutorError::other(format!(
+                        "build ownership hand-over cannot read {}: {error}",
+                        path.display()
+                    ))
+                })?;
+                walk(&entry.path(), false, root_dev, mounts, entries)?;
+            }
+        }
+        Ok(())
+    }
+    walk(path, true, root_meta.dev(), mounts, entries)
+}
+
+/// Refuse multiply linked entries whose links are not all
+/// accounted for inside the approved ownership trees:
+/// chown changes ownership of every name for the inode, so
+/// a hard link outside the trees would extend the hand-over
+/// beyond them. Device and mount checks cannot see this.
+/// Directories cannot be hard-linked and symlinks are
+/// chowned as links, so both are exempt.
+#[cfg(unix)]
+fn refuse_unaccounted_hard_links(entries: &[PathBuf]) -> Result<(), ExecutorError> {
+    use std::os::unix::fs::MetadataExt;
+    let mut accounted: std::collections::BTreeMap<
+        (u64, u64),
+        (u64, std::collections::BTreeSet<PathBuf>),
+    > = std::collections::BTreeMap::new();
+    for entry in entries {
+        let meta = std::fs::symlink_metadata(entry).map_err(|error| {
+            ExecutorError::other(format!(
+                "build ownership hand-over cannot stat {}: {error}",
+                entry.display()
+            ))
+        })?;
+        if meta.is_dir() || meta.file_type().is_symlink() || meta.nlink() <= 1 {
+            continue;
+        }
+        accounted
+            .entry((meta.dev(), meta.ino()))
+            .or_insert_with(|| (meta.nlink(), std::collections::BTreeSet::new()))
+            .1
+            .insert(entry.clone());
+    }
+    for (nlink, paths) in accounted.values() {
+        if *nlink > paths.len() as u64 {
+            let example = paths.iter().next().expect("accounted path");
+            return Err(ExecutorError::other(format!(
+                "build ownership hand-over refuses {}: hard link outside the approved trees",
+                example.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl RootExecutor {
@@ -93,9 +579,19 @@ impl RootExecutor {
             build_uid,
             build_gid,
             engine_marker: None,
+            chroot_build_steps: None,
+            ownership_prepared: false,
             #[cfg(target_os = "linux")]
             helper: std::env::current_exe().ok(),
         }
+    }
+
+    /// Run build steps chrooted into the prepared root,
+    /// handing `trees` (and the build user's home) to the
+    /// build user before the first chrooted build step.
+    pub fn with_chroot_build_steps(mut self, trees: Vec<PathBuf>) -> Self {
+        self.chroot_build_steps = Some(trees);
+        self
     }
 
     /// Replant the engine marker at `relative` with `content`
@@ -103,6 +599,91 @@ impl RootExecutor {
     pub fn with_engine_marker(mut self, relative: PathBuf, content: String) -> Self {
         self.engine_marker = Some((relative, content));
         self
+    }
+
+    /// The build user writes the topdir and its home; both are
+    /// prepared by the engine as root. Hand them over once,
+    /// before the first chrooted build step. A missing or
+    /// symlinked tree, and any chown or read failure, refuses
+    /// naming the ownership hand-over instead of surfacing
+    /// later as an opaque rpmbuild permission failure. Links
+    /// inside the tree are chowned as links
+    /// (`AT_SYMLINK_NOFOLLOW`), never followed, so a planted
+    /// link cannot redirect the chown outside the root.
+    fn prepare_build_ownership(&mut self) -> Result<(), ExecutorError> {
+        if self.ownership_prepared {
+            return Ok(());
+        }
+        let Some(trees) = self.chroot_build_steps.clone() else {
+            self.ownership_prepared = true;
+            return Ok(());
+        };
+        #[cfg(unix)]
+        {
+            fn chown_one(path: &std::path::Path, uid: u32, gid: u32) -> Result<(), ExecutorError> {
+                // Only root can hand ownership over; a non-root
+                // engine already runs as the build user (the
+                // identity drop refuses otherwise), so its
+                // trees need no chown. The shape checks still
+                // ran.
+                if rustix::process::geteuid().as_raw() != 0 {
+                    return Ok(());
+                }
+                rustix::fs::chownat(
+                    rustix::fs::CWD,
+                    path,
+                    Some(rustix::process::Uid::from_raw(uid)),
+                    Some(rustix::process::Gid::from_raw(gid)),
+                    rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+                )
+                .map_err(|error| {
+                    ExecutorError::other(format!(
+                        "build ownership hand-over cannot chown {}: {error}",
+                        path.display()
+                    ))
+                })
+            }
+            // Every component from the root is checked before
+            // any chown, chmod, or creation: an intermediate
+            // symlink planted by an install scriptlet must not
+            // redirect preparation out of the root.
+            let mut all_trees = vec![self.home.clone()];
+            for tree in &trees {
+                if !all_trees.iter().any(|seen| tree.starts_with(seen)) {
+                    all_trees.push(tree.clone());
+                }
+            }
+            for tree in &all_trees {
+                validate_tree_components(&self.root, tree).map_err(ExecutorError::other)?;
+            }
+            let mounts = mount_points()?;
+            let mut entries = Vec::new();
+            for tree in &all_trees {
+                collect_ownership_tree(tree, &mounts, &mut entries)?;
+            }
+            // Before any chown: every multiply linked entry
+            // must have all its links inside these trees.
+            refuse_unaccounted_hard_links(&entries)?;
+            // Chrooted steps need /dev/null (rpmlint,
+            // find-debuginfo) and /dev/fd (brp scripts) with
+            // real device semantics; the helper bind-mounts
+            // the host nodes in its mount namespace. Here the
+            // bind targets and links are prepared, with every
+            // error surfaced.
+            prepare_dev_and_proc(&self.root).map_err(ExecutorError::other)?;
+            for entry in &entries {
+                chown_one(entry, self.build_uid, self.build_gid)?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = trees;
+        }
+        // Marked prepared only once the hand-over succeeded:
+        // a failed attempt retries on the next build step
+        // instead of silently skipping the hand-over.
+        self.ownership_prepared = true;
+        Ok(())
     }
 
     /// Best-effort marker replant: a failure leaves the root
@@ -113,18 +694,20 @@ impl RootExecutor {
             return;
         };
         let marker = self.root.join(&relative);
-        if marker.exists() {
+        if std::fs::symlink_metadata(&marker).is_ok() {
             return;
         }
-        if let Some(parent) = marker.parent() {
-            match std::fs::symlink_metadata(parent) {
-                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-                Ok(_) => return,
-                Err(_) => {
-                    if std::fs::create_dir_all(parent).is_err() {
-                        return;
-                    }
-                }
+        // The parent chain is created component by component:
+        // a symlinked intermediate must not redirect the
+        // marker write out of the root.
+        if let Some(parent) = relative.parent().filter(|p| !p.as_os_str().is_empty()) {
+            #[cfg(unix)]
+            if ensure_dir_no_symlink(&self.root, parent).is_err() {
+                return;
+            }
+            #[cfg(not(unix))]
+            if std::fs::create_dir_all(self.root.join(parent)).is_err() {
+                return;
             }
         }
         let _ = std::fs::OpenOptions::new()
@@ -216,6 +799,21 @@ fn collect_reader(
 }
 
 impl StepExecutor for RootExecutor {
+    fn declare_build_directories(&mut self, directories: &[PathBuf]) {
+        // Only a chroot executor hands trees over; declared
+        // plan directories join the construction-time trees
+        // so SPECS/BUILDROOT/cache are build-user-owned
+        // before the first build step, on every surface.
+        if let Some(trees) = &mut self.chroot_build_steps {
+            for directory in directories {
+                let tree = self.root.join(directory);
+                if !trees.contains(&tree) {
+                    trees.push(tree);
+                }
+            }
+        }
+    }
+
     // Non-unix refuses every step below; the execution body is
     // unreachable there by construction.
     #[cfg_attr(not(unix), allow(unreachable_code, unused_variables))]
@@ -225,6 +823,9 @@ impl StepExecutor for RootExecutor {
         timeout: Option<Duration>,
     ) -> Result<StepOutcome, ExecutorError> {
         self.replant_engine_marker();
+        if self.chroot_build_steps.is_some() && step.phase.is_none() {
+            self.prepare_build_ownership()?;
+        }
         // The step identity is set unconditionally: assuming an
         // identity the engine cannot take fails the spawn, never
         // silently downgrades the step to the engine identity.
@@ -250,6 +851,19 @@ impl StepExecutor for RootExecutor {
         }
         // `None` is the root itself, per the core definition
         // every executor shares.
+        let chroot = self.chroot_build_steps.is_some() && step.phase.is_none();
+        // A login-shell step sources the prepared root's
+        // profile; without the chroot it would source the
+        // host's, leaking host build policy into the build.
+        // Refuse rather than run it under the wrong profile.
+        if step.login_shell && !chroot {
+            return Err(ExecutorError::unsupported(format!(
+                "unsupported: step {:?} declares a login shell, which only the \
+                 chroot executor can source from the prepared root; refusing \
+                 instead of sourcing the host profile",
+                step.id
+            )));
+        }
         let workdir = self.root.join(step.effective_workdir().relative());
         // Root-relative argv and environment paths resolve
         // against the prepared root directory: the root as
@@ -263,27 +877,31 @@ impl StepExecutor for RootExecutor {
         // step text; refuse a root-relative step instead of
         // lossy-rewriting the prefix onto a different tree.
         // Literal steps carry no prefix and run unchanged.
-        let root_prefix = match self.root.to_str() {
-            Some(root) => root.strip_suffix('/').unwrap_or(root),
-            None => {
-                let carries_root_path = step
-                    .command
-                    .args()
-                    .iter()
-                    .chain(step.env.values())
-                    .any(|text| text.has_root_path());
-                if carries_root_path {
-                    return Err(ExecutorError::invocation(format!(
-                        "step {:?}: root directory is not valid UTF-8 and \
+        let root_prefix = if chroot {
+            "/"
+        } else {
+            match self.root.to_str() {
+                Some(root) => root.strip_suffix('/').unwrap_or(root),
+                None => {
+                    let carries_root_path = step
+                        .command
+                        .args()
+                        .iter()
+                        .chain(step.env.values())
+                        .any(|text| text.has_root_path());
+                    if carries_root_path {
+                        return Err(ExecutorError::invocation(format!(
+                            "step {:?}: root directory is not valid UTF-8 and \
                          cannot be carried in step text",
-                        step.id
-                    )));
+                            step.id
+                        )));
+                    }
+                    ""
                 }
-                ""
             }
         };
-        let args = step
-            .command
+        let effective = step.effective_command();
+        let args = effective
             .resolved_args(root_prefix)
             .map_err(|error| ExecutorError::invocation(format!("step {:?}: {error}", step.id)))?;
         let mut resolved_env = Vec::new();
@@ -297,16 +915,54 @@ impl StepExecutor for RootExecutor {
         // On the helper path it travels as argv data and is set
         // after the identity drop, never in the helper process.
         let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
+        // Chrooted steps see the stock in-root PATH, never
+        // the host PATH: a relative or empty host entry
+        // would resolve inside the chroot. Non-chroot steps
+        // keep the host PATH they were invoked with.
         env.insert(
             "PATH".into(),
-            std::env::var_os("PATH").unwrap_or_else(|| {
+            if chroot {
                 "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
-            }),
+            } else {
+                std::env::var_os("PATH").unwrap_or_else(|| {
+                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
+                })
+            },
         );
         // HOME is the build user's home; root steps do not
         // inherit it. A step may still set HOME explicitly.
         if step.run_as == RunAs::BuildUser {
-            env.insert("HOME".into(), self.home.clone().into_os_string());
+            let home = if chroot {
+                match self.home.strip_prefix(&self.root) {
+                    Ok(relative) => PathBuf::from("/").join(relative),
+                    // A home outside the root would point HOME
+                    // at a host path inside the chroot, where
+                    // ~/.rpmmacros and ~/.rpmrc are never read
+                    // and the build silently runs on platform
+                    // macros. Refuse instead of falling back.
+                    Err(_) => {
+                        return Err(ExecutorError::unsupported(
+                            "build user home is outside the prepared root; refusing".into(),
+                        ));
+                    }
+                }
+            } else {
+                self.home.clone()
+            };
+            env.insert("HOME".into(), home.into_os_string());
+        }
+        // Stock `su - <build user>` also sets USER, LOGNAME,
+        // and SHELL; a login-shell step sees the same, so
+        // spec scriptlets reading them match stock. A step
+        // may still set them explicitly below.
+        if step.login_shell {
+            let user = match step.run_as {
+                RunAs::Root => "root",
+                RunAs::BuildUser => "abuild",
+            };
+            env.insert("USER".into(), user.into());
+            env.insert("LOGNAME".into(), user.into());
+            env.insert("SHELL".into(), "/bin/bash".into());
         }
         for (key, value) in resolved_env {
             env.insert(key.into(), value.into());
@@ -324,8 +980,8 @@ impl StepExecutor for RootExecutor {
         #[cfg(target_os = "linux")]
         let mut denial_file: Option<tempfile::NamedTempFile> = None;
         let mut command;
-        if same_identity {
-            command = Command::new(step.command.program());
+        if same_identity && !chroot {
+            command = Command::new(effective.program());
             command.args(&args).env_clear().envs(&env);
         } else {
             #[cfg(not(target_os = "linux"))]
@@ -376,7 +1032,13 @@ impl StepExecutor for RootExecutor {
                     entry.push(value);
                     command.arg(entry);
                 }
-                command.arg("--").arg(step.command.program());
+                if chroot {
+                    command
+                        .arg("--chroot")
+                        .arg(&self.root)
+                        .arg(step.effective_workdir().as_str());
+                }
+                command.arg("--").arg(effective.program());
                 command.args(&args);
                 // No step environment in the helper: it applies the
                 // argv-carried environment after dropping identity.
@@ -397,7 +1059,7 @@ impl StepExecutor for RootExecutor {
         let mut child = command.spawn().map_err(|error| {
             ExecutorError::spawn(format!(
                 "cannot run {:?} in {}: {error}",
-                step.command.program(),
+                effective.program(),
                 workdir.display()
             ))
         })?;
@@ -584,6 +1246,17 @@ fn exec_helper(args: &[OsString]) -> i32 {
         eprintln!("unsupported: malformed {EXEC_AS_TOKEN} program");
         return 125;
     };
+    let (chroot, rest) =
+        if rest.first().map(OsString::as_os_str) == Some(std::ffi::OsStr::new("--chroot")) {
+            let (Some(root), Some(workdir), Some(rest)) = (rest.get(1), rest.get(2), rest.get(3..))
+            else {
+                eprintln!("unsupported: malformed {EXEC_AS_TOKEN} chroot");
+                return 125;
+            };
+            (Some((root.clone(), workdir.clone())), rest)
+        } else {
+            (None, rest)
+        };
     let (Some(separator), Some(program)) = (rest.first(), rest.get(1)) else {
         eprintln!("unsupported: malformed {EXEC_AS_TOKEN} program");
         return 125;
@@ -602,6 +1275,28 @@ fn exec_helper(args: &[OsString]) -> i32 {
             return 125;
         }
     };
+    if let Some((root, workdir)) = &chroot {
+        // A real procfs on the root's /proc, in a private mount
+        // namespace that dies with this helper: brp scripts and
+        // find-debuginfo use process substitution, which needs
+        // /dev/fd -> /proc/self/fd to resolve to live
+        // descriptors. A plain directory cannot provide that.
+        if let Err(message) = mount_root_proc(&PathBuf::from(root)) {
+            let _ = writeln!(report, "unsupported\t{message}");
+            return 125;
+        }
+        // Chroot before the identity drop: chroot needs root,
+        // the step program and its libraries live in the root.
+        if let Err(error) = nix::unistd::chroot(&PathBuf::from(root))
+            .and_then(|()| nix::unistd::chdir(std::path::Path::new(workdir)))
+        {
+            let _ = writeln!(
+                report,
+                "unsupported\tunsupported: chroot into {root:?} denied: {error}; refusing"
+            );
+            return 125;
+        }
+    }
     if let Err(message) = drop_identity(uid, gid) {
         let _ = writeln!(report, "unsupported\t{message}");
         return 125;
@@ -625,6 +1320,103 @@ fn exec_helper(args: &[OsString]) -> i32 {
     let error = command.exec();
     let _ = writeln!(report, "spawn\tcannot run {program:?}: {error}");
     125
+}
+
+/// Mount procfs on `<root>/proc` and bind-mount the real
+/// device nodes over `<root>/dev/*` in a private mount
+/// namespace. The namespace is this helper's alone: the
+/// mounts never reach the engine or worker mount table and
+/// die when the step process exits, so root cleanup never
+/// walks a live procfs. A denied bind refuses the step
+/// instead of running it against plain files with wrong
+/// device semantics.
+#[cfg(target_os = "linux")]
+fn mount_root_proc(root: &Path) -> Result<(), String> {
+    use std::os::unix::fs::FileTypeExt;
+
+    use nix::mount::{MsFlags, mount};
+    use nix::sched::{CloneFlags, unshare};
+    // Component-checked before any mount: a symlinked dev or
+    // proc planted since preparation must not redirect a
+    // mount out of the root.
+    prepare_dev_and_proc(root)?;
+    unshare(CloneFlags::CLONE_NEWNS).map_err(|error| {
+        format!(
+            "unsupported: unshare(CLONE_NEWNS) denied before chroot into {root:?}: \
+             {error}; refusing instead of running without /proc"
+        )
+    })?;
+    mount(
+        None::<&str>,
+        "/",
+        None::<&str>,
+        MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+        None::<&str>,
+    )
+    .map_err(|error| {
+        format!(
+            "unsupported: making mounts private denied before chroot into {root:?}: \
+             {error}; refusing instead of leaking the proc mount"
+        )
+    })?;
+    let proc = root.join("proc");
+    mount(
+        Some("proc"),
+        &proc,
+        Some("proc"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+        None::<&str>,
+    )
+    .map_err(|error| {
+        format!(
+            "unsupported: mounting procfs on {} denied: {error}; \
+             refusing instead of running without /proc",
+            proc.display()
+        )
+    })?;
+    for name in DEV_NODES {
+        let source = PathBuf::from("/dev").join(name);
+        let target = root.join("dev").join(name);
+        let source_meta = std::fs::metadata(&source).map_err(|error| {
+            format!(
+                "unsupported: host device {} is unavailable: {error}; \
+                 refusing instead of a plain file",
+                source.display()
+            )
+        })?;
+        if !source_meta.file_type().is_char_device() {
+            return Err(format!(
+                "unsupported: host {} is not a character device; \
+                 refusing instead of a plain file",
+                source.display()
+            ));
+        }
+        mount(
+            Some(&source),
+            &target,
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .and_then(|()| {
+            mount(
+                None::<&str>,
+                &target,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+                None::<&str>,
+            )
+        })
+        .map_err(|error| {
+            format!(
+                "unsupported: bind-mounting {} on {} denied: {error}; \
+                 refusing instead of a plain file",
+                source.display(),
+                target.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// The engine-owned identity drop: `setgroups([])`, then
@@ -728,6 +1520,269 @@ mod tests {
                 .output
                 .contains(&dir.path().canonicalize().unwrap().display().to_string())
         );
+    }
+
+    #[test]
+    fn login_shell_step_refuses_without_chroot() {
+        // Without the chroot a login shell would source the
+        // host profile; the step refuses instead of running
+        // under host build policy.
+        let dir = tempfile::tempdir().unwrap();
+        let mut executor = executor(dir.path());
+        let error = executor
+            .run_step(&step("true", &[]).with_login_shell(true), None)
+            .unwrap_err();
+        assert_eq!(error.kind, ExecutorErrorKind::Unsupported);
+        assert!(error.message.contains("login shell"), "{error}");
+    }
+
+    #[test]
+    fn ownership_walk_refuses_mount_crossings() {
+        // A mounted subtree under the tree (same-device bind
+        // mount included: the device number does not change)
+        // refuses before any chown; the tree root itself may
+        // be a mount point.
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("top");
+        std::fs::create_dir_all(tree.join("mounted/inner")).unwrap();
+        std::fs::write(tree.join("file"), "x").unwrap();
+        let mounts: std::collections::BTreeSet<PathBuf> =
+            [tree.join("mounted").canonicalize().unwrap()].into();
+        let mut entries = Vec::new();
+        let error = collect_ownership_tree(&tree, &mounts, &mut entries).unwrap_err();
+        assert!(error.message.contains("mount crossing"), "{error}");
+        // A bind-mounted regular file crosses too.
+        let mounts: std::collections::BTreeSet<PathBuf> =
+            [tree.join("file").canonicalize().unwrap()].into();
+        let mut entries = Vec::new();
+        let error = collect_ownership_tree(&tree, &mounts, &mut entries).unwrap_err();
+        assert!(error.message.contains("mount crossing"), "{error}");
+        // A subdir bind-mounted to the tree root is a
+        // crossing, not the root itself.
+        let mounts: std::collections::BTreeSet<PathBuf> = [
+            tree.join("mounted").canonicalize().unwrap(),
+            tree.canonicalize().unwrap(),
+        ]
+        .into();
+        let mut entries = Vec::new();
+        assert!(collect_ownership_tree(&tree, &mounts, &mut entries).is_err());
+        // Root-as-mount is the intended tree, not a crossing.
+        let mounts: std::collections::BTreeSet<PathBuf> = [tree.canonicalize().unwrap()].into();
+        let mut entries = Vec::new();
+        collect_ownership_tree(&tree, &mounts, &mut entries).unwrap();
+        assert!(entries.contains(&tree.join("file")));
+    }
+
+    #[test]
+    fn dev_placeholder_hard_link_outside_root_refuses() {
+        // A reused root's plain /dev placeholder can share
+        // an inode with a file outside the root; truncating
+        // or chmodding it would modify the external file.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("dev")).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "keep").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::hard_link(&outside, root.join("dev/null")).unwrap();
+        let error = prepare_dev_and_proc(&root).unwrap_err();
+        assert!(error.contains("hard link"), "{error}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // A private placeholder still truncates and chmods.
+        std::fs::remove_file(root.join("dev/null")).unwrap();
+        std::fs::write(root.join("dev/null"), "stale").unwrap();
+        prepare_dev_and_proc(&root).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("dev/null")).unwrap(), "");
+    }
+
+    #[test]
+    fn ownership_handover_refuses_unaccounted_hard_links() {
+        // chown changes every name for the inode: a file in
+        // the ownership tree hard-linked outside it refuses
+        // before any chown; links all inside the tree pass.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let home = root.join("home/abuild");
+        let topdir = root.join("top");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&topdir).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "keep").unwrap();
+        std::fs::hard_link(&outside, topdir.join("file")).unwrap();
+        let mut executor = RootExecutor::new(
+            root.clone(),
+            home.clone(),
+            current_id("-u"),
+            current_id("-g"),
+        )
+        .with_chroot_build_steps(vec![topdir.clone()]);
+        let error = executor.run_step(&step("true", &[]), None).unwrap_err();
+        assert!(error.message.contains("hard link"), "{error}");
+        // Both links inside the approved tree: accounted.
+        std::fs::remove_file(topdir.join("file")).unwrap();
+        std::fs::write(topdir.join("file"), "x").unwrap();
+        std::fs::hard_link(topdir.join("file"), topdir.join("alias")).unwrap();
+        let mut executor = RootExecutor::new(
+            root.clone(),
+            home.clone(),
+            current_id("-u"),
+            current_id("-g"),
+        )
+        .with_chroot_build_steps(vec![topdir.clone()]);
+        let outcome = executor.run_step(&step("true", &[]), None);
+        if let Err(error) = &outcome {
+            assert!(!error.message.contains("ownership"), "{error}");
+        }
+    }
+
+    #[test]
+    fn build_ownership_handover_refuses_symlink_and_missing_topdir() {
+        // The hand-over names its topdir, refuses a symlinked
+        // or missing tree instead of silently skipping it, and
+        // runs once: a symlink planted by the first build step
+        // does not re-trigger the walk.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let home = root.join("home/abuild");
+        let topdir = root.join("top");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&topdir).unwrap();
+        std::fs::write(topdir.join("file"), "x").unwrap();
+        let mut executor = RootExecutor::new(
+            root.clone(),
+            home.clone(),
+            current_id("-u"),
+            current_id("-g"),
+        )
+        .with_chroot_build_steps(vec![topdir.clone()]);
+        // Chroot steps cannot run in the test root; the
+        // hand-over runs first, so a shape refusal surfaces
+        // before any chroot attempt. A sound tree passes the
+        // hand-over and fails only at the chroot/identity
+        // stage, never with an ownership error.
+        let outcome = executor.run_step(&step("true", &[]), None);
+        if let Err(error) = &outcome {
+            assert!(!error.message.contains("ownership"), "{error}");
+        }
+        // The hand-over runs once: removing the topdir after a
+        // successful hand-over does not re-trigger it.
+        std::fs::remove_dir_all(&topdir).unwrap();
+        let outcome = executor.run_step(&step("true", &[]), None);
+        if let Err(error) = &outcome {
+            assert!(!error.message.contains("ownership"), "{error}");
+        }
+        std::fs::create_dir_all(&topdir).unwrap();
+        // Missing topdir refuses naming ownership. The failure
+        // does not mark the hand-over prepared: the next step
+        // retries it, refuses the symlinked topdir planted
+        // meanwhile, and passes once a sound tree is in place.
+        let missing = root.join("missing-top");
+        let mut executor = RootExecutor::new(
+            root.clone(),
+            home.clone(),
+            current_id("-u"),
+            current_id("-g"),
+        )
+        .with_chroot_build_steps(vec![missing.clone()]);
+        let error = executor.run_step(&step("true", &[]), None).unwrap_err();
+        assert!(error.message.contains("ownership"), "{error}");
+        let elsewhere_top = dir.path().join("elsewhere-top");
+        std::fs::create_dir_all(&elsewhere_top).unwrap();
+        std::os::unix::fs::symlink(&elsewhere_top, &missing).unwrap();
+        let error = executor.run_step(&step("true", &[]), None).unwrap_err();
+        assert!(error.message.contains("ownership"), "{error}");
+        std::fs::remove_file(&missing).unwrap();
+        std::fs::create_dir_all(&missing).unwrap();
+        let outcome = executor.run_step(&step("true", &[]), None);
+        if let Err(error) = &outcome {
+            assert!(!error.message.contains("ownership"), "{error}");
+        }
+        // Symlinked home refuses naming ownership; the target
+        // is never chowned through the link.
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &home).unwrap();
+        let mut executor =
+            RootExecutor::new(root.clone(), home, current_id("-u"), current_id("-g"))
+                .with_chroot_build_steps(vec![topdir]);
+        let error = executor.run_step(&step("true", &[]), None).unwrap_err();
+        assert!(error.message.contains("ownership"), "{error}");
+    }
+
+    #[test]
+    fn build_ownership_handover_refuses_intermediate_symlinks() {
+        // Install scriptlets run before the first build step
+        // and can plant intermediate symlinks: usr -> elsewhere
+        // must not redirect the topdir chown, a dev/null link
+        // must not redirect the chmod, and a proc link must
+        // not redirect proc preparation, all out of the root.
+        use std::os::unix::fs::PermissionsExt;
+        let sound = |dir: &std::path::Path| {
+            let root = dir.join("root");
+            std::fs::create_dir_all(root.join("home/abuild")).unwrap();
+            std::fs::create_dir_all(root.join("usr/src/packages")).unwrap();
+            root
+        };
+        let executor_for = |root: &std::path::Path| {
+            RootExecutor::new(
+                root.to_owned(),
+                root.join("home/abuild"),
+                current_id("-u"),
+                current_id("-g"),
+            )
+            .with_chroot_build_steps(vec![root.join("usr/src/packages")])
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = sound(dir.path());
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("src/packages")).unwrap();
+        std::fs::remove_dir_all(root.join("usr")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("usr")).unwrap();
+        let error = executor_for(&root)
+            .run_step(&step("true", &[]), None)
+            .unwrap_err();
+        assert!(error.message.contains("symlink"), "{error}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = sound(dir.path());
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "keep").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::create_dir_all(root.join("dev")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("dev/null")).unwrap();
+        let error = executor_for(&root)
+            .run_step(&step("true", &[]), None)
+            .unwrap_err();
+        assert!(error.message.contains("symlink"), "{error}");
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = sound(dir.path());
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("proc")).unwrap();
+        let error = executor_for(&root)
+            .run_step(&step("true", &[]), None)
+            .unwrap_err();
+        assert!(error.message.contains("symlink"), "{error}");
+        assert!(!elsewhere.join("self").exists());
     }
 
     #[test]

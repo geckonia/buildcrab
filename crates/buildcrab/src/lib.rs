@@ -64,9 +64,10 @@ pub enum Command {
     },
 }
 
-/// Registry with every implemented recipe backend. Claimed entries
-/// stay empty until a backend's dual-run corpus is clean, so the
-/// engine refuses real builds fail-closed meanwhile.
+/// Registry with every implemented recipe backend. The rpm
+/// backend carries the claimed Tumbleweed (openSUSE:Factory)
+/// x86_64 entry, gated on its dual-run evidence; every other
+/// format/distro/arch refuses real builds fail-closed.
 pub fn registry() -> Result<Registry, BackendError> {
     let mut registry = Registry::new();
     registry.register(Box::new(RpmBackend::new()))?;
@@ -236,16 +237,20 @@ mod tests {
     use buildcrab_core::engine;
 
     #[test]
-    fn registry_info_lists_all_backends_unclaimed() {
+    fn registry_info_lists_claimed_rpm_tumbleweed_only() {
         let registry = registry().unwrap();
         let info = engine::info(&registry).unwrap();
         let ids: Vec<&str> = info.backends().iter().map(|backend| backend.id()).collect();
         assert_eq!(ids, ["apk", "arch", "deb", "flatpak", "rpm"]);
-        assert!(
-            info.backends()
-                .iter()
-                .all(|backend| backend.claimed().is_empty())
-        );
+        for backend in info.backends() {
+            if backend.id() == "rpm" {
+                assert_eq!(backend.claimed().len(), 1);
+                assert_eq!(backend.claimed()[0].distro(), "openSUSE:Factory");
+                assert_eq!(backend.claimed()[0].arches(), ["x86_64"]);
+            } else {
+                assert!(backend.claimed().is_empty(), "{}", backend.id());
+            }
+        }
         assert_eq!(info.contract_range().min(), 1);
         assert_eq!(info.contract_range().max(), 1);
     }

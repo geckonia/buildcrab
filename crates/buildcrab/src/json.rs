@@ -92,8 +92,21 @@ pub fn run_run(request_path: &Path, verdict_path: &Path, registry: &Registry) ->
                     Some(user) => (user.uid(), user.gid()),
                     None => (DEFAULT_BUILD_UID, DEFAULT_BUILD_GID),
                 };
+                // Same prepared-root contract as the OBS
+                // surface: build steps chroot into the root
+                // (a login-shell step sources the root
+                // profile, never the host's), install steps
+                // stay on the host. The layout directories
+                // are handed to the build user first.
                 let mut executor =
-                    RootExecutor::new(layout.root().to_owned(), layout.home_dir(), uid, gid);
+                    RootExecutor::new(layout.root().to_owned(), layout.home_dir(), uid, gid)
+                        .with_chroot_build_steps(vec![
+                            layout.sources_dir(),
+                            layout.build_dir(),
+                            layout.other_dir(),
+                            layout.rpms_dir(),
+                            layout.srpms_dir(),
+                        ]);
                 engine::run(&request, registry, &mut executor)
             }
             Err(verdict) => *verdict,
@@ -141,11 +154,16 @@ mod tests {
             .map(|backend| backend["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["apk", "arch", "deb", "flatpak", "rpm"]);
-        assert!(value["backends"].as_array().unwrap().iter().all(|backend| {
-            backend["claimed"]
-                .as_array()
-                .is_none_or(|claimed| claimed.is_empty())
-        }));
+        for backend in value["backends"].as_array().unwrap() {
+            let empty = Vec::new();
+            let claimed = backend["claimed"].as_array().unwrap_or(&empty);
+            if backend["id"] == "rpm" {
+                assert_eq!(claimed.len(), 1);
+                assert_eq!(claimed[0]["distro"], "openSUSE:Factory");
+            } else {
+                assert!(claimed.is_empty(), "{}", backend["id"]);
+            }
+        }
     }
 
     #[test]
@@ -254,6 +272,45 @@ mod tests {
                 .as_bool()
                 .is_none_or(|unchanged| !unchanged)
         );
+    }
+
+    #[test]
+    fn run_claimed_request_reaches_build_step_execution() {
+        // The claimed rpm plan's build step declares a login
+        // shell; the JSON executor must carry it into the
+        // prepared root (chroot), not refuse it for sourcing
+        // the host profile. The unit root has no rpmbuild,
+        // so execution fails at the chroot/identity stage —
+        // never with the login-shell refusal.
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(
+            sources.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n\n%description\ndemo\n\n%files\n",
+        )
+        .unwrap();
+        let request = serde_json::json!({
+            "contract_version": 1,
+            "backend": "rpm",
+            "recipe": "demo.spec",
+            "sources": sources,
+            "arch": "x86_64",
+            "distro": {"id": "openSUSE:Factory"},
+            "root_layout": {"root": dir.path().join("root")},
+        });
+        let request_path = dir.path().join("request.json");
+        fs::write(&request_path, request.to_string()).unwrap();
+        let verdict_path = dir.path().join("verdict.json");
+        let _ = run_run(&request_path, &verdict_path, &registry().unwrap());
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&verdict_path).unwrap()).unwrap();
+        let text = value.to_string();
+        assert!(
+            !text.contains("login shell"),
+            "claimed JSON request refused at the login shell: {text}"
+        );
+        assert_eq!(value["stage"], "build", "{text}");
     }
 
     #[test]

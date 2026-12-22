@@ -1488,51 +1488,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
     if source.ends_with('\n') {
         physical.pop();
     }
-    let mut scanner = Scanner {
-        recursion: Cell::new(0),
-        tainted: HashMap::new(),
-        defined: HashSet::new(),
-        bodies: HashMap::new(),
-        parametric_bodies: HashMap::new(),
-        depth: 0,
-        in_preamble: true,
-        branch_stack: Vec::new(),
-        suppress_registration: false,
-        fragment_cache: RefCell::new(HashMap::new()),
-        empty_cache: RefCell::new(HashMap::new()),
-        must_cache: RefCell::new(HashMap::new()),
-        cycle_hits: Cell::new(0),
-        newline_cache: RefCell::new(HashMap::new()),
-        executed_defining: RefCell::new(HashSet::new()),
-        local_define_depth: Cell::new(0),
-        defines_cache: RefCell::new(HashMap::new()),
-        references_cache: RefCell::new(HashMap::new()),
-        undefined_referenced: RefCell::new(HashSet::new()),
-        empty_arg_cache: RefCell::new(HashMap::new()),
-        must_arg_cache: RefCell::new(HashMap::new()),
-        work: Cell::new(0),
-        work_exceeded: Cell::new(false),
-        defined_certain: HashSet::new(),
-        undefined_certain: HashSet::new(),
-        maybe_names: HashSet::new(),
-        uncertain_names: HashSet::new(),
-        conditional_names: HashSet::new(),
-        underlying_levels: HashMap::new(),
-        underlying_pops: HashMap::new(),
-        body_levels: HashMap::new(),
-        tag_registered: HashSet::new(),
-        underlying_gone: HashSet::new(),
-        registration_level: false,
-        source_max: None,
-        patch_max: None,
-        source_certain_max: None,
-        patch_certain_max: None,
-        source_uncertain: false,
-        patch_uncertain: false,
-        spliced_tag_unmodelled: false,
-        consumed_package_positions: Vec::new(),
-        literal_package_headers: 0,
-    };
+    let mut scanner = Scanner::new();
     let mut lines = Vec::with_capacity(physical.len());
     let mut include_present = false;
     let mut package_headers = Vec::new();
@@ -2698,6 +2654,57 @@ fn name_target(name: &str) -> Option<Option<Target>> {
 }
 
 impl Scanner {
+    /// The starting state `scan_spec` scans from; test
+    /// helpers construct through here so they exercise
+    /// the same initial values production does.
+    fn new() -> Self {
+        Self {
+            recursion: Cell::new(0),
+            tainted: HashMap::new(),
+            defined: HashSet::new(),
+            bodies: HashMap::new(),
+            parametric_bodies: HashMap::new(),
+            depth: 0,
+            in_preamble: true,
+            branch_stack: Vec::new(),
+            suppress_registration: false,
+            fragment_cache: RefCell::new(HashMap::new()),
+            empty_cache: RefCell::new(HashMap::new()),
+            must_cache: RefCell::new(HashMap::new()),
+            cycle_hits: Cell::new(0),
+            newline_cache: RefCell::new(HashMap::new()),
+            executed_defining: RefCell::new(HashSet::new()),
+            local_define_depth: Cell::new(0),
+            defines_cache: RefCell::new(HashMap::new()),
+            references_cache: RefCell::new(HashMap::new()),
+            undefined_referenced: RefCell::new(HashSet::new()),
+            empty_arg_cache: RefCell::new(HashMap::new()),
+            must_arg_cache: RefCell::new(HashMap::new()),
+            work: Cell::new(0),
+            work_exceeded: Cell::new(false),
+            defined_certain: HashSet::new(),
+            undefined_certain: HashSet::new(),
+            maybe_names: HashSet::new(),
+            uncertain_names: HashSet::new(),
+            conditional_names: HashSet::new(),
+            underlying_levels: HashMap::new(),
+            underlying_pops: HashMap::new(),
+            body_levels: HashMap::new(),
+            tag_registered: HashSet::new(),
+            underlying_gone: HashSet::new(),
+            registration_level: false,
+            source_max: None,
+            patch_max: None,
+            source_certain_max: None,
+            patch_certain_max: None,
+            source_uncertain: false,
+            patch_uncertain: false,
+            spliced_tag_unmodelled: false,
+            consumed_package_positions: Vec::new(),
+            literal_package_headers: 0,
+        }
+    }
+
     /// Enter one nested-descent level; false past the bound.
     fn enter(&self) -> bool {
         let depth = self.recursion.get() + 1;
@@ -6194,6 +6201,13 @@ mod tests {
         format!("Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n{body}")
     }
 
+    /// Index of the first body line in `spec(body)`,
+    /// derived from the fixture so adding a header line
+    /// cannot silently shift every offset assertion.
+    fn first_body_line() -> usize {
+        spec("").lines().count()
+    }
+
     #[test]
     fn composed_section_names_refuse() {
         for form in [
@@ -7304,7 +7318,7 @@ mod tests {
     ) {
         let text = spec(form);
         let scan = scan_spec(&text);
-        let line = &scan.lines[5 + offset];
+        let line = &scan.lines[first_body_line() + offset];
         assert_eq!(
             hazard_pair(&line.hazards.changelog),
             changelog,
@@ -7836,8 +7850,12 @@ mod tests {
             "%description\ndemo\n%package sub\nSummary: s\n%CHANGELOG\n- x\n%changelogx\n %package other\n\t%description\n",
         );
         let scan = scan_spec(&text);
-        let sections: Vec<Option<&str>> =
-            scan.lines.iter().skip(5).map(|line| line.section).collect();
+        let sections: Vec<Option<&str>> = scan
+            .lines
+            .iter()
+            .skip(first_body_line())
+            .map(|line| line.section)
+            .collect();
         assert_eq!(
             sections,
             vec![
@@ -7852,9 +7870,12 @@ mod tests {
                 None,
             ]
         );
-        assert_eq!(scan.lines[9].directive, Some(("CHANGELOG", "")));
-        assert_eq!(scan.lines[12].directive, None);
-        assert_eq!(scan.lines[13].directive, None);
+        assert_eq!(
+            scan.lines[first_body_line() + 4].directive,
+            Some(("CHANGELOG", ""))
+        );
+        assert_eq!(scan.lines[first_body_line() + 7].directive, None);
+        assert_eq!(scan.lines[first_body_line() + 8].directive, None);
         assert_eq!(scan.package_headers, vec![false]);
         assert_eq!(scan.package_build_arch_conditional, vec![false]);
         assert!(!scan.build_arch_conditional);
@@ -7872,7 +7893,7 @@ mod tests {
         let depths: Vec<i32> = scan
             .lines
             .iter()
-            .skip(5)
+            .skip(first_body_line())
             .map(|line| line.conditional_depth)
             .collect();
         assert_eq!(depths, vec![0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1]);
@@ -7885,7 +7906,12 @@ mod tests {
         let text =
             spec("# hi\n%dnl gone\n%dnlx hi\n%define a b \\\ncont \\\nmore\n%global g h\nplain\n");
         let scan = scan_spec(&text);
-        let kinds: Vec<LineKind> = scan.lines.iter().skip(5).map(|line| line.kind).collect();
+        let kinds: Vec<LineKind> = scan
+            .lines
+            .iter()
+            .skip(first_body_line())
+            .map(|line| line.kind)
+            .collect();
         assert_eq!(
             kinds,
             vec![
@@ -7899,9 +7925,12 @@ mod tests {
                 LineKind::Normal,
             ]
         );
-        assert_eq!(scan.lines[6].directive, Some(("dnl", " gone")));
-        assert_eq!(scan.lines[9].directive, None);
-        assert_eq!(scan.lines[9].section, None);
+        assert_eq!(
+            scan.lines[first_body_line() + 1].directive,
+            Some(("dnl", " gone"))
+        );
+        assert_eq!(scan.lines[first_body_line() + 4].directive, None);
+        assert_eq!(scan.lines[first_body_line() + 4].section, None);
 
         // BuildArch inside a conditional: the main package
         // before any %package, then per-package slots; a
@@ -7954,26 +7983,35 @@ mod tests {
         let scan = scan_spec(&text);
         assert!(scan.include_present);
         assert_eq!(
-            hazard_pair(&scan.lines[5].hazards.changelog),
+            hazard_pair(&scan.lines[first_body_line()].hazards.changelog),
             Some((HazardKind::Include, "%include"))
         );
-        assert_eq!(hazard_pair(&scan.lines[6].hazards.changelog), None);
-        assert_eq!(hazard_pair(&scan.lines[7].hazards.changelog), None);
         assert_eq!(
-            hazard_pair(&scan.lines[8].hazards.changelog),
+            hazard_pair(&scan.lines[first_body_line() + 1].hazards.changelog),
+            None
+        );
+        assert_eq!(
+            hazard_pair(&scan.lines[first_body_line() + 2].hazards.changelog),
+            None
+        );
+        assert_eq!(
+            hazard_pair(&scan.lines[first_body_line() + 3].hazards.changelog),
             Some((HazardKind::Include, "%{load:...}"))
         );
-        assert!(scan.lines[5].hazards.include);
-        assert!(!scan.lines[6].hazards.include);
+        assert!(scan.lines[first_body_line()].hazards.include);
+        assert!(!scan.lines[first_body_line() + 1].hazards.include);
 
         // %sourcelist/%patchlist are sections; entries
         // register the next index (probed by body emptiness
         // in the registration cases).
         let text = spec("%sourcelist\na.tar.gz\n%patchlist\na.patch\n%description\ndemo\n");
         let scan = scan_spec(&text);
-        assert_eq!(scan.lines[5].section, Some("sourcelist"));
-        assert_eq!(scan.lines[7].section, Some("patchlist"));
-        assert_eq!(scan.lines[9].section, Some("description"));
+        assert_eq!(scan.lines[first_body_line()].section, Some("sourcelist"));
+        assert_eq!(scan.lines[first_body_line() + 2].section, Some("patchlist"));
+        assert_eq!(
+            scan.lines[first_body_line() + 4].section,
+            Some("description")
+        );
     }
 
     #[test]
@@ -8094,51 +8132,7 @@ mod tests {
         assert_eq!(scan.package_headers, vec![true]);
     }
     fn test_scanner() -> Scanner {
-        Scanner {
-            recursion: Cell::new(0),
-            tainted: HashMap::new(),
-            defined: HashSet::new(),
-            bodies: HashMap::new(),
-            parametric_bodies: HashMap::new(),
-            depth: 0,
-            in_preamble: true,
-            branch_stack: Vec::new(),
-            suppress_registration: false,
-            fragment_cache: RefCell::new(HashMap::new()),
-            empty_cache: RefCell::new(HashMap::new()),
-            must_cache: RefCell::new(HashMap::new()),
-            cycle_hits: Cell::new(0),
-            newline_cache: RefCell::new(HashMap::new()),
-            executed_defining: RefCell::new(HashSet::new()),
-            local_define_depth: Cell::new(0),
-            defines_cache: RefCell::new(HashMap::new()),
-            references_cache: RefCell::new(HashMap::new()),
-            undefined_referenced: RefCell::new(HashSet::new()),
-            empty_arg_cache: RefCell::new(HashMap::new()),
-            must_arg_cache: RefCell::new(HashMap::new()),
-            work: Cell::new(0),
-            work_exceeded: Cell::new(false),
-            defined_certain: HashSet::new(),
-            undefined_certain: HashSet::new(),
-            maybe_names: HashSet::new(),
-            uncertain_names: HashSet::new(),
-            conditional_names: HashSet::new(),
-            underlying_levels: HashMap::new(),
-            underlying_pops: HashMap::new(),
-            body_levels: HashMap::new(),
-            tag_registered: HashSet::new(),
-            underlying_gone: HashSet::new(),
-            registration_level: false,
-            source_max: None,
-            patch_max: None,
-            source_certain_max: None,
-            patch_certain_max: None,
-            source_uncertain: false,
-            patch_uncertain: false,
-            spliced_tag_unmodelled: false,
-            consumed_package_positions: Vec::new(),
-            literal_package_headers: 0,
-        }
+        Scanner::new()
     }
 
     fn all_taint() -> Taint {

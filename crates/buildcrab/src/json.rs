@@ -262,4 +262,22 @@ mod tests {
         assert_eq!(parent_dir(Path::new("/info.json")), Path::new("/"));
         assert_eq!(parent_dir(Path::new("info.json")), Path::new("."));
     }
+
+    #[test]
+    fn refusal_verdict_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("verdict.json");
+        write_refusal_verdict(&path, "internal error; refusing");
+        let text = fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["outcome"], "failure");
+        assert_eq!(value["stage"], "init");
+        assert_eq!(value["error_kind"], "engine");
+        assert_eq!(value["diagnostic"], "internal error; refusing");
+        assert_eq!(value["engine_version"], engine::ENGINE_VERSION);
+        assert_eq!(value["contract_version"], 1);
+        let unwritable = dir.path().join("missing/verdict.json");
+        write_refusal_verdict(&unwritable, "internal error; refusing");
+        assert!(!unwritable.exists());
+    }
 }

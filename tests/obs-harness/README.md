@@ -231,14 +231,19 @@ total time required; binaries are wiped before each arm's
 rebuild, and binaries predating the request are stale
 evidence and diff); and the log stage-marker sequence
 (started, building, rpmbuild sections, `Wrote:` artifacts,
-finished/failed). The scheduler release counter increments
-between the sequential arms (stock 1.1, engine 2.1): binary
-identity, Wrote markers, and the modelled meta fields
-carrying the counter compare normalized, the SRPM spec
-digest drops and its size compares with the counter digits
-removed (the stamped spec carries the counter), and
-the counter itself is pinned per arm against the
-`_buildenv` release the scheduler assigned. The
+finished/failed). The scheduler release incarnation
+(counter and bcnt) differs between the sequential arms (on
+a fresh instance stock settles at 2.1 and its baseline
+rebuild lands at 2.2, while the engine arm's re-upload of
+the same srcmd5 dispatches no settle build and its baseline
+lands at 4.1): binary identity, Wrote markers, and the
+modelled meta fields carrying the incarnation compare
+normalized, the SRPM spec digest drops and its size
+compares with the incarnation digits removed (the stamped
+spec carries the incarnation), and the incarnation itself
+is pinned per arm against the `_buildenv` release/bcnt the
+scheduler assigned, so an engine rendering a release of its
+own choosing still diffs. The
 `_statistics` download subtree is worker cache state
 between the arms, domain-checked per arm but not
 shape-compared. Meta and payload pair across arms by

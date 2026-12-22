@@ -2270,4 +2270,775 @@ echo gcc
         let summary = parse_spec(&format!("{head}{tail}")).unwrap();
         assert!(!summary.include_present);
     }
+    const HEAD: &str = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n";
+
+    fn preamble_item(tag: Tag, value: TagValue) -> PreambleItem {
+        PreambleItem {
+            tag,
+            qualifiers: Vec::new(),
+            lang: None,
+            value,
+            data: (),
+        }
+    }
+
+    #[test]
+    fn non_ascii_dependency_lines_refuse() {
+        // Dependency values with non-ASCII characters refuse
+        // before the parser, in plain, qualified, and
+        // backslash-continued forms, and on trigger lines.
+        for source in [
+            format!("{HEAD}BuildRequires: café\n"),
+            format!("{HEAD}Requires(post): café\n"),
+            format!("{HEAD}BuildRequires: gcc \\\ncafé\n"),
+            format!("{HEAD}%triggerin -- café\n"),
+        ] {
+            let error = parse_spec(&source).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("spec dependency contains non-ASCII characters"),
+                "{source:?}: {error}"
+            );
+        }
+        // Non-dependency text, a dependency word without its
+        // colon, a continued non-dependency line, and an ASCII
+        // trigger are not dependency input to that guard.
+        for source in [
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: café\nLicense: MIT\n".to_owned(),
+            format!("{HEAD}Requires(foo) café\n"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo \\\ncafé\nLicense: MIT\n".to_owned(),
+            format!("{HEAD}BuildRequires: gcc\nCustom: café\n"),
+            format!("{HEAD}\n%triggerin -- demo\n/bin/true\n"),
+        ] {
+            parse_spec(&source).unwrap();
+        }
+    }
+
+    #[test]
+    fn nesting_bounds_are_exact() {
+        // Each bound refuses past 512 and accepts exactly 512:
+        // macro nesting, conditional nesting, and rich
+        // dependency parentheses.
+        let at_bound = [
+            format!("{HEAD}# {}{}\n", "%{".repeat(512), "}".repeat(512)),
+            format!("{HEAD}{}{}", "%if 1\n".repeat(512), "%endif\n".repeat(512)),
+            format!(
+                "{HEAD}BuildRequires: {}foo{}\n",
+                "(".repeat(512),
+                ")".repeat(512)
+            ),
+        ];
+        for source in at_bound {
+            // Conditional and rich-dependency nesting recurse
+            // in the parser; a test thread stack is smaller
+            // than the bound needs.
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || parse_spec(&source).unwrap())
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+        let past_bound = [
+            format!("{HEAD}# {}\n", "%{".repeat(513)),
+            format!("{HEAD}%%\n# {}\n", "%{".repeat(513)),
+            format!("{HEAD}{}", "%if 1\n".repeat(513)),
+            format!(
+                "{HEAD}BuildRequires: {}foo{}\n",
+                "(".repeat(513),
+                ")".repeat(513)
+            ),
+            // Parentheses accumulate across a continued
+            // dependency value and across an unclosed one.
+            format!("{HEAD}BuildRequires: foo \\\n{}bar\n", "(".repeat(600)),
+            format!(
+                "{HEAD}BuildRequires: {}foo\n{}bar\n",
+                "(".repeat(300),
+                "(".repeat(300)
+            ),
+        ];
+        for source in &past_bound {
+            let error = parse_spec(source).unwrap_err();
+            assert!(
+                error.to_string().contains("macro nesting past 512"),
+                "{error}"
+            );
+        }
+        // Escaped percents, closers, and parentheses outside a
+        // dependency value in declaration position do not nest.
+        for source in [
+            format!("{HEAD}# {}\n", "%%{".repeat(600)),
+            format!("{HEAD}# {}\n", "x%%{".repeat(600)),
+            format!("{HEAD}# {}\n", "%a".repeat(600)),
+            format!("{HEAD}# {}\n", "a{".repeat(600)),
+            format!(
+                "{HEAD}# {}{}{}\n",
+                "%{".repeat(400),
+                "%}".repeat(400),
+                "%{".repeat(200)
+            ),
+            format!(
+                "Name: demo\nVersion: 1\nRelease: 1\nSummary: {}foo\nLicense: MIT\n",
+                "(".repeat(600)
+            ),
+            format!("{HEAD}BuildRequires: foo\nCustom: {}bar\n", "(".repeat(600)),
+            format!(
+                "{HEAD}\n%generate_buildrequires\nRequires: {}foo\n",
+                "(".repeat(600)
+            ),
+            format!(
+                "{HEAD}BuildRequires: {}foo{} {}bar{}\n",
+                "(".repeat(300),
+                ")".repeat(300),
+                "(".repeat(300),
+                ")".repeat(300)
+            ),
+        ] {
+            parse_spec(&source).unwrap();
+        }
+    }
+
+    #[test]
+    fn conditional_package_merge_sources() {
+        // The summary ORs the AST conditional flag with the
+        // literal scan header flag. A conditional %package in
+        // declaration position is a parser error, so it never
+        // reaches the merge; after a section body the AST
+        // surfaces the package unconditional and the scan
+        // marks it. The two operands are never both true
+        // through parse_spec.
+        let error = parse_spec(&format!(
+            "{HEAD}%if 0\n%package sub\nSummary: sub\n%endif\n"
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("rpmspec/E"), "{error}");
+        let summary = parse_spec(&format!(
+            "{HEAD}\n%description\ndemo\n%if 0\n%package sub\nSummary: sub\n%endif\n"
+        ))
+        .unwrap();
+        assert!(summary.packages[0].conditional);
+    }
+
+    #[test]
+    fn modelled_tags_and_sections_are_carried() {
+        let summary = parse_spec(&format!(
+            "{HEAD}BuildConflicts: gcc < 12, make\nIcon: demo.png\n\
+             Source: demo.tar\nPatch: fix.patch\nSource0: a.tar\nSource5: b.tar\n\
+             NoSource0: 5\nPatch2: c.patch\nNoPatch2: 0\nCustomTag: 0\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            summary.build_conflicts,
+            [
+                Dependency {
+                    name: "gcc".into(),
+                    constraint: Some("< 12".into())
+                },
+                Dependency {
+                    name: "make".into(),
+                    constraint: None
+                },
+            ]
+        );
+        assert_eq!(
+            summary.inputs,
+            [
+                SpecInput {
+                    label: "Icon".into(),
+                    value: "demo.png".into()
+                },
+                SpecInput {
+                    label: "Source".into(),
+                    value: "demo.tar".into()
+                },
+                SpecInput {
+                    label: "Patch".into(),
+                    value: "fix.patch".into()
+                },
+                SpecInput {
+                    label: "Source0".into(),
+                    value: "a.tar".into()
+                },
+                SpecInput {
+                    label: "Source5".into(),
+                    value: "b.tar".into()
+                },
+                SpecInput {
+                    label: "Patch2".into(),
+                    value: "c.patch".into()
+                },
+            ]
+        );
+        // The numbered exclusion forms name their number in the
+        // tag; an unknown tag is metadata, not an exclusion.
+        assert_eq!(summary.excluded_sources, [0]);
+        assert_eq!(summary.excluded_patches, [2]);
+
+        let summary = parse_spec(&format!(
+            "{HEAD}%include a.specpart\n%include b.specpart\n\n\
+             %sourcelist\na.tar\nb.tar\n\n%patchlist\nx.patch\ny.patch\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            summary
+                .inputs
+                .iter()
+                .map(|input| input.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "include0",
+                "include1",
+                "sourcelist0",
+                "sourcelist1",
+                "patchlist0",
+                "patchlist1"
+            ]
+        );
+
+        let error = parse_spec(&format!("{HEAD}%foo\n")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("bare top-level macro statement not supported: %foo"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rich_dependencies_and_operators_render() {
+        let summary = parse_spec(&format!(
+            "{HEAD}BuildRequires: (a with b)\nBuildRequires: (a without b)\n\
+             BuildRequires: (a if b)\nBuildRequires: (a if b else c)\n\
+             BuildRequires: (a unless b)\nBuildRequires: (a unless b else c)\n\
+             BuildRequires: a <= 1\nBuildRequires: b = 2\nBuildRequires: c > 3\n\
+             BuildRequires: d != 4\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            summary.build_requires,
+            [
+                Dependency {
+                    name: "(a with b)".into(),
+                    constraint: None
+                },
+                Dependency {
+                    name: "(a without b)".into(),
+                    constraint: None
+                },
+                Dependency {
+                    name: "(a if b)".into(),
+                    constraint: None
+                },
+                Dependency {
+                    name: "(a if b else c)".into(),
+                    constraint: None
+                },
+                Dependency {
+                    name: "(a unless b)".into(),
+                    constraint: None
+                },
+                Dependency {
+                    name: "(a unless b else c)".into(),
+                    constraint: None
+                },
+                Dependency {
+                    name: "a".into(),
+                    constraint: Some("<= 1".into())
+                },
+                Dependency {
+                    name: "b".into(),
+                    constraint: Some("= 2".into())
+                },
+                Dependency {
+                    name: "c".into(),
+                    constraint: Some("> 3".into())
+                },
+                Dependency {
+                    name: "d".into(),
+                    constraint: Some("!= 4".into())
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn conditional_state_does_not_leak() {
+        // A package after a closed conditional is unconditional,
+        // and a BuildArch after a closed conditional inside a
+        // package body is unconditional.
+        let summary = parse_spec(&format!(
+            "{HEAD}%if 0\nBuildRequires: gcc\n%endif\n%package sub\nSummary: sub\n"
+        ))
+        .unwrap();
+        assert!(!summary.packages[0].conditional);
+        let summary = parse_spec(&format!(
+            "{HEAD}\n%package sub\n%if 0\nSummary: sub\n%endif\nBuildArch: noarch\n"
+        ))
+        .unwrap();
+        assert_eq!(summary.packages[0].build_arch, ["noarch"]);
+        assert!(!summary.packages[0].build_arch_conditional);
+
+        // Conditional BuildArch values mark the main package and
+        // the subpackage, across unconditional values between.
+        let summary = parse_spec(&format!(
+            "{HEAD}%if 0\nBuildArch: noarch\n%endif\nBuildArch: x86_64\n\
+             %if 0\nBuildArch: aarch64\n%endif\n\n%package sub\n\
+             %if 0\nBuildArch: noarch\n%endif\nBuildArch: x86_64\n\
+             %if 0\nBuildArch: aarch64\n%endif\n"
+        ))
+        .unwrap();
+        assert_eq!(summary.build_arch, ["noarch", "x86_64", "aarch64"]);
+        assert!(summary.build_arch_conditional);
+        assert_eq!(
+            summary.packages[0].build_arch,
+            ["noarch", "x86_64", "aarch64"]
+        );
+        assert!(summary.packages[0].build_arch_conditional);
+
+        // A VT-indented conditional BuildArch after the
+        // description is not preamble the AST walks; the
+        // literal scan still marks the main architecture
+        // conditional.
+        let summary = parse_spec(&format!(
+            "{HEAD}\n%description\ndemo\n\u{b}%if 0\nBuildArch: noarch\n%endif\n"
+        ))
+        .unwrap();
+        assert!(summary.build_arch.is_empty());
+        assert!(summary.build_arch_conditional);
+
+        // Arch restrictions inside a package body are ignored
+        // there; the main values are carried.
+        let summary = parse_spec(&format!(
+            "{HEAD}ExcludeArch: s390x\nExclusiveArch: x86_64\n\n%package sub\n\
+             ExcludeArch: ppc64le\nExclusiveArch: aarch64\n"
+        ))
+        .unwrap();
+        assert_eq!(summary.exclude_arch, ["s390x"]);
+        assert_eq!(summary.exclusive_arch, ["x86_64"]);
+    }
+
+    #[test]
+    fn package_body_identity_and_os_tags_name_the_tag() {
+        for (source, message) in [
+            (
+                format!("{HEAD}\n%package sub\nName: other\n"),
+                "Name: tag inside a %package body duplicates the main package name",
+            ),
+            (
+                format!("{HEAD}\n%package sub\nVersion: 2\n"),
+                "unsupported construct: Version: tag inside a %package body",
+            ),
+            (
+                format!("{HEAD}\n%package sub\nRelease: 2\n"),
+                "unsupported construct: Release: tag inside a %package body",
+            ),
+            (
+                format!("{HEAD}ExclusiveOS: linux\n"),
+                "unsupported construct: ExclusiveOS: tag",
+            ),
+            (
+                format!("{HEAD}ExcludeOS: windows\n"),
+                "unsupported construct: ExcludeOS: tag",
+            ),
+        ] {
+            let error = parse_spec(&source).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn macro_forms_render_in_inputs() {
+        let summary = parse_spec(&format!(
+            "{HEAD}Source0: %name-%version.tar.gz\n\
+             Source1: %{{lower:DEMO}}.tar.gz\n\
+             Source2: demo%{{!?flavor:-plain}}.tar.gz\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            summary
+                .inputs
+                .iter()
+                .map(|input| input.value.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "%name-%version.tar.gz",
+                "%{lower:DEMO}.tar.gz",
+                "demo%{!?flavor:-plain}.tar.gz"
+            ]
+        );
+    }
+
+    #[test]
+    fn tag_names_are_exact() {
+        for (tag, name) in [
+            (Tag::Source(Some(3)), "Source3"),
+            (Tag::Source(None), "Source"),
+            (Tag::Patch(Some(2)), "Patch2"),
+            (Tag::Patch(None), "Patch"),
+            (Tag::NoSource(1), "NoSource1"),
+            (Tag::NoPatch(4), "NoPatch4"),
+            (Tag::Other("Custom".into()), "Custom"),
+            (Tag::Name, "Name"),
+            (Tag::Version, "Version"),
+            (Tag::Release, "Release"),
+            (Tag::Summary, "Summary"),
+            (Tag::License, "License"),
+            (Tag::URL, "URL"),
+            (Tag::Group, "Group"),
+            (Tag::Epoch, "Epoch"),
+            (Tag::Icon, "Icon"),
+            (Tag::Requires, "Requires"),
+            (Tag::BuildRequires, "BuildRequires"),
+            (Tag::Provides, "Provides"),
+            (Tag::Conflicts, "Conflicts"),
+            (Tag::Obsoletes, "Obsoletes"),
+            (Tag::Recommends, "Recommends"),
+            (Tag::Suggests, "Suggests"),
+            (Tag::Supplements, "Supplements"),
+            (Tag::Enhances, "Enhances"),
+            (Tag::BuildConflicts, "BuildConflicts"),
+            (Tag::OrderWithRequires, "OrderWithRequires"),
+            (Tag::BuildArch, "BuildArch"),
+            (Tag::ExclusiveArch, "ExclusiveArch"),
+            (Tag::ExcludeArch, "ExcludeArch"),
+            (Tag::ExclusiveOS, "ExclusiveOS"),
+            (Tag::ExcludeOS, "ExcludeOS"),
+            (Tag::BuildRoot, "BuildRoot"),
+            (Tag::Distribution, "Distribution"),
+            (Tag::Vendor, "Vendor"),
+            (Tag::Packager, "Packager"),
+            (Tag::AutoReq, "AutoReq"),
+            (Tag::AutoProv, "AutoProv"),
+            (Tag::AutoReqProv, "AutoReqProv"),
+            (Tag::Prefix, "Prefix"),
+            (Tag::Prefixes, "Prefixes"),
+            (Tag::BugURL, "BugURL"),
+            (Tag::ModularityLabel, "ModularityLabel"),
+            (Tag::VCS, "VCS"),
+        ] {
+            assert_eq!(tag_name(&tag), name);
+        }
+    }
+
+    #[test]
+    fn lua_statement_head_and_path_safe_token_are_exact() {
+        for (text, expected) in [
+            ("%lua{print(1)}", true),
+            ("%lua", true),
+            ("%lua print(1)", true),
+            ("  %lua{print(1)}", true),
+            ("%luarocks_build", false),
+            ("%lua_x", false),
+            ("%lu", false),
+            ("lua{print(1)}", false),
+        ] {
+            assert_eq!(is_lua_statement(text), expected, "{text:?}");
+        }
+        for (value, expected) in [
+            ("demo", true),
+            ("demo-1.2+3", true),
+            ("", false),
+            ("a b", false),
+            ("a/b", false),
+            ("a\tb", false),
+            ("a\u{7}b", false),
+        ] {
+            assert_eq!(path_safe_token(value), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn diagnostic_line_only_carries_well_formed_codes() {
+        use rpm_spec::ast::Span;
+        use rpm_spec::parse_result::Diagnostic;
+        let line = |code: Option<&str>| {
+            let mut diagnostic = Diagnostic::warning("recipe text");
+            if let Some(code) = code {
+                diagnostic = diagnostic.with_code(code);
+            }
+            diagnostic_line(&diagnostic)
+        };
+        assert_eq!(line(Some("rpmspec/E1234")), "rpmspec/E1234");
+        assert_eq!(line(Some("rpmspec/W0002")), "rpmspec/W0002");
+        for code in [
+            "rpmspec/X1234",
+            "rpmspec/E123",
+            "rpmspec/E12345",
+            "rpmspec/E123a",
+            "other/E1234",
+            "rpmspec/e1234",
+        ] {
+            assert_eq!(line(Some(code)), "spec parser diagnostic", "{code}");
+        }
+        assert_eq!(line(None), "spec parser diagnostic");
+        let diagnostic = Diagnostic::warning("recipe text")
+            .with_code("rpmspec/E1234")
+            .with_span(Span::new(0, 1, 4, 2, 4, 3));
+        assert_eq!(
+            diagnostic_line(&diagnostic),
+            "rpmspec/E1234 at line 4, column 2"
+        );
+        let diagnostic = Diagnostic::warning("recipe text")
+            .with_code("rpmspec/E123")
+            .with_span(Span::new(0, 1, 4, 2, 4, 3));
+        assert_eq!(
+            diagnostic_line(&diagnostic),
+            "spec parser diagnostic at line 4, column 2"
+        );
+    }
+
+    #[test]
+    fn scalar_validation_macro_segments() {
+        let grammar = ScalarGrammar::PackageName { absolute: true };
+        for value in [
+            "demo",
+            "%foo",
+            "%?foo",
+            "%!?foo",
+            "%foo_bar",
+            "%foo-bar",
+            "%{foo}",
+            "%{?foo:bar}",
+            "%(echo)",
+            "%[1+2]",
+            "demo%{flavor}",
+        ] {
+            validate_literal_scalar("Name", value, grammar).unwrap();
+        }
+        for value in [
+            "", "%%", "%", "%-foo", "%{}", "%{?}", "%{foo", "%foo bar", "-demo",
+        ] {
+            assert!(
+                validate_literal_scalar("Name", value, grammar).is_err(),
+                "{value:?}"
+            );
+        }
+        for value in ["%{lua:print(1)}", "%gsub", "%gsub-foo", "%{gsub:a:b:c}"] {
+            let error = validate_literal_scalar("Name", value, grammar).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{value:?}: {error}"
+            );
+        }
+        // An empty first literal segment does not consume the
+        // leading-character check for the segment after it.
+        let text = Text {
+            segments: vec![
+                TextSegment::Literal(String::new()),
+                TextSegment::Literal("-demo".into()),
+            ],
+        };
+        assert!(validate_scalar_text("Name", &text, grammar).is_err());
+        let text = Text {
+            segments: vec![
+                TextSegment::Literal("  ".into()),
+                TextSegment::Literal("demo".into()),
+            ],
+        };
+        validate_scalar_text("Name", &text, grammar).unwrap();
+    }
+
+    #[test]
+    fn arch_values_and_empty_tag_shapes() {
+        let item = preamble_item(Tag::BuildArch, TagValue::Text(Text::from("noarch x86_64")));
+        assert_eq!(
+            arch_values("BuildArch", &item).unwrap(),
+            ["noarch", "x86_64"]
+        );
+        for value in [
+            TagValue::ArchList(Vec::new()),
+            TagValue::ArchList(vec![Text::from("")]),
+            TagValue::Text(Text::from("")),
+            TagValue::Number(0),
+        ] {
+            let item = preamble_item(Tag::BuildArch, value);
+            assert!(arch_values("BuildArch", &item).is_err());
+        }
+        assert!(tag_value_empty(&preamble_item(
+            Tag::Summary,
+            TagValue::Text(Text::from(""))
+        )));
+        assert!(tag_value_empty(&preamble_item(
+            Tag::BuildArch,
+            TagValue::ArchList(vec![Text::from("")])
+        )));
+        assert!(!tag_value_empty(&preamble_item(
+            Tag::Summary,
+            TagValue::Text(Text::from("demo"))
+        )));
+        assert!(!tag_value_empty(&preamble_item(
+            Tag::BuildArch,
+            TagValue::ArchList(vec![Text::from("noarch")])
+        )));
+        assert!(!tag_value_empty(&preamble_item(
+            Tag::Epoch,
+            TagValue::Number(0)
+        )));
+    }
+
+    #[test]
+    fn walk_preamble_conditional_build_arch_sticks() {
+        // The scan ORs its own conditional flag over this state
+        // in parse_spec, so the walk itself is asserted here:
+        // once conditional, later values never clear it.
+        let arch = |value: &str| {
+            preamble_item(Tag::BuildArch, TagValue::ArchList(vec![Text::from(value)]))
+        };
+        let mut partial = Partial::default();
+        partial
+            .packages
+            .push((true, "sub".into(), Vec::new(), false, false));
+        for depth in [1, 0, 1] {
+            partial.conditional_depth = depth;
+            walk_preamble(&arch("noarch"), None, &mut partial).unwrap();
+            walk_preamble(&arch("x86_64"), Some(0), &mut partial).unwrap();
+            assert!(partial.build_arch_conditional, "depth {depth}");
+            assert!(partial.packages[0].3, "depth {depth}");
+        }
+        // A package walked at conditional depth records its
+        // existence as conditional.
+        let section = Section::Package {
+            name_arg: PackageName::Relative(Text::from("sub")),
+            content: Vec::new(),
+            data: (),
+        };
+        let mut partial = Partial {
+            conditional_depth: 1,
+            ..Partial::default()
+        };
+        walk_section(&section, &mut partial).unwrap();
+        assert!(partial.packages[0].4);
+        let mut partial = Partial::default();
+        walk_section(&section, &mut partial).unwrap();
+        assert!(!partial.packages[0].4);
+    }
+
+    #[test]
+    fn atom_names_are_single_tokens() {
+        let atom = |name: &str, arch: Option<&str>| DepAtom {
+            name: Text::from(name),
+            arch: arch.map(Text::from),
+            constraint: None,
+        };
+        assert_eq!(atom_name(&atom("foo", None)).unwrap(), "foo");
+        assert_eq!(
+            atom_name(&atom("foo", Some("x86-64"))).unwrap(),
+            "foo(x86-64)"
+        );
+        for name in ["", "a b", "a\tb", "a\u{7}b"] {
+            assert!(atom_name(&atom(name, None)).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn render_macro_forms_are_exact() {
+        use rpm_spec::ast::BuiltinMacro;
+        let render = |kind: MacroKind,
+                      name: &str,
+                      args: Vec<Text>,
+                      conditional: ConditionalMacro,
+                      with_value: Option<Text>| {
+            render_text(&Text {
+                segments: vec![TextSegment::Macro(Box::new(MacroRef {
+                    kind,
+                    name: name.into(),
+                    args,
+                    conditional,
+                    with_value,
+                }))],
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            render(
+                MacroKind::Plain,
+                "foo",
+                Vec::new(),
+                ConditionalMacro::None,
+                None
+            ),
+            "%foo"
+        );
+        assert_eq!(
+            render(
+                MacroKind::Plain,
+                "foo",
+                vec![Text::from("bar")],
+                ConditionalMacro::None,
+                None
+            ),
+            "%foo bar"
+        );
+        assert_eq!(
+            render(
+                MacroKind::Shell,
+                "",
+                vec![Text::from("echo demo")],
+                ConditionalMacro::None,
+                None
+            ),
+            "%(echo demo)"
+        );
+        assert_eq!(
+            render(
+                MacroKind::Expr,
+                "",
+                vec![Text::from("1+2")],
+                ConditionalMacro::None,
+                None
+            ),
+            "%[1+2]"
+        );
+        assert_eq!(
+            render(
+                MacroKind::Expr,
+                "expr",
+                vec![Text::from("1+2")],
+                ConditionalMacro::None,
+                None
+            ),
+            "%{expr:1+2}"
+        );
+        assert_eq!(
+            render(
+                MacroKind::Builtin(BuiltinMacro::Lower),
+                "lower",
+                vec![Text::from("DEMO")],
+                ConditionalMacro::None,
+                None
+            ),
+            "%{lower:DEMO}"
+        );
+        assert_eq!(
+            render(
+                MacroKind::Braced,
+                "flavor",
+                Vec::new(),
+                ConditionalMacro::IfNotDefined,
+                Some(Text::from("-plain"))
+            ),
+            "%{!?flavor:-plain}"
+        );
+        assert_eq!(
+            render(
+                MacroKind::Braced,
+                "flavor",
+                Vec::new(),
+                ConditionalMacro::IfDefined,
+                None
+            ),
+            "%{?flavor}"
+        );
+        assert_eq!(
+            render(
+                MacroKind::Parametric,
+                "foo",
+                vec![Text::from("bar")],
+                ConditionalMacro::None,
+                None
+            ),
+            "%{foo bar}"
+        );
+    }
 }

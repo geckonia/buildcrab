@@ -7574,7 +7574,7 @@ mod tests {
             ("%CHA%{nil}NGELOG\n- x\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // comp-upper
             ("%Cha%{nil}ngeLog\n- x\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // comp-mixed
             ("%PACK%{nil}AGE sub\n", 0, None, Some((HazardKind::SplicedName, "%package")), false), // comp-pkg-upper
-            ("%IN%{nil}CLUDE f\n", 0, Some((HazardKind::Include, "%include")), None, true), // comp-include-upper
+            (concat!("%IN%{nil}CL", "UDE f\n"), 0, Some((HazardKind::Include, "%include")), None, true), // comp-include-upper
             ("%I%{nil}F 0\n%package sub\n%endif\n", 0, Some((HazardKind::SplicedName, "%if")), Some((HazardKind::SplicedName, "%if")), false), // comp-directive-upper
             ("%define e x\n%{e}%cha%{nil}ngelog\n", 1, None, None, false), // comp-nonempty-prefix
             ("%{nil}%cha%{nil}ngelog\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // comp-empty-prefix
@@ -7590,7 +7590,7 @@ mod tests {
             ("%define s %{lower:%CHANGE}log\n%s\n", 1, Some((HazardKind::TaintedInvocation, "%s")), Some((HazardKind::TaintedInvocation, "%s")), false), // frag-body-transform
             ("%define a %cha\n%define b %a\n%b%{nil}ngelog\n", 2, Some((HazardKind::SplicedName, "%changelog")), None, false), // frag-nested-macro
             ("%define m(x) %*log\n%{m:%change}\n", 1, Some((HazardKind::TaintedInvocation, "%m")), None, false), // frag-param-star
-            ("%define m(a) %-alog\n%{m:-a}\n", 1, Some((HazardKind::TaintedInvocation, "%m")), None, false), // frag-opt
+            (concat!("%define m(a) %-al", "og\n%{m:-a}\n"), 1, Some((HazardKind::TaintedInvocation, "%m")), None, false), // frag-opt
         ]);
     }
 
@@ -8092,5 +8092,650 @@ mod tests {
         let text = spec("%if 0\n%package sub\nSummary: sub\n%endif\n");
         let scan = scan_spec(&text);
         assert_eq!(scan.package_headers, vec![true]);
+    }
+    fn test_scanner() -> Scanner {
+        Scanner {
+            recursion: Cell::new(0),
+            tainted: HashMap::new(),
+            defined: HashSet::new(),
+            bodies: HashMap::new(),
+            parametric_bodies: HashMap::new(),
+            depth: 0,
+            in_preamble: true,
+            branch_stack: Vec::new(),
+            suppress_registration: false,
+            fragment_cache: RefCell::new(HashMap::new()),
+            empty_cache: RefCell::new(HashMap::new()),
+            must_cache: RefCell::new(HashMap::new()),
+            cycle_hits: Cell::new(0),
+            newline_cache: RefCell::new(HashMap::new()),
+            executed_defining: RefCell::new(HashSet::new()),
+            local_define_depth: Cell::new(0),
+            defines_cache: RefCell::new(HashMap::new()),
+            references_cache: RefCell::new(HashMap::new()),
+            undefined_referenced: RefCell::new(HashSet::new()),
+            empty_arg_cache: RefCell::new(HashMap::new()),
+            must_arg_cache: RefCell::new(HashMap::new()),
+            work: Cell::new(0),
+            work_exceeded: Cell::new(false),
+            defined_certain: HashSet::new(),
+            undefined_certain: HashSet::new(),
+            maybe_names: HashSet::new(),
+            uncertain_names: HashSet::new(),
+            conditional_names: HashSet::new(),
+            underlying_levels: HashMap::new(),
+            underlying_pops: HashMap::new(),
+            body_levels: HashMap::new(),
+            tag_registered: HashSet::new(),
+            underlying_gone: HashSet::new(),
+            registration_level: false,
+            source_max: None,
+            patch_max: None,
+            source_certain_max: None,
+            patch_certain_max: None,
+            source_uncertain: false,
+            patch_uncertain: false,
+            spliced_tag_unmodelled: false,
+            consumed_package_positions: Vec::new(),
+            literal_package_headers: 0,
+        }
+    }
+
+    fn all_taint() -> Taint {
+        Taint {
+            changelog: true,
+            package: true,
+            include: true,
+            side_changelog: true,
+            side_package: true,
+            side_include: true,
+            defines: true,
+            newline_changelog: true,
+            newline_package: true,
+            newline_include: true,
+            newline_ending: true,
+        }
+    }
+
+    fn assert_all_taint(taint: &Taint) {
+        assert!(taint.changelog && taint.package && taint.include);
+        assert!(taint.side_changelog && taint.side_package && taint.side_include);
+        assert!(taint.defines);
+        assert!(taint.newline_changelog && taint.newline_package && taint.newline_include);
+        assert!(taint.newline_ending);
+    }
+
+    #[test]
+    fn taint_or_combines_every_field() {
+        // Set-on-set stays set, set-on-clear and clear-on-set
+        // both set: every field is a plain OR.
+        let mut both = all_taint();
+        both.or(all_taint());
+        assert_all_taint(&both);
+        let mut kept = all_taint();
+        kept.or(Taint::default());
+        assert_all_taint(&kept);
+        let mut gained = Taint::default();
+        gained.or(all_taint());
+        assert_all_taint(&gained);
+        let mut none = Taint::default();
+        none.or(Taint::default());
+        assert!(!none.changelog && !none.package && !none.include && !none.defines);
+        assert!(!none.side_changelog && !none.newline_ending);
+    }
+
+    #[test]
+    fn param_state_option_emptiness() {
+        let mut present = HashMap::new();
+        present.insert('a', Some(false));
+        present.insert('b', Some(true));
+        present.insert('c', None);
+        let state = ParamState {
+            parametric: true,
+            positional_present: true,
+            positional_empty: false,
+            star_empty: false,
+            options_present: present.clone(),
+            options_unknown: false,
+        };
+        for check in [
+            ParamState::option_can_empty as fn(&ParamState, char, bool) -> bool,
+            ParamState::option_must_empty,
+        ] {
+            // Absent option: empty in both forms.
+            assert!(check(&state, 'z', false));
+            assert!(check(&state, 'z', true));
+            // Flag: only the value form is empty.
+            assert!(!check(&state, 'c', false));
+            assert!(check(&state, 'c', true));
+            // Valued option: empty only value-only with an
+            // empty value; each half alone is not empty.
+            assert!(!check(&state, 'a', true));
+            assert!(!check(&state, 'b', false));
+            assert!(check(&state, 'b', true));
+        }
+        // A plain body empties every option reference, even a
+        // recorded present one; an unknown argument can empty
+        // but never must.
+        let plain = ParamState {
+            parametric: false,
+            options_present: present.clone(),
+            ..ParamState::default()
+        };
+        assert!(plain.option_can_empty('a', true));
+        assert!(plain.option_must_empty('a', true));
+        let unknown = ParamState {
+            parametric: true,
+            options_present: present,
+            options_unknown: true,
+            ..ParamState::default()
+        };
+        assert!(unknown.option_can_empty('a', true));
+        assert!(!unknown.option_must_empty('a', true));
+        // Constructors.
+        let no_arg = ParamState::no_argument(true);
+        assert!(no_arg.parametric && no_arg.star_empty && !no_arg.positional_present);
+        assert!(!ParamState::no_argument(false).star_empty);
+        let unknown_arg = ParamState::unknown_argument();
+        assert!(unknown_arg.parametric && unknown_arg.options_unknown);
+        assert!(unknown_arg.positional_present && unknown_arg.positional_empty);
+        assert!(!ParamState::plain_body().parametric);
+    }
+
+    #[test]
+    fn parse_invocation_brace_forms() {
+        // A value option after a flag takes the rest of the
+        // cluster as its value.
+        let (present, positional, unknown) = parse_invocation("ab:", Some("-abVAL"), true);
+        assert_eq!(present.get(&'a'), Some(&None));
+        assert_eq!(present.get(&'b'), Some(&Some("VAL".to_owned())));
+        assert!(positional.is_empty() && !unknown);
+        // A flag cluster followed by a non-letter is unknown.
+        let (present, _, unknown) = parse_invocation("ab", Some("-ab1"), true);
+        assert!(present.contains_key(&'a') && present.contains_key(&'b'));
+        assert!(unknown);
+        // An option outside the spec is unknown, not present.
+        let (present, positional, unknown) = parse_invocation("a", Some("-z"), true);
+        assert!(present.is_empty() && positional.is_empty() && unknown);
+        // Empty and whitespace brace arguments are one
+        // positional; `--` alone is none, `-- rest` one.
+        let (_, positional, unknown) = parse_invocation("a", Some(""), true);
+        assert_eq!(positional, vec![String::new()]);
+        assert!(!unknown);
+        let (_, positional, _) = parse_invocation("a", Some("  "), true);
+        assert_eq!(positional, vec!["  ".to_owned()]);
+        let (_, positional, _) = parse_invocation("a", Some("--"), true);
+        assert!(positional.is_empty());
+        let (_, positional, _) = parse_invocation("a", Some("--  rest here"), true);
+        assert_eq!(positional, vec!["rest here".to_owned()]);
+        // A non-option argument is one positional whole, and
+        // an expansion in it makes options unknown unless it
+        // is a known-empty form.
+        let (_, positional, unknown) = parse_invocation("a", Some("one two"), true);
+        assert_eq!(positional, vec!["one two".to_owned()]);
+        assert!(!unknown);
+        let (_, _, unknown) = parse_invocation("a", Some("%{foo}"), true);
+        assert!(unknown);
+        let (_, _, unknown) = parse_invocation("a", Some("%{nil}"), true);
+        assert!(!unknown);
+        let (present, positional, unknown) = parse_invocation("a", None, true);
+        assert!(present.is_empty() && positional.is_empty() && !unknown);
+    }
+
+    #[test]
+    fn parse_invocation_plain_forms() {
+        // Attached value after a flag in one token.
+        let (present, positional, unknown) = parse_invocation("ab:", Some("-abVAL pos"), false);
+        assert_eq!(present.get(&'a'), Some(&None));
+        assert_eq!(present.get(&'b'), Some(&Some("VAL".to_owned())));
+        assert_eq!(positional, vec!["pos".to_owned()]);
+        assert!(!unknown);
+        // Separate value token: an expansion value is unknown,
+        // a known-empty spelling is not.
+        let (present, _, unknown) = parse_invocation("a:", Some("-a %foo"), false);
+        assert_eq!(present.get(&'a'), Some(&Some("%foo".to_owned())));
+        assert!(unknown);
+        for empty in ["%{nil}", "%nil"] {
+            let (_, _, unknown) = parse_invocation("a:", Some(&format!("-a {empty}")), false);
+            assert!(!unknown, "{empty}");
+        }
+        // `--` stops option parsing; options permute past
+        // positionals; a repeated option keeps its last value.
+        let (present, positional, _) = parse_invocation("a:b", Some("pos -b -- -a x"), false);
+        assert_eq!(present.get(&'b'), Some(&None));
+        assert!(!present.contains_key(&'a'));
+        assert_eq!(
+            positional,
+            vec!["pos".to_owned(), "-a".to_owned(), "x".to_owned()]
+        );
+        let (present, _, _) = parse_invocation("a:", Some("-a one -a two"), false);
+        assert_eq!(present.get(&'a'), Some(&Some("two".to_owned())));
+        // A lone dash and a dash-digit token are positionals,
+        // even when the spec names the digit.
+        let (present, positional, unknown) = parse_invocation("1", Some("- -1"), false);
+        assert!(present.is_empty() && !unknown);
+        assert_eq!(positional, vec!["-".to_owned(), "-1".to_owned()]);
+        // An unknown option token stays positional.
+        let (present, positional, _) = parse_invocation("a", Some("-z pos"), false);
+        assert!(present.is_empty());
+        assert_eq!(positional, vec!["-z".to_owned(), "pos".to_owned()]);
+    }
+
+    #[test]
+    fn empty_prefix_dnl_forms() {
+        let scanner = test_scanner();
+        // Must-empty and can-empty prefixes before %dnl.
+        assert!(empty_prefix_dnl("%nil%dnl", &scanner, true));
+        assert!(empty_prefix_dnl("%nil%dnl", &scanner, false));
+        assert!(empty_prefix_dnl(" %nil %dnl", &scanner, true));
+        assert!(empty_prefix_dnl("%?foo%dnl", &scanner, false));
+        assert!(!empty_prefix_dnl("%?foo%dnl", &scanner, true));
+        assert!(empty_prefix_dnl("%verbose%dnl", &scanner, false));
+        assert!(!empty_prefix_dnl("%verbose%dnl", &scanner, true));
+        // No prefix construct, no %dnl, and a non-empty prefix
+        // are all false; text ending at a construct is false.
+        assert!(!empty_prefix_dnl("%dnl", &scanner, false));
+        assert!(!empty_prefix_dnl("%nil", &scanner, false));
+        assert!(!empty_prefix_dnl("", &scanner, false));
+        assert!(!empty_prefix_dnl("%foo%dnl", &scanner, false));
+        assert!(!empty_prefix_dnl("x%dnl", &scanner, false));
+        // A word after %nil is not skipped; the name after
+        // %undefine is, underscores included.
+        assert!(!empty_prefix_dnl("%nil x%dnl", &scanner, false));
+        assert!(empty_prefix_dnl("%undefine foo %dnl", &scanner, false));
+        assert!(empty_prefix_dnl("%undefine _foo %dnl", &scanner, false));
+        assert!(!empty_prefix_dnl("%undefine foo-bar %dnl", &scanner, false));
+    }
+
+    #[test]
+    fn glued_dnl_emptiness_forms() {
+        let scanner = test_scanner();
+        // Uncertain: can-empty but not must-empty before %dnl.
+        assert!(uncertain_glued_dnl("%?foo%dnl", &scanner));
+        assert!(uncertain_glued_dnl("%nil%?foo%dnl", &scanner));
+        assert!(!uncertain_glued_dnl("%nil%dnl", &scanner));
+        assert!(!uncertain_glued_dnl("%dnl", &scanner));
+        assert!(!uncertain_glued_dnl("%foo%dnl", &scanner));
+        assert!(!uncertain_glued_dnl("%?foo", &scanner));
+        assert!(!uncertain_glued_dnl("x%?foo%dnl", &scanner));
+        // Must-empty glued sequence.
+        assert!(must_empty_glued_dnl("%nil%dnl", &scanner));
+        assert!(must_empty_glued_dnl("%nil%nil%dnl", &scanner));
+        assert!(!must_empty_glued_dnl("%dnl", &scanner));
+        assert!(!must_empty_glued_dnl("%?foo%dnl", &scanner));
+        assert!(!must_empty_glued_dnl("%foo%dnl", &scanner));
+        assert!(!must_empty_glued_dnl("%nil", &scanner));
+        assert!(!must_empty_glued_dnl(" %nil%dnl", &scanner));
+    }
+
+    #[test]
+    fn conditional_option_forms() {
+        // Value, letter, and consumed length are exact,
+        // including a nested brace in the value.
+        assert_eq!(
+            conditional_option("%{?-a:value}rest", true),
+            Some(('a', "value".to_owned(), 12))
+        );
+        assert_eq!(
+            conditional_option("%{?-a:value}rest", false),
+            Some(('a', String::new(), 12))
+        );
+        assert_eq!(
+            conditional_option("%{?-a:v{inner}w}rest", true),
+            Some(('a', "v{inner}w".to_owned(), 16))
+        );
+        // Negated spellings expand exactly when absent.
+        for form in ["%{!-a:v}", "%{!?-a:v}", "%{?!-a:v}"] {
+            assert_eq!(
+                conditional_option(form, false).map(|(_, value, _)| value),
+                Some("v".to_owned()),
+                "{form}"
+            );
+            assert_eq!(
+                conditional_option(form, true).map(|(_, value, _)| value),
+                Some(String::new()),
+                "{form}"
+            );
+        }
+        // No colon: expands to nothing either way.
+        assert_eq!(
+            conditional_option("%{?-a}", true),
+            Some(('a', String::new(), 6))
+        );
+        // Not conditional option forms.
+        for form in ["%{?a:v}", "%{-a:v}", "%{?-a:v", "%{?-1:v}", "plain"] {
+            assert_eq!(conditional_option(form, true), None, "{form}");
+        }
+    }
+
+    #[test]
+    fn body_has_param_ref_forms() {
+        for body in [
+            "%-a",
+            "%{-a}",
+            "%{?-a:v}",
+            "%{!?-a:v}",
+            "%{?!-a:v}",
+            "%{!-a:v}",
+            "%*",
+            "%{#}",
+            "%{*}",
+            "%1",
+            "%9",
+            "%{3}",
+            "%0",
+            "text %2 more",
+        ] {
+            assert!(body_has_param_ref(body), "{body}");
+        }
+        for body in ["", "plain", "%foo", "%{foo}", "100% done", "%-"] {
+            // "%-" alone still contains the option prefix.
+            assert_eq!(body_has_param_ref(body), body == "%-", "{body}");
+        }
+    }
+
+    #[test]
+    fn is_plain_macro_name_forms() {
+        for name in ["foo", "_foo", "foo1_", "_", "F2"] {
+            assert!(is_plain_macro_name(name), "{name}");
+        }
+        for name in ["", "1foo", "foo-bar", "foo bar", "foo.bar"] {
+            assert!(!is_plain_macro_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn skip_lines_forms() {
+        // Inert: one continuation line only.
+        assert_eq!(skip_inert_lines("abc\ndef\n", 0), 3);
+        assert_eq!(skip_inert_lines("abc\\\ndef\nghi\n", 0), 8);
+        assert_eq!(skip_inert_lines("abc\\\ndef", 0), 8);
+        assert_eq!(skip_inert_lines("abc", 1), 3);
+        assert_eq!(skip_inert_lines("xxabc\ndef", 2), 5);
+        let text = format!("{}a\\\nb\nc", "x".repeat(10));
+        assert_eq!(skip_inert_lines(&text, 10), 14);
+        // Definition: every continuation line chains.
+        assert_eq!(skip_definition_lines("abc\ndef", 0), 3);
+        assert_eq!(skip_definition_lines("abc\\\ndef\nghi", 0), 8);
+        assert_eq!(skip_definition_lines("abc\\\ndef\\\nghi\nj", 0), 13);
+        assert_eq!(skip_definition_lines("abc", 0), 3);
+        assert_eq!(skip_definition_lines("\\\ndef\nghi", 0), 5);
+        assert_eq!(skip_definition_lines("xxab\\\nc\nghi\n", 2), 7);
+        assert_eq!(skip_definition_lines("xxxxxabc\ndef", 5), 8);
+        let text = format!("{}abc\\{}\ndef\nghi", "x".repeat(5), "y".repeat(20));
+        // The first line from start does not continue once the
+        // padding is part of it.
+        assert_eq!(skip_definition_lines(&text, 5), 5 + 3 + 1 + 20);
+    }
+
+    #[test]
+    fn has_top_level_dnl_forms() {
+        let scanner = test_scanner();
+        // Column-0 %dnl does not consume; indented or mid-text
+        // does; a must-empty glued prefix does not.
+        assert!(!has_top_level_dnl("%dnl", false, &scanner));
+        assert!(has_top_level_dnl("%dnl", true, &scanner));
+        assert!(has_top_level_dnl("x%dnl", false, &scanner));
+        assert!(has_top_level_dnl(" %dnl", false, &scanner));
+        assert!(!has_top_level_dnl("%nil%dnl", false, &scanner));
+        assert!(has_top_level_dnl("%?foo%dnl", false, &scanner));
+        // A definition before the %dnl owns the continuation.
+        assert!(!has_top_level_dnl("%define x %dnl", false, &scanner));
+        assert!(!has_top_level_dnl("%global x %dnl", false, &scanner));
+        // Previous construct not glued from column 0: the %dnl
+        // is mid-text and consumes.
+        assert!(has_top_level_dnl("x%nil%dnl", false, &scanner));
+        assert!(has_top_level_dnl("%nil x%dnl", false, &scanner));
+        assert!(!has_top_level_dnl("plain text", false, &scanner));
+    }
+
+    #[test]
+    fn parse_construct_forms() {
+        // Trailing and escaped percents, at an offset.
+        let construct = parse_construct("abc%", 3);
+        assert_eq!(construct.end, 4);
+        assert!(matches!(construct.kind, ConstructKind::Other));
+        let construct = parse_construct("abc%%x", 3);
+        assert_eq!(construct.end, 5);
+        assert!(matches!(construct.kind, ConstructKind::Escaped));
+        let construct = parse_construct("abc%-a", 3);
+        assert_eq!(construct.end, 5);
+        assert!(matches!(construct.kind, ConstructKind::Other));
+        // Shell and expression forms keep their spelling and
+        // stop at the matching close, nesting included.
+        let construct = parse_construct("%(a(b)c)tail", 0);
+        assert_eq!(construct.end, 8);
+        assert!(matches!(
+            construct.kind,
+            ConstructKind::ShellOrExpr {
+                construct: "%(...)"
+            }
+        ));
+        let construct = parse_construct("%[1+2]tail", 0);
+        assert_eq!(construct.end, 6);
+        assert!(matches!(
+            construct.kind,
+            ConstructKind::ShellOrExpr {
+                construct: "%[...]"
+            }
+        ));
+        assert_eq!(parse_construct("%(unclosed", 0).end, 10);
+        // Brace parameter references.
+        for form in ["%{*}", "%{#}", "%{1}", "%{-a}", "%{-a*}"] {
+            let construct = parse_construct(form, 0);
+            assert_eq!(construct.end, form.len(), "{form}");
+            assert!(
+                matches!(construct.kind, ConstructKind::Parameter { value: None }),
+                "{form}"
+            );
+        }
+        let construct = parse_construct("%{?-a:v}", 0);
+        assert!(matches!(
+            construct.kind,
+            ConstructKind::Parameter { value: Some("v") }
+        ));
+        // A two-digit brace form is constructed, not a
+        // parameter.
+        let construct = parse_construct("%{12}", 0);
+        assert!(matches!(construct.kind, ConstructKind::Constructed));
+        // Brace names, conditional and argument forms.
+        let construct = parse_construct("%{?foo:bar}tail", 0);
+        assert_eq!(construct.end, 11);
+        assert!(matches!(
+            construct.kind,
+            ConstructKind::Brace {
+                name: "foo",
+                conditional: true,
+                argument: Some("bar")
+            }
+        ));
+        let construct = parse_construct("%{foo bar}", 0);
+        assert!(matches!(
+            construct.kind,
+            ConstructKind::Brace {
+                name: "foo",
+                conditional: false,
+                argument: Some("bar")
+            }
+        ));
+        let construct = parse_construct("%{define x y}", 0);
+        assert!(matches!(construct.kind, ConstructKind::Constructed));
+        assert_eq!(parse_construct("%{foo", 0).end, 5);
+        // Plain names, conditional prefixes, underscore start.
+        let construct = parse_construct("%_foo rest", 0);
+        assert_eq!(construct.end, 5);
+        assert!(matches!(
+            construct.kind,
+            ConstructKind::Plain { name: "_foo" }
+        ));
+        let construct = parse_construct("x%?foo rest", 1);
+        assert_eq!(construct.end, 6);
+        assert!(matches!(
+            construct.kind,
+            ConstructKind::Plain { name: "foo" }
+        ));
+        let construct = parse_construct("%1", 0);
+        assert_eq!(construct.end, 1);
+        assert!(matches!(construct.kind, ConstructKind::Other));
+    }
+
+    #[test]
+    fn dnl_continuation_hazard_forms() {
+        // A consumed literal %package records its position in
+        // literal header order and is not itself a hazard.
+        let mut scanner = test_scanner();
+        scanner.literal_package_headers = 3;
+        scanner.consumed_package_positions = vec![0];
+        let hazards = dnl_continuation_hazards("%package sub", false, "%dnl", &mut scanner);
+        assert_eq!(scanner.consumed_package_positions, vec![0, 4]);
+        assert_eq!(hazards, Hazards::default());
+        // A load on the consumed line includes, in any case
+        // spelling the directive reader lowercases.
+        let mut scanner = test_scanner();
+        let hazards = dnl_continuation_hazards("%Load file", false, "%dnl", &mut scanner);
+        assert!(hazards.include);
+        assert_eq!(
+            hazards.changelog,
+            Some(Hazard {
+                kind: HazardKind::Include,
+                construct: "%load".to_owned()
+            })
+        );
+        assert_eq!(hazards.package, None);
+        // An indented %dnl does not guard a following directive.
+        let mut scanner = test_scanner();
+        let hazards = dnl_continuation_hazards("%if 0", true, " %dnl", &mut scanner);
+        assert!(!hazards.include);
+        assert_eq!(
+            hazards.changelog,
+            Some(Hazard {
+                kind: HazardKind::LiteralSection,
+                construct: "%if".to_owned()
+            })
+        );
+        assert_eq!(hazards.package, hazards.changelog);
+        // Brace and midline plain definitions on the consumed
+        // line execute.
+        for next in ["%{define:x y}", "echo %define x y"] {
+            let mut scanner = test_scanner();
+            let hazards = dnl_continuation_hazards(next, false, "%dnl", &mut scanner);
+            assert_eq!(
+                hazards.changelog,
+                Some(Hazard {
+                    kind: HazardKind::Generation,
+                    construct: "%define".to_owned()
+                }),
+                "{next}"
+            );
+            assert_eq!(hazards.package, hazards.changelog, "{next}");
+            assert!(!hazards.include, "{next}");
+        }
+        // A tainted invocation anywhere on the next line counts
+        // for exactly its tainted target, with no include.
+        let mut scanner = test_scanner();
+        scanner.tainted.insert(
+            "evil".to_owned(),
+            Taint {
+                changelog: true,
+                ..Taint::default()
+            },
+        );
+        let hazards = dnl_continuation_hazards("%evil", true, " %dnl", &mut scanner);
+        assert_eq!(
+            hazards.changelog,
+            Some(Hazard {
+                kind: HazardKind::TaintedInvocation,
+                construct: "%evil".to_owned()
+            })
+        );
+        assert_eq!(hazards.package, None);
+        assert!(!hazards.include);
+        // Empty next line is clean.
+        let mut scanner = test_scanner();
+        assert_eq!(
+            dnl_continuation_hazards("", true, " %dnl", &mut scanner),
+            Hazards::default()
+        );
+        // A literal section header is represented, not a
+        // hazard; indented or glued spellings are hazards.
+        let mut scanner = test_scanner();
+        assert_eq!(
+            dnl_continuation_hazards("%changelog", true, " %dnl", &mut scanner),
+            Hazards::default()
+        );
+        for next in [" %changelog", "%changelog-foo"] {
+            let mut scanner = test_scanner();
+            let hazards = dnl_continuation_hazards(next, true, " %dnl", &mut scanner);
+            assert_eq!(
+                hazards.changelog,
+                Some(Hazard {
+                    kind: HazardKind::LiteralSection,
+                    construct: "%changelog".to_owned()
+                }),
+                "{next}"
+            );
+            assert_eq!(hazards.package, None, "{next}");
+        }
+        // A composed section name on the next line refuses as
+        // a spliced name.
+        let mut scanner = test_scanner();
+        let hazards =
+            dnl_continuation_hazards("%cha%{nil}nge%{nil}log", true, " %dnl", &mut scanner);
+        assert_eq!(
+            hazards.changelog,
+            Some(Hazard {
+                kind: HazardKind::SplicedName,
+                construct: "%changelog".to_owned()
+            })
+        );
+        assert_eq!(hazards.package, None);
+    }
+
+    #[test]
+    fn scan_comment_forms() {
+        // A transforming builtin in a comment refuses only
+        // when its argument carries a definition the scan
+        // cannot name; a non-transforming brace form with a
+        // define word and a clean Lua form stay clean.
+        let mut scanner = test_scanner();
+        assert_eq!(
+            scanner.scan_comment("# %{lua:print(1)}"),
+            Hazards::default()
+        );
+        let mut scanner = test_scanner();
+        assert_eq!(scanner.scan_comment("# %{foo:define}"), Hazards::default());
+        let mut scanner = test_scanner();
+        let hazards = scanner.scan_comment("# %{lua:rpm.define('x')}");
+        assert_eq!(
+            hazards.changelog,
+            Some(Hazard {
+                kind: HazardKind::Generation,
+                construct: "%{lua:...}".to_owned()
+            })
+        );
+        assert_eq!(hazards.package, hazards.changelog);
+        assert!(!hazards.include);
+        // A brace load in a comment includes.
+        let mut scanner = test_scanner();
+        let hazards = scanner.scan_comment("# %{load:file}");
+        assert!(hazards.include);
+        assert_eq!(
+            hazards.changelog,
+            Some(Hazard {
+                kind: HazardKind::Include,
+                construct: "%{load:...}".to_owned()
+            })
+        );
+        // A comment undefine at depth 0 pops; inside a
+        // conditional it only opens definedness.
+        let mut scanner = test_scanner();
+        assert_eq!(scanner.scan_comment("# %undefine foo"), Hazards::default());
+        assert_eq!(scanner.underlying_pops.get("foo"), Some(&1));
+        assert!(!scanner.maybe_names.contains("foo"));
+        let mut scanner = test_scanner();
+        scanner.depth = 1;
+        assert_eq!(scanner.scan_comment("# %undefine foo"), Hazards::default());
+        assert_eq!(scanner.underlying_pops.get("foo"), None);
+        assert!(scanner.maybe_names.contains("foo"));
     }
 }

@@ -4785,4 +4785,469 @@ mod tests {
         let wire = serde_json::json!({ "root": root });
         assert!(serde_json::from_value::<RootLayout>(wire).is_err());
     }
+
+    #[test]
+    fn mutants_names_and_display_are_exact() {
+        assert_eq!(ExecutionMode::EngineRoot.name(), "engine-root");
+        assert_eq!(ExecutionMode::ProviderOwnsRoot.name(), "provider-owns-root");
+        assert_eq!(ExecutionMode::DeclarationLess.name(), "declaration-less");
+        assert_eq!(RootPreparation::Init.name(), "init");
+        assert_eq!(RootPreparation::Clean.name(), "clean");
+        assert_eq!(RootPreparation::Reuse.name(), "reuse");
+        assert_eq!(RootPreparation::ReuseTopdir.name(), "reuse-topdir");
+        assert_eq!(StagingMode::Copy.name(), "copy");
+        assert_eq!(StagingMode::CopyAsIs.name(), "copy-as-is");
+        assert_eq!(StagingMode::Link.name(), "link");
+        assert_eq!(Outcome::Success.name(), "success");
+        assert_eq!(Outcome::Failure.name(), "failure");
+        assert_eq!(RetryHint::None.name(), "none");
+        assert_eq!(RetryHint::Retry.name(), "retry");
+        assert_eq!(RetryHint::RetryOtherHost.name(), "retry-other-host");
+        assert_eq!(ErrorKindName::from(ErrorKind::Recipe).to_string(), "recipe");
+        assert_eq!(
+            ErrorKindName::try_from("future-kind".to_owned())
+                .unwrap()
+                .to_string(),
+            "future-kind"
+        );
+        assert_eq!(StageName::from(Stage::Build).to_string(), "build");
+    }
+
+    #[test]
+    fn mutants_serde_default_predicates() {
+        assert!(is_false(&false));
+        assert!(!is_false(&true));
+        assert!(is_default_root_preparation(&RootPreparation::Init));
+        assert!(!is_default_root_preparation(&RootPreparation::Clean));
+        assert!(!is_default_root_preparation(&RootPreparation::Reuse));
+        assert!(is_default_staging_mode(&StagingMode::Copy));
+        assert!(!is_default_staging_mode(&StagingMode::CopyAsIs));
+        assert!(!is_default_staging_mode(&StagingMode::Link));
+        assert!(is_default_retry_hint(&RetryHint::None));
+        assert!(!is_default_retry_hint(&RetryHint::Retry));
+        assert!(!is_default_retry_hint(&RetryHint::RetryOtherHost));
+        // Wire form: defaults are omitted, non-defaults are present.
+        let plain = serde_json::to_value(request()).unwrap();
+        assert!(plain.get("root_preparation").is_none(), "{plain}");
+        assert!(plain.get("staging_mode").is_none(), "{plain}");
+        let staged = request()
+            .with_root_preparation(RootPreparation::Reuse)
+            .with_staging_mode(StagingMode::Link);
+        let wire = serde_json::to_value(&staged).unwrap();
+        assert_eq!(wire["root_preparation"], "reuse");
+        assert_eq!(wire["staging_mode"], "link");
+        let dep = DependencyRef::new("compiler").unwrap();
+        let wire = serde_json::to_value(&dep).unwrap();
+        assert!(wire.get("installonly").is_none(), "{wire}");
+        assert!(wire.get("sysroot").is_none(), "{wire}");
+        let dep = dep.with_installonly(true).with_sysroot(true);
+        let wire = serde_json::to_value(&dep).unwrap();
+        assert_eq!(wire["installonly"], true);
+        assert_eq!(wire["sysroot"], true);
+    }
+
+    #[test]
+    fn mutants_root_path_and_multiline_validation() {
+        assert!(validate_root_path(&test_root()).is_ok());
+        assert!(validate_root_path(Path::new("relative/root")).is_err());
+        let filesystem_root = test_root().ancestors().last().unwrap().to_owned();
+        assert!(validate_root_path(&filesystem_root).is_err());
+        // Current-dir segment only: components() drops it, so the
+        // raw-spelling check is the one that refuses.
+        let separator = std::path::MAIN_SEPARATOR;
+        let current = PathBuf::from(format!(
+            "{}{separator}.{separator}root",
+            test_root().parent().unwrap().display()
+        ));
+        assert!(validate_root_path(&current).is_err(), "{current:?}");
+        // Parent-dir component only, no current-dir segment.
+        let parent = PathBuf::from(format!(
+            "{}{separator}..{separator}root",
+            test_root().parent().unwrap().display()
+        ));
+        assert!(validate_root_path(&parent).is_err(), "{parent:?}");
+        assert!(validate_multiline("changelog", "line one\n\tline two").is_ok());
+        assert!(validate_multiline("changelog", "").is_err());
+        assert!(validate_multiline("changelog", "  \n ").is_err());
+        assert!(validate_multiline("changelog", "carriage\rreturn").is_err());
+        assert!(validate_multiline("changelog", "bell\u{7}").is_err());
+        // The changelog builder routes through the same check.
+        assert!(request().with_changelog("ok\ntext").is_ok());
+        assert!(request().with_changelog("bad\u{7}text").is_err());
+    }
+
+    #[test]
+    fn mutants_contract_range_and_build_user_getters() {
+        let range = ContractRange::new(2, 5).unwrap();
+        assert_eq!(range.min(), 2);
+        assert_eq!(range.max(), 5);
+        assert!(range.contains(2));
+        assert!(range.contains(5));
+        assert!(!range.contains(1));
+        assert!(!range.contains(6));
+        let user = BuildUserRef::new(1000, 1001).unwrap();
+        assert_eq!(user.uid(), 1000);
+        assert_eq!(user.gid(), 1001);
+    }
+
+    #[test]
+    fn mutants_declared_url_validation_edges() {
+        for valid in [
+            "http://example.org/input.txt",
+            "https://example.org/input.txt",
+            "ftp://example.org/input.txt",
+            "https://example.org/a%20b",
+            "https://example.org/%2f",
+            "https://example.org/a%20b%2Fc",
+        ] {
+            assert!(validate_declared_url(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "https://example.org/a b",
+            "https://example.org/a\tb",
+            "https://example.org/a\u{7}b",
+            "https://example.org/%",
+            "https://example.org/%2",
+            "https://example.org/%zz",
+            "https://example.org/%2z",
+            "https://example.org/%z2",
+            // A valid triplet must not skip validation of the next %.
+            "https://example.org/%20%zz",
+            "file:///etc/passwd",
+            "example.org/input.txt",
+            "https://user@example.org/input.txt",
+            "https://user:secret@example.org/input.txt",
+            "https://:secret@example.org/input.txt",
+            "https://@example.org/input.txt",
+            // Without `//` the raw authority is empty, so only
+            // the parsed username / password clauses can refuse.
+            "https:user@example.org/input.txt",
+            "https::secret@example.org/input.txt",
+        ] {
+            assert!(validate_declared_url(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn mutants_build_metadata_builders_and_getters() {
+        let empty = BuildMetadata::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.package(), None);
+        assert_eq!(empty.disturl(), None);
+        assert_eq!(empty.incarnation(), None);
+        assert_eq!(empty.buildtime(), None);
+        assert_eq!(empty.vcs(), None);
+        assert_eq!(empty.host_arch(), None);
+        let metadata = BuildMetadata::default()
+            .with_package("pkg-name")
+            .unwrap()
+            .with_disturl("https://example.org/dist")
+            .unwrap()
+            .with_incarnation(7)
+            .with_buildtime(1_700_000_000)
+            .with_vcs("abc123")
+            .unwrap()
+            .with_host_arch("aarch64")
+            .unwrap();
+        assert!(!metadata.is_empty());
+        assert_eq!(metadata.package(), Some("pkg-name"));
+        assert_eq!(metadata.disturl(), Some("https://example.org/dist"));
+        assert_eq!(metadata.incarnation(), Some(7));
+        assert_eq!(metadata.buildtime(), Some(1_700_000_000));
+        assert_eq!(metadata.vcs(), Some("abc123"));
+        assert_eq!(metadata.host_arch(), Some("aarch64"));
+        assert!(BuildMetadata::default().with_package("").is_err());
+        assert!(
+            BuildMetadata::default()
+                .with_disturl("https://user@example.org/")
+                .is_err()
+        );
+        assert!(BuildMetadata::default().with_vcs("").is_err());
+        assert!(BuildMetadata::default().with_host_arch("").is_err());
+        let wire = serde_json::json!({
+            "package": "wire-pkg",
+            "disturl": "https://example.org/wire",
+            "incarnation": 3,
+            "buildtime": 42,
+            "vcs": "def456",
+            "host_arch": "x86_64",
+        });
+        let parsed: BuildMetadata = serde_json::from_value(wire).unwrap();
+        assert_eq!(parsed.package(), Some("wire-pkg"));
+        assert_eq!(parsed.disturl(), Some("https://example.org/wire"));
+        assert_eq!(parsed.incarnation(), Some(3));
+        assert_eq!(parsed.buildtime(), Some(42));
+        assert_eq!(parsed.vcs(), Some("def456"));
+        assert_eq!(parsed.host_arch(), Some("x86_64"));
+        assert!(
+            serde_json::from_value::<BuildMetadata>(serde_json::json!({"package": ""})).is_err()
+        );
+    }
+
+    #[test]
+    fn mutants_stage_result_and_dependency_getters() {
+        let failed =
+            StageResult::failed(Stage::Build, Duration::from_millis(9), Some(7), "boom").unwrap();
+        assert_eq!(failed.exit_code(), Some(7));
+        assert_eq!(
+            StageResult::succeeded(Stage::Build, Duration::ZERO).exit_code(),
+            None
+        );
+        assert_eq!(
+            StageResult::skipped(Stage::Build, "not run")
+                .unwrap()
+                .exit_code(),
+            None
+        );
+        let dep = DependencyRef::new("compiler").unwrap();
+        assert_eq!(dep.constraint(), None);
+        assert_eq!(dep.hdrmd5(), None);
+        assert_eq!(dep.origin(), None);
+        assert!(!dep.is_installonly());
+        assert!(!dep.is_sysroot());
+        let dep = dep
+            .with_constraint(">= 2.0")
+            .unwrap()
+            .with_hdrmd5("0123abcd")
+            .unwrap()
+            .with_origin("solver")
+            .unwrap()
+            .with_installonly(true)
+            .with_sysroot(true);
+        assert_eq!(dep.constraint(), Some(">= 2.0"));
+        assert_eq!(dep.hdrmd5(), Some("0123abcd"));
+        assert_eq!(dep.origin(), Some("solver"));
+        assert!(dep.is_installonly());
+        assert!(dep.is_sysroot());
+    }
+
+    #[test]
+    fn mutants_dep_set_iteration_and_contains() {
+        let first = DependencyRef::new("first").unwrap();
+        let second = DependencyRef::new("second").unwrap().with_preinstall(true);
+        let absent = DependencyRef::new("absent").unwrap();
+        let mut deps = DepSet::new();
+        assert!(deps.insert(first.clone()));
+        assert!(deps.insert(second.clone()));
+        assert!(deps.contains(&first));
+        assert!(deps.contains(&second));
+        assert!(!deps.contains(&absent));
+        assert!(!DepSet::new().contains(&first));
+        let names: Vec<&str> = (&deps).into_iter().map(DependencyRef::name).collect();
+        assert_eq!(names, ["first", "second"]);
+        let empty_deps = DepSet::new();
+        let empty: Vec<&DependencyRef> = (&empty_deps).into_iter().collect();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn mutants_artifact_size_and_manifest_completeness() {
+        let artifact = ArtifactRef::new("rpm", "RPMS/pkg.rpm").unwrap();
+        assert_eq!(artifact.size_bytes(), None);
+        assert_eq!(artifact.clone().with_size_bytes(42).size_bytes(), Some(42));
+        let digest = "a".repeat(64);
+        let sized_only = artifact.clone().with_size_bytes(42);
+        let digest_only = artifact.clone().with_sha256(&digest).unwrap();
+        let complete = artifact
+            .clone()
+            .with_size_bytes(42)
+            .with_sha256(&digest)
+            .unwrap();
+        // Complete requires size and digest on every artifact.
+        assert!(ArtifactManifest::new(vec![sized_only], true).is_err());
+        assert!(ArtifactManifest::new(vec![digest_only], true).is_err());
+        assert!(ArtifactManifest::new(vec![artifact], true).is_err());
+        assert!(ArtifactManifest::new(vec![complete], true).is_ok());
+        assert!(
+            ArtifactManifest::new(
+                vec![ArtifactRef::new("rpm", "RPMS/pkg.rpm").unwrap()],
+                false
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn mutants_request_getters_exact() {
+        let plain = BuildRequest::new(
+            None,
+            "pkg.example",
+            "sources",
+            "x86_64",
+            legacy_distro(),
+            layout(),
+        )
+        .unwrap();
+        assert_eq!(plain.backend(), None);
+        assert_eq!(plain.jobs(), None);
+        assert_eq!(plain.timeout_secs(), None);
+        assert_eq!(plain.staging_mode(), StagingMode::Copy);
+        let request = request().with_staging_mode(StagingMode::CopyAsIs);
+        assert_eq!(request.contract_version(), BuildRequest::CONTRACT_VERSION);
+        assert_eq!(request.backend(), Some("example"));
+        assert_eq!(request.jobs(), NonZeroU32::new(4));
+        assert_eq!(request.timeout_secs(), NonZeroU64::new(3600));
+        assert_eq!(request.staging_mode(), StagingMode::CopyAsIs);
+    }
+
+    #[test]
+    fn mutants_metric_counter_getters() {
+        let counter = MetricCounter::new("stage.build", 3, 100, 40).unwrap();
+        assert_eq!(counter.name(), "stage.build");
+        assert_eq!(counter.count(), 3);
+        assert_eq!(counter.total_ms(), 100);
+        assert_eq!(counter.max_ms(), 40);
+    }
+
+    fn mutants_verdict(outcome: Outcome) -> Verdict {
+        let manifest = ArtifactManifest::new(
+            vec![
+                ArtifactRef::new("rpm", "RPMS/pkg.rpm")
+                    .unwrap()
+                    .with_size_bytes(1)
+                    .with_sha256("b".repeat(64))
+                    .unwrap(),
+            ],
+            outcome == Outcome::Success,
+        )
+        .unwrap();
+        Verdict {
+            contract_version: BuildRequest::CONTRACT_VERSION,
+            supported_contract_versions: BuildRequest::SUPPORTED_CONTRACT_VERSIONS,
+            engine_version: "1.0".into(),
+            backend: Some("example".into()),
+            outcome,
+            unchanged: false,
+            retry: RetryHint::None,
+            stage: if outcome == Outcome::Success {
+                Stage::Artifacts.into()
+            } else {
+                Stage::Build.into()
+            },
+            error_kind: (outcome == Outcome::Failure).then(|| ErrorKind::Recipe.into()),
+            diagnostic: (outcome == Outcome::Failure).then(|| "boom".to_owned()),
+            manifest,
+            stages: Vec::new(),
+            counters: Vec::new(),
+            log_path: Some(PathBuf::from("build.log")),
+        }
+    }
+
+    #[test]
+    fn mutants_verdict_validation_and_getters() {
+        let success = mutants_verdict(Outcome::Success);
+        assert_eq!(success.contract_version(), BuildRequest::CONTRACT_VERSION);
+        assert!(success.is_success());
+        assert_eq!(success.log_path(), Some(Path::new("build.log")));
+        let failure = mutants_verdict(Outcome::Failure);
+        assert!(!failure.is_success());
+        assert_eq!(failure.log_path(), Some(Path::new("build.log")));
+        let mut no_log = mutants_verdict(Outcome::Failure);
+        no_log.log_path = None;
+        assert_eq!(no_log.log_path(), None);
+        // Success carries neither error kind nor diagnostic; each
+        // one alone refuses.
+        let mut verdict = mutants_verdict(Outcome::Success);
+        verdict.stages = [Stage::Init, Stage::Build, Stage::Artifacts]
+            .into_iter()
+            .map(|stage| StageResult::succeeded(stage, Duration::ZERO))
+            .collect();
+        assert!(verdict.validate().is_ok());
+        let mut with_kind = verdict.clone();
+        with_kind.error_kind = Some(ErrorKind::Recipe.into());
+        assert!(with_kind.validate().is_err());
+        let mut with_diagnostic = verdict.clone();
+        with_diagnostic.diagnostic = Some("boom".into());
+        assert!(with_diagnostic.validate().is_err());
+        // Required stages must each record success: artifacts
+        // skipped refuses even though init and build succeeded.
+        let mut skipped_final = verdict.clone();
+        skipped_final.stages[2] = StageResult::skipped(Stage::Artifacts, "not run").unwrap();
+        assert!(skipped_final.validate().is_err());
+        let mut skipped_build = verdict;
+        skipped_build.stages[1] = StageResult::skipped(Stage::Build, "not run").unwrap();
+        assert!(skipped_build.validate().is_err());
+        // A newer engine's verdict stays readable: contract
+        // version 2 inside a supported range containing it is
+        // preserved, not read back as version 1.
+        let wire = serde_json::json!({
+            "contract_version": 2,
+            "supported_contract_versions": {"min": 1, "max": 2},
+            "engine_version": "9.9.9",
+            "outcome": "failure",
+            "stage": "signing",
+            "error_kind": "quota-exceeded",
+            "diagnostic": "quota",
+        });
+        let verdict: Verdict = serde_json::from_value(wire).unwrap();
+        assert_eq!(verdict.contract_version(), 2);
+        assert_eq!(verdict.supported_contract_versions().min(), 1);
+        assert_eq!(verdict.supported_contract_versions().max(), 2);
+    }
+
+    #[test]
+    fn mutants_stable_refusal_sanitizes_exactly() {
+        let verdict = Verdict::stable_refusal(
+            "1.0",
+            ErrorKind::InvalidRequest,
+            "bad\u{7}text\tkept\nsecond line",
+        );
+        assert_eq!(verdict.diagnostic(), Some("bad text\tkept\nsecond line"));
+        assert_eq!(verdict.engine_version(), "1.0");
+        let verdict = Verdict::stable_refusal("not a token", ErrorKind::Engine, "  ");
+        assert_eq!(verdict.engine_version(), "unknown");
+        assert_eq!(verdict.diagnostic(), Some("build failed"));
+    }
+
+    #[test]
+    fn mutants_claimed_entry_and_backend_info_getters() {
+        let entry = ClaimedEntry::new("rpm", "openSUSE:Leap", ExecutionMode::EngineRoot).unwrap();
+        assert_eq!(entry.distro(), "openSUSE:Leap");
+        assert_eq!(entry.release(), None);
+        assert!(entry.arches().is_empty());
+        let entry = entry
+            .with_release("16.0")
+            .unwrap()
+            .with_arches(vec!["x86_64".into(), "aarch64".into()])
+            .unwrap();
+        assert_eq!(entry.release(), Some("16.0"));
+        assert_eq!(entry.arches(), ["x86_64", "aarch64"]);
+        let info = BackendInfo::new("rpm")
+            .unwrap()
+            .with_capabilities(vec!["sccache".into(), "baselibs".into()])
+            .unwrap()
+            .with_execution_modes(vec![
+                ExecutionMode::EngineRoot,
+                ExecutionMode::DeclarationLess,
+            ])
+            .unwrap()
+            .with_claimed(vec![entry])
+            .unwrap();
+        assert_eq!(info.id(), "rpm");
+        assert_eq!(info.capabilities(), ["sccache", "baselibs"]);
+        assert_eq!(
+            info.execution_modes(),
+            [ExecutionMode::EngineRoot, ExecutionMode::DeclarationLess]
+        );
+        assert_eq!(info.claimed().len(), 1);
+    }
+
+    #[test]
+    fn mutants_info_validation_refuses() {
+        assert!(Info::new("not a token", Vec::new()).is_err());
+        let backend = || {
+            BackendInfo::new("rpm")
+                .unwrap()
+                .with_execution_modes(vec![ExecutionMode::EngineRoot])
+                .unwrap()
+        };
+        assert!(Info::new("1.0", vec![backend(), backend()]).is_err());
+        // A backend declaring no execution mode refuses.
+        let modeless = BackendInfo::new("rpm").unwrap();
+        assert!(Info::new("1.0", vec![modeless]).is_err());
+        let info = Info::new("1.0", vec![backend()]).unwrap();
+        assert_eq!(info.engine_version(), "1.0");
+        assert_eq!(info.backends().len(), 1);
+    }
 }

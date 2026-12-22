@@ -3337,7 +3337,11 @@ mod tests {
         let root_fs = fixture.dir.path().join("rootfs");
         std::fs::create_dir_all(&root_fs).unwrap();
         let error = stage_sccache_store(&request, &root_fs).unwrap_err();
-        assert!(!error.diagnostic.is_empty(), "{error:?}");
+        assert!(
+            error.diagnostic.contains("sccache store archive")
+                && error.diagnostic.contains("entry cannot be read"),
+            "{error:?}"
+        );
         assert!(
             !root_fs.join(crate::sccache::STAGED_ARCHIVE).exists(),
             "refused staged archive must be removed"
@@ -3630,5 +3634,1883 @@ mod tests {
         );
         assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
         assert!(!verdict.unchanged());
+    }
+
+    struct EmptyInstallBackend(FakeBackend);
+
+    impl RecipeBackend for EmptyInstallBackend {
+        fn id(&self) -> &'static str {
+            self.0.id()
+        }
+        fn recipe_patterns(&self) -> &'static [&'static str] {
+            self.0.recipe_patterns()
+        }
+        fn capabilities(&self) -> &'static [&'static str] {
+            self.0.capabilities()
+        }
+        fn execution_modes(&self) -> &'static [ExecutionMode] {
+            self.0.execution_modes()
+        }
+        fn claimed(&self) -> &'static [Claimed] {
+            self.0.claimed()
+        }
+        fn distro_setting_keys(&self) -> &'static [&'static str] {
+            self.0.distro_setting_keys()
+        }
+        fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+            self.0.declare(request)
+        }
+        fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
+            Ok(self
+                .0
+                .plan(context)?
+                .with_install(InstallPlan::new(Vec::new()).unwrap()))
+        }
+    }
+
+    fn mutants_stage_message(verdict: &crate::contract::Verdict, stage: Stage) -> Option<&str> {
+        verdict
+            .stages()
+            .iter()
+            .find(|result| result.stage().known() == Some(stage))
+            .and_then(|result| result.message())
+    }
+
+    #[test]
+    fn mutants_install_skip_reasons_are_exact() {
+        // Declaration-less: install steps exist in the plan shape
+        // the backend would declare, the mode skips them.
+        let fixture = make_fixture();
+        let request = fixture
+            .request
+            .clone()
+            .with_execution_mode(ExecutionMode::DeclarationLess);
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
+        assert_eq!(executor.ran, ["build"]);
+        assert_eq!(
+            mutants_stage_message(&verdict, Stage::Install),
+            Some("declaration-less mode installs no dependencies")
+        );
+        assert_eq!(
+            mutants_stage_message(&verdict, Stage::Scriptlet),
+            Some("declaration-less mode installs no dependencies")
+        );
+        // Reuse and reuse-topdir skip install on a prepared root.
+        for preparation in [RootPreparation::Reuse, RootPreparation::ReuseTopdir] {
+            let fixture = make_fixture();
+            let root = fixture.request.root_layout().root().to_owned();
+            for directory in ["SOURCES", "BUILD", "OTHER", "RPMS", "SRPMS", "home"] {
+                fs::create_dir_all(root.join(directory)).unwrap();
+            }
+            let request = fixture.request.clone().with_root_preparation(preparation);
+            let mut executor = make_executor(&fixture, Behavior::Success);
+            let verdict = run(
+                &request,
+                &registry(FakeBackend::new(Behavior::Success)),
+                &mut executor,
+            );
+            assert_eq!(
+                verdict.outcome(),
+                Outcome::Success,
+                "{preparation:?} {verdict:?}"
+            );
+            assert_eq!(executor.ran, ["build"], "{preparation:?}");
+            assert_eq!(
+                mutants_stage_message(&verdict, Stage::Install),
+                Some("root preparation reuses the installed root"),
+                "{preparation:?}"
+            );
+        }
+        // Empty install plan in engine-root mode.
+        let fixture = make_fixture();
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let mut registry = Registry::new();
+        registry
+            .register(Box::new(EmptyInstallBackend(FakeBackend::new(
+                Behavior::Success,
+            ))))
+            .unwrap();
+        let verdict = run(&fixture.request, &registry, &mut executor);
+        assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
+        assert_eq!(executor.ran, ["build"]);
+        assert_eq!(
+            mutants_stage_message(&verdict, Stage::Install),
+            Some("no install steps")
+        );
+        assert_eq!(
+            mutants_stage_message(&verdict, Stage::Scriptlet),
+            Some("no install steps")
+        );
+    }
+
+    #[test]
+    fn mutants_reuse_topdir_missing_root_refuses() {
+        let fixture = make_fixture();
+        let request = fixture
+            .request
+            .clone()
+            .with_root_preparation(RootPreparation::ReuseTopdir);
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert!(
+            verdict.diagnostic().unwrap().contains("does not exist"),
+            "{verdict:?}"
+        );
+        assert!(executor.ran.is_empty());
+        // Init preparation creates a missing root instead.
+        let fixture = make_fixture();
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &fixture.request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
+    }
+
+    #[test]
+    fn mutants_run_state_durations_and_stage_marks() {
+        let mut state = RunState::new();
+        assert_eq!(state.stage_duration(Stage::Build), Duration::ZERO);
+        state.add_duration(Stage::Build, Duration::from_millis(30));
+        state.add_duration(Stage::Build, Duration::from_millis(12));
+        assert_eq!(
+            state.stage_duration(Stage::Build),
+            Duration::from_millis(42)
+        );
+        assert_eq!(state.stage_duration(Stage::Init), Duration::ZERO);
+        state.mark_skipped(Stage::Install, "no install steps");
+        let skipped = &state.stages[&Stage::Install];
+        assert_eq!(skipped.outcome(), StageOutcome::Skipped);
+        assert_eq!(skipped.message(), Some("no install steps"));
+        // A zero exit code is not a failure exit code.
+        state.mark_failed(Stage::Build, Some(0), "boom");
+        assert_eq!(state.stages[&Stage::Build].exit_code(), None);
+        state.mark_failed(Stage::Build, Some(7), "boom");
+        assert_eq!(state.stages[&Stage::Build].exit_code(), Some(7));
+        assert_eq!(
+            state.stages[&Stage::Build].duration_ms(),
+            42,
+            "failed stage carries the recorded duration"
+        );
+    }
+
+    #[test]
+    fn mutants_mark_stages_before_failed_stage() {
+        let fixture = make_fixture();
+        let backend = FakeBackend::new(Behavior::Success);
+        let plan = backend
+            .plan(&PlanContext::new(
+                &fixture.request,
+                ExecutionMode::EngineRoot,
+            ))
+            .unwrap();
+        // Scriptlet failure: init succeeded, install succeeded
+        // (the plan has bulk install steps).
+        let mut state = RunState::new();
+        state.mark_stages_before(Stage::Scriptlet, &plan);
+        assert_eq!(
+            state.stages[&Stage::Init].outcome(),
+            StageOutcome::Succeeded
+        );
+        assert_eq!(
+            state.stages[&Stage::Install].outcome(),
+            StageOutcome::Succeeded
+        );
+        // Install failure: only init is marked.
+        let mut state = RunState::new();
+        state.mark_stages_before(Stage::Install, &plan);
+        assert_eq!(
+            state.stages[&Stage::Init].outcome(),
+            StageOutcome::Succeeded
+        );
+        assert!(!state.stages.contains_key(&Stage::Install));
+        // Init failure: nothing before it is marked.
+        let mut state = RunState::new();
+        state.mark_stages_before(Stage::Init, &plan);
+        assert!(state.stages.is_empty(), "{:?}", state.stages.keys());
+        // Already-marked stages are not overwritten.
+        let mut state = RunState::new();
+        state.mark_skipped(Stage::Init, "already");
+        state.mark_skipped(Stage::Install, "already");
+        state.mark_stages_before(Stage::Scriptlet, &plan);
+        assert_eq!(state.stages[&Stage::Init].message(), Some("already"));
+        assert_eq!(state.stages[&Stage::Install].message(), Some("already"));
+        // A plan without bulk install steps marks install skipped.
+        let empty = EmptyInstallBackend(FakeBackend::new(Behavior::Success));
+        let plan = empty
+            .plan(&PlanContext::new(
+                &fixture.request,
+                ExecutionMode::EngineRoot,
+            ))
+            .unwrap();
+        let mut state = RunState::new();
+        state.mark_stages_before(Stage::Scriptlet, &plan);
+        assert_eq!(
+            state.stages[&Stage::Install].outcome(),
+            StageOutcome::Skipped
+        );
+        assert_eq!(
+            state.stages[&Stage::Install].message(),
+            Some("no bulk install steps")
+        );
+    }
+
+    #[test]
+    fn mutants_deadline_and_check_deadline() {
+        let fixture = make_fixture();
+        let state = RunState::new();
+        assert_eq!(state.deadline(&fixture.request), None);
+        let timed = fixture
+            .request
+            .clone()
+            .with_timeout_secs(NonZeroU64::new(3600).unwrap());
+        let deadline = state.deadline(&timed).expect("deadline is set");
+        assert!(deadline > state.started);
+        assert!(state.check_deadline(&timed, Stage::Build).is_ok());
+        assert!(state.check_deadline(&fixture.request, Stage::Build).is_ok());
+        // An elapsed timeout refuses as caller with a retry hint.
+        let mut state = RunState::new();
+        state.started = Instant::now() - Duration::from_secs(10);
+        let short = fixture
+            .request
+            .clone()
+            .with_timeout_secs(NonZeroU64::new(1).unwrap());
+        let error = state.check_deadline(&short, Stage::Build).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Caller);
+        assert_eq!(error.retry, RetryHint::Retry);
+        assert!(error.diagnostic.contains("timed out after 1s"), "{error:?}");
+        // No timeout never expires, however long the run.
+        assert!(state.check_deadline(&fixture.request, Stage::Build).is_ok());
+    }
+
+    #[test]
+    fn mutants_counters_normalize_names() {
+        let mut state = RunState::new();
+        state.metrics.increment("engine.run.ok");
+        state
+            .metrics
+            .record("stage.build", Duration::from_millis(5));
+        state.metrics.increment("bad name");
+        let counters = state.counters();
+        assert!(
+            counters
+                .iter()
+                .any(|counter| counter.name() == "engine.run.ok" && counter.count() == 1),
+            "{counters:?}"
+        );
+        assert!(
+            counters
+                .iter()
+                .any(|counter| counter.name() == "bad_name" && counter.count() == 1),
+            "{counters:?}"
+        );
+        assert!(
+            !counters
+                .iter()
+                .any(|counter| counter.name() == "engine.counter_error"),
+            "{counters:?}"
+        );
+    }
+
+    #[test]
+    fn mutants_stage_results_fill_unmarked_stages() {
+        let mut state = RunState::new();
+        state.mark_succeeded(Stage::Init);
+        state.mark_failed(Stage::Build, Some(1), "boom");
+        let results = state.stage_results(Some(Stage::Build));
+        let message = |stage: Stage| {
+            results
+                .iter()
+                .find(|result| result.stage().known() == Some(stage))
+                .and_then(|result| result.message().map(str::to_owned))
+        };
+        assert_eq!(message(Stage::Install).as_deref(), Some("not run"));
+        assert_eq!(message(Stage::Scriptlet).as_deref(), Some("not run"));
+        assert_eq!(
+            message(Stage::Artifacts).as_deref(),
+            Some("not run: build failed")
+        );
+        // Without a failure every unmarked stage is plain not-run.
+        let mut state = RunState::new();
+        let results = state.stage_results(None);
+        assert!(
+            results
+                .iter()
+                .all(|result| result.message() == Some("not run")),
+            "{results:?}"
+        );
+        // The failed stage itself, unmarked, is plain not-run.
+        let mut state = RunState::new();
+        let results = state.stage_results(Some(Stage::Install));
+        let by_stage = |stage: Stage| {
+            results
+                .iter()
+                .find(|result| result.stage().known() == Some(stage))
+                .and_then(|result| result.message().map(str::to_owned))
+        };
+        assert_eq!(by_stage(Stage::Init).as_deref(), Some("not run"));
+        assert_eq!(by_stage(Stage::Install).as_deref(), Some("not run"));
+        assert_eq!(
+            by_stage(Stage::Scriptlet).as_deref(),
+            Some("not run: install failed")
+        );
+        assert_eq!(
+            by_stage(Stage::Artifacts).as_deref(),
+            Some("not run: install failed")
+        );
+    }
+
+    #[test]
+    fn mutants_write_log_creates_parents_and_breaks_hardlink() {
+        let fixture = make_fixture();
+        let mut state = RunState::new();
+        state.log("first line");
+        // No log path: nothing written, no error.
+        let bare = BuildRequest::new(
+            None,
+            "pkg.fake",
+            fixture.request.sources(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            fixture.request.root_layout().clone(),
+        )
+        .unwrap();
+        assert_eq!(state.write_log(&bare).unwrap(), None);
+        let log_path = fixture.dir.path().join("nested/dir/build.log");
+        let request = fixture.request.clone().with_log_path(&log_path).unwrap();
+        assert_eq!(state.write_log(&request).unwrap(), Some(log_path.clone()));
+        let content = fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains("first line"), "{content}");
+        assert!(content.ends_with('\n'), "{content:?}");
+        // A hardlinked log target is unlinked before writing, so
+        // the other name keeps the old content.
+        #[cfg(unix)]
+        {
+            let other = fixture.dir.path().join("other.log");
+            fs::hard_link(&log_path, &other).unwrap();
+            state.log("second line");
+            state.write_log(&request).unwrap();
+            assert!(
+                fs::read_to_string(&log_path)
+                    .unwrap()
+                    .contains("second line")
+            );
+            assert!(!fs::read_to_string(&other).unwrap().contains("second line"));
+        }
+    }
+
+    #[test]
+    fn mutants_write_log_relative_path_without_parent() {
+        // A bare log filename resolves against the process working
+        // directory, so the write runs in a child test process whose
+        // working directory is a test-owned tempdir. The parent and
+        // parallel tests keep their working directory, and nothing
+        // is written into the crate source directory.
+        if std::env::var_os("BUILDCRAB_RELATIVE_LOG_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("engine::tests::mutants_write_log_relative_path_without_parent")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env("BUILDCRAB_RELATIVE_LOG_CHILD", "1")
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let written = fs::read_to_string(dir.path().join("build.log")).unwrap();
+            assert!(written.contains("relative log"), "{written}");
+            return;
+        }
+        let fixture = make_fixture();
+        let request = fixture
+            .request
+            .clone()
+            .with_log_path(PathBuf::from("build.log"))
+            .unwrap();
+        let mut state = RunState::new();
+        state.log("relative log");
+        assert_eq!(
+            state.write_log(&request).unwrap(),
+            Some(PathBuf::from("build.log"))
+        );
+        let written = fs::read_to_string("build.log").unwrap();
+        assert!(written.contains("relative log"), "{written}");
+    }
+
+    #[test]
+    fn mutants_finish_failure_retry_and_init_duration() {
+        let fixture = make_fixture();
+        // Retry hints survive only on engine/caller failures.
+        let mut state = RunState::new();
+        let verdict = state.finish_failure(
+            &fixture.request,
+            Stage::Build,
+            Failure::new(ErrorKind::Recipe, "recipe boom").with_retry(RetryHint::Retry),
+            Some(3),
+        );
+        assert_eq!(verdict.retry(), RetryHint::None, "{verdict:?}");
+        assert!(
+            state.log.iter().any(|line| line.contains("dropped")),
+            "{:?}",
+            state.log
+        );
+        let mut state = RunState::new();
+        let verdict = state.finish_failure(
+            &fixture.request,
+            Stage::Build,
+            Failure::engine("engine boom").with_retry(RetryHint::RetryOtherHost),
+            None,
+        );
+        assert_eq!(verdict.retry(), RetryHint::RetryOtherHost, "{verdict:?}");
+        let mut state = RunState::new();
+        let verdict = state.finish_failure(
+            &fixture.request,
+            Stage::Build,
+            Failure::new(ErrorKind::Recipe, "recipe boom"),
+            None,
+        );
+        assert_eq!(verdict.retry(), RetryHint::None);
+        assert!(
+            !state.log.iter().any(|line| line.contains("dropped")),
+            "{:?}",
+            state.log
+        );
+        // Init failure records the init stage duration counter;
+        // a later-stage failure does not invent one.
+        let mut state = RunState::new();
+        state.started = Instant::now() - Duration::from_secs(2);
+        let verdict = state.finish_failure(
+            &fixture.request,
+            Stage::Init,
+            Failure::unsupported("nope"),
+            None,
+        );
+        assert!(
+            verdict
+                .counters()
+                .iter()
+                .any(|counter| counter.name() == "stage.init"),
+            "{verdict:?}"
+        );
+        let init = verdict
+            .stages()
+            .iter()
+            .find(|result| result.stage().known() == Some(Stage::Init))
+            .unwrap();
+        assert!(init.duration_ms() >= 2000, "{init:?}");
+        let mut state = RunState::new();
+        state.started = Instant::now() - Duration::from_secs(2);
+        let verdict = state.finish_failure(
+            &fixture.request,
+            Stage::Build,
+            Failure::new(ErrorKind::Recipe, "boom"),
+            Some(1),
+        );
+        assert!(
+            !verdict
+                .counters()
+                .iter()
+                .any(|counter| counter.name() == "stage.init"),
+            "{verdict:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutants_break_hardlink_only_unlinks_multiply_linked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        fs::write(&original, "content").unwrap();
+        // Single link: untouched.
+        break_hardlink(&original).unwrap();
+        assert_eq!(fs::read_to_string(&original).unwrap(), "content");
+        // Multiply linked: this name is unlinked, the other stays.
+        let alias = dir.path().join("alias");
+        fs::hard_link(&original, &alias).unwrap();
+        break_hardlink(&alias).unwrap();
+        assert!(!alias.exists());
+        assert_eq!(fs::read_to_string(&original).unwrap(), "content");
+        // Missing path and symlink targets are left alone.
+        break_hardlink(&dir.path().join("missing")).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        break_hardlink(&link).unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        // A directory is left alone.
+        let subdir = dir.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        break_hardlink(&subdir).unwrap();
+        assert!(subdir.is_dir());
+    }
+
+    #[test]
+    fn mutants_classify_step_error_logs_output_only_when_present() {
+        let backend = FakeBackend::new(Behavior::Success);
+        let make_error = |output: &str| crate::install::StepsError::StepFailed {
+            step_id: "build".into(),
+            stage: Stage::Build,
+            phase: None,
+            exit_code: Some(2),
+            signal: None,
+            output: output.into(),
+            timed_out: false,
+            completed: Vec::new(),
+        };
+        let mut state = RunState::new();
+        let failure = classify_step_error(&backend, make_error("compiler said no\n"), &mut state);
+        assert_eq!(failure.exit_code, Some(2));
+        assert!(
+            state
+                .log
+                .iter()
+                .any(|line| line.contains("compiler said no")),
+            "{:?}",
+            state.log
+        );
+        let mut state = RunState::new();
+        classify_step_error(&backend, make_error(""), &mut state);
+        assert!(state.log.is_empty(), "{:?}", state.log);
+    }
+
+    fn mutants_plan(
+        staging: Vec<StagingEntry>,
+        config_files: Vec<ConfigFile>,
+        directories: Vec<PathBuf>,
+    ) -> BuildPlan {
+        BuildPlan::new(
+            Declaration {
+                inputs: Vec::new(),
+                dependencies: Vec::new(),
+                outputs: vec![Output {
+                    name: "pkg".into(),
+                    kind: "fake-artifact".into(),
+                    name_is_placeholder: false,
+                }],
+            },
+            ExecutionMode::EngineRoot,
+        )
+        .with_staging(staging)
+        .with_config_files(config_files)
+        .with_directories(directories)
+    }
+
+    fn mutants_staging(destination: &str) -> StagingEntry {
+        StagingEntry {
+            label: "input".into(),
+            source: StagingSource::File(PathBuf::from("pkg.fake")),
+            destination: PathBuf::from(destination),
+        }
+    }
+
+    fn mutants_config(path: &str) -> ConfigFile {
+        ConfigFile {
+            path: PathBuf::from(path),
+            contents: "key=value\n".into(),
+            mode: 0o644,
+        }
+    }
+
+    #[test]
+    fn mutants_validate_plan_materialized_mismatch() {
+        // A materialized input no declared URL names refuses.
+        let fixture = make_fixture();
+        let extra = fixture.dir.path().join("extra.txt");
+        fs::write(&extra, "extra\n").unwrap();
+        let request = fixture
+            .request
+            .clone()
+            .with_materialized_inputs(vec![
+                MaterializedInput::new(URL, fixture.dir.path().join("input.txt")).unwrap(),
+                MaterializedInput::new("https://example.org/other.txt", extra).unwrap(),
+            ])
+            .unwrap();
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(
+            &request,
+            &registry(FakeBackend::new(Behavior::Success)),
+            &mut executor,
+        );
+        assert_eq!(verdict.outcome(), Outcome::Failure, "{verdict:?}");
+        assert!(
+            verdict
+                .diagnostic()
+                .unwrap()
+                .contains("does not match any declared URL"),
+            "{verdict:?}"
+        );
+        assert!(executor.ran.is_empty());
+    }
+
+    #[test]
+    fn mutants_staging_reserved_sccache_paths_refuse() {
+        let fixture = make_fixture();
+        let reserved = [
+            crate::sccache::STAGED_ARCHIVE.to_owned(),
+            crate::sccache::VALID_SENTINEL.to_owned(),
+            crate::sccache::NAMES_TMP.to_owned(),
+            format!("OTHER/{}", crate::sccache::ARCHIVE_NAME),
+            format!("OTHER/{}.tmp", crate::sccache::ARCHIVE_NAME),
+        ];
+        for path in &reserved {
+            // Exact, under, and ancestor destinations all refuse
+            // for staging and for config files.
+            for destination in [
+                path.clone(),
+                format!("{path}/child"),
+                Path::new(path)
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map(|parent| parent.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| ".sccache".to_owned()),
+            ] {
+                if destination == ".sccache" && !path.contains('/') {
+                    // Ancestor of a top-level reserved name is the
+                    // root itself, not representable here; the
+                    // OTHER/ archive covers the ancestor shape.
+                    continue;
+                }
+                let plan = mutants_plan(vec![mutants_staging(&destination)], vec![], vec![]);
+                let error = validate_staging_destinations(&fixture.request, &plan).unwrap_err();
+                assert!(
+                    error.diagnostic.contains("reserved sccache"),
+                    "{destination}: {error:?}"
+                );
+                let plan = mutants_plan(vec![], vec![mutants_config(&destination)], vec![]);
+                let error = validate_staging_destinations(&fixture.request, &plan).unwrap_err();
+                assert!(
+                    error.diagnostic.contains("reserved sccache"),
+                    "config {destination}: {error:?}"
+                );
+            }
+            // A plan directory at or under a reserved name refuses;
+            // an ancestor directory is ordinary.
+            for directory in [path.clone(), format!("{path}/child")] {
+                let plan = mutants_plan(vec![], vec![], vec![PathBuf::from(&directory)]);
+                let error = validate_staging_destinations(&fixture.request, &plan).unwrap_err();
+                assert!(
+                    error.diagnostic.contains("reserved sccache"),
+                    "directory {directory}: {error:?}"
+                );
+            }
+        }
+        let plan = mutants_plan(vec![], vec![], vec![PathBuf::from("OTHER")]);
+        assert!(validate_staging_destinations(&fixture.request, &plan).is_ok());
+        let plan = mutants_plan(
+            vec![mutants_staging("etc/input.txt")],
+            vec![mutants_config("etc/fake.conf")],
+            vec![PathBuf::from("etc")],
+        );
+        assert!(validate_staging_destinations(&fixture.request, &plan).is_ok());
+    }
+
+    #[test]
+    fn mutants_staging_source_tree_reserved_destinations() {
+        // Layout other nested under sources: a source file whose
+        // staged destination sits under the reserved archive
+        // name refuses; the exact reserved file shape is allowed.
+        let make_request = |fixture: &Fixture| {
+            let layout = RootLayout::new(fixture.request.root_layout().root())
+                .unwrap()
+                .with_other("SOURCES/other")
+                .unwrap();
+            BuildRequest::new(
+                None,
+                "pkg.fake",
+                fixture.request.sources(),
+                "x86_64",
+                DistroConfig::new("example").unwrap(),
+                layout,
+            )
+            .unwrap()
+        };
+        let archive = crate::sccache::ARCHIVE_NAME;
+        // Under the reserved name.
+        let fixture = make_fixture();
+        let nested = fixture.request.sources().join(format!("other/{archive}"));
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("child"), "x").unwrap();
+        let error = validate_staging_destinations(
+            &make_request(&fixture),
+            &mutants_plan(vec![], vec![], vec![]),
+        )
+        .unwrap_err();
+        assert!(error.diagnostic.contains("reserved"), "{error:?}");
+        // Exact reserved name as a plain file: allowed.
+        let fixture = make_fixture();
+        let other = fixture.request.sources().join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join(archive), "x").unwrap();
+        assert!(
+            validate_staging_destinations(
+                &make_request(&fixture),
+                &mutants_plan(vec![], vec![], vec![])
+            )
+            .is_ok()
+        );
+        // Exact reserved name as a directory: refused.
+        let fixture = make_fixture();
+        fs::create_dir_all(fixture.request.sources().join(format!("other/{archive}"))).unwrap();
+        let error = validate_staging_destinations(
+            &make_request(&fixture),
+            &mutants_plan(vec![], vec![], vec![]),
+        )
+        .unwrap_err();
+        assert!(error.diagnostic.contains("reserved"), "{error:?}");
+        // Disjoint sources/other: the same source shape is not
+        // scanned for reserved destinations.
+        let fixture = make_fixture();
+        let nested = fixture.request.sources().join(format!("other/{archive}"));
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("child"), "x").unwrap();
+        assert!(
+            validate_staging_destinations(&fixture.request, &mutants_plan(vec![], vec![], vec![]))
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutants_staging_source_tree_reserved_symlink_refuses() {
+        let fixture = make_fixture();
+        let other = fixture.request.sources().join("other");
+        fs::create_dir_all(&other).unwrap();
+        let target = fixture.dir.path().join("target");
+        fs::write(&target, "x").unwrap();
+        std::os::unix::fs::symlink(&target, other.join(crate::sccache::ARCHIVE_NAME)).unwrap();
+        let layout = RootLayout::new(fixture.request.root_layout().root())
+            .unwrap()
+            .with_other("SOURCES/other")
+            .unwrap();
+        let request = BuildRequest::new(
+            None,
+            "pkg.fake",
+            fixture.request.sources(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            layout,
+        )
+        .unwrap();
+        let error = validate_staging_destinations(&request, &mutants_plan(vec![], vec![], vec![]))
+            .unwrap_err();
+        assert!(error.diagnostic.contains("reserved"), "{error:?}");
+    }
+
+    #[test]
+    fn mutants_staging_destination_collisions() {
+        let fixture = make_fixture();
+        let check = |plan: &BuildPlan| validate_staging_destinations(&fixture.request, plan);
+        // Layout directory exact and ancestor destinations.
+        for destination in ["SOURCES", "BUILD", "OTHER", "RPMS", "SRPMS", "home"] {
+            let plan = mutants_plan(vec![mutants_staging(destination)], vec![], vec![]);
+            assert!(check(&plan).is_err(), "{destination}");
+        }
+        // A destination under a layout directory is ordinary.
+        let plan = mutants_plan(vec![mutants_staging("BUILD/output.txt")], vec![], vec![]);
+        assert!(check(&plan).is_ok());
+        // Dependency staging tree and the dependency path itself,
+        // under it, and its ancestor.
+        for destination in [
+            "deps",
+            "deps/child",
+            "deps/0-compiler.pkg",
+            "deps/0-compiler.pkg/child",
+        ] {
+            let plan = mutants_plan(vec![mutants_staging(destination)], vec![], vec![]);
+            let error = check(&plan).unwrap_err();
+            assert!(
+                error.diagnostic.contains("dependency"),
+                "{destination}: {error:?}"
+            );
+        }
+        // Config destinations get the same checks.
+        let plan = mutants_plan(vec![], vec![mutants_config("deps/evil")], vec![]);
+        assert!(check(&plan).is_err());
+        let plan = mutants_plan(vec![], vec![mutants_config("SOURCES")], vec![]);
+        assert!(check(&plan).is_err());
+        // Staging over a staged source file refuses unless the
+        // staging source is that same file.
+        let plan = mutants_plan(vec![mutants_staging("SOURCES/pkg.fake")], vec![], vec![]);
+        assert!(check(&plan).is_ok(), "identity staging is allowed");
+        let mut entry = mutants_staging("SOURCES/pkg.fake");
+        entry.source = StagingSource::Materialized(URL.into());
+        let plan = mutants_plan(vec![entry], vec![], vec![]);
+        let error = check(&plan).unwrap_err();
+        assert!(error.diagnostic.contains("overwrite"), "{error:?}");
+        let plan = mutants_plan(vec![], vec![mutants_config("SOURCES/pkg.fake")], vec![]);
+        assert!(check(&plan).is_err());
+        // A destination under an existing source file refuses
+        // (config destinations have no identity exception).
+        let plan = mutants_plan(
+            vec![],
+            vec![mutants_config("SOURCES/pkg.fake/child")],
+            vec![],
+        );
+        assert!(check(&plan).is_err());
+        // A destination naming an existing source directory
+        // refuses for staging; under it is ordinary.
+        fs::create_dir_all(fixture.request.sources().join("subdir")).unwrap();
+        let plan = mutants_plan(vec![mutants_staging("SOURCES/subdir")], vec![], vec![]);
+        assert!(check(&plan).is_err());
+        let plan = mutants_plan(
+            vec![mutants_staging("SOURCES/subdir/new.txt")],
+            vec![],
+            vec![],
+        );
+        assert!(check(&plan).is_ok());
+        // An ancestor of a nested layout directory refuses.
+        let nested_layout = RootLayout::new(fixture.request.root_layout().root())
+            .unwrap()
+            .with_sources("tree/sources")
+            .unwrap()
+            .with_build("tree/build")
+            .unwrap();
+        let nested_request = BuildRequest::new(
+            None,
+            "pkg.fake",
+            fixture.request.sources(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            nested_layout,
+        )
+        .unwrap();
+        let plan = mutants_plan(vec![mutants_staging("tree")], vec![], vec![]);
+        assert!(validate_staging_destinations(&nested_request, &plan).is_err());
+        let plan = mutants_plan(vec![mutants_staging("tree/other.txt")], vec![], vec![]);
+        assert!(validate_staging_destinations(&nested_request, &plan).is_ok());
+        // Caller log path inside the root collides by host path.
+        let root = fixture.request.root_layout().root().to_owned();
+        let request = fixture
+            .request
+            .clone()
+            .with_log_path(root.join("etc/fake.conf"))
+            .unwrap();
+        let plan = mutants_plan(vec![], vec![mutants_config("etc/fake.conf")], vec![]);
+        let error = validate_staging_destinations(&request, &plan).unwrap_err();
+        assert!(error.diagnostic.contains("log path"), "{error:?}");
+        let plan = mutants_plan(vec![], vec![mutants_config("etc/other.conf")], vec![]);
+        assert!(validate_staging_destinations(&request, &plan).is_ok());
+    }
+
+    #[test]
+    fn mutants_plan_directory_collisions() {
+        let fixture = make_fixture();
+        let check = |directories: Vec<PathBuf>| {
+            validate_staging_destinations(
+                &fixture.request,
+                &mutants_plan(vec![], vec![], directories),
+            )
+        };
+        // The deps directory itself is allowed, under it refuses.
+        assert!(check(vec![PathBuf::from("deps")]).is_ok());
+        assert!(check(vec![PathBuf::from("deps/child")]).is_err());
+        // The dependency staging path and under it refuse; an
+        // ancestor of it (deps) is the allowed case above.
+        assert!(check(vec![PathBuf::from("deps/0-compiler.pkg")]).is_err());
+        assert!(check(vec![PathBuf::from("deps/0-compiler.pkg/child")]).is_err());
+        // A plan directory naming an existing source directory is
+        // the same directory; naming a source file refuses, as
+        // does sitting under a source file.
+        fs::create_dir_all(fixture.request.sources().join("subdir")).unwrap();
+        assert!(check(vec![PathBuf::from("SOURCES/subdir")]).is_ok());
+        assert!(check(vec![PathBuf::from("SOURCES/pkg.fake")]).is_err());
+        assert!(check(vec![PathBuf::from("SOURCES/pkg.fake/child")]).is_err());
+        assert!(check(vec![PathBuf::from("SOURCES/newdir")]).is_ok());
+        assert!(check(vec![PathBuf::from("etc")]).is_ok());
+    }
+
+    #[test]
+    fn mutants_validate_caller_file_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "x").unwrap();
+        assert!(validate_caller_file("dependency", &file).is_ok());
+        let error = validate_caller_file("dependency", dir.path()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        assert!(error.diagnostic.contains("not a regular file"), "{error:?}");
+        let error = validate_caller_file("dependency", &dir.path().join("missing")).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        assert!(error.diagnostic.contains("does not exist"), "{error:?}");
+        // A path through a regular file is a stat error, not a
+        // missing file. Windows reports it as not-found instead.
+        #[cfg(unix)]
+        {
+            let error = validate_caller_file("dependency", &file.join("child")).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Engine);
+            assert!(error.diagnostic.contains("cannot stat"), "{error:?}");
+        }
+    }
+
+    fn mutants_valid_tar(path: &Path) {
+        // One plain file entry: an empty archive refuses.
+        let file = fs::File::create(path).unwrap();
+        let mut builder = tar::Builder::new(file);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(4);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "cache-entry", &b"data"[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+
+    #[test]
+    fn mutants_validate_paths_caller_file_areas() {
+        // A dependency location inside the source tree is staged
+        // like a source file; inside the root it refuses.
+        let fixture = make_fixture();
+        let inside_sources = fixture.request.sources().join("compiler.pkg");
+        fs::write(&inside_sources, "compiler\n").unwrap();
+        let mut deps = DepSet::new();
+        deps.insert(
+            DependencyRef::new("compiler")
+                .unwrap()
+                .with_location(&inside_sources)
+                .unwrap(),
+        );
+        let request = fixture.request.clone().with_dependencies(deps);
+        assert!(validate_paths(&request).is_ok());
+        let root = fixture.request.root_layout().root().to_owned();
+        fs::create_dir_all(&root).unwrap();
+        let inside_root = root.join("compiler.pkg");
+        fs::write(&inside_root, "compiler\n").unwrap();
+        let mut deps = DepSet::new();
+        deps.insert(
+            DependencyRef::new("compiler")
+                .unwrap()
+                .with_location(&inside_root)
+                .unwrap(),
+        );
+        let request = fixture.request.clone().with_dependencies(deps);
+        let error = validate_paths(&request).unwrap_err();
+        assert!(error.diagnostic.contains("overlaps"), "{error:?}");
+    }
+
+    #[test]
+    fn mutants_validate_paths_sccache_store_areas() {
+        // The store may ride in oldpackages or the source tree;
+        // in the root it refuses.
+        let fixture = make_fixture();
+        let oldpackages = fixture.dir.path().join("oldpackages");
+        fs::create_dir_all(&oldpackages).unwrap();
+        let store = oldpackages.join("cache.tar");
+        mutants_valid_tar(&store);
+        let request = fixture
+            .request
+            .clone()
+            .with_required_capabilities(vec![crate::sccache::CAPABILITY.into()])
+            .unwrap()
+            .with_oldpackages_dir(&oldpackages)
+            .unwrap()
+            .with_sccache_store(&store)
+            .unwrap();
+        assert!(validate_paths(&request).is_ok());
+        let in_sources = fixture.request.sources().join("cache.tar");
+        mutants_valid_tar(&in_sources);
+        let request = fixture
+            .request
+            .clone()
+            .with_required_capabilities(vec![crate::sccache::CAPABILITY.into()])
+            .unwrap()
+            .with_sccache_store(&in_sources)
+            .unwrap();
+        assert!(validate_paths(&request).is_ok());
+        let root = fixture.request.root_layout().root().to_owned();
+        fs::create_dir_all(&root).unwrap();
+        let in_root = root.join("cache.tar");
+        mutants_valid_tar(&in_root);
+        let request = fixture
+            .request
+            .clone()
+            .with_required_capabilities(vec![crate::sccache::CAPABILITY.into()])
+            .unwrap()
+            .with_sccache_store(&in_root)
+            .unwrap();
+        let error = validate_paths(&request).unwrap_err();
+        assert!(error.diagnostic.contains("overlaps"), "{error:?}");
+    }
+
+    #[test]
+    fn mutants_validate_created_sccache_archive_shapes() {
+        let fixture = make_fixture();
+        let root = fixture.request.root_layout().root().to_owned();
+        let other = root.join("OTHER");
+        fs::create_dir_all(&other).unwrap();
+        let archive = other.join(crate::sccache::ARCHIVE_NAME);
+        let enabled = |create: bool| {
+            fixture
+                .request
+                .clone()
+                .with_required_capabilities(vec![crate::sccache::CAPABILITY.into()])
+                .unwrap()
+                .with_sccache_create_archive(create)
+        };
+        // Missing archive, enabled and creating: fine.
+        assert!(validate_created_sccache_archive(&enabled(true)).is_ok());
+        // Invalid archive: refused and deleted.
+        fs::write(&archive, b"not a tar").unwrap();
+        let error = validate_created_sccache_archive(&enabled(true)).unwrap_err();
+        assert!(error.diagnostic.contains("does not validate"), "{error:?}");
+        assert!(!archive.exists(), "invalid archive is deleted");
+        // Not creating: an invalid archive is not this check's.
+        fs::write(&archive, b"not a tar").unwrap();
+        assert!(validate_created_sccache_archive(&enabled(false)).is_ok());
+        assert!(archive.exists());
+        // Capability not required: also not this check's, even
+        // with the create flag set on a bare request shape.
+        let bare = fixture.request.clone().with_sccache_create_archive(true);
+        assert!(validate_created_sccache_archive(&bare).is_ok());
+        // Valid archive passes and stays.
+        mutants_valid_tar(&archive);
+        assert!(validate_created_sccache_archive(&enabled(true)).is_ok());
+        assert!(archive.exists());
+        // Other directory replaced by a file: the component walk
+        // stops and the check passes over it.
+        fs::remove_dir_all(&other).unwrap();
+        fs::write(&other, "file").unwrap();
+        assert!(validate_created_sccache_archive(&enabled(true)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutants_validate_created_sccache_archive_symlinked_other() {
+        let fixture = make_fixture();
+        let root = fixture.request.root_layout().root().to_owned();
+        let other = root.join("OTHER");
+        fs::create_dir_all(&other).unwrap();
+        let request = fixture
+            .request
+            .clone()
+            .with_required_capabilities(vec![crate::sccache::CAPABILITY.into()])
+            .unwrap()
+            .with_sccache_create_archive(true);
+        // Archive stat through a plain-file other component is
+        // covered above; here other is a symlink to a directory,
+        // which the plain-directory walk refuses to follow.
+        fs::remove_dir(&other).unwrap();
+        let target = fixture.dir.path().join("elsewhere");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join(crate::sccache::ARCHIVE_NAME), b"not a tar").unwrap();
+        std::os::unix::fs::symlink(&target, &other).unwrap();
+        assert!(validate_created_sccache_archive(&request).is_ok());
+        assert!(target.join(crate::sccache::ARCHIVE_NAME).exists());
+    }
+
+    #[test]
+    fn mutants_clear_sccache_leftovers_shapes() {
+        let fixture = make_fixture();
+        let root = fixture.dir.path().join("rootfs");
+        fs::create_dir_all(root.join("OTHER")).unwrap();
+        let targets = [
+            crate::sccache::STAGED_ARCHIVE.to_owned(),
+            crate::sccache::VALID_SENTINEL.to_owned(),
+            crate::sccache::NAMES_TMP.to_owned(),
+            format!("OTHER/{}", crate::sccache::ARCHIVE_NAME),
+            format!("OTHER/{}.tmp", crate::sccache::ARCHIVE_NAME),
+        ];
+        for target in &targets {
+            fs::write(root.join(target), "stale").unwrap();
+        }
+        clear_sccache_leftovers(&fixture.request, &root).unwrap();
+        for target in &targets {
+            assert!(!root.join(target).exists(), "{target} cleared");
+        }
+        // Missing targets are fine.
+        clear_sccache_leftovers(&fixture.request, &root).unwrap();
+        // A directory at a reserved path refuses, naming it.
+        fs::create_dir(root.join(crate::sccache::STAGED_ARCHIVE)).unwrap();
+        let error = clear_sccache_leftovers(&fixture.request, &root).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert!(error.diagnostic.contains("is a directory"), "{error:?}");
+        fs::remove_dir(root.join(crate::sccache::STAGED_ARCHIVE)).unwrap();
+        // Other directory as a plain file: its targets are not
+        // cleared through it, and the clear still succeeds.
+        fs::remove_dir(root.join("OTHER")).unwrap();
+        fs::write(root.join("OTHER"), "file").unwrap();
+        fs::write(root.join(crate::sccache::STAGED_ARCHIVE), "stale").unwrap();
+        clear_sccache_leftovers(&fixture.request, &root).unwrap();
+        assert!(!root.join(crate::sccache::STAGED_ARCHIVE).exists());
+        assert_eq!(fs::read_to_string(root.join("OTHER")).unwrap(), "file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutants_clear_sccache_leftovers_symlinks() {
+        let fixture = make_fixture();
+        let root = fixture.dir.path().join("rootfs");
+        fs::create_dir_all(&root).unwrap();
+        // A symlink at a reserved path is unlinked, target kept.
+        let target = fixture.dir.path().join("keep");
+        fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, root.join(crate::sccache::VALID_SENTINEL)).unwrap();
+        clear_sccache_leftovers(&fixture.request, &root).unwrap();
+        assert!(!root.join(crate::sccache::VALID_SENTINEL).exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        // Other as a symlink: archive targets behind it are not
+        // cleared through the link.
+        let elsewhere = fixture.dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join(crate::sccache::ARCHIVE_NAME), "stale").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("OTHER")).unwrap();
+        clear_sccache_leftovers(&fixture.request, &root).unwrap();
+        assert!(elsewhere.join(crate::sccache::ARCHIVE_NAME).exists());
+    }
+
+    #[test]
+    fn mutants_ensure_root_shapes() {
+        let fixture = make_fixture();
+        let root = fixture.request.root_layout().root().to_owned();
+        // Init preparation creates a missing root.
+        let created = ensure_root(&fixture.request).unwrap();
+        assert!(created.is_dir());
+        // Clean preparation clears contents.
+        fs::write(root.join("stale.txt"), "stale").unwrap();
+        let clean = fixture
+            .request
+            .clone()
+            .with_root_preparation(RootPreparation::Clean);
+        ensure_root(&clean).unwrap();
+        assert!(!root.join("stale.txt").exists());
+        // Clean with the root as a plain file refuses as invalid.
+        fs::remove_dir_all(&root).unwrap();
+        fs::write(&root, "file").unwrap();
+        let error = ensure_root(&clean).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        assert!(error.diagnostic.contains("not a directory"), "{error:?}");
+        // Clean with a missing root creates it.
+        fs::remove_file(&root).unwrap();
+        ensure_root(&clean).unwrap();
+        assert!(root.is_dir());
+        // Clean with the root under a plain file is a stat error
+        // on Unix; Windows reports it as not-found.
+        #[cfg(unix)]
+        {
+            let blocker = fixture.dir.path().join("blocker");
+            fs::write(&blocker, "file").unwrap();
+            let request = BuildRequest::new(
+                None,
+                "pkg.fake",
+                fixture.request.sources(),
+                "x86_64",
+                DistroConfig::new("example").unwrap(),
+                RootLayout::new(blocker.join("root")).unwrap(),
+            )
+            .unwrap()
+            .with_root_preparation(RootPreparation::Clean);
+            let error = ensure_root(&request).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Engine);
+            assert!(error.diagnostic.contains("cannot stat"), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn mutants_ensure_dir_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        // Missing nested directories are created.
+        let created = ensure_dir(&root, Path::new("a/b")).unwrap();
+        assert_eq!(created, root.join("a/b"));
+        assert!(created.is_dir());
+        // Existing plain directories pass.
+        assert!(ensure_dir(&root, Path::new("a/b")).is_ok());
+        // An existing file refuses.
+        fs::write(root.join("plain"), "x").unwrap();
+        let error = ensure_dir(&root, Path::new("plain")).unwrap_err();
+        assert!(
+            error.diagnostic.contains("not a plain directory"),
+            "{error:?}"
+        );
+        // A root that is a plain file makes the component stat
+        // fail with a non-NotFound error on Unix.
+        #[cfg(unix)]
+        {
+            let error = ensure_dir(&root.join("plain"), Path::new("child")).unwrap_err();
+            assert!(error.diagnostic.contains("cannot stat"), "{error:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutants_ensure_dir_refuses_symlink_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("link")).unwrap();
+        let error = ensure_dir(&root, Path::new("link")).unwrap_err();
+        assert!(
+            error.diagnostic.contains("not a plain directory"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn mutants_stage_source_tree_stat_kinds() {
+        let fixture = make_fixture();
+        let make_request = |sources: PathBuf| {
+            BuildRequest::new(
+                None,
+                "pkg.fake",
+                sources,
+                "x86_64",
+                DistroConfig::new("example").unwrap(),
+                fixture.request.root_layout().clone(),
+            )
+            .unwrap()
+        };
+        let root = fixture.dir.path().join("rootfs");
+        fs::create_dir_all(root.join("SOURCES")).unwrap();
+        let error = stage_source_tree(&make_request(fixture.dir.path().join("missing")), &root)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        assert!(error.diagnostic.contains("does not exist"), "{error:?}");
+        let blocker = fixture.dir.path().join("blocker");
+        fs::write(&blocker, "file").unwrap();
+        #[cfg(unix)]
+        {
+            let error =
+                stage_source_tree(&make_request(blocker.join("sources")), &root).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Engine);
+            assert!(error.diagnostic.contains("cannot stat"), "{error:?}");
+        }
+        let error = stage_source_tree(&make_request(blocker), &root).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        assert!(error.diagnostic.contains("not a directory"), "{error:?}");
+    }
+
+    #[test]
+    fn mutants_copy_file_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        fs::write(&source, "payload").unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        // Fresh copy, nested destination.
+        copy_file(
+            &source,
+            &root,
+            Path::new("etc/input.txt"),
+            StagingMode::Copy,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("etc/input.txt")).unwrap(),
+            "payload"
+        );
+        // Overwrite a plain file.
+        fs::write(&source, "payload2").unwrap();
+        copy_file(
+            &source,
+            &root,
+            Path::new("etc/input.txt"),
+            StagingMode::Copy,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("etc/input.txt")).unwrap(),
+            "payload2"
+        );
+        // Directory and missing-source destinations refuse.
+        fs::create_dir(root.join("adir")).unwrap();
+        let error = copy_file(&source, &root, Path::new("adir"), StagingMode::Copy).unwrap_err();
+        assert!(error.diagnostic.contains("not a plain file"), "{error:?}");
+        // Stat error: root itself is a plain file (Unix; Windows
+        // reports the destination as not-found).
+        #[cfg(unix)]
+        {
+            let file_root = dir.path().join("file-root");
+            fs::write(&file_root, "x").unwrap();
+            let error = copy_file(
+                &source,
+                &file_root,
+                Path::new("input.txt"),
+                StagingMode::Copy,
+            )
+            .unwrap_err();
+            assert!(
+                error.diagnostic.contains("cannot stat staging destination"),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutants_copy_file_link_mode_hardlinks() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        fs::write(&source, "payload").unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        // Link mode hardlinks: same inode as the source.
+        copy_file(&source, &root, Path::new("linked.txt"), StagingMode::Link).unwrap();
+        assert_eq!(
+            fs::metadata(root.join("linked.txt")).unwrap().ino(),
+            fs::metadata(&source).unwrap().ino()
+        );
+        // Link mode over an existing plain file replaces it with
+        // a hardlink, not a copy.
+        fs::write(root.join("existing.txt"), "old").unwrap();
+        copy_file(&source, &root, Path::new("existing.txt"), StagingMode::Link).unwrap();
+        assert_eq!(
+            fs::metadata(root.join("existing.txt")).unwrap().ino(),
+            fs::metadata(&source).unwrap().ino()
+        );
+        // Copy mode never hardlinks.
+        copy_file(&source, &root, Path::new("copied.txt"), StagingMode::Copy).unwrap();
+        assert_ne!(
+            fs::metadata(root.join("copied.txt")).unwrap().ino(),
+            fs::metadata(&source).unwrap().ino()
+        );
+        // A symlinked destination refuses in both modes.
+        std::os::unix::fs::symlink(&source, root.join("symlink.txt")).unwrap();
+        for mode in [StagingMode::Copy, StagingMode::Link] {
+            let error = copy_file(&source, &root, Path::new("symlink.txt"), mode).unwrap_err();
+            assert!(
+                error.diagnostic.contains("not a plain file"),
+                "{mode:?} {error:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutants_preserve_mode_exact_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for (source_mode, target_mode, staging, expected) in [
+            (0o751, 0o640, StagingMode::CopyAsIs, 0o751),
+            (0o644, 0o777, StagingMode::CopyAsIs, 0o644),
+            (0o700, 0o666, StagingMode::Copy, 0o766),
+            (0o751, 0o640, StagingMode::Copy, 0o751),
+            (0o644, 0o777, StagingMode::Copy, 0o666),
+            (0o751, 0o640, StagingMode::Link, 0o751),
+            (0o644, 0o777, StagingMode::Link, 0o666),
+        ] {
+            fs::write(&source, "x").unwrap();
+            fs::write(&target, "y").unwrap();
+            fs::set_permissions(&source, fs::Permissions::from_mode(source_mode)).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(target_mode)).unwrap();
+            preserve_mode(&source, &target, staging).unwrap();
+            assert_eq!(
+                mode_of(&target),
+                expected,
+                "source {source_mode:o} target {target_mode:o} {staging:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mutants_write_config_file_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        write_config_file(&root, &mutants_config("etc/fake.conf")).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("etc/fake.conf")).unwrap(),
+            "key=value\n"
+        );
+        // Overwrite a plain file.
+        let mut updated = mutants_config("etc/fake.conf");
+        updated.contents = "key=other\n".into();
+        write_config_file(&root, &updated).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("etc/fake.conf")).unwrap(),
+            "key=other\n"
+        );
+        // Directory destination refuses.
+        fs::create_dir(root.join("adir")).unwrap();
+        let error = write_config_file(&root, &mutants_config("adir")).unwrap_err();
+        assert!(error.diagnostic.contains("not a plain file"), "{error:?}");
+        // Stat error: root itself is a plain file (Unix; Windows
+        // reports the destination as not-found).
+        #[cfg(unix)]
+        {
+            let file_root = dir.path().join("file-root");
+            fs::write(&file_root, "x").unwrap();
+            let error = write_config_file(&file_root, &mutants_config("fake.conf")).unwrap_err();
+            assert!(
+                error.diagnostic.contains("cannot stat config file"),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutants_write_config_file_refuses_symlink_and_sets_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, root.join("link.conf")).unwrap();
+        let error = write_config_file(&root, &mutants_config("link.conf")).unwrap_err();
+        assert!(error.diagnostic.contains("not a plain file"), "{error:?}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        let mut config = mutants_config("mode.conf");
+        config.mode = 0o640;
+        write_config_file(&root, &config).unwrap();
+        assert_eq!(
+            fs::metadata(root.join("mode.conf"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+    }
+
+    fn mutants_manifest(entries: &[(&str, &[u8])]) -> crate::contract::ArtifactManifest {
+        let artifacts = entries
+            .iter()
+            .map(|(path, bytes)| {
+                let dir = tempfile::tempdir().unwrap();
+                let file = dir.path().join("blob");
+                fs::write(&file, bytes).unwrap();
+                crate::contract::ArtifactRef::new("fake-artifact", *path)
+                    .unwrap()
+                    .with_size_bytes(bytes.len() as u64)
+                    .with_sha256(hash_file(&file).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        crate::contract::ArtifactManifest::new(artifacts, false).unwrap()
+    }
+
+    #[test]
+    fn mutants_detect_unchanged_exact_set() {
+        let fixture = make_fixture();
+        let oldpackages = fixture.dir.path().join("oldpackages");
+        fs::create_dir_all(oldpackages.join("sub")).unwrap();
+        fs::write(oldpackages.join("pkg.fake"), b"artifact").unwrap();
+        fs::write(oldpackages.join("sub/extra.fake"), b"extra").unwrap();
+        let request = fixture
+            .request
+            .clone()
+            .with_oldpackages_dir(&oldpackages)
+            .unwrap();
+        let exact = mutants_manifest(&[
+            ("OTHER/pkg.fake", b"artifact"),
+            ("OTHER/extra.fake", b"extra"),
+        ]);
+        assert!(detect_unchanged(&request, &exact).unwrap());
+        // Subset, superset, and changed bytes all read changed.
+        let subset = mutants_manifest(&[("OTHER/pkg.fake", b"artifact")]);
+        assert!(!detect_unchanged(&request, &subset).unwrap());
+        let superset = mutants_manifest(&[
+            ("OTHER/pkg.fake", b"artifact"),
+            ("OTHER/extra.fake", b"extra"),
+            ("OTHER/more.fake", b"more"),
+        ]);
+        assert!(!detect_unchanged(&request, &superset).unwrap());
+        let changed = mutants_manifest(&[
+            ("OTHER/pkg.fake", b"changed"),
+            ("OTHER/extra.fake", b"extra"),
+        ]);
+        assert!(!detect_unchanged(&request, &changed).unwrap());
+        // No oldpackages directory: never unchanged.
+        assert!(!detect_unchanged(&fixture.request, &exact).unwrap());
+        // An artifact without a digest reads changed.
+        let undigested = crate::contract::ArtifactManifest::new(
+            vec![crate::contract::ArtifactRef::new("fake-artifact", "OTHER/pkg.fake").unwrap()],
+            false,
+        )
+        .unwrap();
+        assert!(!detect_unchanged(&request, &undigested).unwrap());
+        // A repeated current file name reads changed.
+        let repeated = mutants_manifest(&[
+            ("OTHER/pkg.fake", b"artifact"),
+            ("RPMS/pkg.fake", b"artifact"),
+        ]);
+        assert!(!detect_unchanged(&request, &repeated).unwrap());
+    }
+
+    #[test]
+    fn mutants_detect_unchanged_repeated_previous() {
+        let fixture = make_fixture();
+        let oldpackages = fixture.dir.path().join("oldpackages");
+        fs::create_dir_all(oldpackages.join("a")).unwrap();
+        fs::create_dir_all(oldpackages.join("b")).unwrap();
+        fs::write(oldpackages.join("a/pkg.fake"), b"artifact").unwrap();
+        fs::write(oldpackages.join("b/pkg.fake"), b"artifact").unwrap();
+        let request = fixture
+            .request
+            .clone()
+            .with_oldpackages_dir(&oldpackages)
+            .unwrap();
+        let manifest = mutants_manifest(&[("OTHER/pkg.fake", b"artifact")]);
+        assert!(!detect_unchanged(&request, &manifest).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutants_detect_unchanged_refuses_symlink_entries() {
+        let fixture = make_fixture();
+        let oldpackages = fixture.dir.path().join("oldpackages");
+        fs::create_dir_all(&oldpackages).unwrap();
+        fs::write(oldpackages.join("pkg.fake"), b"artifact").unwrap();
+        let target = fixture.dir.path().join("target");
+        fs::write(&target, b"artifact").unwrap();
+        std::os::unix::fs::symlink(&target, oldpackages.join("link.fake")).unwrap();
+        let request = fixture
+            .request
+            .clone()
+            .with_oldpackages_dir(&oldpackages)
+            .unwrap();
+        let manifest = mutants_manifest(&[("OTHER/pkg.fake", b"artifact")]);
+        let error = detect_unchanged(&request, &manifest).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        // A symlinked directory entry refuses the same way.
+        fs::remove_file(oldpackages.join("link.fake")).unwrap();
+        let target_dir = fixture.dir.path().join("target-dir");
+        fs::create_dir_all(&target_dir).unwrap();
+        std::os::unix::fs::symlink(&target_dir, oldpackages.join("linkdir")).unwrap();
+        let error = detect_unchanged(&request, &manifest).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn mutants_detect_unchanged_sccache_archive_skip() {
+        let fixture = make_fixture();
+        let oldpackages = fixture.dir.path().join("oldpackages");
+        fs::create_dir_all(oldpackages.join("sub")).unwrap();
+        fs::write(oldpackages.join("pkg.fake"), b"artifact").unwrap();
+        fs::write(oldpackages.join(crate::sccache::ARCHIVE_NAME), b"cache").unwrap();
+        let manifest = mutants_manifest(&[("OTHER/pkg.fake", b"artifact")]);
+        // Capability enabled: the top-level archive is skipped.
+        let enabled = fixture
+            .request
+            .clone()
+            .with_required_capabilities(vec![crate::sccache::CAPABILITY.into()])
+            .unwrap()
+            .with_oldpackages_dir(&oldpackages)
+            .unwrap();
+        assert!(detect_unchanged(&enabled, &manifest).unwrap());
+        // Capability absent: the archive counts as a previous
+        // artifact and the sets differ.
+        let plain = fixture
+            .request
+            .clone()
+            .with_oldpackages_dir(&oldpackages)
+            .unwrap();
+        assert!(!detect_unchanged(&plain, &manifest).unwrap());
+        // A nested archive is an ordinary previous artifact even
+        // when the capability is enabled.
+        fs::write(
+            oldpackages.join("sub").join(crate::sccache::ARCHIVE_NAME),
+            b"cache",
+        )
+        .unwrap();
+        assert!(!detect_unchanged(&enabled, &manifest).unwrap());
+        fs::remove_file(oldpackages.join("sub").join(crate::sccache::ARCHIVE_NAME)).unwrap();
+        // The produced archive in the manifest is skipped only
+        // at the reserved other-directory path.
+        let with_archive = mutants_manifest(&[
+            ("OTHER/pkg.fake", b"artifact"),
+            (&format!("OTHER/{}", crate::sccache::ARCHIVE_NAME), b"cache"),
+        ]);
+        assert!(detect_unchanged(&enabled, &with_archive).unwrap());
+        // Without the capability both archives are ordinary
+        // artifacts and the sets match exactly.
+        assert!(detect_unchanged(&plain, &with_archive).unwrap());
+        let elsewhere = mutants_manifest(&[
+            ("OTHER/pkg.fake", b"artifact"),
+            (&format!("RPMS/{}", crate::sccache::ARCHIVE_NAME), b"cache"),
+        ]);
+        assert!(!detect_unchanged(&enabled, &elsewhere).unwrap());
+    }
+
+    #[test]
+    fn mutants_hash_file_exact_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("blob");
+        fs::write(&file, b"artifact").unwrap();
+        // SHA-256 of "artifact", computed independently.
+        let expected = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(b"artifact")
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(hash_file(&file).unwrap(), expected);
+        let large = dir.path().join("large");
+        fs::write(&large, vec![b'x'; 200_000]).unwrap();
+        let expected = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(vec![b'x'; 200_000])
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(hash_file(&large).unwrap(), expected);
+        let error = hash_file(&dir.path().join("missing")).unwrap_err();
+        assert!(error.diagnostic.contains("cannot open"), "{error:?}");
+    }
+
+    #[test]
+    fn mutants_copy_artifacts_shapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("OTHER")).unwrap();
+        fs::write(root.join("OTHER/pkg.fake"), b"artifact").unwrap();
+        let artifact_dir = dir.path().join("artifacts");
+        let manifest = mutants_manifest(&[("OTHER/pkg.fake", b"artifact")]);
+        copy_artifacts(&root, &artifact_dir, &manifest).unwrap();
+        assert_eq!(
+            fs::read(artifact_dir.join("pkg.fake")).unwrap(),
+            b"artifact"
+        );
+        // Overwrite a plain file destination.
+        fs::write(root.join("OTHER/pkg.fake"), b"newer").unwrap();
+        copy_artifacts(&root, &artifact_dir, &manifest).unwrap();
+        assert_eq!(fs::read(artifact_dir.join("pkg.fake")).unwrap(), b"newer");
+        // Directory destination refuses.
+        fs::remove_file(artifact_dir.join("pkg.fake")).unwrap();
+        fs::create_dir(artifact_dir.join("pkg.fake")).unwrap();
+        let error = copy_artifacts(&root, &artifact_dir, &manifest).unwrap_err();
+        assert!(error.diagnostic.contains("not a plain file"), "{error:?}");
+        // Repeated artifact file names refuse.
+        let repeated = mutants_manifest(&[("OTHER/pkg.fake", b"a"), ("RPMS/pkg.fake", b"b")]);
+        let error =
+            copy_artifacts(&root, &dir.path().join("other-artifacts"), &repeated).unwrap_err();
+        assert!(error.diagnostic.contains("repeat file name"), "{error:?}");
+        // Directory-creation failure: the artifact directory path
+        // is under a file, so create_dir_all fails before any
+        // destination stat. The destination stat error itself is
+        // covered by mutants_stat_permission_errors_are_not_missing_files.
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, "x").unwrap();
+        let error = copy_artifacts(&root, &blocker.join("artifacts"), &manifest).unwrap_err();
+        assert!(
+            error
+                .diagnostic
+                .starts_with("cannot create artifact directory"),
+            "{error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutants_copy_artifacts_refuses_symlink_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("OTHER")).unwrap();
+        fs::write(root.join("OTHER/pkg.fake"), b"artifact").unwrap();
+        let artifact_dir = dir.path().join("artifacts");
+        fs::create_dir_all(&artifact_dir).unwrap();
+        let target = dir.path().join("keep");
+        fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, artifact_dir.join("pkg.fake")).unwrap();
+        let manifest = mutants_manifest(&[("OTHER/pkg.fake", b"artifact")]);
+        let error = copy_artifacts(&root, &artifact_dir, &manifest).unwrap_err();
+        assert!(error.diagnostic.contains("not a plain file"), "{error:?}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        // A hardlinked destination is unlinked before copying.
+        fs::remove_file(artifact_dir.join("pkg.fake")).unwrap();
+        fs::hard_link(&target, artifact_dir.join("pkg.fake")).unwrap();
+        copy_artifacts(&root, &artifact_dir, &manifest).unwrap();
+        assert_eq!(
+            fs::read(artifact_dir.join("pkg.fake")).unwrap(),
+            b"artifact"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn mutants_mark_stages_before_scriptlet_only_plan() {
+        let fixture = make_fixture();
+        let backend = FakeBackend::new(Behavior::Success);
+        let plan = backend
+            .plan(&PlanContext::new(
+                &fixture.request,
+                ExecutionMode::EngineRoot,
+            ))
+            .unwrap()
+            .with_install(
+                InstallPlan::new(vec![Step::install(
+                    "scriptlets",
+                    InstallPhase::Scriptlet,
+                    BuildCommand::new("scriptlet-tool", Vec::new()).unwrap(),
+                )])
+                .unwrap(),
+            );
+        let mut state = RunState::new();
+        state.mark_stages_before(Stage::Scriptlet, &plan);
+        assert_eq!(
+            state.stages[&Stage::Install].outcome(),
+            StageOutcome::Skipped
+        );
+        assert_eq!(
+            state.stages[&Stage::Install].message(),
+            Some("no bulk install steps")
+        );
+    }
+
+    #[test]
+    fn mutants_validate_plan_declared_file_outside_sources() {
+        let fixture = make_fixture();
+        let outside = fixture.dir.path().join("outside.txt");
+        fs::write(&outside, "outside\n").unwrap();
+        let plan_with_input = |path: PathBuf| {
+            BuildPlan::new(
+                Declaration {
+                    inputs: vec![
+                        Input {
+                            name: "declared".into(),
+                            source: InputSource::Url(URL.into()),
+                        },
+                        Input {
+                            name: "input".into(),
+                            source: InputSource::File(path),
+                        },
+                    ],
+                    dependencies: Vec::new(),
+                    outputs: vec![Output {
+                        name: "pkg".into(),
+                        kind: "fake-artifact".into(),
+                        name_is_placeholder: false,
+                    }],
+                },
+                ExecutionMode::EngineRoot,
+            )
+        };
+        let error = validate_plan(&fixture.request, &plan_with_input(outside)).unwrap_err();
+        assert!(
+            error.diagnostic.contains("outside the source tree"),
+            "{error:?}"
+        );
+        assert!(
+            validate_plan(
+                &fixture.request,
+                &plan_with_input(PathBuf::from("pkg.fake"))
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn mutants_staging_materialized_identity_source() {
+        // The materialized file is the staged source file itself:
+        // staging it onto its own destination is identity, not
+        // an overwrite.
+        let fixture = make_fixture();
+        let request = fixture
+            .request
+            .clone()
+            .with_materialized_inputs(vec![
+                MaterializedInput::new(URL, fixture.request.sources().join("pkg.fake")).unwrap(),
+            ])
+            .unwrap();
+        let mut entry = mutants_staging("SOURCES/pkg.fake");
+        entry.source = StagingSource::Materialized(URL.into());
+        let plan = mutants_plan(vec![entry], vec![], vec![]);
+        assert!(validate_staging_destinations(&request, &plan).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutants_stat_permission_errors_are_not_missing_files() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let fixture = make_fixture();
+        if fs::metadata(fixture.dir.path()).unwrap().uid() == 0 {
+            return;
+        }
+        // Created-archive stat under an unreadable other dir.
+        let root = fixture.request.root_layout().root().to_owned();
+        let other = root.join("OTHER");
+        fs::create_dir_all(&other).unwrap();
+        let request = fixture
+            .request
+            .clone()
+            .with_required_capabilities(vec![crate::sccache::CAPABILITY.into()])
+            .unwrap()
+            .with_sccache_create_archive(true);
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o000)).unwrap();
+        let created = validate_created_sccache_archive(&request);
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = created.unwrap_err();
+        assert!(
+            error
+                .diagnostic
+                .contains("cannot stat created sccache archive"),
+            "{error:?}"
+        );
+        // Leftover clear stat under an unreadable root.
+        let rootfs = fixture.dir.path().join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        fs::set_permissions(&rootfs, fs::Permissions::from_mode(0o000)).unwrap();
+        let cleared = clear_sccache_leftovers(&fixture.request, &rootfs);
+        fs::set_permissions(&rootfs, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = cleared.unwrap_err();
+        assert!(
+            error.diagnostic.contains("cannot stat sccache path"),
+            "{error:?}"
+        );
+        // Artifact destination stat under an unreadable dir.
+        let artifact_root = fixture.dir.path().join("artifact-root");
+        fs::create_dir_all(artifact_root.join("OTHER")).unwrap();
+        fs::write(artifact_root.join("OTHER/pkg.fake"), b"artifact").unwrap();
+        let artifact_dir = fixture.dir.path().join("artifact-out");
+        fs::create_dir_all(&artifact_dir).unwrap();
+        let manifest = mutants_manifest(&[("OTHER/pkg.fake", b"artifact")]);
+        fs::set_permissions(&artifact_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let copied = copy_artifacts(&artifact_root, &artifact_dir, &manifest);
+        fs::set_permissions(&artifact_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = copied.unwrap_err();
+        assert!(
+            error
+                .diagnostic
+                .contains("cannot stat artifact destination"),
+            "{error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutants_detect_unchanged_refuses_socket_entry() {
+        let fixture = make_fixture();
+        let oldpackages = fixture.dir.path().join("oldpackages");
+        fs::create_dir_all(&oldpackages).unwrap();
+        fs::write(oldpackages.join("pkg.fake"), b"artifact").unwrap();
+        let _listener =
+            std::os::unix::net::UnixListener::bind(oldpackages.join("sock.fake")).unwrap();
+        let request = fixture
+            .request
+            .clone()
+            .with_oldpackages_dir(&oldpackages)
+            .unwrap();
+        let manifest = mutants_manifest(&[("OTHER/pkg.fake", b"artifact")]);
+        let error = detect_unchanged(&request, &manifest).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert!(
+            error.diagnostic.contains("not a regular file or directory"),
+            "{error:?}"
+        );
     }
 }

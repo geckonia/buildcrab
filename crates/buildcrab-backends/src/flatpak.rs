@@ -2941,4 +2941,52 @@ modules:
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
+
+    #[test]
+    fn advertised_flags_capabilities_and_modes_are_exact() {
+        let backend = FlatpakBackend::default();
+        assert_eq!(backend.supported_dependency_flags(), &[] as &[&str]);
+        assert_eq!(backend.supported_request_fields(), ["release"]);
+        assert_eq!(backend.capabilities(), ["flatpak"]);
+        assert_eq!(backend.execution_modes(), [ExecutionMode::EngineRoot]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backslash_recipe_spellings_are_directory_spellings() {
+        // On unix a backslash is not a path separator, so the
+        // contract accepts these spellings and the backend
+        // refuses them as naming a directory, not a file.
+        for recipe in ["flatpak.yaml\\.", "flatpak.yaml\\"] {
+            let request = request().with_recipe(recipe).unwrap();
+            let err = declaration(&manifest(), &request).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "invalid recipe: flatpak recipe must name a file, not a directory",
+                "{recipe}"
+            );
+        }
+    }
+
+    #[test]
+    fn builder_argv_refuses_backslash_dot_manifest_path() {
+        let err = builder(&local_manifest(), "x86_64", Path::new("flatpak.yaml\\.")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid recipe: flatpak manifest: recipe must be a nonempty \
+             source-tree-relative path"
+        );
+    }
+
+    #[test]
+    fn builder_argv_drops_leading_current_dir() {
+        for path in ["./flatpak.yaml", "./sub/flatpak.yaml"] {
+            let command = builder(&local_manifest(), "x86_64", Path::new(path)).unwrap();
+            assert_eq!(
+                command.args().last().and_then(|arg| arg.as_literal()),
+                Some(path.strip_prefix("./").unwrap()),
+                "{path}"
+            );
+        }
+    }
 }

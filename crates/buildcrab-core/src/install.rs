@@ -1135,4 +1135,154 @@ mod tests {
         assert_eq!(report.steps[1].exit_code, Some(1));
         assert_eq!(counter(&metrics, "step.scriptlet.failed_allowed"), 1);
     }
+
+    #[test]
+    fn phase_names_are_stable() {
+        assert_eq!(InstallPhase::Prepare.name(), "prepare");
+        assert_eq!(InstallPhase::Bulk.name(), "bulk");
+        assert_eq!(InstallPhase::Scriptlet.name(), "scriptlet");
+        assert_eq!(InstallPhase::Finalize.name(), "finalize");
+    }
+
+    #[test]
+    fn nonempty_plan_is_not_empty() {
+        let plan = InstallPlan::new(vec![step("bulk", InstallPhase::Bulk)]).unwrap();
+        assert!(!plan.is_empty());
+        assert_eq!(plan.steps().len(), 1);
+    }
+
+    #[test]
+    fn validate_steps_rejects_bad_ids_duplicates_and_env() {
+        assert!(validate_steps(&[]).is_ok());
+        assert!(validate_steps(&[step("bulk", InstallPhase::Bulk)]).is_ok());
+        assert_eq!(
+            validate_steps(&[step("", InstallPhase::Bulk)]),
+            Err(PlanError::InvalidStepId(String::new()))
+        );
+        // Hyphen, underscore and dot are the allowed punctuation.
+        assert!(validate_steps(&[step("a-b_c.d9", InstallPhase::Bulk)]).is_ok());
+        assert_eq!(
+            validate_steps(&[step("bad id", InstallPhase::Bulk)]),
+            Err(PlanError::InvalidStepId("bad id".into()))
+        );
+        assert_eq!(
+            validate_steps(&[
+                step("bulk", InstallPhase::Bulk),
+                step("bulk", InstallPhase::Scriptlet),
+            ]),
+            Err(PlanError::DuplicateStepId("bulk".into()))
+        );
+        assert_eq!(
+            validate_steps(&[step("bulk", InstallPhase::Bulk)
+                .with_env(BTreeMap::from([("1BAD".to_owned(), "x".into())]))]),
+            Err(PlanError::InvalidEnv {
+                step_id: "bulk".into(),
+                detail: "invalid environment key \"1BAD\"".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn plan_error_display_names_the_step_and_cause() {
+        assert_eq!(
+            PlanError::InvalidStepId("bad id".into()).to_string(),
+            "invalid install step id \"bad id\""
+        );
+        assert_eq!(
+            PlanError::DuplicateStepId("bulk".into()).to_string(),
+            "duplicate install step id \"bulk\""
+        );
+        assert_eq!(
+            PlanError::PhaseOutOfOrder {
+                step_id: "bulk".into(),
+                phase: InstallPhase::Bulk,
+                previous: InstallPhase::Scriptlet,
+            }
+            .to_string(),
+            "install step \"bulk\" is in phase bulk after scriptlet"
+        );
+        assert_eq!(
+            PlanError::InvalidEnv {
+                step_id: "bulk".into(),
+                detail: "invalid environment key \"1BAD\"".into(),
+            }
+            .to_string(),
+            "install step \"bulk\": invalid environment key \"1BAD\""
+        );
+        assert_eq!(
+            PlanError::MissingPhase("bulk".into()).to_string(),
+            "install step \"bulk\" carries no install phase"
+        );
+        assert_eq!(
+            PlanError::StagePhaseMismatch {
+                step_id: "bulk".into(),
+                stage: Stage::Build,
+                phase: InstallPhase::Bulk,
+            }
+            .to_string(),
+            "install step \"bulk\" is in stage build but phase bulk runs in stage install"
+        );
+    }
+
+    #[test]
+    fn steps_error_display_names_the_step_stage_and_cause() {
+        assert_eq!(
+            StepsError::StepFailed {
+                step_id: "scriptlets".into(),
+                stage: Stage::Scriptlet,
+                phase: Some(InstallPhase::Scriptlet),
+                exit_code: None,
+                signal: Some(9),
+                output: String::new(),
+                timed_out: false,
+                completed: Vec::new(),
+            }
+            .to_string(),
+            "step \"scriptlets\" (scriptlet) failed: \
+             exit_code=None signal=Some(9) timed_out=false"
+        );
+        assert_eq!(
+            StepsError::StepFailed {
+                step_id: "bulk".into(),
+                stage: Stage::Install,
+                phase: Some(InstallPhase::Bulk),
+                exit_code: Some(1),
+                signal: None,
+                output: String::new(),
+                timed_out: true,
+                completed: Vec::new(),
+            }
+            .to_string(),
+            "step \"bulk\" (install) failed: \
+             exit_code=Some(1) signal=None timed_out=true"
+        );
+        assert_eq!(
+            StepsError::ExecutorFailed {
+                step_id: "bulk".into(),
+                stage: Stage::Install,
+                phase: Some(InstallPhase::Bulk),
+                error: ExecutorError::spawn("engine not found".into()),
+                completed: Vec::new(),
+            }
+            .to_string(),
+            "step \"bulk\" (install) could not run: \
+             executor error (Spawn): engine not found"
+        );
+    }
+
+    #[test]
+    fn executor_error_display_names_the_kind_and_cause() {
+        assert_eq!(
+            ExecutorError::invocation("bad argv".into()).to_string(),
+            "executor error (Invocation): bad argv"
+        );
+        assert_eq!(
+            ExecutorError::unsupported("cannot clear groups".into()).to_string(),
+            "executor error (Unsupported): cannot clear groups"
+        );
+        assert_eq!(
+            ExecutorError::other("disk full".into()).to_string(),
+            "executor error (Other): disk full"
+        );
+    }
 }

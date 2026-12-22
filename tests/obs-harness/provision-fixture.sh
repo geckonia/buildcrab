@@ -99,6 +99,9 @@ curl --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml'
   <publish>
     <disable/>
   </publish>
+  <debuginfo>
+    <enable repository="$REPO"/>
+  </debuginfo>
   <repository name="$REPO">
     <download arch="$ARCH" url="$DOD_URL" repotype="rpmmd"/>
     <arch>$ARCH</arch>

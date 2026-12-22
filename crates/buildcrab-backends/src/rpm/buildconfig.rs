@@ -52,6 +52,19 @@ pub struct BuildConfig {
     pub recipe_type: Option<String>,
     /// `BuildFlags:` tokens, `FLAG` or `FLAG:VALUE`.
     pub build_flags: Vec<String>,
+    /// `Optflags: <arch> <flags>` pairs in order; `*` is the
+    /// all-arch entry.
+    pub optflags: Vec<(String, String)>,
+    /// `Target:` rpm target triple for the selected arch.
+    pub target: Option<String>,
+    /// `Required:` packages the solver must include.
+    pub required: Vec<String>,
+    /// `RepoType:` repository type token.
+    pub repo_type: Option<String>,
+    /// `RepoURL:` repository URLs in order.
+    pub repo_urls: Vec<String>,
+    /// `RegistryURL:` container registry URL.
+    pub registry_url: Option<String>,
 }
 
 /// Solver/root hints a buildconfig contributes, separated from
@@ -79,10 +92,20 @@ pub struct SolverHints {
     pub constraints: Vec<Vec<String>>,
     pub recipe_type: Option<String>,
     pub build_flags: Vec<String>,
+    pub optflags: Vec<(String, String)>,
+    pub target: Option<String>,
+    pub required: Vec<String>,
+    pub repo_type: Option<String>,
+    pub repo_urls: Vec<String>,
+    pub registry_url: Option<String>,
 }
 
 fn tokens(directive: &str, value: &str, line_number: usize) -> Result<Vec<String>, BackendError> {
-    let tokens: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
+    let tokens: Vec<String> = value
+        .split(rpm_ws)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect();
     if tokens.is_empty() {
         return Err(BackendError::InvalidRecipe(format!(
             "buildconfig line {line_number}: {directive}: needs at least one value"
@@ -91,22 +114,319 @@ fn tokens(directive: &str, value: &str, line_number: usize) -> Result<Vec<String
     Ok(tokens)
 }
 
-/// Parse buildconfig text. Directive names are case-insensitive;
-/// the `Macros:` … `:Macros` block is macro-file content.
+struct Conditional {
+    parent_active: bool,
+    active: bool,
+    /// A branch of this conditional already selected, so
+    /// later %elif/%else branches stay inactive.
+    taken: bool,
+    seen_else: bool,
+}
+
+/// The conditional directive a `%`-line carries, if any: the
+/// directive name and the rest of the line. Every conditional
+/// form is recognised here — tab separators included — so an
+/// unmodelled sibling can never be skipped as a macro line
+/// and silently drop its branch or corrupt the nesting.
+/// rpm whitespace: ASCII whitespace plus vertical tab.
+fn rpm_ws(c: char) -> bool {
+    c.is_ascii_whitespace() || c == '\u{b}'
+}
+
+fn conditional_directive(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix('%')?;
+    let name_len = rest
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(rest.len());
+    let (name, rest) = rest.split_at(name_len);
+    // The boundary after a conditional name is ASCII
+    // whitespace or end of line; a glued non-ASCII
+    // separator is not a conditional rpm recognises, and
+    // treating it as one lets negation invent a branch.
+    if !rest.is_empty() && !rest.starts_with(|c: char| rpm_ws(c)) {
+        return None;
+    }
+    match name {
+        "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "elif" | "elifarch" | "elifnarch"
+        | "elifos" | "elifnos" | "else" | "endif" => Some((name, rest.trim_matches(rpm_ws))),
+        _ => None,
+    }
+}
+
+/// `%else`/`%endif` take no argument; a trailing comment is
+/// the same directive, trailing junk refuses.
+fn check_no_argument(name: &str, rest: &str, line_number: usize) -> Result<(), BackendError> {
+    if rest.is_empty() || rest.starts_with('#') {
+        return Ok(());
+    }
+    Err(BackendError::InvalidRecipe(format!(
+        "buildconfig line {line_number}: %{name} takes no argument"
+    )))
+}
+
+fn eval_ifos(list: &str, line_number: usize) -> Result<bool, BackendError> {
+    // The engine builds on Linux only; %ifos selects on that.
+    let mut seen = false;
+    for token in list.split(rpm_ws).filter(|t| !t.is_empty()) {
+        seen = true;
+        if token.starts_with('%') {
+            return Err(BackendError::Unsupported(format!(
+                "buildconfig line {line_number}: unmodelled %ifos macro; refusing"
+            )));
+        }
+        if token == "linux" {
+            return Ok(true);
+        }
+    }
+    if !seen {
+        return Err(BackendError::InvalidRecipe(format!(
+            "buildconfig line {line_number}: %ifos needs an OS list"
+        )));
+    }
+    Ok(false)
+}
+
+fn expand_condition_operand(
+    operand: &str,
+    macros: &MacroSet,
+    line_number: usize,
+) -> Result<String, BackendError> {
+    let unsupported = || {
+        BackendError::Unsupported(format!(
+            "buildconfig line {line_number}: unmodelled %if expression; refusing"
+        ))
+    };
+    let Some(inner) = operand
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return Err(unsupported());
+    };
+    if let Some(rest) = inner.strip_prefix("%{sub ") {
+        let Some(rest) = rest.strip_suffix('}') else {
+            return Err(unsupported());
+        };
+        let fields: Vec<&str> = rest.split(rpm_ws).filter(|t| !t.is_empty()).collect();
+        let [name, start, len] = fields.as_slice() else {
+            return Err(unsupported());
+        };
+        let Some(name) = name.strip_prefix('%') else {
+            return Err(unsupported());
+        };
+        let (Ok(start), Ok(len)) = (start.parse::<usize>(), len.parse::<usize>()) else {
+            return Err(unsupported());
+        };
+        if start == 0 {
+            return Err(unsupported());
+        }
+        let value = macros.get(name).ok_or_else(unsupported)?;
+        return Ok(value.chars().skip(start - 1).take(len).collect::<String>());
+    }
+    if let Some(name) = inner
+        .strip_prefix("%{")
+        .and_then(|rest| rest.strip_suffix('}'))
+        .or_else(|| inner.strip_prefix('%'))
+    {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(unsupported());
+        }
+        return macros.get(name).map(str::to_owned).ok_or_else(unsupported);
+    }
+    if inner.contains('%') {
+        return Err(unsupported());
+    }
+    Ok(inner.to_owned())
+}
+
+fn eval_if(expression: &str, macros: &MacroSet, line_number: usize) -> Result<bool, BackendError> {
+    // The prjconf conditional shape: quoted comparisons joined
+    // by || or &&. Anything else refuses instead of guessing.
+    for or_part in expression.split("||") {
+        let mut all = true;
+        for comparison in or_part.split("&&") {
+            let comparison = comparison.trim_matches(rpm_ws);
+            let (lhs, rhs, equal) = if let Some((lhs, rhs)) = comparison.split_once("==") {
+                (lhs.trim_matches(rpm_ws), rhs.trim_matches(rpm_ws), true)
+            } else if let Some((lhs, rhs)) = comparison.split_once("!=") {
+                (lhs.trim_matches(rpm_ws), rhs.trim_matches(rpm_ws), false)
+            } else {
+                return Err(BackendError::Unsupported(format!(
+                    "buildconfig line {line_number}: unmodelled %if expression; refusing"
+                )));
+            };
+            let lhs = expand_condition_operand(lhs, macros, line_number)?;
+            let rhs = expand_condition_operand(rhs, macros, line_number)?;
+            if (lhs == rhs) != equal {
+                all = false;
+            }
+        }
+        if all {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn eval_ifarch(list: &str, arch: &str, line_number: usize) -> Result<bool, BackendError> {
+    if !list.split(rpm_ws).any(|t| !t.is_empty()) {
+        return Err(BackendError::InvalidRecipe(format!(
+            "buildconfig line {line_number}: arch conditional needs an arch list"
+        )));
+    }
+    for token in list.split(rpm_ws).filter(|t| !t.is_empty()) {
+        let matches = match token {
+            "%ix86" => matches!(arch, "i386" | "i486" | "i586" | "i686"),
+            "%arm" => matches!(arch, "armv6l" | "armv6hl" | "armv7l" | "armv7hl"),
+            _ if token.starts_with('%') => {
+                return Err(BackendError::Unsupported(format!(
+                    "buildconfig line {line_number}: unmodelled %ifarch macro; refusing"
+                )));
+            }
+            _ => token == arch,
+        };
+        if matches {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Parse buildconfig text without a target architecture.
+/// Directive names are case-insensitive; the `Macros:` …
+/// `:Macros` block is macro-file content. Arch conditionals
+/// refuse: selecting a branch arch-blind would silently drop
+/// the other branch's directives.
 pub fn parse_buildconfig(text: &str) -> Result<BuildConfig, BackendError> {
+    parse_buildconfig_for_arch(text, "")
+}
+
+/// Parse buildconfig text for one target architecture:
+/// `%if`/`%elif`/`%else`/`%endif`, the arch forms
+/// (`%ifarch`/`%ifnarch`/`%elifarch`), and the OS forms
+/// (`%ifos`/`%ifnos`/`%elifos`, selecting on Linux) select
+/// the active directives and macro blocks, evaluating only
+/// the quoted-comparison shape prjconf carries. Every
+/// conditional directive is recognised in every branch, so
+/// an unmodelled form refuses instead of guessing which
+/// branch the solver took or dropping the selected one.
+pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig, BackendError> {
     let mut config = BuildConfig::default();
+    let mut conditionals: Vec<Conditional> = Vec::new();
     let mut lines = text.lines().enumerate().peekable();
     while let Some((index, raw_line)) = lines.next() {
         let line_number = index + 1;
-        let line = raw_line.trim();
+        let line = raw_line.trim_matches(rpm_ws);
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let active = conditionals.iter().all(|cond| cond.active);
+        if let Some((name, rest)) = conditional_directive(line) {
+            let arch_conditional = matches!(name, "ifarch" | "ifnarch" | "elifarch" | "elifnarch");
+            if arch.is_empty() && arch_conditional {
+                return Err(BackendError::Unsupported(format!(
+                    "buildconfig line {line_number}: arch conditional without a target \
+                     architecture; refusing to select a branch arch-blind"
+                )));
+            }
+            // Whether this directive's own condition holds.
+            // Evaluated only when the branch can still select:
+            // a taken or parent-inactive branch cannot, and
+            // rpm does not evaluate its condition either.
+            let evaluate = |can_select: bool, macros: &MacroSet| -> Result<bool, BackendError> {
+                if !can_select {
+                    return Ok(false);
+                }
+                match name {
+                    "if" | "elif" => {
+                        if rest.is_empty() {
+                            return Err(BackendError::InvalidRecipe(format!(
+                                "buildconfig line {line_number}: %{name} needs an expression"
+                            )));
+                        }
+                        eval_if(rest, macros, line_number)
+                    }
+                    "ifarch" | "elifarch" => eval_ifarch(rest, arch, line_number),
+                    "ifnarch" | "elifnarch" => Ok(!eval_ifarch(rest, arch, line_number)?),
+                    "ifos" | "elifos" => eval_ifos(rest, line_number),
+                    "ifnos" | "elifnos" => Ok(!eval_ifos(rest, line_number)?),
+                    _ => unreachable!("else/endif carry no condition"),
+                }
+            };
+            match name {
+                "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" => {
+                    let selected = evaluate(active, &config.macros)?;
+                    conditionals.push(Conditional {
+                        parent_active: active,
+                        active: active && selected,
+                        taken: active && selected,
+                        seen_else: false,
+                    });
+                }
+                "elif" | "elifarch" | "elifnarch" | "elifos" | "elifnos" => {
+                    let Some(cond) = conditionals.last() else {
+                        return Err(BackendError::InvalidRecipe(format!(
+                            "buildconfig line {line_number}: %{name} without %if"
+                        )));
+                    };
+                    if cond.seen_else {
+                        return Err(BackendError::InvalidRecipe(format!(
+                            "buildconfig line {line_number}: %{name} after %else"
+                        )));
+                    }
+                    let can_select = cond.parent_active && !cond.taken;
+                    let selected = evaluate(can_select, &config.macros)?;
+                    let cond = conditionals.last_mut().expect("checked above");
+                    cond.active = can_select && selected;
+                    cond.taken = cond.taken || cond.active;
+                }
+                "else" => {
+                    check_no_argument(name, rest, line_number)?;
+                    let Some(cond) = conditionals.last_mut() else {
+                        return Err(BackendError::InvalidRecipe(format!(
+                            "buildconfig line {line_number}: %else without %if"
+                        )));
+                    };
+                    if cond.seen_else {
+                        return Err(BackendError::InvalidRecipe(format!(
+                            "buildconfig line {line_number}: duplicate %else"
+                        )));
+                    }
+                    cond.seen_else = true;
+                    cond.active = cond.parent_active && !cond.taken;
+                    cond.taken = cond.taken || cond.active;
+                }
+                "endif" => {
+                    check_no_argument(name, rest, line_number)?;
+                    if conditionals.pop().is_none() {
+                        return Err(BackendError::InvalidRecipe(format!(
+                            "buildconfig line {line_number}: %endif without %if"
+                        )));
+                    }
+                }
+                _ => unreachable!("conditional_directive names are matched above"),
+            }
+            continue;
+        }
+        if line.starts_with('%') {
+            if !active {
+                continue;
+            }
+            // %define/%global/%undefine outside a Macros block
+            // are macro environment, in order.
+            let macros = MacroSet::parse_rpmmacros(line).map_err(|error| {
+                BackendError::InvalidRecipe(format!("buildconfig line {line_number}: {error}"))
+            })?;
+            config.macros.merge(&macros);
             continue;
         }
         if line.eq_ignore_ascii_case("Macros:") {
             let mut block = String::new();
             let mut closed = false;
             for (_, block_line) in lines.by_ref() {
-                if block_line.trim().eq_ignore_ascii_case(":Macros") {
+                if block_line
+                    .trim_matches(rpm_ws)
+                    .eq_ignore_ascii_case(":Macros")
+                {
                     closed = true;
                     break;
                 }
@@ -123,7 +443,12 @@ pub fn parse_buildconfig(text: &str) -> Result<BuildConfig, BackendError> {
                     "buildconfig Macros: block at line {line_number}: {error}"
                 ))
             })?;
-            config.macros.merge(&macros);
+            if active {
+                config.macros.merge(&macros);
+            }
+            continue;
+        }
+        if !active {
             continue;
         }
         let Some((directive, value)) = line.split_once(':') else {
@@ -131,13 +456,15 @@ pub fn parse_buildconfig(text: &str) -> Result<BuildConfig, BackendError> {
                 "buildconfig line {line_number}: not a directive"
             )));
         };
-        let value = value.trim();
+        let value = value.trim_matches(rpm_ws);
         match directive.to_ascii_lowercase().as_str() {
             "substitute" => {
                 let tokens = tokens(directive, value, line_number)?;
-                if tokens.len() < 2 {
+                // One token substitutes the package with
+                // nothing (removes it from the build set).
+                if tokens.is_empty() {
                     return Err(BackendError::InvalidRecipe(format!(
-                        "buildconfig line {line_number}: Substitute: needs a package and at least one replacement"
+                        "buildconfig line {line_number}: Substitute: needs a package"
                     )));
                 }
                 config.substitutes.push(Substitute {
@@ -178,7 +505,20 @@ pub fn parse_buildconfig(text: &str) -> Result<BuildConfig, BackendError> {
                 .export_filter
                 .extend(tokens(directive, value, line_number)?),
             "conflict" | "order" | "constraint" => {
-                let tokens = tokens(directive, value, line_number)?;
+                let mut tokens = tokens(directive, value, line_number)?;
+                // Conflict: also carries the pair colon-joined
+                // in one token (Conflict: pkg:other). The
+                // exception is Conflict-only: a single
+                // Order:/Constraint: token stays one value and
+                // fails the two-value guard below.
+                if directive.eq_ignore_ascii_case("conflict")
+                    && tokens.len() == 1
+                    && let Some((left, right)) = tokens[0].split_once(':')
+                    && !left.is_empty()
+                    && !right.is_empty()
+                {
+                    tokens = vec![left.to_owned(), right.to_owned()];
+                }
                 if tokens.len() < 2 {
                     return Err(BackendError::InvalidRecipe(format!(
                         "buildconfig line {line_number}: {directive}: needs at least two values"
@@ -190,7 +530,7 @@ pub fn parse_buildconfig(text: &str) -> Result<BuildConfig, BackendError> {
                     _ => config.constraints.push(tokens),
                 }
             }
-            "release" | "patterntype" | "binarytype" | "type" => {
+            "release" | "binarytype" | "type" => {
                 let tokens = tokens(directive, value, line_number)?;
                 if tokens.len() != 1 {
                     return Err(BackendError::InvalidRecipe(format!(
@@ -199,7 +539,6 @@ pub fn parse_buildconfig(text: &str) -> Result<BuildConfig, BackendError> {
                 }
                 let slot = match directive.to_ascii_lowercase().as_str() {
                     "release" => &mut config.release,
-                    "patterntype" => &mut config.pattern_type,
                     "type" => &mut config.recipe_type,
                     _ => &mut config.binary_type,
                 };
@@ -210,16 +549,69 @@ pub fn parse_buildconfig(text: &str) -> Result<BuildConfig, BackendError> {
                 }
                 *slot = tokens.into_iter().next();
             }
-            "fileprovides" => {
-                let tokens = tokens(directive, value, line_number)?;
-                if tokens.len() != 2 || !tokens[0].starts_with('/') {
+            "patterntype" => {
+                if config.pattern_type.is_some() {
                     return Err(BackendError::InvalidRecipe(format!(
-                        "buildconfig line {line_number}: FileProvides: takes an absolute path and a package"
+                        "buildconfig line {line_number}: duplicate {directive}: directive"
                     )));
                 }
-                config
-                    .file_provides
-                    .push((tokens[0].clone(), tokens[1].clone()));
+                config.pattern_type = Some(tokens(directive, value, line_number)?.join(" "));
+            }
+            "fileprovides" => {
+                let tokens = tokens(directive, value, line_number)?;
+                if tokens.len() < 2 || !tokens[0].starts_with('/') {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "buildconfig line {line_number}: FileProvides: takes an absolute path and packages"
+                    )));
+                }
+                for package in &tokens[1..] {
+                    config
+                        .file_provides
+                        .push((tokens[0].clone(), package.clone()));
+                }
+            }
+            "optflags" => {
+                let (arch, flags) = match value.split_once(rpm_ws) {
+                    Some((arch, flags)) => (arch, flags.trim_matches(rpm_ws)),
+                    None => (value, ""),
+                };
+                if arch.is_empty() {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "buildconfig line {line_number}: Optflags: needs an arch"
+                    )));
+                }
+                config.optflags.push((arch.to_owned(), flags.to_owned()));
+            }
+            "required" => config
+                .required
+                .extend(tokens(directive, value, line_number)?),
+            "repourl" => {
+                let tokens = tokens(directive, value, line_number)?;
+                if tokens.len() != 1 {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "buildconfig line {line_number}: RepoURL: takes one value"
+                    )));
+                }
+                config.repo_urls.extend(tokens);
+            }
+            "target" | "repotype" | "registryurl" => {
+                let tokens = tokens(directive, value, line_number)?;
+                if tokens.len() != 1 {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "buildconfig line {line_number}: {directive}: takes one value"
+                    )));
+                }
+                let slot = match directive.to_ascii_lowercase().as_str() {
+                    "target" => &mut config.target,
+                    "repotype" => &mut config.repo_type,
+                    _ => &mut config.registry_url,
+                };
+                if slot.is_some() {
+                    return Err(BackendError::InvalidRecipe(format!(
+                        "buildconfig line {line_number}: duplicate {directive}: directive"
+                    )));
+                }
+                *slot = tokens.into_iter().next();
             }
             _ => {
                 return Err(BackendError::Unsupported(format!(
@@ -227,6 +619,11 @@ pub fn parse_buildconfig(text: &str) -> Result<BuildConfig, BackendError> {
                 )));
             }
         }
+    }
+    if !conditionals.is_empty() {
+        return Err(BackendError::InvalidRecipe(
+            "buildconfig conditional is not closed by %endif".to_owned(),
+        ));
     }
     Ok(config)
 }
@@ -284,9 +681,29 @@ impl BuildConfig {
             list("Type", std::slice::from_ref(recipe_type));
         }
         list("BuildFlags", &self.build_flags);
+        for (arch, flags) in &self.optflags {
+            if flags.is_empty() {
+                list("Optflags", std::slice::from_ref(arch));
+            } else {
+                list("Optflags", &[arch.clone(), flags.clone()]);
+            }
+        }
+        if let Some(target) = &self.target {
+            list("Target", std::slice::from_ref(target));
+        }
+        list("Required", &self.required);
+        if let Some(repo_type) = &self.repo_type {
+            list("RepoType", std::slice::from_ref(repo_type));
+        }
+        for url in &self.repo_urls {
+            list("RepoURL", std::slice::from_ref(url));
+        }
+        if let Some(url) = &self.registry_url {
+            list("RegistryURL", std::slice::from_ref(url));
+        }
         if !self.macros.is_empty() {
             out.push_str("Macros:\n");
-            out.push_str(&self.macros.render_rpmmacros());
+            out.push_str(&self.macros.render_macro_lines());
             out.push_str(":Macros\n");
         }
         out
@@ -316,6 +733,12 @@ impl BuildConfig {
             constraints: self.constraints.clone(),
             recipe_type: self.recipe_type.clone(),
             build_flags: self.build_flags.clone(),
+            optflags: self.optflags.clone(),
+            target: self.target.clone(),
+            required: self.required.clone(),
+            repo_type: self.repo_type.clone(),
+            repo_urls: self.repo_urls.clone(),
+            registry_url: self.registry_url.clone(),
         }
     }
 }
@@ -354,7 +777,139 @@ Macros:
         assert_eq!(config.substitutes[0].package, "gcc");
         assert_eq!(config.macros.get("dist"), Some(".example"));
         assert_eq!(config.release.as_deref(), Some("1.<CI_CNT>"));
-        assert_eq!(parse_buildconfig(&config.render()).unwrap(), config);
+        // Macros render normalized to macro-file syntax;
+        // the rendered config round-trips exactly.
+        let rendered = config.render();
+        let reparsed = parse_buildconfig(&rendered).unwrap();
+        assert_eq!(reparsed.render(), rendered);
+    }
+
+    #[test]
+    fn parses_worker_buildconfig_conditionals_and_directives() {
+        // The shape bs_worker writes to .build.config: project
+        // and repository defines, conditional solver directives
+        // and macro blocks, arch conditionals, and the
+        // repository/optflags directives a real prjconf carries.
+        let text = "\
+%define _project buildcrab:stage2\n\
+%define _repository standard\n\
+%if \"%_project\" == \"openSUSE:Factory\"\n\
+Macros:\n\
+%distribution openSUSE Tumbleweed\n\
+:Macros\n\
+%else\n\
+Macros:\n\
+%distribution buildcrab:stage2\n\
+:Macros\n\
+%endif\n\
+%if \"%_repository\" != \"ports\"\n\
+Prefer: dummy-release\n\
+%endif\n\
+%ifarch x86_64\n\
+Optflags: x86_64 -fcf-protection\n\
+%endif\n\
+%ifarch aarch64\n\
+Target: aarch64-suse-linux\n\
+%endif\n\
+Optflags: * -O2 -Wall\n\
+Required: rpm-build\n\
+RepoType: rpm-md:sha512:filelists-ext\n\
+RepoURL: https://download.opensuse.org/tumbleweed/repo/oss\n\
+RegistryURL: https://registry.opensuse.org\n\
+%define suse_version 1699\n\
+%define is_opensuse 1\n\
+%global qemu_tools %nil\n\
+%undefine _with_ruby34\n";
+        let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
+        assert_eq!(config.macros.get("_project"), Some("buildcrab:stage2"));
+        assert_eq!(config.macros.get("distribution"), Some("buildcrab:stage2"));
+        assert_eq!(config.macros.get("suse_version"), Some("1699"));
+        assert_eq!(config.prefer, ["dummy-release"]);
+        assert_eq!(
+            config.optflags,
+            [
+                ("x86_64".to_owned(), "-fcf-protection".to_owned()),
+                ("*".to_owned(), "-O2 -Wall".to_owned()),
+            ]
+        );
+        assert_eq!(config.target, None);
+        assert_eq!(config.required, ["rpm-build"]);
+        assert_eq!(
+            config.repo_type.as_deref(),
+            Some("rpm-md:sha512:filelists-ext")
+        );
+        assert_eq!(
+            config.repo_urls,
+            ["https://download.opensuse.org/tumbleweed/repo/oss"]
+        );
+        assert_eq!(
+            config.registry_url.as_deref(),
+            Some("https://registry.opensuse.org")
+        );
+        // An unmodelled conditional refuses instead of guessing.
+        assert!(parse_buildconfig_for_arch("%if 1 > 0\nPrefer: x\n%endif\n", "x86_64").is_err());
+        assert!(parse_buildconfig_for_arch("%ifarch x86_64\nPrefer: x\n", "x86_64").is_err());
+    }
+
+    #[test]
+    fn conditional_siblings_select_or_refuse() {
+        // %elif/%elifarch/%elifos select their branch; tab
+        // separators and trailing comments are the same
+        // directives; trailing junk and unmodelled forms
+        // refuse instead of silently dropping the branch.
+        let prefer =
+            |text: &str| parse_buildconfig_for_arch(text, "x86_64").map(|config| config.prefer);
+        assert_eq!(
+            prefer("%if \"a\" == \"b\"\nPrefer: a\n%elif \"a\" == \"a\"\nPrefer: b\n%else\nPrefer: c\n%endif\n").unwrap(),
+            ["b"]
+        );
+        assert_eq!(
+            prefer("%ifarch aarch64\nPrefer: a\n%elifarch x86_64\nPrefer: b\n%else\nPrefer: c\n%endif\n").unwrap(),
+            ["b"]
+        );
+        assert_eq!(
+            prefer("%ifos darwin\nPrefer: a\n%elifos linux\nPrefer: b\n%endif\n").unwrap(),
+            ["b"]
+        );
+        assert_eq!(
+            prefer("%ifnos linux\nPrefer: a\n%else\nPrefer: b\n%endif\n").unwrap(),
+            ["b"]
+        );
+        assert_eq!(
+            prefer("%ifarch\taarch64\nPrefer: a\n%else # other arches\nPrefer: b\n%endif # done\n")
+                .unwrap(),
+            ["b"]
+        );
+        // A taken branch stays taken through %elif/%else.
+        assert_eq!(
+            prefer("%if \"a\" == \"a\"\nPrefer: a\n%elif \"a\" == \"a\"\nPrefer: b\n%else\nPrefer: c\n%endif\n").unwrap(),
+            ["a"]
+        );
+        // Nested conditionals inside an inactive branch keep
+        // the nesting balanced.
+        assert_eq!(
+            prefer("%ifarch aarch64\n%ifos linux\nPrefer: a\n%endif\n%else\nPrefer: b\n%endif\n")
+                .unwrap(),
+            ["b"]
+        );
+        for text in [
+            "%ifarch aarch64\nPrefer: a\n%else junk\nPrefer: b\n%endif\n",
+            "%ifarch aarch64\nPrefer: a\n%else\nPrefer: b\n%endif junk\n",
+            "%ifarch aarch64\nPrefer: a\n%elifarch\nPrefer: b\n%endif\n",
+            "%elif \"a\" == \"a\"\nPrefer: b\n%endif\n",
+            "%ifarch aarch64\nPrefer: a\n%else\nPrefer: b\n%elifarch x86_64\nPrefer: c\n%endif\n",
+            "%ifos linux\nPrefer: a\n",
+        ] {
+            assert!(prefer(text).is_err(), "{text}");
+        }
+        // Arch conditionals refuse arch-blind in every form.
+        assert!(parse_buildconfig("%ifarch\tx86_64\nPrefer: x\n%endif\n").is_err());
+        assert!(
+            parse_buildconfig(
+                "%if \"a\" == \"b\"\nPrefer: a\n%elifarch x86_64\nPrefer: b\n%endif\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -369,6 +924,15 @@ Macros:
 
     #[test]
     fn unknown_directive_fails_closed() {
+        // Arch-less parsing refuses arch conditionals instead
+        // of silently selecting the %ifnarch branch.
+        for text in [
+            "%ifarch x86_64\nPrefer: x\n%endif\n",
+            "%ifnarch x86_64\nPrefer: x\n%endif\n",
+        ] {
+            assert!(parse_buildconfig(text).is_err(), "{text}");
+            assert!(parse_buildconfig_for_arch(text, "").is_err(), "{text}");
+        }
         let error = parse_buildconfig("Frobnicate: yes\n").unwrap_err();
         assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
         assert!(parse_buildconfig("Macros:\n%dist .example\n").is_err());
@@ -475,16 +1039,32 @@ Macros:
 
     #[test]
     fn directive_shapes_fail_closed() {
+        // One-token Substitute removes the package.
+        let config = parse_buildconfig("Substitute: gcc\n").unwrap();
+        assert_eq!(config.substitutes.len(), 1);
+        assert!(config.substitutes[0].replacements.is_empty());
+        // Conflict: carries the pair colon-joined in one token.
+        let config = parse_buildconfig("Conflict: pkg:other\n").unwrap();
+        assert_eq!(config.conflicts, [["pkg", "other"]]);
+        // Patterntype joins its tokens; FileProvides maps
+        // one path to several packages.
+        let config =
+            parse_buildconfig("Patterntype: a b\nFileProvides: /usr/bin/demo demo extra\n")
+                .unwrap();
+        assert_eq!(config.pattern_type.as_deref(), Some("a b"));
+        assert_eq!(config.file_provides.len(), 2);
         for text in [
-            // Substitute needs a replacement, not just a package.
-            "Substitute: gcc\n",
             // Group directives need at least two values.
             "Conflict: only\n",
             "Order: only\n",
             "Constraint: only\n",
+            // The colon-pair exception is Conflict-only: a
+            // single colon-joined Order:/Constraint: token is
+            // one value and fails the two-value guard.
+            "Order: pkg:arch\n",
+            "Constraint: pkg:arch\n",
             // Singleton directives take exactly one value, once.
             "Release: 1 2\n",
-            "Patterntype: a b\n",
             "Binarytype: a b\n",
             "Type: a b\n",
             "Patterntype: a\nPatterntype: b\n",
@@ -492,7 +1072,6 @@ Macros:
             "Type: a\nType: b\n",
             // FileProvides is an absolute path plus a package.
             "FileProvides: /usr/bin/demo\n",
-            "FileProvides: /usr/bin/demo demo extra\n",
             "FileProvides: relative/demo demo\n",
             // No directive accepts an empty value.
             "Prefer:\n",

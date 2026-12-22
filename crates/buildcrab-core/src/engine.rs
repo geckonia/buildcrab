@@ -24,7 +24,8 @@ use crate::artifacts::{
 };
 use crate::backend::{
     BackendError, BuildPlan, InputSource, PlanContext, RecipeBackend, Registry, StagingSource,
-    dependency_staging_path, recipe_inside_sources, validate_backend_init, validate_engine_fields,
+    backend_snapshot, dependency_staging_path, recipe_inside_sources,
+    validate_backend_init_snapshot, validate_engine_fields,
 };
 use crate::contract::{
     ArtifactManifest, ArtifactRef, BuildRequest, ErrorKind, ExecutionMode, Info, MetricCounter,
@@ -41,8 +42,16 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// modes, and claimed entries.
 pub fn info(registry: &Registry) -> Result<Info, BackendError> {
     let backends = registry
-        .backends()
-        .map(|backend| backend.info())
+        .entries()
+        .map(|(key, backend)| {
+            let snapshot = crate::backend::backend_snapshot(backend);
+            if snapshot.id != key {
+                return Err(BackendError::Unsupported(format!(
+                    "backend registered as {key:?} no longer identifies as itself"
+                )));
+            }
+            snapshot.info()
+        })
         .collect::<Result<Vec<_>, _>>()?;
     Info::new(ENGINE_VERSION, backends)
         .map_err(|error| BackendError::Unsupported(error.to_string()))
@@ -70,8 +79,8 @@ pub fn run(
         Ok(prepared) => prepared,
         Err(failure) => return state.finish_failure(request, Stage::Init, failure, None),
     };
-    state.backend = Some(backend.id().to_owned());
-    state.log(format!("backend {} mode {}", backend.id(), mode.name()));
+    let backend_id = state.backend.clone().unwrap_or_default();
+    state.log(format!("backend {backend_id} mode {}", mode.name()));
     if let Some(reason) = request.reason() {
         state.log(format!("reason {reason}"));
     }
@@ -85,7 +94,7 @@ pub fn run(
     state.artifact_snapshot =
         snapshot_artifacts(request.root_layout().root(), plan.artifact_specs());
     if let Err(failure) = prepare_root(request, mode, &plan, &mut state) {
-        state.collect_partial(request, backend.id(), &plan);
+        state.collect_partial(request, &backend_id, &plan);
         return state.finish_failure(request, Stage::Init, failure, None);
     }
     state.artifact_snapshot =
@@ -141,7 +150,7 @@ pub fn run(
                 if let Err(failure) = validate_created_sccache_archive(request) {
                     state.log(&failure.diagnostic);
                 }
-                state.collect_partial(request, backend.id(), &plan);
+                state.collect_partial(request, &backend_id, &plan);
                 return state.finish_failure(request, stage, failure.into(), exit_code);
             }
         }
@@ -151,13 +160,37 @@ pub fn run(
         if let Err(failure) = validate_created_sccache_archive(request) {
             state.log(&failure.diagnostic);
         }
-        state.collect_partial(request, backend.id(), &plan);
+        state.collect_partial(request, &backend_id, &plan);
         return state.finish_failure(request, Stage::Build, failure, None);
     }
     // Refresh the snapshot after install steps: only the build
     // steps produce artifacts.
     state.artifact_snapshot =
         snapshot_artifacts(request.root_layout().root(), plan.artifact_specs());
+    // The executor hands the build trees to the build user
+    // before the first build step; it needs every directory
+    // the build writes, not only the layout ones the caller
+    // named at construction (plan SPECS/BUILDROOT and the
+    // sccache directory included).
+    {
+        let layout = request.root_layout();
+        let mut directories: Vec<std::path::PathBuf> = [
+            layout.sources(),
+            layout.build(),
+            layout.other(),
+            layout.rpms(),
+            layout.srpms(),
+            layout.home(),
+        ]
+        .iter()
+        .map(|dir| (*dir).to_owned())
+        .collect();
+        directories.extend(plan.directories().iter().cloned());
+        if crate::sccache::enabled(request) {
+            directories.push(std::path::PathBuf::from(crate::sccache::CACHE_DIR));
+        }
+        executor.declare_build_directories(&directories);
+    }
     match state.execute(request, backend, plan.build_steps(), executor) {
         Ok(_) => state.mark_succeeded(Stage::Build),
         Err(failure) => {
@@ -166,12 +199,12 @@ pub fn run(
             if let Err(failure) = validate_created_sccache_archive(request) {
                 state.log(&failure.diagnostic);
             }
-            state.collect_partial(request, backend.id(), &plan);
+            state.collect_partial(request, &backend_id, &plan);
             return state.finish_failure(request, stage, failure.into(), exit_code);
         }
     }
     if let Err(failure) = validate_created_sccache_archive(request) {
-        state.collect_partial(request, backend.id(), &plan);
+        state.collect_partial(request, &backend_id, &plan);
         return state.finish_failure(request, Stage::Artifacts, failure, None);
     }
 
@@ -180,7 +213,7 @@ pub fn run(
     let collect_started = Instant::now();
     let (manifest, error) = collect_partial_fresh(
         request.root_layout().root(),
-        backend.id(),
+        &backend_id,
         plan.artifact_specs(),
         &state.metrics,
         &state.artifact_snapshot,
@@ -975,22 +1008,8 @@ fn check_declared_outputs(plan: &BuildPlan, manifest: &ArtifactManifest) -> Resu
     Ok(())
 }
 
-fn validate_and_plan<'a>(
-    request: &BuildRequest,
-    registry: &'a Registry,
-    state: &mut RunState,
-) -> Result<(&'a dyn RecipeBackend, ExecutionMode, BuildPlan), Failure> {
-    // Engine fields and paths refuse before backend selection,
-    // so an unselectable request cannot mask them.
-    validate_engine_fields(request).map_err(|error| Failure::unsupported(error.to_string()))?;
-    validate_paths(request)?;
-    let backend = select_backend(request, registry)?;
-    state.backend = Some(backend.id().to_owned());
-
-    // Refused fields, flags, capabilities, and settings name
-    // themselves before the claimed-entry check, so an unclaimed
-    // target cannot mask them.
-    let mode = validate_backend_init(request, backend).map_err(|error| match error {
+fn backend_failure(error: BackendError) -> Failure {
+    match error {
         BackendError::Unsupported(message) => Failure::unsupported(message),
         BackendError::InvalidRecipe(message) => Failure::new(ErrorKind::Recipe, message),
         BackendError::DuplicateBackend { id } => {
@@ -1000,15 +1019,54 @@ fn validate_and_plan<'a>(
             "recipe {recipe:?} is claimed by backends {}; select one explicitly",
             backends.join(", ")
         )),
-    })?;
-    if !backend
-        .claimed()
-        .iter()
-        .any(|claimed| claimed.matches(backend.id(), request, mode))
-    {
+    }
+}
+
+fn validate_and_plan<'a>(
+    request: &BuildRequest,
+    registry: &'a Registry,
+    state: &mut RunState,
+) -> Result<(&'a dyn RecipeBackend, ExecutionMode, BuildPlan), Failure> {
+    // Engine fields and paths refuse before backend selection,
+    // so an unselectable request cannot mask them.
+    validate_engine_fields(request).map_err(|error| Failure::unsupported(error.to_string()))?;
+    validate_paths(request)?;
+    let selected = select_backend(request, registry)?;
+    let (key, backend) = (selected.key(), selected.backend());
+    state.backend = Some(key.to_owned());
+    // One declaration snapshot: init validation, claimed-set
+    // validation, and matching all read it, never the trait
+    // again. Its id must still be the registry key selection
+    // bound to.
+    let snapshot = backend_snapshot(backend);
+    if snapshot.id != key {
+        return Err(Failure::unsupported(format!(
+            "backend registered as {key:?} no longer identifies as itself"
+        )));
+    }
+    // Refused fields, flags, capabilities, and settings name
+    // themselves before the claimed-entry check, so an unclaimed
+    // target cannot mask them.
+    let mode = validate_backend_init_snapshot(request, &snapshot).map_err(backend_failure)?;
+    // The backend's own init validation runs on every
+    // surface, not only through adapters that call
+    // validate_backend_init: the trait contract is engine
+    // enforced.
+    backend.validate_init(request).map_err(backend_failure)?;
+    let info = snapshot.info().map_err(backend_failure)?;
+    let info = &info;
+    if !info.claimed().iter().any(|claimed| {
+        claimed.matches(
+            info.id(),
+            request.distro().id(),
+            request.distro().release(),
+            request.arch(),
+            mode,
+        )
+    }) {
         return Err(Failure::unsupported(format!(
             "backend {:?} does not claim distro {:?} release {:?} arch {:?} mode {}",
-            backend.id(),
+            info.id(),
             request.distro().id(),
             request.distro().release(),
             request.arch(),
@@ -1018,21 +1076,11 @@ fn validate_and_plan<'a>(
 
     let plan = backend
         .plan(&PlanContext::new(request, mode))
-        .map_err(|error| match error {
-            BackendError::Unsupported(message) => Failure::unsupported(message),
-            BackendError::InvalidRecipe(message) => Failure::new(ErrorKind::Recipe, message),
-            BackendError::DuplicateBackend { id } => {
-                Failure::engine(format!("backend id {id:?} is registered more than once"))
-            }
-            BackendError::AmbiguousBackend { recipe, backends } => Failure::invalid(format!(
-                "recipe {recipe:?} is claimed by backends {}; select one explicitly",
-                backends.join(", ")
-            )),
-        })?;
+        .map_err(backend_failure)?;
     if plan.mode() != mode {
         return Err(Failure::engine(format!(
             "backend {:?} planned mode {} for selected mode {}",
-            backend.id(),
+            snapshot.id,
             plan.mode().name(),
             mode.name()
         )));
@@ -1047,9 +1095,9 @@ fn validate_and_plan<'a>(
 fn select_backend<'a>(
     request: &BuildRequest,
     registry: &'a Registry,
-) -> Result<&'a dyn RecipeBackend, Failure> {
+) -> Result<crate::backend::SelectedBackend<'a>, Failure> {
     if let Some(id) = request.backend() {
-        return registry.get(id).ok_or_else(|| {
+        return registry.select(id).ok_or_else(|| {
             Failure::unsupported(format!(
                 "unknown backend {id:?}; registered backends: {}",
                 registry.ids().join(", ")
@@ -1062,7 +1110,7 @@ fn select_backend<'a>(
             request.recipe().display()
         ))
     })?;
-    match registry.detect(recipe) {
+    match registry.detect_selection(recipe) {
         Ok(Some(backend)) => Ok(backend),
         Ok(None) => Err(Failure::unsupported(format!(
             "no backend claims recipe {recipe:?}; registered backends: {}",
@@ -2279,8 +2327,8 @@ fn copy_artifacts(
 mod tests {
     use super::*;
     use crate::backend::{
-        BuildCommand, Claimed, ConfigFile, Declaration, Dependency, FailureClassification, Input,
-        Output, StagingEntry,
+        BuildCommand, ClaimEvidence, ClaimVerdict, Claimed, ConfigFile, Declaration, Dependency,
+        FailureClassification, Input, Output, StagingEntry,
     };
     use crate::contract::{
         BuildMetadata, BuildUserRef, DepSet, DependencyRef, DistroConfig, MaterializedInput,
@@ -2314,6 +2362,25 @@ mod tests {
         recipe_name: Option<&'static str>,
     }
 
+    const fn evidence(mode: ExecutionMode) -> ClaimEvidence {
+        ClaimEvidence {
+            corpus_run: "test-corpus",
+            verdict: ClaimVerdict::Clean,
+            packages: &["hello"],
+            date: "2026-12-21",
+            contract_version: crate::contract::BuildRequest::CONTRACT_VERSION,
+            format: "fake",
+            distro: "example",
+            release: None,
+            arches: &["x86_64"],
+            mode,
+            waived_differences: &[],
+        }
+    }
+    const EVIDENCE_ROOT: &ClaimEvidence = &evidence(ExecutionMode::EngineRoot);
+    const EVIDENCE_PROVIDER: &ClaimEvidence = &evidence(ExecutionMode::ProviderOwnsRoot);
+    const EVIDENCE_DECLARATION: &ClaimEvidence = &evidence(ExecutionMode::DeclarationLess);
+
     const CLAIMED: &[Claimed] = &[
         Claimed {
             format: "fake",
@@ -2321,6 +2388,7 @@ mod tests {
             release: None,
             arches: &["x86_64"],
             mode: ExecutionMode::EngineRoot,
+            evidence: EVIDENCE_ROOT,
         },
         Claimed {
             format: "fake",
@@ -2328,6 +2396,7 @@ mod tests {
             release: None,
             arches: &["x86_64"],
             mode: ExecutionMode::ProviderOwnsRoot,
+            evidence: EVIDENCE_PROVIDER,
         },
         Claimed {
             format: "fake",
@@ -2335,6 +2404,7 @@ mod tests {
             release: None,
             arches: &["x86_64"],
             mode: ExecutionMode::DeclarationLess,
+            evidence: EVIDENCE_DECLARATION,
         },
     ];
 
@@ -2667,6 +2737,20 @@ mod tests {
             Some(ErrorKind::Unsupported)
         );
         assert!(verdict.diagnostic().unwrap().contains("does not claim"));
+        assert!(executor.ran.is_empty());
+
+        // A duplicate claimed sibling refuses the whole set at
+        // init, even though one entry matches the request.
+        const DUPLICATE: &[Claimed] = &[CLAIMED[0], CLAIMED[0]];
+        let mut backend = FakeBackend::new(Behavior::Success);
+        backend.claimed = DUPLICATE;
+        let mut executor = make_executor(&fixture, Behavior::Success);
+        let verdict = run(&fixture.request, &registry(backend), &mut executor);
+        assert_eq!(verdict.stage().known(), Some(Stage::Init), "{verdict:?}");
+        assert_eq!(
+            verdict.error_kind().and_then(|kind| kind.known()),
+            Some(ErrorKind::Unsupported)
+        );
         assert!(executor.ran.is_empty());
 
         for request in [

@@ -325,10 +325,20 @@ mod tests {
             "..",
             "a/b",
         ] {
-            assert!(
-                validate_request(&request(token, "trixie")).is_err(),
-                "{token}"
-            );
+            // Refused at request construction or at backend
+            // validation; either way it never validates.
+            let refused = BuildRequest::new(
+                None,
+                "recipe",
+                PathBuf::from("."),
+                token,
+                buildcrab_core::contract::DistroConfig::new("trixie").unwrap(),
+                buildcrab_core::contract::RootLayout::new(test_root()).unwrap(),
+            )
+            .map(|request| validate_request(&request).is_ok())
+            .unwrap_or(false);
+            let refused = !refused;
+            assert!(refused, "{token}");
         }
     }
 

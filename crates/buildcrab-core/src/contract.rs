@@ -9,7 +9,9 @@
 //! data: keys and values the core does not model round-trip
 //! unchanged, so config shapes outside the modelled set remain
 //! representable. Unknown fields in the modelled types are rejected
-//! on deserialize; [`DistroConfig`] settings are the extension point.
+//! on deserialize, except the verdict's top level, which stays
+//! additive for newer engines; [`DistroConfig`] settings are the
+//! request-side extension point.
 //!
 //! Every type validates on construction and on deserialize, so a
 //! value read from the wire carries the same invariants as a value
@@ -67,13 +69,11 @@ impl std::fmt::Display for ContractError {
         match self {
             ContractError::EmptyField { field } => write!(f, "{field} must not be empty"),
             ContractError::InvalidField { field, reason } => write!(f, "{field} {reason}"),
-            ContractError::InvalidPath {
-                field,
-                path,
-                reason,
-            } => write!(f, "{field} path {path:?} {reason}"),
-            ContractError::DuplicateLayoutDirectory { directory } => {
-                write!(f, "layout directory {directory:?} is named more than once")
+            ContractError::InvalidPath { field, reason, .. } => {
+                write!(f, "{field} path {reason}")
+            }
+            ContractError::DuplicateLayoutDirectory { .. } => {
+                write!(f, "a layout directory is named more than once")
             }
             ContractError::UnsupportedContractVersion { found, supported } => write!(
                 f,
@@ -85,24 +85,455 @@ impl std::fmt::Display for ContractError {
 
 impl std::error::Error for ContractError {}
 
-fn validate_token(field: &'static str, value: &str) -> Result<(), ContractError> {
+/// Identifier form for info-output vocabulary (backend ids,
+/// capabilities, formats, arches, evidence identifiers): bounded
+/// ASCII alphanumeric segments joined by `.`, `_`, or `-`. No
+/// URL, userinfo, query, or fragment shape can ride into
+/// published info output.
+pub(crate) fn validate_identifier(field: &'static str, value: &str) -> Result<(), ContractError> {
     if value.is_empty() {
         return Err(ContractError::EmptyField { field });
     }
-    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    let valid = value.len() <= 128
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && !value
+            .as_bytes()
+            .windows(2)
+            .any(|pair| !pair[0].is_ascii_alphanumeric() && !pair[1].is_ascii_alphanumeric());
+    if valid {
+        Ok(())
+    } else {
+        Err(ContractError::InvalidField {
+            field,
+            reason: "must be a bounded identifier",
+        })
+    }
+}
+
+/// Package-name form: bounded, ASCII alphanumeric plus `.`,
+/// `_`, `-`, `+` (`gcc-c++`, `libstdc++-devel`, `g++`). No URL,
+/// userinfo, query, or fragment shape: `@` is not a package-name
+/// character in any supported format, so `user@host` refuses.
+pub(crate) fn validate_package_name(field: &'static str, value: &str) -> Result<(), ContractError> {
+    if value.is_empty() {
+        return Err(ContractError::EmptyField { field });
+    }
+    let valid = value.len() <= 128
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+    if valid {
+        Ok(())
+    } else {
+        Err(ContractError::InvalidField {
+            field,
+            reason: "must be a bounded package name",
+        })
+    }
+}
+
+/// Architecture qualifiers a dependency name may carry after a
+/// single bare colon (`python3:any`, `libc6:amd64`). Anything
+/// else after a bare colon is a label:secret shape, not a name.
+const ARCH_QUALIFIERS: &[&str] = &[
+    "any",
+    "all",
+    "native",
+    "noarch",
+    "src",
+    "amd64",
+    "arm64",
+    "armel",
+    "armhf",
+    "i386",
+    "i586",
+    "i686",
+    "x86_64",
+    "aarch64",
+    "armv6l",
+    "armv7l",
+    "ppc64",
+    "ppc64le",
+    "s390",
+    "s390x",
+    "riscv64",
+    "loong64",
+    "mips",
+    "mipsel",
+    "mips64",
+    "mips64el",
+    "powerpc",
+    "sparc64",
+    "alpha",
+    "ppc64el",
+    "hurd-amd64",
+    "hurd-i386",
+    "kfreebsd-amd64",
+    "kfreebsd-i386",
+    "hppa",
+    "ia64",
+    "m68k",
+    "sh4",
+    "x32",
+];
+
+/// Whether every colon in an opaque name is a legitimate name
+/// colon: inside balanced parentheses (`perl(Net::FTP)`), an apk
+/// provider prefix (`so:libssl.so.3`, `cmd:git`, `pc:openssl`),
+/// or a single architecture qualifier (`python3:any`). A bare
+/// label:secret colon refuses.
+fn opaque_colons_valid(value: &str) -> bool {
+    let mut depth = 0usize;
+    let mut bare = Vec::new();
+    for (index, c) in value.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            ':' if depth == 0 => bare.push(index),
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return false;
+    }
+    match bare.as_slice() {
+        [] => true,
+        [at] => {
+            let (prefix, suffix) = (&value[..*at], &value[at + 1..]);
+            (matches!(prefix, "so" | "cmd" | "pc") && !suffix.is_empty())
+                || (ARCH_QUALIFIERS.contains(&suffix)
+                    && prefix
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+                    && prefix
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+')))
+        }
+        _ => false,
+    }
+}
+
+/// Opaque dependency-name form (`pkgconfig(...)`, `/bin/sh`,
+/// `perl(strict)`, sonames, `python3:any`): bounded, no
+/// whitespace/control, and no URL/credential shape: no `@`
+/// (userinfo), and colons only in the name forms
+/// [`opaque_colons_valid`] admits.
+pub(crate) fn validate_opaque_name(field: &'static str, value: &str) -> Result<(), ContractError> {
+    if value.is_empty() {
+        return Err(ContractError::EmptyField { field });
+    }
+    let valid = value.len() <= 256
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !value.contains("://")
+        && !value.contains('@')
+        && opaque_colons_valid(value)
+        && !value.contains(['?', '#', '=', '%']);
+    if valid {
+        Ok(())
+    } else {
+        Err(ContractError::InvalidField {
+            field,
+            reason: "must be a bounded opaque name without URL credentials",
+        })
+    }
+}
+
+/// Rich-dependency operators: boolean and comparison.
+const RICH_OPERATORS: &[&str] = &[
+    "and", "or", "with", "without", "if", "else", "unless", "not", ">=", "<=", ">", "<", "=", "!=",
+];
+
+const RICH_COMPARISONS: &[&str] = &[">=", "<=", ">", "<", "=", "!="];
+
+/// Rich-dependency tokens: grouping parentheses separate,
+/// capability parentheses stay attached to their name
+/// (`(perl(Net::FTP) or foo)` names `perl(Net::FTP)`).
+/// A `(` adjacent to a name character in the current
+/// token (or after a capability `)`, as in
+/// `libfoo.so.1()(64bit)`) opens a capability; every
+/// other `(` groups — including a nested group after
+/// whitespace, a grouping `)`, or an operator word, so
+/// `(foo or (1:secret))` and `(foo or(1:secret))` cannot
+/// hide a colon inside capability parentheses.
+/// Unbalanced parentheses and empty groups refuse
+/// (`None`): malformed rich expressions fail closed.
+fn rich_tokens(text: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    // Stack of open parentheses: (capability, saw content).
+    let mut stack: Vec<(bool, bool)> = Vec::new();
+    let mut previous: Option<char> = None;
+    for c in text.chars() {
+        match c {
+            '(' => {
+                let capability = !current.is_empty()
+                    && !RICH_OPERATORS.contains(&current.as_str())
+                    && previous.is_some_and(|prev| {
+                        prev.is_ascii_alphanumeric() || matches!(prev, '_' | '.' | '-' | '+' | ')')
+                    });
+                stack.push((capability, false));
+                if capability {
+                    current.push(c);
+                } else if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            ')' => {
+                let (capability, saw_content) = stack.pop()?;
+                if capability {
+                    current.push(c);
+                } else {
+                    if !saw_content && current.is_empty() {
+                        return None;
+                    }
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                }
+                if let Some(top) = stack.last_mut() {
+                    top.1 = true;
+                }
+            }
+            c if c.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => {
+                current.push(c);
+                if let Some(top) = stack.last_mut() {
+                    top.1 = true;
+                }
+            }
+        }
+        previous = Some(c);
+    }
+    if !stack.is_empty() {
+        return None;
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    Some(tokens)
+}
+
+/// Whether a token sequence names a package: some token
+/// that is neither an operator (attached comparison
+/// spellings included — legitimate rich tokens never start
+/// with `>` or `<`), nor a version (distinguished by
+/// position after a comparison operator, not by a leading
+/// digit: `(389-ds-base >= 1.0)` names a package,
+/// `( > 1.0 )` names nothing), and passes the opaque-name
+/// rule. One predicate for the rich check and for
+/// conditional macro bodies, so the two cannot diverge.
+fn has_name_token(field: &'static str, text: &str) -> bool {
+    let Some(tokens) = rich_tokens(text) else {
+        return false;
+    };
+    tokens.iter().enumerate().any(|(index, token)| {
+        !RICH_OPERATORS.contains(&token.as_str())
+            && !token.starts_with(['>', '<'])
+            && !matches!(
+                index.checked_sub(1).and_then(|prev| tokens.get(prev)),
+                Some(prev) if RICH_COMPARISONS.contains(&prev.as_str())
+            )
+            && validate_opaque_name(field, token).is_ok()
+    })
+}
+
+/// Strip supported macro references from a declaration
+/// name, replacing each with a placeholder. Supported:
+/// `%{name}`, `%{?name}`, `%{!?name}`, conditional
+/// `%{?name:body}` / `%{!?name:body}` (the body is kept,
+/// stripped recursively), `%name`, and `%%`. Anything else
+/// keeps its `%` so the wire-name check refuses it.
+fn strip_macro_references(value: &str) -> String {
+    fn macro_name_len(text: &str) -> usize {
+        text.char_indices()
+            .take_while(|(index, c)| {
+                if *index == 0 {
+                    c.is_ascii_alphabetic() || *c == '_'
+                } else {
+                    c.is_ascii_alphanumeric() || *c == '_'
+                }
+            })
+            .map(|(index, c)| index + c.len_utf8())
+            .last()
+            .unwrap_or(0)
+    }
+    let mut stripped = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find('%') {
+        stripped.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        // (replacement, remainder) for a supported reference.
+        let reference: Option<(String, &str)> = if let Some(inner) = tail.strip_prefix('{') {
+            let inner = inner.strip_prefix('!').unwrap_or(inner);
+            let inner = inner.strip_prefix('?').unwrap_or(inner);
+            let name_len = macro_name_len(inner);
+            if name_len == 0 {
+                None
+            } else if let Some(after) = inner[name_len..].strip_prefix('}') {
+                Some(("x".to_owned(), after))
+            } else if let Some(body) = inner[name_len..].strip_prefix(':') {
+                // Conditional body up to the matching brace;
+                // nested references balance.
+                let mut depth = 1usize;
+                let mut end = None;
+                for (index, c) in body.char_indices() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = Some(index);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                end.map(|index| {
+                    let stripped_body = strip_macro_references(&body[..index]);
+                    // A conditional whose literal body names
+                    // nothing (empty, operators or a version
+                    // only) must not manufacture a name token.
+                    let names_something = has_name_token("name", &stripped_body);
+                    let replacement = if names_something {
+                        format!("x{stripped_body}")
+                    } else {
+                        stripped_body
+                    };
+                    (replacement, &body[index + 1..])
+                })
+            } else {
+                None
+            }
+        } else if let Some(after) = tail.strip_prefix('%') {
+            Some(("x".to_owned(), after))
+        } else {
+            let name_len = macro_name_len(tail);
+            (name_len > 0).then(|| ("x".to_owned(), &tail[name_len..]))
+        };
+        match reference {
+            Some((replacement, after)) => {
+                stripped.push_str(&replacement);
+                rest = after;
+            }
+            None => {
+                stripped.push('%');
+                rest = tail;
+            }
+        }
+    }
+    stripped.push_str(rest);
+    stripped
+}
+
+/// Backend declaration dependency-name form: the opaque-name
+/// rule, with supported macro references handled first. A
+/// spec declaration preserves unexpanded macros
+/// (`BuildRequires: %{name}-devel`,
+/// `%{?with_foo:foo-devel}`), so references are stripped
+/// before the wire-name check; a rich dependency
+/// (`(gcc or clang)`) validates token by token. Every
+/// other `%` (percent-encoding, shell or URL syntax) and
+/// every credential shape (`@`, `://`, bare colons) still
+/// refuses. Wire names keep the strict
+/// [`validate_opaque_name`] rule.
+pub(crate) fn validate_declaration_name(
+    field: &'static str,
+    value: &str,
+) -> Result<(), ContractError> {
+    if value.len() > 8192 {
         return Err(ContractError::InvalidField {
             field,
-            reason: "must not contain whitespace or control characters",
+            reason: "must be a bounded opaque name without URL credentials",
         });
     }
-    Ok(())
+    let stripped = strip_macro_references(value);
+    // Ordinary single-token names route through the opaque
+    // rule even when they end in `)` (`pkgconfig(foo)`,
+    // `perl(Net::FTP)`, `foo(x86_64)`); only a leading `(`
+    // opens a rich expression.
+    if !stripped.chars().any(|c| c.is_whitespace()) && !stripped.starts_with('(') {
+        return validate_opaque_name(field, &stripped);
+    }
+    // Rich dependency: parenthesised boolean tokens, each a
+    // bounded opaque name or an operator. Credential shapes
+    // refuse through the per-token check.
+    let has_name = has_name_token(field, &stripped);
+    let valid = has_name
+        && stripped.starts_with('(')
+        && stripped.ends_with(')')
+        && rich_tokens(&stripped).is_some_and(|tokens| {
+            tokens.iter().all(|token| {
+                RICH_OPERATORS.contains(&token.as_str())
+                || (!token.starts_with(['>', '<'])
+                    && validate_opaque_name(field, token).is_ok())
+                // Version token in a rich constraint, epoch
+                // colon included (`>= 1:2.0-3`): a colon is
+                // legitimate only between digits, the same
+                // epoch rule as the constraint validator, so
+                // `1:secret` refuses.
+                || (token
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+                    && token.chars().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, '.' | '-' | '_' | '+' | '~' | '^' | ':')
+                    })
+                    && token.bytes().enumerate().all(|(index, byte)| {
+                        byte != b':'
+                            || (index > 0
+                                && token.as_bytes()[index - 1].is_ascii_digit()
+                                && token
+                                    .as_bytes()
+                                    .get(index + 1)
+                                    .is_some_and(u8::is_ascii_digit))
+                    }))
+            })
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(ContractError::InvalidField {
+            field,
+            reason: "must be a bounded opaque name without URL credentials",
+        })
+    }
+}
+
+fn trim_whitespace(value: &str) -> &str {
+    value.trim_matches(|c: char| c.is_whitespace())
 }
 
 fn validate_text(field: &'static str, value: &str) -> Result<(), ContractError> {
-    if value.trim().is_empty() {
+    if trim_whitespace(value).is_empty() {
         return Err(ContractError::EmptyField { field });
     }
-    if value != value.trim() {
+    if value != trim_whitespace(value) {
         return Err(ContractError::InvalidField {
             field,
             reason: "must not have leading or trailing whitespace",
@@ -112,6 +543,70 @@ fn validate_text(field: &'static str, value: &str) -> Result<(), ContractError> 
         return Err(ContractError::InvalidField {
             field,
             reason: "must not contain control characters",
+        });
+    }
+    Ok(())
+}
+
+/// Contract version-constraint form: non-blank, no
+/// surrounding whitespace, bounded, and no URL/credential
+/// shape. A colon is legitimate only as an epoch separator
+/// between digits (`>= 1:2.0`); a bare label:secret colon
+/// and percent-encoded text refuse, as in opaque names.
+/// `=` stays: it is version syntax (`= 1.0`).
+pub(crate) fn validate_constraint(constraint: &str) -> Result<(), ContractError> {
+    validate_text("constraint", constraint)?;
+    let bytes = constraint.as_bytes();
+    let bare_colon = bytes.iter().enumerate().any(|(index, byte)| {
+        *byte == b':'
+            && !(index > 0
+                && bytes[index - 1].is_ascii_digit()
+                && bytes.get(index + 1).is_some_and(u8::is_ascii_digit))
+    });
+    if constraint.len() > 256
+        || constraint.chars().any(|c| c.is_control())
+        || constraint.contains("://")
+        || constraint.contains('@')
+        || constraint.contains('?')
+        || constraint.contains('#')
+        || constraint.contains('%')
+        || bare_colon
+    {
+        return Err(ContractError::InvalidField {
+            field: "constraint",
+            reason: "must be a bounded constraint without URL credentials",
+        });
+    }
+    Ok(())
+}
+
+/// Backend declaration constraint form: the entry verbatim
+/// (a deb multiarch-qualified entry such as
+/// `libc6:amd64 (>= 2.36)` is legitimate), so only the text
+/// rule applies — non-blank, no surrounding whitespace,
+/// bounded, no control characters other than internal
+/// tab/newline separators. The credential/epoch
+/// rule in [`validate_constraint`] is contract-only.
+pub(crate) fn validate_declaration_constraint(constraint: &str) -> Result<(), ContractError> {
+    if trim_whitespace(constraint).is_empty() {
+        return Err(ContractError::EmptyField {
+            field: "constraint",
+        });
+    }
+    if constraint != trim_whitespace(constraint) {
+        return Err(ContractError::InvalidField {
+            field: "constraint",
+            reason: "must not have leading or trailing whitespace",
+        });
+    }
+    if constraint.len() > 8192
+        || constraint
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n'))
+    {
+        return Err(ContractError::InvalidField {
+            field: "constraint",
+            reason: "must be a bounded constraint without control characters",
         });
     }
     Ok(())
@@ -331,7 +826,7 @@ fn is_default_retry_hint(value: &RetryHint) -> bool {
 /// Multiline text (changelog): non-empty, no control characters
 /// other than tab and newline.
 fn validate_multiline(field: &'static str, value: &str) -> Result<(), ContractError> {
-    if value.trim().is_empty() {
+    if trim_whitespace(value).is_empty() {
         return Err(ContractError::EmptyField { field });
     }
     if value
@@ -397,7 +892,7 @@ impl TryFrom<String> for StageName {
     type Error = ContractError;
 
     fn try_from(name: String) -> Result<Self, ContractError> {
-        validate_token("stage", &name)?;
+        validate_identifier("stage", &name)?;
         Ok(StageName(name))
     }
 }
@@ -491,7 +986,7 @@ impl TryFrom<String> for ErrorKindName {
     type Error = ContractError;
 
     fn try_from(name: String) -> Result<Self, ContractError> {
-        validate_token("error_kind", &name)?;
+        validate_identifier("error_kind", &name)?;
         Ok(ErrorKindName(name))
     }
 }
@@ -599,6 +1094,7 @@ pub struct ContractRange {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawContractRange {
     min: u32,
     max: u32,
@@ -644,6 +1140,17 @@ impl ContractRange {
 /// and every `%` starting a full hex triplet. The value is never
 /// named in the error: a refused URL may carry credentials.
 pub fn validate_declared_url(value: &str) -> Result<(), ContractError> {
+    validate_url_schemes(value, &["http", "https", "ftp"])
+}
+
+/// Validate a distribution URL stamp: a declared URL, plus the
+/// OBS `obs://` stamp the worker passes as --disturl. The stamp
+/// is metadata, never fetched.
+pub fn validate_disturl(value: &str) -> Result<(), ContractError> {
+    validate_url_schemes(value, &["http", "https", "ftp", "obs"])
+}
+
+fn validate_url_schemes(value: &str, schemes: &[&str]) -> Result<(), ContractError> {
     let invalid = |reason: &'static str| ContractError::InvalidField {
         field: "url",
         reason,
@@ -665,8 +1172,8 @@ pub fn validate_declared_url(value: &str) -> Result<(), ContractError> {
         }
     }
     let parsed = url::Url::parse(value).map_err(|_| invalid("must be an absolute URL"))?;
-    if !matches!(parsed.scheme(), "http" | "https" | "ftp") {
-        return Err(invalid("scheme must be http, https, or ftp"));
+    if !schemes.contains(&parsed.scheme()) {
+        return Err(invalid("scheme is not allowed for this URL"));
     }
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err(invalid("must name a host"));
@@ -825,7 +1332,7 @@ impl BuildMetadata {
     /// Set the caller package name.
     pub fn with_package(mut self, package: impl Into<String>) -> Result<Self, ContractError> {
         let package = package.into();
-        validate_token("package", &package)?;
+        validate_package_name("package", &package)?;
         self.package = Some(package);
         Ok(self)
     }
@@ -834,7 +1341,7 @@ impl BuildMetadata {
     /// refused like declared URLs.
     pub fn with_disturl(mut self, disturl: impl Into<String>) -> Result<Self, ContractError> {
         let disturl = disturl.into();
-        validate_declared_url(&disturl)?;
+        validate_disturl(&disturl)?;
         self.disturl = Some(disturl);
         Ok(self)
     }
@@ -854,7 +1361,40 @@ impl BuildMetadata {
     /// Set the VCS revision stamp.
     pub fn with_vcs(mut self, vcs: impl Into<String>) -> Result<Self, ContractError> {
         let vcs = vcs.into();
-        validate_text("vcs", &vcs)?;
+        // Any userinfo other than the bare `git` user is
+        // credentials, empty userinfo included; the parser
+        // does not surface empty userinfo, so the raw
+        // authority is checked.
+        let authority = vcs
+            .split_once("://")
+            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default())
+            .unwrap_or_default();
+        let userinfo = authority.rsplit_once('@').map(|(userinfo, _)| userinfo);
+        let credential_url = vcs.contains("://")
+            && (userinfo.is_some_and(|userinfo| userinfo != "git")
+                || match url::Url::parse(&vcs) {
+                    Ok(url) => {
+                        url.password().is_some()
+                            || (!url.username().is_empty() && url.username() != "git")
+                    }
+                    Err(_) => true,
+                });
+        if vcs.is_empty()
+            || vcs.len() > 512
+            || vcs.chars().any(|c| c.is_whitespace() || c.is_control())
+            || vcs.starts_with("//")
+            || vcs.contains(['?', '#', '=', '%'])
+            || (!vcs.contains("://")
+                && vcs
+                    .find(':')
+                    .is_some_and(|colon| vcs.find('@').is_none_or(|at| colon < at)))
+            || credential_url
+        {
+            return Err(ContractError::InvalidField {
+                field: "vcs",
+                reason: "must be a bounded revision stamp without URL credentials",
+            });
+        }
         self.vcs = Some(vcs);
         Ok(self)
     }
@@ -862,7 +1402,7 @@ impl BuildMetadata {
     /// Set the host architecture, opaque.
     pub fn with_host_arch(mut self, host_arch: impl Into<String>) -> Result<Self, ContractError> {
         let host_arch = host_arch.into();
-        validate_token("host_arch", &host_arch)?;
+        validate_identifier("host_arch", &host_arch)?;
         self.host_arch = Some(host_arch);
         Ok(self)
     }
@@ -896,6 +1436,40 @@ impl BuildMetadata {
     pub fn host_arch(&self) -> Option<&str> {
         self.host_arch.as_deref()
     }
+
+    /// Whether any stamp the stock `.buildenv` file carries
+    /// is set (incarnation, disturl, or buildtime; the
+    /// release stamp travels as a request field).
+    pub fn has_buildenv_stamps(&self) -> bool {
+        self.incarnation.is_some() || self.disturl.is_some() || self.buildtime.is_some()
+    }
+}
+
+/// Render the stock `.buildenv` form: one `BUILD_*` line per
+/// set stamp, in stock order, string values shell-quoted. An
+/// incarnation is recorded only when the caller gave one; a
+/// fabricated 0 is indistinguishable from an explicit 0. The
+/// one renderer serves the rpm plan (config file in the root)
+/// and the OBS adapter (layout rendering after the run), so
+/// the two cannot drift.
+pub fn render_buildenv(metadata: &BuildMetadata, release: Option<&str>) -> String {
+    fn shell_quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+    let mut text = String::new();
+    if let Some(incarnation) = metadata.incarnation {
+        text.push_str(&format!("BUILD_INCARNATION={incarnation}\n"));
+    }
+    if let Some(disturl) = &metadata.disturl {
+        text.push_str(&format!("BUILD_DISTURL={}\n", shell_quote(disturl)));
+    }
+    if let Some(release) = release {
+        text.push_str(&format!("BUILD_RELEASE={}\n", shell_quote(release)));
+    }
+    if let Some(buildtime) = metadata.buildtime {
+        text.push_str(&format!("BUILD_BUILDTIME={buildtime}\n"));
+    }
+    text
 }
 
 /// One declared URL input paired with the file the caller fetched
@@ -1261,7 +1835,7 @@ impl DependencyRef {
     /// main install pass.
     pub fn new(name: impl Into<String>) -> Result<Self, ContractError> {
         let name = name.into();
-        validate_token("name", &name)?;
+        validate_opaque_name("name", &name)?;
         Ok(DependencyRef {
             name,
             constraint: None,
@@ -1280,7 +1854,7 @@ impl DependencyRef {
     /// Attach an opaque version constraint, verbatim.
     pub fn with_constraint(mut self, constraint: impl Into<String>) -> Result<Self, ContractError> {
         let constraint = constraint.into();
-        validate_text("constraint", &constraint)?;
+        validate_constraint(&constraint)?;
         self.constraint = Some(constraint);
         Ok(self)
     }
@@ -1327,7 +1901,12 @@ impl DependencyRef {
     /// Attach the solver-recorded header digest, verbatim.
     pub fn with_hdrmd5(mut self, hdrmd5: impl Into<String>) -> Result<Self, ContractError> {
         let hdrmd5 = hdrmd5.into();
-        validate_token("hdrmd5", &hdrmd5)?;
+        if hdrmd5.len() != 32 || !hdrmd5.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(ContractError::InvalidField {
+                field: "hdrmd5",
+                reason: "must be 32 hex digits",
+            });
+        }
         self.hdrmd5 = Some(hdrmd5);
         Ok(self)
     }
@@ -1335,7 +1914,7 @@ impl DependencyRef {
     /// Attach the solver-recorded origin, verbatim.
     pub fn with_origin(mut self, origin: impl Into<String>) -> Result<Self, ContractError> {
         let origin = origin.into();
-        validate_text("origin", &origin)?;
+        validate_opaque_name("origin", &origin)?;
         self.origin = Some(origin);
         Ok(self)
     }
@@ -1578,7 +2157,21 @@ impl DistroConfig {
         values: Vec<String>,
     ) -> Result<Self, ContractError> {
         let key = key.into();
-        validate_text("settings", &key)?;
+        if key.is_empty()
+            || key.len() > 128
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            || !key
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            return Err(ContractError::InvalidField {
+                field: "settings",
+                reason: "must be a bounded setting key",
+            });
+        }
         for value in &values {
             validate_setting_value(value)?;
         }
@@ -1654,7 +2247,7 @@ impl ArtifactRef {
     /// or digest recorded.
     pub fn new(kind: impl Into<String>, path: impl Into<PathBuf>) -> Result<Self, ContractError> {
         let kind = kind.into();
-        validate_token("kind", &kind)?;
+        validate_identifier("kind", &kind)?;
         let path = path.into();
         validate_relative_path("path", &path)?;
         Ok(ArtifactRef {
@@ -2196,14 +2789,14 @@ impl BuildRequest {
         root_layout: RootLayout,
     ) -> Result<Self, ContractError> {
         if let Some(backend) = &backend {
-            validate_token("backend", backend)?;
+            validate_identifier("backend", backend)?;
         }
         let recipe = recipe.into();
         validate_recipe_path(&recipe)?;
         let sources = sources.into();
         validate_path_text("sources", &sources)?;
         let arch = arch.into();
-        validate_token("arch", &arch)?;
+        validate_identifier("arch", &arch)?;
         Ok(BuildRequest {
             contract_version: Self::CONTRACT_VERSION,
             backend,
@@ -2262,7 +2855,7 @@ impl BuildRequest {
     /// Replace the target architecture.
     pub fn with_arch(mut self, arch: impl Into<String>) -> Result<Self, ContractError> {
         let arch = arch.into();
-        validate_token("arch", &arch)?;
+        validate_identifier("arch", &arch)?;
         self.arch = arch;
         Ok(self)
     }
@@ -2282,7 +2875,7 @@ impl BuildRequest {
     /// Set the opaque build variant (flavor) name.
     pub fn with_variant(mut self, variant: impl Into<String>) -> Result<Self, ContractError> {
         let variant = variant.into();
-        validate_token("variant", &variant)?;
+        validate_identifier("variant", &variant)?;
         self.variant = Some(variant);
         Ok(self)
     }
@@ -2319,7 +2912,7 @@ impl BuildRequest {
     ) -> Result<Self, ContractError> {
         let mut seen = std::collections::BTreeSet::new();
         for capability in &capabilities {
-            validate_token("required_capabilities", capability)?;
+            validate_identifier("required_capabilities", capability)?;
             if !seen.insert(capability.clone()) {
                 return Err(ContractError::InvalidField {
                     field: "required_capabilities",
@@ -2433,7 +3026,7 @@ impl BuildRequest {
     /// Set build-condition features to enable.
     pub fn with_with_features(mut self, features: Vec<String>) -> Result<Self, ContractError> {
         for feature in &features {
-            validate_token("with_features", feature)?;
+            validate_identifier("with_features", feature)?;
         }
         self.with_features = features;
         Ok(self)
@@ -2442,7 +3035,7 @@ impl BuildRequest {
     /// Set build-condition features to disable.
     pub fn with_without_features(mut self, features: Vec<String>) -> Result<Self, ContractError> {
         for feature in &features {
-            validate_token("without_features", feature)?;
+            validate_identifier("without_features", feature)?;
         }
         self.without_features = features;
         Ok(self)
@@ -2452,7 +3045,7 @@ impl BuildRequest {
     pub fn with_extra_packages(mut self, packages: Vec<String>) -> Result<Self, ContractError> {
         let mut seen = std::collections::BTreeSet::new();
         for package in &packages {
-            validate_token("extra_packages", package)?;
+            validate_opaque_name("extra_packages", package)?;
             if !seen.insert(package.clone()) {
                 return Err(ContractError::InvalidField {
                     field: "extra_packages",
@@ -2725,6 +3318,7 @@ pub struct ArtifactManifest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawArtifactManifest {
     #[serde(default)]
     artifacts: Vec<ArtifactRef>,
@@ -2819,6 +3413,7 @@ pub struct MetricCounter {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawMetricCounter {
     name: String,
     #[serde(default)]
@@ -2847,7 +3442,7 @@ impl MetricCounter {
         max_ms: u64,
     ) -> Result<Self, ContractError> {
         let name = name.into();
-        validate_token("counters", &name)?;
+        validate_identifier("counters", &name)?;
         if max_ms > total_ms || (count == 0 && (total_ms != 0 || max_ms != 0)) {
             return Err(ContractError::InvalidField {
                 field: "counters",
@@ -2912,10 +3507,11 @@ impl RetryHint {
 
 /// The structured result of one build invocation. The outcome is
 /// authoritative for whether the build succeeded; callers assert
-/// on verdict fields, never on scraped log text. Unknown fields
-/// are ignored on deserialize and unknown stage/error-kind names
-/// are preserved verbatim, so a newer engine's verdict stays
-/// readable.
+/// on verdict fields, never on scraped log text. Unknown
+/// top-level fields are ignored on deserialize (nested modelled
+/// types reject unknown fields) and unknown stage/error-kind
+/// names are preserved verbatim, so a newer engine's verdict
+/// stays readable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawVerdict")]
 pub struct Verdict {
@@ -3076,7 +3672,7 @@ impl Verdict {
         diagnostic: impl Into<String>,
     ) -> Self {
         let engine_version = engine_version.into();
-        let engine_version = if validate_token("engine_version", &engine_version).is_ok() {
+        let engine_version = if validate_package_name("engine_version", &engine_version).is_ok() {
             engine_version
         } else {
             "unknown".to_owned()
@@ -3151,9 +3747,9 @@ impl Verdict {
                 reason: "must contain the verdict contract_version",
             });
         }
-        validate_token("engine_version", &self.engine_version)?;
+        validate_package_name("engine_version", &self.engine_version)?;
         if let Some(backend) = &self.backend {
-            validate_token("backend", backend)?;
+            validate_identifier("backend", backend)?;
         }
         if let Some(diagnostic) = &self.diagnostic {
             validate_multiline("diagnostic", diagnostic)?;
@@ -3371,12 +3967,368 @@ impl Verdict {
     }
 }
 
+/// Comparator verdict recorded in claim evidence; only
+/// `Clean` claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClaimEvidenceVerdict {
+    /// Dual-run corpus compared clean against stock, modulo
+    /// any waived differences the record names.
+    Clean,
+    /// Corpus ran with differences; does not claim.
+    Differences,
+}
+
+/// Dual-run evidence record carried by a claimed entry on the
+/// wire, bound to the entry tuple it proves. An entry without
+/// evidence, or whose evidence names another tuple, never
+/// matches: discovery consumers can audit the claim.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClaimEvidenceRecord {
+    corpus_run: String,
+    verdict: ClaimEvidenceVerdict,
+    packages: Vec<String>,
+    date: String,
+    contract_version: u32,
+    format: String,
+    distro: String,
+    release: Option<String>,
+    arches: Vec<String>,
+    mode: ExecutionMode,
+    /// Comparator differences the corpus run reported that
+    /// are not engine behaviour (scheduler incarnation,
+    /// identical-on-both-arms shape errors), named so the
+    /// `Clean` verdict is auditable triage, not a claim the
+    /// comparator printed clean. Empty when it did.
+    waived_differences: Vec<String>,
+}
+
+/// Why an evidence date refuses, when it does: not a real
+/// calendar date in `YYYY-MM-DD` form, or future beyond one
+/// day of timezone slack (evidence records a corpus run that
+/// already ran). The two refusals name different operator
+/// errors, so they are not collapsed.
+pub(crate) fn calendar_date_refusal(date: &str) -> Option<&'static str> {
+    const NOT_CALENDAR: &str = "evidence date is not a calendar date";
+    let bytes = date.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Some(NOT_CALENDAR);
+    }
+    if !date
+        .bytes()
+        .enumerate()
+        .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+    {
+        return Some(NOT_CALENDAR);
+    }
+    let year: i32 = date[0..4].parse().unwrap_or(0);
+    let month: u8 = date[5..7].parse().unwrap_or(0);
+    let day: u8 = date[8..10].parse().unwrap_or(0);
+    if year < 1 {
+        return Some(NOT_CALENDAR);
+    }
+    let Ok(month) = time::Month::try_from(month) else {
+        return Some(NOT_CALENDAR);
+    };
+    match time::Date::from_calendar_date(year, month, day) {
+        // One day of slack: a corpus completing on a UTC-ahead
+        // local date is not future evidence.
+        Ok(date) if date <= time::OffsetDateTime::now_utc().date() + time::Duration::days(1) => {
+            None
+        }
+        Ok(_) => Some("evidence date is in the future"),
+        Err(_) => Some(NOT_CALENDAR),
+    }
+}
+
+impl Serialize for ClaimEvidenceRecord {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::{Error, SerializeStruct};
+        if let Some(reason) = self.intrinsic_refusal() {
+            return Err(S::Error::custom(reason));
+        }
+        let mut state = serializer.serialize_struct(
+            "ClaimEvidenceRecord",
+            8 + usize::from(self.release.is_some())
+                + usize::from(!self.arches.is_empty())
+                + usize::from(!self.waived_differences.is_empty()),
+        )?;
+        state.serialize_field("corpus_run", &self.corpus_run)?;
+        state.serialize_field("verdict", &self.verdict)?;
+        state.serialize_field("packages", &self.packages)?;
+        state.serialize_field("date", &self.date)?;
+        state.serialize_field("contract_version", &self.contract_version)?;
+        state.serialize_field("format", &self.format)?;
+        state.serialize_field("distro", &self.distro)?;
+        if self.release.is_some() {
+            state.serialize_field("release", &self.release)?;
+        }
+        if !self.arches.is_empty() {
+            state.serialize_field("arches", &self.arches)?;
+        }
+        state.serialize_field("mode", &self.mode)?;
+        if !self.waived_differences.is_empty() {
+            state.serialize_field("waived_differences", &self.waived_differences)?;
+        }
+        state.end()
+    }
+}
+
+impl ClaimEvidenceRecord {
+    /// A validated evidence record. Every field is checked:
+    /// clean verdict, identifier corpus run and packages, real
+    /// non-future date, current contract version, and a
+    /// well-formed entry tuple.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        corpus_run: impl Into<String>,
+        verdict: ClaimEvidenceVerdict,
+        packages: Vec<String>,
+        date: impl Into<String>,
+        contract_version: u32,
+        format: impl Into<String>,
+        distro: impl Into<String>,
+        release: Option<String>,
+        arches: Vec<String>,
+        mode: ExecutionMode,
+    ) -> Result<Self, ContractError> {
+        let record = ClaimEvidenceRecord {
+            corpus_run: corpus_run.into(),
+            verdict,
+            packages,
+            date: date.into(),
+            contract_version,
+            format: format.into(),
+            distro: distro.into(),
+            release,
+            arches,
+            mode,
+            waived_differences: Vec::new(),
+        };
+        match record.intrinsic_refusal() {
+            Some(reason) => Err(ContractError::InvalidField {
+                field: "evidence",
+                reason,
+            }),
+            None => Ok(record),
+        }
+    }
+
+    /// Corpus run identifier.
+    pub fn corpus_run(&self) -> &str {
+        &self.corpus_run
+    }
+
+    /// Comparator verdict; only `Clean` claims.
+    pub fn verdict(&self) -> ClaimEvidenceVerdict {
+        self.verdict
+    }
+
+    /// Packages the corpus covered for this entry.
+    pub fn packages(&self) -> &[String] {
+        &self.packages
+    }
+
+    /// Date the corpus run completed, `YYYY-MM-DD`.
+    pub fn date(&self) -> &str {
+        &self.date
+    }
+
+    /// Contract version the evidence was proven under.
+    pub fn contract_version(&self) -> u32 {
+        self.contract_version
+    }
+
+    /// Entry format this evidence proves.
+    pub fn format(&self) -> &str {
+        &self.format
+    }
+
+    /// Entry distro this evidence proves.
+    pub fn distro(&self) -> &str {
+        &self.distro
+    }
+
+    /// Entry release this evidence proves, when narrowed.
+    pub fn release(&self) -> Option<&str> {
+        self.release.as_deref()
+    }
+
+    /// Entry arches this evidence proves; empty is any arch.
+    pub fn arches(&self) -> &[String] {
+        &self.arches
+    }
+
+    /// Entry execution mode this evidence proves.
+    pub fn mode(&self) -> ExecutionMode {
+        self.mode
+    }
+
+    /// Comparator differences waived as not engine
+    /// behaviour; see the field. Empty when the comparator
+    /// printed clean.
+    pub fn waived_differences(&self) -> &[String] {
+        &self.waived_differences
+    }
+
+    /// Record waived comparator differences, validated the
+    /// same way as construction.
+    pub fn with_waived_differences(
+        mut self,
+        waived_differences: Vec<String>,
+    ) -> Result<Self, ContractError> {
+        self.waived_differences = waived_differences;
+        match self.intrinsic_refusal() {
+            Some(reason) => Err(ContractError::InvalidField {
+                field: "evidence",
+                reason,
+            }),
+            None => Ok(self),
+        }
+    }
+
+    /// Why this record is not valid evidence at all, when it is
+    /// not: verdict, tokens, date, contract version, and the
+    /// entry tuple's own well-formedness. The one intrinsic
+    /// validator, shared by construction, wire deserialize,
+    /// entry binding, and the backend-side evidence type.
+    pub(crate) fn intrinsic_refusal(&self) -> Option<&'static str> {
+        if self.verdict != ClaimEvidenceVerdict::Clean {
+            return Some("dual-run comparator verdict is not clean");
+        }
+        if validate_identifier("format", &self.format).is_err() {
+            return Some("evidence format is not an identifier");
+        }
+        if validate_canonical_distro(&self.distro).is_err() {
+            return Some("evidence distro is not canonical");
+        }
+        if self
+            .release
+            .as_deref()
+            .is_some_and(|release| validate_canonical_release(release).is_err())
+        {
+            return Some("evidence release is not canonical");
+        }
+        let mut seen_arches = std::collections::BTreeSet::new();
+        if self.arches.iter().any(|arch| {
+            validate_identifier("arches", arch).is_err()
+                || arch.chars().any(|c| c.is_ascii_uppercase())
+                || matches!(arch.as_str(), "any" | "all" | "noarch")
+                || !seen_arches.insert(arch)
+        }) {
+            return Some("evidence arches are repeated or not identifiers");
+        }
+        // Waived differences are descriptive text in
+        // published info output, so they carry the same
+        // credential invariant as every other evidence
+        // field: bounded count and length, trimmed
+        // non-blank, and no URL/userinfo/query/fragment or
+        // label:secret shape can ride into info output.
+        let mut seen_waived = std::collections::BTreeSet::new();
+        if self.waived_differences.len() > 16
+            || self.waived_differences.iter().any(|waived| {
+                waived.len() > 128
+                    || waived.trim() != waived
+                    || waived.is_empty()
+                    || waived
+                        .chars()
+                        .any(|c| c.is_control() || matches!(c, '@' | '?' | '#' | ':' | '/' | '\\'))
+                    || !seen_waived.insert(waived)
+            })
+        {
+            return Some(
+                "evidence waived differences are blank, repeated, unbounded, or credential-shaped",
+            );
+        }
+        if validate_identifier("corpus_run", &self.corpus_run).is_err() {
+            return Some("evidence corpus run is not an identifier");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if self.packages.is_empty()
+            || self.packages.iter().any(|package| {
+                validate_package_name("packages", package).is_err() || !seen.insert(package)
+            })
+        {
+            return Some("evidence packages are empty, repeated, or not package names");
+        }
+        if let Some(reason) = calendar_date_refusal(&self.date) {
+            return Some(reason);
+        }
+        if self.contract_version != BuildRequest::CONTRACT_VERSION {
+            return Some("proven under another contract version");
+        }
+        None
+    }
+
+    /// Why this record does not claim `entry`, when it does not.
+    fn refusal_for(&self, entry: &ClaimedEntry) -> Option<String> {
+        let mut evidence_arches = self.arches.clone();
+        evidence_arches.sort();
+        let mut entry_arches = entry.arches.clone();
+        entry_arches.sort();
+        if self.format != entry.format
+            || self.distro != entry.distro
+            || self.release != entry.release
+            || evidence_arches != entry_arches
+            || self.mode != entry.mode
+        {
+            return Some("claim evidence names another entry".into());
+        }
+        self.intrinsic_refusal().map(str::to_owned)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClaimEvidenceRecord {
+    corpus_run: String,
+    verdict: ClaimEvidenceVerdict,
+    packages: Vec<String>,
+    date: String,
+    contract_version: u32,
+    format: String,
+    distro: String,
+    #[serde(default)]
+    release: Option<String>,
+    #[serde(default)]
+    arches: Vec<String>,
+    mode: ExecutionMode,
+    #[serde(default)]
+    waived_differences: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for ClaimEvidenceRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawClaimEvidenceRecord::deserialize(deserializer)?;
+        ClaimEvidenceRecord::new(
+            raw.corpus_run,
+            raw.verdict,
+            raw.packages,
+            raw.date,
+            raw.contract_version,
+            raw.format,
+            raw.distro,
+            raw.release,
+            raw.arches,
+            raw.mode,
+        )
+        .and_then(|record| record.with_waived_differences(raw.waived_differences))
+        .map_err(serde::de::Error::custom)
+    }
+}
+
 /// One claimed backend entry: a distro/release/arch/mode
 /// combination proven by the dual-run corpus. Distro and
 /// release are canonical ([`validate_canonical_distro`]) and
 /// match the request target by exact string. A declared but
 /// unclaimed entry is refused as a build target.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[serde(try_from = "RawClaimedEntry")]
 pub struct ClaimedEntry {
     format: String,
@@ -3386,9 +4338,44 @@ pub struct ClaimedEntry {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     arches: Vec<String>,
     mode: ExecutionMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<ClaimEvidenceRecord>,
+}
+
+impl Serialize for ClaimedEntry {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::{Error, SerializeStruct};
+        let Some(evidence) = &self.evidence else {
+            return Err(S::Error::custom(
+                "claimed entry without evidence does not serialize",
+            ));
+        };
+        if let Some(reason) = evidence.refusal_for(self) {
+            return Err(S::Error::custom(reason));
+        }
+        let mut state = serializer.serialize_struct(
+            "ClaimedEntry",
+            4 + usize::from(self.release.is_some()) + usize::from(!self.arches.is_empty()),
+        )?;
+        state.serialize_field("format", &self.format)?;
+        state.serialize_field("distro", &self.distro)?;
+        if self.release.is_some() {
+            state.serialize_field("release", &self.release)?;
+        }
+        if !self.arches.is_empty() {
+            state.serialize_field("arches", &self.arches)?;
+        }
+        state.serialize_field("mode", &self.mode)?;
+        state.serialize_field("evidence", evidence)?;
+        state.end()
+    }
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawClaimedEntry {
     format: String,
     distro: String,
@@ -3399,6 +4386,9 @@ struct RawClaimedEntry {
     // No default: omitting the mode must not widen the claim to
     // the default execution mode.
     mode: ExecutionMode,
+    // No default: an entry without evidence does not claim and
+    // must not deserialize as a claimed entry.
+    evidence: ClaimEvidenceRecord,
 }
 
 impl TryFrom<RawClaimedEntry> for ClaimedEntry {
@@ -3410,7 +4400,7 @@ impl TryFrom<RawClaimedEntry> for ClaimedEntry {
             entry = entry.with_release(release)?;
         }
         entry = entry.with_arches(raw.arches)?;
-        Ok(entry)
+        entry.with_evidence(raw.evidence)
     }
 }
 
@@ -3423,7 +4413,7 @@ impl ClaimedEntry {
         mode: ExecutionMode,
     ) -> Result<Self, ContractError> {
         let format = format.into();
-        validate_token("format", &format)?;
+        validate_identifier("format", &format)?;
         let distro = distro.into();
         validate_canonical_distro(&distro)?;
         Ok(ClaimedEntry {
@@ -3432,6 +4422,7 @@ impl ClaimedEntry {
             release: None,
             arches: Vec::new(),
             mode,
+            evidence: None,
         })
     }
 
@@ -3440,6 +4431,20 @@ impl ClaimedEntry {
         let release = release.into();
         validate_canonical_release(&release)?;
         self.release = Some(release);
+        self.revalidate_evidence()
+    }
+
+    fn revalidate_evidence(self) -> Result<Self, ContractError> {
+        if self
+            .evidence
+            .as_ref()
+            .is_some_and(|evidence| evidence.refusal_for(&self).is_some())
+        {
+            return Err(ContractError::InvalidField {
+                field: "evidence",
+                reason: "must be clean, well-formed, current-contract evidence naming this entry",
+            });
+        }
         Ok(self)
     }
 
@@ -3447,7 +4452,15 @@ impl ClaimedEntry {
     pub fn with_arches(mut self, arches: Vec<String>) -> Result<Self, ContractError> {
         let mut seen = std::collections::BTreeSet::new();
         for arch in &arches {
-            validate_token("arches", arch)?;
+            validate_identifier("arches", arch)?;
+            if arch.chars().any(|c| c.is_ascii_uppercase())
+                || matches!(arch.as_str(), "any" | "all" | "noarch")
+            {
+                return Err(ContractError::InvalidField {
+                    field: "arches",
+                    reason: "must be concrete lowercase architectures",
+                });
+            }
             if !seen.insert(arch.clone()) {
                 return Err(ContractError::InvalidField {
                     field: "arches",
@@ -3456,7 +4469,26 @@ impl ClaimedEntry {
             }
         }
         self.arches = arches;
+        self.revalidate_evidence()
+    }
+
+    /// Attach the evidence record proving this entry. Evidence
+    /// naming another tuple, not clean, malformed, or proven
+    /// under another contract version refuses.
+    pub fn with_evidence(mut self, evidence: ClaimEvidenceRecord) -> Result<Self, ContractError> {
+        if evidence.refusal_for(&self).is_some() {
+            return Err(ContractError::InvalidField {
+                field: "evidence",
+                reason: "must be clean, well-formed, current-contract evidence naming this entry",
+            });
+        }
+        self.evidence = Some(evidence);
         Ok(self)
+    }
+
+    /// Evidence record proving this entry, when attached.
+    pub fn evidence(&self) -> Option<&ClaimEvidenceRecord> {
+        self.evidence.as_ref()
     }
 
     /// Whether this entry claims the given target. `format` is
@@ -3470,7 +4502,14 @@ impl ClaimedEntry {
         arch: &str,
         mode: ExecutionMode,
     ) -> bool {
-        self.format == format
+        validate_identifier("arch", arch).is_ok()
+            && !arch.chars().any(|c| c.is_ascii_uppercase())
+            && !matches!(arch, "any" | "all" | "noarch")
+            && self
+                .evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.refusal_for(self).is_none())
+            && self.format == format
             && self.distro == distro
             && self.mode == mode
             && self
@@ -3509,7 +4548,7 @@ impl ClaimedEntry {
 /// One backend as reported in engine info: identity, capabilities,
 /// execution modes, and claimed entries. Discovery never claims
 /// support beyond the claimed entries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawBackendInfo")]
 pub struct BackendInfo {
     id: String,
@@ -3521,7 +4560,31 @@ pub struct BackendInfo {
     claimed: Vec<ClaimedEntry>,
 }
 
+impl Serialize for BackendInfo {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::{Error, SerializeStruct};
+        self.validate().map_err(S::Error::custom)?;
+        let mut state = serializer.serialize_struct(
+            "BackendInfo",
+            2 + usize::from(!self.capabilities.is_empty()) + usize::from(!self.claimed.is_empty()),
+        )?;
+        state.serialize_field("id", &self.id)?;
+        if !self.capabilities.is_empty() {
+            state.serialize_field("capabilities", &self.capabilities)?;
+        }
+        state.serialize_field("execution_modes", &self.execution_modes)?;
+        if !self.claimed.is_empty() {
+            state.serialize_field("claimed", &self.claimed)?;
+        }
+        state.end()
+    }
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawBackendInfo {
     id: String,
     #[serde(default)]
@@ -3547,7 +4610,7 @@ impl BackendInfo {
     /// A backend with no capabilities, modes, or claimed entries.
     pub fn new(id: impl Into<String>) -> Result<Self, ContractError> {
         let id = id.into();
-        validate_token("id", &id)?;
+        validate_identifier("id", &id)?;
         Ok(BackendInfo {
             id,
             capabilities: Vec::new(),
@@ -3560,7 +4623,7 @@ impl BackendInfo {
     pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Result<Self, ContractError> {
         let mut seen = std::collections::BTreeSet::new();
         for capability in &capabilities {
-            validate_token("capabilities", capability)?;
+            validate_identifier("capabilities", capability)?;
             if !seen.insert(capability.clone()) {
                 return Err(ContractError::InvalidField {
                     field: "capabilities",
@@ -3573,7 +4636,17 @@ impl BackendInfo {
     }
 
     fn validate(&self) -> Result<(), ContractError> {
-        validate_token("id", &self.id)?;
+        validate_identifier("id", &self.id)?;
+        let mut capabilities = std::collections::BTreeSet::new();
+        for capability in &self.capabilities {
+            validate_identifier("capabilities", capability)?;
+            if !capabilities.insert(capability) {
+                return Err(ContractError::InvalidField {
+                    field: "capabilities",
+                    reason: "must not repeat a capability",
+                });
+            }
+        }
         if self.execution_modes.is_empty() {
             return Err(ContractError::InvalidField {
                 field: "execution_modes",
@@ -3603,11 +4676,22 @@ impl BackendInfo {
                     reason: "claimed entry mode is not a declared execution mode",
                 });
             }
+            if entry
+                .evidence()
+                .is_none_or(|evidence| evidence.refusal_for(entry).is_some())
+            {
+                return Err(ContractError::InvalidField {
+                    field: "claimed",
+                    reason: "claimed entry must carry bound clean evidence",
+                });
+            }
+            let mut arches = entry.arches().to_vec();
+            arches.sort();
             let key = (
                 entry.format().to_owned(),
                 entry.distro().to_owned(),
                 entry.release().map(str::to_owned),
-                entry.arches().to_vec(),
+                arches,
                 entry.mode(),
             );
             if !claimed.insert(key) {
@@ -3664,7 +4748,7 @@ impl BackendInfo {
 
 /// Engine discovery output: engine version, supported contract
 /// range, and per-backend capabilities and claimed entries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawInfo")]
 pub struct Info {
     engine_version: String,
@@ -3673,7 +4757,26 @@ pub struct Info {
     backends: Vec<BackendInfo>,
 }
 
+impl Serialize for Info {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::{Error, SerializeStruct};
+        self.validate().map_err(S::Error::custom)?;
+        let mut state =
+            serializer.serialize_struct("Info", 2 + usize::from(!self.backends.is_empty()))?;
+        state.serialize_field("engine_version", &self.engine_version)?;
+        state.serialize_field("contract_range", &self.contract_range)?;
+        if !self.backends.is_empty() {
+            state.serialize_field("backends", &self.backends)?;
+        }
+        state.end()
+    }
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawInfo {
     engine_version: String,
     contract_range: ContractRange,
@@ -3711,10 +4814,20 @@ impl Info {
     }
 
     fn validate(&self) -> Result<(), ContractError> {
-        validate_token("engine_version", &self.engine_version)?;
+        validate_package_name("engine_version", &self.engine_version)?;
         let mut seen = std::collections::BTreeSet::new();
         for backend in &self.backends {
             backend.validate()?;
+            for entry in backend.claimed() {
+                if entry.evidence().is_some_and(|evidence| {
+                    !self.contract_range.contains(evidence.contract_version())
+                }) {
+                    return Err(ContractError::InvalidField {
+                        field: "contract_range",
+                        reason: "must cover claimed evidence contract versions",
+                    });
+                }
+            }
             if !seen.insert(backend.id().to_owned()) {
                 return Err(ContractError::InvalidField {
                     field: "backends",
@@ -3761,7 +4874,11 @@ pub fn parse_request(json: &str, engine_version: &str) -> Result<BuildRequest, B
     let probe: VersionProbe = serde_json::from_str(json).map_err(|error| {
         refuse(
             ErrorKind::InvalidRequest,
-            format!("request is not a JSON object: {error}"),
+            format!(
+                "request is not a JSON object (line {} column {})",
+                error.line(),
+                error.column()
+            ),
         )
     })?;
     let Some(version) = probe.contract_version else {
@@ -3794,9 +4911,15 @@ pub fn parse_request(json: &str, engine_version: &str) -> Result<BuildRequest, B
         ));
     }
     serde_json::from_str(json).map_err(|error| {
+        // Position only: the raw serde error echoes refused
+        // values, which may carry credentials.
         refuse(
             ErrorKind::InvalidRequest,
-            format!("request does not match contract version {version}: {error}"),
+            format!(
+                "request does not match contract version {version} (line {} column {})",
+                error.line(),
+                error.column()
+            ),
         )
     })
 }
@@ -3996,6 +5119,17 @@ mod tests {
                 .with_setting("Key", vec!["value\ninjected".into()])
                 .is_err()
         );
+        // Setting keys are identifiers: a label:secret or
+        // path-shaped key is a credential shape, not a name.
+        for key in ["token:SECRET", "ns/key", "", "-key", "key name"] {
+            assert!(
+                DistroConfig::new("legacy")
+                    .unwrap()
+                    .with_setting(key, vec![])
+                    .is_err(),
+                "{key:?}"
+            );
+        }
         let json = r#"{"id":"legacy","settings":{"Key":["a"],"Unknown":1}}"#;
         assert!(serde_json::from_str::<DistroConfig>(json).is_err());
         let json = r#"{"id":"legacy","surprise":true}"#;
@@ -4026,6 +5160,25 @@ mod tests {
             if let Some(release) = release {
                 entry = entry.with_release(release).unwrap();
             }
+            // No evidence attached: the entry does not claim.
+            assert!(!entry.matches("rpm", distro, release, "x86_64", ExecutionMode::EngineRoot));
+            let entry = entry
+                .with_evidence(
+                    ClaimEvidenceRecord::new(
+                        "run-1",
+                        ClaimEvidenceVerdict::Clean,
+                        vec!["hello".into()],
+                        "2026-12-21",
+                        BuildRequest::CONTRACT_VERSION,
+                        "rpm",
+                        distro,
+                        release.map(str::to_owned),
+                        Vec::new(),
+                        ExecutionMode::EngineRoot,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
             assert!(entry.matches("rpm", distro, release, "x86_64", ExecutionMode::EngineRoot));
         }
         // Non-canonical forms refuse on construction and on the
@@ -4080,9 +5233,35 @@ mod tests {
             );
         }
         // Exact-string match: a different spelling of the same
-        // distro is a different target, never an alias.
-        let entry =
-            ClaimedEntry::new("rpm", "openSUSE:Factory", ExecutionMode::EngineRoot).unwrap();
+        // distro is a different target, never an alias. The
+        // entry carries valid evidence, so the negative cases
+        // exercise the spelling distinction, not the missing
+        // evidence short-circuit.
+        let entry = ClaimedEntry::new("rpm", "openSUSE:Factory", ExecutionMode::EngineRoot)
+            .unwrap()
+            .with_evidence(
+                ClaimEvidenceRecord::new(
+                    "run-1",
+                    ClaimEvidenceVerdict::Clean,
+                    vec!["hello".into()],
+                    "2026-12-21",
+                    BuildRequest::CONTRACT_VERSION,
+                    "rpm",
+                    "openSUSE:Factory",
+                    None,
+                    Vec::new(),
+                    ExecutionMode::EngineRoot,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(entry.matches(
+            "rpm",
+            "openSUSE:Factory",
+            None,
+            "x86_64",
+            ExecutionMode::EngineRoot
+        ));
         for distro in ["opensuse:factory", "openSUSE:factory", "opensuse-factory"] {
             assert!(
                 !entry.matches("rpm", distro, None, "x86_64", ExecutionMode::EngineRoot),
@@ -4138,6 +5317,30 @@ mod tests {
                 .with_constraint("")
                 .is_err()
         );
+        for constraint in [
+            "   ",
+            "\u{a0}",
+            "\u{2007}",
+            "  >= 1.0 ",
+            "\u{a0}>= 1.0",
+            "\u{2007}>= 1.0",
+            ">= 1.0\t",
+        ] {
+            assert!(
+                DependencyRef::new("compiler")
+                    .unwrap()
+                    .with_constraint(constraint)
+                    .is_err(),
+                "accepted constraint {constraint:?}"
+            );
+            assert!(
+                serde_json::from_str::<DependencyRef>(&format!(
+                    r#"{{"name":"compiler","constraint":{constraint:?}}}"#
+                ))
+                .is_err(),
+                "accepted wire constraint {constraint:?}"
+            );
+        }
         assert!(
             DependencyRef::new("compiler")
                 .unwrap()
@@ -4146,6 +5349,103 @@ mod tests {
         );
         assert!(serde_json::from_str::<DependencyRef>(r#"{"name":""}"#).is_err());
         assert!(serde_json::from_str::<DependencyRef>(r#"{"name":"a","surprise":1}"#).is_err());
+    }
+
+    #[test]
+    fn credential_shapes_refuse_in_package_opaque_and_constraint() {
+        // Package names: no userinfo shape, legitimate `+` kept.
+        assert!(BuildMetadata::default().with_package("gcc-c++").is_ok());
+        for package in ["user@host", "a@b", "pkg@1.0"] {
+            assert!(
+                BuildMetadata::default().with_package(package).is_err(),
+                "accepted package {package:?}"
+            );
+        }
+        // Opaque dependency names: multiarch qualifier, apk
+        // provider prefixes, and parenthesised module names are
+        // legitimate; bare label:secret and user@host are not.
+        for name in [
+            "python3:any",
+            "libc6:amd64",
+            "libc6:ppc64el",
+            "libc6:hurd-amd64",
+            "perl(Net::FTP)",
+            "pkgconfig(foo)",
+            "/bin/sh",
+            "so:libssl.so.3",
+            "cmd:git",
+            "pc:openssl",
+            "libfoo.so.1()(64bit)",
+        ] {
+            assert!(DependencyRef::new(name).is_ok(), "refused name {name:?}");
+        }
+        for name in [
+            "token:SECRET",
+            "token:secret",
+            "user@host",
+            "user:pass@host",
+            "foo:bar:baz",
+            ":any",
+            "python3:",
+            "x(token:SECRET",
+        ] {
+            assert!(DependencyRef::new(name).is_err(), "accepted name {name:?}");
+            assert!(
+                serde_json::from_str::<DependencyRef>(&format!(r#"{{"name":{name:?}}}"#)).is_err(),
+                "accepted wire name {name:?}"
+            );
+        }
+        // Constraints: epoch colon between digits is legitimate;
+        // percent-encoding and bare label:secret are not.
+        for constraint in [">= 1.0", ">= 1:2.0", "= 1:2.0-1"] {
+            assert!(
+                DependencyRef::new("compiler")
+                    .unwrap()
+                    .with_constraint(constraint)
+                    .is_ok(),
+                "refused constraint {constraint:?}"
+            );
+        }
+        for constraint in [">= 1%2", "%3Asecret", "token:SECRET", ">= a:b"] {
+            assert!(
+                DependencyRef::new("compiler")
+                    .unwrap()
+                    .with_constraint(constraint)
+                    .is_err(),
+                "accepted constraint {constraint:?}"
+            );
+        }
+        // VCS stamps: plain revisions, scp-like and git-user
+        // URLs are legitimate; any other userinfo, empty
+        // included, and query/fragment are credentials/shapes.
+        for vcs in [
+            "abc123",
+            "v1.2.3",
+            "git@example.org:repo.git",
+            "https://git@example.org/repo.git",
+            "https://example.org/repo.git",
+            "ssh://git@example.org/repo.git",
+        ] {
+            assert!(
+                BuildMetadata::default().with_vcs(vcs).is_ok(),
+                "refused vcs {vcs:?}"
+            );
+        }
+        for vcs in [
+            "https://@example.org/repo.git",
+            "https://token@example.org/repo.git",
+            "https://user:pass@example.org/repo.git",
+            "https://git:pass@example.org/repo.git",
+            "user:pass@example.org/repo.git",
+            "https://example.org/repo.git?token=secret",
+            "https://example.org/repo.git#fragment",
+            "",
+        ] {
+            assert!(
+                BuildMetadata::default().with_vcs(vcs).is_err(),
+                "accepted vcs {vcs:?}"
+            );
+        }
     }
 
     #[test]
@@ -4356,11 +5656,11 @@ mod tests {
     }
 
     #[test]
-    fn contract_error_display_escapes_rejected_paths() {
-        let error = ArtifactRef::new("kind", "a\nb").unwrap_err();
+    fn contract_error_display_omits_rejected_paths() {
+        let error = ArtifactRef::new("kind", "a\nsecret-segment").unwrap_err();
         let rendered = error.to_string();
         assert_eq!(rendered.lines().count(), 1);
-        assert!(rendered.contains(r"\n"));
+        assert!(!rendered.contains("secret-segment"), "{rendered}");
     }
     #[test]
     fn verdict_round_trips_and_preserves_unknown_names() {
@@ -4510,6 +5810,11 @@ mod tests {
             assert!(error.to_string().contains("url"), "{url}");
             assert!(!error.to_string().contains("secret"), "{url}");
         }
+        // The OBS disturl stamp is metadata, never fetched:
+        // obs:// is a valid stamp and an invalid declared URL.
+        assert!(validate_disturl("obs://build.some.where/buildcrab:stage2/abc-pkg").is_ok());
+        assert!(validate_declared_url("obs://build.some.where/pkg").is_err());
+        assert!(validate_disturl("obs://user:secret@build.some.where/pkg").is_err());
     }
 
     #[test]
@@ -4558,7 +5863,7 @@ mod tests {
             .with_noinstall(true)
             .with_installonly(true)
             .with_sysroot(true)
-            .with_hdrmd5("abc123")
+            .with_hdrmd5("0123456789abcdef0123456789abcdef")
             .unwrap()
             .with_origin("repo")
             .unwrap();
@@ -4583,6 +5888,22 @@ mod tests {
                             .with_release("1")
                             .unwrap()
                             .with_arches(vec!["x86_64".into()])
+                            .unwrap()
+                            .with_evidence(
+                                ClaimEvidenceRecord::new(
+                                    "run-1",
+                                    ClaimEvidenceVerdict::Clean,
+                                    vec!["hello".into()],
+                                    "2026-12-21",
+                                    BuildRequest::CONTRACT_VERSION,
+                                    "rpm",
+                                    "example",
+                                    Some("1".into()),
+                                    vec!["x86_64".into()],
+                                    ExecutionMode::EngineRoot,
+                                )
+                                .unwrap(),
+                            )
                             .unwrap(),
                     ])
                     .unwrap(),
@@ -4623,6 +5944,230 @@ mod tests {
         // Omitting mode on the wire must not widen the claim.
         let wire = r#"{"format":"rpm","distro":"example"}"#;
         assert!(serde_json::from_str::<ClaimedEntry>(wire).is_err());
+        // Stale-contract and differences evidence refuse on the
+        // wire; unknown fields refuse instead of being ignored.
+        let evidence = |verdict: &str, version: u32| {
+            format!(
+                r#"{{"corpus_run":"run-1","verdict":"{verdict}","packages":["hello"],"date":"2026-12-21","contract_version":{version},"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root"}}"#
+            )
+        };
+        let entry = |evidence: String| {
+            format!(
+                r#"{{"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root","evidence":{evidence}}}"#
+            )
+        };
+        // Waived differences round-trip when named, and
+        // blank, duplicate, or credential-shaped values
+        // refuse on construction and on the wire alike.
+        let record = ClaimEvidenceRecord::new(
+            "run-1",
+            ClaimEvidenceVerdict::Clean,
+            vec!["hello".into()],
+            "2026-12-21",
+            BuildRequest::CONTRACT_VERSION,
+            "rpm",
+            "example",
+            None,
+            vec!["x86_64".into()],
+            ExecutionMode::EngineRoot,
+        )
+        .unwrap()
+        .with_waived_differences(vec!["scheduler incarnation".into()])
+        .unwrap();
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(json.contains("waived_differences"), "{json}");
+        assert_eq!(
+            serde_json::from_str::<ClaimEvidenceRecord>(&json).unwrap(),
+            record
+        );
+        for waived in [
+            vec![" ".to_owned()],
+            vec!["a".to_owned(), "a".to_owned()],
+            vec!["https://user:secret@example.invalid/x".to_owned()],
+            vec!["label:secret".to_owned()],
+            vec!["x".repeat(129)],
+        ] {
+            assert!(
+                record.clone().with_waived_differences(waived).is_err(),
+                "waived difference must refuse"
+            );
+        }
+        let current = BuildRequest::CONTRACT_VERSION;
+        assert!(serde_json::from_str::<ClaimedEntry>(&entry(evidence("clean", current))).is_ok());
+        assert!(
+            serde_json::from_str::<ClaimedEntry>(&entry(evidence("clean", current + 1))).is_err()
+        );
+        assert!(
+            serde_json::from_str::<ClaimedEntry>(&entry(evidence("differences", current))).is_err()
+        );
+        // A future date and a non-calendar date refuse with
+        // distinct reasons.
+        let dated = |date: &str| entry(evidence("clean", current).replace("2026-12-21", date));
+        let future = serde_json::from_str::<ClaimedEntry>(&dated("2999-01-01")).unwrap_err();
+        assert!(future.to_string().contains("in the future"), "{future}");
+        let invalid = serde_json::from_str::<ClaimedEntry>(&dated("2026-02-30")).unwrap_err();
+        assert!(
+            invalid.to_string().contains("not a calendar date"),
+            "{invalid}"
+        );
+        // Evidence binds the exact tuple: every field mismatch
+        // refuses on the wire.
+        let clean = evidence("clean", current);
+        for mutated in [
+            clean.replace(r#""format":"rpm""#, r#""format":"deb""#),
+            clean.replace(r#""distro":"example""#, r#""distro":"other""#),
+            clean.replace(r#""arches":["x86_64"]"#, r#""arches":["aarch64"]"#),
+            clean.replace(r#""mode":"engine-root""#, r#""mode":"provider-owns-root""#),
+        ] {
+            assert!(
+                serde_json::from_str::<ClaimedEntry>(&entry(mutated)).is_err(),
+                "accepted tuple mismatch"
+            );
+        }
+        // Release mismatch: evidence without release on an
+        // entry narrowed to a release, and the reverse.
+        let released = entry(clean.clone()).replacen(r#""arches""#, r#""release":"1","arches""#, 1);
+        assert!(serde_json::from_str::<ClaimedEntry>(&released).is_err());
+        // Builder binding and post-evidence narrowing refuse
+        // the same mismatches.
+        assert!(claimed.clone().with_release("2").is_err());
+        assert!(claimed.clone().with_arches(vec!["aarch64".into()]).is_err());
+        let mismatched = ClaimEvidenceRecord::new(
+            "run-1",
+            ClaimEvidenceVerdict::Clean,
+            vec!["hello".into()],
+            "2026-12-21",
+            current,
+            "deb",
+            "example",
+            Some("1".into()),
+            vec!["x86_64".into()],
+            ExecutionMode::EngineRoot,
+        )
+        .unwrap();
+        assert!(
+            ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot)
+                .unwrap()
+                .with_release("1")
+                .unwrap()
+                .with_arches(vec!["x86_64".into()])
+                .unwrap()
+                .with_evidence(mismatched)
+                .is_err()
+        );
+        let unknown_entry =
+            entry(evidence("clean", current)).replacen("{", r#"{"surprise":true,"#, 1);
+        assert!(serde_json::from_str::<ClaimedEntry>(&unknown_entry).is_err());
+        let unknown_evidence = evidence("clean", current).replacen("{", r#"{"surprise":true,"#, 1);
+        assert!(serde_json::from_str::<ClaimedEntry>(&entry(unknown_evidence)).is_err());
+        // Evidence is required on the wire, and a record
+        // validates intrinsically on deserialize.
+        let no_evidence =
+            r#"{"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root"}"#;
+        assert!(serde_json::from_str::<ClaimedEntry>(no_evidence).is_err());
+        let null_evidence = r#"{"format":"rpm","distro":"example","arches":["x86_64"],"mode":"engine-root","evidence":null}"#;
+        assert!(serde_json::from_str::<ClaimedEntry>(null_evidence).is_err());
+        assert!(serde_json::from_str::<ClaimEvidenceRecord>(&evidence("clean", current)).is_ok());
+        assert!(
+            serde_json::from_str::<ClaimEvidenceRecord>(&evidence("differences", current)).is_err()
+        );
+        assert!(
+            serde_json::from_str::<ClaimEvidenceRecord>(&evidence("clean", current + 1)).is_err()
+        );
+        // Tuple fields validate intrinsically too: a record
+        // naming a non-canonical distro or repeated arches is
+        // not valid evidence standalone.
+        let bad_tuple = evidence("clean", current)
+            .replace(r#""distro":"example""#, r#""distro":"not canonical!!""#);
+        assert!(serde_json::from_str::<ClaimEvidenceRecord>(&bad_tuple).is_err());
+        let credential_url = evidence("clean", current).replace(
+            r#""corpus_run":"run-1""#,
+            r#""corpus_run":"https://user:secret@example.org/run/1""#,
+        );
+        assert!(serde_json::from_str::<ClaimEvidenceRecord>(&credential_url).is_err());
+        for bad in [
+            "https://@example.org/run/1",
+            "https://example.org/run/1?token=secret",
+            "//user:secret@example.org/run/1",
+        ] {
+            let wire = evidence("clean", current).replace(
+                r#""corpus_run":"run-1""#,
+                &format!(r#""corpus_run":"{bad}""#),
+            );
+            assert!(
+                serde_json::from_str::<ClaimEvidenceRecord>(&wire).is_err(),
+                "{bad}"
+            );
+        }
+        let bad_package = evidence("clean", current).replace(
+            r#""packages":["hello"]"#,
+            r#""packages":["https://user:secret@example.org/pkg"]"#,
+        );
+        assert!(serde_json::from_str::<ClaimEvidenceRecord>(&bad_package).is_err());
+        let dup_arches = evidence("clean", current)
+            .replace(r#""arches":["x86_64"]"#, r#""arches":["x86_64","x86_64"]"#);
+        assert!(serde_json::from_str::<ClaimEvidenceRecord>(&dup_arches).is_err());
+        // Unknown fields refuse in the claimed containers too.
+        assert!(
+            serde_json::from_str::<ContractRange>(r#"{"min":1,"max":1,"surprise":true}"#).is_err()
+        );
+        assert!(serde_json::from_str::<BackendInfo>(r#"{"id":"rpm","surprise":true}"#).is_err());
+        assert!(
+            serde_json::from_str::<Info>(
+                r#"{"engine_version":"0.1.0","contract_range":{"min":1,"max":1},"surprise":true}"#
+            )
+            .is_err()
+        );
+        // Arch order does not distinguish evidence binding.
+        let permuted = entry(evidence("clean", current))
+            .replace(
+                r#""arches":["x86_64"],"mode":"engine-root","evidence""#,
+                r#""arches":["x86_64","aarch64"],"mode":"engine-root","evidence""#,
+            )
+            .replace(
+                r#""arches":["x86_64"],"mode":"engine-root"}"#,
+                r#""arches":["aarch64","x86_64"],"mode":"engine-root"}"#,
+            );
+        assert!(serde_json::from_str::<ClaimedEntry>(&permuted).is_ok());
+        // Unknown fields refuse in verdict-nested modelled types.
+        assert!(
+            serde_json::from_str::<ArtifactManifest>(
+                r#"{"artifacts":[],"complete":false,"surprise":true}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<MetricCounter>(r#"{"name":"x","surprise":true}"#).is_err());
+        // Builder intermediates do not serialize to invalid wire.
+        assert!(
+            serde_json::to_string(
+                &ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot).unwrap()
+            )
+            .is_err()
+        );
+        assert!(serde_json::to_string(&BackendInfo::new("rpm").unwrap()).is_err());
+        // Info range must cover claimed evidence versions.
+        let info_json = serde_json::to_string(&info).unwrap();
+        let bad_range = info_json.replace(
+            &format!(r#""contract_range":{{"min":{current},"max":{current}}}"#),
+            &format!(
+                r#""contract_range":{{"min":{},"max":{}}}"#,
+                current + 1,
+                current + 1
+            ),
+        );
+        assert_ne!(bad_range, info_json);
+        assert!(serde_json::from_str::<Info>(&bad_range).is_err());
+        // An evidence-less entry refuses in BackendInfo.
+        assert!(
+            BackendInfo::new("rpm")
+                .unwrap()
+                .with_execution_modes(vec![ExecutionMode::EngineRoot])
+                .unwrap()
+                .with_claimed(vec![
+                    ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot).unwrap()
+                ])
+                .is_err()
+        );
     }
 
     #[test]
@@ -4640,8 +6185,26 @@ mod tests {
                 .with_execution_modes(vec![ExecutionMode::EngineRoot, ExecutionMode::EngineRoot])
                 .is_err()
         );
-        let entry =
-            |format: &str, mode: ExecutionMode| ClaimedEntry::new(format, "example", mode).unwrap();
+        let entry = |format: &str, mode: ExecutionMode| {
+            ClaimedEntry::new(format, "example", mode)
+                .unwrap()
+                .with_evidence(
+                    ClaimEvidenceRecord::new(
+                        "run-1",
+                        ClaimEvidenceVerdict::Clean,
+                        vec!["hello".into()],
+                        "2026-12-21",
+                        BuildRequest::CONTRACT_VERSION,
+                        format,
+                        "example",
+                        None,
+                        Vec::new(),
+                        mode,
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+        };
         // Claimed before modes, a foreign format, an undeclared
         // mode, and a repeated entry all refuse in the builder.
         assert!(
@@ -4671,6 +6234,37 @@ mod tests {
                 .with_claimed(vec![
                     entry("rpm", ExecutionMode::EngineRoot),
                     entry("rpm", ExecutionMode::EngineRoot),
+                ])
+                .is_err()
+        );
+        // Arch order does not distinguish a repeated claim.
+        let permuted = |arches: Vec<String>| {
+            ClaimedEntry::new("rpm", "example", ExecutionMode::EngineRoot)
+                .unwrap()
+                .with_arches(arches.clone())
+                .unwrap()
+                .with_evidence(
+                    ClaimEvidenceRecord::new(
+                        "run-1",
+                        ClaimEvidenceVerdict::Clean,
+                        vec!["hello".into()],
+                        "2026-12-21",
+                        BuildRequest::CONTRACT_VERSION,
+                        "rpm",
+                        "example",
+                        None,
+                        arches,
+                        ExecutionMode::EngineRoot,
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+        };
+        assert!(
+            info()
+                .with_claimed(vec![
+                    permuted(vec!["x86_64".into(), "aarch64".into()]),
+                    permuted(vec!["aarch64".into(), "x86_64".into()]),
                 ])
                 .is_err()
         );

@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use buildcrab_core::backend::{BackendError, BuildCommand};
+use buildcrab_core::backend::{BackendError, BuildCommand, ConfigFile};
 use buildcrab_core::contract::BuildRequest;
 use buildcrab_core::runner::{PosixPath, StepText};
 
@@ -87,11 +87,25 @@ fn host_shaped(text: &str) -> bool {
         || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
-/// Build the `rpmbuild` command run inside the prepared root.
+/// One `rpmbuild` invocation: the command plus the config
+/// files that must be staged into the root before it runs.
+/// Caller and distro macros travel in the staged
+/// `~/.rpmmacros`, never argv, so the command alone is not
+/// a complete invocation; callers stage `config_files`
+/// alongside it or the configured definitions are lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpmbuildInvocation {
+    pub command: BuildCommand,
+    pub config_files: Vec<ConfigFile>,
+}
+
+/// Build the `rpmbuild` invocation run inside the prepared root.
 ///
-/// Argument order is deterministic: stage, `--target`, `--buildroot`, macro
-/// `--define` pairs (caller data plus engine `_topdir`, plus
-/// `_smp_mflags` when jobs are set), `--with`/`--without` toggles,
+/// Argument order is deterministic: stage, `--target`, `--buildroot`, the
+/// engine `_topdir` `--define` (the only argv macro: caller and
+/// distro macros travel in the staged `~/.rpmmacros`, loaded
+/// after the platform macros rpmbuild reloads for `--target`),
+/// `--with`/`--without` toggles,
 /// then the recipe path as given. The request distro identifier is
 /// not interpreted; distro macros arrive as config data. A
 /// relative config topdir is root-relative: the `_topdir`
@@ -112,7 +126,7 @@ fn host_shaped(text: &str) -> bool {
 pub fn rpmbuild_command(
     config: &RpmConfig,
     request: &BuildRequest,
-) -> Result<BuildCommand, BackendError> {
+) -> Result<RpmbuildInvocation, BackendError> {
     rpmbuild_command_for_stage(config, request, config.effective_stage())
 }
 
@@ -122,7 +136,7 @@ pub fn rpmbuild_command_for_stage(
     config: &RpmConfig,
     request: &BuildRequest,
     stage: Stage,
-) -> Result<BuildCommand, BackendError> {
+) -> Result<RpmbuildInvocation, BackendError> {
     let mut staged = config.clone();
     staged.set_stage(Some(stage));
     let config = &staged;
@@ -175,16 +189,13 @@ pub fn rpmbuild_command_for_stage(
         ));
     };
 
-    let mut macros = config.effective_macros()?;
-    if let Some(jobs) = config.jobs() {
-        if macros.get("_smp_mflags").is_some() {
-            return Err(BackendError::Unsupported(
-                "jobs and a caller _smp_mflags macro are both set; refusing to override either"
-                    .into(),
-            ));
-        }
-        macros.define("_smp_mflags", format!("-j{jobs}"))?;
-    }
+    // Validates the caller _topdir and jobs conflicts; the
+    // macro set itself travels in the staged rpmmacros
+    // file returned with the command. The staged file and
+    // the --undefine argv derive from this one final set.
+    let _effective = config.effective_macros()?;
+    let staged_macros = config.staged_macros()?;
+    staged_macros.validate_rpmmacros()?;
 
     let mut args: Vec<StepText> = vec![
         stage.flag().into(),
@@ -195,37 +206,35 @@ pub fn rpmbuild_command_for_stage(
         args.push("--buildroot".into());
         args.push(buildroot.to_string_lossy().into_owned().into());
     }
-    let mut define_args: Vec<StepText> = macros
-        .define_args()?
-        .into_iter()
-        .map(StepText::literal)
-        .collect();
-    if !config.topdir().to_str().is_some_and(executor_absolute) {
-        // Replace the literal `_topdir <relative>` define with
-        // the same define carrying a root-relative path, in
-        // place, so argv order is unchanged.
-        let topdir = config.topdir();
-        let literal = format!(
-            "_topdir {}",
-            topdir.to_str().ok_or_else(|| {
-                BackendError::InvalidRecipe("topdir is not valid UTF-8".into())
-            })?
+    // Only _topdir and final-state undefines ride argv:
+    // _topdir as a root-relative path for a relative topdir
+    // so the executor resolves it against the prepared
+    // root, undefines because a macro file cannot undefine
+    // and rpm applies argv undefines after the macro files.
+    for name in staged_macros.undefines() {
+        args.push(format!("--undefine={name}").into());
+    }
+    args.push("--define".into());
+    if config.topdir().to_str().is_some_and(executor_absolute) {
+        args.push(
+            format!(
+                "_topdir {}",
+                config.topdir().to_str().ok_or_else(|| {
+                    BackendError::InvalidRecipe("topdir is not valid UTF-8".into())
+                })?
+            )
+            .into(),
         );
+    } else {
+        let topdir = config.topdir();
         let root_path = if topdir.as_os_str() == "." {
             PosixPath::root()
         } else {
             PosixPath::new(format!("/{}", buildcrab_core::backend::posix_path(topdir)?))
                 .map_err(|error| BackendError::Unsupported(error.to_string()))?
         };
-        let slot = define_args
-            .iter_mut()
-            .find(|arg| arg.as_literal() == Some(literal.as_str()))
-            .ok_or_else(|| {
-                BackendError::Unsupported("engine _topdir define is missing from macro argv".into())
-            })?;
-        *slot = StepText::literal_then_root_path("_topdir ", root_path);
+        args.push(StepText::literal_then_root_path("_topdir ", root_path));
     }
-    args.extend(define_args);
     for feature in config.with() {
         args.push("--with".into());
         args.push(feature.clone().into());
@@ -246,7 +255,28 @@ pub fn rpmbuild_command_for_stage(
         args.push(flag.into());
     }
     args.push(buildcrab_core::backend::posix_path(Path::new(recipe))?.into());
-    BuildCommand::new_typed("rpmbuild", args)
+    let command = BuildCommand::new_typed("rpmbuild", args)?;
+    // Macro transport is the stock rpmmacros file in the
+    // build user's home, loaded after the platform macros:
+    // argv --define values are replaced when rpmbuild
+    // reloads platform macros for --target, and the
+    // debuginfo %prep/%package insertion only declares its
+    // subpackages from the macro file. Only _topdir stays
+    // an argv define, as a root-relative path.
+    let rendered = staged_macros.render_rpmmacros();
+    let config_files = if rendered.trim_ascii().is_empty() {
+        Vec::new()
+    } else {
+        vec![ConfigFile {
+            path: request.root_layout().home().join(".rpmmacros"),
+            contents: rendered,
+            mode: 0o644,
+        }]
+    };
+    Ok(RpmbuildInvocation {
+        command,
+        config_files,
+    })
 }
 
 #[cfg(test)]
@@ -275,7 +305,7 @@ mod tests {
         config.with_feature("docs").unwrap();
         config.without_feature("check").unwrap();
         config.set_jobs(NonZeroU32::new(8));
-        let command = rpmbuild_command(&config, &request()).unwrap();
+        let command = rpmbuild_command(&config, &request()).unwrap().command;
         assert_eq!(command.program(), "rpmbuild");
         assert_eq!(
             command.args(),
@@ -284,11 +314,7 @@ mod tests {
                 "--target",
                 "x86_64",
                 "--define",
-                "dist .example",
-                "--define",
                 "_topdir /build/topdir",
-                "--define",
-                "_smp_mflags -j8",
                 "--with",
                 "docs",
                 "--without",
@@ -392,7 +418,7 @@ mod tests {
             ("out/~top", "_topdir /buildroot/out/~top"),
         ] {
             let config = RpmConfig::new(topdir).unwrap();
-            let command = rpmbuild_command(&config, &request()).unwrap();
+            let command = rpmbuild_command(&config, &request()).unwrap().command;
             assert!(
                 command
                     .resolved_args("/buildroot")
@@ -412,7 +438,7 @@ mod tests {
         ] {
             let mut config = RpmConfig::default();
             config.set_mode(mode);
-            let command = rpmbuild_command(&config, &request()).unwrap();
+            let command = rpmbuild_command(&config, &request()).unwrap().command;
             assert_eq!(command.args()[0], flag);
         }
     }
@@ -475,14 +501,60 @@ mod tests {
     }
 
     #[test]
+    fn invocation_carries_the_staged_macro_file() {
+        // The command alone loses configured definitions:
+        // the invocation returns the ~/.rpmmacros file to
+        // stage beside it, jobs included, and the argv
+        // undefines come from the same final set.
+        let mut config = RpmConfig::default();
+        config.macros_mut().define("dist", ".example").unwrap();
+        config
+            .macros_mut()
+            .verbatim_line("%undefine _enable_debug_packages")
+            .unwrap();
+        config.set_jobs(NonZeroU32::new(8));
+        let invocation = rpmbuild_command(&config, &request()).unwrap();
+        assert_eq!(invocation.config_files.len(), 1);
+        let file = &invocation.config_files[0];
+        assert_eq!(file.path, Path::new("home/.rpmmacros"));
+        assert!(
+            file.contents.contains("%dist .example"),
+            "{}",
+            file.contents
+        );
+        assert!(
+            file.contents.contains("%_smp_mflags -j8"),
+            "{}",
+            file.contents
+        );
+        assert!(
+            invocation
+                .command
+                .resolved_args("/buildroot")
+                .unwrap()
+                .contains(&"--undefine=_enable_debug_packages".to_owned())
+        );
+        // Jobs beside a final %undefine _smp_mflags refuses
+        // instead of staging -jN and undefining it in argv.
+        let mut config = RpmConfig::default();
+        config
+            .macros_mut()
+            .verbatim_line("%undefine _smp_mflags")
+            .unwrap();
+        config.set_jobs(NonZeroU32::new(8));
+        assert!(rpmbuild_command(&config, &request()).is_err());
+    }
+
+    #[test]
     fn stage_and_option_argv() {
         let mut config = RpmConfig::default();
         config.set_stage(Some(Stage::Prep));
-        let command = rpmbuild_command(&config, &request()).unwrap();
+        let command = rpmbuild_command(&config, &request()).unwrap().command;
         assert_eq!(command.args()[0], "-bp");
         // Explicit stage overrides the configured one.
-        let command =
-            rpmbuild_command_for_stage(&config, &request(), Stage::BuildRequires).unwrap();
+        let command = rpmbuild_command_for_stage(&config, &request(), Stage::BuildRequires)
+            .unwrap()
+            .command;
         assert_eq!(command.args()[0], "-br");
 
         let mut config = RpmConfig::default();
@@ -492,7 +564,7 @@ mod tests {
         config
             .set_buildroot(Some(std::path::PathBuf::from("/build/root")))
             .unwrap();
-        let command = rpmbuild_command(&config, &request()).unwrap();
+        let command = rpmbuild_command(&config, &request()).unwrap().command;
         assert_eq!(
             command.args(),
             [

@@ -3509,6 +3509,20 @@ impl StepExecutor for ContainerExecutor {
         step: &Step,
         timeout: Option<std::time::Duration>,
     ) -> Result<StepOutcome, ExecutorError> {
+        // A login-shell step sources the prepared root's
+        // profile; in a container `/bin/bash -l` sources the
+        // image's, and the root is only a bind mount, so
+        // distro build policy from the root would silently
+        // vanish. Refuse rather than run under the image
+        // profile.
+        if step.login_shell {
+            return Err(ExecutorError::unsupported(format!(
+                "unsupported: step {:?} declares a login shell, which the \
+                 container executor cannot source from the prepared root; \
+                 refusing instead of sourcing the image profile",
+                step.id
+            )));
+        }
         let mut env = self.base_env.clone();
         // Root-relative step paths resolve against the mount
         // point, never the host root the plan was made with. A
@@ -3527,7 +3541,7 @@ impl StepExecutor for ContainerExecutor {
             self.engine,
             self.image.clone(),
             self.root.clone(),
-            step.command.clone(),
+            step.effective_command(),
         )
         .map_err(|error| ExecutorError::invocation(error.to_string()))?
         .with_run_as(step.run_as)

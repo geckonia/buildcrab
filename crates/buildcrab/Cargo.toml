@@ -40,12 +40,13 @@ rustix = { version = "1", features = ["fs", "param", "process", "system"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Safe setgroups/setgid/setuid/getgroups wrappers for the
+# identity drop, plus unshare/mount for the chroot procfs;
 # engine-owned identity drop; rustix exposes no setters and
 # unsafe_code is forbidden workspace-wide. The drop is
 # Linux-only: nix has no setgroups/getgroups on Apple
 # platforms, and other platforms refuse identity switching
 # as Unsupported instead of inheriting groups.
-nix = { version = "0.32", default-features = false, features = ["user"] }
+nix = { version = "0.32", default-features = false, features = ["user", "fs", "mount", "sched"] }
 
 [lints]
 workspace = true

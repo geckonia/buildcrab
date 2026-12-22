@@ -1587,6 +1587,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                     "echo"
                         | "warn"
                         | "dnl"
+                        | "bcond"
                         | "bcond_with"
                         | "bcond_without"
                         | "define"
@@ -1966,6 +1967,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                                 | "dnl"
                                 | "include"
                                 | "load"
+                                | "bcond"
                                 | "bcond_with"
                                 | "bcond_without",
                             _
@@ -7800,6 +7802,8 @@ mod tests {
             ("%sourcelist\n%warn hi\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n%{!?SOURCE1:%include f}\n", 5, Some((HazardKind::Include, "%include")), None, true), // list-warn
             ("%sourcelist\n%dnl hi\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // list-dnl
             ("%sourcelist\n%bcond_with foo\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // list-bcond
+            ("%sourcelist\n%bcond tests 1\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // list-bcond-modern
+            ("%bcond tests 1\nSource: a\n%description\n%{?SOURCE0:%include f}\n", 3, Some((HazardKind::Include, "%include")), None, true), // preamble-bcond-modern
             ("%sourcelist\n%trace hi\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // list-trace-arg
             ("%sourcelist\n%nil hi\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // list-nil-arg
             ("%sourcelist\n%undefine foo\na.tar.gz\n%description\n%{?SOURCE0:%include f}\n", 4, Some((HazardKind::Include, "%include")), None, true), // list-undefine

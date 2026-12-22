@@ -57,7 +57,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-use buildcrab_backends::rpm::buildconfig::parse_buildconfig;
+use buildcrab_backends::rpm::buildconfig::parse_buildconfig_for_arch;
 use buildcrab_backends::rpm::{MacroSet, validate_baselibs_internal_recipe};
 use buildcrab_core::backend::{Registry, validate_backend_init};
 use buildcrab_core::contract::{
@@ -422,9 +422,7 @@ fn validate_bare_name(flag: &str, value: &str) -> Result<(), String> {
     if valid {
         Ok(())
     } else {
-        Err(format!(
-            "{flag} value {value:?} is not a bare name; refusing"
-        ))
+        Err(format!("{flag} value is not a bare name; refusing"))
     }
 }
 
@@ -483,12 +481,12 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
         };
         let name = if let Some(rest) = param.strip_prefix("--") {
             if rest.starts_with('-') || rest.is_empty() {
-                return Err(refuse(format!("Unknown option '{param}'. Exit.")));
+                return Err(refuse("Unknown option. Exit.".to_owned()));
             }
             rest.to_owned()
         } else if let Some(rest) = param.strip_prefix('-') {
             if rest.is_empty() {
-                return Err(refuse(format!("Unknown option '{param}'. Exit.")));
+                return Err(refuse("Unknown option. Exit.".to_owned()));
             }
             rest.to_owned()
         } else {
@@ -658,10 +656,10 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
             }
             "ccache" => match inline.as_deref() {
                 Some("sccache") => out.sccache = true,
-                Some(other) => {
-                    return Err(refuse(format!(
-                        "--ccache={other} is not supported: sccache only"
-                    )));
+                Some(_) => {
+                    return Err(refuse(
+                        "--ccache value is not supported: sccache only".to_owned(),
+                    ));
                 }
                 None => {
                     return Err(refuse(
@@ -675,9 +673,9 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                 if value == "sccache" {
                     out.sccache = true;
                 } else {
-                    return Err(refuse(format!(
-                        "--ccache-type={value} is not supported: sccache only"
-                    )));
+                    return Err(refuse(
+                        "--ccache-type value is not supported: sccache only".to_owned(),
+                    ));
                 }
             }
             "ccache-archive" | "pkg-ccache" => {
@@ -737,9 +735,9 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                 let value = take_value(&mut index)?;
                 match value.as_str() {
                     "vm" | "all" => out.ignored.push(format!("--verbose {value}")),
-                    other => out
+                    _ => out
                         .warnings
-                        .push(format!("WARNING: unknown verbose option {other}")),
+                        .push("WARNING: unknown verbose option".to_owned()),
                 }
             }
             "vm-type" => {
@@ -749,10 +747,11 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                         out.ignored.push(format!("--vm-type={value}"));
                     }
                     _ => {
-                        return Err(refuse(format!(
-                            "--vm-type={value} is not supported: VM isolation is not \
+                        return Err(refuse(
+                            "--vm-type value is not supported: VM isolation is not \
                              supported; isolation is the container/Pod the caller runs"
-                        )));
+                                .to_owned(),
+                        ));
                     }
                 }
             }
@@ -779,7 +778,7 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                     }
                     out.ignored.push(canonical.to_owned());
                 } else {
-                    return Err(refuse(format!("Unknown option '{param}'. Exit.")));
+                    return Err(refuse("Unknown option. Exit.".to_owned()));
                 }
             }
         }
@@ -1356,6 +1355,139 @@ fn copy_tree_stripped(from: &Path, to: &Path, top_level: bool) -> Result<(), Str
     Ok(())
 }
 
+/// The distro a buildconfig names, from its file stem (`id`)
+/// cross-checked against the macro identity proof. The worker
+/// spelling `.build.config` carries no identity in its name,
+/// so only the modelled Tumbleweed tuple names a distro
+/// there. The Factory stem is the claimed entry, so it
+/// requires the full tuple proof — no identity macros at all
+/// does not pass on the stem alone. A non-Factory stem must
+/// not carry Tumbleweed macros, and partial identity macros
+/// (a Tumbleweed version alone, a lone vendor, an unexpanded
+/// version) prove nothing either way and refuse. Contradictory
+/// identity macros (`sle_version`/`fedora`/`rhel`, a
+/// `distribution` naming a different distro) refuse beside
+/// any tuple or claimed stem. A plain non-Tumbleweed version
+/// macro classifies the macros as not Tumbleweed. The stem
+/// arrives as a value, not a file name, so the cross-check
+/// needs no colon-bearing file name on disk.
+fn distro_from_buildconfig_identity(
+    id: &str,
+    file: &Path,
+    macros: &MacroSet,
+) -> Result<DistroConfig, String> {
+    // A continued identity definition has no single-line
+    // value; it is present, not absent, and proves nothing
+    // either way.
+    if [
+        "suse_version",
+        "is_opensuse",
+        "leap_version",
+        "_vendor",
+        "sle_version",
+        "fedora",
+        "rhel",
+        "distribution",
+    ]
+    .iter()
+    .any(|name| macros.is_defined(name) && macros.get(name).is_none())
+    {
+        return Err(format!(
+            "buildconfig {} macro identity disagrees with the distro \
+             named by its file name; refusing",
+            file.display()
+        ));
+    }
+    let tumbleweed = macros.get("suse_version") == Some("1699")
+        && macros.get("is_opensuse") == Some("1")
+        && matches!(macros.get("leap_version"), None | Some("0" | ""))
+        && macros.get("_vendor") == Some("suse");
+    // A plain nonzero numeric version macro for another
+    // distro family; `%{nil}`/0/empty is the unset spelling.
+    let plain_nonzero = |name: &str| {
+        macros.get(name).is_some_and(|value| {
+            !value.is_empty()
+                && value.chars().all(|c| c.is_ascii_digit())
+                && !value.trim_start_matches('0').is_empty()
+        })
+    };
+    // `distribution` also carries the project name on the
+    // worker spelling, so only a value naming a distro at
+    // its start counts as identity; a project called
+    // `home:Leap:demo` is not Leap identity.
+    let distribution = macros.get("distribution").unwrap_or_default();
+    let distribution_tumbleweed =
+        distribution == "Tumbleweed" || distribution.starts_with("openSUSE Tumbleweed");
+    let distribution_other = [
+        "openSUSE Leap",
+        "SUSE Linux Enterprise",
+        "Fedora",
+        "Red Hat",
+        "CentOS",
+    ]
+    .iter()
+    .any(|name| distribution.starts_with(name));
+    let other_family = plain_nonzero("sle_version")
+        || plain_nonzero("fedora")
+        || plain_nonzero("rhel")
+        || distribution_other;
+    let identity_macros_present = [
+        "suse_version",
+        "is_opensuse",
+        "leap_version",
+        "_vendor",
+        "sle_version",
+        "fedora",
+        "rhel",
+    ]
+    .iter()
+    .any(|name| macros.is_defined(name))
+        || distribution_tumbleweed
+        || distribution_other;
+    let not_tumbleweed = macros.get("suse_version").is_some_and(|version| {
+        !version.is_empty() && version.chars().all(|c| c.is_ascii_digit()) && version != "1699"
+    }) || other_family;
+    let contradictory = (tumbleweed && other_family)
+        || (distribution_tumbleweed && (other_family || not_tumbleweed && !tumbleweed));
+    let disagree = || {
+        format!(
+            "buildconfig {} macro identity disagrees with the distro \
+             named by its file name; refusing",
+            file.display()
+        )
+    };
+    if contradictory {
+        return Err(disagree());
+    }
+    let Some(named) = DistroConfig::new(id).ok() else {
+        if !tumbleweed {
+            return Err(format!(
+                "buildconfig {} carries no modelled distro identity; refusing",
+                file.display()
+            ));
+        }
+        return DistroConfig::new("openSUSE:Factory").map_err(|error| error.to_string());
+    };
+    if named.id() == "openSUSE:Factory" {
+        // The claimed entry: the stem alone proves nothing.
+        if tumbleweed {
+            return Ok(named);
+        }
+        return Err(disagree());
+    }
+    if tumbleweed || distribution_tumbleweed {
+        return Err(disagree());
+    }
+    if !identity_macros_present || not_tumbleweed {
+        return Ok(named);
+    }
+    Err(format!(
+        "buildconfig {} carries partial distro identity macros; \
+         refusing instead of trusting the file name alone",
+        file.display()
+    ))
+}
+
 /// Resolve `--dist`: an existing file is a buildconfig parsed
 /// typed; a bare name resolves to `<configdir>/<name>.conf`;
 /// anything else refuses at init naming the dist. A dist that is
@@ -1367,6 +1499,7 @@ fn resolve_distro(
     env: &Env,
     build_type: BuildType,
     rpmlist_dist: Option<&str>,
+    arch: &str,
 ) -> Result<(DistroConfig, Vec<String>), String> {
     let mut warnings = Vec::new();
     let explicit = args
@@ -1438,18 +1571,22 @@ fn resolve_distro(
             "unknown dist {dist:?}: not a buildconfig file and no --configdir given"
         ));
     };
-    let mut distro = DistroConfig::new(id).map_err(|error| error.to_string())?;
+    let distro = DistroConfig::new(id.clone()).ok();
     if let Some(file) = file {
         let text = fs::read_to_string(&file)
             .map_err(|error| format!("cannot read buildconfig {}: {error}", file.display()))?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        let config = parse_buildconfig(text)
+        let config = parse_buildconfig_for_arch(text, arch)
             .map_err(|error| format!("buildconfig {}: {error}", file.display()))?;
-        // Buildconfig `Release:` is an rpm release macro
-        // template (`1.<CI_CNT>`), not the canonical distro
-        // release; it travels as the `release` distro setting
-        // below, never as `DistroConfig::release`.
-        let settings = buildconfig_settings(&config)
+        let mut distro = distro_from_buildconfig_identity(&id, &file, &config.macros)?;
+        // Buildconfig `Release:` may be an rpm release
+        // template (`1.<CI_CNT>`) or the worker-substituted
+        // concrete form; either travels as the `release`
+        // distro setting below, never as
+        // `DistroConfig::release`. The rpm plan honours a
+        // template against the concrete request release and
+        // refuses it without one.
+        let settings = buildconfig_settings(&config, arch)
             .map_err(|message| format!("buildconfig {}: {message}", file.display()))?;
         if build_type != BuildType::Spec && !settings.is_empty() {
             return Err(format!(
@@ -1463,107 +1600,162 @@ fn resolve_distro(
                 .with_setting(key, values)
                 .map_err(|error| error.to_string())?;
         }
+        return Ok((distro, warnings));
     }
+    let distro =
+        distro.ok_or_else(|| format!("unknown dist {id:?}: not a canonical distro name"))?;
     Ok((distro, warnings))
 }
 
-/// Buildconfig directives as distro settings, keyed by the
-/// lowercased directive names the rpm backend declares.
+/// Buildconfig directives as distro settings: only what the
+/// engine consumes travels. Solver and publishing directives
+/// (Substitute, Prefer, Conflict, FileProvides, RepoURL, ...)
+/// are already reflected in the resolved rpmlist and dispatch
+/// the worker hands over; carrying them would refuse every
+/// real prjconf for data no layer here re-decides. Directives
+/// that change what rpmbuild produces and are not modelled
+/// (Target, a non-spec Type, a non-rpm Binarytype) refuse.
 fn buildconfig_settings(
     config: &buildcrab_backends::rpm::buildconfig::BuildConfig,
+    arch: &str,
 ) -> Result<Vec<(&'static str, Vec<String>)>, String> {
-    // Settings flatten each directive into one value list, which
-    // cannot represent several Substitute:/FileProvides: groups
-    // without losing their boundaries, nor a multiline macro
-    // split per line. Refuse those constructs by name instead of
-    // approximating them.
-    if config.substitutes.len() > 1 {
-        return Err(
-            "multiple Substitute: groups cannot be represented faithfully; refusing".to_owned(),
-        );
+    if let Some(target) = &config.target {
+        return Err(format!(
+            "Target: {target} is not modelled; refusing instead of building for the wrong target"
+        ));
     }
-    if config.file_provides.len() > 1 {
-        return Err(
-            "multiple FileProvides: entries cannot be represented faithfully; refusing".to_owned(),
-        );
+    if let Some(recipe_type) = &config.recipe_type
+        && recipe_type != "spec"
+    {
+        return Err(format!("Type: {recipe_type} is not a spec build; refusing"));
+    }
+    if let Some(binary_type) = &config.binary_type
+        && binary_type != "rpm"
+    {
+        return Err(format!("Binarytype: {binary_type} is not rpm; refusing"));
     }
     let mut settings: Vec<(&'static str, Vec<String>)> = Vec::new();
-    let mut push = |key: &'static str, values: Vec<String>| {
-        if !values.is_empty() {
-            settings.push((key, values));
-        }
-    };
-    for substitute in &config.substitutes {
-        let mut values = vec![substitute.package.clone()];
-        values.extend(substitute.replacements.iter().cloned());
-        push("substitute", values);
-    }
-    push("prefer", config.prefer.clone());
-    for group in &config.conflicts {
-        push("conflict", vec![group.join(" ")]);
-    }
-    push("support", config.support.clone());
-    push("ignore", config.ignore.clone());
-    push("vminstall", config.vm_install.clone());
-    push("preinstall", config.preinstall.clone());
-    push("runscripts", config.runscripts.clone());
-    push("expandflags", config.expand_flags.clone());
-    push("keep", config.keep.clone());
     if let Some(release) = &config.release {
-        push("release", vec![release.clone()]);
+        settings.push(("release", vec![release.clone()]));
     }
-    if let Some(pattern_type) = &config.pattern_type {
-        push("patterntype", vec![pattern_type.clone()]);
+    if !config.build_flags.is_empty() {
+        settings.push(("buildflags", config.build_flags.clone()));
     }
-    push("requiredforbuild", config.required_for_build.clone());
-    for (path, package) in &config.file_provides {
-        push("fileprovides", vec![format!("{path} {package}")]);
+    // Optflags in stock queryconfig form: the arch entry,
+    // then the all-arch entry appended, rendered only when
+    // an arch entry exists (stock prints no rpmrc line for a
+    // lone all-arch entry). Duplicate entries are a hash in
+    // stock, so the last entry per arch wins.
+    // The last entry per arch wins, including an empty
+    // clearing entry: `Optflags: x86_64` after a flagged
+    // entry clears it (and the all-arch append with it)
+    // instead of resurrecting the earlier flags.
+    let last_entry = |wanted: &str| {
+        config
+            .optflags
+            .iter()
+            .rev()
+            .find(|(entry_arch, _)| entry_arch == wanted)
+            .map(|(_, flags)| flags.as_str())
+    };
+    let mut optflags: Vec<&str> = Vec::new();
+    if let Some(flags) = last_entry(arch).filter(|flags| !flags.is_empty()) {
+        optflags.push(flags);
+        if let Some(all) = last_entry("*").filter(|flags| !flags.is_empty()) {
+            optflags.push(all);
+        }
     }
-    push("exportfilter", config.export_filter.clone());
-    push("publishflags", config.publish_flags.clone());
-    for group in &config.order {
-        push("order", vec![group.join(" ")]);
+    if !optflags.is_empty() {
+        // Optflags travel as rpmrc text, not a %optflags
+        // macro define: rpmbuild reloads the platform
+        // macros for --target after argv defines, so a
+        // --define optflags is silently replaced by the
+        // rpm platform default. Stock carries the
+        // queryconfig optflags line in ~/.rpmrc, which
+        // rpm reads after the platform macros. The
+        // buildconfig `%%` escape is unescaped here:
+        // rpmrc carries the literal `%{?_lto_cflags}`
+        // macro reference, proven by the corpus gcc line.
+        settings.push((
+            "optflags",
+            vec![format!("{arch} {}", optflags.join(" ").replace("%%", "%"))],
+        ));
     }
-    if let Some(binary_type) = &config.binary_type {
-        push("binarytype", vec![binary_type.clone()]);
-    }
-    for group in &config.constraints {
-        push("constraint", vec![group.join(" ")]);
-    }
-    if let Some(recipe_type) = &config.recipe_type {
-        push("type", vec![recipe_type.clone()]);
-    }
-    push("buildflags", config.build_flags.clone());
-    if !config.macros.is_empty() {
+    config
+        .macros
+        .validate_rpmmacros()
+        .map_err(|error| error.to_string())?;
+    let rendered = config.macros.render_macro_lines();
+    if !rendered.is_empty() {
         // One macro line per setting value; setting values carry
         // no control characters, and the plan parses each value
-        // as rpmmacros text. The macro set joins backslash
-        // continuations into single logical lines, so a multiline
-        // macro renders faithfully; a rendered line that is
-        // neither a macro definition nor a comment, or ends in a
-        // continuation, would be corrupted by this flattening.
-        let rendered = config.macros.render_rpmmacros();
+        // as rpmmacros text, preserving backslash continuations
+        // and %undefine/%global lines for plan validation. A
+        // rendered line that is neither a macro definition nor
+        // a comment, outside a continuation, would be corrupted
+        // by this flattening.
+        // Continuation state matches rpm: standalone
+        // comments/%dnl do not continue, body lines continue
+        // physically on a trailing backslash.
+        let mut continued = false;
         for line in rendered.lines() {
-            if line.ends_with('\\')
-                || (!line.is_empty() && !line.starts_with('%') && !line.starts_with('#'))
+            // Classify by trimmed text: indented comments
+            // and whitespace-only lines are preserved
+            // verbatim by the macro parser and are not
+            // multiline macro bodies. Body bytes below stay
+            // exactly as rendered.
+            let trimmed = line.trim_start();
+            if !continued
+                && !trimmed.is_empty()
+                && !trimmed.starts_with('%')
+                && !trimmed.starts_with('#')
             {
                 return Err("multiline macro in Macros: block cannot be represented \
                      faithfully; refusing"
                     .to_owned());
             }
+            continued = if continued {
+                line.ends_with('\\')
+            } else {
+                let trimmed = line.trim_start();
+                let comment = trimmed.starts_with('#')
+                    || trimmed.strip_prefix("%dnl").is_some_and(|rest| {
+                        rest.chars()
+                            .next()
+                            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                    });
+                line.ends_with('\\') && !comment
+            };
         }
-        push("macros", rendered.lines().map(str::to_owned).collect());
-    }
-    // Repeated keys merge in directive order; DistroConfig replaces
-    // per key, so fold here first.
-    let mut folded: Vec<(&'static str, Vec<String>)> = Vec::new();
-    for (key, values) in settings {
-        match folded.iter_mut().find(|(existing, _)| *existing == key) {
-            Some((_, existing)) => existing.extend(values),
-            None => folded.push((key, values)),
+        if continued {
+            return Err("dangling macro continuation in Macros: block; refusing".to_owned());
         }
+        // Blank lines terminate a continued body in rpm;
+        // dropping one would swallow the next definition,
+        // so blanks inside a continuation stay.
+        let mut values = Vec::new();
+        let mut in_body = false;
+        for line in rendered.lines() {
+            if line.trim().is_empty() && !in_body {
+                continue;
+            }
+            values.push(line.to_owned());
+            in_body = if in_body {
+                line.ends_with('\\')
+            } else {
+                let trimmed = line.trim_start();
+                let comment = trimmed.starts_with('#')
+                    || trimmed.strip_prefix("%dnl").is_some_and(|rest| {
+                        rest.chars()
+                            .next()
+                            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                    });
+                line.ends_with('\\') && !comment
+            };
+        }
+        settings.push(("macros", values));
     }
-    Ok(folded)
+    Ok(settings)
 }
 
 #[derive(Debug)]
@@ -1577,11 +1769,10 @@ struct Rpmlist {
 /// `preinstall:`/`vminstall:`/`runscripts:`/`noinstall:`/
 /// `installonly:` name lists. URL locations refuse: the engine
 /// never fetches. Unknown tags, duplicate entries, empty values,
-/// and inline comments refuse naming the construct instead of
-/// being approximated or silently overwritten.
+/// and inline comments refuse instead of being approximated or
+/// silently overwritten; refused values are never echoed.
 fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|error| format!("cannot read rpmlist {}: {error}", path.display()))?;
+    let text = fs::read_to_string(path).map_err(|error| format!("cannot read rpmlist: {error}"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut deps: Vec<DependencyRef> = Vec::new();
     let mut flag_lists: Vec<(&str, Vec<String>)> = Vec::new();
@@ -1596,7 +1787,7 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
         let mut parts = line.splitn(2, char::is_whitespace);
         let head = parts.next().unwrap_or_default();
         let rest = parts.next().unwrap_or_default().trim();
-        let at = format!("rpmlist {} line {}", path.display(), index + 1);
+        let at = format!("rpmlist line {}", index + 1);
         if rest.contains(" #") || rest.starts_with('#') {
             return Err(format!(
                 "{at}: inline comments are not supported; refusing instead of \
@@ -1609,14 +1800,15 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
                 if flag_lists.iter().any(|(existing, _)| *existing == flag) {
                     return Err(format!("{at}: duplicate {head} list; refusing"));
                 }
+                // The scheduler emits empty flag lists when
+                // no resolved package carries the flag
+                // (runscripts:/noinstall:/installonly: with
+                // no names); an empty list flags nothing.
                 let names: Vec<String> = rest.split_whitespace().map(str::to_owned).collect();
-                if names.is_empty() {
-                    return Err(format!("{at}: {head} names no packages; refusing"));
-                }
                 let mut seen: Vec<&str> = Vec::new();
                 for name in &names {
                     if seen.contains(&name.as_str()) {
-                        return Err(format!("{at}: {head} names {name:?} twice; refusing"));
+                        return Err(format!("{at}: {head} names a package twice; refusing"));
                     }
                     seen.push(name);
                 }
@@ -1634,7 +1826,7 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
             "rpmid:" => match rest.split_once(':') {
                 Some((name, id)) if !name.is_empty() && !id.is_empty() => {
                     if hdrmd5.iter().any(|(existing, _)| existing == name) {
-                        return Err(format!("{at}: duplicate rpmid: for {name:?}; refusing"));
+                        return Err(format!("{at}: duplicate rpmid: entry; refusing"));
                     }
                     hdrmd5.push((name.to_owned(), id.to_owned()));
                 }
@@ -1673,11 +1865,11 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
                 )?;
             }
             _ if head.ends_with(':') => {
-                return Err(format!("{at}: unsupported rpmlist tag '{head}'; refusing"));
+                return Err(format!("{at}: unsupported rpmlist tag; refusing"));
             }
             _ => {
                 if rest.is_empty() {
-                    return Err(format!("{at}: dependency {head:?} names no file"));
+                    return Err(format!("{at}: dependency names no file"));
                 }
                 if rest == "preinstallimage" {
                     // Provided by the preinstall image; no placed file.
@@ -1715,7 +1907,7 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
                     // file: represent it so the engine refuses it
                     // by name instead of dropping it.
                     let dep = DependencyRef::new(name.clone())
-                        .map_err(|error| format!("rpmlist {}: {error}", path.display()))?;
+                        .map_err(|error| format!("rpmlist: {error}"))?;
                     deps.push(match *flag {
                         "preinstall" => dep.with_preinstall(true),
                         "vminstall" => dep.with_vminstall(true),
@@ -1736,13 +1928,10 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
                 );
                 *dep = updated
                     .with_hdrmd5(id)
-                    .map_err(|error| format!("rpmlist {}: {error}", path.display()))?;
+                    .map_err(|error| format!("rpmlist: {error}"))?;
             }
             None => {
-                return Err(format!(
-                    "rpmlist {}: rpmid: names unknown dependency {name:?}",
-                    path.display()
-                ));
+                return Err("rpmlist: rpmid: names unknown dependency".to_owned());
             }
         }
     }
@@ -1761,10 +1950,7 @@ fn parse_rpmlist(path: &Path, env: &Env) -> Result<Rpmlist, String> {
 /// instead of letting one silently win.
 fn push_dep(deps: &mut Vec<DependencyRef>, dep: DependencyRef, at: &str) -> Result<(), String> {
     if deps.iter().any(|existing| existing.name() == dep.name()) {
-        return Err(format!(
-            "{at}: duplicate dependency {:?}; refusing",
-            dep.name()
-        ));
+        return Err(format!("{at}: duplicate dependency; refusing"));
     }
     deps.push(dep);
     Ok(())
@@ -1772,11 +1958,11 @@ fn push_dep(deps: &mut Vec<DependencyRef>, dep: DependencyRef, at: &str) -> Resu
 
 fn dep_with_file(name: &str, file: &str, at: &str, env: &Env) -> Result<DependencyRef, String> {
     if file.is_empty() {
-        return Err(format!("{at}: dependency {name:?} names no file"));
+        return Err(format!("{at}: dependency names no file"));
     }
     if looks_like_url(file) {
         return Err(format!(
-            "{at}: dependency {name:?} location is a URL; the engine never fetches, \
+            "{at}: dependency location is a URL; the engine never fetches, \
              pass a placed file"
         ));
     }
@@ -1908,10 +2094,279 @@ fn marker_valid(root: &Path) -> bool {
     if !build_ok {
         return false;
     }
-    let marker = root.join(ENGINE_MARKER);
-    let marker_ok = fs::symlink_metadata(&marker)
-        .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink());
-    marker_ok && fs::read_to_string(&marker).is_ok_and(|content| marker_content_valid(&content))
+    // Descriptor-validated, no symlink traversal: the
+    // marker decides whether the root may be deleted, so
+    // the checked file and the read file must be one.
+    read_plain_file_capped(root, Path::new(ENGINE_MARKER), 64 * 1024)
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|content| marker_content_valid(&content))
+}
+
+/// Read a root-planted plain file with a size cap, refusing
+/// symlinks and non-regular files instead of following them
+/// out of the root. Absence is `None`; every other failure
+/// names the file. The file is opened relative to the
+/// trusted `base` directory, component by component with
+/// no symlink traversal, and the opened descriptor is
+/// validated before reading: a metadata check and a
+/// separate path open would resolve twice, and in a
+/// build-user-owned tree the opened file could differ
+/// from the checked one.
+fn read_plain_file_capped(base: &Path, rel: &Path, cap: u64) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    let path = base.join(rel);
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{Mode, OFlags};
+        let mut dir = match rustix::fs::open(
+            base,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(dir) => dir,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => {
+                return Err(format!("cannot read {}: {error}", path.display()));
+            }
+        };
+        let components: Vec<_> = rel.components().collect();
+        let mut opened = None;
+        for (index, component) in components.iter().enumerate() {
+            let Component::Normal(name) = component else {
+                return Err(format!(
+                    "refusing to read {}: not a plain file",
+                    path.display()
+                ));
+            };
+            let last = index + 1 == components.len();
+            let flags = if last {
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK
+            } else {
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+            };
+            match rustix::fs::openat(&dir, *name, flags, Mode::empty()) {
+                Ok(fd) if last => opened = Some(fs::File::from(fd)),
+                Ok(fd) => dir = fd,
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(error) => {
+                    return Err(format!(
+                        "refusing to read {}: not a plain file ({error})",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        match opened {
+            Some(file) => file,
+            None => return Ok(None),
+        }
+    };
+    #[cfg(not(unix))]
+    let mut file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!("cannot read {}: {error}", path.display()));
+        }
+    };
+    // Validate the opened descriptor, never a path checked
+    // separately.
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot stat {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "refusing to read {}: not a plain file",
+            path.display()
+        ));
+    }
+    if metadata.len() > cap {
+        return Err(format!(
+            "refusing to read {}: {} bytes exceeds the {cap} byte cap",
+            path.display(),
+            metadata.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!(
+            "refusing to read {}: exceeds the {cap} byte cap",
+            path.display()
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// Open `base/rel` as a directory descriptor, component by
+/// component with no symlink traversal. `None` when a
+/// component is absent.
+#[cfg(unix)]
+fn open_dir_relative(base: &Path, rel: &Path) -> Result<Option<std::os::fd::OwnedFd>, String> {
+    use rustix::fs::{Mode, OFlags};
+    let mut dir = match rustix::fs::open(
+        base,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(dir) => dir,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => {
+            return Err(format!("cannot open {}: {error}", base.join(rel).display()));
+        }
+    };
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            return Err(format!(
+                "refusing to traverse {}: not a plain directory",
+                base.join(rel).display()
+            ));
+        };
+        match rustix::fs::openat(
+            &dir,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => dir = fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "refusing to traverse {}: not a plain directory ({error})",
+                    base.join(rel).display()
+                ));
+            }
+        }
+    }
+    Ok(Some(dir))
+}
+
+/// Write `base/rel` atomically relative to a trusted
+/// directory descriptor: the temporary file is created in
+/// the opened parent directory and renamed over the name
+/// with `renameat`, so swapping a parent component for a
+/// symlink after the read cannot redirect the write. A
+/// symlinked or directory target refuses.
+fn write_plain_file_relative(base: &Path, rel: &Path, bytes: &[u8]) -> Result<(), String> {
+    let path = base.join(rel);
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, Mode, OFlags};
+        use std::io::Write;
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+        let Some(dir) = open_dir_relative(base, parent_rel)? else {
+            return Err(format!("cannot write {}: parent is absent", path.display()));
+        };
+        let name = rel
+            .file_name()
+            .ok_or_else(|| format!("refusing to write {}: no file name", path.display()))?;
+        match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_symlink() => {
+                return Err(format!(
+                    "refusing to write through symlinked path {}",
+                    path.display()
+                ));
+            }
+            Ok(stat) if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_dir() => {
+                return Err(format!("{} is a directory", path.display()));
+            }
+            Ok(_) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => {
+                return Err(format!("cannot stat {}: {error}", path.display()));
+            }
+        }
+        // Create the temporary file in the opened directory;
+        // the name is process-unique and create-new, so a
+        // planted name refuses instead of being truncated.
+        static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temp_name = format!(
+            ".buildcrab-tmp-{}-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        );
+        let fd = rustix::fs::openat(
+            &dir,
+            temp_name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o644),
+        )
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        let mut temp = fs::File::from(fd);
+        let written = temp
+            .write_all(bytes)
+            .and_then(|()| temp.sync_all())
+            .map_err(|error| format!("cannot write {}: {error}", path.display()));
+        drop(temp);
+        if let Err(error) = written {
+            let _ = rustix::fs::unlinkat(&dir, temp_name.as_str(), AtFlags::empty());
+            return Err(error);
+        }
+        rustix::fs::renameat(&dir, temp_name.as_str(), &dir, name).map_err(|error| {
+            let _ = rustix::fs::unlinkat(&dir, temp_name.as_str(), AtFlags::empty());
+            format!("cannot write {}: {error}", path.display())
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (base, rel);
+        atomic_write_no_symlink(&path, bytes)
+    }
+}
+
+/// Remove `base/rel` relative to a trusted directory
+/// descriptor (`unlinkat` in the opened parent), so a
+/// swapped parent symlink cannot redirect the delete. A
+/// symlinked target is removed as a link; a directory
+/// refuses; absence is fine.
+fn remove_plain_file_relative(base: &Path, rel: &Path) -> Result<(), String> {
+    let path = base.join(rel);
+    #[cfg(unix)]
+    {
+        use rustix::fs::AtFlags;
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+        let Some(dir) = open_dir_relative(base, parent_rel)? else {
+            return Ok(());
+        };
+        let name = rel
+            .file_name()
+            .ok_or_else(|| format!("refusing to remove {}: no file name", path.display()))?;
+        match rustix::fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(error) => {
+                return Err(format!("cannot stat {}: {error}", path.display()));
+            }
+            Ok(stat) if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_dir() => {
+                return Err(format!("refusing to delete directory {}", path.display()));
+            }
+            Ok(_) => {}
+        }
+        rustix::fs::unlinkat(&dir, name, AtFlags::empty())
+            .map_err(|error| format!("cannot remove {}: {error}", path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (base, rel);
+        remove_file_no_follow(&path)
+    }
+}
+
+/// The worker `.build.meta` (dependency hdrmd5 list), read
+/// before the run and restored in layout. A symlink,
+/// non-regular, or oversize meta refuses instead of being
+/// read through and disclosed into the layout chowned to
+/// the build user.
+fn read_build_meta(root: &Path) -> Result<Option<Vec<u8>>, String> {
+    read_plain_file_capped(root, Path::new(".build.meta"), 16 * 1024 * 1024)
+        .map_err(|message| format!(".build.meta: {message}"))
 }
 
 /// Create the root directory itself when absent. The root path is
@@ -2864,7 +3319,7 @@ fn signal_tied(proc: ProcId) -> Result<(), String> {
 /// error, not a dropped mount: the callers prove a negative
 /// (no mount inside the root, no hidepid) from this list.
 #[cfg(target_os = "linux")]
-fn mountinfo_entries(text: &str) -> Result<Vec<(PathBuf, String)>, String> {
+pub(crate) fn mountinfo_entries(text: &str) -> Result<Vec<(PathBuf, String)>, String> {
     let mut entries = Vec::new();
     for line in text.lines() {
         if line.is_empty() {
@@ -3019,6 +3474,17 @@ struct BuildContext {
     /// Absolutized --oldpackages directories, validated outside
     /// the root before it was touched.
     oldpackages: Vec<PathBuf>,
+    /// Original caller `--oldpackages` directories whose
+    /// cache archives stay protected after staging replaced
+    /// `oldpackages` with staged copies.
+    protected_oldpackages: Vec<PathBuf>,
+    /// Staged OBS worker inputs held until the run finishes.
+    _staged_inputs: Option<tempfile::TempDir>,
+    /// Worker-written .build.meta (dependency hdrmd5 list):
+    /// engine Clean deletes it with the root, and the
+    /// scheduler refuses a success claim without meta, so
+    /// it is read before the run and restored in layout.
+    build_meta: Option<Vec<u8>>,
     /// Caller working directory relative paths resolve
     /// against, as injected; never the process cwd.
     cwd: PathBuf,
@@ -3093,6 +3559,298 @@ impl BuildContext {
         ));
         lines
     }
+}
+
+/// OBS worker inputs staged outside the build root.
+///
+/// bs_worker places the source tree at `<root>/.build-srcdir`,
+/// dependency packages at `<root>/.pkgs/<file>`, and previous
+/// packages at `<root>/.build.oldpackages[N]`, then orders the
+/// root cleaned. The engine contract requires caller inputs
+/// physically disjoint from the root, so the adapter stages
+/// exactly those reserved inputs into a temporary directory
+/// before validation or adoption. Any other overlap refuses:
+/// staging an arbitrary caller tree inside the root would
+/// silently turn the clean order into deletion of that tree.
+struct StagedInputs {
+    temp: Option<tempfile::TempDir>,
+    sources: PathBuf,
+    oldpackages: Vec<PathBuf>,
+    /// Original caller `--oldpackages` directories, retained
+    /// beside the staged copies: replacing them would lose
+    /// protection for the caller's cache archive (a
+    /// `--logfile` naming it must never replace it).
+    protected_oldpackages: Vec<PathBuf>,
+    rpmlist: Option<Rpmlist>,
+}
+
+fn stage_file(from: &Path, to: &Path) -> Result<(), String> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    if to.exists() {
+        // An existing target is the same input only when it
+        // is the same file; a different file at the staged
+        // name refuses instead of silently substituting.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let same = match (fs::metadata(from), fs::metadata(to)) {
+                (Ok(source), Ok(target)) => {
+                    source.dev() == target.dev() && source.ino() == target.ino()
+                }
+                _ => false,
+            };
+            if same {
+                return Ok(());
+            }
+        }
+        return Err(format!(
+            "staged input {} already exists with different content; refusing",
+            to.display()
+        ));
+    }
+    // Hard-link where possible: dependency and oldpackages
+    // trees are large, read-only inputs, and linking preserves
+    // file identity for unchanged and sccache-archive checks.
+    // A cross-filesystem staging directory falls back to copy.
+    if fs::hard_link(from, to).is_err() {
+        fs::copy(from, to).map_err(|error| format!("cannot stage {}: {error}", from.display()))?;
+    }
+    Ok(())
+}
+
+fn stage_tree(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to).map_err(|error| format!("cannot create {}: {error}", to.display()))?;
+    for entry in
+        fs::read_dir(from).map_err(|error| format!("cannot read {}: {error}", from.display()))?
+    {
+        let entry = entry.map_err(|error| format!("cannot read {}: {error}", from.display()))?;
+        let target = to.join(entry.file_name());
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("cannot stat {}: {error}", entry.path().display()))?;
+        if file_type.is_dir() && !file_type.is_symlink() {
+            stage_tree(&entry.path(), &target)?;
+        } else if file_type.is_file() && !file_type.is_symlink() {
+            stage_file(&entry.path(), &target)?;
+        } else {
+            return Err(format!(
+                "staged input entry {} is not a regular file or directory; refusing",
+                entry.path().display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn stage_worker_inputs(
+    root: &Path,
+    recipe: &Recipe,
+    args: &ObsArgs,
+    env: &Env,
+    rpmlist: Option<Rpmlist>,
+) -> Result<StagedInputs, String> {
+    // Every containment decision below compares physical
+    // locations; the root spelling the caller used (a ..
+    // component, a symlinked prefix, a verbatim prefix) must
+    // not hide an input inside the root.
+    let physical_root = physical_path(root)
+        .map_err(|error| format!("cannot resolve build root {}: {error}", root.display()))?;
+    let root = &physical_root;
+    let physical_sources = physical_path(&recipe.sources)
+        .map_err(|error| format!("cannot resolve source tree: {error}"))?;
+    if root.starts_with(&physical_sources) {
+        return Err("source tree overlaps the build root; refusing".to_owned());
+    }
+    let sources_reserved = physical_sources == root.join(".build-srcdir");
+    if physical_sources.starts_with(root) && !sources_reserved {
+        return Err("source tree overlaps the build root; refusing".to_owned());
+    }
+
+    let mut oldpackages: Vec<PathBuf> = Vec::new();
+    let mut oldpackages_reserved: Vec<bool> = Vec::new();
+    for dir in &args.oldpackages {
+        let dir = absolutize(env, Path::new(dir));
+        if !dir.is_dir() {
+            return Err(format!(
+                "--oldpackages {} is not a directory; refusing",
+                dir.display()
+            ));
+        }
+        let physical = physical_path(&dir)
+            .map_err(|error| format!("cannot resolve --oldpackages {}: {error}", dir.display()))?;
+        // The reserved worker names stage at any argument
+        // position: `.build.oldpackages` or
+        // `.build.oldpackages<N>` directly under the root.
+        let reserved = physical.parent() == Some(root)
+            && physical
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name == ".build.oldpackages"
+                        || name
+                            .strip_prefix(".build.oldpackages")
+                            .is_some_and(|suffix| {
+                                !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit())
+                            })
+                });
+        if (physical.starts_with(root) || root.starts_with(&physical)) && !reserved {
+            return Err(format!(
+                "--oldpackages {} overlaps the build root; refusing",
+                dir.display()
+            ));
+        }
+        oldpackages.push(physical);
+        oldpackages_reserved.push(reserved);
+    }
+
+    // Dependency locations inside the root are staged only
+    // from the reserved `.pkgs` directory bs_worker populates.
+    let mut dependency_stage: Vec<Option<PathBuf>> = Vec::new();
+    if let Some(rpmlist) = &rpmlist {
+        for dependency in rpmlist.dependencies.iter() {
+            let Some(location) = dependency.location() else {
+                dependency_stage.push(None);
+                continue;
+            };
+            let physical = physical_path(location).unwrap_or_else(|_| location.to_owned());
+            // The link may be named through a symlinked root
+            // alias, with further links below it: any prefix
+            // component resolving inside the root means
+            // cleaning the root breaks the spelling, even
+            // when neither the spelling nor the parent
+            // starts with the physical root.
+            let prefix_inside = location.ancestors().skip(1).any(|ancestor| {
+                physical_path(ancestor)
+                    .is_ok_and(|physical| physical == *root || physical.starts_with(root))
+            });
+            if (location.starts_with(root) || prefix_inside) && !physical.starts_with(root) {
+                // A link under the root to an external file:
+                // stage the resolved file, or cleaning the
+                // root removes the link the rpmlist names.
+                dependency_stage.push(Some(physical));
+            } else if physical.starts_with(root) {
+                let reserved = physical.parent() == Some(root.join(".pkgs").as_path())
+                    && physical.is_file()
+                    && !fs::symlink_metadata(location)
+                        .is_ok_and(|metadata| metadata.file_type().is_symlink());
+                if !reserved {
+                    return Err(
+                        "a dependency location is inside the build root; refusing".to_owned()
+                    );
+                }
+                dependency_stage.push(Some(physical));
+            } else {
+                dependency_stage.push(None);
+            }
+        }
+    }
+
+    let needs_staging = sources_reserved
+        || oldpackages_reserved.iter().any(|reserved| *reserved)
+        || dependency_stage.iter().any(Option::is_some);
+    if !needs_staging {
+        return Ok(StagedInputs {
+            temp: None,
+            // The resolved tree, not the caller's spelling:
+            // a link under the root to an external tree must
+            // not be the path cleaning the root removes.
+            sources: physical_sources,
+            protected_oldpackages: oldpackages.clone(),
+            oldpackages,
+            rpmlist,
+        });
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("buildcrab-worker-inputs-")
+        .tempdir()
+        .map_err(|error| format!("cannot create worker input staging directory: {error}"))?;
+    match physical_path(temp.path()) {
+        Ok(path) if path.starts_with(root) => {
+            return Err("temporary directory is inside the build root; refusing".to_owned());
+        }
+        Ok(_) => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot resolve worker input staging directory: {error}"
+            ));
+        }
+    }
+
+    let sources = if sources_reserved {
+        let staged = temp.path().join("sources");
+        stage_tree(&physical_sources, &staged)?;
+        staged
+    } else {
+        physical_sources.clone()
+    };
+    let mut staged_oldpackages = Vec::new();
+    // Two arguments resolving to the same reserved
+    // directory reuse one staged copy: distinct copies
+    // defeat downstream deduplication and cache selection
+    // would report several archives for one store.
+    let mut staged_by_dir: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (index, (dir, reserved)) in oldpackages.iter().zip(&oldpackages_reserved).enumerate() {
+        if *reserved {
+            if let Some((_, staged)) = staged_by_dir.iter().find(|(seen, _)| seen == dir) {
+                staged_oldpackages.push(staged.clone());
+                continue;
+            }
+            let staged = temp.path().join(format!("oldpackages{index}"));
+            stage_tree(dir, &staged)?;
+            staged_by_dir.push((dir.clone(), staged.clone()));
+            staged_oldpackages.push(staged);
+        } else {
+            staged_oldpackages.push(dir.clone());
+        }
+    }
+    let rpmlist = match rpmlist {
+        Some(mut rpmlist) => {
+            if dependency_stage.iter().any(Option::is_some) {
+                let mut dependencies = DepSet::new();
+                for (index, (dependency, stage)) in rpmlist
+                    .dependencies
+                    .iter()
+                    .zip(&dependency_stage)
+                    .enumerate()
+                {
+                    let dependency = match stage {
+                        Some(location) => {
+                            let file_name = location.file_name().ok_or_else(|| {
+                                "dependency location names no file; refusing".to_owned()
+                            })?;
+                            // Unique per dependency: two staged
+                            // files sharing a basename are
+                            // different inputs, never one file.
+                            let staged = temp
+                                .path()
+                                .join("pkgs")
+                                .join(format!("{index}-{}", file_name.to_string_lossy()));
+                            stage_file(location, &staged)?;
+                            dependency
+                                .clone()
+                                .with_location(staged)
+                                .map_err(|error| error.to_string())?
+                        }
+                        None => dependency.clone(),
+                    };
+                    dependencies.insert(dependency);
+                }
+                rpmlist.dependencies = dependencies;
+            }
+            Some(rpmlist)
+        }
+        None => None,
+    };
+    Ok(StagedInputs {
+        temp: Some(temp),
+        sources,
+        oldpackages: staged_oldpackages,
+        protected_oldpackages: oldpackages,
+        rpmlist,
+    })
 }
 
 fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
@@ -3172,6 +3930,11 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
                 physical_path(&dir).unwrap_or(dir)
             })
             .collect(),
+        protected_oldpackages: Vec::new(),
+        _staged_inputs: None,
+        // Read only after the root state is validated below:
+        // an unmarked root's .build.meta is never read.
+        build_meta: None,
         cwd: env.cwd.clone(),
     };
     // Everything that can refuse at init is validated before the
@@ -3194,6 +3957,10 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
                 root.display()
             ),
         );
+    }
+    match read_build_meta(&root) {
+        Ok(meta) => context.build_meta = meta,
+        Err(message) => return init_failure(args, &context, "recipe", None, &message),
     }
     match physical_path(context.engine_logfile()) {
         Ok(engine_log) if engine_log.starts_with(&root) => {
@@ -3258,32 +4025,9 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             &format!("{flag} is only supported for the rpm backend; refusing"),
         );
     }
-    // The source tree and the root must not overlap physically:
-    // layout writes would modify the caller's sources, or staged
-    // sources would land in the root being prepared. The engine
-    // refuses the same overlap; the adapter decides before it
-    // prepares the root.
-    match physical_path(&recipe.sources) {
-        Ok(sources) if sources.starts_with(&root) || root.starts_with(&sources) => {
-            return init_failure(
-                args,
-                &context,
-                &recipe.file_name,
-                Some(recipe.build_type),
-                "source tree overlaps the build root; refusing",
-            );
-        }
-        Ok(_) => {}
-        Err(error) => {
-            return init_failure(
-                args,
-                &context,
-                &recipe.file_name,
-                Some(recipe.build_type),
-                &format!("cannot resolve source tree: {error}"),
-            );
-        }
-    }
+    // Rpmlist and buildconfig are read before adoption, so
+    // their root-resident worker spellings need no staging;
+    // the parsed request data is what the engine consumes.
     let rpmlist = match &args.rpmlist {
         Some(rpmlist) => match parse_rpmlist(&absolutize(env, Path::new(rpmlist)), env) {
             Ok(rpmlist) => Some(rpmlist),
@@ -3304,6 +4048,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
         env,
         recipe.build_type,
         rpmlist.as_ref().and_then(|rpmlist| rpmlist.dist.as_deref()),
+        &context.arch,
     ) {
         Ok((distro, warnings)) => {
             context.extra_warnings.extend(warnings);
@@ -3319,48 +4064,26 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             );
         }
     };
-    // Oldpackages directories are read during layout rendering;
-    // one inside the root would be replaced by its own copy.
-    for dir in &args.oldpackages {
-        let dir = absolutize(env, Path::new(dir));
-        if !dir.is_dir() {
+    // Stage the reserved worker inputs outside the root;
+    // every other caller-input/root overlap refuses here,
+    // before the root is adopted, laid out, or marked.
+    let staged = match stage_worker_inputs(&root, &recipe, args, env, rpmlist) {
+        Ok(staged) => staged,
+        Err(message) => {
             return init_failure(
                 args,
                 &context,
                 &recipe.file_name,
                 Some(recipe.build_type),
-                &format!(
-                    "--oldpackages {} is not a directory; refusing",
-                    dir.display()
-                ),
+                &message,
             );
         }
-        match physical_path(&dir) {
-            Ok(physical) if physical.starts_with(&root) => {
-                return init_failure(
-                    args,
-                    &context,
-                    &recipe.file_name,
-                    Some(recipe.build_type),
-                    &format!(
-                        "--oldpackages {} is inside the build root; refusing",
-                        dir.display()
-                    ),
-                );
-            }
-            Ok(_) => {}
-            Err(error) => {
-                return init_failure(
-                    args,
-                    &context,
-                    &recipe.file_name,
-                    Some(recipe.build_type),
-                    &format!("cannot resolve --oldpackages {}: {error}", dir.display()),
-                );
-            }
-        }
-    }
-    let view = match source_view(&recipe.sources) {
+    };
+    context.oldpackages = staged.oldpackages.clone();
+    context.protected_oldpackages = staged.protected_oldpackages.clone();
+    context._staged_inputs = staged.temp;
+    let rpmlist = staged.rpmlist;
+    let view = match source_view(&staged.sources) {
         Ok(view) => view,
         Err(message) => {
             return init_failure(
@@ -3415,7 +4138,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     // init refusals: validate them against the selected backend
     // before the root is adopted, laid out, or marked, so a
     // refusal deletes nothing, --clean notwithstanding.
-    let Some(backend_impl) = registry.get(backend) else {
+    let Some(selected) = registry.select(backend) else {
         return init_failure(
             args,
             &context,
@@ -3424,7 +4147,7 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             &format!("backend {backend:?} is not registered; refusing"),
         );
     };
-    if let Err(error) = validate_backend_init(&request, backend_impl) {
+    if let Err(error) = validate_backend_init(&request, &selected) {
         return init_failure(
             args,
             &context,
@@ -3477,7 +4200,8 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
     // content; the executor replants it before the first step
     // so --kill during the build finds a marked root.
     let mut executor = RootExecutor::new(root.clone(), root.join("home/abuild"), uid, gid)
-        .with_engine_marker(PathBuf::from(ENGINE_MARKER), marker_content());
+        .with_engine_marker(PathBuf::from(ENGINE_MARKER), marker_content())
+        .with_chroot_build_steps(vec![root.join(TOPDIR)]);
     let verdict = engine::run(&request, registry, &mut executor);
     finish(args, &context, &recipe, Some(&verdict), None)
 }
@@ -3616,6 +4340,12 @@ fn email_only_headings(distro: &DistroConfig) -> Result<bool, String> {
     }
     let nonzero = |name: &str| -> Result<bool, String> {
         match macros.get(name) {
+            // Defined without a single-line value (continued):
+            // present, not absent; guessing refuses.
+            None if macros.is_defined(name) => Err(format!(
+                "distro macro {name} has no single-line value; \
+                 refusing instead of guessing the changelog heading form"
+            )),
             None => Ok(false),
             Some(value) if value.chars().all(|c| c.is_ascii_digit()) => {
                 Ok(value.chars().any(|c| c != '0'))
@@ -3626,7 +4356,7 @@ fn email_only_headings(distro: &DistroConfig) -> Result<bool, String> {
             )),
         }
     };
-    Ok(macros.get("fullname_in_changelog").is_none()
+    Ok(!macros.is_defined("fullname_in_changelog")
         && nonzero("suse_version")?
         && !nonzero("is_opensuse")?)
 }
@@ -3935,7 +4665,7 @@ fn build_request(
             Some(store) => Some(absolutize(env, Path::new(store))),
             // Stock obs-build reuses the previous build's cache
             // archive from oldpackages when none was named.
-            None if args.no_init == 0 => oldpackages_sccache_archive(args, env)?,
+            None if args.no_init == 0 => oldpackages_sccache_archive_dirs(&context.oldpackages)?,
             None => None,
         };
         if let Some(store) = store {
@@ -3963,7 +4693,9 @@ fn build_request(
                     .and_then(|parent| parent.canonicalize().ok())
                     .map(|parent| parent.join(logfile.file_name().unwrap_or_default()))
                     .unwrap_or_else(|| logfile.clone());
-                if physical_store == physical_log {
+                if physical_store == physical_log
+                    || store_physical_paths(args, context).contains(&physical_log)
+                {
                     return Err(format!(
                         "sccache store {} is the --logfile; refusing",
                         store.display()
@@ -3990,7 +4722,7 @@ fn build_request(
     // Directory existence and inside-root checks happened in
     // `build` before the root was touched.
     let mut merged_oldpackages = None;
-    let oldpackages_dirs = deduped_oldpackages(args, env);
+    let oldpackages_dirs = deduped_oldpackages_paths(&context.oldpackages);
     if let Some(first) = oldpackages_dirs.first() {
         // Unchanged detection reads one directory; with several
         // --oldpackages directories the adapter merges them into
@@ -4057,9 +4789,9 @@ fn build_request(
 /// one directory carries a plain cache archive file. Several
 /// archives are ambiguous and a non-plain entry refuses,
 /// naming the construct instead of picking one silently.
-fn oldpackages_sccache_archive(args: &ObsArgs, env: &Env) -> Result<Option<PathBuf>, String> {
+fn oldpackages_sccache_archive_dirs(oldpackages: &[PathBuf]) -> Result<Option<PathBuf>, String> {
     let mut found: Vec<PathBuf> = Vec::new();
-    for dir in &deduped_oldpackages(args, env) {
+    for dir in &deduped_oldpackages_paths(oldpackages) {
         let archive = dir.join(buildcrab_core::sccache::ARCHIVE_NAME);
         match fs::symlink_metadata(&archive) {
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
@@ -4091,18 +4823,6 @@ fn oldpackages_sccache_archive(args: &ObsArgs, env: &Env) -> Result<Option<PathB
                 .to_owned(),
         ),
     }
-}
-
-/// Oldpackages directories deduped on canonicalised paths,
-/// so the same directory named twice or through an alias is
-/// one directory for merge and archive selection.
-fn deduped_oldpackages(args: &ObsArgs, env: &Env) -> Vec<PathBuf> {
-    let dirs: Vec<PathBuf> = args
-        .oldpackages
-        .iter()
-        .map(|dir| absolutize(env, Path::new(dir)))
-        .collect();
-    deduped_oldpackages_paths(&dirs)
 }
 
 fn merge_oldpackages(
@@ -4261,7 +4981,16 @@ fn finish(
             }
         }
     }
-    if let Err(message) = write_log(args, context, recipe, init_error, code, disk_full) {
+    let mut stdout = std::io::stdout().lock();
+    if let Err(message) = write_log(
+        args,
+        context,
+        recipe,
+        init_error,
+        code,
+        disk_full,
+        &mut stdout,
+    ) {
         eprintln!("{message}");
     }
     i32::from(code)
@@ -4341,6 +5070,10 @@ fn write_layout(
     chown.push(link);
     write_buildenv(args, root)?;
     chown.push(root.join(".buildenv"));
+    if let Some(meta) = &context.build_meta {
+        write_file_no_symlink(&root.join(".build.meta"), meta)?;
+        chown.push(root.join(".build.meta"));
+    }
     for (index, dir) in args.oldpackages.iter().enumerate() {
         let name = if index == 0 {
             ".build.oldpackages".to_owned()
@@ -4402,26 +5135,22 @@ fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     }
 }
 
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
 fn write_buildenv(args: &ObsArgs, root: &Path) -> Result<(), String> {
-    // An incarnation is recorded only when the caller gave one;
-    // a fabricated 0 is indistinguishable from an explicit 0.
-    let mut text = String::new();
+    // The shared stock renderer: the same form the rpm plan
+    // writes into the root as a config file.
+    let mut metadata = BuildMetadata::default();
     if let Some(incarnation) = args.incarnation {
-        text.push_str(&format!("BUILD_INCARNATION={incarnation}\n"));
+        metadata = metadata.with_incarnation(incarnation);
     }
     if let Some(disturl) = &args.disturl {
-        text.push_str(&format!("BUILD_DISTURL={}\n", shell_quote(disturl)));
-    }
-    if let Some(release) = &args.release {
-        text.push_str(&format!("BUILD_RELEASE={}\n", shell_quote(release)));
+        metadata = metadata
+            .with_disturl(disturl.clone())
+            .map_err(|error| error.to_string())?;
     }
     if let Some(buildtime) = args.buildtime {
-        text.push_str(&format!("BUILD_BUILDTIME={buildtime}\n"));
+        metadata = metadata.with_buildtime(buildtime);
     }
+    let text = buildcrab_core::contract::render_buildenv(&metadata, args.release.as_deref());
     atomic_write_no_symlink(&root.join(".buildenv"), text.as_bytes())
 }
 
@@ -4505,20 +5234,26 @@ fn clear_statistics(root: &Path) -> Result<(), String> {
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("cannot stat {}: {error}", path.display())),
-        Ok(metadata) if metadata.file_type().is_symlink() => remove_file_no_follow(&path),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            remove_plain_file_relative(root, &Path::new(TOPDIR).join("OTHER/_statistics"))
+        }
         Ok(metadata) if metadata.is_dir() => Err(format!("{} is a directory", path.display())),
         Ok(_) => {
-            let existing = fs::read(&path).map_err(|error| {
-                format!(
-                    "cannot read existing _statistics {}: {error}",
-                    path.display()
-                )
-            })?;
+            let existing = read_plain_file_capped(
+                root,
+                &Path::new(TOPDIR).join("OTHER/_statistics"),
+                1024 * 1024,
+            )?
+            .unwrap_or_default();
             let remaining = strip_statistics_block(&existing);
             if remaining.is_empty() {
-                remove_file_no_follow(&path)
+                remove_plain_file_relative(root, &Path::new(TOPDIR).join("OTHER/_statistics"))
             } else if remaining != existing {
-                atomic_write_no_symlink(&path, &remaining)
+                write_plain_file_relative(
+                    root,
+                    &Path::new(TOPDIR).join("OTHER/_statistics"),
+                    &remaining,
+                )
             } else {
                 Ok(())
             }
@@ -4565,21 +5300,22 @@ fn write_statistics(context: &BuildContext, verdict: &Verdict) -> Result<(), Str
             path.display()
         ));
     }
-    let existing = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => {
-            return Err(format!(
-                "cannot read existing _statistics {}: {error}",
-                path.display()
-            ));
-        }
-    };
+    let existing = read_plain_file_capped(
+        &context.root,
+        &Path::new(TOPDIR).join("OTHER/_statistics"),
+        1024 * 1024,
+    )?
+    .unwrap_or_default();
     let mut text = strip_statistics_block(&existing);
     for (key, value) in lines {
         text.extend_from_slice(format!("{key}: {value}\n").as_bytes());
     }
-    atomic_write_no_symlink(&path, &text)
+    let _ = path;
+    write_plain_file_relative(
+        &context.root,
+        &Path::new(TOPDIR).join("OTHER/_statistics"),
+        &text,
+    )
 }
 
 /// Physical store archive paths this run consumes: the
@@ -4617,7 +5353,16 @@ fn store_physical_paths(args: &ObsArgs, context: &BuildContext) -> Vec<PathBuf> 
     // including the ambiguous several-archives shape that
     // derivation itself refuses.
     let mut found: Vec<PathBuf> = Vec::new();
-    for dir in deduped_oldpackages_paths(&context.oldpackages) {
+    // Staged copies and the original caller directories:
+    // staging must not strip protection from the caller's
+    // archive.
+    let dirs: Vec<PathBuf> = context
+        .oldpackages
+        .iter()
+        .chain(&context.protected_oldpackages)
+        .cloned()
+        .collect();
+    for dir in deduped_oldpackages_paths(&dirs) {
         let archive = dir.join(buildcrab_core::sccache::ARCHIVE_NAME);
         if fs::symlink_metadata(&archive).is_ok() {
             found.push(physical(&archive));
@@ -4660,25 +5405,22 @@ fn write_log(
     init_error: Option<&str>,
     code: u8,
     disk_full: bool,
+    stdout: &mut dyn std::io::Write,
 ) -> Result<(), String> {
     // The final log write must never destroy the sccache
     // store archive, including on init refusals that return
     // through here: when the physical logfile is the store
-    // (explicit or oldpackages-derived), the write is
-    // suppressed and named instead.
-    {
+    // (explicit or oldpackages-derived), only the file write
+    // is suppressed and named. The rendered log still goes
+    // to stdout below, so the caller receives the verdict or
+    // refusal even when the file cannot be written.
+    let logfile_is_store = {
         let logfile = context
             .logfile
             .canonicalize()
             .unwrap_or_else(|_| context.logfile.clone());
-        if store_physical_paths(args, context).contains(&logfile) {
-            return Err(format!(
-                "logfile {} is the sccache store archive; log write suppressed \
-                 to preserve it",
-                context.logfile.display()
-            ));
-        }
-    }
+        store_physical_paths(args, context).contains(&logfile)
+    };
     let mut lines = context.header_lines(args, &recipe.file_name);
     // Engine lines already carry the [%5ds] prefix; the adapter is
     // the one timestamping layer around them and never re-prefixes.
@@ -4741,11 +5483,18 @@ fn write_log(
         }
     }
     let text = lines.join("\n") + "\n";
-    // The log is printed to stdout even when the file write fails;
+    // The log is printed to stdout even when the file write
+    // fails or is suppressed to preserve the store archive;
     // the failure is reported by the caller on stderr.
-    print!("{text}");
-    use std::io::Write as _;
-    let _ = std::io::stdout().flush();
+    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.flush();
+    if logfile_is_store {
+        return Err(format!(
+            "logfile {} is the sccache store archive; log write suppressed \
+             to preserve it",
+            context.logfile.display()
+        ));
+    }
     if let Some(parent) = context
         .logfile
         .parent()
@@ -4922,10 +5671,7 @@ mod tests {
 
     #[test]
     fn parser_quirks_exit_1_with_obs_messages() {
-        assert_eq!(
-            parse_err(&["--bogus"]).message,
-            "Unknown option '--bogus'. Exit."
-        );
+        assert_eq!(parse_err(&["--bogus"]).message, "Unknown option. Exit.");
         assert_eq!(parse_err(&["--root"]).message, "--root needs an agrument");
         // A value starting with `-` is not taken as the argument.
         assert_eq!(
@@ -4998,7 +5744,7 @@ mod tests {
                 "--verbose vm"
             ]
         );
-        assert_eq!(parsed.warnings, ["WARNING: unknown verbose option bogus"]);
+        assert_eq!(parsed.warnings, ["WARNING: unknown verbose option"]);
     }
 
     #[test]
@@ -5086,7 +5832,7 @@ mod tests {
         fs::write(
             &list,
             format!(
-                "preinstall: filesystem\nrunscripts: gcc\nfilesystem {}\ngcc {}\nsysroot: glibc {}\n",
+                "preinstall: filesystem\nrunscripts: gcc\nnoinstall: \ninstallonly: \nfilesystem {}\ngcc {}\nsysroot: glibc {}\n",
                 pkg.display(),
                 pkg.display(),
                 pkg.display()
@@ -5125,7 +5871,7 @@ mod tests {
         assert!(
             parse_rpmlist(&list, &env(dir.path()))
                 .unwrap_err()
-                .contains("bogus:")
+                .contains("unsupported rpmlist tag")
         );
         fs::write(&list, "vminstall: kernel\n").unwrap();
         let parsed = parse_rpmlist(&list, &env(dir.path())).unwrap();
@@ -5547,6 +6293,166 @@ mod tests {
     }
 
     #[test]
+    fn obs_worker_layout_inputs_are_staged_outside_root() {
+        // bs_worker layout: sources, dependencies, oldpackages,
+        // buildconfig, rpmlist, and log all live inside the
+        // unmarked root it orders cleaned. The adapter stages
+        // the reserved inputs outside the root before adoption;
+        // the build then refuses only as unclaimed, with the
+        // oldpackages copy restored in the layout.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root_1");
+        let sources = root.join(".build-srcdir");
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(
+            sources.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\n",
+        )
+        .unwrap();
+        let pkgs = root.join(".pkgs");
+        fs::create_dir_all(&pkgs).unwrap();
+        fs::write(pkgs.join("gcc.rpm"), "rpm").unwrap();
+        let oldpackages = root.join(".build.oldpackages");
+        fs::create_dir_all(&oldpackages).unwrap();
+        fs::write(oldpackages.join("demo.rpm"), "old").unwrap();
+        let dist = root.join("example.conf");
+        fs::write(&dist, "Release: 1.1\n").unwrap();
+        let rpmlist = root.join(".build.rpmlist");
+        fs::write(
+            &rpmlist,
+            format!("gcc {}\n", pkgs.join("gcc.rpm").display()),
+        )
+        .unwrap();
+        let logfile = root.join(".build.log");
+        fs::write(&logfile, "previous").unwrap();
+        let code = run_args(
+            &[
+                "--root",
+                root.to_str().unwrap(),
+                "--clean",
+                "--changelog",
+                "--baselibs-internal",
+                "--dist",
+                dist.to_str().unwrap(),
+                "--rpmlist",
+                rpmlist.to_str().unwrap(),
+                "--logfile",
+                logfile.to_str().unwrap(),
+                "--oldpackages",
+                oldpackages.to_str().unwrap(),
+                sources.join("demo.spec").to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        let log = fs::read_to_string(&logfile).unwrap();
+        assert!(!log.contains("overlaps the build root"), "{log}");
+        assert!(!log.contains("inside the build root"), "{log}");
+        assert!(log.contains("does not claim"), "{log}");
+        assert_eq!(
+            fs::read_to_string(root.join(".build.oldpackages/demo.rpm")).unwrap(),
+            "old"
+        );
+        assert!(root.join(ENGINE_MARKER).is_file());
+    }
+
+    #[test]
+    fn obs_worker_layout_arbitrary_overlap_refuses_untouched() {
+        // Only the reserved worker names stage. An arbitrary
+        // source tree, oldpackages directory, or dependency
+        // location inside the root refuses before adoption and
+        // deletes nothing, --clean notwithstanding.
+        for shape in ["sources", "oldpackages", "dependency"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root_1");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("keep"), "keep").unwrap();
+            let recipe = if shape == "sources" {
+                let sources = root.join("my-sources");
+                fs::create_dir_all(&sources).unwrap();
+                let recipe = sources.join("demo.spec");
+                fs::write(&recipe, "Name: demo\nVersion: 1\nRelease: 1\n").unwrap();
+                recipe
+            } else {
+                write_recipe(dir.path())
+            };
+            let mut args = vec![
+                "--clean".to_owned(),
+                "--root".to_owned(),
+                root.to_str().unwrap().to_owned(),
+            ];
+            if shape == "oldpackages" {
+                let inside = root.join("my-oldpackages");
+                fs::create_dir_all(&inside).unwrap();
+                fs::write(inside.join("demo.rpm"), "old").unwrap();
+                args.extend([
+                    "--oldpackages".to_owned(),
+                    inside.to_str().unwrap().to_owned(),
+                ]);
+            }
+            if shape == "dependency" {
+                let pkg = root.join("gcc.rpm");
+                fs::write(&pkg, "rpm").unwrap();
+                let rpmlist = dir.path().join("rpmlist");
+                fs::write(&rpmlist, format!("gcc {}\n", pkg.display())).unwrap();
+                args.extend(["--rpmlist".to_owned(), rpmlist.to_str().unwrap().to_owned()]);
+            }
+            args.push(recipe.to_str().unwrap().to_owned());
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(run_args(&args, dir.path()), 1, "{shape}");
+            assert_eq!(
+                fs::read_to_string(root.join("keep")).unwrap(),
+                "keep",
+                "{shape}"
+            );
+            assert!(!root.join(ENGINE_MARKER).exists(), "{shape}");
+            let log = fs::read_to_string(root.join(".build.log")).unwrap();
+            assert!(
+                log.contains("inside the build root") || log.contains("overlaps"),
+                "{shape}: {log}"
+            );
+        }
+    }
+
+    #[test]
+    fn obs_worker_layout_init_refusal_deletes_nothing() {
+        // Staging copies/links out; a later init refusal
+        // (unhonoured capability) leaves every reserved input
+        // in place and plants no marker.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root_1");
+        let sources = root.join(".build-srcdir");
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(
+            sources.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\n",
+        )
+        .unwrap();
+        let oldpackages = root.join(".build.oldpackages");
+        fs::create_dir_all(&oldpackages).unwrap();
+        fs::write(oldpackages.join("demo.rpm"), "old").unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--baselibs",
+                "--root",
+                root.to_str().unwrap(),
+                "--oldpackages",
+                oldpackages.to_str().unwrap(),
+                sources.join("demo.spec").to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert!(sources.join("demo.spec").is_file());
+        assert_eq!(
+            fs::read_to_string(oldpackages.join("demo.rpm")).unwrap(),
+            "old"
+        );
+        assert!(!root.join(ENGINE_MARKER).exists());
+    }
+
+    #[test]
     fn clean_init_refusal_deletes_nothing() {
         // Adoption happens only once init validation has
         // passed; a refusal before that deletes nothing and
@@ -5570,12 +6476,9 @@ mod tests {
         // adapter init, before --clean adoption can delete the
         // unmarked root or the layout is created.
         let cases: Vec<(&str, Vec<&str>)> = vec![
-            ("metadata", vec!["--incarnation", "3"]),
-            ("metadata", vec!["--hostarch", "x86_64"]),
             ("variant", vec!["--buildflavor", "foo"]),
             ("build_user", vec!["--uid", "1000:1000"]),
             ("memory_bytes", vec!["--vm-memory", "512"]),
-            ("debuginfo", vec!["--debuginfo"]),
             ("baselibs", vec!["--baselibs"]),
         ];
         for (field, extra) in cases {
@@ -5608,12 +6511,12 @@ mod tests {
 
     #[test]
     fn clean_preinstall_inputs_delete_nothing_and_name_the_field() {
-        // A rpmlist preinstall image and a buildconfig
-        // Preinstall: setting are refused at adapter init the
-        // same way.
+        // A rpmlist preinstall image and the
+        // preinstall+noinstall combination are refused at
+        // adapter init. A buildconfig Preinstall: list is
+        // solver input already reflected in rpmlist flags.
         for (field, setup) in [
             ("preinstall_image", "rpmlist"),
-            ("preinstall", "dist"),
             ("noinstall and preinstall", "combo"),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -5641,9 +6544,7 @@ mod tests {
                 fs::write(&rpmlist, format!("preinstallimage: {}\n", image.display())).unwrap();
                 vec!["--rpmlist".to_owned(), rpmlist.to_str().unwrap().to_owned()]
             } else {
-                let dist = dir.path().join("example.conf");
-                fs::write(&dist, "Preinstall: gcc\n").unwrap();
-                vec!["--dist".to_owned(), dist.to_str().unwrap().to_owned()]
+                unreachable!()
             };
             let mut args = vec![
                 "--clean".to_owned(),
@@ -6533,7 +7434,8 @@ mod tests {
             "--configdir",
             configdir.to_str().unwrap(),
         ]);
-        let error = resolve_distro(&args, &env(dir.path()), BuildType::Spec, None).unwrap_err();
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Spec, None, "x86_64").unwrap_err();
         assert!(error.contains("--dist"), "{error}");
     }
 
@@ -6704,23 +7606,23 @@ mod tests {
         let b = dir.path().join("b");
         fs::create_dir_all(&a).unwrap();
         fs::create_dir_all(&b).unwrap();
-        let args = parse_ok(&[
+        let _args = parse_ok(&[
             "--oldpackages",
             a.to_str().unwrap(),
             "--oldpackages",
             b.to_str().unwrap(),
         ]);
         assert_eq!(
-            oldpackages_sccache_archive(&args, &env(dir.path())).unwrap(),
+            oldpackages_sccache_archive_dirs(&[a.clone(), b.clone()]).unwrap(),
             None
         );
         fs::write(a.join("_ccache.tar"), "cache").unwrap();
         assert_eq!(
-            oldpackages_sccache_archive(&args, &env(dir.path())).unwrap(),
+            oldpackages_sccache_archive_dirs(&[a.clone(), b.clone()]).unwrap(),
             Some(a.join("_ccache.tar"))
         );
         fs::write(b.join("_ccache.tar"), "cache").unwrap();
-        let error = oldpackages_sccache_archive(&args, &env(dir.path())).unwrap_err();
+        let error = oldpackages_sccache_archive_dirs(&[a.clone(), b.clone()]).unwrap_err();
         assert!(error.contains("several"), "{error}");
     }
 
@@ -6773,6 +7675,75 @@ mod tests {
     }
 
     #[test]
+    fn suppressed_log_write_still_prints_log_to_stdout() {
+        // The logfile is a derived sccache store archive: the
+        // file write is suppressed to preserve it, but the
+        // rendered log (here carrying the init refusal) still
+        // reaches stdout.
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        fs::create_dir_all(&old).unwrap();
+        let archive = old.join("_ccache.tar");
+        fs::write(&archive, "cache-bytes").unwrap();
+        let args = parse_ok(&["--sccache", "demo.spec"]);
+        let mut context = test_context(dir.path().join("root"), archive.clone(), RootState::Absent);
+        context.oldpackages = vec![old];
+        let recipe = Recipe {
+            build_type: BuildType::Spec,
+            relative: PathBuf::from("demo.spec"),
+            file_name: "demo.spec".to_owned(),
+            sources: dir.path().to_owned(),
+        };
+        let mut stdout: Vec<u8> = Vec::new();
+        let error = write_log(
+            &args,
+            &context,
+            &recipe,
+            Some("init refusal marker"),
+            1,
+            false,
+            &mut stdout,
+        )
+        .unwrap_err();
+        assert!(error.contains("log write suppressed"), "{error}");
+        let printed = String::from_utf8(stdout).unwrap();
+        assert!(printed.contains("init refusal marker"), "{printed}");
+        assert!(printed.contains("failed \"build demo.spec\""), "{printed}");
+        assert_eq!(fs::read_to_string(&archive).unwrap(), "cache-bytes");
+    }
+
+    #[test]
+    fn staged_oldpackages_archive_survives_logfile_on_init_refusal() {
+        // Implicit sccache selection stages the reserved
+        // .build.oldpackages outside the root; the original
+        // archive stays protected, so a --logfile naming it
+        // cannot replace it even when the run refuses at
+        // init (here: the archive is not a valid tar).
+        let dir = tempfile::tempdir().unwrap();
+        let root = marked_root(dir.path());
+        let inside = root.join(".build.oldpackages");
+        fs::create_dir_all(&inside).unwrap();
+        let archive = inside.join("_ccache.tar");
+        fs::write(&archive, "cache-bytes").unwrap();
+        let recipe = write_recipe(dir.path());
+        let code = run_args(
+            &[
+                "--root",
+                root.to_str().unwrap(),
+                "--sccache",
+                "--oldpackages",
+                inside.to_str().unwrap(),
+                "--logfile",
+                archive.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(&archive).unwrap(), "cache-bytes");
+    }
+
+    #[test]
     fn clean_invalid_sccache_store_deletes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
@@ -6797,7 +7768,7 @@ mod tests {
     }
 
     #[test]
-    fn oldpackages_inside_root_and_merge_collisions_refuse() {
+    fn oldpackages_reserved_name_stages_and_merge_collisions_refuse() {
         let dir = tempfile::tempdir().unwrap();
         let root = marked_root(dir.path());
         let inside = root.join(".build.oldpackages");
@@ -6823,15 +7794,95 @@ mod tests {
         fs::create_dir_all(&b).unwrap();
         fs::write(a.join("demo.rpm"), "a").unwrap();
         fs::write(b.join("demo.rpm"), "b").unwrap();
-        let args = parse_ok(&[
+        let _args = parse_ok(&[
             "--oldpackages",
             a.to_str().unwrap(),
             "--oldpackages",
             b.to_str().unwrap(),
         ]);
-        let error =
-            merge_oldpackages(&deduped_oldpackages(&args, &env(dir.path())), false).unwrap_err();
+        let error = merge_oldpackages(&deduped_oldpackages_paths(&[a.clone(), b.clone()]), false)
+            .unwrap_err();
         assert!(error.contains("demo.rpm"), "{error}");
+    }
+
+    #[test]
+    fn optflags_clearing_entry_wins() {
+        // Last entry per arch wins, including an empty clearing
+        // entry: it must not resurrect earlier flags or the
+        // all-arch entry.
+        let settings = |text: &str| {
+            let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
+            buildconfig_settings(&config, "x86_64").unwrap()
+        };
+        let macros = |text: &str| {
+            settings(text)
+                .into_iter()
+                .find(|(key, _)| *key == "optflags")
+                .map(|(_, values)| values.join("\n"))
+        };
+        assert_eq!(
+            macros("Optflags: x86_64 -O2\nOptflags: * -Wall\n").as_deref(),
+            Some("x86_64 -O2 -Wall")
+        );
+        assert_eq!(macros("Optflags: x86_64 -O2\nOptflags: x86_64\n"), None);
+        assert_eq!(
+            macros("Optflags: x86_64 -O2\nOptflags: * -Wall\nOptflags: x86_64\n"),
+            None
+        );
+        assert_eq!(
+            macros("Optflags: x86_64 -O2\nOptflags: * -Wall\nOptflags: *\n").as_deref(),
+            Some("x86_64 -O2")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_meta_symlink_is_refused_not_restored() {
+        // A .build.meta symlink planted in a marked root must
+        // not be read through and restored as a regular file
+        // disclosing the target into the layout.
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(
+            sources.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n%description\ndemo\n",
+        )
+        .unwrap();
+        let dist = dir.path().join("example.conf");
+        fs::write(&dist, "Release: 1.1\n").unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join(".build")).unwrap();
+        fs::write(root.join(ENGINE_MARKER), marker_content()).unwrap();
+        let outside = dir.path().join("outside-secret");
+        fs::write(&outside, "SECRET_META").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join(".build.meta")).unwrap();
+        let args: Vec<String> = [
+            "--root",
+            root.to_str().unwrap(),
+            "--dist",
+            dist.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            sources.join("demo.spec").to_str().unwrap(),
+        ]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+        let code = run_with_env(&args, &registry().unwrap(), &env(dir.path()));
+        assert_eq!(code, 1);
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains(".build.meta"), "{log}");
+        assert!(!log.contains("SECRET_META"), "{log}");
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(root.join(".build.meta"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the symlink must not be replaced by its target content"
+        );
     }
 
     #[test]
@@ -6840,8 +7891,14 @@ mod tests {
         let dist = dir.path().join("example.conf");
         fs::write(&dist, "Release: 1.1\n").unwrap();
         let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
-        let (_, warnings) =
-            resolve_distro(&args, &env(dir.path()), BuildType::Spec, Some("other")).unwrap();
+        let (_, warnings) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Spec,
+            Some("other"),
+            "x86_64",
+        )
+        .unwrap();
         assert_eq!(warnings.len(), 1);
         assert!(
             warnings[0].contains("overrides rpmlist dist"),
@@ -6850,35 +7907,446 @@ mod tests {
     }
 
     #[test]
-    fn buildconfig_unrepresentable_constructs_refuse() {
-        let config = parse_buildconfig("Substitute: gcc gcc13\nSubstitute: make gmake\n").unwrap();
-        assert!(
-            buildconfig_settings(&config)
-                .unwrap_err()
-                .contains("Substitute:")
-        );
-        let config = parse_buildconfig(
-            "FileProvides: /usr/bin/cc gcc\nFileProvides: /usr/bin/ld binutils\n",
+    fn worker_buildconfig_names_tumbleweed_and_carries_only_engine_settings() {
+        // bs_worker writes the prjconf to .build.config: the
+        // file name carries no distro identity, the macro
+        // environment does. Solver directives are already
+        // reflected in the rpmlist the worker resolved; only
+        // macros, release, and buildflags travel to the engine.
+        let dir = tempfile::tempdir().unwrap();
+        let dist = dir.path().join(".build.config");
+        fs::write(
+            &dist,
+            "%define _project buildcrab:stage2\n\
+             %define _repository standard\n\
+             Prefer: dummy-release\n\
+             Substitute: gcc gcc13\n\
+             BuildFlags: genmetaalgo:1\n\
+             Optflags: x86_64 -fcf-protection\n\
+             Optflags: * -O2 -Wall\n\
+             Macros:\n\
+             %vendor obs://build.some.where/buildcrab:stage2\n\
+             %distribution buildcrab:stage2\n\
+             %suse_version 1699\n\
+             %is_opensuse 1\n\
+             %leap_version 0\n\
+             %_vendor suse\n\
+             :Macros\n",
         )
         .unwrap();
-        assert!(
-            buildconfig_settings(&config)
-                .unwrap_err()
-                .contains("FileProvides:")
+        let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+        let (distro, _) =
+            resolve_distro(&args, &env(dir.path()), BuildType::Spec, None, "x86_64").unwrap();
+        assert_eq!(distro.id(), "openSUSE:Factory");
+        assert_eq!(distro.release(), None);
+        let keys: Vec<&str> = distro.settings().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["buildflags", "macros", "optflags"]);
+        assert_eq!(
+            distro.setting("optflags").unwrap(),
+            ["x86_64 -fcf-protection -O2 -Wall"]
         );
-        // A backslash-continued macro is joined by the macro set
-        // into one logical line and renders faithfully.
-        let config =
-            parse_buildconfig("Macros:\n# comment\n%multiline first \\\nsecond\n:Macros\n")
-                .unwrap();
-        let settings = buildconfig_settings(&config).unwrap();
+        // An identity the adapter cannot prove refuses.
+        fs::write(&dist, "Macros:\n%suse_version 1500\n:Macros\n").unwrap();
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Spec, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+    }
+
+    #[test]
+    fn distro_identity_cross_checked_against_macros() {
+        // A valid file stem does not bypass the macro identity
+        // proof: a Leap prjconf under a Factory name (or the
+        // reverse) refuses instead of matching the claimed
+        // entry on the name alone. The stem is injected as a
+        // value: a colon-bearing file name cannot exist on
+        // every platform the tests run on.
+        let tumbleweed = "Macros:\n%suse_version 1699\n%is_opensuse 1\n%leap_version 0\n%_vendor suse\n:Macros\n";
+        let leap = "Macros:\n%suse_version 1600\n%is_opensuse 1\n%leap_version 1600\n%_vendor suse\n:Macros\n";
+        for (stem, text, ok) in [
+            ("openSUSE:Factory", tumbleweed, true),
+            // `%leap_version %{nil}` is the empty unset
+            // spelling, beside the real Leap version below.
+            (
+                "openSUSE:Factory",
+                "Macros:\n%suse_version 1699\n%is_opensuse 1\n%leap_version %{nil}\n%_vendor suse\n:Macros\n",
+                true,
+            ),
+            (
+                "openSUSE:Leap:16.0",
+                "Macros:\n%suse_version 1699\n%is_opensuse 1\n%leap_version %{nil}\n%_vendor suse\n:Macros\n",
+                false,
+            ),
+            ("openSUSE:Factory", leap, false),
+            ("openSUSE:Leap:16.0", leap, true),
+            ("openSUSE:Leap:16.0", tumbleweed, false),
+            // The claimed Factory stem needs the identity
+            // proof; a non-Factory stem with no identity
+            // macros stays caller-asserted.
+            ("openSUSE:Factory", "Release: 1.1\n", false),
+            ("example", "Release: 1.1\n", true),
+            // Contradictory identity macros refuse even beside
+            // the full Tumbleweed tuple.
+            (
+                "openSUSE:Factory",
+                "Macros:\n%suse_version 1699\n%is_opensuse 1\n%leap_version 0\n%_vendor suse\n%sle_version 150700\n:Macros\n",
+                false,
+            ),
+            (
+                "openSUSE:Factory",
+                "Macros:\n%suse_version 1699\n%is_opensuse 1\n%leap_version 0\n%_vendor suse\n%distribution openSUSE Leap 16.0\n:Macros\n",
+                false,
+            ),
+            (
+                "openSUSE:Leap:16.0",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%leap_version 1600\n%_vendor suse\n%distribution openSUSE Tumbleweed\n:Macros\n",
+                false,
+            ),
+            // A distribution name alone is not the tuple proof.
+            (
+                "openSUSE:Factory",
+                "Macros:\n%distribution openSUSE Tumbleweed\n:Macros\n",
+                false,
+            ),
+            // A project-named distribution is not identity.
+            (
+                "openSUSE:Factory",
+                "Macros:\n%suse_version 1699\n%is_opensuse 1\n%leap_version 0\n%_vendor suse\n%distribution home:Leap:demo\n:Macros\n",
+                true,
+            ),
+            // A plain SLE identity classifies as not Tumbleweed.
+            ("example", "Macros:\n%sle_version 150700\n:Macros\n", true),
+            (
+                "openSUSE:Factory",
+                "Macros:\n%sle_version 150700\n:Macros\n",
+                false,
+            ),
+            ("example", leap, true),
+            // The worker spelling carries no identity in its
+            // stem: only the Tumbleweed tuple names a distro.
+            (".build", tumbleweed, true),
+            (".build", leap, false),
+            // Partial identity macros prove nothing either way:
+            // a Tumbleweed version alone under a Leap stem, a
+            // lone vendor, and an unexpanded version all refuse
+            // instead of passing on the stem alone. A plain
+            // non-Tumbleweed version classifies the macros as
+            // not Tumbleweed and passes under a non-Factory stem.
+            (
+                "openSUSE:Leap:16.0",
+                "Macros:\n%suse_version 1699\n:Macros\n",
+                false,
+            ),
+            ("example", "Macros:\n%_vendor suse\n:Macros\n", false),
+            (
+                "example",
+                "Macros:\n%suse_version %{?sle_version}\n:Macros\n",
+                false,
+            ),
+            (
+                "openSUSE:Leap:16.0",
+                "Macros:\n%suse_version 1600\n:Macros\n",
+                true,
+            ),
+        ] {
+            let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
+            let result =
+                distro_from_buildconfig_identity(stem, Path::new("dist.conf"), &config.macros);
+            assert_eq!(result.is_ok(), ok, "{stem} {text:?}: {result:?}");
+            if !ok {
+                assert!(result.unwrap_err().contains("identity"));
+            }
+        }
+        // The file path still feeds the stem through: a
+        // colon-free name with Leap macros resolves, and the
+        // same name with partial identity macros refuses.
+        let dir = tempfile::tempdir().unwrap();
+        let dist = dir.path().join("example.conf");
+        fs::write(&dist, leap).unwrap();
+        let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+        let (distro, _) =
+            resolve_distro(&args, &env(dir.path()), BuildType::Spec, None, "x86_64").unwrap();
+        assert_eq!(distro.id(), "example");
+        fs::write(&dist, "Macros:\n%_vendor suse\n:Macros\n").unwrap();
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Spec, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+    }
+
+    #[test]
+    fn optflags_stock_form_arch_then_all_last_wins() {
+        // Stock queryconfig prints `optflags: <arch> <arch
+        // flags> <all flags>` and nothing when only the
+        // all-arch entry exists; duplicate entries are a hash
+        // in stock, so the last one wins.
+        let settings = |text: &str| {
+            let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
+            buildconfig_settings(&config, "x86_64").unwrap()
+        };
+        let optflags = |text: &str| {
+            settings(text)
+                .into_iter()
+                .find(|(key, _)| *key == "optflags")
+                .map(|(_, values)| values.join("\n"))
+                .unwrap_or_default()
+        };
+        assert!(optflags("Optflags: * -O2\n").is_empty());
+        assert_eq!(
+            optflags(
+                "Optflags: x86_64 -O1\nOptflags: x86_64 -O2\nOptflags: * -Wall\nOptflags: * -Wextra\n"
+            ),
+            "x86_64 -O2 -Wextra"
+        );
+        // Buildconfig escaping: `%%{?_lto_cflags}` becomes
+        // the literal macro reference in the rpmrc line.
+        assert_eq!(
+            optflags("Optflags: x86_64 -fcf-protection\nOptflags: * -O2 %%{?_lto_cflags}\n"),
+            "x86_64 -fcf-protection -O2 %{?_lto_cflags}"
+        );
+    }
+
+    #[test]
+    fn oldpackages_reserved_name_any_index_and_no_name_echo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = marked_root(dir.path());
+        let inside = root.join(".build.oldpackages");
+        fs::create_dir_all(&inside).unwrap();
+        fs::write(inside.join("demo.rpm"), "rpm").unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let recipe_path = write_recipe(dir.path());
+        let recipe = Recipe {
+            build_type: BuildType::Spec,
+            relative: PathBuf::from("demo.spec"),
+            file_name: "demo.spec".to_owned(),
+            sources: recipe_path.parent().unwrap().to_owned(),
+        };
+        // The reserved name stages at any argument position,
+        // not only as the first --oldpackages.
+        let args = parse_ok(&[
+            "--oldpackages",
+            outside.to_str().unwrap(),
+            "--oldpackages",
+            inside.to_str().unwrap(),
+        ]);
+        let staged = stage_worker_inputs(&root, &recipe, &args, &env(dir.path()), None).unwrap();
+        assert_eq!(staged.oldpackages.len(), 2);
+        assert!(!staged.oldpackages[1].starts_with(&root));
+        assert_eq!(
+            fs::read_to_string(staged.oldpackages[1].join("demo.rpm")).unwrap(),
+            "rpm"
+        );
+        // Two arguments resolving to the same reserved
+        // directory (alias spellings included) stage once:
+        // downstream deduplication and cache selection see
+        // one directory and one archive, not two copies.
+        fs::write(inside.join("_ccache.tar"), "cache").unwrap();
+        let alias = root.join("..").join("root").join(".build.oldpackages");
+        let args = parse_ok(&[
+            "--oldpackages",
+            inside.to_str().unwrap(),
+            "--oldpackages",
+            alias.to_str().unwrap(),
+        ]);
+        let staged = stage_worker_inputs(&root, &recipe, &args, &env(dir.path()), None).unwrap();
+        assert_eq!(staged.oldpackages.len(), 2);
+        assert_eq!(staged.oldpackages[0], staged.oldpackages[1]);
+        assert_eq!(deduped_oldpackages_paths(&staged.oldpackages).len(), 1);
+        assert_eq!(
+            oldpackages_sccache_archive_dirs(&staged.oldpackages).unwrap(),
+            Some(staged.oldpackages[0].join("_ccache.tar"))
+        );
+        // The original caller paths stay protected beside
+        // the staged copies.
+        assert!(
+            staged
+                .protected_oldpackages
+                .contains(&inside.canonicalize().unwrap()),
+            "{:?}",
+            staged.protected_oldpackages
+        );
+        // A dependency location inside the root refuses
+        // without echoing the dependency name.
+        let evil = root.join("evil.rpm");
+        fs::write(&evil, "rpm").unwrap();
+        let dependency = buildcrab_core::contract::DependencyRef::new("s3cr3tdep")
+            .unwrap()
+            .with_location(evil)
+            .unwrap();
+        let rpmlist = Rpmlist {
+            dependencies: [dependency].into_iter().collect(),
+            preinstall_image: None,
+            dist: None,
+        };
+        let args = parse_ok(&[]);
+        // The root arrives in a lexical spelling here; the
+        // containment decision compares physical locations, so
+        // the spelling (a .. component, a symlinked prefix, a
+        // verbatim prefix) cannot hide the dependency.
+        let lexical_root = root.join("..").join("root");
+        let error = match stage_worker_inputs(
+            &lexical_root,
+            &recipe,
+            &args,
+            &env(dir.path()),
+            Some(rpmlist),
+        ) {
+            Ok(_) => panic!("dependency inside the root staged"),
+            Err(error) => error,
+        };
+        assert!(!error.contains("s3cr3tdep"), "{error}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_sources_resolve_to_the_external_tree() {
+        // A link under the root pointing at an external
+        // source tree: the staged sources are the resolved
+        // tree, never the link spelling cleaning the root
+        // would remove.
+        let dir = tempfile::tempdir().unwrap();
+        let root = marked_root(dir.path());
+        let external = dir.path().join("external-sources");
+        fs::create_dir_all(&external).unwrap();
+        fs::write(external.join("demo.spec"), "Name: demo\n").unwrap();
+        let link = root.join("src-link");
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+        let recipe = Recipe {
+            build_type: BuildType::Spec,
+            relative: PathBuf::from("demo.spec"),
+            file_name: "demo.spec".to_owned(),
+            sources: link,
+        };
+        let args = parse_ok(&[]);
+        let staged = stage_worker_inputs(&root, &recipe, &args, &env(dir.path()), None).unwrap();
+        assert_eq!(staged.sources, external.canonicalize().unwrap());
+        assert!(!staged.sources.starts_with(&root));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn plain_file_read_refuses_symlink_components() {
+        // Descriptor-relative, no symlink traversal: a
+        // symlinked intermediate or final component refuses
+        // instead of reading the target.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(root.join("usr/src/packages")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("_statistics"), "secret\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("usr/src/packages/OTHER")).unwrap();
+        let rel = Path::new("usr/src/packages/OTHER/_statistics");
+        assert!(read_plain_file_capped(&root, rel, 1024).is_err());
+        fs::remove_file(root.join("usr/src/packages/OTHER")).unwrap();
+        fs::create_dir_all(root.join("usr/src/packages/OTHER")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("_statistics"),
+            root.join("usr/src/packages/OTHER/_statistics"),
+        )
+        .unwrap();
+        assert!(read_plain_file_capped(&root, rel, 1024).is_err());
+        fs::remove_file(root.join("usr/src/packages/OTHER/_statistics")).unwrap();
+        fs::write(
+            root.join("usr/src/packages/OTHER/_statistics"),
+            "TIME_total: 1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_plain_file_capped(&root, rel, 1024).unwrap().unwrap(),
+            b"TIME_total: 1\n"
+        );
+        assert_eq!(
+            read_plain_file_capped(&root, Path::new("absent"), 1024).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn statistics_write_and_remove_refuse_symlink_components() {
+        // Write/remove are descriptor-relative like the
+        // read: a symlinked OTHER component refuses instead
+        // of redirecting to the external _statistics.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(root.join("usr/src/packages")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("_statistics"), "keep\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("usr/src/packages/OTHER")).unwrap();
+        let rel = Path::new("usr/src/packages/OTHER/_statistics");
+        assert!(write_plain_file_relative(&root, rel, b"TIME_total: 1\n").is_err());
+        assert!(remove_plain_file_relative(&root, rel).is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("_statistics")).unwrap(),
+            "keep\n"
+        );
+        fs::remove_file(root.join("usr/src/packages/OTHER")).unwrap();
+        fs::create_dir_all(root.join("usr/src/packages/OTHER")).unwrap();
+        write_plain_file_relative(&root, rel, b"TIME_total: 1\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join(rel)).unwrap(),
+            "TIME_total: 1\n"
+        );
+        remove_plain_file_relative(&root, rel).unwrap();
+        assert!(!root.join(rel).exists());
+    }
+
+    #[test]
+    fn buildconfig_unrepresentable_constructs_refuse() {
+        // Solver directives are reflected in the rpmlist and
+        // do not travel; unmodelled build-changing directives
+        // refuse naming themselves.
+        let config = parse_buildconfig_for_arch(
+            "Substitute: gcc gcc13\nSubstitute: make gmake\nFileProvides: /usr/bin/cc gcc\n",
+            "x86_64",
+        )
+        .unwrap();
+        assert!(buildconfig_settings(&config, "x86_64").unwrap().is_empty());
+        for text in [
+            "Target: armv7hl-suse-linux\n",
+            "Type: kiwi\n",
+            "Binarytype: deb\n",
+        ] {
+            let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
+            assert!(buildconfig_settings(&config, "x86_64").is_err(), "{text}");
+        }
+        // A backslash-continued macro stays continued through
+        // transport: joining it single-line changes expansion.
+        let config = parse_buildconfig_for_arch(
+            "Macros:\n# comment\n%multiline first \\\nsecond\n:Macros\n",
+            "x86_64",
+        )
+        .unwrap();
+        let settings = buildconfig_settings(&config, "x86_64").unwrap();
         let macros = settings
             .iter()
             .find(|(key, _)| *key == "macros")
             .map(|(_, values)| values.clone())
             .unwrap();
         assert!(
-            macros.iter().any(|line| line == "%multiline first second"),
+            macros.iter().any(|line| line == "%multiline first \\")
+                && macros.iter().any(|line| line == "second"),
+            "{macros:?}"
+        );
+        // Indented comments and whitespace-only lines are
+        // preserved verbatim by the macro parser; transport
+        // classifies by trimmed text and keeps the comment
+        // bytes, and a continued body keeps its indentation.
+        let config = parse_buildconfig_for_arch(
+            "Macros:\n  # indented comment\n   \n%foo bar\n%multiline first \\\n  second\n:Macros\n",
+            "x86_64",
+        )
+        .unwrap();
+        let settings = buildconfig_settings(&config, "x86_64").unwrap();
+        let macros = settings
+            .iter()
+            .find(|(key, _)| *key == "macros")
+            .map(|(_, values)| values.clone())
+            .unwrap();
+        assert!(
+            macros.iter().any(|line| line == "  # indented comment")
+                && macros.iter().any(|line| line == "  second"),
             "{macros:?}"
         );
     }
@@ -6917,6 +8385,9 @@ mod tests {
             root_state,
             extra_warnings: Vec::new(),
             oldpackages: Vec::new(),
+            protected_oldpackages: Vec::new(),
+            _staged_inputs: None,
+            build_meta: None,
         }
     }
 
@@ -7096,8 +8567,8 @@ mod tests {
 
     #[test]
     fn buildenv_omits_unset_incarnation() {
-        // Rendering only: an incarnation request refuses at init
-        // as unhonoured metadata, so no run renders it.
+        // An unset incarnation renders no line; an explicit 0
+        // renders as 0.
         let dir = tempfile::tempdir().unwrap();
         let mut args = ObsArgs::default();
         write_buildenv(&args, dir.path()).unwrap();

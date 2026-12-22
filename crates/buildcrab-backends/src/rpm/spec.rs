@@ -150,6 +150,61 @@ struct Partial {
 /// Parse a spec file into its declaration summary. Macros are
 /// preserved, never expanded.
 pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
+    // Non-ASCII whitespace is not a separator rpm
+    // recognises; the parser invents tags/defines from it
+    // and can panic splitting inside it. Refuse.
+    // Dependency atoms with non-ASCII characters panic
+    // rpm-spec's byte-index slicing; refuse before it.
+    // Covers every dependency tag, qualified forms, and
+    // backslash-continued values.
+    const DEP_TAGS: &[&str] = &[
+        "buildrequires",
+        "requires",
+        "provides",
+        "buildprereq",
+        "conflicts",
+        "buildconflicts",
+        "recommends",
+        "suggests",
+        "supplements",
+        "enhances",
+        "obsoletes",
+        "orderwithrequires",
+    ];
+    let mut dep_continued = false;
+    for line in source.lines() {
+        let lower = line.trim_ascii_start().to_ascii_lowercase();
+        let is_dep = dep_continued
+            || DEP_TAGS.iter().any(|tag| {
+                lower.strip_prefix(tag).is_some_and(|rest| {
+                    let rest = rest.trim_ascii_start();
+                    rest.starts_with(':')
+                        || (rest.starts_with('(')
+                            && rest.split_once(')').is_some_and(|(_, after)| {
+                                after.trim_ascii_start().starts_with(':')
+                            }))
+                })
+            });
+        if is_dep && !line.is_ascii() {
+            return Err(BackendError::InvalidRecipe(
+                "spec dependency contains non-ASCII characters; refusing".into(),
+            ));
+        }
+        dep_continued = is_dep && line.trim_ascii_end().ends_with('\\');
+        if lower.starts_with("%trigger") && !line.is_ascii() {
+            return Err(BackendError::InvalidRecipe(
+                "spec dependency contains non-ASCII characters; refusing".into(),
+            ));
+        }
+    }
+    if source
+        .chars()
+        .any(|c| c.is_whitespace() && !c.is_ascii_whitespace() && c != '\u{b}')
+    {
+        return Err(BackendError::InvalidRecipe(
+            "spec contains non-ASCII whitespace; refusing".into(),
+        ));
+    }
     // The parser recurses on nested constructs; refuse
     // pathological nesting before it can overflow.
     let mut depth = 0usize;

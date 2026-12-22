@@ -2,13 +2,20 @@
 # worker, building the corpus through the normal flow (scheduler
 # dispatch, bs_worker, engine invocation, result collection).
 #
-# Tiers, neither opt-in:
-# - smoke (every pull request and push to main): stock arm and
-#   capture arm build buildcrab-hello end to end.
-# - full (daily schedule and manual dispatch): the whole corpus
-#   (C, Python, failing, unresolvable) on the stock arm, then the
-#   capture arm. The schedule also catches OBS-master and
-#   Tumbleweed snapshot drift between pull requests.
+# CI runs the smoke tier only (every pull request, push to
+# main, and manual dispatch): three tiny packages (hello,
+# failing, unresolvable) dual-run, stock arm then buildcrab
+# engine arm, compared -- harness wiring and comparison proof
+# in minutes. The full corpus dual-run is local promotion
+# evidence, run on demand or nightly on a local box with warm
+# caches (run-harness.sh full); CI never runs it. Neither tier
+# is opt-in: a tier that cannot run fails, it never skips.
+#
+# rpm on Tumbleweed x86_64 is claimed on this corpus, so
+# the smoke comparison must stay clean. The assertions are
+# the claim gate; they are not weakened to pass. Snapshots and
+# captures upload as artifacts either way, so the exact
+# differences are readable from the run.
 #
 # The stack is geectl's live fixture (db/cache/backend/frontend,
 # checked out at a pinned geectl commit) plus the harness worker
@@ -33,9 +40,6 @@ on:
   pull_request:
   push:
     branches: [main]
-  schedule:
-    # Full corpus daily; smoke tier runs on every pull request.
-    - cron: "23 4 * * *"
   workflow_dispatch:
 
 permissions:
@@ -50,11 +54,13 @@ concurrency:
 jobs:
   obs-harness:
     runs-on: ubuntu-latest
-    # Provision (image pulls, frontend build, OBS bootstrap),
-    # download-on-demand fetch, and two hello builds measure in
-    # the same band as geectl's local-build-e2e job; the full
-    # corpus adds three more worker builds on one worker.
-    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 120 || 60 }}
+    # Quick smoke budget: provision, download-on-demand fetch,
+    # engine build, and three tiny dual-run packages. The
+    # harness aggregate wait budget is 900s smoke (per-wait cap
+    # 300s) with progress and deadline diagnostics, so a stuck
+    # proof fails inside this budget instead of eating an hour
+    # to the job timeout.
+    timeout-minutes: 25
     env:
       COMPOSE: docker compose
       ENGINE: docker
@@ -65,12 +71,28 @@ jobs:
         with:
           persist-credentials: false
       # Fast checks that need no OBS: shim redaction/argument
-      # forms and driver arm/freshness/capture correlation
-      # against stubs. Fail before the stack stand-up.
+      # forms, driver arm/freshness/capture correlation against
+      # stubs, and the dual-run comparator against fabricated
+      # snapshots. Fail before the stack stand-up.
       - name: Run shim and driver unit tests
+        timeout-minutes: 5
         run: |
           bash tests/obs-harness/test-shims.sh
+          python3 tests/obs-harness/test-dualrun-compare.py
           shellcheck tests/obs-harness/*.sh
+      # The driver builds the engine binary from this tree with
+      # cargo and queries downloaded rpms with rpm; neither is
+      # on the runner by default in the form needed.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - name: Install rpm
+        run: |
+          if ! command -v rpm >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y rpm
+          fi
+          rpm --version
       # The live fixture is geectl's; pin the commit so the stack
       # cannot move under this job. Bump deliberately, the same
       # way action pins move.
@@ -89,6 +111,7 @@ jobs:
       # this the frontend build silently skips the cache.
       - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
       - name: Run OBS harness
+        timeout-minutes: 18
         env:
           GEECTL_DIR: ${{ github.workspace }}/geectl
           HARNESS_STATE: ${{ runner.temp }}/buildcrab-obs-harness
@@ -98,36 +121,48 @@ jobs:
           # payload cache is not enabled: it is keyed to geectl's
           # fixture project, so this job fetches fresh.
           LIVE_CACHE: "1"
-          # Same Tumbleweed repository, served directly: the
-          # download.opensuse.org redirector sends runner egress
-          # to a mirror whose connection times out, so the
-          # download-on-demand metadata fetch never lands.
-          DOD_URL: https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/
-          TIER: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'full' || 'smoke' }}
-        run: bash tests/obs-harness/run-harness.sh "$TIER"
+        run: bash tests/obs-harness/run-harness.sh smoke
+      # Diagnostics are bounded per call and as a step: a
+      # hung daemon or frontend must not eat the job timeout
+      # after the harness already failed inside its budget.
       - name: Collect harness diagnostics
-        if: failure()
+        if: failure() || cancelled()
+        timeout-minutes: 2
         run: |
-          docker ps -a || true
+          timeout 10 docker ps -a || true
           for svc in backend worker frontend; do
             echo "--- $svc ---"
-            docker logs --tail 100 "buildcrab-stage2-$svc-1" 2>&1 || true
+            timeout 10 docker logs --tail 100 "buildcrab-stage2-$svc-1" 2>&1 || true
           done
-          curl -sS -u Admin:opensuse http://127.0.0.1:3000/build/buildcrab:stage2/_result || true
+          curl --connect-timeout 5 --max-time 10 -sS -u Admin:opensuse http://127.0.0.1:3000/build/buildcrab:stage2/_result || true
           echo "--- bs_dodup ---"
-          docker exec buildcrab-stage2-backend-1 sh -c 'ls -la /srv/obs/dods/.failed/ 2>&1; cat /srv/obs/dods/.failed/* 2>/dev/null; tail -60 /srv/obs/log/bs_dodup.log 2>&1; df -h /srv/obs 2>&1' || true
-      - name: List captures
+          timeout 30 docker exec buildcrab-stage2-backend-1 sh -c 'ls -la /srv/obs/dods/.failed/ 2>&1; cat /srv/obs/dods/.failed/* 2>/dev/null; tail -60 /srv/obs/log/bs_dodup.log 2>&1; df -h /srv/obs 2>&1' || true
+      - name: List captures and snapshots
         if: always()
+        timeout-minutes: 2
         run: |
-          if [ -d tests/obs-harness/captures ]; then
-            find tests/obs-harness/captures -type f -print | sort
-          fi
-      - name: Upload captures
+          for dir in captures dualrun; do
+            if [ -d "tests/obs-harness/$dir" ]; then
+              find "tests/obs-harness/$dir" -type f -print | sort
+            fi
+          done
+      # Capture inputs include root-owned kvm files the
+      # artifact zip cannot read; make evidence readable or
+      # the upload fails and the differences are lost.
+      - name: Make captures readable
+        if: always()
+        timeout-minutes: 2
+        run: |
+          sudo chmod -R a+rX tests/obs-harness/captures \
+            tests/obs-harness/dualrun 2>/dev/null || true
+      - name: Upload captures and snapshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: obs-harness-captures
-          path: tests/obs-harness/captures
+          path: |
+            tests/obs-harness/captures
+            tests/obs-harness/dualrun
           # The capture evidence includes dotfiles
           # (inputs/.build.config, inputs/.build.rpmlist);
           # upload-artifact excludes hidden files by default.
@@ -136,13 +171,14 @@ jobs:
           retention-days: 14
       - name: Tear down OBS instance
         if: always()
+        timeout-minutes: 2
         env:
           OBS_SOURCE_DIR: ${{ runner.temp }}/buildcrab-obs-harness/obs
           # The worker compose file interpolates HARNESS_DIR and
           # refuses to render without it.
           HARNESS_DIR: ${{ github.workspace }}/tests/obs-harness
         run: |
-          docker compose \
+          timeout 60 docker compose \
             -f geectl/tests/live/docker-compose.yml \
             -f tests/obs-harness/docker-compose.worker.yml \
             down -v --remove-orphans || true

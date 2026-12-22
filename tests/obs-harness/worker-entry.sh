@@ -8,8 +8,10 @@
 # creates it as a directory of symlinks to /usr/lib/build/* so the
 # `build` entry alone can be swapped:
 #   stock control:  build -> /usr/lib/build/build   (default)
-#   capture shim:   BUILD_ENGINE=/harness/capture-shim.sh
-#   buildcrab:      BUILD_ENGINE=/harness/buildcrab (later)
+#   dual-run arms:  BUILD_ENGINE=/harness/capture-shim.sh with
+#                   ENGINE_TARGET=/usr/lib/build/build (stock)
+#                   or ENGINE_TARGET=/harness/buildcrab (engine)
+#   buildcrab:      BUILD_ENGINE=/harness/buildcrab (direct)
 # Everything else, including the Perl Build/*.pm modules, stays
 # stock in every arm.
 #

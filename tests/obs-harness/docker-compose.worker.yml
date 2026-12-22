@@ -2,8 +2,9 @@
 # Loaded on top of geectl's tests/live/docker-compose.yml (plus the
 # podman override) with the same compose project, so the worker joins
 # the provisioned stack's network and registers with its backend.
-# The harness directory is mounted at /harness for the entry script
-# and, later, the capture shim and its captures.
+# The harness directory is mounted at /harness for the entry
+# script, the capture shim, the copied buildcrab binary, and the
+# captures/snapshots the arms record.
 services:
   worker:
     image: registry.opensuse.org/obs/server/unstable/containers/containers/openbuildservice/backend:latest
@@ -14,9 +15,13 @@ services:
       - ${HARNESS_DIR:?set HARNESS_DIR to the tests/obs-harness directory}:/harness:z
     privileged: true
     environment:
-      # Empty = stock engine; set to /harness/capture-shim.sh for
-      # the capture arm (see worker-entry.sh).
+      # Empty = stock engine directly. The dual-run arms set
+      # BUILD_ENGINE=/harness/capture-shim.sh and ENGINE_TARGET
+      # to the arm's engine: /usr/lib/build/build for stock,
+      # /harness/buildcrab for the engine arm (see
+      # worker-entry.sh and capture-shim.sh).
       BUILD_ENGINE: ${BUILD_ENGINE:-}
+      ENGINE_TARGET: ${ENGINE_TARGET:-}
     depends_on:
       - backend
     command: /bin/bash /harness/worker-entry.sh

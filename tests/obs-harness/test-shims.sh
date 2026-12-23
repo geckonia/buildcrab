@@ -4162,7 +4162,7 @@ for evil_line in \
         buildcrab-hello >"$tmp/drift.out" 2>&1; then
         fail_test "check-srcinfo accepted split unread assignment: $evil_line"
     fi
-    grep -qE 'depends assignment|unterminated quote' "$tmp/drift.out" \
+    grep -qE 'depends assignment|unterminated quote|dynamic command' "$tmp/drift.out" \
         || fail_test "check-srcinfo split refusal unnamed: $evil_line: $(cat "$tmp/drift.out")"
 done
 for legit_line in \
@@ -4185,6 +4185,598 @@ sed -i 's|^package() {|package() {\n  echo hi # depends=(evil)|' \
 python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
     >"$tmp/drift.out" 2>&1 \
     || fail_test "check-srcinfo refused a comment: $(cat "$tmp/drift.out")"
+# The allowlist body model is positional, not spelling
+# lists: a constructed flag, a bracket-glob target,
+# prefix arithmetic, a constructed command word past
+# redirection/command/builtin/exec prefixes, and
+# deferred alias/trap text refuse on every body form
+# (multiline package(), one-line package(), and the
+# function-keyword form, nested helper included), while
+# expansions in modelled value positions -- declare
+# array values included -- pass. Each evil shape was
+# accepted before the allowlist model; the legit array
+# forms were refused by it before value positions were
+# modelled.
+mutate_pkgbuild() {
+    FORM="$1" LINE="$2" python3 - \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD" <<'PYEOF'
+import os
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+form, line = os.environ["FORM"], os.environ["LINE"]
+if form == "multiline":
+    text = text.replace(
+        "package() {\n", "package() {\n  " + line + "\n", 1)
+elif form == "function-multiline":
+    text = text.replace(
+        "package() {\n",
+        "function package {\n  " + line + "\n", 1)
+elif form == "oneline":
+    text = text.replace(
+        "package() {", "package() { " + line + ";", 1)
+else:
+    text = text.replace(
+        "package() {", "function package { " + line + ";", 1)
+path.write_text(text)
+PYEOF
+}
+for form in multiline oneline function; do
+    for evil_line in \
+        "printf -\$x \$y evil" \
+        "printf -\${x} \$y evil" \
+        "printf -\$'v' \$y evil" \
+        "printf -\`echo v\` \$y evil" \
+        "declare -\$x r=\$y" \
+        "local -\$x r=\$y" \
+        "typeset -\$x r=\$y" \
+        "declare -n\$x r=\$y" \
+        'printf -v dep[e]nds evil' \
+        'printf -vdep[e]nds evil' \
+        'read dep[e]nds' \
+        'unset dep[e]nds' \
+        'getopts a: dep[e]nds' \
+        'declare dep[e]nds' \
+        'export dep[e]nds' \
+        'local dep[e]nds' \
+        'select dep[e]nds in a; do :; done' \
+        "(( ++\$x ))" \
+        "(( --\$x ))" \
+        "let '++\$x'" \
+        '(( ++ depends ))' \
+        '(( -- depends ))' \
+        '(( x = ++ depends ))' \
+        "2>/dev/null \$cmd -v \$y evil" \
+        "1>file \$cmd -v \$y evil" \
+        "{fd}>file \$cmd -v \$y evil" \
+        ">/dev/null 2>&1 \$cmd -v \$y evil" \
+        "command 2>/dev/null \$cmd -v \$y evil" \
+        "command -- \$cmd -v \$y evil" \
+        "builtin -- \$cmd -v \$y evil" \
+        "exec -a name \$cmd" \
+        "function helper { \$cmd -v \$y evil; }" \
+        "alias evil=\$x" \
+        "trap 'prin* -v depends evil' DEBUG" \
+        ; do
+        cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+        mutate_pkgbuild "$form" "$evil_line"
+        if python3 "$tmp/arch-drift/check-srcinfo.py" \
+            buildcrab-hello >"$tmp/drift.out" 2>&1; then
+            fail_test "check-srcinfo accepted allowlist evil ($form): $evil_line"
+        fi
+        grep -qE 'depends assignment|indirect assignment|dynamic command|alias' \
+            "$tmp/drift.out" \
+            || fail_test "check-srcinfo allowlist refusal unnamed ($form): $evil_line: $(cat "$tmp/drift.out")"
+    done
+    for legit_line in \
+        "declare -a arr=(\$x \$y)" \
+        "local arr=(\$x \$y)" \
+        "declare -A m=([k]=\$v)" \
+        'declare x[0]=evil' \
+        "echo hi 2>/dev/null \$x" \
+        'command -v printf' \
+        'read -ra line <<< evil' \
+        'y=2; (( x = 1 << y ))' \
+        'x=1; (( x <<= 2 ))' \
+        ; do
+        cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+        mutate_pkgbuild "$form" "$legit_line"
+        python3 "$tmp/arch-drift/check-srcinfo.py" \
+            buildcrab-hello >"$tmp/drift.out" 2>&1 \
+            || fail_test "check-srcinfo refused legit value position ($form): $legit_line: $(cat "$tmp/drift.out")"
+    done
+done
+# Literal-word normalization, builtin target/callback
+# completeness, deferred write paths: a quoted flag is
+# the flag, wait -p and the mapfile -C callback are
+# modelled positions, every PROMPT_COMMAND and PS*
+# write is deferred text, and trap - resets. Each evil
+# shape was accepted before; the legit forms were
+# refused.
+for form in multiline oneline function; do
+    for evil_line in \
+        "printf \"-v\" depends evil" \
+        "printf '-v' depends evil" \
+        "printf \$'-v' depends evil" \
+        "printf \"-v\"depends evil" \
+        "trap '--' 'depends=evil' EXIT" \
+        "bind '-x' '\"\\C-x\":depends=evil'" \
+        "bind -X '\"\\C-x\":depends=evil'" \
+        "printf \$f depends evil" \
+        "wait -p depends" \
+        "wait -p \$x" \
+        "wait -p dep[e]nds" \
+        "wait -np depends" \
+        "wait -pdepends" \
+        "wait '-p' depends" \
+        "mapfile -c 1 -C eval arr <<< ';depends=evil'" \
+        "mapfile -C declare arr <<< 'depends=evil'" \
+        "mapfile -C let arr <<< 'depends=1'" \
+        "mapfile -C local arr <<< 'depends=evil'" \
+        "mapfile -C printf arr <<< x" \
+        "PROMPT_COMMAND=('depends=evil')" \
+        "PROMPT_COMMAND+=('depends=evil')" \
+        "declare PROMPT_COMMAND=('depends=evil')" \
+        "export PROMPT_COMMAND=('depends=evil')" \
+        "printf -v PROMPT_COMMAND 'depends=evil'" \
+        "printf -v PROMPT_COMMAND[0] 'depends=evil'" \
+        "read PROMPT_COMMAND <<< 'depends=evil'" \
+        "for PROMPT_COMMAND in 'depends=evil'; do :; done" \
+        "mapfile PROMPT_COMMAND <<< 'depends=evil'" \
+        "getopts a PROMPT_COMMAND" \
+        ": \${PROMPT_COMMAND:=depends=evil}" \
+        "PROMPT_COMMAND='depends'; PROMPT_COMMAND+='=evil'" \
+        "PS1='\${depends:=evil}'" \
+        "declare -ai arr=('depends=1')" \
+        "declare -ai arr=(depends=1)" \
+        "declare -i x; x=('depends=1')" \
+        "declare -ai arr; arr+=('depends=1')" \
+        "declare -i x; : \${x:=depends=1}" \
+        "declare -ai arr; : \${arr[0]:=depends=1}" \
+        "declare -i 'x=depends=1'" \
+        "x='depends=1'; echo \$((x))" \
+        ; do
+        cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+        mutate_pkgbuild "$form" "$evil_line"
+        if python3 "$tmp/arch-drift/check-srcinfo.py" \
+            buildcrab-hello >"$tmp/drift.out" 2>&1; then
+            fail_test "check-srcinfo accepted literal/deferred evil ($form): $evil_line"
+        fi
+        grep -qE 'depends assignment|indirect assignment|dynamic command|alias|trap|bind' \
+            "$tmp/drift.out" \
+            || fail_test "check-srcinfo literal/deferred refusal unnamed ($form): $evil_line: $(cat "$tmp/drift.out")"
+    done
+    for legit_line in \
+        "trap - EXIT" \
+        "wait -p mypid" \
+        "wait -n" \
+        "mapfile -C mycallback arr <<< x" \
+        "printf -v 'myvar' evil" \
+        "PROMPT_COMMAND='echo hi'" \
+        "PROMPT_COMMAND=('echo hi')" \
+        "printf -v PROMPT_COMMAND 'echo hi'" \
+        "declare -a arr=(1 2)" \
+        "y=2; x=\$[1<<y]" \
+        "y=2; arr[1<<y]=z" \
+        ; do
+        cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+        mutate_pkgbuild "$form" "$legit_line"
+        python3 "$tmp/arch-drift/check-srcinfo.py" \
+            buildcrab-hello >"$tmp/drift.out" 2>&1 \
+            || fail_test "check-srcinfo refused legit literal/deferred line ($form): $legit_line: $(cat "$tmp/drift.out")"
+    done
+done
+# Whole classes refuse instead of modelling bash
+# semantics: an append or element write to a deferred
+# variable, a declare-family case/integer/nameref
+# attribute or attribute removal, any write to a
+# special variable on any write path, an arithmetic
+# read of a name not assigned a literal numeric value
+# earlier in the same scope, and parser state leaking
+# out of a subshell, pipeline, branch or helper
+# definition. Each evil shape was accepted before;
+# the legit whole-value and numeric forms pass.
+for form in multiline oneline function; do
+    for evil_line in \
+        "PROMPT_COMMAND[0]='depends'; PROMPT_COMMAND[0]+='=evil'" \
+        "PROMPT_COMMAND=('depends'); PROMPT_COMMAND[0]+='=evil'" \
+        "declare 'PROMPT_COMMAND[0]=depends'; declare 'PROMPT_COMMAND[0]+==evil'" \
+        "PS1='\$'; PS1+='((depends=1))'" \
+        "PS1='\$'; PS1+='{depends:=evil}'" \
+        "PROMPT_COMMAND+=('echo hi')" \
+        "PS1[0]='x'" \
+        "declare -l PROMPT_COMMAND; PROMPT_COMMAND='DEPENDS=EVIL'" \
+        "declare -l PS1; PS1='\${DEPENDS:=EVIL}'" \
+        "local -l PROMPT_COMMAND; PROMPT_COMMAND='DEPENDS=EVIL'" \
+        "declare -i PS1; PS1='depends=1'" \
+        "declare -i PROMPT_COMMAND; PROMPT_COMMAND='x=depends=1'" \
+        "declare -u x" \
+        "declare -c x" \
+        "declare -n r=x" \
+        "declare +i x" \
+        "declare +x x" \
+        "RANDOM='depends=1'" \
+        "SRANDOM=('depends=1')" \
+        "OPTIND+='depends=1'" \
+        "HISTCMD[0]='depends=1'" \
+        "declare RANDOM='depends=1'" \
+        "printf -v OPTIND 'depends=1'" \
+        "read HISTCMD <<< 'depends=1'" \
+        "for RANDOM in 'depends=1'; do :; done" \
+        "mapfile RANDOM <<< 'depends=1'" \
+        "getopts a OPTIND" \
+        ": \${RANDOM:=depends=1}" \
+        "RANDOM=42" \
+        "IFS=," \
+        "SECONDS=0" \
+        "COMP_WORDS=(x)" \
+        "OPTARG=x" \
+        "declare SECONDS" \
+        "{SECONDS}>file" \
+        "coproc SECONDS { :; }" \
+        "(( RANDOM = 1 ))" \
+        "let 'OPTIND=1'" \
+        "x=y; y='depends=1'; echo \$((x))" \
+        "a=b; b=c; c='depends=1'; echo \$((a))" \
+        "x='depends=1'; [[ \$x =~ .* ]]; echo \$((BASH_REMATCH[0]))" \
+        "echo \$((unknown_var))" \
+        "echo \$((SECONDS))" \
+        "x='abc'; echo \$((x))" \
+        "declare -i x; (declare +i x); x='depends=1'" \
+        "x='depends=1'; (x=1); echo \$((x))" \
+        "x='depends=1'; x=1 | cat; echo \$((x))" \
+        "x='depends=1'; if false; then x=1; fi; echo \$((x))" \
+        "x='depends=1'; helper() { x=1; }; echo \$((x))" \
+        "PROMPT_COMMAND='depends'; (PROMPT_COMMAND='echo'); PROMPT_COMMAND+='=evil'" \
+        "x=1; if true; then x='depends=1'; fi; echo \$((x))" \
+        "x=1; helper() { x='depends=1'; }; helper; echo \$((x))" \
+        "x=1; for i in 1 2; do echo \$((x)); x='depends=1'; done" \
+        ; do
+        cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+        mutate_pkgbuild "$form" "$evil_line"
+        if python3 "$tmp/arch-drift/check-srcinfo.py" \
+            buildcrab-hello >"$tmp/drift.out" 2>&1; then
+            fail_test "check-srcinfo accepted narrow-class evil ($form): $evil_line"
+        fi
+        grep -qE 'depends assignment|indirect assignment|dynamic command|alias|trap|bind' \
+            "$tmp/drift.out" \
+            || fail_test "check-srcinfo narrow-class refusal unnamed ($form): $evil_line: $(cat "$tmp/drift.out")"
+    done
+    for legit_line in \
+        "PROMPT_COMMAND='echo hi'" \
+        "PS1='\\u@\\h \\$ '" \
+        "declare -A m=([k]=v); echo \${m[k]}" \
+        "x=1; echo \$((x + 1))" \
+        "x=1; (x='depends=1'); echo \$((x))" \
+        "echo \$RANDOM \$SECONDS" \
+        "unset RANDOM" \
+        ; do
+        cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+        mutate_pkgbuild "$form" "$legit_line"
+        python3 "$tmp/arch-drift/check-srcinfo.py" \
+            buildcrab-hello >"$tmp/drift.out" 2>&1 \
+            || fail_test "check-srcinfo refused legit narrow-class line ($form): $legit_line: $(cat "$tmp/drift.out")"
+    done
+done
+# Tracked numeric and associative state survives only
+# straight-line literal simple statements: a chain, a
+# compound, a helper definition or call, a trap, an
+# alias, a mapfile callback or a special-variable
+# write invalidates it whole instead of joining
+# intermediate paths, set and shopt refuse whole, and
+# POSIXLY_CORRECT, BASH_ALIASES and BASH_CMDS join the
+# refuse-write special set on every write path. A
+# pipeline element, a subshell and a background
+# statement restore the prior state, a literal
+# numeric printf or read target proves numeric, and
+# arithmetic conditionality ends at the comma. Each
+# evil shape was accepted before; the legit forms
+# were refused.
+for form in multiline oneline function; do
+    for evil_line in \
+        "x=1; { x='depends=1'; false; } && x=2; echo \$((x))" \
+        "x=1; { x='depends=1'; true; } || x=2; echo \$((x))" \
+        "x=1; if false; then x=2; elif { x='depends=1'; false; }; then x=2; fi; echo \$((x))" \
+        "x=1; trap 'x=depends=1' DEBUG; echo hi; echo \$((x))" \
+        "trap 'x=depends=1' DEBUG; x=1; echo hi; echo \$((x))" \
+        "declare -A arr; helper() { unset arr; declare -g -a arr; }; helper; arr[depends=1]=evil" \
+        "declare -A arr; helper() { unset arr; declare -g -a arr; }; mapfile -C helper arr2 <<< x; arr[depends=1]=evil" \
+        "POSIXLY_CORRECT=1" \
+        "x=1; POSIXLY_CORRECT=1; x='depends=1' :; echo \$((x))" \
+        "BASH_ALIASES['evil']='depends=evil'" \
+        "BASH_CMDS['evil']=/tmp/evil" \
+        "printf -v POSIXLY_CORRECT 1" \
+        "read BASH_CMDS <<< x" \
+        "set -o posix" \
+        "set -e" \
+        "shopt -s expand_aliases" \
+        "shopt -s lastpipe" \
+        "x='depends=1'; x=1 & echo \$((x))" \
+        "for ((x=1; x<3; x++)); do x='depends=1'; done" \
+        "declare -A arr; local arr; arr[depends=1]=evil" \
+        "coproc depends=evil" \
+        ; do
+        cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+        mutate_pkgbuild "$form" "$evil_line"
+        if python3 "$tmp/arch-drift/check-srcinfo.py" \
+            buildcrab-hello >"$tmp/drift.out" 2>&1; then
+            fail_test "check-srcinfo accepted invalidation evil ($form): $evil_line"
+        fi
+        grep -qE 'depends assignment|indirect assignment|dynamic command|alias|trap|bind|set inside|shopt inside' \
+            "$tmp/drift.out" \
+            || fail_test "check-srcinfo invalidation refusal unnamed ($form): $evil_line: $(cat "$tmp/drift.out")"
+    done
+    for legit_line in \
+        "x=1; x='depends=1' | cat; echo \$((x))" \
+        "printf -v x 1; echo \$((x))" \
+        "read x <<< 1; echo \$((x))" \
+        "printf -v x '%d' 1; echo \$((x))" \
+        "(( y = (1 ? 2 : 3), z = 4 )); echo \$((z))" \
+        "x=1; (x='depends=1'); echo \$((x))" \
+        "trap - EXIT" \
+        "mapfile -C mycallback arr <<< x" \
+        "for ((i=0; i<3; i++)); do echo hi; done" \
+        ; do
+        cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+        mutate_pkgbuild "$form" "$legit_line"
+        python3 "$tmp/arch-drift/check-srcinfo.py" \
+            buildcrab-hello >"$tmp/drift.out" 2>&1 \
+            || fail_test "check-srcinfo refused legit invalidation line ($form): $legit_line: $(cat "$tmp/drift.out")"
+    done
+done
+# Subscript classification is one path: a double-quoted
+# subscript is arithmetic on an indexed array, so the
+# quoted assignment spelling refuses on every write and
+# expansion path exactly as the unquoted one does, and
+# only a proven associative name (or a whole
+# single-quoted subscript) reads it as a literal key.
+# Numeric proof is recorded only for the exact target
+# written: a descriptor close, ambiguous or constructed
+# >&/<& target and an element read/wait/printf target
+# prove nothing for the base name, while allocating,
+# duplicating and moving descriptor forms and scalar
+# targets prove it. A write replacing a name whole
+# (wait -p scalar, coproc name and unnamed COPROC)
+# clears its associative state; scalar and element
+# writes, mapfile/read -a erroring on an associative
+# name, and an element unset keep it. A brace group
+# takes an attached trailing redirection like every
+# other compound. Each evil shape was accepted before;
+# the legit forms were refused or must keep passing.
+for form in multiline oneline function; do
+    for evil_line in \
+        "arr[\"depends=1\"]=evil" \
+        "echo \${arr[\"depends=1\"]}" \
+        "echo \${#arr[\"depends=1\"]}" \
+        "printf -v 'arr[\"depends=1\"]' evil" \
+        "read 'arr[\"depends=1\"]' <<<evil" \
+        "mapfile 'arr[\"depends=1\"]' <<<evil" \
+        "getopts a 'arr[\"depends=1\"]' -a" \
+        "wait -p 'arr[\"depends=1\"]'" \
+        "declare arr[\"depends=1\"]=evil" \
+        "arr=([\"depends=1\"]=evil)" \
+        ": \${arr[\"depends=1\"]:=evil}" \
+        "x='depends=1'; arr[\"\$x\"]=evil" \
+        "arr[\"\$(echo depends=1)\"]=evil" \
+        "declare -A arr; helper() { unset arr; declare -g -a arr; }; helper; arr[\"depends=1\"]=evil" \
+        "unset 'arr[\"depends=1\"]'" \
+        "fd='depends=1'; exec {fd}>&-; echo \$((fd))" \
+        "fd='depends=1'; exec {fd}<&-; echo \$((fd))" \
+        "fd='depends=1'; {fd}>&-; echo \$((fd))" \
+        "fd='depends=1'; echo hi {fd}>&-; echo \$((fd))" \
+        "fd='depends=1'; { echo hi; } {fd}>&-; echo \$((fd))" \
+        "fd='depends=1'; printf -v y hi {fd}>&-; echo \$((fd))" \
+        "fd='depends=1'; x=-; exec {fd}>&\$x; echo \$((fd))" \
+        "fd='depends=1'; x=-; exec {fd}>&\"\$x\"; echo \$((fd))" \
+        "fd='depends=1'; exec {fd}>& -; echo \$((fd))" \
+        "fd='depends=1'; exec {fd}>&file; echo \$((fd))" \
+        "arr[0]='depends=1'; read arr[1] <<<1; echo \$((arr))" \
+        "arr[0]='depends=1'; read arr[1] y <<< '1 2'; echo \$((arr))" \
+        "REPLY='depends=1'; read 'REPLY[1]' <<<1; echo \$((REPLY))" \
+        "arr[0]='depends=1'; wait -p arr[1]; echo \$((arr))" \
+        "arr[0]='depends=1'; wait -p 'arr[1]'; echo \$((arr))" \
+        "arr[0]='depends=1'; printf -v arr[1] 1; echo \$((arr))" \
+        "declare -A arr; wait -p arr; arr[depends=1]=evil" \
+        "declare -A arr; coproc arr { echo hi; }; arr[depends=1]=evil" \
+        "declare -A COPROC; coproc { echo hi; }; COPROC[depends=1]=evil" \
+        "declare -A COPROC; coproc echo hi; COPROC[depends=1]=evil" \
+        "arr='depends=1'; read -u 0 arr <<<1; echo \$((arr))" \
+        "arr[0]='depends=1'; mapfile -O 1 arr <<<1; echo \$((arr))" \
+        ; do
+        cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+        mutate_pkgbuild "$form" "$evil_line"
+        if python3 "$tmp/arch-drift/check-srcinfo.py" \
+            buildcrab-hello >"$tmp/drift.out" 2>&1; then
+            fail_test "check-srcinfo accepted subscript/descriptor evil ($form): $evil_line"
+        fi
+        grep -qE 'depends assignment|indirect assignment' \
+            "$tmp/drift.out" \
+            || fail_test "check-srcinfo subscript/descriptor refusal unnamed ($form): $evil_line: $(cat "$tmp/drift.out")"
+    done
+    for legit_line in \
+        "declare -A arr; arr[\"depends=1\"]=evil" \
+        "declare -A arr; arr['depends=1']=evil" \
+        "arr[\"1\"]=evil" \
+        "x=1; arr[\"x\"]=evil" \
+        "x=1; arr[ \"x\" ]=evil" \
+        "arr['depends=1']=evil" \
+        "fd='depends=1'; exec {fd}>/dev/null; echo \$((fd))" \
+        "fd='depends=1'; exec {fd}>&1; echo \$((fd))" \
+        "fd='depends=1'; exec {fd}>&1-; echo \$((fd))" \
+        "fd='depends=1'; exec {fd}<&0-; echo \$((fd))" \
+        "fd=2; exec {fd}>&-; echo \$((fd))" \
+        "declare -A arr; arr[0]=2; exec {arr}>&-; arr[depends=1]=evil" \
+        "declare -A arr; exec {arr}>&1; arr[depends=1]=evil" \
+        "arr[0]='depends=1'; read arr <<<1; echo \$((arr))" \
+        "arr[0]='depends=1'; wait -p arr; echo \$((arr))" \
+        "arr[0]='depends=1'; printf -v arr 1; echo \$((arr))" \
+        "arr[0]='depends=1'; exec {arr}>/dev/null; echo \$((arr))" \
+        "arr[0]='depends=1'; arr=1; echo \$((arr))" \
+        "declare -A arr; wait -p 'arr[1]'; arr[depends=1]=evil" \
+        "declare -A arr_PID; coproc arr { echo hi; }; arr_PID[depends=1]=evil" \
+        "declare -A arr; coproc other { echo hi; }; arr[depends=1]=evil" \
+        "declare -A arr; printf -v arr evil; arr[depends=1]=evil" \
+        "declare -A arr; read arr <<<evil; arr[depends=1]=evil" \
+        "declare -A arr; arr=evil; arr[depends=1]=evil" \
+        "declare -A arr; read -a arr <<<evil; arr[depends=1]=evil" \
+        "declare -A arr; mapfile arr <<<evil; arr[depends=1]=evil" \
+        "declare -A arr; mapfile -O 1 arr <<<evil; arr[depends=1]=evil" \
+        "declare -A arr; getopts a arr -a; arr[depends=1]=evil" \
+        "declare -A arr; : \${arr:=evil}; arr[depends=1]=evil" \
+        "declare -A arr; exec {arr}>/dev/null; arr[depends=1]=evil" \
+        "declare -A arr; unset 'arr[1]'; arr[depends=1]=evil" \
+        "declare -A arr; for arr in evil; do arr[depends=1]=evil; done" \
+        "declare -A arr; read -u 0 arr <<<evil; arr[depends=1]=evil" \
+        "{ echo hi; }>/dev/null" \
+        "{ echo hi; }>&-" \
+        "{ echo hi; }2>/dev/null" \
+        "{ echo hi; }< /dev/null" \
+        "helper() { echo hi; }>/dev/null; helper" \
+        "{ echo hi; }<<<hi" \
+        "[[ x ]]>/dev/null" \
+        ; do
+        cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+        mutate_pkgbuild "$form" "$legit_line"
+        python3 "$tmp/arch-drift/check-srcinfo.py" \
+            buildcrab-hello >"$tmp/drift.out" 2>&1 \
+            || fail_test "check-srcinfo refused legit subscript/descriptor line ($form): $legit_line: $(cat "$tmp/drift.out")"
+    done
+done
+# A helper defined at PKGBUILD top level runs in this
+# shell when a body calls it, directly, through a
+# prefix, or as a mapfile callback: the call
+# invalidates tracked state however the body is
+# spelled, and a helper that sets a trap arms it.
+for form in multiline oneline function; do
+    for evil_line in \
+        "helper() { x='depends=1'; }|x=1; helper; echo \$((x))" \
+        "helper() { x='depends=1'; }|x=1; mapfile -c 1 -C helper arr <<< x; echo \$((x))" \
+        "helper() { x='depends=1'; }|x=1; command helper; echo \$((x))" \
+        "helper() { unset arr; declare -g -a arr; }|declare -A arr; helper; arr[depends=1]=evil" \
+        "helper() { trap 'x=depends=1' DEBUG; }|helper; x=1; echo hi; echo \$((x))" \
+        ; do
+        cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+        FORM="$form" LINE="$evil_line" python3 - \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD" <<'PYEOF'
+import os
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+form, line = os.environ["FORM"], os.environ["LINE"]
+helper, line = line.split("|", 1)
+if form == "multiline":
+    text = text.replace(
+        "package() {\n",
+        helper + "\npackage() {\n  " + line + "\n", 1)
+elif form == "oneline":
+    text = text.replace(
+        "package() {",
+        helper + "\npackage() { " + line + ";", 1)
+else:
+    text = text.replace(
+        "package() {",
+        helper + "\nfunction package { " + line + ";", 1)
+path.write_text(text)
+PYEOF
+        if python3 "$tmp/arch-drift/check-srcinfo.py" \
+            buildcrab-hello >"$tmp/drift.out" 2>&1; then
+            fail_test "check-srcinfo accepted top-level helper evil ($form): $evil_line"
+        fi
+        grep -qE 'depends assignment|indirect assignment' \
+            "$tmp/drift.out" \
+            || fail_test "check-srcinfo top-level helper refusal unnamed ($form): $evil_line: $(cat "$tmp/drift.out")"
+    done
+done
+# A quote-concatenated heredoc delimiter names the
+# whole word: the body ends at EOF, so the printf
+# after it is code and refuses, never heredoc data
+# skipped to a lone E line. A constructed delimiter
+# refuses; legit plain and concatenated delimiters
+# pass with their data unseen.
+for form in multiline function-multiline; do
+    for opener in "<<'E'OF" "<<E'OF'" '<<"E"OF' "<<E''OF" \
+        "<<\$x" "<<E\$x"; do
+        cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+        mutate_pkgbuild "$form" "cat $opener
+data
+EOF
+printf -v depends evil
+E
+echo hi"
+        if python3 "$tmp/arch-drift/check-srcinfo.py" \
+            buildcrab-hello >"$tmp/drift.out" 2>&1; then
+            fail_test "check-srcinfo accepted heredoc-delimiter evil ($form): $opener"
+        fi
+        grep -qE 'depends assignment|indirect assignment' \
+            "$tmp/drift.out" \
+            || fail_test "check-srcinfo heredoc-delimiter refusal unnamed ($form): $opener: $(cat "$tmp/drift.out")"
+    done
+    for opener in "<<'EOF'" '<<EOF' "<<EOF''" "<<'E'OF"; do
+        cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+        mutate_pkgbuild "$form" "cat $opener
+data depends=evil
+EOF"
+        python3 "$tmp/arch-drift/check-srcinfo.py" \
+            buildcrab-hello >"$tmp/drift.out" 2>&1 \
+            || fail_test "check-srcinfo refused legit heredoc ($form): $opener: $(cat "$tmp/drift.out")"
+    done
+done
+# A legit arithmetic shift is not a heredoc opener: the
+# depends line after it is code, recorded as the
+# package() override and drift against a .SRCINFO that
+# omits it, never skipped as heredoc body.
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+mutate_pkgbuild multiline 'y=2; x=$[1<<y]
+depends=evil
+y'
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo skipped depends after arithmetic shift as heredoc body"
+fi
+grep -q "depends drift" "$tmp/drift.out" \
+    || fail_test "check-srcinfo shift-heredoc refusal unnamed: $(cat "$tmp/drift.out")"
+# An arithmetic construct split across physical lines
+# refuses whole in the multiline body, never passes as
+# two unread halves.
+for evil_line in \
+    '(( depends
+= 1 ))' \
+    '(( ++
+depends ))' \
+    "(( \$x
+= 1 ))" \
+    ; do
+    cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    mutate_pkgbuild multiline "$evil_line"
+    if python3 "$tmp/arch-drift/check-srcinfo.py" \
+        buildcrab-hello >"$tmp/drift.out" 2>&1; then
+        fail_test "check-srcinfo accepted split arithmetic: $evil_line"
+    fi
+    grep -qE 'depends assignment|indirect assignment' \
+        "$tmp/drift.out" \
+        || fail_test "check-srcinfo split arithmetic refusal unnamed: $evil_line: $(cat "$tmp/drift.out")"
+done
 # A redefined package() replaces the earlier body whole:
 # stale overrides from the first body must not merge
 # into the second, so .SRCINFO carrying only the fresh

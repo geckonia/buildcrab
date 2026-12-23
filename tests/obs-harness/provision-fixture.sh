@@ -128,15 +128,19 @@ PACKAGES=("${selected_packages[@]}")
 export DOD_ALLOWED_PACKAGES
 
 # Every fixture file provision uploads is required,
-# with its exact identity, before any PUT: the project
-# config carries a directive; each selected package's
-# spec names that package and its changes carries a
-# changelog header; a _multibuild declaration exists
+# with its exact identity, before any PUT, modelled
+# whole by the shared fixture_model validator: the
+# project config follows the directive grammar; each
+# selected package's spec parses under rpmspec as that
+# package with no conditional or parse-time executable
+# construct, and its changes carries a valid dated
+# entry with a body; a _multibuild declaration exists
 # exactly when flavor identities are selected and
-# declares exactly those flavors, whole-document. The
-# shared XML model the evidence parsers judge with is
-# required too, on every tier, providing the parsers
-# and the modelled arches the fixture arch must name.
+# declares exactly those flavors. The shared XML model
+# the evidence parsers judge with is required too, on
+# every tier, probed in both directions and naming
+# exactly the modelled arches the fixture arch must
+# belong to.
 # A missing, empty, or wrong declaration fails here
 # with its path; it never uploads the base package and
 # continues toward a build identity it never declared,
@@ -153,53 +157,533 @@ require_fixture_file() {
         exit 1
     fi
 }
+require_fixture_file "$SCRIPT_DIR/fixture_model.py" \
+    "the fixture model"
+# The shared fixture-content validator is itself probed
+# in both directions before it judges anything: a stub
+# that accepts every spec, config, changes, arch set, or
+# evidence model (or refuses the valid forms) fails here
+# naming its path, never after partial provisioning.
+if ! budget_run_bounded 30 python3 /dev/fd/3 \
+    "$SCRIPT_DIR" 3<<'PYEOF'
+import sys
+import types
+
+sys.path.insert(0, sys.argv[1])
+import fixture_model as fm
+
+valid_spec = (
+    "Name: pkg\nVersion: 1.0\nRelease: 1\nSummary: x\n"
+    "License: MIT\n"
+    "\n%description\nx\n")
+if fm.spec_problems(valid_spec, "pkg"):
+    sys.exit(1)
+for good_spec in (
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec,
+        valid_spec.replace(
+            "Summary:", "Epoch: 1\nSummary:"),
+        valid_spec.replace(
+            "Summary:",
+            "ExcludeArch: s390x\nExclusiveArch: x86_64\n"
+            "ExcludeOS: darwin\nExclusiveOS: linux\n"
+            "BuildArch: noarch\nBuildRequires: python3-base\n"
+            "Requires(pre): bash\nSummary:"),
+        valid_spec.replace(
+            "Summary: x", "Summary: 100%%"),
+        valid_spec.replace(
+            "%description\nx\n",
+            "%description\nBuild fails in %build "
+            "by design\nx\n"),
+        valid_spec + "%package sub\nSummary: y\n"
+        "%description sub\ny\n%files sub\n",
+        valid_spec + "%package sub\nSummary: y\n"
+        "Requires: %{name} = %{version}-%{release}\n"
+        "%description sub\ny\n%files sub\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%build\necho %{flavor}\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%post\necho %{flavor}\n"
+        "%triggerin -- pkg\necho %{flavor}\n",
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "%description\nx\n",
+            "%description\nthe %{flavor} flavor\n"),
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%files\n/usr/share/%{flavor}\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%changelog\n"
+        "* Wed Dec 17 2025 Harness - 1.0-1\n"
+        "- flavor %{flavor} here\n"):
+    if fm.spec_problems(good_spec, "pkg"):
+        sys.exit(1)
+for bad_spec in (
+        "%if 0\nName: pkg\n%endif\nName: other\n"
+        "Version: 1.0\nRelease: 1\nSummary: x\n"
+        "\n%description\nx\n",
+        valid_spec.replace(
+            "Name: pkg\n", "Name: pkg\nName: other\n"),
+        valid_spec.replace(
+            "%description\nx\n",
+            "%description\nName: other\n"),
+        valid_spec.replace(
+            "Version:", "name: other\nVersion:"),
+        valid_spec.replace(
+            "Version:", " Name: other\nVersion:"),
+        valid_spec.replace(
+            "Version:", "Name : other\nVersion:"),
+        valid_spec.replace(
+            "Summary:", "Epoch: banana\nSummary:"),
+        valid_spec.replace(
+            "Name: pkg",
+            "Name: %{!?obs:pkg}%{?obs:other}"),
+        valid_spec.replace(
+            "Release: 1", "Release: 1%{?dist}"),
+        valid_spec.replace(
+            "Summary: x",
+            "Summary: %{lua:print(\"x\")}"),
+        valid_spec.replace(
+            "Summary: x", "Summary: %(echo x)"),
+        "%include /dev/null\n" + valid_spec,
+        valid_spec.replace(
+            "Name: pkg",
+            "Name: pkg%{expand:%%{?obs:-other}}"),
+        "%global cond %%{?obs:-other}\n"
+        + valid_spec.replace(
+            "Name: pkg", "Name: pkg%{cond}"),
+        valid_spec.replace(
+            "Release: 1", "Release: 1%?dist"),
+        valid_spec.replace(
+            "Release: 1",
+            "Release: 1%{defined:dist}"),
+        valid_spec.replace(
+            "Summary: x",
+            "Summary: %{expand:%%(echo x)}"),
+        valid_spec.replace(
+            "Summary: x",
+            "Summary: %{nil}%include /dev/null"),
+        valid_spec.replace(
+            "Summary: x",
+            'Summary: %{lua print("x")}'),
+        valid_spec.replace(
+            "Summary: x", 'Summary: %lua print("x")'),
+        valid_spec.replace(
+            "Name: pkg",
+            'Name: pkg%{expr:1?"-other":""}'),
+        "%{global:cond %%{?obs:-other}}\n"
+        + valid_spec.replace(
+            "Name: pkg", "Name: pkg%{cond}"),
+        "%{load:/dev/null}\n" + valid_spec,
+        valid_spec + "%package -n totally-other\n"
+        "Summary: y\n%description -n totally-other\ny\n"
+        "%files -n totally-other\n",
+        valid_spec.replace(
+            "Summary: x",
+            "Summary: x %define flavor evil"),
+        valid_spec.replace(
+            "%description\nx\n",
+            "%description\nx %define name other\n"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        "%define flavor evil\n" + valid_spec,
+        "%define flavor pkg\n" + valid_spec.replace(
+            "Name: pkg", "Name: %{flavor}"),
+        "%define flavor 9\n" + valid_spec.replace(
+            "Version: 1.0", "Version: 1%{flavor}"),
+        "%define flavor 9\n" + valid_spec.replace(
+            "Version: 1.0", " version : 1%{flavor}"),
+        "%define flavor 9\n" + valid_spec.replace(
+            "Release: 1", "Release: %{flavor}"),
+        "%define flavor 2\n" + valid_spec.replace(
+            "Summary:", " epoch : %{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "ExcludeArch: %{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            " excludearch : %{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "ExclusiveArch: %{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:", "ExcludeOS: %{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "ExclusiveOS: %{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "BuildArch: x86_64 %{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "BuildArchitectures: x86_64 %{flavor}\n"
+            "Summary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "BuildRequires: pkg-%{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "Requires: pkg-%{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            " requires(pre) : pkg-%{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:", "PreReq: pkg-%{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "Provides: pkg-%{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "Obsoletes: pkg-%{flavor} = 1.0\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "Conflicts: pkg-%{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "Recommends: pkg-%{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "Suggests: pkg-%{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "Supplements: pkg-%{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "Enhances: pkg-%{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "BuildConflicts: pkg-%{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "OrderWithRequires: pkg-%{flavor}\n"
+            "Summary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "Source0: pkg-%{flavor}.tar.gz\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:", "Patch0: %{flavor}.patch\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary: x", "Summary: x %{flavor}"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "License: MIT", "License: %{flavor}"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "URL: https://example.invalid/%{flavor}\n"
+            "Summary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:", "Group: %{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:", "BuildRoot: %{flavor}\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            " source0 : %{flavor}.tar.gz\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary: x",
+            "Summary(fr): x %{flavor}\nSummary: x"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "Source0: %%%{flavor}.tar.gz\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "Summary:",
+            "Source0: %flavor.tar.gz\nSummary:"),
+        "%define flavor @BUILD_FLAVOR@\n# %{flavor}\n"
+        + valid_spec,
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%package sub\nSummary: %{flavor}\n"
+        "%description sub\ny\n%files sub\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%package sub\nSummary: y\n"
+        "Source0: %{flavor}\n"
+        "%description sub\ny\n%files sub\n",
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "%description\nx\n",
+            "%description\nSummary: %{flavor}\nx\n"),
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%changelog\n"
+        "* Wed Dec 17 2025 Harness - 1.0-1\n- x\n"
+        "Summary: %{flavor}\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%triggerin -- pkg-%{flavor}\necho hi\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%triggerun -- pkg-%{flavor}\necho hi\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%filetriggerin -- /%{flavor}\necho hi\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%transfiletriggerin -- /%{flavor}\necho hi\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%post -p /bin/%{flavor}\necho hi\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%post -p /bin/%flavor\necho hi\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%verifyscript -p /bin/%{flavor}\necho hi\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%files -f %{flavor}\n",
+        "%define flavor extra\n" + valid_spec
+        + "%package -n pkg-%{flavor}\nSummary: y\n"
+        "%description -n pkg-extra\ny\n"
+        "%files -n pkg-extra\n",
+        "%define flavor sub\n" + valid_spec
+        + "%package sub\nSummary: y\n"
+        "%description %{flavor}\ny\n%files sub\n",
+        "%define flavor sub\n" + valid_spec
+        + "%package sub\nSummary: y\n"
+        "%description sub\ny\n%files %{flavor}\n",
+        "%define flavor extra\n" + valid_spec
+        + "%package -n pkg-extra\nSummary: y\n"
+        "%description -n pkg-extra\ny\n"
+        "%files -n pkg-%{flavor}\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%prep %{flavor}\necho hi\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%build %{flavor}\necho hi\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%changelog %{flavor}\n"
+        "* Wed Dec 17 2025 Harness - 1.0-1\n- x\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%files\n%doc %{flavor}\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%files\n%license %{flavor}\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%files\n%config /etc/%{flavor}\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%files\n%dir /%{flavor}\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%files\n%attr(0644,root,root) /%{flavor}\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%files\n%attr(-,-,%{flavor}) /x\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%files\n%defattr(-,root,%{flavor})\n",
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+        + "%build\n%doc %{flavor}\n",
+        "%define flavor @BUILD_FLAVOR@\n"
+        + valid_spec.replace(
+            "%description\nx\n",
+            "%description\n%doc %{flavor}\nx\n"),
+        valid_spec + "%package sub\nSummary: y\n"
+        "Version: %{version}\n"
+        "%description sub\ny\n%files sub\n",
+        "%define flavor 9\n" + valid_spec.replace(
+            "%description\nx\n",
+            "%description\nVersion: %{flavor}\nx\n"),
+        valid_spec.replace(
+            "Version: 1.0", "Version: 1%%0"),
+        valid_spec.replace(
+            "Summary: x",
+            "Summary: x %package -n totally-other"),
+        valid_spec.replace(
+            "Summary: x", "Summary: x %description"),
+        "Name: pkg\n"):
+    if not fm.spec_problems(bad_spec, "pkg"):
+        sys.exit(1)
+# Literal substitution tokens refuse in the same
+# metadata positions as the flavor macro, for both
+# tokens recipe substitution replaces; the exact
+# %define flavor @BUILD_FLAVOR@ line beside them
+# stays exempt, and plain body and free-text lines
+# keep the literal token as content.
+for token in ("@BUILD_FLAVOR@", "@OBS_PACKAGE@"):
+    for good_spec in (
+            "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+            + "%build\necho " + token + "\n",
+            "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+            + "%post\necho " + token + "\n",
+            "%define flavor @BUILD_FLAVOR@\n"
+            + valid_spec.replace(
+                "%description\nx\n",
+                "%description\nthe " + token + " token\n"),
+            "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+            + "%files\n/usr/share/" + token + "\n",
+            "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+            + "%changelog\n"
+            "* Wed Dec 17 2025 Harness - 1.0-1\n"
+            "- token " + token + " here\n"):
+        if fm.spec_problems(good_spec, "pkg"):
+            sys.exit(1)
+    for bad_spec in (
+            "%define flavor @BUILD_FLAVOR@\n"
+            + valid_spec.replace(
+                "Summary: x", "Summary: x " + token),
+            "%define flavor @BUILD_FLAVOR@\n"
+            + valid_spec.replace(
+                "Name: pkg", "Name: pkg-" + token),
+            "%define flavor @BUILD_FLAVOR@\n"
+            + valid_spec.replace(
+                "Summary:",
+                "Source0: pkg-" + token + ".tar.gz\nSummary:"),
+            "%define flavor @BUILD_FLAVOR@\n"
+            + valid_spec.replace(
+                "Summary:",
+                "Requires: pkg-" + token + "\nSummary:"),
+            "%define flavor @BUILD_FLAVOR@\n"
+            + valid_spec.replace(
+                "Summary:",
+                "ExclusiveArch: " + token + "\nSummary:"),
+            "%define flavor @BUILD_FLAVOR@\n# " + token + "\n"
+            + valid_spec,
+            "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+            + "%triggerin -- pkg-" + token + "\necho hi\n",
+            "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+            + "%post -p /bin/" + token + "\necho hi\n",
+            "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+            + "%files -f " + token + "\n",
+            "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+            + "%package -n pkg-" + token + "\nSummary: y\n"
+            "%description -n pkg-extra\ny\n"
+            "%files -n pkg-extra\n",
+            "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+            + "%package sub\nSummary: " + token + "\n"
+            "%description sub\ny\n%files sub\n",
+            "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+            + "%package sub\nSummary: y\n"
+            "Source0: " + token + "\n"
+            "%description sub\ny\n%files sub\n",
+            "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+            + "%package sub\nSummary: y\n" + token + "\n"
+            "%description sub\ny\n%files sub\n",
+            "%define flavor @BUILD_FLAVOR@\n"
+            + valid_spec.replace(
+                "%description\nx\n",
+                "%description\nSummary: " + token + "\nx\n"),
+            "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+            + "%files\n%doc " + token + "\n",
+            "%define flavor @BUILD_FLAVOR@\n" + valid_spec
+            + "%build " + token + "\necho hi\n"):
+        if not fm.spec_problems(bad_spec, "pkg"):
+            sys.exit(1)
+for bad_spec in (
+        "%define flavor @OBS_PACKAGE@\n" + valid_spec,
+        "%define flavor x@BUILD_FLAVOR@\n" + valid_spec,
+        "%define flavor @BUILD_FLAVOR@-extra\n" + valid_spec,
+        "%define flavor @OBS_PACKAGE@-extra\n" + valid_spec):
+    if not fm.spec_problems(bad_spec, "pkg"):
+        sys.exit(1)
+valid_changes = (
+    "---\nWed Dec 17 12:00:00 UTC 2025 - Harness\n"
+    "\n- corpus package\n")
+if fm.changes_problems(valid_changes):
+    sys.exit(1)
+if not fm.changes_problems(
+        "---\nWed Feb 99 99:99:99 UTC 2025 - Nobody\n"):
+    sys.exit(1)
+if not fm.changes_problems(
+        "---\nWed Dec 17 12:00:00 BANANA 2025 - Harness\n"
+        "\n- corpus package\n"):
+    sys.exit(1)
+if fm.config_problems("Macros:\n%define _x 1\n:Macros\n"):
+    sys.exit(1)
+if fm.config_problems("Prefer: pkg\n"):
+    sys.exit(1)
+for bad_config in ("garbage!!! not a directive\n",
+                   "# only a comment\n",
+                   "Arch: banana\n",
+                   "Prefer: !!! ###\n",
+                   "Macros:\n%define _x 1\n",
+                   "%if\nPrefer: pkg\n%endif\n",
+                   "%if 1\nPrefer: a\n%else\nPrefer: b\n"
+                   "%else\nPrefer: c\n%endif\n"):
+    if not fm.config_problems(bad_config):
+        sys.exit(1)
+if fm.validated_arches(fm.MODELLED_ARCHES) is None:
+    sys.exit(1)
+if fm.validated_arches(sorted(fm.MODELLED_ARCHES)) is None:
+    sys.exit(1)
+for bad_arches in ("x86_64",
+                   set(fm.MODELLED_ARCHES) | {"banana"},
+                   set(fm.MODELLED_ARCHES) | {"src"},
+                   set(fm.MODELLED_ARCHES) - {"noarch"}):
+    if fm.validated_arches(bad_arches) is not None:
+        sys.exit(1)
+accept_all = types.SimpleNamespace(
+    ARCHES=set(fm.MODELLED_ARCHES),
+    parse_xml_document=lambda data: (object(), None),
+    dod_waiting=lambda root, packages, expect,
+    allowed=(): [],
+    buildinfo_modelled=lambda root, expect: True)
+if not fm.model_problems(accept_all, "x86_64"):
+    sys.exit(1)
+inverse = types.SimpleNamespace(
+    ARCHES=set(fm.MODELLED_ARCHES),
+    parse_xml_document=lambda data: (
+        (None, "malformed") if data == b"<resultlist>"
+        else (object(), None)),
+    dod_waiting=lambda root, packages, expect,
+    allowed=(): ["always waiting"],
+    buildinfo_modelled=lambda root, expect: False)
+if not fm.model_problems(inverse, "x86_64"):
+    sys.exit(1)
+PYEOF
+then
+    echo "fixture model does not model fixture content" \
+        "whole: $SCRIPT_DIR/fixture_model.py" >&2
+    exit 1
+fi
 require_fixture_file "$TUMBLEWEED_CONF" "the project config"
-if ! budget_run_bounded 30 grep -qaE \
-    '^[[:space:]]*[^#[:space:]]' "$TUMBLEWEED_CONF"; then
-    echo "project config carries no directive:" \
+if ! budget_run_bounded 30 python3 /dev/fd/3 \
+    "$SCRIPT_DIR" "$TUMBLEWEED_CONF" 3<<'PYEOF'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import fixture_model
+
+try:
+    with open(sys.argv[2], encoding="utf-8") as handle:
+        text = handle.read()
+except (OSError, UnicodeDecodeError):
+    sys.exit(1)
+if fixture_model.config_problems(text):
+    sys.exit(1)
+PYEOF
+then
+    echo "project config carries no modelled directive:" \
         "$TUMBLEWEED_CONF" >&2
     exit 1
 fi
 require_fixture_file "$SCRIPT_DIR/obs_model.py" "the harness model"
 # Importable is not sufficient: the model must provide
-# the evidence parsers provision judges with, reject
-# unmodelled documents, and name the modelled arches
-# the fixture arch belongs to, or a wrong-content
-# model fails only after every PUT.
+# the evidence parsers provision judges with, name
+# exactly the modelled arches the fixture arch belongs
+# to, and answer both ways -- a modelled document
+# accepted and ready, an unmodelled or waiting one
+# refused -- or a wrong-content model (accept-all or
+# inverse) fails only after every PUT.
 if ! budget_run_bounded 30 python3 /dev/fd/3 \
     "$SCRIPT_DIR" "$ARCH" 3<<'PYEOF'
-import re
 import sys
 
 sys.path.insert(0, sys.argv[1])
+import fixture_model
 import obs_model
 
-required = ("parse_xml_document", "dod_waiting",
-            "buildinfo_modelled")
-if not all(callable(getattr(obs_model, name, None))
-           for name in required):
-    sys.exit(1)
-arches = getattr(obs_model, "ARCHES", None)
-if not isinstance(arches, (set, frozenset)) or not arches \
-        or not all(isinstance(arch, str)
-                   and re.fullmatch(r"[A-Za-z0-9_]+", arch)
-                   for arch in arches):
-    sys.exit(1)
-if sys.argv[2] not in arches or sys.argv[2] in ("noarch", "src"):
-    sys.exit(1)
-root, problem = obs_model.parse_xml_document(b"<resultlist>")
-if problem is None:
-    sys.exit(1)
-root, problem = obs_model.parse_xml_document(
-    b"<resultlist><result project='p' repository='r' "
-    b"arch='x86_64'/></resultlist>")
-if problem is not None or root is None:
-    sys.exit(1)
-expect = dict(project="p", repository="r", arch="x86_64")
-if obs_model.dod_waiting(root, ["pkg"], expect) == []:
-    sys.exit(1)
-if obs_model.buildinfo_modelled(
-        root, dict(expect, package="pkg")):
+if fixture_model.model_problems(obs_model, sys.argv[2]):
     sys.exit(1)
 PYEOF
 then
@@ -225,44 +709,41 @@ for base in "${bases[@]}"; do
     require_fixture_file "$SCRIPT_DIR/$base.changes" "$base"
     identity_code=0
     budget_run_bounded 30 python3 /dev/fd/3 \
-        "$base" "$SCRIPT_DIR/$base.spec" \
+        "$SCRIPT_DIR" "$base" "$SCRIPT_DIR/$base.spec" \
         "$SCRIPT_DIR/$base.changes" 3<<'PYEOF' || identity_code=$?
-import re
 import sys
 
-base, spec_path, changes_path = sys.argv[1:4]
-with open(spec_path, encoding="utf-8", errors="replace") as handle:
-    spec = handle.read()
-name = None
-for line in spec.splitlines():
-    match = re.match(r"Name:[ \t]*(\S+)[ \t]*$", line)
-    if match:
-        name = match.group(1)
-        break
-if name != base:
+sys.path.insert(0, sys.argv[1])
+import fixture_model
+
+base, spec_path, changes_path = sys.argv[2:5]
+try:
+    with open(spec_path, encoding="utf-8") as handle:
+        spec = handle.read()
+except (OSError, UnicodeDecodeError):
     sys.exit(2)
-with open(changes_path, encoding="utf-8",
-          errors="replace") as handle:
-    lines = [line for line in handle.read().splitlines()
-             if line.strip()]
-header = re.compile(
-    r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun) "
-    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
-    r"\d{1,2} \d{2}:\d{2}:\d{2} \S+ \d{4} - .+")
-if len(lines) < 2 or set(lines[0]) != {"-"} \
-        or len(lines[0]) < 3 or not header.fullmatch(lines[1]):
+if fixture_model.spec_problems(spec, base):
+    sys.exit(2)
+try:
+    with open(changes_path, encoding="utf-8") as handle:
+        changes = handle.read()
+except (OSError, UnicodeDecodeError):
+    sys.exit(3)
+if fixture_model.changes_problems(changes):
     sys.exit(3)
 PYEOF
     case "$identity_code" in
         0) ;;
         2)
-            echo "spec does not name package $base:" \
+            echo "spec does not name package $base" \
+                "whole-document:" \
                 "$SCRIPT_DIR/$base.spec" >&2
             exit 1
             ;;
         3)
-            echo "changes carries no changelog header" \
-                "for $base: $SCRIPT_DIR/$base.changes" >&2
+            echo "changes carries no valid changelog" \
+                "entry for $base:" \
+                "$SCRIPT_DIR/$base.changes" >&2
             exit 1
             ;;
         *)
@@ -290,21 +771,14 @@ PYEOF
 import sys
 
 sys.path.insert(0, sys.argv[1])
+import fixture_model
 import obs_model
 
 with open(sys.argv[2], "rb") as handle:
     data = handle.read()
-root, problem = obs_model.parse_xml_document(data)
-if problem or root is None or root.tag != "multibuild" \
-        or root.attrib or (root.text or "").strip():
-    sys.exit(1)
-declared = []
-for child in root:
-    if child.tag != "flavor" or child.attrib or len(child) \
-            or (child.tail or "").strip():
-        sys.exit(1)
-    declared.append((child.text or "").strip())
-if sorted(declared) != sorted(sys.argv[3].split()):
+if fixture_model.multibuild_problems(
+        data, sys.argv[3].split(),
+        obs_model.parse_xml_document):
     sys.exit(1)
 PYEOF
     then

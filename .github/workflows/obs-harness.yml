@@ -81,11 +81,21 @@ jobs:
       # forms, driver arm/freshness/capture correlation against
       # stubs, and the dual-run comparator against fabricated
       # snapshots. Fail before the stack stand-up.
+      - name: Install rpm
+        timeout-minutes: 2
+        run: |
+          if ! command -v rpm >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y rpm
+          fi
+          rpm --version
+          rpmspec --version
       - name: Run shim and driver unit tests
         # The driver stub cases run the full arm sequence
         # per case; the suite takes over five minutes on a
-        # hosted runner.
-        timeout-minutes: 10
+        # hosted runner; the exact-identity cases added
+        # per-case provision runs past ten minutes.
+        timeout-minutes: 15
         run: |
           bash tests/obs-harness/test-shims.sh
           python3 tests/obs-harness/test-dualrun-compare.py
@@ -97,14 +107,6 @@ jobs:
         timeout-minutes: 3
         with:
           toolchain: stable
-      - name: Install rpm
-        timeout-minutes: 2
-        run: |
-          if ! command -v rpm >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y rpm
-          fi
-          rpm --version
       # The live fixture is geectl's; pin the commit so the stack
       # cannot move under this job. Bump deliberately, the same
       # way action pins move.

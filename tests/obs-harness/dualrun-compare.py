@@ -134,9 +134,10 @@ from urllib.parse import urlparse
 
 # The shared OBS evidence model lives beside this script
 # (run-harness.sh invokes the comparator from the harness
-# directory and copies obs_model.py with it); make the
-# import work however the comparator itself was loaded.
+# directory and copies the model modules with it);
+# make the import work however it was loaded.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fixture_model
 import obs_model
 
 # Binaries whose content is compared by shape or presence only.
@@ -183,9 +184,32 @@ def source_package(package):
 # of the snapshot package. Anything else listed is unmodelled
 # evidence and diffs, however identical both arms are.
 NON_RPM_BINARIES = {"_buildenv", "_statistics", "rpmlint.log", "_ccache.tar"}
-# The modelled arches are obs_model's, shared so an
-# ARCHES update cannot leave the comparator behind.
-ARCHES = obs_model.ARCHES
+# The modelled arches are the shared fixture validator's
+# exact domain, validated from the value obs_model
+# actually holds: a string ARCHES would make membership
+# a substring test and an extra src/banana entry would
+# widen every filename and meta domain, so anything but
+# exactly the modelled set refuses at load, never
+# compares with a widened domain.
+# The validator itself is probed both ways at load: a
+# stub validated_arches returning a widened domain
+# (modelled plus src/banana) would widen every domain
+# below, so it refuses here instead of comparing.
+for _bad_arches in ("x86_64",
+                    set(fixture_model.MODELLED_ARCHES) | {"src"},
+                    set(fixture_model.MODELLED_ARCHES)
+                    | {"banana"},
+                    set(fixture_model.MODELLED_ARCHES)
+                    - {"noarch"}):
+    if fixture_model.validated_arches(_bad_arches) is not None:
+        raise SystemExit(
+            "dualrun: fixture_model.validated_arches does "
+            "not refuse an unmodelled arch domain")
+ARCHES = fixture_model.validated_arches(obs_model.ARCHES)
+if ARCHES is None:
+    raise SystemExit(
+        "dualrun: obs_model.ARCHES is not exactly the "
+        "modelled arch domain")
 # The corpus identity the harness provisions (run-harness.sh
 # PROJECT/REPO/ARCH): _buildenv and _statistics evidence must
 # name exactly this project/repository/arch, threaded through
@@ -3233,7 +3257,7 @@ def main(argv):
     # expected identity arch follows it, fail-closed on an
     # arch outside the modelled set.
     arch = os.environ.get("FIXTURE_ARCH") or EXPECTED_ARCH
-    if arch not in ARCHES:
+    if arch not in ARCHES or arch in ("noarch", "src"):
         print(
             f"dualrun: ?: FIXTURE_ARCH is not a modelled arch: {arch!r}"
         )

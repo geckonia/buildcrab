@@ -19,14 +19,19 @@ fails closed instead of judging unscoped evidence.
 """
 
 import io
+import os
 import re
+import sys
 import xml.etree.ElementTree as ET
 
-ARCHES = {
-    "noarch", "x86_64", "aarch64", "i386", "i486", "i586",
-    "i686", "armv6l", "armv7l", "ppc64", "ppc64le", "s390",
-    "s390x", "riscv64", "loongarch64",
-}
+# The modelled arch domain is single-sourced in
+# fixture_model, beside this module however it was loaded;
+# consumers validate the ARCHES value they hold against
+# that exact domain before judging with it.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixture_model import MODELLED_ARCHES
+
+ARCHES = MODELLED_ARCHES
 # Package status codes (status code in a result list): the
 # scheduler packstatus values, with a scheduled package
 # mapped through its job status to dispatching, building,

@@ -104,6 +104,35 @@ esac
 default_budget="$(tier_budget_seconds "$TIER")"
 WAIT_TIMEOUT_SECONDS="${WAIT_TIMEOUT_SECONDS:-$default_wait}"
 WAIT_POLL_SECONDS="${WAIT_POLL_SECONDS:-$default_poll}"
+# The shared fixture validator and the fixture arch are
+# probed before any evidence is judged, standalone too:
+# a stub validated_arches widening the domain (src,
+# banana) or a FIXTURE_ARCH outside the modelled binary
+# arches fails here, never widens a check downstream.
+if ! python3 /dev/fd/3 "$HARNESS_DIR" "$ARCH" 3<<'PYEOF'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import fixture_model as fm
+import obs_model
+
+arches = fm.validated_arches(obs_model.ARCHES)
+if arches is None or sys.argv[2] not in arches \
+        or sys.argv[2] in ("noarch", "src"):
+    sys.exit(1)
+for bad in ("x86_64", set(fm.MODELLED_ARCHES) | {"src"},
+            set(fm.MODELLED_ARCHES) | {"banana"},
+            set(fm.MODELLED_ARCHES) - {"noarch"}):
+    if fm.validated_arches(bad) is not None:
+        sys.exit(1)
+if fm.model_problems(obs_model, sys.argv[2]):
+    sys.exit(1)
+PYEOF
+then
+    echo "run-harness: fixture model or arch $ARCH is not" \
+        "the modelled domain: $HARNESS_DIR/fixture_model.py" >&2
+    exit 1
+fi
 budget_positive_int WAIT_TIMEOUT_SECONDS "$WAIT_TIMEOUT_SECONDS" || exit 1
 budget_positive_int WAIT_POLL_SECONDS "$WAIT_POLL_SECONDS" || exit 1
 # The aggregate deadline every wait draws from; exported so
@@ -178,8 +207,13 @@ import re
 import sys
 
 sys.path.insert(0, sys.argv[1])
+import fixture_model
 import obs_model
 
+arches = fixture_model.validated_arches(obs_model.ARCHES)
+if arches is None or sys.argv[7] not in arches \
+        or sys.argv[7] in ("noarch", "src"):
+    sys.exit(1)
 mode, package, dependent = sys.argv[2], sys.argv[3], sys.argv[4]
 expect = dict(
     project=sys.argv[5], repository=sys.argv[6],
@@ -966,25 +1000,28 @@ assert_stock_shape() {
     # aborting on a baseline shape would hide the engine arm's
     # evidence for the whole corpus.
     local pkg="$1" dir="$HARNESS_DIR/dualrun/stock/$1"
-    # The modelled binary arches, derived from
-    # obs_model.ARCHES (the one list) once for every
-    # stock-shape rpm check below, so an ARCHES update
-    # cannot leave a check behind. Derivation failure
-    # is a stock-shape failure, never a guessed list.
+    # The modelled binary arches, derived once for every
+    # stock-shape rpm check below from the arch set the
+    # shared fixture validator accepts as exactly the
+    # modelled domain, so a string ARCHES (whose
+    # characters would become the alternation) or an
+    # extra src/banana entry cannot widen a check: an
+    # SRPM never satisfies the binary-rpm shape.
+    # Derivation failure is a stock-shape failure, never
+    # a guessed list.
     local arch_alt
     arch_alt="$(budget_run_bounded 30 python3 /dev/fd/3 \
         "$HARNESS_DIR" 3<<'PYEOF'
-import re
 import sys
 
 sys.path.insert(0, sys.argv[1])
+import fixture_model
 import obs_model
 
-arches = sorted(obs_model.ARCHES)
-if not arches or not all(
-        re.fullmatch(r"[A-Za-z0-9_]+", arch) for arch in arches):
+arches = fixture_model.validated_arches(obs_model.ARCHES)
+if arches is None:
     sys.exit(1)
-print("|".join(arches))
+print("|".join(sorted(arches)))
 PYEOF
     )" || arch_alt=""
     if [ -z "$arch_alt" ]; then

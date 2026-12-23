@@ -541,11 +541,6 @@ impl BuildPlan {
                 )));
             }
         }
-        if self.mode == ExecutionMode::DeclarationLess && !self.install.is_empty() {
-            return Err(unsupported(
-                "plan carries install steps in declaration-less mode".into(),
-            ));
-        }
         let mut destinations: Vec<PathBuf> = Vec::new();
         for entry in &self.staging {
             if is_blank(&entry.label) || entry.label.chars().any(|c| c.is_control()) {

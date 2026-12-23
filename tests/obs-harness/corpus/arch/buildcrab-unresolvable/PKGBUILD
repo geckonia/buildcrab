@@ -1,0 +1,13 @@
+pkgname=buildcrab-unresolvable
+pkgver=1.0
+pkgrel=1
+pkgdesc='Corpus package for the buildcrab OBS harness'
+arch=('any')
+license=('MIT')
+makedepends=('buildcrab-nonexistent-dependency')
+source=('hello.txt')
+sha256sums=('SKIP')
+
+package() {
+  install -D -m 0644 hello.txt "$pkgdir/usr/share/buildcrab-unresolvable/hello.txt"
+}

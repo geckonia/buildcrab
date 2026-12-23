@@ -1,0 +1,11 @@
+pkgbase = buildcrab-unresolvable
+	pkgdesc = Corpus package for the buildcrab OBS harness
+	pkgver = 1.0
+	pkgrel = 1
+	arch = any
+	license = MIT
+	makedepends = buildcrab-nonexistent-dependency
+	source = hello.txt
+	sha256sums = SKIP
+
+pkgname = buildcrab-unresolvable

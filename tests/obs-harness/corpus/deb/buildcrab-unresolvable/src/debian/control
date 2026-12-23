@@ -1,0 +1,15 @@
+Source: buildcrab-unresolvable
+Section: misc
+Priority: optional
+Maintainer: Buildcrab Harness <harness@example.invalid>
+Build-Depends: debhelper-compat (= 13), buildcrab-nonexistent-dependency
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+
+Package: buildcrab-unresolvable
+Architecture: all
+Depends: ${misc:Depends}
+Description: Corpus package for the buildcrab OBS harness
+ Corpus package that must never dispatch: its
+ Build-Depends names a dependency no repository
+ provides, so the scheduler leaves it unresolvable.

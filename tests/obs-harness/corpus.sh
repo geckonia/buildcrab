@@ -1,22 +1,42 @@
-# The dual-run corpus tiers, single-sourced: run-harness.sh
-# (which packages to attempt and compare) and
-# provision-fixture.sh (which packages to create) must agree,
-# or an arm provisions one corpus and compares another.
-# Sourced, not executed: tier_packages <smoke|full> sets
-# PACKAGES, or returns nonzero for an unknown tier.
+# The dual-run corpus, single-sourced by backend and tier:
+# run-harness.sh (which packages to attempt and compare),
+# provision-fixture.sh (which packages and files to create),
+# and stand-up.sh (which backend to provision) must agree, or
+# an arm provisions one corpus and compares another.
+# Sourced, not executed.
 #
-# Smoke is the CI tier: three tiny packages covering the
-# success, failure, and no-dispatch shapes. Full adds the C,
+# Backends: rpm (the original corpus, unchanged), deb, arch,
+# and flatpak. Apk is unparked and its engine parity is #61,
+# but it has no harness dimension yet: the dual-run corpus
+# and claimed entry are #60, so apk is refused by name
+# everywhere a backend is taken until that slice lands,
+# never silently mapped to another backend.
+#
+# Smoke is the CI tier: three tiny packages per backend
+# covering the success, failure, and no-dispatch shapes.
+# Full is local promotion evidence only: rpm adds the C,
 # Python, multibuild-flavor, sccache, baselibs, and
-# genbuildreqs corpus packages for local promotion
-# evidence. A flavor entry names the OBS build identity
+# genbuildreqs corpus packages, the other backends add one
+# richer package (split/scriptlet/multi-module shape) each.
+# A flavor entry names the OBS build identity
 # (package:flavor); its source package is the part before
 # the colon. Baselibs generation itself needs a baselibs
 # architecture, so on x86_64 the package is
-# spec-build/no-op parity evidence.
+# spec-build/no-op parity evidence. Package names repeat
+# across backends; each backend builds in its own OBS
+# project, so the names never collide.
 # shellcheck shell=bash
-# PACKAGES is the output, read by the sourcing script.
-# shellcheck disable=SC2034
+
+# backend_status <backend>: echoes ok, no-harness, or
+# unknown. Apk is known but has no harness dimension yet.
+backend_status() {
+    case "$1" in
+        rpm|deb|arch|flatpak) echo ok ;;
+        apk) echo no-harness ;;
+        *) echo unknown ;;
+    esac
+}
+
 # The aggregate wait budget default per tier, single-sourced
 # like the packages: the driver, stand-up, and fixture
 # provision must agree, or a standalone full-tier stand-up
@@ -31,16 +51,21 @@ tier_budget_seconds() {
     esac
 }
 
+# tier_packages <backend> <smoke|full>: sets PACKAGES, or
+# returns nonzero for an unknown or no-harness backend
+# or an unknown tier.
+# PACKAGES is the output, read by the sourcing script.
+# shellcheck disable=SC2034
 tier_packages() {
-    case "$1" in
-        smoke)
+    case "$1:$2" in
+        rpm:smoke|deb:smoke|arch:smoke|flatpak:smoke)
             PACKAGES=(
                 buildcrab-hello
                 buildcrab-failing
                 buildcrab-unresolvable
             )
             ;;
-        full)
+        rpm:full)
             PACKAGES=(
                 buildcrab-hello
                 buildcrab-c
@@ -53,8 +78,139 @@ tier_packages() {
                 buildcrab-genbuildreqs
             )
             ;;
+        deb:full|arch:full|flatpak:full)
+            PACKAGES=(
+                buildcrab-hello
+                buildcrab-extra
+                buildcrab-failing
+                buildcrab-unresolvable
+            )
+            ;;
         *)
             return 1
             ;;
+    esac
+}
+
+# backend_project <backend>: the OBS project the backend's
+# corpus builds in. Rpm keeps the original project name.
+backend_project() {
+    case "$1" in
+        rpm) echo "buildcrab:stage2" ;;
+        deb|arch|flatpak) echo "buildcrab:stage2-$1" ;;
+        *) return 1 ;;
+    esac
+}
+
+# backend_aux_project <backend>: the auxiliary project the
+# main repository paths to where the backend closure spans
+# two sources, or empty where it is single-source. This is
+# the single source for the aux names: provision-fixture.sh
+# creates the project it names, and the comparator's
+# BACKEND_AUX_PROJECTS copy is drift-checked against it in
+# test-shims.sh (like BACKEND_PROJECTS/backend_project).
+backend_aux_project() {
+    case "$1" in
+        rpm|deb) echo "" ;;
+        arch) echo "buildcrab:stage2-arch-extra" ;;
+        flatpak) echo "buildcrab:stage2-flatpak-runtime" ;;
+        *) return 1 ;;
+    esac
+}
+
+# backend_recipe <backend> <package>: the recipe file name
+# bs_worker passes as the final engine argument. Arch and
+# flatpak recipes share one name across packages, so capture
+# correlation also checks the recorded recipe content names
+# the package (see run-harness.sh find_capture).
+backend_recipe() {
+    # A flavor identity builds from the source package's
+    # spec (package:flavor -> package.spec).
+    local base="${2%%:*}"
+    case "$1" in
+        rpm) echo "$base.spec" ;;
+        deb) echo "${base}_1.0.dsc" ;;
+        arch) echo "PKGBUILD" ;;
+        flatpak) echo "flatpak.yaml" ;;
+        *) return 1 ;;
+    esac
+}
+
+# package_files <backend> <package>: sets FILES to the source
+# files provision-fixture.sh uploads for the package, relative
+# to tests/obs-harness/ for rpm (the flat .spec corpus) and
+# to tests/obs-harness/corpus/<backend>/<package>/ for the
+# other backends. The deb form is the .dsc plus its single
+# native tarball: the form both stock OBS (dsc build type)
+# and the buildcrab deb backend model. Orig/debian/component
+# tarballs and debian.tar.* overlays are not modelled and
+# are not in the corpus.
+# FILES is the output, read by the sourcing script.
+# shellcheck disable=SC2034
+package_files() {
+    # A flavor identity (package:flavor) provisions its
+    # source package's files.
+    local base="${2%%:*}"
+    case "$1" in
+        rpm)
+            FILES=("$base.spec")
+            ;;
+        deb)
+            FILES=("${base}_1.0.dsc" "${base}_1.0.tar.xz")
+            ;;
+        arch)
+            # .SRCINFO is corpus-only: OBS rejects dotfile
+            # source names (invalid_file_name_error).
+            case "$base" in
+                buildcrab-extra)
+                    FILES=(PKGBUILD hello.txt \
+                        buildcrab-extra.install)
+                    ;;
+                *)
+                    FILES=(PKGBUILD hello.txt)
+                    ;;
+            esac
+            ;;
+        flatpak)
+            case "$base" in
+                buildcrab-extra)
+                    FILES=(flatpak.yaml hello.sh data.txt)
+                    ;;
+                *)
+                    FILES=(flatpak.yaml hello.sh)
+                    ;;
+            esac
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# corpus_expected_result <package>: the stock baseline shape
+# every backend's corpus must reproduce.
+corpus_expected_result() {
+    case "$1" in
+        buildcrab-hello|buildcrab-c|buildcrab-python|buildcrab-extra|buildcrab-flavor:*|buildcrab-sccache|buildcrab-genbuildreqs)
+            echo succeeded
+            ;;
+        buildcrab-failing) echo failed ;;
+        buildcrab-unresolvable) echo unresolvable ;;
+        *) echo unknown ;;
+    esac
+}
+
+# The dependency no repository provides, named in every
+# backend's unresolvable recipe so the scheduler-side
+# control asserts the missing-dependency diagnostic in
+# each format. For flatpak the scheduler resolves the
+# manifest runtime as <runtime>-v<runtime-version>, and
+# the runtime is a valid reverse-DNS id no source
+# provides, so the control tests the missing dependency,
+# not an invalid manifest.
+unresolvable_dep() {
+    case "$1" in
+        flatpak) echo "org.buildcrab.NonexistentRuntime-v24.08" ;;
+        *) echo "buildcrab-nonexistent-dependency" ;;
     esac
 }

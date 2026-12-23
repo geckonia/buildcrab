@@ -1,0 +1,14 @@
+#!BuildVersion: 1.0
+app-id: org.buildcrab.Unresolvable
+runtime: org.buildcrab.NonexistentRuntime
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: buildcrab-unresolvable
+modules:
+  - name: buildcrab-unresolvable
+    buildsystem: simple
+    build-commands:
+      - install -D -m 0755 hello.sh /app/bin/buildcrab-unresolvable
+    sources:
+      - type: file
+        path: hello.sh

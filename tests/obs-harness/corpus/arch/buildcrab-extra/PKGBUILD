@@ -1,0 +1,22 @@
+pkgbase=buildcrab-extra
+pkgname=(buildcrab-extra buildcrab-extra-data)
+pkgver=1.0
+pkgrel=1
+pkgdesc='Richer corpus package for the buildcrab OBS harness'
+arch=('any')
+license=('MIT')
+source=('hello.txt')
+sha256sums=('SKIP')
+install=buildcrab-extra.install
+backup=('etc/buildcrab-extra.conf')
+
+package_buildcrab-extra() {
+  install -D -m 0644 hello.txt "$pkgdir/usr/share/buildcrab-extra/hello.txt"
+  install -D -m 0644 /dev/stdin "$pkgdir/etc/buildcrab-extra.conf" <<'EOF'
+buildcrab harness conffile
+EOF
+}
+
+package_buildcrab-extra-data() {
+  install -D -m 0644 hello.txt "$pkgdir/usr/share/buildcrab-extra-data/hello.txt"
+}

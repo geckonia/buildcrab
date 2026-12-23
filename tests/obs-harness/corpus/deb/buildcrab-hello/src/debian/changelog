@@ -1,0 +1,5 @@
+buildcrab-hello (1.0) unstable; urgency=medium
+
+  * Corpus package for the buildcrab OBS harness.
+
+ -- Buildcrab Harness <harness@example.invalid>  Mon, 01 Jan 2024 00:00:00 +0000

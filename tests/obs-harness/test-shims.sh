@@ -2453,6 +2453,7 @@ run_driver_case() {
     mkdir -p "$dir/harness/captures" "$dir/bin" "$dir/state"
     cp "$HARNESS_DIR/run-harness.sh" "$HARNESS_DIR/dualrun-compare.py" \
         "$HARNESS_DIR/obs_model.py" "$HARNESS_DIR/fixture_model.py" \
+        "$HARNESS_DIR/postcheck_model.py" \
         "$HARNESS_DIR/engine-grammar.sh" \
         "$HARNESS_DIR/corpus.sh" "$HARNESS_DIR/budget.sh" "$dir/harness/"
     echo 0 > "$dir/state/rebuilds"
@@ -2776,6 +2777,8 @@ log_for() {
         return
     fi
     echo "[    4s] Executing(%install): /bin/sh -e /var/tmp/rpm-tmp.3"
+    echo "[    5s] calling /usr/lib/rpm/brp-suse.d/brp-25-symlink"
+    echo "[    5s] calling /usr/lib/rpm/brp-suse.d/brp-50-generate-fips-hmac"
     binaries_for "\$pkg" | while IFS= read -r name; do
         case "\$name" in
             *.rpm) echo "[    5s] Wrote: /usr/src/packages/RPMS/\$name" ;;
@@ -2784,6 +2787,12 @@ log_for() {
     if [ "\$result" = failed ]; then
         echo "[    6s] failed \\"build \${pkg%%:*}.spec\\" at Thu Dec 20 00:00:06 UTC 2026"
     else
+        if [ "\$arm" = stock ]; then
+            echo "[    6s] ... running 00-check-install-rpms"
+            echo "[    6s] ... installing all built rpms"
+            echo "[    6s] ... running 99-check-remove-rpms"
+            echo "[    6s] ... removing all built rpms"
+        fi
         echo "[    6s] finished \\"build \${pkg%%:*}.spec\\" at Thu Dec 20 00:00:06 UTC 2026"
     fi
 }

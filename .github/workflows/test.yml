@@ -28,7 +28,7 @@ jobs:
       # running. Fail-fast inside the shared check set: a
       # failing fmt, clippy, or test leg stops the job before
       # the bench leg, and the job is red either way.
-      - uses: geckonia/shared-ci-actions/rust-checks@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/rust-checks@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         with:
           toolchain: stable
           components: rustfmt,clippy
@@ -43,11 +43,11 @@ jobs:
       # an earlier leg fails; the rust-checks cache above is
       # the job cache, so assets-drift runs cache-free.
       - if: ${{ !cancelled() }}
-        uses: geckonia/shared-ci-actions/rust-deny@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+        uses: geckonia/shared-ci-actions/rust-deny@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         with:
           audit: "true"
       - if: ${{ !cancelled() }}
-        uses: geckonia/shared-ci-actions/assets-drift@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+        uses: geckonia/shared-ci-actions/assets-drift@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         with:
           toolchain: stable
           cache: "false"
@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-checks@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/rust-checks@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         with:
           toolchain: beta
           components: clippy
@@ -81,9 +81,9 @@ jobs:
       # single source of truth) by the shared read-rust-version step,
       # which also exports RUSTUP_TOOLCHAIN so the derived toolchain
       # outranks rust-toolchain.toml; rust-checks asserts it.
-      - uses: geckonia/shared-ci-actions/read-rust-version@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         id: toolchain
-      - uses: geckonia/shared-ci-actions/rust-checks@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/rust-checks@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
           cache: "true"
@@ -91,13 +91,26 @@ jobs:
           checks: check
           check-args: "--all-targets --features gen --locked"
 
+  # Continue-on-error: a runner that never acquires the job
+  # cancels it before any step runs, and that cancellation must
+  # not fail the workflow. The checks outcome travels to the
+  # verdict job, which fails when the checks ran and failed and
+  # warns when they did not run. The distinct display name keeps
+  # this raw leg out of the required rust-macos status context,
+  # which the verdict job carries.
   rust-macos:
+    name: rust-macos-leg
     runs-on: macos-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    outputs:
+      outcome: ${{ steps.outcome.outputs.value }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-checks@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/rust-checks@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
+        id: checks
         with:
           toolchain: stable
           components: clippy
@@ -105,6 +118,27 @@ jobs:
           checks: test,clippy
           clippy-args: "--all-targets --features gen --locked -- -D warnings"
           test-args: "--locked"
+      - id: outcome
+        if: always()
+        env:
+          CHECKS_OUTCOME: ${{ steps.checks.outcome }}
+        run: echo "value=$CHECKS_OUTCOME" >> "$GITHUB_OUTPUT"
+
+  # The macOS verdict carries the required status check for the
+  # macOS leg under the existing rust-macos context: a checks
+  # failure fails it, a runner cancellation warns and passes.
+  rust-macos-verdict:
+    name: rust-macos
+    needs: rust-macos
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: geckonia/shared-ci-actions/gate@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
+        with:
+          results: success
+          infra-results: >-
+            rust-macos=${{ needs.rust-macos.result }}:${{ needs.rust-macos.outputs.outcome }}
 
   rust-windows:
     runs-on: windows-latest
@@ -112,7 +146,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-checks@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
+      - uses: geckonia/shared-ci-actions/rust-checks@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
         with:
           toolchain: stable
           components: clippy

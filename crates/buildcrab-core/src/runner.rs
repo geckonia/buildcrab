@@ -1807,6 +1807,11 @@ impl RunAs {
     }
 }
 
+/// Executor resource limits. Memory is a container
+/// (cgroup) limit only: no data-segment or virtual-memory
+/// cap (RLIMIT_DATA/RLIMIT_AS) is ever set,
+/// so mmap-heavy builds see the same address space in every
+/// isolation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceLimits {
     /// CPU limit in thousandths of a core.
@@ -3766,6 +3771,48 @@ mod tests {
                 "value",
             ]
         );
+    }
+
+    #[test]
+    fn memory_limit_is_cgroup_only_never_ulimit() {
+        for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
+            for limits in [
+                ResourceLimits::default(),
+                ResourceLimits {
+                    cpus_milli: Some(2000),
+                    memory_bytes: Some(1 << 30),
+                    pids: Some(512),
+                },
+            ] {
+                let spec = ContainerSpec::new(
+                    engine,
+                    "example.invalid/build:latest",
+                    root_spec("/srv/root"),
+                    command(),
+                )
+                .unwrap()
+                .with_limits(limits)
+                .with_allow_image_volumes(true)
+                .with_relabel(Relabel::None);
+                let invocation = build_invocation(&spec).unwrap();
+                assert!(
+                    !invocation
+                        .args
+                        .iter()
+                        .any(|arg| arg.starts_with("--ulimit")),
+                    "{engine:?} {limits:?}: {:?}",
+                    invocation.args
+                );
+                assert_eq!(
+                    invocation
+                        .args
+                        .iter()
+                        .filter(|arg| arg.starts_with("--memory"))
+                        .count(),
+                    usize::from(limits.memory_bytes.is_some())
+                );
+            }
+        }
     }
 
     #[test]

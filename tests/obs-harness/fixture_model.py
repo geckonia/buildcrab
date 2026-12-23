@@ -590,7 +590,8 @@ def changes_problems(text):
 # modelling their full grammar here would be a second
 # OBS config parser, not a fixture check.
 _CONFIG_DIRECTIVES = frozenset({
-    "arch", "buildarch", "buildengine", "buildflags",
+    "arch", "binarytype", "buildarch", "buildengine",
+    "buildflags",
     "buildrequires", "buildtype", "cbpreinstall",
     "cbinstall", "conflict", "constraint", "debuginfo",
     "excludebuild", "expandflags", "exportfilter",
@@ -650,7 +651,7 @@ def _config_value_ok(name, value):
     if name in _CONFIG_ARCH_DIRECTIVES:
         return all(token in _CONFIG_ARCHES
                    for token in tokens)
-    if name == "type":
+    if name in ("type", "binarytype"):
         return len(tokens) == 1 \
             and tokens[0] in _CONFIG_TYPES
     if name in _CONFIG_PACKAGE_DIRECTIVES:

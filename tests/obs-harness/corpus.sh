@@ -138,7 +138,8 @@ backend_recipe() {
 
 # package_files <backend> <package>: sets FILES to the source
 # files provision-fixture.sh uploads for the package, relative
-# to tests/obs-harness/ for rpm (the flat .spec corpus) and
+# to the fixture package directory for rpm (flat .spec
+# corpus, corpus/baselibs/ for the baselibs fixture) and
 # to tests/obs-harness/corpus/<backend>/<package>/ for the
 # other backends. The deb form is the .dsc plus its single
 # native tarball: the form both stock OBS (dsc build type)
@@ -191,7 +192,7 @@ package_files() {
 # every backend's corpus must reproduce.
 corpus_expected_result() {
     case "$1" in
-        buildcrab-hello|buildcrab-c|buildcrab-python|buildcrab-extra|buildcrab-flavor:*|buildcrab-sccache|buildcrab-genbuildreqs)
+        buildcrab-hello|buildcrab-c|buildcrab-python|buildcrab-extra|buildcrab-flavor:*|buildcrab-sccache|buildcrab-baselibs|buildcrab-genbuildreqs)
             echo succeeded
             ;;
         buildcrab-failing) echo failed ;;

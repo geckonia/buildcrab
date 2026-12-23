@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Stand up the OBS harness: provisioned OBS instance + one worker
-# + download-on-demand Tumbleweed fixture, stock engine by default.
+# + download-on-demand fixture for the selected backend, stock
+# engine by default.
 #
 # Reuses geectl's live fixture (tests/live/provision.sh and its
 # compose stack) for db/cache/backend/frontend, then adds what a
@@ -32,6 +33,10 @@
 #   FIXTURE_TIER=full bash stand-up.sh
 #     (whole corpus; the default smoke tier is
 #     hello/failing/unresolvable)
+#   FIXTURE_BACKEND=deb bash stand-up.sh
+#     (deb/arch/flatpak corpus project instead of rpm; apk has
+#     no harness dimension yet (#60) and is refused here,
+#     before any provisioning)
 #
 # State (OBS checkout, captures) lives under HARNESS_STATE.
 # The instance is loopback-only on FRONTEND_PORT (default 3000)
@@ -42,8 +47,37 @@
 # override file is included).
 set -euo pipefail
 
-: "${GEECTL_DIR:?GEECTL_DIR must point at a geectl checkout}"
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Backend and tier validate before anything is provisioned,
+# edited, or recreated: apk has no harness dimension yet
+# (#60) and is refused by name everywhere a backend is
+# taken, and a direct stand-up run must not mutate the
+# stack before refusing. corpus.sh is
+# the single source run-harness.sh and provision-fixture.sh
+# validate against too.
+# shellcheck disable=SC1091 # corpus.sh beside this script
+. "$HARNESS_DIR/corpus.sh"
+FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
+FIXTURE_TIER="${FIXTURE_TIER:-smoke}"
+case "$(backend_status "$FIXTURE_BACKEND")" in
+    ok) ;;
+    no-harness)
+        echo "stand-up: backend apk has no harness dimension yet (dual-run corpus is #60); refusing" >&2
+        exit 1
+        ;;
+    *)
+        echo "stand-up: FIXTURE_BACKEND must be rpm, deb, arch, or flatpak: got '$FIXTURE_BACKEND'" >&2
+        exit 1
+        ;;
+esac
+# shellcheck disable=SC2034 # tier_packages output; validation only here
+PACKAGES=()
+if ! tier_packages "$FIXTURE_BACKEND" "$FIXTURE_TIER"; then
+    echo "stand-up: FIXTURE_TIER must be smoke or full: got '$FIXTURE_TIER'" >&2
+    exit 1
+fi
+PROJECT="$(backend_project "$FIXTURE_BACKEND")"
+: "${GEECTL_DIR:?GEECTL_DIR must point at a geectl checkout}"
 HARNESS_STATE="${HARNESS_STATE:-$HOME/scratch/buildcrab-obs-harness}"
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-buildcrab-stage2}"
 export FRONTEND_PORT="${FRONTEND_PORT:-3000}"
@@ -64,8 +98,6 @@ case "$ENGINE" in
         exit 1
         ;;
 esac
-# shellcheck disable=SC1091 # corpus.sh beside this script
-. "$HARNESS_DIR/corpus.sh"
 # shellcheck disable=SC1091 # budget.sh beside this script
 . "$HARNESS_DIR/budget.sh"
 # Standalone, the deadline defaults from the fixture tier
@@ -173,11 +205,12 @@ fi
 echo "Creating fixture project ..."
 budget_run_bounded "$BUDGET_MAX_SECONDS" env \
     ENGINE="$ENGINE" \
-    FIXTURE_TIER="${FIXTURE_TIER:-smoke}" \
+    FIXTURE_BACKEND="$FIXTURE_BACKEND" \
+    FIXTURE_TIER="$FIXTURE_TIER" \
     GEECTL_LIVE_URL="$BASE_URL" \
     BACKEND_CONTAINER="$BACKEND_CONTAINER" \
     TUMBLEWEED_CONF="${TUMBLEWEED_CONF:-$GEECTL_DIR/tests/local_build_e2e/tumbleweed.conf}" \
     bash "$HARNESS_DIR/provision-fixture.sh"
 
-echo "Harness is up: $BASE_URL (project buildcrab:stage2, worker $WORKER_CONTAINER)"
-echo "Build result: curl -u Admin:opensuse $BASE_URL/build/buildcrab:stage2/_result"
+echo "Harness is up: $BASE_URL (backend $FIXTURE_BACKEND, worker $WORKER_CONTAINER)"
+echo "Build result: curl -u Admin:opensuse $BASE_URL/build/$PROJECT/_result"

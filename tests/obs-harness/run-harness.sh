@@ -2,8 +2,17 @@
 # Drive the OBS harness dual-run and compare the arms: the CI
 # entry point, usable locally with the same tiers.
 #
-#   bash run-harness.sh smoke   # 3 tiny packages, stock vs engine
-#   bash run-harness.sh full    # whole corpus, stock vs engine
+#   bash run-harness.sh smoke        # rpm, 3 tiny packages
+#   bash run-harness.sh full         # rpm whole corpus
+#   bash run-harness.sh smoke deb    # deb/arch/flatpak smoke
+#   bash run-harness.sh full arch    # local promotion tier
+#
+# The backend argument defaults to rpm. Apk has no harness
+# dimension yet (dual-run corpus is #60) and is refused by
+# name. Each backend builds in its own OBS project with the
+# same package names; snapshots land under dualrun/<arm>/
+# <package>/ as before, so run one backend at a time and
+# read its report before the next overwrites it.
 #
 # Smoke is the CI tier (every PR/push): three tiny packages
 # covering the success, failure, and no-dispatch shapes, proving
@@ -22,8 +31,9 @@
 # invocation's argv and exit code verbatim, because the OBS API
 # exposes neither. After each package reaches a terminal result
 # the driver snapshots the OBS-visible evidence (result, job
-# code, recorded exit, binary list, downloaded binaries, rpm
-# metadata minus buildhost/buildtime, payload dump, log) under
+# code, recorded exit, binary list with sizes/mtimes,
+# downloaded binaries, per-format metadata and payload
+# evidence, log) under
 # dualrun/<arm>/<package>/, and dualrun-compare.py asserts the
 # two arms agree. The stock arm additionally asserts the corpus
 # baseline shape, so a broken baseline fails as a baseline, not
@@ -39,8 +49,11 @@
 # evidence exists (engine binary, tooling) abort the run.
 #
 # rpm on Tumbleweed x86_64 is claimed on this corpus, so
-# the comparison must stay clean. The assertions are the
-# claim gate; they are not weakened to pass.
+# its comparison must stay clean. No deb/arch/flatpak entry
+# is claimed, so the engine refuses those builds at init and
+# their legs report differences as prep evidence. The
+# assertions are the claim gate; they are not weakened to
+# pass on an unclaimed format.
 #
 # Every dispatched package gates on a job dispatched for that
 # arm, never on a result a previous run left behind: stand-up
@@ -74,7 +87,12 @@
 # overrides it with a prebuilt binary to copy instead.
 set -euo pipefail
 
+if [ "$#" -gt 2 ]; then
+    echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak]" >&2
+    exit 1
+fi
 TIER="${1:-smoke}"
+BACKEND="${2:-rpm}"
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKAGES=()
 # shellcheck disable=SC1091 # corpus.sh beside this script
@@ -83,13 +101,24 @@ PACKAGES=()
 . "$HARNESS_DIR/budget.sh"
 # shellcheck disable=SC1091 # engine-grammar.sh beside this script
 . "$HARNESS_DIR/engine-grammar.sh"
-if ! tier_packages "$TIER"; then
-    echo "usage: run-harness.sh [smoke|full]" >&2
+case "$(backend_status "$BACKEND")" in
+    ok) ;;
+    no-harness)
+        echo "run-harness: backend apk has no harness dimension yet (dual-run corpus is #60); refusing" >&2
+        exit 1
+        ;;
+    *)
+        echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak]" >&2
+        exit 1
+        ;;
+esac
+if ! tier_packages "$BACKEND" "$TIER"; then
+    echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak]" >&2
     exit 1
 fi
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 BASE_URL="http://127.0.0.1:$FRONTEND_PORT"
-PROJECT="buildcrab:stage2"
+PROJECT="$(backend_project "$BACKEND")"
 REPO="standard"
 ARCH="${FIXTURE_ARCH:-x86_64}"
 # Smoke is the quick CI tier: each wait is bounded in minutes,
@@ -133,8 +162,8 @@ then
         "the modelled domain: $HARNESS_DIR/fixture_model.py" >&2
     exit 1
 fi
-budget_positive_int WAIT_TIMEOUT_SECONDS "$WAIT_TIMEOUT_SECONDS" || exit 1
-budget_positive_int WAIT_POLL_SECONDS "$WAIT_POLL_SECONDS" || exit 1
+budget_positive_int WAIT_TIMEOUT_SECONDS "$WAIT_TIMEOUT_SECONDS" 86400 || exit 1
+budget_positive_int WAIT_POLL_SECONDS "$WAIT_POLL_SECONDS" 86400 || exit 1
 # The aggregate deadline every wait draws from; exported so
 # stand-up.sh and provision-fixture.sh share the same budget.
 unset HARNESS_DEADLINE_EPOCH
@@ -169,13 +198,9 @@ fail() {
 }
 
 expected_result() {
-    # The corpus baseline shape the stock arm must reproduce.
-    case "$1" in
-        buildcrab-hello|buildcrab-c|buildcrab-python|buildcrab-flavor:extra|buildcrab-sccache|buildcrab-baselibs|buildcrab-genbuildreqs) echo succeeded ;;
-        buildcrab-failing) echo failed ;;
-        buildcrab-unresolvable) echo unresolvable ;;
-        *) echo unknown ;;
-    esac
+    # The corpus baseline shape the stock arm must reproduce,
+    # single-sourced in corpus.sh.
+    corpus_expected_result "$1"
 }
 
 obs_xml() {
@@ -202,7 +227,7 @@ obs_xml() {
     # Program on fd 3: stdin stays the XML document.
     budget_run_bounded 30 python3 /dev/fd/3 "$HARNESS_DIR" \
         "$1" "${2:-}" "${3:-}" "${PROJECT:-}" "${REPO:-}" \
-        "${ARCH:-}" 3<<'PYEOF'
+        "${ARCH:-}" "${BACKEND:-}" 3<<'PYEOF'
 import re
 import sys
 
@@ -218,6 +243,7 @@ mode, package, dependent = sys.argv[2], sys.argv[3], sys.argv[4]
 expect = dict(
     project=sys.argv[5], repository=sys.argv[6],
     arch=sys.argv[7])
+backend = sys.argv[8]
 data = sys.stdin.buffer.read()
 # The shared strict byte/construct model: UTF-8 only, no
 # DOCTYPE, comment, processing instruction, CDATA, markup
@@ -283,7 +309,8 @@ elif mode == "buildinfo-error":
     errors = [child for child in root if child.tag == "error"]
     if (
         not obs_model.buildinfo_modelled(
-            root, dict(expect, package=dependent))
+            root, dict(expect, package=dependent,
+                       backend=backend))
         or len(errors) != 1
         or any(child.tag in ("bdep", "dep", "pdep",
                              "preinstallimage")
@@ -560,7 +587,7 @@ wait_unresolvable() {
         if [ "$code" = unresolvable ] \
             && printf '%s' "$body" \
                 | obs_xml buildinfo-error \
-                    buildcrab-nonexistent-dependency \
+                    "$(unresolvable_dep "$BACKEND")" \
                     buildcrab-unresolvable >/dev/null 2>&1; then
             if ! snapshot_job_end "$pkg"; then
                 echo "run-harness: $pkg job-history snapshot failed after unresolvable proof" >&2
@@ -581,14 +608,14 @@ wait_unresolvable() {
                 mismatches=$((mismatches + 1))
                 if [ "$mismatches" -ge 2 ]; then
                     TERM_RESULT="$code"
-                    echo "run-harness: $pkg reached $code, expected unresolvable" >&2
+                    echo "run-harness: $pkg reached $code, expected unresolvable with buildinfo naming $(unresolvable_dep "$BACKEND")" >&2
                     return 1
                 fi
                 ;;
         esac
         if [ "$SECONDS" -ge "$deadline" ]; then
             TERM_RESULT="$code"
-            echo "run-harness: $pkg still '${code:-absent}' after $((SECONDS - started))s (per-wait cap ${WAIT_TIMEOUT_SECONDS}s, budget remaining $(budget_remaining)s), expected unresolvable with buildinfo naming buildcrab-nonexistent-dependency" >&2
+            echo "run-harness: $pkg still '${code:-absent}' after $((SECONDS - started))s (per-wait cap ${WAIT_TIMEOUT_SECONDS}s, budget remaining $(budget_remaining)s), expected unresolvable with buildinfo naming $(unresolvable_dep "$BACKEND")" >&2
             echo "run-harness: last buildinfo body: $(printf '%s' "$body" | budget_run_bounded 10 head -c 500)" >&2
             return 1
         fi
@@ -643,7 +670,9 @@ classify_argv() {
         fi
     elif [ "$EG_HAS_ROOT" -eq 1 ] && [ "$EG_RECIPES" -eq 1 ]; then
         case "$RECIPE" in
-            *.spec) CLASS=build ;;
+            *.spec|*.dsc|PKGBUILD|*/PKGBUILD|flatpak.yaml|*/flatpak.yaml)
+                CLASS=build
+                ;;
             *) CLASS=bad ;;
         esac
     else
@@ -651,16 +680,37 @@ classify_argv() {
     fi
 }
 
+capture_exit_code_ok() {
+    # $1 = recorded exit-code content. The one exit-code
+    # domain both capture correlation and the caller judge
+    # with: a non-empty decimal integer in 0-255 (the
+    # comparator domain). Returns 0 when valid, 1 when not
+    # an integer, 2 when an integer out of range, so the
+    # caller can name the shape it found.
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ "${#1}" -gt 3 ] || [ "$1" -gt 255 ]; then
+        return 2
+    fi
+    return 0
+}
+
 find_capture() {
     # $1 = package, $2 = expected engine target. Sets
-    # CAPTURE_DIR to the newest capture recorded since
-    # snapshot_captures whose recipe is the package's spec and
-    # whose target is this arm's engine, and CAPTURE_COUNT to
-    # how many such captures exist (a retry records more than
-    # one invocation; the newest backs the terminal result).
-    # Fails when none exists: without a recorded invocation
+    # CAPTURE_DIR to the newest complete capture recorded
+    # since snapshot_captures whose recipe is the package's
+    # recipe and whose target is this arm's engine, and
+    # CAPTURE_COUNT to how many such complete captures exist
+    # (a retry records more than one invocation; the newest
+    # backs the terminal result). An incomplete new build
+    # capture (unreadable, missing or invalid exit code,
+    # missing recorded inputs) sets CAPTURE_UNREADABLE
+    # instead of counting or skipping clean. Fails when no
+    # complete capture exists: without a recorded invocation
     # there is no observed exit code to compare.
-    local pkg="$1" want_target="$2" d recipe target f bad quoted
+    local pkg="$1" want_target="$2" d recipe target f bad quoted want_recipe grep_rc recorded_exit
+    want_recipe="$(backend_recipe "$BACKEND" "$pkg")"
     # The capture is written before bs_worker reports the job
     # end, so it exists by the terminal result; a short grace
     # covers filesystem visibility, not a second build wait.
@@ -742,15 +792,108 @@ $quoted
                     continue
                     ;;
             esac
-            [ -f "$d/exit-code" ] && [ -f "$d/target" ] \
-                || continue
-            # A flavor entry builds from the source
-            # package's spec (package:flavor -> package.spec).
+            if [ ! -f "$d/exit-code" ] || [ ! -f "$d/target" ]; then
+                # A build capture without its exit code or
+                # target is incomplete evidence, like the
+                # unreadable shapes above: beside a complete
+                # capture it must not read as never
+                # dispatched. The grace loop re-scans, so a
+                # capture still being written clears the flag
+                # on the scan where it completes.
+                CAPTURE_UNREADABLE=1
+                continue
+            fi
+            # The recorded exit code's content is judged for
+            # every build capture, not only the newest one
+            # the caller reads: an empty, garbage, or
+            # out-of-range exit code beside a complete
+            # capture is the same incomplete evidence as a
+            # missing one. The read is bounded (a valid code
+            # is at most three digits and a newline) and a
+            # budget refusal reading it is unreadable, like
+            # the target read below. The recorded inputs
+            # the caller requires of the newest capture
+            # (.build.config/.build.rpmlist, regular,
+            # non-empty, readable, through a non-symlinked
+            # inputs directory) are required of every build
+            # capture for the same reason.
+            recorded_exit="$(budget_run_bounded 10 head -c 16 "$d/exit-code" 2>/dev/null)" || {
+                CAPTURE_UNREADABLE=1
+                continue
+            }
+            if ! capture_exit_code_ok "$recorded_exit"; then
+                CAPTURE_UNREADABLE=1
+                continue
+            fi
+            bad=0
+            if [ -L "$d/inputs" ]; then
+                bad=1
+            fi
+            for f in .build.config .build.rpmlist; do
+                if [ -L "$d/inputs/$f" ] \
+                    || [ ! -f "$d/inputs/$f" ] \
+                    || [ ! -s "$d/inputs/$f" ] \
+                    || [ ! -r "$d/inputs/$f" ]; then
+                    bad=1
+                fi
+            done
+            if [ "$bad" -ne 0 ]; then
+                CAPTURE_UNREADABLE=1
+                continue
+            fi
             case "$recipe" in
-                */"${pkg%%:*}.spec"|"${pkg%%:*}.spec") ;;
+                */"$want_recipe"|"$want_recipe") ;;
                 *) continue ;;
             esac
-            target="$(budget_run_bounded 10 cat "$d/target" 2>/dev/null)" || continue
+            # Arch and flatpak recipes share one name across
+            # packages, so the recorded recipe content must
+            # also name this package. Only a recorded recipe
+            # naming another package is another package's
+            # dispatch: a missing, symlinked, non-regular,
+            # unreadable, or empty recorded recipe (the
+            # shim's copy failed), a grep error, or a budget
+            # refusal is incomplete evidence that could be
+            # this arm's invocation hiding from correlation,
+            # the same fail-closed shape assert_no_capture
+            # applies. (A symlinked inputs directory is
+            # already unreadable above, for every backend.)
+            # Grep no-match maps to 3 because a budget
+            # refusal also returns 1 and must not read as
+            # another package.
+            case "$BACKEND" in
+                arch|flatpak)
+                    if [ -L "$d/inputs/$want_recipe" ] \
+                        || [ ! -f "$d/inputs/$want_recipe" ] \
+                        || [ ! -r "$d/inputs/$want_recipe" ] \
+                        || [ ! -s "$d/inputs/$want_recipe" ]; then
+                        CAPTURE_UNREADABLE=1
+                        continue
+                    fi
+                    grep_rc=0
+                    # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
+                    budget_run_bounded 10 sh -c \
+                        'grep -q -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
+                        _ "$pkg" "$d/inputs/$want_recipe" \
+                        2>/dev/null || grep_rc=$?
+                    case "$grep_rc" in
+                        0) ;;
+                        3) continue ;;
+                        *)
+                            CAPTURE_UNREADABLE=1
+                            continue
+                            ;;
+                    esac
+                    ;;
+            esac
+            # A target that cannot be read (or a budget
+            # refusal reading it) is incomplete evidence,
+            # not a capture to skip past a complete one.
+            # The read is bounded; an over-long target
+            # truncates and reads as the wrong engine.
+            target="$(budget_run_bounded 10 head -c 4096 "$d/target" 2>/dev/null)" || {
+                CAPTURE_UNREADABLE=1
+                continue
+            }
             if [ "$target" != "$want_target" ]; then
                 # Wrong-engine evidence is a recorded package
                 # failure; keep looking for this arm's capture
@@ -770,13 +913,13 @@ $quoted
             return 0
         fi
         if [ "$SECONDS" -ge "$deadline" ]; then
-            echo "run-harness: no new ${pkg%%:*}.spec capture recorded within ${grace}s grace (budget remaining $(budget_remaining)s)" >&2
+            echo "run-harness: no new $want_recipe capture for $pkg recorded within ${grace}s grace (budget remaining $(budget_remaining)s)" >&2
             return 1
         fi
         if [ -z "$last_report" ] \
             || [ $((SECONDS - last_report)) -ge 60 ]; then
             last_report=$SECONDS
-            echo "$pkg: waiting for a new ${pkg%%:*}.spec capture ($((SECONDS - started))s, grace ${grace}s, budget remaining $(budget_remaining)s)"
+            echo "$pkg: waiting for a new $want_recipe capture for $pkg ($((SECONDS - started))s, grace ${grace}s, budget remaining $(budget_remaining)s)"
         fi
         budget_poll_sleep "$deadline" "$WAIT_POLL_SECONDS" || true
     done
@@ -785,7 +928,8 @@ $quoted
 assert_no_capture() {
     # $1 = package. The unresolvable control must not dispatch
     # in either arm: a new capture for its recipe is a dispatch.
-    local pkg="$1" d recipe quoted
+    local pkg="$1" d recipe quoted want_recipe grep_rc
+    want_recipe="$(backend_recipe "$BACKEND" "$pkg")"
     if [ -L "$HARNESS_DIR/captures" ] || [ ! -d "$HARNESS_DIR/captures" ] \
         || [ ! -r "$HARNESS_DIR/captures" ] || [ ! -x "$HARNESS_DIR/captures" ]; then
         echo "run-harness: captures directory is unreadable; $pkg dispatch cannot be disproven" >&2
@@ -841,7 +985,47 @@ $quoted
                 ;;
         esac
         case "$recipe" in
-            */"${pkg%%:*}.spec"|"${pkg%%:*}.spec")
+            */"$want_recipe"|"$want_recipe")
+                case "$BACKEND" in
+                    arch|flatpak)
+                        # The recorded recipe content names
+                        # the package. A symlinked inputs
+                        # directory, or a missing, symlinked,
+                        # non-regular, unreadable, or empty
+                        # recorded recipe (the shim's copy
+                        # failed), is incomplete evidence: it
+                        # cannot disprove this package
+                        # dispatched, like every other
+                        # incomplete capture shape above.
+                        if [ -L "$d/inputs" ] \
+                            || [ -L "$d/inputs/$want_recipe" ] \
+                            || [ ! -f "$d/inputs/$want_recipe" ] \
+                            || [ ! -r "$d/inputs/$want_recipe" ] \
+                            || [ ! -s "$d/inputs/$want_recipe" ]; then
+                            echo "run-harness: $pkg has an incomplete new capture $d; dispatch cannot be disproven" >&2
+                            return 1
+                        fi
+                        # Grep no-match is another package's
+                        # dispatch; grep error is not. The
+                        # wrapper maps no-match to 3 because
+                        # a budget refusal also returns 1 and
+                        # must not read as no-match.
+                        grep_rc=0
+                        # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
+                        budget_run_bounded 10 sh -c \
+                            'grep -q -- "$1" "$2"; rc=$?; [ "$rc" -eq 1 ] && exit 3; exit "$rc"' \
+                            _ "$pkg" "$d/inputs/$want_recipe" \
+                            2>/dev/null || grep_rc=$?
+                        case "$grep_rc" in
+                            0) ;;
+                            3) continue ;;
+                            *)
+                                echo "run-harness: $pkg has an incomplete new capture $d; dispatch cannot be disproven" >&2
+                                return 1
+                                ;;
+                        esac
+                        ;;
+                esac
                 echo "run-harness: $pkg dispatched in this arm (capture $d), expected no job" >&2
                 return 1
                 ;;
@@ -865,9 +1049,14 @@ snapshot_package() {
     # diffs in the comparator; it never reads as an empty list.
     local arm="$1" pkg="$2" result="$3" job="$4" exit_code="$5"
     local dir="$HARNESS_DIR/dualrun/$arm/$pkg"
-    local binaries="" binaries_ok=true log_ok=true name
+    local binaries="" binaries_ok=true log_ok=true name fmt=""
     rm -rf "$dir" || return 1
-    mkdir -p "$dir/files" "$dir/rpm" || return 1
+    # Only the snapshot directory itself up front: files/
+    # and the format directory are created per listed
+    # binary below, so an unresolvable package carries no
+    # subdirectories and a deb snapshot no empty arch/ --
+    # the comparator diffs a directory no binary needs.
+    mkdir -p "$dir" || return 1
     if ! binaries="$(curl_bounded 30 -fsS "${auth[@]}" \
         "$BASE_URL/build/$PROJECT/$REPO/$ARCH/$pkg" 2>/dev/null \
         | obs_xml binaries 2>/dev/null)"; then
@@ -898,7 +1087,18 @@ snapshot_package() {
                 continue
                 ;;
         esac
-        mkdir -p "$dir/files/$(dirname "$name")" "$dir/rpm/$(dirname "$name")" \
+        # Only the binary's own format directory: empty
+        # directories in the other format dirs are unlisted
+        # evidence the comparator diffs.
+        case "$name" in
+            *.rpm) fmt=rpm ;;
+            *.deb) fmt=deb ;;
+            *.pkg.tar.zst|*.pkg.tar.xz|*.pkg.tar.gz) fmt=arch ;;
+            *.flatpak) fmt=flatpak ;;
+            *) fmt="" ;;
+        esac
+        mkdir -p "$dir/files/$(dirname "$name")" \
+            ${fmt:+"$dir/$fmt/$(dirname "$name")"} \
             || { echo "$arm/$pkg: cannot create snapshot dirs for $name" >&2; continue; }
         # A listed binary that does not download, or an rpm
         # query that fails on it, is missing evidence for this
@@ -945,6 +1145,25 @@ snapshot_package() {
                     > "$dir/rpm/$name.payload" 2>/dev/null; then
                     rm -f "$dir/rpm/$name.payload"
                     echo "$arm/$pkg: rpm payload query failed for $name" >&2
+                fi
+                ;;
+            *.deb|*.pkg.tar.zst|*.pkg.tar.xz|*.pkg.tar.gz|*.flatpak)
+                # Format evidence from snapshot-extract.py; a
+                # failed extraction (malformed binary, missing
+                # zstd/flatpak/ostree tool) leaves meta/payload
+                # absent and the comparator diffs it, exactly
+                # like a failed rpm query.
+                case "$name" in
+                    *.deb) fmt=deb ;;
+                    *.flatpak) fmt=flatpak ;;
+                    *) fmt=arch ;;
+                esac
+                if ! budget_run_bounded 60 python3 \
+                    "$HARNESS_DIR/snapshot-extract.py" \
+                    "$dir/files/$name" "$dir/$fmt/$name.meta" \
+                    "$dir/$fmt/$name.payload"; then
+                    rm -f "$dir/$fmt/$name.meta" "$dir/$fmt/$name.payload"
+                    echo "$arm/$pkg: $fmt evidence extraction failed for $name" >&2
                 fi
                 ;;
         esac
@@ -1028,7 +1247,7 @@ PYEOF
         stock_shape_fail "stock $pkg modelled arches unavailable"
         arch_alt='no-modelled-arch'
     fi
-    local want
+    local want count count_rc
     want="$(expected_result "$pkg")"
     if [ "$TERM_RESULT" != "$want" ]; then
         stock_shape_fail "stock $pkg reached $TERM_RESULT, expected $want"
@@ -1041,20 +1260,40 @@ PYEOF
             budget_run_bounded 30 grep -qx '_statistics' \
                 "$dir/binaries.txt" \
                 || stock_shape_fail "stock $pkg binaries lack _statistics"
-            budget_run_bounded 30 grep -qx 'rpmlint.log' \
-                "$dir/binaries.txt" \
-                || stock_shape_fail "stock $pkg binaries lack rpmlint.log"
-            budget_run_bounded 30 grep -q '\.src\.rpm$' \
-                "$dir/binaries.txt" \
-                || stock_shape_fail "stock $pkg binaries lack an SRPM"
-            # A succeeded baseline that produced no binary
-            # rpm (only bookkeeping and the SRPM) is not the
-            # success shape the comparison claims to measure,
-            # however identically the engine arm matches it.
-            budget_run_bounded 30 grep -qE \
-                "\.($arch_alt)\.rpm$" \
-                "$dir/binaries.txt" \
-                || stock_shape_fail "stock $pkg binaries lack a binary rpm"
+            case "$BACKEND" in
+                rpm)
+                    budget_run_bounded 30 grep -qx 'rpmlint.log' \
+                        "$dir/binaries.txt" \
+                        || stock_shape_fail "stock $pkg binaries lack rpmlint.log"
+                    budget_run_bounded 30 grep -q '\.src\.rpm$' \
+                        "$dir/binaries.txt" \
+                        || stock_shape_fail "stock $pkg binaries lack an SRPM"
+                    # A succeeded baseline that produced no
+                    # binary rpm (only bookkeeping and the
+                    # SRPM) is not the success shape the
+                    # comparison claims to measure, however
+                    # identically the engine arm matches it.
+                    budget_run_bounded 30 grep -qE \
+                        '\.(noarch|x86_64|aarch64|i386|i486|i586|i686|armv6l|armv7l|ppc64|ppc64le|s390|s390x|riscv64|loongarch64)\.rpm$' \
+                        "$dir/binaries.txt" \
+                        || stock_shape_fail "stock $pkg binaries lack a binary rpm"
+                    ;;
+                deb)
+                    budget_run_bounded 30 grep -q '\.deb$' \
+                        "$dir/binaries.txt" \
+                        || stock_shape_fail "stock $pkg binaries lack a .deb"
+                    ;;
+                arch)
+                    budget_run_bounded 30 grep -q '\.pkg\.tar\.' \
+                        "$dir/binaries.txt" \
+                        || stock_shape_fail "stock $pkg binaries lack a .pkg.tar"
+                    ;;
+                flatpak)
+                    budget_run_bounded 30 grep -q '\.flatpak$' \
+                        "$dir/binaries.txt" \
+                        || stock_shape_fail "stock $pkg binaries lack a .flatpak bundle"
+                    ;;
+            esac
             [ -s "$dir/log.txt" ] \
                 || stock_shape_fail "stock $pkg empty build log"
             ;;
@@ -1078,6 +1317,36 @@ PYEOF
         budget_run_bounded 30 grep -qx '_generated_buildreqs' \
             "$dir/binaries.txt" \
             || stock_shape_fail "stock $pkg binaries lack _generated_buildreqs"
+    fi
+    if [ "$pkg" = buildcrab-extra ] && [ "$BACKEND" != flatpak ]; then
+        # The richer full-tier package splits in deb/arch: two
+        # binary artifacts, not one.
+        # grep -c prints the count even when it is zero
+        # (exit 1); a budget refusal or grep error prints
+        # no count. Failed counting is a failed baseline,
+        # never a skipped comparison.
+        # The assignment itself must not exit the driver
+        # under set -e before the case below judges the
+        # count: grep -c exits 1 on a zero count, a timeout
+        # 124, a budget refusal 1 with no count. Capture the
+        # status the find_capture way and record the
+        # baseline failure; the corpus continues.
+        count_rc=0
+        count="$(budget_run_bounded 30 grep -cE \
+            '\.(deb|pkg\.tar\.)' "$dir/binaries.txt")" \
+            || count_rc=$?
+        case "$count" in
+            ''|*[!0-9]*)
+                stock_shape_fail "stock $pkg split count failed (rc $count_rc, count '$count')"
+                ;;
+            *)
+                if [ "$count_rc" -gt 1 ]; then
+                    stock_shape_fail "stock $pkg split count failed (rc $count_rc, count '$count')"
+                elif [ "$count" -lt 2 ]; then
+                    stock_shape_fail "stock $pkg binaries lack the split subpackage"
+                fi
+                ;;
+        esac
     fi
     if [ "$pkg" = buildcrab-c ]; then
         budget_run_bounded 30 grep -qE -- "-debuginfo-.*\.($arch_alt)\.rpm$" \
@@ -1115,9 +1384,9 @@ PYEOF
 
 run_arm() {
     # $1 = arm name, $2 = engine target inside the worker.
-    local arm="$1" target="$2" pkg exit_code before
+    local arm="$1" target="$2" pkg exit_code exit_code_rc before
     local arm_captures_before
-    echo "=== $arm arm ($TIER tier, engine $target) ==="
+    echo "=== $arm arm ($BACKEND $TIER tier, engine $target) ==="
     # Arm-start capture baseline, before stand-up: the
     # unresolvable no-dispatch check covers the whole arm, so
     # a dispatch during stand-up or an earlier package cannot
@@ -1131,7 +1400,7 @@ run_arm() {
     # must not turn the stock baseline into the engine arm.
     if ! budget_run_bounded "$BUDGET_MAX_SECONDS" env \
         BUILD_ENGINE=/harness/capture-shim.sh ENGINE_TARGET="$target" \
-        FIXTURE_TIER="$TIER" bash "$HARNESS_DIR/stand-up.sh"; then
+        FIXTURE_BACKEND="$BACKEND" FIXTURE_TIER="$TIER" bash "$HARNESS_DIR/stand-up.sh"; then
         # The arm cannot run: record it and still attempt the
         # other arm and the comparison, which diffs every
         # missing snapshot in this arm.
@@ -1219,28 +1488,37 @@ run_arm() {
             if [ "$CAPTURE_UNREADABLE" -ne 0 ]; then
                 package_fail "$arm/$pkg: a new capture is unreadable or symlinked; capture evidence cannot be enumerated"
             fi
-            exit_code="$(budget_run_bounded 10 cat "$CAPTURE_DIR/exit-code" 2>/dev/null)" || exit_code=""
-            case "$exit_code" in
-                ''|*[!0-9]*)
+            # find_capture already judged every build
+            # capture's exit code and recorded inputs; the
+            # newest capture is re-read and re-judged here
+            # with the same predicate and shape, so a
+            # capture that changed between correlation and
+            # snapshot is diagnosed at its source.
+            exit_code="$(budget_run_bounded 10 head -c 16 "$CAPTURE_DIR/exit-code" 2>/dev/null)" || exit_code=""
+            exit_code_rc=0
+            capture_exit_code_ok "$exit_code" || exit_code_rc=$?
+            case "$exit_code_rc" in
+                0) ;;
+                1)
                     package_fail "$arm/$pkg: capture exit code is not an integer: '$exit_code'"
                     exit_code=""
                     ;;
                 *)
-                    # Decimal range, not only length: 256-999
-                    # is three digits but no exit code (the
-                    # comparator domain is 0-255); diagnose
-                    # the invalid capture at its source.
-                    if [ "${#exit_code}" -gt 3 ] || [ "$exit_code" -gt 255 ]; then
-                        package_fail "$arm/$pkg: capture exit code is not an exit code: '$exit_code'"
-                        exit_code=""
-                    fi
+                    package_fail "$arm/$pkg: capture exit code is not an exit code: '$exit_code'"
+                    exit_code=""
                     ;;
             esac
-            if [ ! -s "$CAPTURE_DIR/inputs/.build.config" ] \
+            if [ -L "$CAPTURE_DIR/inputs" ] \
+                || [ -L "$CAPTURE_DIR/inputs/.build.config" ] \
+                || [ ! -f "$CAPTURE_DIR/inputs/.build.config" ] \
+                || [ ! -s "$CAPTURE_DIR/inputs/.build.config" ] \
                 || [ ! -r "$CAPTURE_DIR/inputs/.build.config" ]; then
                 package_fail "$arm/$pkg: capture missing, empty, or unreadable inputs/.build.config"
             fi
-            if [ ! -s "$CAPTURE_DIR/inputs/.build.rpmlist" ] \
+            if [ -L "$CAPTURE_DIR/inputs" ] \
+                || [ -L "$CAPTURE_DIR/inputs/.build.rpmlist" ] \
+                || [ ! -f "$CAPTURE_DIR/inputs/.build.rpmlist" ] \
+                || [ ! -s "$CAPTURE_DIR/inputs/.build.rpmlist" ] \
                 || [ ! -r "$CAPTURE_DIR/inputs/.build.rpmlist" ]; then
                 package_fail "$arm/$pkg: capture missing, empty, or unreadable inputs/.build.rpmlist"
             fi
@@ -1309,8 +1587,27 @@ PYEOF
 }
 
 command -v python3 >/dev/null || fail "python3 not found"
-command -v rpm >/dev/null \
-    || fail "rpm not found; snapshot metadata queries need it"
+case "$BACKEND" in
+    rpm)
+        command -v rpm >/dev/null \
+            || fail "rpm not found; snapshot metadata queries need it"
+        ;;
+    deb|arch)
+        # Deb evidence shells to zstd for .tar.zst control/data
+        # members (the Debian default compression) exactly as
+        # arch does for .pkg.tar.zst: a missing tool is a
+        # tooling abort before package evidence, never a
+        # comparator diff after both arms ran.
+        command -v zstd >/dev/null \
+            || fail "zstd not found; zstd-compressed $BACKEND evidence extraction needs it"
+        ;;
+    flatpak)
+        command -v flatpak >/dev/null \
+            || fail "flatpak not found; bundle evidence extraction needs it"
+        command -v ostree >/dev/null \
+            || fail "ostree not found; bundle evidence extraction needs it"
+        ;;
+esac
 rm -rf "$HARNESS_DIR/dualrun"
 mkdir -p "$HARNESS_DIR/captures" "$HARNESS_DIR/dualrun"
 build_engine_binary
@@ -1318,13 +1615,13 @@ build_engine_binary
 run_arm stock /usr/lib/build/build
 run_arm engine /harness/buildcrab
 
-echo "=== dual-run comparison ($TIER tier) ==="
+echo "=== dual-run comparison ($BACKEND $TIER tier) ==="
 # The diff report artifact: promotion evidence for the full
 # tier, CI artifact for smoke. One section per package with
 # the comparator verdict verbatim.
 REPORT="$HARNESS_DIR/dualrun/dualrun-report.txt"
 {
-    echo "dual-run report: $TIER tier"
+    echo "dual-run report: $BACKEND $TIER tier"
     echo "packages: ${PACKAGES[*]}"
     echo "engine info: dualrun/buildcrab-info.json"
 } > "$REPORT"
@@ -1335,7 +1632,8 @@ for pkg in "${PACKAGES[@]}"; do
     # an exhausted budget records a comparison failure for
     # the package instead of granting the final evidence
     # read a fresh allowance past the tier.
-    if budget_run_bounded "$BUDGET_MAX_SECONDS" python3 \
+    if budget_run_bounded "$BUDGET_MAX_SECONDS" env \
+        FIXTURE_BACKEND="$BACKEND" python3 \
         "$HARNESS_DIR/dualrun-compare.py" \
         "$HARNESS_DIR/dualrun/stock/$pkg" \
         "$HARNESS_DIR/dualrun/engine/$pkg" >> "$REPORT" 2>&1; then
@@ -1363,4 +1661,4 @@ if [ "$compare_failures" -ne 0 ] || [ "$STOCK_SHAPE_FAILURES" -ne 0 ] \
     diagnostics
     exit 1
 fi
-echo "run-harness: $TIER tier passed (dual-run clean)"
+echo "run-harness: $BACKEND $TIER tier passed (dual-run clean)"

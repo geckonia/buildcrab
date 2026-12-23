@@ -11,9 +11,30 @@ A snapshot directory (written by run-harness.sh) holds:
     binaries.tsv    filename, size, mtime per listed binary
     log.txt         build log (empty when the API has none)
     files/<name>    every downloaded binary, by listed filename
-    rpm/<name>.meta     `rpm -qp` metadata, buildhost/buildtime
-                        already excluded by the query format
-    rpm/<name>.payload  `rpm -qp --dump` output
+    <fmt>/<name>.meta     package metadata for the binary's
+    <fmt>/<name>.payload  format (rpm/deb/arch/flatpak, by
+                        filename suffix; snapshot-extract.py
+                        writes the non-rpm evidence, the rpm
+                        query format excludes buildhost/
+                        buildtime). Deb/arch meta is framed:
+                        a header line carries the primary
+                        metadata byte length, mode, and
+                        digest, then the exact primary bytes,
+                        then mode/digest evidence lines with
+                        percent-encoded member names, so
+                        member evidence cannot collide with
+                        or forge primary content. Payload
+                        rows are paths, sizes, modes, and
+                        per-file digests; build-specific
+                        metadata lines (deb Installed-Size,
+                        arch builddate/packager) are dropped
+                        here. Non-rpm payload rows are
+                        `path type size mode digest [target]`
+                        with percent-encoded path/target
+                        (snapshot-extract.py). Only the
+                        directories the binary list needs
+                        exist; an empty format directory no
+                        binary needs is unlisted evidence.
 
 The comparison is exact after the normalizations the dual-run
 contract allows: payload dump
@@ -87,18 +108,30 @@ provenance, on the build arch or noarch) must name the
 expected corpus identity threaded into the comparison,
 and _statistics hostarch must name the expected arch.
 Presence is modelled, not just values: a succeeded arm
-must list all required evidence -- its own binary rpm
-(an SRPM, _buildenv, _statistics, or rpmlint.log alone is
-not the package), its own source rpm, _buildenv,
+must list all required evidence -- for rpm its own binary
+rpm (an SRPM, _buildenv, _statistics, or rpmlint.log alone
+is not the package), its own source rpm, _buildenv,
 _statistics, and the rpmlint.log the postchecks produce
 -- and the genbuildreqs corpus package must list
 _generated_buildreqs carrying exactly its additional
 generated set (bash >= 1 and coreutils, without the
 unqualified static bash) in each arm, so identical
 omission, garbage, or a lost constraint diffs instead of
-comparing clean -- and its log must carry the building marker,
-the %prep/%build/%install sections, and Wrote lines for
-exactly the listed rpms. Free-text fields carry plausible
+comparing clean -- and its log must carry the building marker, the
+%prep/%build/%install sections, and Wrote lines for
+exactly the listed rpms; for deb/arch/flatpak its own
+format artifact, _buildenv, and _statistics, with the
+building marker and a wrote marker per listed artifact.
+Deb/arch/flatpak meta identity is total too: identity
+values must be non-empty, unique, and match the
+package/version/arch (flatpak ref/name) the binary
+filename names, the deb/arch framing header must slice
+and digest-verify the primary metadata it frames, every
+evidence line after it must be canonical (encoded member
+name, mode, digest), and common payload rows must be
+canonical (normalized absolute paths, entry type and
+device numbers encoded, type-consistent size/digest/
+target, non-empty for a succeeded corpus package). Free-text fields carry plausible
 domains too: a summary is words, a description or
 changelog body is text, a scriptlet body is script lines
 under a modelled interpreter, and LICENSE/GROUP name a
@@ -122,6 +155,11 @@ Evidence-derived strings reach verdict lines only through repr,
 so a crafted name cannot forge a verdict line. Only the corpus
 shapes (succeeded, failed, unresolvable) are claimable results;
 any other terminal result is a difference, never parity.
+
+The backend is FIXTURE_BACKEND (rpm default; deb/arch/
+flatpak select the corpus project and format evidence);
+apk has no harness dimension yet (#60) and is refused.
+FIXTURE_ARCH selects the arch.
 
 Usage: dualrun-compare.py <stock-snapshot> <engine-snapshot>
 Exit 0 when clean, 1 with one `dualrun: <package>: ...` line per
@@ -166,6 +204,50 @@ EPOCH_MAX = 4102444800
 # binaries and log: retained evidence is not this arm's
 # output and diffs, never compares as success.
 SUCCESS_JOBS = {"succeeded"}
+
+# Binary format dispatch by filename suffix. Each format's
+# evidence lives under a snapshot subdirectory of the same
+# name; a binary whose suffix names no format compares by
+# content digest, like any other artifact.
+FORMAT_SUFFIXES = (
+    (".rpm", "rpm"),
+    (".deb", "deb"),
+    (".pkg.tar.zst", "arch"),
+    (".pkg.tar.xz", "arch"),
+    (".pkg.tar.gz", "arch"),
+    (".flatpak", "flatpak"),
+)
+FORMATS = ("rpm", "deb", "arch", "flatpak")
+# Metadata lines naming the build, not the package, dropped
+# before comparison per format.
+META_DROP_PREFIXES = {
+    "rpm": (),
+    "deb": ("Installed-Size:",),
+    "arch": ("builddate =", "packager ="),
+    "flatpak": (),
+}
+# The .PKGINFO comments makepkg writes, naming its own
+# version: build-specific like builddate/packager. Any
+# other #-line is package meta and compares (and must
+# parse) as written, never drops with the generated-by.
+ARCH_GENERATED_RE = re.compile(
+    r"# (?:Generated by makepkg|using fakeroot version) "
+    r"[A-Za-z0-9][A-Za-z0-9._+~-]*"
+)
+# A payload file past 2^63-1 bytes, or an evidence text
+# past the cap, is malformed evidence a corpus package
+# cannot carry: diff it instead of comparing or reading it
+# whole into memory.
+MAX_SIZE = 2**63 - 1
+MAX_EVIDENCE_BYTES = 64 * 1024 * 1024
+PAYLOAD_TYPES = {"f", "d", "l", "h", "p", "c", "b", "s"}
+
+
+def binary_format(name):
+    for suffix, fmt in FORMAT_SUFFIXES:
+        if name.endswith(suffix):
+            return fmt
+    return None
 
 
 RESULT_FIELDS = {
@@ -310,8 +392,45 @@ if ARCHES is None:
 # name exactly this project/repository/arch, threaded through
 # compare() so a differing or wrong identity diffs per arm
 # instead of comparing clean by presence. The arch follows
-# the driver's FIXTURE_ARCH in main().
-EXPECTED_PROJECT = "buildcrab:stage2"
+# the driver's FIXTURE_ARCH in main(). One OBS project per
+# backend (corpus.sh backend_project).
+FLATPAK_APP_IDS = {
+    "buildcrab-hello": "org.buildcrab.Hello",
+    "buildcrab-extra": "org.buildcrab.Extra",
+    "buildcrab-failing": "org.buildcrab.Failing",
+    "buildcrab-unresolvable": "org.buildcrab.Unresolvable",
+}
+# Recipe file and _statistics buildtype per backend
+# (corpus.sh backend_recipe; corpus/<backend>.conf Type).
+BACKEND_RECIPES = {
+    "rpm": "{package}.spec",
+    "deb": "{package}_1.0.dsc",
+    "arch": "PKGBUILD",
+    "flatpak": "flatpak.yaml",
+}
+BACKEND_BUILDTYPES = {
+    "rpm": "spec",
+    "deb": "dsc",
+    "arch": "arch",
+    "flatpak": "flatpak",
+}
+BACKEND_PROJECTS = {
+    "rpm": "buildcrab:stage2",
+    "deb": "buildcrab:stage2-deb",
+    "arch": "buildcrab:stage2-arch",
+    "flatpak": "buildcrab:stage2-flatpak",
+}
+# Auxiliary path project per backend, or "" where the
+# closure is single-source. Single-sourced in corpus.sh
+# (backend_aux_project, which provision-fixture.sh reads);
+# this copy is drift-checked against it in test-shims.sh,
+# like BACKEND_PROJECTS against backend_project.
+BACKEND_AUX_PROJECTS = {
+    "rpm": "",
+    "deb": "",
+    "arch": "buildcrab:stage2-arch-extra",
+    "flatpak": "buildcrab:stage2-flatpak-runtime",
+}
 EXPECTED_REPOSITORY = "standard"
 EXPECTED_ARCH = "x86_64"
 # A dispatched job that ends more than a week after the arm
@@ -320,8 +439,17 @@ EXPECTED_ARCH = "x86_64"
 MAX_JOB_SPAN = 7 * 86400
 CHANGELOG_MIN = 631152000  # 1990-01-01 UTC
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+# A version component never carries a hyphen: rpm forbids
+# it, and evr_ok's one hyphen is the version/release
+# separator. The exception is a deb/arch bdep version or
+# release in _buildenv, where the scheduler prints the
+# Debian upstream spelling (login 4.16.0-2+really2.41.5)
+# beside the separate release; that scope is named at
+# the bdep check, nowhere else.
 VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~^]*[A-Za-z0-9]"
                         r"|[A-Za-z0-9]")
+BDEP_VERSION_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._+~^-]*[A-Za-z0-9]|[A-Za-z0-9]")
 
 
 def canonical_int(text, low, high):
@@ -339,12 +467,17 @@ def canonical_int(text, low, high):
     return value if low <= value <= high else None
 
 
-def version_ok(text):
-    """An rpm version or release: alnum-led, digit-bearing."""
+def version_ok(text, allow_hyphen=False):
+    """A version or release: alnum-led, digit-bearing.
+
+    allow_hyphen is the deb/arch bdep scope only (see
+    BDEP_VERSION_RE); every rpm-shaped caller stays strict.
+    """
+    pattern = BDEP_VERSION_RE if allow_hyphen else VERSION_RE
     return (
         isinstance(text, str)
         and len(text) <= 64
-        and bool(VERSION_RE.fullmatch(text))
+        and bool(pattern.fullmatch(text))
         and any("0" <= char <= "9" for char in text)
     )
 
@@ -397,22 +530,214 @@ def parse_rpm_filename(name):
     }
 
 
-def binary_name_ok(name, package):
-    """A modelled binary name for this snapshot package."""
+# Per-format architecture domains for binary filenames:
+# a deb filename carries a Debian architecture (amd64,
+# all), an arch filename an Arch architecture (x86_64,
+# any); the other format's spelling, or any other token,
+# is unmodelled evidence, like an rpm arch outside ARCHES.
+DEB_ARCHES = {
+    "all", "amd64", "arm64", "armel", "armhf", "i386",
+    "loong64", "mips64el", "ppc64el", "riscv64", "s390x",
+    "alpha", "hppa", "ia64", "m68k", "powerpc", "ppc64",
+    "sh4", "sparc64", "x32",
+}
+ARCH_LINUX_ARCHES = {
+    "any", "x86_64", "aarch64", "armv6h", "armv7h",
+    "i686", "pentium4", "riscv64", "loong64",
+}
+DEB_PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9+.-]*")
+ARCH_PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9@._+-]*")
+
+
+def deb_version_ok(text):
+    """A Debian version as a filename carries it.
+
+    The filename drops any epoch; what remains starts
+    with a digit and carries alphanumerics and . + - ~
+    only, with no empty hyphen component (the last
+    hyphen separates the Debian revision).
+    """
+    return (
+        isinstance(text, str)
+        and len(text) <= 64
+        and bool(re.fullmatch(
+            r"[0-9][A-Za-z0-9.+~]*(?:-[A-Za-z0-9.+~]+)*", text))
+        and text[-1:].isalnum()
+        and text[-1:].isascii()
+    )
+
+
+def parse_deb_filename(name):
+    """{name, version, arch} or None, like the rpm parser."""
+    if "/" in name or not name.endswith(".deb"):
+        return None
+    parts = name[: -len(".deb")].rsplit("_", 2)
+    if len(parts) != 3:
+        return None
+    pkg_name, version, arch = parts
+    if not DEB_PACKAGE_RE.fullmatch(pkg_name):
+        return None
+    if not deb_version_ok(version) or arch not in DEB_ARCHES:
+        return None
+    return {"name": pkg_name, "version": version, "arch": arch}
+
+
+def parse_arch_filename(name):
+    """{name, version, release, arch} or None.
+
+    pkgver carries no hyphen (the hyphen fields are
+    pkgver/pkgrel/arch from the right), pkgrel is a
+    positive integer or decimal subrelease, and the
+    arch is an Arch architecture spelling.
+    """
+    if "/" in name:
+        return None
+    stem = None
+    for suffix in (".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz"):
+        if name.endswith(suffix):
+            stem = name[: -len(suffix)]
+            break
+    if stem is None:
+        return None
+    parts = stem.rsplit("-", 3)
+    if len(parts) != 4:
+        return None
+    pkg_name, version, release, arch = parts
+    if not ARCH_PACKAGE_RE.fullmatch(pkg_name):
+        return None
+    if not (
+        len(version) <= 64
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+]*", version)
+        and version[-1:].isalnum()
+        and any("0" <= char <= "9" for char in version)
+    ):
+        return None
+    if not (
+        len(release) <= 16
+        and re.fullmatch(r"[1-9][0-9]*(?:\.[0-9]+)?", release)
+    ):
+        return None
+    if arch not in ARCH_LINUX_ARCHES:
+        return None
+    return {
+        "name": pkg_name,
+        "version": version,
+        "release": release,
+        "arch": arch,
+    }
+
+
+def binary_name_ok(name, package, backend="rpm"):
+    """A modelled binary name for this snapshot package.
+
+    Bookkeeping files always; otherwise the backend's own
+    format artifact naming this package (or its split
+    subpackage). A format artifact of another backend, or
+    another package, is unmodelled evidence.
+    """
+    if name in ("_buildenv", "_statistics"):
+        return True
+    if name == "rpmlint.log":
+        return backend == "rpm"
+    if name == "_ccache.tar":
+        return backend == "rpm"
     if name == "_generated_buildreqs":
         # Modelled only where the exact-set check judges its
-        # content; listed by any other package it is
-        # unmodelled evidence, never digest parity.
-        return source_package(package) == GENBUILDREQS_PACKAGE
-    if name in NON_RPM_BINARIES:
-        return True
-    parsed = parse_rpm_filename(name)
-    if parsed is None or not package:
+        # content; listed by any other package or backend it
+        # is unmodelled evidence, never digest parity.
+        return backend == "rpm" and \
+            source_package(package) == GENBUILDREQS_PACKAGE
+    if name == "makepkg.conf":
+        return backend == "arch"
+    if backend == "deb" and package and "/" not in name:
+        # Debian source/build bookkeeping beside the .deb:
+        # <package>_<version>.dsc, the source tarball, and
+        # <package>_<version>_<arch>.buildinfo/.changes.
+        for suffix in (".dsc", ".tar.xz", ".tar.gz",
+                       ".tar.bz2"):
+            if name.endswith(suffix):
+                stem = name[: -len(suffix)]
+                pkg, sep, version = stem.rpartition("_")
+                return bool(sep) and pkg == package \
+                    and deb_version_ok(version)
+        for suffix in (".buildinfo", ".changes"):
+            if name.endswith(suffix):
+                parts = name[: -len(suffix)].rsplit("_", 2)
+                return len(parts) == 3 \
+                    and parts[0] == package \
+                    and deb_version_ok(parts[1]) \
+                    and parts[2] in DEB_ARCHES | {"source"}
+    if not package or "/" in name:
         return False
-    base = source_package(package)
-    return parsed["name"] == base or parsed["name"].startswith(
-        f"{base}-"
-    )
+    fmt = binary_format(name)
+    if fmt is None or fmt != backend:
+        return False
+    if fmt == "rpm":
+        parsed = parse_rpm_filename(name)
+        if parsed is None:
+            return False
+        base = source_package(package)
+        return parsed["name"] == base or parsed["name"].startswith(
+            f"{base}-"
+        )
+    if fmt == "deb":
+        parsed = parse_deb_filename(name)
+        if parsed is None:
+            return False
+        return parsed["name"] == package or parsed["name"].startswith(
+            f"{package}-"
+        )
+    if fmt == "arch":
+        parsed = parse_arch_filename(name)
+        if parsed is None:
+            return False
+        return parsed["name"] == package or parsed["name"].startswith(
+            f"{package}-"
+        )
+    # flatpak: <app-id>-<build-version>[-<release>].flatpak
+    # (obs-build call-flatpak-builder and buildcrab
+    # bundle_file_name agree); the corpus app id maps from
+    # the package name (corpus/flatpak/*/flatpak.yaml).
+    parts = flatpak_bundle_parts(name)
+    return parts is not None and parts[0] == FLATPAK_APP_IDS.get(package)
+
+
+def flatpak_bundle_parts(name):
+    """(app_id, version, release|None) for a bundle name.
+
+    The release is the scheduler incarnation suffix both
+    engines append when RELEASE is set; it is not part of
+    the app identity. Anything else is unmodelled.
+    """
+    if not name.endswith(".flatpak") or "/" in name:
+        return None
+    fields = name[: -len(".flatpak")].split("-")
+    if len(fields) not in (2, 3):
+        return None
+    app_id, version = fields[0], fields[1]
+    release = fields[2] if len(fields) == 3 else None
+    # App-id and release domains are ASCII: str.isalnum /
+    # isdigit admit unicode letters and digits (a
+    # superscript release) that no flatpak ref carries.
+    components = app_id.split(".")
+    if len(components) < 3 or not all(
+        re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", component)
+        for component in components
+    ):
+        return None
+    if not version_ok(version):
+        return None
+    if release is not None and not version_ok(release):
+        return None
+    return app_id, version, release
+
+
+def normalized_flatpak_name(name):
+    """Bundle name with the scheduler release dropped."""
+    parts = flatpak_bundle_parts(name)
+    if parts is None:
+        return name
+    return f"{parts[0]}-{parts[1]}.flatpak"
 
 
 def release_incarnation(release):
@@ -490,7 +815,7 @@ def safe_lstat(path):
         return None, error
 
 
-def walk_snapshot(base, prefix, problems):
+def walk_snapshot(base, prefix, problems, allowed_dirs=()):
     """Relative paths of every non-directory entry under base.
 
     Own iterative scandir walk: Path.rglob suppresses
@@ -518,6 +843,10 @@ def walk_snapshot(base, prefix, problems):
             if error is not None:
                 unreadable.append((relative, error))
             elif stat.S_ISDIR(info.st_mode):
+                if relative not in allowed_dirs:
+                    problems.append(
+                        f"unlisted snapshot directory {relative!r}"
+                    )
                 stack.append((Path(entry.path), relative))
             else:
                 found.append(relative)
@@ -566,8 +895,23 @@ def is_readable_regular(path):
 
 
 def read_regular_bytes(path):
-    with os.fdopen(_open_regular(path), "rb") as handle:
-        return handle.read()
+    fd = _open_regular(path)
+    try:
+        if os.fstat(fd).st_size > MAX_EVIDENCE_BYTES:
+            raise ValueError(
+                f"evidence file exceeds {MAX_EVIDENCE_BYTES} bytes"
+            )
+        with os.fdopen(fd, "rb") as handle:
+            fd = None
+            data = handle.read(MAX_EVIDENCE_BYTES + 1)
+        if len(data) > MAX_EVIDENCE_BYTES:
+            raise ValueError(
+                f"evidence file exceeds {MAX_EVIDENCE_BYTES} bytes"
+            )
+        return data
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def read_regular_text(path):
@@ -713,9 +1057,9 @@ def load_snapshot(path):
     # a snapshot cannot carry extra output past the comparison.
     expected_files = {f"files/{name}" for name in snap["binaries"]}
     expected_files |= {
-        f"rpm/{name}.{kind}"
+        f"{binary_format(name)}/{name}.{kind}"
         for name in snap["binaries"]
-        if name.endswith(".rpm")
+        if binary_format(name) is not None
         for kind in ("meta", "payload")
     }
     info, error = safe_lstat(snap["dir"])
@@ -739,15 +1083,20 @@ def load_snapshot(path):
                     "binaries.tsv",
                     "log.txt",
                     "files",
-                    "rpm",
-                ):
+                ) + FORMATS:
                     problems.append(f"unlisted snapshot entry {entry.name!r}")
-    for sub in ("files", "rpm"):
+    for sub in ("files",) + FORMATS:
         base = snap["dir"] / sub
         info, error = safe_lstat(base)
         if error is not None:
             if error.errno in (errno.ENOENT, errno.ENOTDIR):
-                if snap["binaries"]:
+                # Only evidence the binary list names is required:
+                # files/ for any binary, a format directory only
+                # when a binary of that format is listed.
+                needed = bool(snap["binaries"]) if sub == "files" else any(
+                    binary_format(name) == sub for name in snap["binaries"]
+                )
+                if needed:
                     problems.append(f"{sub}/ is missing")
             else:
                 problems.append(f"{sub}/ is unreadable: {error!r}")
@@ -758,7 +1107,24 @@ def load_snapshot(path):
         if not stat.S_ISDIR(info.st_mode):
             problems.append(f"{sub}/ is not a directory")
             continue
-        for relative in walk_snapshot(base, sub, problems):
+        needed = bool(snap["binaries"]) if sub == "files" else any(
+            binary_format(name) == sub for name in snap["binaries"]
+        )
+        if not needed:
+            # An empty format directory no listed binary
+            # needs is unlisted evidence: the driver creates
+            # only the directories the binary list names, so
+            # a stray arch/ beside a deb snapshot diffs in
+            # either arm, or both.
+            problems.append(f"unneeded snapshot directory {sub + '/'!r}")
+            continue
+        allowed_dirs = {
+            "/".join(expected.split("/")[:depth])
+            for expected in expected_files
+            if expected.startswith(f"{sub}/")
+            for depth in range(2, len(expected.split("/")))
+        }
+        for relative in walk_snapshot(base, sub, problems, allowed_dirs):
             if relative not in expected_files:
                 problems.append(f"unlisted snapshot file {relative!r}")
     return snap, problems
@@ -814,7 +1180,7 @@ def parse_xml_evidence(data, label):
     return root, None
 
 
-def statistics_shape(snap, package, arch=EXPECTED_ARCH):
+def statistics_shape(snap, package, arch=EXPECTED_ARCH, backend="rpm"):
     """(shape, problem) for files/_statistics; absent is (None, None).
 
     OBS serves _statistics as buildstatistics XML written by the
@@ -824,7 +1190,7 @@ def statistics_shape(snap, package, arch=EXPECTED_ARCH):
     must sit in its domain and every element must be modelled:
     shaped garbage identical in both arms is broken evidence,
     not parity. The total time element must be present and the
-    info file must name this package's spec.
+    info file must name this package's recipe.
     """
     path = snap["dir"] / "files" / "_statistics"
     if "_statistics" not in snap["binaries"]:
@@ -932,9 +1298,11 @@ def statistics_shape(snap, package, arch=EXPECTED_ARCH):
                 r"[A-Za-z0-9][A-Za-z0-9:._/@+-]*", text
             ))
         if element.tag == "file":
-            return text == f"{source_package(package)}.spec"
+            return text == BACKEND_RECIPES[backend].format(
+                package=source_package(package)
+            )
         if element.tag == "buildtype":
-            return text == "spec"
+            return text == BACKEND_BUILDTYPES[backend]
         if element.tag in ("readytime", "starttime", "endtime"):
             return canonical_int(text, EPOCH_MIN, EPOCH_MAX) is not None
         return False
@@ -1049,7 +1417,7 @@ def buildenv_problems(snap, expected):
                     f"not {expected[field]!r}"
                 )
     # Modelled children in OBS order; bdep entries close the
-    # document, sorted by name.
+    # document, direct deps first.
     order = ["arch", "srcmd5", "verifymd5", "versrel", "bcnt",
              "release", "config"]
     values = {}
@@ -1057,27 +1425,63 @@ def buildenv_problems(snap, expected):
     bdep_names = []
     for child in root:
         if child.tag == "bdep":
-            bdep_names.append(child.attrib.get("name", ""))
-            if set(child.attrib) != {
-                "name", "version", "release", "arch", "hdrmd5",
+            # The same name may close from two path
+            # projects (arch core and extra both carry
+            # cpio); identity is name+project+arch.
+            bdep_names.append((
+                child.attrib.get("name", ""),
+                child.attrib.get("project", ""),
+                child.attrib.get("arch", ""),
+            ))
+            # Epoch and release are optional in the
+            # scheduler spelling: a deb bdep may carry
+            # neither (arch all, native version), either,
+            # or both, beside the required identity fields.
+            if not {
+                "name", "version", "arch", "hdrmd5",
                 "project", "repository",
+            } <= set(child.attrib) <= {
+                "name", "epoch", "version", "release", "arch",
+                "hdrmd5", "project", "repository",
             }:
                 problems.append(
                     f"_buildenv bdep attributes are unmodelled: "
                     f"{child.attrib!r}"
                 )
                 continue
+            # Hyphenated version/release components are the
+            # deb/arch bdep spelling only; an rpm/flatpak
+            # closure carrying one is shaped garbage.
+            bdep_hyphen = expected.get("backend") in ("deb", "arch")
             if (
                 not PACKAGE_RE.fullmatch(child.attrib["name"])
-                or not version_ok(child.attrib["version"])
-                or not version_ok(child.attrib["release"])
+                or not version_ok(
+                    child.attrib["version"], allow_hyphen=bdep_hyphen
+                )
+                or (
+                    "release" in child.attrib
+                    and not version_ok(
+                        child.attrib["release"],
+                        allow_hyphen=bdep_hyphen,
+                    )
+                )
+                or (
+                    "epoch" in child.attrib
+                    and canonical_int(
+                        child.attrib["epoch"], 0, 2**31 - 1
+                    ) is None
+                )
                 # Provenance is the expected identity too: a
                 # dep from another project/repository, or on
                 # an arch that is neither the build arch nor
                 # noarch, is another cell's closure.
-                or child.attrib["arch"] not in (expected["arch"], "noarch")
+                or child.attrib["arch"] not in expected.get(
+                    "bdep_arches", (expected["arch"], "noarch")
+                )
                 or not re.fullmatch(r"[0-9a-f]{32}", child.attrib["hdrmd5"])
-                or child.attrib["project"] != expected["project"]
+                or child.attrib["project"] not in expected.get(
+                    "bdep_projects", (expected["project"],)
+                )
                 or child.attrib["repository"] != expected["repository"]
                 or len(child)
                 or (child.text or "").strip()
@@ -1133,8 +1537,12 @@ def buildenv_problems(snap, expected):
             problems.append(f"_buildenv lacks {required} element")
     if not bdep_names:
         problems.append("_buildenv lacks bdep elements")
-    if bdep_names != sorted(set(bdep_names)):
-        problems.append("_buildenv bdep names are duplicated or out of order")
+    # Direct dependencies precede the sorted closure, so
+    # order is the scheduler's; uniqueness is on the
+    # name+project+arch tuple (the same name may close
+    # from two path projects).
+    if len(bdep_names) != len(set(bdep_names)):
+        problems.append("_buildenv bdep identities are duplicated")
     # The scheduler-assigned release pins the arm: every rpm
     # the arm produced carries exactly the _buildenv release,
     # its incarnation is counter.bcnt, and versrel is the spec
@@ -2313,7 +2721,7 @@ def payload_problems_and_rows(text, filename, package):
         size_value = canonical_int(size, 0, 2**34)
         mtime_value = canonical_int(mtime, EPOCH_MIN, EPOCH_MAX)
         mode_value = None
-        if re.fullmatch(r"0[0-7]+", mode):
+        if len(mode) <= 7 and re.fullmatch(r"0[0-7]+", mode):
             candidate = int(mode, 8)
             # --dump prints the mode as 0 followed by its octal
             # form; any other spelling is shaped garbage.
@@ -2576,6 +2984,548 @@ def canonical_markers(markers):
     return out
 
 
+def decode_field(field):
+    """Decoded percent-encoded row field, or None if not canonical.
+
+    The extractor encodes every byte outside printable ASCII
+    (plus `%` itself) as %XX of the UTF-8 form; anything else
+    -- a raw space cannot appear, a lowercase or unnecessary
+    escape, invalid UTF-8, a control character -- is not the
+    canonical encoding and the row is malformed.
+    """
+    raw = bytearray()
+    index = 0
+    while index < len(field):
+        char = field[index]
+        if char == "%":
+            escape = field[index + 1:index + 3]
+            if len(escape) != 2 or any(
+                digit not in "0123456789ABCDEF" for digit in escape
+            ):
+                return None
+            raw.append(int(escape, 16))
+            index += 3
+        elif 0x21 <= ord(char) <= 0x7E:
+            raw.append(ord(char))
+            index += 1
+        else:
+            return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in text):
+        return None
+    # Canonical: re-encoding the decoded form is the field.
+    encoded = "".join(
+        chr(byte) if 0x21 <= byte <= 0x7E and chr(byte) != "%"
+        else f"%{byte:02X}"
+        for byte in text.encode("utf-8")
+    )
+    return text if encoded == field else None
+
+
+def canonical_encoded_token(field):
+    """Decoded bytes of a canonical percent-encoded token, or None.
+
+    Member names in meta evidence lines are opaque bytes:
+    spaces, newlines, and non-UTF-8 bytes percent-encode
+    (the extractor's encode_field), so a crafted name
+    cannot forge another evidence line. Canonical means
+    every escape is uppercase and necessary -- re-encoding
+    the decoded bytes is the field.
+    """
+    raw = bytearray()
+    index = 0
+    while index < len(field):
+        char = field[index]
+        if char == "%":
+            escape = field[index + 1:index + 3]
+            if len(escape) != 2 or any(
+                digit not in "0123456789ABCDEF" for digit in escape
+            ):
+                return None
+            raw.append(int(escape, 16))
+            index += 3
+        elif 0x21 <= ord(char) <= 0x7E:
+            raw.append(ord(char))
+            index += 1
+        else:
+            return None
+    encoded = "".join(
+        chr(byte) if 0x21 <= byte <= 0x7E and chr(byte) != "%"
+        else f"%{byte:02X}"
+        for byte in raw
+    )
+    return bytes(raw) if encoded == field and raw else None
+
+
+def canonical_payload_path(path):
+    """Normalized absolute path: no empty, `.`, or `..` part."""
+    if path == "/":
+        return True
+    if not path.startswith("/") or path.endswith("/"):
+        return False
+    return all(part not in ("", ".", "..") for part in path[1:].split("/"))
+
+
+def canonical_size(text):
+    # Bound the digit count before int(): a multi-thousand
+    # digit size is a malformed row, not a ValueError.
+    return (
+        is_ascii_digits(text)
+        and len(text) <= 19
+        and (text == "0" or not text.startswith("0"))
+        and int(text) <= MAX_SIZE
+    )
+
+
+def common_payload_rows(text):
+    """(rows, problems) for the deb/arch/flatpak row shape.
+
+    Rows are `path type size mode digest [target]` as
+    snapshot-extract.py writes them: path/target
+    percent-encoded, type one of f/d/l/h/p/c/b/s, mode four
+    octal digits, digest sha256 hex for files and `-`
+    otherwise, target the link target or device
+    `major,minor`. Validation is total -- normalized
+    absolute path, canonical encoding and size, and
+    type-consistent size/digest/target -- so identical
+    malformed rows in both arms diff instead of passing,
+    and a type or device difference has a field to diff on.
+    Duplicate paths, unsorted rows, and an empty payload
+    are malformed too.
+    """
+    rows = []
+    problems = []
+    seen = set()
+    lines = text.splitlines()
+    for line in lines:
+        fields = line.split()
+        malformed = (
+            len(fields) not in (5, 6)
+            or fields[1] not in PAYLOAD_TYPES
+            or not canonical_size(fields[2])
+            or len(fields[3]) != 4
+            or any(char not in "01234567" for char in fields[3])
+            or not (
+                fields[4] == "-"
+                or (
+                    len(fields[4]) == 64
+                    and all(
+                        char in "0123456789abcdef" for char in fields[4]
+                    )
+                )
+            )
+        )
+        path = decode_field(fields[0]) if fields else None
+        if path is None or not canonical_payload_path(path):
+            malformed = True
+        if not malformed:
+            entry_type, size, digest = fields[1], int(fields[2]), fields[4]
+            target = (
+                decode_field(fields[5]) if len(fields) == 6 else None
+            )
+            if entry_type == "f":
+                malformed = digest == "-" or len(fields) != 5
+            elif entry_type in ("d", "p", "s"):
+                malformed = (
+                    size != 0 or digest != "-" or len(fields) != 5
+                )
+            elif entry_type in ("l", "h"):
+                malformed = (
+                    size != 0
+                    or digest != "-"
+                    or len(fields) != 6
+                    or not target
+                )
+            else:  # c, b: target is major,minor
+                parts = target.split(",") if target else []
+                malformed = (
+                    size != 0
+                    or digest != "-"
+                    or len(fields) != 6
+                    or len(parts) != 2
+                    or not all(canonical_size(part) for part in parts)
+                    or any(int(part) > 2**32 - 1 for part in parts)
+                )
+        if malformed:
+            problems.append(f"payload row malformed: {line!r}")
+            continue
+        if path in seen:
+            problems.append(f"payload duplicate path: {path!r}")
+            continue
+        seen.add(path)
+        rows.append(" ".join(fields))
+    if lines != sorted(lines):
+        problems.append("payload rows are not sorted")
+    if not rows and not problems:
+        problems.append("payload is empty")
+    return rows, problems
+
+
+def framed_meta(fmt, text):
+    """(primary segment, evidence lines, problems) for deb/arch.
+
+    The extractor frames the primary metadata file (deb
+    control, arch .PKGINFO) behind a header line carrying
+    its byte length, mode, and sha256. The segment is
+    sliced out by length and digest-verified, so primary
+    content cannot forge, swallow, or collide with the
+    evidence lines after it, and an unframed or misframed
+    meta -- the old shape included -- is malformed in
+    either arm, or both.
+    """
+    header_re = {
+        "deb": r"Control-Meta: ([0-9]+) ([0-7]{4}) ([0-9a-f]{64})",
+        "arch": r"pkginfo = ([0-9]+) ([0-7]{4}) ([0-9a-f]{64})",
+    }[fmt]
+    first, separator, rest = text.partition("\n")
+    match = re.fullmatch(header_re, first)
+    if match is None or not separator:
+        return "", [], [
+            f"{fmt} meta identity framing header malformed: {first!r}"
+        ]
+    length_text, _mode, digest = match.groups()
+    if canonical_int(length_text, 1, MAX_SIZE) is None:
+        return "", [], [
+            f"{fmt} meta identity framing length malformed: {first!r}"
+        ]
+    length = int(length_text)
+    rest_bytes = rest.encode("utf-8")
+    if length > len(rest_bytes):
+        return "", [], [
+            f"{fmt} meta identity framing length exceeds meta: "
+            f"{first!r}"
+        ]
+    segment_bytes = rest_bytes[:length]
+    if hashlib.sha256(segment_bytes).hexdigest() != digest:
+        return "", [], [
+            f"{fmt} meta identity framing digest mismatch: {first!r}"
+        ]
+    remainder = rest_bytes[length:]
+    if not segment_bytes.endswith(b"\n"):
+        if not remainder.startswith(b"\n"):
+            return "", [], [
+                f"{fmt} meta identity framing boundary malformed"
+            ]
+        remainder = remainder[1:]
+    try:
+        segment = segment_bytes.decode("utf-8")
+        extra = remainder.decode("utf-8")
+    except UnicodeDecodeError:
+        return "", [], [
+            f"{fmt} meta identity framing is not UTF-8 text"
+        ]
+    if extra and not extra.endswith("\n"):
+        return "", [], [
+            f"{fmt} meta identity framing evidence lines "
+            "lack a final newline"
+        ]
+    return segment, extra.splitlines(), []
+
+
+def deb_evidence_problems(extra):
+    """Evidence-line problems for the deb extra block.
+
+    Ar-Member lines (one per ar member, mode evidence)
+    precede Control-File lines (one per control member
+    but the framed control file itself, percent-encoded
+    name, mode, digest; `-` only for the root directory).
+    Each group is sorted by encoded name as the extractor
+    emits it; anything else is malformed evidence.
+    """
+    problems = []
+    ar_members = []
+    control_files = []
+    seen_control_file = False
+    for line in extra:
+        match = re.fullmatch(
+            r"Ar-Member: (\S+) ([0-7]{4})", line
+        )
+        if match is not None:
+            if seen_control_file:
+                problems.append(
+                    f"deb meta Ar-Member line after Control-File: "
+                    f"{line!r}"
+                )
+            ar_members.append(match.group(1))
+            continue
+        match = re.fullmatch(
+            r"Control-File: (\S+) ([0-7]{4}) ([0-9a-f]{64}|-)",
+            line,
+        )
+        if match is None:
+            problems.append(f"deb meta evidence line malformed: {line!r}")
+            continue
+        seen_control_file = True
+        name_token, _mode, digest = match.groups()
+        decoded = canonical_encoded_token(name_token)
+        if decoded is None or decoded == b"control":
+            problems.append(
+                f"deb meta Control-File name malformed: {line!r}"
+            )
+        if (digest == "-") != (name_token == "."):
+            problems.append(
+                f"deb meta Control-File digest malformed: {line!r}"
+            )
+        control_files.append(name_token)
+    kinds = []
+    for token in ar_members:
+        if token == "debian-binary":
+            kinds.append("debian-binary")
+        elif re.fullmatch(
+            r"control\.tar(\.(gz|xz|bz2|zst))?", token
+        ):
+            kinds.append("control")
+        elif re.fullmatch(r"data\.tar(\.(gz|xz|bz2|zst))?", token):
+            kinds.append("data")
+        else:
+            kinds.append("?")
+    if sorted(kinds) != ["control", "data", "debian-binary"]:
+        problems.append(
+            f"deb meta Ar-Member lines are not exactly "
+            f"debian-binary/control.tar.*/data.tar.*: {ar_members!r}"
+        )
+    if ar_members != sorted(ar_members):
+        problems.append("deb meta Ar-Member lines are not sorted")
+    if len(set(control_files)) != len(control_files):
+        problems.append("deb meta duplicate Control-File member")
+    if control_files != sorted(control_files):
+        problems.append("deb meta Control-File lines are not sorted")
+    return problems
+
+
+def arch_evidence_problems(extra):
+    """Evidence-line problems for the arch extra block.
+
+    At most one install-script line (mode and digest) and
+    one skipped-member line per .MTREE/.BUILDINFO (mode
+    only; their content is build-specific), sorted as the
+    extractor emits them.
+    """
+    problems = []
+    install_scripts = 0
+    skipped = []
+    for line in extra:
+        if re.fullmatch(
+            r"install-script = [0-7]{4} [0-9a-f]{64}", line
+        ):
+            install_scripts += 1
+            continue
+        match = re.fullmatch(
+            r"skipped-member = (\.MTREE|\.BUILDINFO) [0-7]{4}", line
+        )
+        if match is not None:
+            skipped.append(match.group(1))
+            continue
+        problems.append(f"arch meta evidence line malformed: {line!r}")
+    if install_scripts > 1:
+        problems.append("arch meta duplicate install-script")
+    if len(set(skipped)) != len(skipped):
+        problems.append("arch meta duplicate skipped-member")
+    if extra != sorted(extra):
+        problems.append("arch meta evidence lines are not sorted")
+    return problems
+
+
+def meta_identity_problems(fmt, name, text):
+    """Identity problems for one binary's meta evidence.
+
+    Identity values must be present exactly once, non-empty,
+    and match the package/version/arch the binary filename
+    names: identical empty, duplicated, or other-package
+    meta in both arms is malformed evidence, never parity.
+    Deb/arch identity is read from the framed primary
+    segment only, and the evidence lines after it are
+    validated totally, so a crafted member name or primary
+    line cannot masquerade as member evidence.
+    """
+    problems = []
+    lines = text.splitlines()
+    if fmt == "rpm":
+        # Rpm meta identity is meta_problems' domain (the
+        # EVIDENCE_VALIDATORS boundary); this function is
+        # the deb/arch/flatpak identity check only.
+        return [f"rpm meta identity is not checked here: {name!r}"]
+    if fmt in ("deb", "arch"):
+        segment, extra, framing = framed_meta(fmt, text)
+        if framing:
+            return framing
+        problems += (
+            deb_evidence_problems(extra)
+            if fmt == "deb"
+            else arch_evidence_problems(extra)
+        )
+        lines = segment.splitlines()
+    if fmt == "deb":
+        parsed = parse_deb_filename(name)
+        if parsed is None:
+            return problems + [
+                f"binary filename does not name a deb identity: {name!r}"
+            ]
+        package = parsed["name"]
+        version = parsed["version"]
+        arch = parsed["arch"]
+        fields = {}
+        for line in lines:
+            match = re.fullmatch(r"([A-Za-z][A-Za-z0-9-]*): ?(.*)", line)
+            if match is None:
+                if line[:1] in (" ", "\t"):
+                    continue  # folded description continuation
+                problems.append(f"deb meta line malformed: {line!r}")
+                continue
+            key, value = match.groups()
+            if key in ("Control-Meta", "Control-File", "Ar-Member"):
+                # Reserved evidence lines inside the primary
+                # segment are a forgery shape, not fields.
+                problems.append(
+                    f"deb meta reserved field {key!r} in control file"
+                )
+                continue
+            if key in fields:
+                problems.append(f"deb meta duplicate field {key!r}")
+                continue
+            fields[key] = value.strip()
+        # The filename version drops any epoch the control
+        # Version carries.
+        control_version = re.sub(r"^[0-9]+:", "", fields.get("Version", ""))
+        for key, value in (
+            ("Package", package),
+            ("Version", version),
+            ("Architecture", arch),
+        ):
+            actual = control_version if key == "Version" else fields.get(key)
+            if actual != value:
+                problems.append(
+                    f"deb meta identity {key} is not {value!r}: "
+                    f"{fields.get(key)!r}"
+                )
+        return problems
+    if fmt == "arch":
+        parsed = parse_arch_filename(name)
+        if parsed is None:
+            return problems + [
+                f"binary filename does not name an arch identity: {name!r}"
+            ]
+        package = parsed["name"]
+        version = parsed["version"]
+        release = parsed["release"]
+        arch = parsed["arch"]
+        fields = {}
+        for line in lines:
+            if not line.strip() or ARCH_GENERATED_RE.fullmatch(line):
+                # makepkg writes a "# Generated by makepkg
+                # <version>" comment (and may leave blank
+                # lines); the framed bytes stay digest-
+                # verified, only field parsing skips them.
+                # Any other #-line is malformed meta below.
+                continue
+            if line.startswith(
+                ("pkginfo =", "install-script =", "skipped-member =")
+            ):
+                problems.append(
+                    f"arch meta reserved line in .PKGINFO: {line!r}"
+                )
+                continue
+            match = re.fullmatch(r"([a-z][a-z0-9]*) = (.*)", line)
+            if match is None:
+                problems.append(f"arch meta line malformed: {line!r}")
+                continue
+            key, value = match.groups()
+            value = value.strip()
+            if key in ("pkgname", "pkgver", "arch"):
+                if key in fields:
+                    problems.append(f"arch meta duplicate field {key!r}")
+                    continue
+                fields[key] = value
+        for key, value in (
+            ("pkgname", package),
+            ("pkgver", f"{version}-{release}"),
+            ("arch", arch),
+        ):
+            if fields.get(key) != value:
+                problems.append(
+                    f"arch meta identity {key} is not {value!r}: "
+                    f"{fields.get(key)!r}"
+                )
+        return problems
+    # flatpak: filename is
+    # <app-id>-<build-version>[-<release>].flatpak; meta
+    # leads with the imported ref and carries the app
+    # metadata name. The ref is the first line exactly: a
+    # ref line inside the metadata is a second ref, never
+    # the identity.
+    bundle = flatpak_bundle_parts(name)
+    if bundle is None:
+        return problems + [
+            f"binary filename does not name a flatpak identity: {name!r}"
+        ]
+    app_id = bundle[0]
+    refs = [line[4:] for line in lines if line.startswith("ref=")]
+    names = [line[5:] for line in lines if line.startswith("name=")]
+    if len(refs) != 1 or not lines or not lines[0].startswith("ref="):
+        problems.append(f"flatpak meta ref lines: {refs!r}")
+    else:
+        parts = refs[0].split("/")
+        if (
+            len(parts) != 4
+            or parts[0] not in ("app", "runtime")
+            or parts[1] != app_id
+            or not parts[2]
+            or not parts[3]
+            or any(
+                char.isspace()
+                or ord(char) < 0x20
+                or ord(char) == 0x7F
+                for char in refs[0]
+            )
+        ):
+            problems.append(
+                f"flatpak meta ref does not name {app_id!r}: {refs[0]!r}"
+            )
+    if names != [app_id]:
+        problems.append(
+            f"flatpak meta identity name is not {app_id!r}: {names!r}"
+        )
+    return problems
+
+
+def normalized_format_meta(fmt, text):
+    """Meta text minus the format's build-specific lines.
+
+    The deb/arch framing header reduces to its mode: its
+    length and digest cover the primary segment including
+    the build-specific lines dropped here (deb
+    Installed-Size, arch builddate/packager), so keeping
+    them would diff exactly what the drop allows. The
+    segment itself and the evidence lines compare as
+    written; a malformed header compares verbatim and
+    diffs through the identity problems.
+    """
+    if fmt in ("deb", "arch"):
+        first, separator, rest = text.partition("\n")
+        header_re = {
+            "deb": (r"Control-Meta: [0-9]+ ([0-7]{4}) [0-9a-f]{64}",
+                    "Control-Meta: {}"),
+            "arch": (r"pkginfo = [0-9]+ ([0-7]{4}) [0-9a-f]{64}",
+                     "pkginfo = {}"),
+        }[fmt]
+        match = re.fullmatch(header_re[0], first)
+        if match is not None and separator:
+            text = header_re[1].format(match.group(1)) + "\n" + rest
+    drop = META_DROP_PREFIXES[fmt]
+    return "\n".join(
+        line
+        for line in text.splitlines()
+        if not any(line.startswith(prefix) for prefix in drop)
+        and not (
+            fmt == "arch" and ARCH_GENERATED_RE.fullmatch(line)
+        )
+        and (fmt != "arch" or line.strip())
+    )
+
+
 # The one evidence-shape boundary: every rpm evidence kind is
 # validated through here before comparison, with the rpm
 # filename, snapshot package, and the arm's selected main
@@ -2608,7 +3558,7 @@ LOG_SECTIONS = {
 }
 
 
-def log_markers(text, package):
+def rpm_log_markers(text, package):
     """(canonical stage markers, shape problems) for one log.
 
     Markers compare across arms; the sequence itself must
@@ -2726,6 +3676,126 @@ def log_markers(text, package):
         ):
             problems.append("log rpm-build-errors marker is out of place")
     return markers, problems
+
+
+def format_log_markers(text, package, backend):
+    """(markers, problems) for a deb/arch/flatpak log.
+
+    Same sequence discipline as the rpm markers: one
+    started first, building second, wrote markers naming
+    this package's modelled artifacts, one terminal last,
+    and every marker line carrying the obs-build elapsed
+    prefix. Artifact markers cover each format's own
+    completion line (dpkg-deb building package, makepkg
+    Finished making, flatpak Exporting); a completion line
+    naming another package is shaped garbage, not a stage.
+    """
+    recipe = BACKEND_RECIPES[backend].format(
+        package=source_package(package))
+    markers = []
+    problems = []
+    for raw in text.splitlines():
+        prefix = re.match(r"^\[\s*[0-9]+s\]\s?", raw)
+        line = raw[prefix.end():] if prefix else raw
+
+        def marker(name):
+            if not prefix:
+                problems.append(
+                    f"log marker lacks the elapsed prefix: {raw!r}"
+                )
+            markers.append(name)
+
+        # An init refusal logs the generic recipe name before
+        # the recipe is resolved: the engine's init-failure
+        # path is backend-agnostic, so deb/arch/flatpak logs
+        # carry the same generic spelling rpm logs. Both
+        # spellings are the marker; any other recipe named in
+        # a stage line is not this package's build.
+        stage = re.search(
+            r'(started|finished|failed) "build ([^"]+)"', line
+        )
+        building = re.search(r"----- building (\S+)", line)
+        if stage:
+            if stage.group(2) in (recipe, "recipe"):
+                marker(stage.group(1))
+            else:
+                problems.append(
+                    f"log stage names another recipe: {raw!r}"
+                )
+            continue
+        if building:
+            if building.group(1) in (recipe, "recipe"):
+                marker("building")
+            else:
+                problems.append(
+                    f"log building line names another recipe: {raw!r}"
+                )
+            continue
+        section = re.search(r"Executing\((%?[A-Za-z0-9_]+)\):", line)
+        deb = re.search(r"dpkg-deb: building package '([^']+)'", line)
+        arch = re.search(r"Finished making:\s+(\S+)(?:\s|$)", line)
+        flatpak = re.search(r"^Exporting\s+(\S+)", line.strip())
+        if section:
+            if section.group(1) in LOG_SECTIONS:
+                marker(f"section {section.group(1)}")
+            else:
+                problems.append(
+                    f"log section is unmodelled: {raw!r}"
+                )
+        elif deb and backend == "deb":
+            # dpkg-deb names the binary package, not the
+            # .deb filename; the wrote marker carries the
+            # package so presence can pair it with the
+            # listed artifact's package part.
+            if deb.group(1) == package or deb.group(1).startswith(
+                f"{package}-"
+            ):
+                marker(f"wrote {deb.group(1)}")
+            else:
+                problems.append(
+                    f"log dpkg-deb line names another package: {raw!r}"
+                )
+        elif arch and backend == "arch":
+            if arch.group(1) == package or arch.group(1).startswith(
+                f"{package}-"
+            ):
+                marker(f"wrote {arch.group(1)}")
+            else:
+                problems.append(
+                    f"log makepkg line names another package: {raw!r}"
+                )
+        elif flatpak and backend == "flatpak":
+            if flatpak.group(1) == FLATPAK_APP_IDS.get(package):
+                marker(f"wrote {flatpak.group(1)}")
+            else:
+                problems.append(
+                    f"log Exporting line names another app: {raw!r}"
+                )
+    if markers:
+        terminals = [
+            name for name in markers if name in ("finished", "failed")
+        ]
+        if markers[0] != "started" or markers.count("started") != 1:
+            problems.append("log markers do not start with one started")
+        if len(terminals) != 1 or markers[-1] not in (
+            "finished",
+            "failed",
+        ):
+            problems.append("log markers lack one terminal marker last")
+        if markers.count("building") > 1:
+            problems.append("log markers duplicate building")
+        if "building" in markers and markers.index("building") != 1:
+            problems.append("log building marker is out of place")
+        wrote = [name for name in markers if name.startswith("wrote ")]
+        if len(wrote) != len(set(wrote)):
+            problems.append("log wrote markers are duplicated")
+    return markers, problems
+
+
+def log_markers(text, package, backend="rpm"):
+    if backend == "rpm":
+        return rpm_log_markers(text, package)
+    return format_log_markers(text, package, backend)
 
 
 def file_digest(path):
@@ -2883,15 +3953,25 @@ def ccache_archive_problems(snap):
 def compare(
     stock_dir,
     engine_dir,
-    project=EXPECTED_PROJECT,
+    project=None,
     repository=EXPECTED_REPOSITORY,
     arch=EXPECTED_ARCH,
+    backend="rpm",
 ):
     """Return (package, differences); empty differences is clean.
 
-    project/repository/arch are the expected corpus identity
+    backend selects the corpus project (unless project is
+    given) and the format evidence model; project/
+    repository/arch are the expected corpus identity
     threaded into the _buildenv/_statistics evidence checks.
+    An unmodelled backend (apk has no harness dimension
+    yet) is a difference,
+    never a comparison under another backend's model.
     """
+    if backend not in FORMATS:
+        return "?", [f"backend is not modelled: {backend!r}"]
+    if project is None:
+        project = BACKEND_PROJECTS[backend]
     stock, stock_problems = load_snapshot(stock_dir)
     engine, engine_problems = load_snapshot(engine_dir)
     package = stock["result"].get("package") or engine["result"].get("package")
@@ -3064,7 +4144,11 @@ def compare(
             )
         mapping = {}
         for name in snap["binaries"]:
-            key = normalized_rpm_name(name)
+            key = (
+                normalized_flatpak_name(name)
+                if binary_format(name) == "flatpak"
+                else normalized_rpm_name(name)
+            )
             if key in mapping:
                 diffs.append(
                     f"{label} binaries {mapping[key]!r} and "
@@ -3090,7 +4174,7 @@ def compare(
         arm_package = snap["result"].get("package") or package
         for name in snap["binaries"]:
             if safe_binary_name(name) and not binary_name_ok(
-                name, arm_package
+                name, arm_package, backend
             ):
                 diffs.append(
                     f"{label} binary name is not modelled evidence "
@@ -3158,7 +4242,8 @@ def compare(
                 )
         if identity in PRESENCE_ONLY or identity in SHAPE_ONLY:
             continue
-        if identity.endswith(".rpm"):
+        fmt = binary_format(identity)
+        if fmt == "rpm":
             for kind in ("meta", "payload"):
                 texts = {}
                 for label, snap in (
@@ -3213,6 +4298,60 @@ def compare(
                     diffs.append(
                         f"rpm {kind} differs for {identity!r}"
                     )
+        elif fmt is not None:
+            for kind in ("meta", "payload"):
+                texts = {}
+                for label, snap in (
+                    ("stock", stock), ("engine", engine)
+                ):
+                    raw = raw_names[label]
+                    if raw is None:
+                        texts[label] = None
+                        continue
+                    path = snap["dir"] / fmt / f"{raw}.{kind}"
+                    try:
+                        texts[label] = read_regular_text(path)
+                    except (OSError, ValueError):
+                        texts[label] = None
+                        diffs.append(
+                            f"{label} {fmt} {kind} missing for {raw!r}"
+                        )
+                if kind == "meta":
+                    for label in ("stock", "engine"):
+                        if texts[label] is None:
+                            continue
+                        raw = raw_names[label]
+                        if not texts[label].strip():
+                            diffs.append(
+                                f"{label} {fmt} meta empty for {raw!r}"
+                            )
+                        for problem in meta_identity_problems(
+                            fmt, raw, texts[label]
+                        ):
+                            diffs.append(
+                                f"{label} {problem} for {raw!r}"
+                            )
+                if texts["stock"] is None or texts["engine"] is None:
+                    continue
+                if kind == "payload":
+                    parsed = {}
+                    for label in ("stock", "engine"):
+                        rows, problems = common_payload_rows(
+                            texts[label]
+                        )
+                        parsed[label] = rows
+                        for problem in problems:
+                            diffs.append(
+                                f"{label} {fmt} {problem} "
+                                f"for {raw_names[label]!r}"
+                            )
+                    same = parsed["stock"] == parsed["engine"]
+                else:
+                    same = normalized_format_meta(
+                        fmt, texts["stock"]
+                    ) == normalized_format_meta(fmt, texts["engine"])
+                if not same:
+                    diffs.append(f"{fmt} {kind} differs for {identity!r}")
         else:
             contents = {}
             for label, snap in (("stock", stock), ("engine", engine)):
@@ -3261,12 +4400,35 @@ def compare(
             "project": project,
             "repository": repository,
             "arch": arch,
+            # Bdep arch spellings per backend: deb closure
+            # is amd64/all, arch is x86_64/any, rpm/flatpak
+            # the build arch or noarch.
+            "bdep_arches": {
+                "rpm": (arch, "noarch"),
+                "deb": ("amd64", "all", arch),
+                "arch": (arch, "any"),
+                "flatpak": (arch, "noarch"),
+            }[backend],
+            "backend": backend,
+            # Bdep provenance projects: the corpus project,
+            # plus the auxiliary path project where the
+            # backend closure spans two sources. The aux
+            # names are single-sourced in corpus.sh
+            # (backend_aux_project); BACKEND_AUX_PROJECTS is
+            # the comparator copy test-shims.sh drift-checks
+            # against it.
+            "bdep_projects": (project,) + (
+                (BACKEND_AUX_PROJECTS[backend],)
+                if BACKEND_AUX_PROJECTS[backend]
+                else ()
+            ),
         }
         for problem in buildenv_problems(snap, expected):
             diffs.append(f"{label} {problem}")
-        for problem in ccache_archive_problems(snap):
-            diffs.append(f"{label} {problem}")
-        if "rpmlint.log" in snap["binaries"]:
+        if backend == "rpm":
+            for problem in ccache_archive_problems(snap):
+                diffs.append(f"{label} {problem}")
+        if backend == "rpm" and "rpmlint.log" in snap["binaries"]:
             try:
                 rpmlint_text = read_regular_text(
                     snap["dir"] / "files" / "rpmlint.log"
@@ -3277,8 +4439,8 @@ def compare(
                 for problem in rpmlint_problems(rpmlint_text):
                     diffs.append(f"{label} {problem}")
 
-    skeys, sproblem = statistics_shape(stock, package, arch)
-    ekeys, eproblem = statistics_shape(engine, package, arch)
+    skeys, sproblem = statistics_shape(stock, package, arch, backend)
+    ekeys, eproblem = statistics_shape(engine, package, arch, backend)
     if sproblem:
         diffs.append(f"stock {sproblem}")
     if eproblem:
@@ -3290,8 +4452,8 @@ def compare(
             f"{sorted(ekeys) if ekeys is not None else None!r}"
         )
 
-    smarkers, s_log_problems = log_markers(stock["log.txt"], package)
-    emarkers, e_log_problems = log_markers(engine["log.txt"], package)
+    smarkers, s_log_problems = log_markers(stock["log.txt"], package, backend)
+    emarkers, e_log_problems = log_markers(engine["log.txt"], package, backend)
     for problem in s_log_problems:
         diffs.append(f"stock {problem}")
     for problem in e_log_problems:
@@ -3386,6 +4548,68 @@ def compare(
         if snap["result"].get("result_code") != "succeeded":
             continue
         arm_package = snap["result"].get("package") or package
+        if backend != "rpm":
+            artifacts = [
+                name for name in snap["binaries"]
+                if binary_format(name) == backend
+                and binary_name_ok(name, arm_package, backend)
+            ]
+            own = [
+                name for name in artifacts
+                if (
+                    name.rsplit("_", 2)[0] == arm_package
+                    if backend == "deb"
+                    else name.rsplit("-", 3)[0] == arm_package
+                    if backend == "arch"
+                    else (
+                        flatpak_bundle_parts(name) or (None,)
+                    )[0]
+                    == FLATPAK_APP_IDS.get(arm_package)
+                )
+            ]
+            if not own:
+                diffs.append(
+                    f"{label} succeeded but lists no {backend} "
+                    f"artifact of {arm_package!r}: "
+                    f"{snap['binaries']!r}"
+                )
+            for required in ("_buildenv", "_statistics"):
+                if required not in snap["binaries"]:
+                    diffs.append(
+                        f"{label} succeeded but lists no {required}: "
+                        f"{snap['binaries']!r}"
+                    )
+            if "building" not in markers:
+                diffs.append(
+                    f"{label} succeeded but log lacks building marker"
+                )
+            wrote = sorted(
+                name.split(" ", 1)[1]
+                for name in markers if name.startswith("wrote ")
+            )
+            # Wrote markers name the binary package (deb/
+            # arch) or app id (flatpak); pair them with the
+            # listed artifacts' package parts exactly.
+            if backend == "deb":
+                listed = sorted(
+                    name.rsplit("_", 2)[0] for name in artifacts
+                )
+            elif backend == "arch":
+                listed = sorted(
+                    name.rsplit("-", 3)[0] for name in artifacts
+                )
+            else:
+                listed = sorted(
+                    (flatpak_bundle_parts(name) or (name,))[0]
+                    for name in artifacts
+                )
+            if wrote != listed:
+                diffs.append(
+                    f"{label} succeeded but log wrote markers "
+                    f"{wrote!r} do not match listed {backend} "
+                    f"artifacts {listed!r}"
+                )
+            continue
         rpms = [
             name for name in snap["binaries"]
             if parse_rpm_filename(name) is not None
@@ -3545,8 +4769,23 @@ def main(argv):
             f"dualrun: ?: FIXTURE_ARCH is not a modelled arch: {arch!r}"
         )
         return 1
+    # The driver's backend knob (run-harness.sh BACKEND):
+    # apk has no harness dimension yet (#60) and is refused
+    # by name, like everywhere a backend is taken.
+    backend = os.environ.get("FIXTURE_BACKEND") or "rpm"
+    if backend == "apk":
+        print(
+            "dualrun: ?: backend apk has no harness "
+            "dimension yet (dual-run corpus is #60); refusing"
+        )
+        return 1
+    if backend not in FORMATS:
+        print(f"dualrun: ?: FIXTURE_BACKEND is not modelled: {backend!r}")
+        return 1
     try:
-        package, diffs = compare(argv[1], argv[2], arch=arch)
+        package, diffs = compare(
+            argv[1], argv[2], arch=arch, backend=backend
+        )
     except Exception as error:  # noqa: BLE001 - verdict, never a crash
         # Total validation should make this unreachable; if an
         # unforeseen malformed shape still breaks comparison,

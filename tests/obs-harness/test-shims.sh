@@ -487,6 +487,8 @@ export PROJECT=buildcrab:stage2
 export REPO=standard
 export ARCH=x86_64
 export PACKAGE=buildcrab-hello
+export BACKEND=rpm
+export FIXTURE_BACKEND=rpm
 # shellcheck disable=SC1091
 . "$HARNESS_DIR/budget.sh"
 export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 3600 ))
@@ -994,9 +996,13 @@ if grep -nE '\$\((rpm|python3|grep|find|cat|tail|head|sort|cut|awk) ' \
 fi
 grep -q 'budget_run_bounded 60 rpm -qp' "$HARNESS_DIR/run-harness.sh" \
     || fail_test "snapshot rpm queries are not budget-bounded"
-grep -q "budget_run_bounded \"\$BUDGET_MAX_SECONDS\" python3" \
+grep -q "budget_run_bounded \"\$BUDGET_MAX_SECONDS\" env" \
     "$HARNESS_DIR/run-harness.sh" \
     || fail_test "final comparator is not budget-bounded"
+# shellcheck disable=SC2016 # literal driver text under test
+grep -q 'FIXTURE_BACKEND="$BACKEND" python3' \
+    "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "final comparator does not thread the backend"
 
 # Unresolvable buildinfo proof is the exact scheduler
 # diagnostic: prefixed, exact dependency, needed-by tail
@@ -1039,6 +1045,59 @@ printf '%s' "$real_bi</buildinfo>" \
 printf '%s' "$real_bi<subpack>buildcrab-unresolvable</subpack><path project=\"buildcrab:stage2\" repository=\"standard\"/></buildinfo>" \
     | obs_xml buildinfo-error "$dep" buildcrab-unresolvable >/dev/null \
     || fail_test "real unresolvable shape with schema tail refused"
+# A resolved deb buildinfo is modelled evidence: bdep
+# arch amd64/all and a Debian upstream version carrying a
+# hyphen are in domain, or provision waits out its cap on
+# a resolved document. Arch bdeps carry any the same way.
+python3 - "$HARNESS_DIR" <<'MODELEOF' || fail_test "deb/arch buildinfo shape refused by obs_model"
+import sys
+sys.path.insert(0, sys.argv[1])
+import obs_model
+body = (
+    "<buildinfo project='buildcrab:stage2-deb' "
+    "repository='standard' package='buildcrab-hello'>"
+    "<arch>x86_64</arch><rev>2</rev>"
+    "<specfile>buildcrab-hello_1.0.dsc</specfile>"
+    "<versrel>1.0-2</versrel><bcnt>2</bcnt>"
+    "<release>2.2</release><debuginfo>1</debuginfo>"
+    "<bdep name='login' version='4.16.0-2+really2.41.5' "
+    "release='0+deb13u1' arch='amd64' "
+    "hdrmd5='d0af51e7664ca9bd8f24cf863aa7fd05' "
+    "project='buildcrab:stage2-deb' repository='standard'/>"
+    "<bdep name='debhelper' version='13.24' arch='all' "
+    "hdrmd5='d0af51e7664ca9bd8f24cf863aa7fd05' "
+    "project='buildcrab:stage2-deb' repository='standard'/>"
+    "<bdep name='filesystem' version='2025.10.12' "
+    "release='1' arch='any' "
+    "hdrmd5='d0af51e7664ca9bd8f24cf863aa7fd05' "
+    "project='buildcrab:stage2-deb' repository='standard'/>"
+    "<path project='buildcrab:stage2-deb' "
+    "repository='standard'/></buildinfo>"
+)
+root, problem = obs_model.parse_xml_document(body.encode())
+assert problem is None, problem
+expect = dict(project="buildcrab:stage2-deb",
+              repository="standard", arch="x86_64",
+              package="buildcrab-hello", backend="deb")
+assert obs_model.buildinfo_modelled(root, expect)
+# The hyphenated bdep version is deb/arch scope only: the
+# same document judged as rpm (or with no backend) is
+# unmodelled, and a hyphenated versrel component refuses
+# even for deb -- the separator is the one hyphen there.
+assert not obs_model.buildinfo_modelled(
+    root, dict(expect, backend="rpm"))
+assert not obs_model.buildinfo_modelled(
+    root, {k: v for k, v in expect.items() if k != "backend"})
+bad_versrel = body.replace("<versrel>1.0-2</versrel>",
+                           "<versrel>1.0-2-3</versrel>")
+root, problem = obs_model.parse_xml_document(
+    bad_versrel.encode())
+assert problem is None, problem
+assert not obs_model.buildinfo_modelled(root, expect)
+assert not obs_model.version_ok("1-2")
+assert obs_model.version_ok("1-2", allow_hyphen=True)
+assert not obs_model.evr_ok("1-2-3")
+MODELEOF
 for bad_body in \
     "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><error>nothing provides $dep</error></buildinfo>" \
     "<buildinfo project='buildcrab:stage2' repository='standard' package='buildcrab-unresolvable'><arch>x86_64</arch><error>unresolvable: nothing provides $dep, nothing provides libfoo</error></buildinfo>" \
@@ -2341,6 +2400,92 @@ unset has_inline
 if grep -q 'tail -n 1 "$d/argv"' "$HARNESS_DIR/run-harness.sh"; then
     fail_test "assert_no_capture re-reads argv with tail"
 fi
+# assert_no_capture on arch/flatpak, where the recipe name is
+# shared across packages: a new build capture whose recorded
+# recipe is missing, empty, or symlinked (the shim's copy
+# failed) cannot disprove the unresolvable control
+# dispatched; a recorded recipe naming another package
+# passes; one naming the control is a dispatch.
+sed -n '/^assert_no_capture() {/,/^}/p' "$HARNESS_DIR/run-harness.sh" \
+    > "$tmp/assert-no-capture.sh"
+for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml"; do
+    read -r backend recipe_name <<<"$backend_recipe"
+    rm -rf "$tmp/nocap"
+    mkdir -p "$tmp/nocap/captures/cap1"
+    printf '%s\n' --root /root "$recipe_name" \
+        > "$tmp/nocap/captures/cap1/argv"
+    run_assert_no_capture() {
+        # shellcheck disable=SC2016 # $1/$2/$3 are the inner script parameters
+        env HARNESS_DIR="$tmp/nocap" CAPTURES_BEFORE="" \
+            BACKEND="$backend" bash -c '
+                . "$1/engine-grammar.sh"
+                . "$1/corpus.sh"
+                budget_run_bounded() { shift; "$@"; }
+                . "$2"
+                . "$3"
+                assert_no_capture buildcrab-unresolvable
+            ' _ "$HARNESS_DIR" "$tmp/classify-argv.sh" \
+                "$tmp/assert-no-capture.sh" 2>&1
+    }
+    set +e
+    nocap_out="$(run_assert_no_capture)"
+    nocap_code=$?
+    set -e
+    [ "$nocap_code" -ne 0 ] \
+        || fail_test "assert_no_capture $backend accepted a capture with no recorded recipe"
+    case "$nocap_out" in
+        *"dispatch cannot be disproven"*) ;;
+        *) fail_test "assert_no_capture $backend missing-recipe refusal unnamed: $nocap_out" ;;
+    esac
+    mkdir -p "$tmp/nocap/captures/cap1/inputs"
+    : > "$tmp/nocap/captures/cap1/inputs/$recipe_name"
+    set +e
+    nocap_out="$(run_assert_no_capture)"
+    nocap_code=$?
+    set -e
+    [ "$nocap_code" -ne 0 ] \
+        || fail_test "assert_no_capture $backend accepted an empty recorded recipe"
+    rm "$tmp/nocap/captures/cap1/inputs/$recipe_name"
+    printf 'pkgname=buildcrab-hello\n' > "$tmp/other-recipe"
+    ln -s "$tmp/other-recipe" \
+        "$tmp/nocap/captures/cap1/inputs/$recipe_name"
+    set +e
+    nocap_out="$(run_assert_no_capture)"
+    nocap_code=$?
+    set -e
+    [ "$nocap_code" -ne 0 ] \
+        || fail_test "assert_no_capture $backend accepted a symlinked recorded recipe"
+    rm "$tmp/nocap/captures/cap1/inputs/$recipe_name"
+    rm -rf "$tmp/nocap/captures/cap1/inputs" "$tmp/nocap/evil-inputs"
+    mkdir -p "$tmp/nocap/evil-inputs"
+    printf 'pkgname=buildcrab-hello\n' \
+        > "$tmp/nocap/evil-inputs/$recipe_name"
+    ln -s "$tmp/nocap/evil-inputs" "$tmp/nocap/captures/cap1/inputs"
+    set +e
+    nocap_out="$(run_assert_no_capture)"
+    nocap_code=$?
+    set -e
+    [ "$nocap_code" -ne 0 ] \
+        || fail_test "assert_no_capture $backend accepted a symlinked inputs directory"
+    rm "$tmp/nocap/captures/cap1/inputs"
+    mkdir -p "$tmp/nocap/captures/cap1/inputs"
+    printf 'pkgname=buildcrab-hello\n' \
+        > "$tmp/nocap/captures/cap1/inputs/$recipe_name"
+    run_assert_no_capture > /dev/null \
+        || fail_test "assert_no_capture $backend refused another package's capture"
+    printf 'pkgname=buildcrab-unresolvable\n' \
+        > "$tmp/nocap/captures/cap1/inputs/$recipe_name"
+    set +e
+    nocap_out="$(run_assert_no_capture)"
+    nocap_code=$?
+    set -e
+    [ "$nocap_code" -ne 0 ] \
+        || fail_test "assert_no_capture $backend accepted a dispatched control"
+    case "$nocap_out" in
+        *"dispatched in this arm"*) ;;
+        *) fail_test "assert_no_capture $backend dispatch refusal unnamed: $nocap_out" ;;
+    esac
+done
 # Grammar parity: the same argument vectors through both
 # classifiers -- run-harness classify_argv and the capture
 # shim's lifecycle decision (observed through recording
@@ -2453,6 +2598,10 @@ PROJECT=buildcrab:stage2
 REPO=standard
 # shellcheck disable=SC2034
 ARCH=x86_64
+# shellcheck disable=SC2034
+BACKEND=rpm
+# shellcheck disable=SC2329 # invoked indirectly by the extracted function
+unresolvable_dep() { echo buildcrab-nonexistent-dependency; }
 # shellcheck disable=SC1091
 . "$tmp/wait-unresolvable.sh"
 # shellcheck disable=SC2034
@@ -2569,17 +2718,18 @@ esac
 
 # Progress on the capture grace and the backend-restart
 # wait, with the budget remaining in the failure.
-sed -n '/^find_capture() {/,/^}/p' "$HARNESS_DIR/run-harness.sh" \
+sed -n -e '/^capture_exit_code_ok() {/,/^}/p' \
+    -e '/^find_capture() {/,/^}/p' "$HARNESS_DIR/run-harness.sh" \
     > "$tmp/find-capture.sh"
 mkdir -p "$tmp/findcap/captures"
 set +e
 real_harness_dir="$HARNESS_DIR"
 # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
 capture_out="$(
-    env HARNESS_DIR="$tmp/findcap" CAPTURES_BEFORE="" \
+    env HARNESS_DIR="$tmp/findcap" CAPTURES_BEFORE="" BACKEND=rpm \
         WAIT_TIMEOUT_SECONDS=2 WAIT_POLL_SECONDS=1 \
         HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 60 )) \
-        bash -c '. "$1/budget.sh"; . "$2"; find_capture buildcrab-hello /usr/lib/build/build' \
+        bash -c '. "$1/budget.sh"; . "$1/corpus.sh"; . "$2"; find_capture buildcrab-hello /usr/lib/build/build' \
         _ "$real_harness_dir" "$tmp/find-capture.sh" 2>&1
 )"
 capture_code=$?
@@ -2589,6 +2739,201 @@ set -e
 case "$capture_out" in
     *"waiting for a new buildcrab-hello.spec capture"*"budget remaining"*) ;;
     *) fail_test "find_capture lacks progress/budget: $capture_out" ;;
+esac
+# find_capture on arch/flatpak, where the recipe name is
+# shared across packages: an incomplete new capture beside a
+# complete one (recorded recipe missing, empty, or symlinked,
+# inputs symlinked, exit-code or target missing, exit-code
+# empty/garbage/out-of-range, recorded inputs missing, or a
+# budget refusal reading the recipe, exit-code, or target)
+# is unreadable evidence the caller fails on, never another
+# package's dispatch to skip past; a recorded recipe naming
+# another package is the only clean skip.
+for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml"; do
+    read -r backend recipe_name <<<"$backend_recipe"
+    setup_findcap() {
+        # $1 = capture name, $2 = recorded recipe content
+        mkdir -p "$tmp/findcap2/captures/$1/inputs"
+        printf '%s\n' --root /root "$recipe_name" \
+            > "$tmp/findcap2/captures/$1/argv"
+        printf '%s\n' /usr/lib/build/build \
+            > "$tmp/findcap2/captures/$1/target"
+        printf '0\n' > "$tmp/findcap2/captures/$1/exit-code"
+        printf '%s\n' "$2" \
+            > "$tmp/findcap2/captures/$1/inputs/$recipe_name"
+        echo x > "$tmp/findcap2/captures/$1/inputs/.build.config"
+        echo x > "$tmp/findcap2/captures/$1/inputs/.build.rpmlist"
+    }
+    reset_findcap() {
+        rm -rf "$tmp/findcap2"
+        setup_findcap cap-good 'pkgname=buildcrab-hello'
+        setup_findcap cap-bad 'pkgname=buildcrab-other'
+    }
+    run_find_capture() {
+        # $1 = budget stub mode: none, grep-bad, exit-bad,
+        # or target-bad
+        # shellcheck disable=SC2016 # $1..$4/$FIND_STUB are inner parameters
+        env HARNESS_DIR="$tmp/findcap2" CAPTURES_BEFORE="" \
+            BACKEND="$backend" WAIT_TIMEOUT_SECONDS=2 \
+            WAIT_POLL_SECONDS=1 FIND_STUB="$1" \
+            HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 60 )) \
+            bash -c '
+                . "$1/budget.sh"
+                . "$1/corpus.sh"
+                . "$1/engine-grammar.sh"
+                budget_run_bounded() {
+                    shift
+                    case "$FIND_STUB:$1:$6" in
+                        grep-bad:sh:*cap-bad*) return 1 ;;
+                    esac
+                    case "$FIND_STUB:$1:$4" in
+                        exit-bad:head:*cap-bad*/exit-code) return 1 ;;
+                        target-bad:head:*cap-bad*/target) return 1 ;;
+                    esac
+                    "$@"
+                }
+                . "$2"
+                . "$3"
+                find_capture buildcrab-hello /usr/lib/build/build
+                echo "rc=$? unreadable=$CAPTURE_UNREADABLE count=$CAPTURE_COUNT"
+            ' _ "$HARNESS_DIR" "$tmp/classify-argv.sh" \
+                "$tmp/find-capture.sh" 2>&1
+    }
+    reset_findcap
+    findcap_out="$(run_find_capture none)"
+    case "$findcap_out" in
+        *"rc=0 unreadable=0 count=1"*) ;;
+        *) fail_test "find_capture $backend refused another package's capture: $findcap_out" ;;
+    esac
+    for variant in missing-recipe empty-recipe symlink-recipe \
+        inputs-symlink missing-exit missing-target empty-exit \
+        garbage-exit range-exit missing-inputs-config \
+        empty-inputs-rpmlist symlink-inputs-config; do
+        reset_findcap
+        case "$variant" in
+            missing-recipe)
+                rm "$tmp/findcap2/captures/cap-bad/inputs/$recipe_name" ;;
+            empty-recipe)
+                : > "$tmp/findcap2/captures/cap-bad/inputs/$recipe_name" ;;
+            symlink-recipe)
+                rm "$tmp/findcap2/captures/cap-bad/inputs/$recipe_name"
+                printf 'pkgname=buildcrab-other\n' > "$tmp/other-recipe"
+                ln -s "$tmp/other-recipe" \
+                    "$tmp/findcap2/captures/cap-bad/inputs/$recipe_name" ;;
+            inputs-symlink)
+                rm -rf "$tmp/findcap2/captures/cap-bad/inputs" \
+                    "$tmp/findcap2/evil-inputs"
+                mkdir -p "$tmp/findcap2/evil-inputs"
+                printf 'pkgname=buildcrab-hello\n' \
+                    > "$tmp/findcap2/evil-inputs/$recipe_name"
+                ln -s "$tmp/findcap2/evil-inputs" \
+                    "$tmp/findcap2/captures/cap-bad/inputs" ;;
+            missing-exit)
+                rm "$tmp/findcap2/captures/cap-bad/exit-code" ;;
+            missing-target)
+                rm "$tmp/findcap2/captures/cap-bad/target" ;;
+            empty-exit)
+                : > "$tmp/findcap2/captures/cap-bad/exit-code" ;;
+            garbage-exit)
+                printf 'x\n' > "$tmp/findcap2/captures/cap-bad/exit-code" ;;
+            range-exit)
+                printf '256\n' > "$tmp/findcap2/captures/cap-bad/exit-code" ;;
+            missing-inputs-config)
+                rm "$tmp/findcap2/captures/cap-bad/inputs/.build.config" ;;
+            empty-inputs-rpmlist)
+                : > "$tmp/findcap2/captures/cap-bad/inputs/.build.rpmlist" ;;
+            symlink-inputs-config)
+                rm "$tmp/findcap2/captures/cap-bad/inputs/.build.config"
+                ln -s /etc/hostname \
+                    "$tmp/findcap2/captures/cap-bad/inputs/.build.config" ;;
+        esac
+        findcap_out="$(run_find_capture none)"
+        case "$findcap_out" in
+            *"rc=0 unreadable=1 count=1"*) ;;
+            *) fail_test "find_capture $backend $variant not unreadable beside a complete capture: $findcap_out" ;;
+        esac
+    done
+    # A budget refusal reading the recorded recipe, the
+    # exit code, or the target is incomplete evidence, not
+    # another package.
+    reset_findcap
+    printf 'pkgname=buildcrab-hello\n' \
+        > "$tmp/findcap2/captures/cap-bad/inputs/$recipe_name"
+    findcap_out="$(run_find_capture grep-bad)"
+    case "$findcap_out" in
+        *"rc=0 unreadable=1 count=1"*) ;;
+        *) fail_test "find_capture $backend grep budget refusal read as another package: $findcap_out" ;;
+    esac
+    findcap_out="$(run_find_capture exit-bad)"
+    case "$findcap_out" in
+        *"rc=0 unreadable=1 count=1"*) ;;
+        *) fail_test "find_capture $backend exit-code budget refusal skipped: $findcap_out" ;;
+    esac
+    findcap_out="$(run_find_capture target-bad)"
+    case "$findcap_out" in
+        *"rc=0 unreadable=1 count=1"*) ;;
+        *) fail_test "find_capture $backend target budget refusal skipped: $findcap_out" ;;
+    esac
+done
+# assert_stock_shape split count: grep -c exits 1 on a
+# zero count and a budget refusal/timeout returns
+# 1/124 with no count; the assignment must capture that
+# status instead of exiting the driver under set -e
+# before the recorded baseline failure is judged. The
+# corpus continues either way.
+sed -n '/^stock_shape_fail() {/,/^}/p;/^assert_stock_shape() {/,/^}/p' \
+    "$HARNESS_DIR/run-harness.sh" > "$tmp/stock-shape.sh"
+mkdir -p "$tmp/stockshape/dualrun/stock/buildcrab-extra"
+printf '_buildenv\n_statistics\n' \
+    > "$tmp/stockshape/dualrun/stock/buildcrab-extra/binaries.txt"
+echo log > "$tmp/stockshape/dualrun/stock/buildcrab-extra/log.txt"
+run_stock_shape() {
+    # $1 = count-mode: real (zero count), refuse (124, no
+    # count), error (2, no count), one, two.
+    # shellcheck disable=SC2016 # $1/$2/$3 are the inner script parameters
+    bash -c '
+        set -euo pipefail
+        HARNESS_DIR="$1"; BACKEND=deb; TERM_RESULT=succeeded
+        STOCK_SHAPE_FAILURES=0; count_mode="$3"
+        expected_result() { echo succeeded; }
+        budget_run_bounded() {
+            shift
+            if [ "$2" = "-cE" ]; then
+                case "$count_mode" in
+                    refuse) return 124 ;;
+                    error) return 2 ;;
+                    one) echo 1; return 0 ;;
+                    two) echo 2; return 0 ;;
+                esac
+            fi
+            "$@"
+        }
+        . "$2"
+        assert_stock_shape buildcrab-extra
+        echo "continued failures=$STOCK_SHAPE_FAILURES"
+    ' _ "$tmp/stockshape" "$tmp/stock-shape.sh" "$1" 2>&1
+}
+for count_case in \
+    'real split subpackage' \
+    'refuse split count failed (rc 124' \
+    'error split count failed (rc 2' \
+    'one split subpackage' \
+    ; do
+    read -r count_mode count_want <<<"$count_case"
+    stock_out="$(run_stock_shape "$count_mode")" \
+        || fail_test "assert_stock_shape $count_mode count exited the driver: $stock_out"
+    case "$stock_out" in
+        *"$count_want"*"continued failures="*) ;;
+        *) fail_test "assert_stock_shape $count_mode count not recorded/continued: $stock_out" ;;
+    esac
+done
+printf '_buildenv\n_statistics\nbuildcrab-extra_1.0_all.deb\nbuildcrab-extra-data_1.0_all.deb\n' \
+    > "$tmp/stockshape/dualrun/stock/buildcrab-extra/binaries.txt"
+stock_out="$(run_stock_shape two)" \
+    || fail_test "assert_stock_shape two count exited: $stock_out"
+case "$stock_out" in
+    *"continued failures=0"*) ;;
+    *) fail_test "assert_stock_shape two count recorded a failure: $stock_out" ;;
 esac
 sed -n '/^wait_backend_restart() {/,/^}/p' "$HARNESS_DIR/stand-up.sh" \
     > "$tmp/wait-backend.sh"
@@ -3414,7 +3759,7 @@ run_driver_case snapshot-malformed-stock fail "job-history snapshot failed"
 run_driver_case snapshot-bare-engine fail "job-history snapshot failed"
 run_driver_case captures-snapshot-fail fail "capture snapshot failed"
 run_driver_case wrong-target fail "package step failures: 1"
-run_driver_case capture-exit-256 fail "capture exit code is not an exit code"
+run_driver_case capture-exit-256 fail "a new capture is unreadable or symlinked"
 run_driver_case standup-fail-engine fail "stand-up failed"
 run_driver_case string-arches fail "modelled arches unavailable"
 run_driver_case src-arches fail "modelled arches unavailable"
@@ -3477,5 +3822,673 @@ run_driver_case unresolvable-dependent fail "expected unresolvable with buildinf
 run_driver_case unresolvable-extra-error fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-needed-by pass "dual-run clean" full
 run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with buildinfo naming" full
+
+
+# Backend dimension: corpus.sh single-sources backend x tier
+# lists, projects, recipes, and upload files; apk has no
+# harness dimension yet (#60) and is refused by name by
+# corpus, driver, and provisioner.
+# Errexit is suppressed inside a compound on the
+# left of ||, so every assertion in this block
+# fails explicitly; a bare [ ] would be skipped
+# over by the final successful test.
+(
+    # shellcheck disable=SC1091 # corpus.sh under test
+    . "$HARNESS_DIR/corpus.sh"
+    PACKAGES=()
+    [ "$(backend_status rpm)" = ok ] || exit 1
+    [ "$(backend_status deb)" = ok ] || exit 1
+    [ "$(backend_status arch)" = ok ] || exit 1
+    [ "$(backend_status flatpak)" = ok ] || exit 1
+    [ "$(backend_status apk)" = no-harness ] || exit 1
+    [ "$(backend_status bogus)" = unknown ] || exit 1
+    tier_packages rpm smoke || exit 1
+    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
+    tier_packages rpm full || exit 1
+    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-c buildcrab-python buildcrab-failing buildcrab-unresolvable" ] || exit 1
+    for backend in deb arch flatpak; do
+        tier_packages "$backend" smoke || exit 1
+        [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
+        tier_packages "$backend" full || exit 1
+        [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-extra buildcrab-failing buildcrab-unresolvable" ] || exit 1
+        [ "$(backend_project "$backend")" = "buildcrab:stage2-$backend" ] || exit 1
+        # Every upload file the provisioner would send exists.
+        for pkg in "${PACKAGES[@]}"; do
+            FILES=()
+            package_files "$backend" "$pkg" || exit 1
+            for file in "${FILES[@]}"; do
+                [ -f "$HARNESS_DIR/corpus/$backend/$pkg/$file" ] || {
+                    echo "corpus file missing: $backend/$pkg/$file" >&2
+                    exit 1
+                }
+            done
+        done
+        [ -f "$HARNESS_DIR/corpus/$backend.conf" ] || exit 1
+    done
+    [ "$(backend_project rpm)" = "buildcrab:stage2" ] || exit 1
+    [ "$(backend_aux_project rpm)" = "" ] || exit 1
+    [ "$(backend_aux_project deb)" = "" ] || exit 1
+    [ "$(backend_aux_project arch)" = "buildcrab:stage2-arch-extra" ] || exit 1
+    [ "$(backend_aux_project flatpak)" = "buildcrab:stage2-flatpak-runtime" ] || exit 1
+    ! backend_aux_project apk || exit 1
+    ! backend_aux_project bogus || exit 1
+    [ "$(backend_recipe rpm buildcrab-hello)" = "buildcrab-hello.spec" ] || exit 1
+    [ "$(backend_recipe deb buildcrab-hello)" = "buildcrab-hello_1.0.dsc" ] || exit 1
+    [ "$(backend_recipe arch buildcrab-hello)" = "PKGBUILD" ] || exit 1
+    [ "$(backend_recipe flatpak buildcrab-hello)" = "flatpak.yaml" ] || exit 1
+    ! tier_packages apk smoke || exit 1
+    ! tier_packages rpm bogus || exit 1
+    [ "$(corpus_expected_result buildcrab-extra)" = succeeded ] || exit 1
+    [ "$(corpus_expected_result buildcrab-unresolvable)" = unresolvable ] || exit 1
+) || fail_test "corpus backend dimension checks failed"
+# Project names are single-sourced in corpus.sh: the
+# comparator's BACKEND_PROJECTS/BACKEND_AUX_PROJECTS copies
+# drift-check against backend_project/backend_aux_project,
+# and provision-fixture.sh carries no aux literal of its own.
+python3 - "$HARNESS_DIR" <<'DRIFTEOF' || fail_test "comparator project tables drifted from corpus.sh"
+import importlib.util
+import pathlib
+import subprocess
+import sys
+harness = pathlib.Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location(
+    "dualrun_compare", harness / "dualrun-compare.py")
+compare = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(compare)
+for backend in ("rpm", "deb", "arch", "flatpak"):
+    for function, table in (
+        ("backend_project", compare.BACKEND_PROJECTS),
+        ("backend_aux_project", compare.BACKEND_AUX_PROJECTS),
+    ):
+        out = subprocess.run(
+            ["bash", "-c",
+             f'. "$1/corpus.sh"; {function} "$2"',
+             "drift", str(harness), backend],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        assert out == table[backend], (function, backend, out)
+provision = (harness / "provision-fixture.sh").read_text()
+assert "stage2-arch-extra" not in provision
+assert "stage2-flatpak-runtime" not in provision
+assert 'backend_aux_project "$FIXTURE_BACKEND"' in provision
+# The aux config temp file is trap-removed on failure and
+# its awk reduction is byte-bounded, never truncated into
+# the upload.
+assert "trap cleanup_temp_files EXIT" in provision
+assert 'rm -f "$aux_conf" "$body_file"' in provision
+assert "bytes > 16777216" in provision
+DRIFTEOF
+# The checked-in deb .dsc/tarball pairs match their source trees.
+python3 "$HARNESS_DIR/corpus/deb/make-dsc.py" --check \
+    || fail_test "deb corpus .dsc pairs are stale"
+# The arch PKGBUILD/.SRCINFO pairs agree: the scheduler reads
+# deps/arch from .SRCINFO, the build reads PKGBUILD, and a
+# drifted pair provisions a different corpus than reviewed.
+python3 "$HARNESS_DIR/corpus/arch/check-srcinfo.py" --check \
+    || fail_test "arch corpus PKGBUILD/.SRCINFO pairs drifted"
+# Drift in either direction is caught by name, on a copy.
+mkdir -p "$tmp/arch-drift"
+cp "$HARNESS_DIR/corpus/arch/check-srcinfo.py" "$tmp/arch-drift/"
+cp -R "$HARNESS_DIR/corpus/arch/buildcrab-unresolvable" "$tmp/arch-drift/"
+sed -i "s/buildcrab-nonexistent-dependency/other-dep/" \
+    "$tmp/arch-drift/buildcrab-unresolvable/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted PKGBUILD makedepends drift"
+fi
+grep -q "makedepends drift" "$tmp/drift.out" \
+    || fail_test "check-srcinfo drift does not name the field"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-unresolvable/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-unresolvable/PKGBUILD"
+sed -i "s/pkgver = 1.0/pkgver = 2.0/" \
+    "$tmp/arch-drift/buildcrab-unresolvable/.SRCINFO"
+if python3 "$tmp/arch-drift/check-srcinfo.py" >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted .SRCINFO pkgver drift"
+fi
+grep -q "pkgver drift" "$tmp/drift.out" \
+    || fail_test "check-srcinfo .SRCINFO drift does not name the field"
+# The whole PKGBUILD is read, as makepkg sources it: an
+# assignment after the first function overrides the header
+# and drifts against a stale .SRCINFO; a depends override
+# inside package() is per-package metadata the .SRCINFO
+# section must carry; the same assignment in build()
+# refuses by name instead of passing unread.
+cp -R "$HARNESS_DIR/corpus/arch/buildcrab-hello" "$tmp/arch-drift/"
+printf 'pkgver=9.9\n' >> "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted pkgver assignment after package()"
+fi
+grep -q "pkgver drift" "$tmp/drift.out" \
+    || fail_test "check-srcinfo after-function drift unnamed"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+sed -i "s/^package() {/package() {\n  depends=('buildcrab-extra-dep')/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted package() depends .SRCINFO omits"
+fi
+grep -q "depends drift" "$tmp/drift.out" \
+    || fail_test "check-srcinfo package() depends drift unnamed"
+printf '\tdepends = buildcrab-extra-dep\n' \
+    >> "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo refused modelled package() depends: $(cat "$tmp/drift.out")"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+printf 'build() {\n  depends=(evil)\n}\n' \
+    >> "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted depends assignment in build()"
+fi
+grep -q "depends assignment inside build" "$tmp/drift.out" \
+    || fail_test "check-srcinfo build() refusal unnamed"
+# Empty-array assignment is an assignment, not a function
+# named depends; inline comments (single-line and inside
+# a multi-line array) are comments, not unclosed arrays;
+# a per-package pkgdesc override is modelled against the
+# .SRCINFO section.
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+cat >> "$tmp/arch-drift/buildcrab-hello/PKGBUILD" <<'EOF'
+depends=() # none yet
+makedepends=('alpha') # note
+checkdepends=(
+  'beta' # inline
+  'gamma')
+EOF
+sed -i "s/^pkgname =/\tmakedepends = alpha\n\tcheckdepends = beta\n\tcheckdepends = gamma\npkgname =/" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo refused depends=()/inline comments: $(cat "$tmp/drift.out")"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+sed -i "s/^package() {/package() {\n  pkgdesc='split override'/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted package() pkgdesc .SRCINFO omits"
+fi
+grep -q "pkgdesc drift" "$tmp/drift.out" \
+    || fail_test "check-srcinfo package() pkgdesc drift unnamed"
+printf '\tpkgdesc = split override\n' \
+    >> "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo refused modelled package() pkgdesc: $(cat "$tmp/drift.out")"
+# A # inside a word is not a comment, a quoted assignment
+# executed by eval/declare is still an assignment, and
+# dynamic execution refuses outright: none may pass
+# unread. A comment naming depends= is still a comment.
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+for evil_line in \
+    '  echo a#b; depends=(evil)' \
+    '  eval "depends=(evil)"' \
+    "  eval \"\$cmd\"" \
+    "  declare 'depends=(evil)'" \
+    '  printf -v depends evil' \
+    '  read -ra depends <<< evil' \
+    '  for depends in evil; do :; done' \
+    '  mapfile -t depends < /dev/null' \
+    '  unset depends' \
+    '  declare -n ref=depends' \
+    '  depends[0]=evil' \
+    '  depends[0]+=evil' \
+    ; do
+    cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    sed -i "s|^package() {|package() {\n$evil_line|" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    if python3 "$tmp/arch-drift/check-srcinfo.py" \
+        buildcrab-hello >"$tmp/drift.out" 2>&1; then
+        fail_test "check-srcinfo accepted unread assignment: $evil_line"
+    fi
+    grep -qE 'depends assignment|eval inside' "$tmp/drift.out" \
+        || fail_test "check-srcinfo unread-assignment refusal unnamed: $evil_line: $(cat "$tmp/drift.out")"
+done
+# The one-line function body path refuses the same
+# unread assignments, builtin and subscript spellings
+# included.
+for evil_line in \
+    'printf -v depends evil' \
+    'unset depends' \
+    'depends[0]=evil' \
+    ; do
+    cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    sed -i "s|^package() {|package() { $evil_line; |" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    if python3 "$tmp/arch-drift/check-srcinfo.py" \
+        buildcrab-hello >"$tmp/drift.out" 2>&1; then
+        fail_test "check-srcinfo accepted one-line unread assignment: $evil_line"
+    fi
+    grep -q 'depends assignment' "$tmp/drift.out" \
+        || fail_test "check-srcinfo one-line refusal unnamed: $evil_line: $(cat "$tmp/drift.out")"
+done
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+sed -i 's|^package() {|package() {\n  echo hi # depends=(evil)|' \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo refused a comment: $(cat "$tmp/drift.out")"
+# A redefined package() replaces the earlier body whole:
+# stale overrides from the first body must not merge
+# into the second, so .SRCINFO carrying only the fresh
+# depends agrees and one carrying the stale pkgdesc
+# drifts.
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+sed -i "s|^package() {|package() {\n  depends=(stale)\n  pkgdesc='stale desc'|" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cat >> "$tmp/arch-drift/buildcrab-hello/PKGBUILD" <<'EOF'
+package() {
+  depends=(fresh)
+  install -D -m 0644 hello.txt "$pkgdir/usr/share/buildcrab-hello/hello.txt"
+}
+EOF
+printf '\tdepends = fresh\n' \
+    >> "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo merged stale redefined package() overrides: $(cat "$tmp/drift.out")"
+printf '\tpkgdesc = stale desc\n' \
+    >> "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted stale pkgdesc from redefined package()"
+fi
+grep -q "pkgdesc drift" "$tmp/drift.out" \
+    || fail_test "check-srcinfo stale-pkgdesc drift unnamed"
+# A symlinked pair file compares content outside the
+# reviewed tree; it refuses instead of passing on it.
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+mv "$tmp/arch-drift/buildcrab-hello/PKGBUILD" "$tmp/pkgbuild-real"
+ln -s "$tmp/pkgbuild-real" "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted a symlinked PKGBUILD"
+fi
+grep -q "not a regular file" "$tmp/drift.out" \
+    || fail_test "check-srcinfo symlink refusal unnamed"
+rm "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+mv "$tmp/pkgbuild-real" "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+# make-dsc copy-and-mutate: a folded Build-Depends line is
+# stale until regenerated, and the regenerated .dsc
+# carries the folded dependency; a binary Section/Priority
+# override reaches Package-List; a changelog version the
+# corpus does not carry refuses by name.
+mkdir -p "$tmp/deb-drift"
+cp "$HARNESS_DIR/corpus/deb/make-dsc.py" "$tmp/deb-drift/"
+cp -R "$HARNESS_DIR/corpus/deb/buildcrab-hello" "$tmp/deb-drift/"
+sed -i "s/^Build-Depends:.*/Build-Depends: debhelper-compat (= 13),\n alpha-dev/" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+if python3 "$tmp/deb-drift/make-dsc.py" --check \
+    >"$tmp/drift.out" 2>&1; then
+    fail_test "make-dsc accepted folded Build-Depends drift"
+fi
+python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1 \
+    || fail_test "make-dsc regenerate failed: $(cat "$tmp/drift.out")"
+grep -q "^Build-Depends: debhelper-compat (= 13), alpha-dev$" \
+    "$tmp/deb-drift/buildcrab-hello/buildcrab-hello_1.0.dsc" \
+    || fail_test "make-dsc dropped folded Build-Depends"
+python3 "$tmp/deb-drift/make-dsc.py" --check \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "make-dsc pair stale after regenerate"
+sed -i "s/^Package: buildcrab-hello$/Package: buildcrab-hello\nSection: utils\nPriority: important/" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1 \
+    || fail_test "make-dsc section override failed: $(cat "$tmp/drift.out")"
+grep -q "^ buildcrab-hello deb utils important arch=all$" \
+    "$tmp/deb-drift/buildcrab-hello/buildcrab-hello_1.0.dsc" \
+    || fail_test "make-dsc hardcoded Package-List section/priority"
+sed -i "s/(1.0)/(2.0)/" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/changelog"
+if python3 "$tmp/deb-drift/make-dsc.py" --check \
+    >"$tmp/drift.out" 2>&1; then
+    fail_test "make-dsc accepted changelog version drift"
+fi
+grep -q "changelog version" "$tmp/drift.out" \
+    || fail_test "make-dsc changelog version refusal unnamed"
+# Duplicate binary paragraphs and unvalidated
+# Section/Priority/Architecture tokens refuse by name:
+# each would otherwise forge Package-List fields.
+cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/changelog" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/changelog"
+cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/control" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+cat >> "$tmp/deb-drift/buildcrab-hello/src/debian/control" <<'EOF'
+
+Package: buildcrab-hello
+Architecture: all
+Description: duplicate
+ duplicate paragraph
+EOF
+if python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1; then
+    fail_test "make-dsc accepted duplicate binary paragraph"
+fi
+grep -q "duplicate binary paragraph" "$tmp/drift.out" \
+    || fail_test "make-dsc duplicate refusal unnamed"
+cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/control" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+for mutation in \
+    's/^Section:.*/Section: misc evil/' \
+    's/^Priority:.*/Priority: bogus/' \
+    's/^Architecture:.*/Architecture: all;evil/' \
+    's/^Package:.*/Package: buildcrab-hello evil/' \
+    ; do
+    cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/control" \
+        "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+    sed -i "$mutation" \
+        "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+    if python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1; then
+        fail_test "make-dsc accepted unvalidated token: $mutation"
+    fi
+    grep -q "debian/control" "$tmp/drift.out" \
+        || fail_test "make-dsc token refusal unnamed: $mutation"
+done
+cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/control" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+# A source paragraph also carrying Package is neither
+# paragraph shape: the Package field must refuse, not
+# drop silently from the .dsc.
+sed -i 's/^Source: buildcrab-hello$/Source: buildcrab-hello\nPackage: evil-binary/' \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+if python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1; then
+    fail_test "make-dsc accepted a source-paragraph Package field"
+fi
+grep -q "both Source and Package" "$tmp/drift.out" \
+    || fail_test "make-dsc source-Package refusal unnamed"
+cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/control" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+# A symlinked pair file is never followed: regeneration
+# refuses before writing through the link, and --check
+# refuses instead of passing on the target's content.
+echo victim > "$tmp/dsc-victim"
+rm "$tmp/deb-drift/buildcrab-hello/buildcrab-hello_1.0.dsc"
+ln -s "$tmp/dsc-victim" \
+    "$tmp/deb-drift/buildcrab-hello/buildcrab-hello_1.0.dsc"
+if python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1; then
+    fail_test "make-dsc regenerated through a symlinked .dsc"
+fi
+grep -q "not a regular file" "$tmp/drift.out" \
+    || fail_test "make-dsc symlink refusal unnamed"
+[ "$(cat "$tmp/dsc-victim")" = victim ] \
+    || fail_test "make-dsc wrote through the symlinked .dsc"
+if python3 "$tmp/deb-drift/make-dsc.py" --check \
+    >"$tmp/drift.out" 2>&1; then
+    fail_test "make-dsc --check accepted a symlinked .dsc"
+fi
+rm "$tmp/deb-drift/buildcrab-hello/buildcrab-hello_1.0.dsc"
+python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1 \
+    || fail_test "make-dsc regenerate after symlink removal failed: $(cat "$tmp/drift.out")"
+# Corpus package arguments are names, never paths.
+if python3 "$HARNESS_DIR/corpus/deb/make-dsc.py" --check ../arch \
+    >"$tmp/drift.out" 2>&1; then
+    fail_test "make-dsc accepted a path as a package name"
+fi
+grep -q "not a corpus package name" "$tmp/drift.out" \
+    || fail_test "make-dsc path refusal unnamed"
+if python3 "$HARNESS_DIR/corpus/arch/check-srcinfo.py" ../deb \
+    >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted a path as a package name"
+fi
+# bwrap shim: malformed descriptor/mode integers are named
+# refusals, never tracebacks; writes loop over partial
+# os.write results so the args stream/payload is whole.
+if python3 "$HARNESS_DIR/bwrap-no-userns-shim.py" \
+        --args notanint >"$tmp/bwrap.out" 2>&1; then
+    fail_test "bwrap shim accepted a non-integer --args"
+fi
+grep -q "bwrap-shim: --args descriptor is not a decimal integer" \
+    "$tmp/bwrap.out" \
+    || fail_test "bwrap shim --args refusal unnamed: $(cat "$tmp/bwrap.out")"
+grep -q "Traceback" "$tmp/bwrap.out" \
+    && fail_test "bwrap shim --args refusal is a traceback"
+python3 - "$HARNESS_DIR" "$tmp" <<'BWRAPEOF' || fail_test "bwrap shim partial-write/int checks failed"
+import importlib.util
+import os
+import pathlib
+import subprocess
+import sys
+harness, tmp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+spec = importlib.util.spec_from_file_location(
+    "bwrap_shim", harness / "bwrap-no-userns-shim.py")
+shim = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(shim)
+# Partial writes: one byte per os.write still lands whole.
+target = tmp / "partial.out"
+handle = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+real_write = os.write
+os.write = lambda fd, data: real_write(fd, bytes(data[:1]))
+try:
+    shim.write_all(handle, b"whole-args-stream")
+finally:
+    os.write = real_write
+    os.close(handle)
+assert target.read_bytes() == b"whole-args-stream"
+# Malformed bind descriptor and perms mode in the args
+# stream refuse by name through the real entry point.
+payload = tmp / "payload"
+payload.write_bytes(b"data")
+payload_fd = os.open(payload, os.O_RDONLY)
+for stream, named in (
+    (b"--ro-bind-data\0notanint\0/dest\0",
+     "--ro-bind-data descriptor"),
+    (b"--perms\0zz\0--file\0"
+     + str(payload_fd).encode()
+     + b"\0/dest\0", "--perms mode"),
+):
+    args_file = tmp / "bwrap-args"
+    args_file.write_bytes(stream)
+    fd = os.open(args_file, os.O_RDONLY)
+    proc = subprocess.run(
+        [sys.executable, str(harness / "bwrap-no-userns-shim.py"),
+         "--args", str(fd)],
+        capture_output=True, text=True,
+        pass_fds=(fd, payload_fd))
+    os.close(fd)
+    assert proc.returncode != 0, proc
+    assert named in proc.stderr, proc.stderr
+    assert "Traceback" not in proc.stderr, proc.stderr
+# Unbounded digit runs refuse by name with a bounded
+# echo, never int()'s conversion-limit traceback or a
+# refusal carrying the whole token.
+for value, kwargs in (
+    (b"9" * 10000, {}),
+    (b"7" * 10000, {"base": 8, "maximum": 0o7777}),
+    (b"x" * 10000, {}),
+    (b"0" * 10000 + b"1", {}),
+):
+    try:
+        shim.parse_int(value, "descriptor", **kwargs)
+    except SystemExit as refusal:
+        assert "bwrap-shim: descriptor" in str(refusal), refusal
+        assert len(str(refusal)) < 200, len(str(refusal))
+    else:
+        raise AssertionError(f"parse_int accepted {len(value)} digits")
+assert shim.parse_int(b"0644", "mode", base=8,
+                      maximum=0o7777) == 0o644
+BWRAPEOF
+# Apk refusal reaches the driver and provisioner entry points,
+# before any OBS or engine work.
+if bash "$HARNESS_DIR/run-harness.sh" smoke apk >"$tmp/apk-driver.out" 2>&1; then
+    fail_test "run-harness accepted the no-harness apk backend"
+fi
+grep -q "no harness dimension" "$tmp/apk-driver.out" \
+    || fail_test "run-harness apk refusal does not name the missing dimension"
+if bash "$HARNESS_DIR/run-harness.sh" smoke deb extra \
+    >"$tmp/extra-arg.out" 2>&1; then
+    fail_test "run-harness accepted a third argument"
+fi
+grep -q "usage: run-harness.sh" "$tmp/extra-arg.out" \
+    || fail_test "run-harness third-argument refusal lacks usage"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=apk bash "$HARNESS_DIR/provision-fixture.sh" \
+    >"$tmp/apk-provision.out" 2>&1; then
+    fail_test "provision-fixture accepted the no-harness apk backend"
+fi
+grep -q "no harness dimension" "$tmp/apk-provision.out" \
+    || fail_test "provision-fixture apk refusal does not name the missing dimension"
+# Stand-up refuses apk, a bogus backend, and a bogus tier
+# before provisioning anything: no state directory is even
+# created, and the refusal names the missing dimension.
+for spec in "apk harness" "bogus FIXTURE_BACKEND" "rpm FIXTURE_TIER"; do
+    read -r backend want <<<"$spec"
+    set -- "$backend" "$want"
+    rm -rf "$tmp/standup-state"
+    if GEECTL_DIR=/nonexistent HARNESS_STATE="$tmp/standup-state" \
+        FIXTURE_BACKEND="$1" \
+        FIXTURE_TIER="$([ "$1" = rpm ] && echo bogus || echo smoke)" \
+        bash "$HARNESS_DIR/stand-up.sh" >"$tmp/standup.out" 2>&1; then
+        fail_test "stand-up accepted FIXTURE_BACKEND=$1 tier case $2"
+    fi
+    grep -q "$2" "$tmp/standup.out" \
+        || fail_test "stand-up refusal for $1 does not name '$2': $(cat "$tmp/standup.out")"
+    [ ! -e "$tmp/standup-state" ] \
+        || fail_test "stand-up provisioned state before refusing $1"
+done
+# Driver tool preflight: a deb run without zstd aborts as
+# tooling before package evidence, like arch. PATH carries
+# every system tool except zstd.
+if command -v zstd >/dev/null; then
+    mkdir -p "$tmp/no-zstd-bin"
+    for tool in /usr/bin/* /bin/*; do
+        [ "$(basename "$tool")" = zstd ] && continue
+        ln -sf "$tool" "$tmp/no-zstd-bin/$(basename "$tool")" 2>/dev/null || true
+    done
+    rm -f "$tmp/no-zstd-bin/zstd"
+    if PATH="$tmp/no-zstd-bin" bash "$HARNESS_DIR/run-harness.sh" \
+        smoke deb >"$tmp/deb-zstd.out" 2>&1; then
+        fail_test "run-harness deb accepted a PATH without zstd"
+    fi
+    grep -q "zstd not found" "$tmp/deb-zstd.out" \
+        || fail_test "run-harness deb zstd preflight missing: $(cat "$tmp/deb-zstd.out")"
+fi
+# Provisioner preflight fails closed before creating
+# anything: empty config, XML-unsafe DOD_URL, unvalidated
+# timeout, and a corpus file missing from the tree.
+: > "$tmp/empty.conf"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb FIXTURE_CONF="$tmp/empty.conf" \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/prov.out" 2>&1; then
+    fail_test "provision-fixture accepted an empty fixture config"
+fi
+grep -q "not found or empty" "$tmp/prov.out" \
+    || fail_test "provision-fixture empty-config refusal unnamed"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb DOD_URL='https://example.invalid/debian?a=1&b=2' \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/prov.out" 2>&1; then
+    fail_test "provision-fixture accepted an ampersand DOD_URL"
+fi
+grep -q "DOD_URL must not contain" "$tmp/prov.out" \
+    || fail_test "provision-fixture DOD_URL refusal unnamed"
+# $ and * are allowlisted URL characters, deterministically:
+# positional parameters must not expand into the pattern
+# and change the allowlist (the run fails later on the
+# absent container, never on the URL charset).
+GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb \
+    DOD_URL='https://example.invalid/deb$ian/*' \
+    bash "$HARNESS_DIR/provision-fixture.sh" alpha beta \
+    >"$tmp/prov.out" 2>&1 || true
+if grep -q "DOD_URL must not contain" "$tmp/prov.out"; then
+    fail_test "provision-fixture DOD_URL allowlist depends on positional parameters"
+fi
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb FIXTURE_POLL_TIMEOUT_SECONDS=bogus \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/prov.out" 2>&1; then
+    fail_test "provision-fixture accepted a bogus poll timeout"
+fi
+grep -q "FIXTURE_POLL_TIMEOUT_SECONDS must be a positive integer" \
+    "$tmp/prov.out" \
+    || fail_test "provision-fixture timeout refusal unnamed"
+# Canonical timeout spellings only: leading-zero, zero,
+# and unbounded digit runs refuse at preflight in the
+# provisioner and the driver, never collapse or wrap a
+# deadline mid-run.
+for timeout_value in 00 08 0 999999999999999999999 86401; do
+    if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=deb \
+        FIXTURE_POLL_TIMEOUT_SECONDS="$timeout_value" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        >"$tmp/prov.out" 2>&1; then
+        fail_test "provision-fixture accepted timeout $timeout_value"
+    fi
+    grep -q "must be a positive integer" "$tmp/prov.out" \
+        || fail_test "provision-fixture timeout $timeout_value refusal unnamed: $(cat "$tmp/prov.out")"
+    if WAIT_TIMEOUT_SECONDS="$timeout_value" \
+        bash "$HARNESS_DIR/run-harness.sh" smoke rpm \
+        >"$tmp/prov.out" 2>&1; then
+        fail_test "run-harness accepted WAIT_TIMEOUT_SECONDS=$timeout_value"
+    fi
+    grep -q "WAIT_TIMEOUT_SECONDS must be a positive integer" \
+        "$tmp/prov.out" \
+        || fail_test "run-harness timeout $timeout_value refusal unnamed: $(cat "$tmp/prov.out")"
+done
+if WAIT_POLL_SECONDS=0 bash "$HARNESS_DIR/run-harness.sh" \
+    smoke rpm >"$tmp/prov.out" 2>&1; then
+    fail_test "run-harness accepted WAIT_POLL_SECONDS=0"
+fi
+grep -q "WAIT_POLL_SECONDS must be a positive integer" "$tmp/prov.out" \
+    || fail_test "run-harness poll refusal unnamed"
+# Every control character refuses in DOD_URL, not only
+# newline/carriage-return/tab; a directory is not a
+# fixture config.
+for ctrl in '\001' '\037' '\177'; do
+    if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=deb \
+        DOD_URL="$(printf 'https://example.invalid/deb%bian' "$ctrl")" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        >"$tmp/prov.out" 2>&1; then
+        fail_test "provision-fixture accepted DOD_URL control $ctrl"
+    fi
+    grep -q "DOD_URL must not contain" "$tmp/prov.out" \
+        || fail_test "provision-fixture DOD_URL control refusal unnamed"
+done
+mkdir -p "$tmp/conf-dir"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb FIXTURE_CONF="$tmp/conf-dir" \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/prov.out" 2>&1; then
+    fail_test "provision-fixture accepted a directory fixture config"
+fi
+grep -q "not a regular file" "$tmp/prov.out" \
+    || fail_test "provision-fixture directory-config refusal unnamed"
+mkdir -p "$tmp/prov-tree/corpus"
+cp "$HARNESS_DIR/provision-fixture.sh" "$HARNESS_DIR/corpus.sh" \
+    "$HARNESS_DIR/budget.sh" "$tmp/prov-tree/"
+cp "$HARNESS_DIR/corpus/deb.conf" "$tmp/prov-tree/corpus/"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb \
+    bash "$tmp/prov-tree/provision-fixture.sh" >"$tmp/prov.out" 2>&1; then
+    fail_test "provision-fixture accepted a missing corpus file"
+fi
+grep -q "corpus file missing" "$tmp/prov.out" \
+    || fail_test "provision-fixture missing-corpus refusal unnamed"
+if grep -q "Creating fixture project" "$tmp/prov.out"; then
+    fail_test "provision-fixture created the project before corpus check"
+fi
+# The evidence extractor fails closed on fabricated
+# binaries: container-member validation, payload type
+# encoding, and the named-error/no-partial-pair contract.
+python3 "$HARNESS_DIR/test-snapshot-extract.py" \
+    || fail_test "snapshot-extract fabricated-binary checks failed"
 
 echo "shim tests passed"

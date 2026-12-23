@@ -1219,7 +1219,7 @@ assert_stock_shape() {
     # aborting on a baseline shape would hide the engine arm's
     # evidence for the whole corpus.
     local pkg="$1" dir="$HARNESS_DIR/dualrun/stock/$1"
-    # The modelled binary arches, derived once for every
+    # The modelled binary arches, derived once for the
     # stock-shape rpm check below from the arch set the
     # shared fixture validator accepts as exactly the
     # modelled domain, so a string ARCHES (whose
@@ -1227,10 +1227,12 @@ assert_stock_shape() {
     # extra src/banana entry cannot widen a check: an
     # SRPM never satisfies the binary-rpm shape.
     # Derivation failure is a stock-shape failure, never
-    # a guessed list.
-    local arch_alt
-    arch_alt="$(budget_run_bounded 30 python3 /dev/fd/3 \
-        "$HARNESS_DIR" 3<<'PYEOF'
+    # a guessed list. Only the rpm shape judges binary
+    # arches; the other backends never derive it.
+    local arch_alt='no-modelled-arch'
+    if [ "$BACKEND" = rpm ]; then
+        arch_alt="$(budget_run_bounded 30 python3 /dev/fd/3 \
+            "$HARNESS_DIR" 3<<'PYEOF'
 import sys
 
 sys.path.insert(0, sys.argv[1])
@@ -1242,10 +1244,11 @@ if arches is None:
     sys.exit(1)
 print("|".join(sorted(arches)))
 PYEOF
-    )" || arch_alt=""
-    if [ -z "$arch_alt" ]; then
-        stock_shape_fail "stock $pkg modelled arches unavailable"
-        arch_alt='no-modelled-arch'
+        )" || arch_alt=""
+        if [ -z "$arch_alt" ]; then
+            stock_shape_fail "stock $pkg modelled arches unavailable"
+            arch_alt='no-modelled-arch'
+        fi
     fi
     local want count count_rc
     want="$(expected_result "$pkg")"

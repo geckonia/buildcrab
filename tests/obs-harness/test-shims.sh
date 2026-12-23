@@ -1441,7 +1441,7 @@ EOF
 chmod +x "$tmp/provbin/curl" "$tmp/provbin/podman"
 # No trailing newline: the separator before the appended
 # build flags is provision's to add, exactly once.
-printf 'Macros:\n%%define _x 1' > "$tmp/tumbleweed.conf"
+printf 'Macros:\n%%define _x 1\n:Macros' > "$tmp/tumbleweed.conf"
 provision_body() {
     # $1 = request log dir, $2 = URL suffix; prints the
     # recorded body path, nonzero when no request matches.
@@ -1488,7 +1488,7 @@ full_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><sta
 run_provision_stub full "$full_result" "$tmp/prov-full"
 config_body="$(provision_body "$tmp/prov-full" /source/buildcrab:stage2/_config)" \
     || fail_test "full provision sent no _config"
-printf 'Macros:\n%%define _x 1\nBuildFlags: ccachetype:sccache\nBuildFlags: useccache:buildcrab-sccache\n' \
+printf 'Macros:\n%%define _x 1\n:Macros\nBuildFlags: ccachetype:sccache\nBuildFlags: useccache:buildcrab-sccache\n' \
     > "$tmp/prov-config-want"
 cmp "$tmp/prov-config-want" "$config_body" \
     || fail_test "full _config lacks the scoped sccache build flags: $(cat "$config_body")"
@@ -1538,6 +1538,7 @@ mkdir -p "$tmp/prov-missing-harness"
 cp "$HARNESS_DIR/provision-fixture.sh" \
     "$HARNESS_DIR/corpus.sh" "$HARNESS_DIR/budget.sh" \
     "$HARNESS_DIR/obs_model.py" \
+    "$HARNESS_DIR/fixture_model.py" \
     "$HARNESS_DIR"/*.spec "$HARNESS_DIR"/*.changes \
     "$tmp/prov-missing-harness/"
 for bad_case in missing directory wrong-flavor empty unreadable; do
@@ -1730,16 +1731,34 @@ grep -qF "$tmp/prov-missing-harness/obs_model.py" \
     || fail_test "wrong-content obs_model failure does not name its path: $(cat "$tmp/prov-wrong-model.out")"
 [ ! -e "$tmp/prov-wrong-model/count" ] \
     || fail_test "wrong-content obs_model provision sent requests before failing"
-# Exact identity, not presence: an extra or duplicate
+# Exact identity, not presence, modelled whole by the
+# shared fixture validator: an extra or duplicate
 # declared flavor, a declaration beside a base package,
 # unmodelled _multibuild constructs, a spec naming
-# another package, garbage changes, a comment-only
-# config, an unmodelled fixture arch, and a model whose
-# parsers accept everything all fail pre-PUT naming
-# the path.
+# another package (simply, conditionally in %if or
+# macro-expansion spelling, duplicated, or in a
+# section), a macro-conditional Release, lua/shell/
+# include constructs that must refuse before rpmspec
+# executes them (marker files prove no execution), a
+# Name-only spec, garbage or
+# invalid-dated bodyless changes, a comment-only or
+# garbage-directive config, an unmodelled fixture arch,
+# a model whose parsers accept everything, an inverse
+# model that refuses everything, an arch set widened
+# with banana/src or collapsed to a string, and a stub
+# fixture validator all fail pre-PUT naming the path,
+# with zero requests sent.
 for exact_case in extra-flavor duplicate-flavor junk-multibuild \
         base-declaration wrong-name garbage-changes \
-        comment-config bad-arch stub-model; do
+        comment-config bad-arch stub-model conditional-name \
+        duplicate-name lowercase-name section-name \
+        name-only-spec macro-conditional-name \
+        macro-conditional-release lua-summary \
+        shell-summary include-spec expand-conditional \
+        global-deferred-lua nobrace-conditional \
+        garbage-config invalid-changes inverse-model \
+        banana-arches-model string-arches-model \
+        stub-fixture-model; do
     exact_path="$tmp/prov-missing-harness/buildcrab-flavor.multibuild"
     exact_conf="$tmp/tumbleweed.conf"
     exact_arch=x86_64
@@ -1790,6 +1809,120 @@ for exact_case in extra-flavor duplicate-flavor junk-multibuild \
                 'def buildinfo_modelled(root, expect):' \
                 '    return True' > "$exact_path"
             ;;
+        conditional-name)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.spec"
+            printf '%%if 0\nName: buildcrab-hello\n%%endif\nName: other-package\nVersion: 1.0\nRelease: 1\nSummary: x\n\n%%description\nx\n' \
+                > "$exact_path"
+            ;;
+        duplicate-name)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.spec"
+            printf 'Name: buildcrab-hello\nName: other-package\nVersion: 1.0\nRelease: 1\nSummary: x\n\n%%description\nx\n' \
+                > "$exact_path"
+            ;;
+        lowercase-name)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.spec"
+            printf 'Name: buildcrab-hello\nname: other-package\nVersion: 1.0\nRelease: 1\nSummary: x\nLicense: MIT\n\n%%description\nx\n' \
+                > "$exact_path"
+            ;;
+        section-name)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.spec"
+            printf 'Name: buildcrab-hello\nVersion: 1.0\nRelease: 1\nSummary: x\n\n%%description\nName: other-package\n' \
+                > "$exact_path"
+            ;;
+        name-only-spec)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.spec"
+            printf 'Name: buildcrab-hello\n' > "$exact_path"
+            ;;
+        macro-conditional-name)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.spec"
+            printf 'Name: %%{!?obs:buildcrab-hello}%%{?obs:other}\nVersion: 1.0\nRelease: 1\nSummary: x\nLicense: MIT\n\n%%description\nx\n' \
+                > "$exact_path"
+            ;;
+        macro-conditional-release)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.spec"
+            printf 'Name: buildcrab-hello\nVersion: 1.0\nRelease: 1%%{?dist}\nSummary: x\nLicense: MIT\n\n%%description\nx\n' \
+                > "$exact_path"
+            ;;
+        lua-summary)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.spec"
+            printf 'Name: buildcrab-hello\nVersion: 1.0\nRelease: 1\nSummary: %%{lua:os.execute("touch %s");print("x")}\nLicense: MIT\n\n%%description\nx\n' \
+                "$tmp/lua-marker" > "$exact_path"
+            ;;
+        shell-summary)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.spec"
+            printf 'Name: buildcrab-hello\nVersion: 1.0\nRelease: 1\nSummary: %%(touch %s; echo x)\nLicense: MIT\n\n%%description\nx\n' \
+                "$tmp/shell-marker" > "$exact_path"
+            ;;
+        include-spec)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.spec"
+            printf '%%include /dev/null\nName: buildcrab-hello\nVersion: 1.0\nRelease: 1\nSummary: x\nLicense: MIT\n\n%%description\nx\n' \
+                > "$exact_path"
+            ;;
+        expand-conditional)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.spec"
+            printf 'Name: buildcrab-hello%%{expand:%%%%{?obs:-other}}\nVersion: 1.0\nRelease: 1\nSummary: x\nLicense: MIT\n\n%%description\nx\n' \
+                > "$exact_path"
+            ;;
+        global-deferred-lua)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.spec"
+            printf '%%global run %%%%{lua:os.execute("touch %s");print("x")}\nName: buildcrab-hello\nVersion: 1.0\nRelease: 1\nSummary: %%{run}\nLicense: MIT\n\n%%description\nx\n' \
+                "$tmp/lua-marker" > "$exact_path"
+            ;;
+        nobrace-conditional)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.spec"
+            printf 'Name: buildcrab-hello\nVersion: 1.0\nRelease: 1%%?dist\nSummary: x\nLicense: MIT\n\n%%description\nx\n' \
+                > "$exact_path"
+            ;;
+        garbage-config)
+            exact_path="$tmp/garbage-tumbleweed.conf"
+            printf 'garbage!!! not a directive\n' > "$exact_path"
+            exact_conf="$exact_path"
+            ;;
+        invalid-changes)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.changes"
+            printf -- '---\nWed Feb 99 99:99:99 UTC 2025 - Nobody\n' \
+                > "$exact_path"
+            ;;
+        inverse-model)
+            exact_path="$tmp/prov-missing-harness/obs_model.py"
+            cp "$exact_path" "$exact_path.orig"
+            printf '%s\n' \
+                'from fixture_model import MODELLED_ARCHES' \
+                'ARCHES = set(MODELLED_ARCHES)' \
+                'def parse_xml_document(data):' \
+                '    if data == b"<resultlist>":' \
+                '        return (None, "malformed")' \
+                '    return (object(), None)' \
+                'def dod_waiting(root, packages, expect, allowed=()):' \
+                '    return ["always waiting"]' \
+                'def buildinfo_modelled(root, expect):' \
+                '    return False' > "$exact_path"
+            ;;
+        banana-arches-model)
+            exact_path="$tmp/prov-missing-harness/obs_model.py"
+            cp "$exact_path" "$exact_path.orig"
+            printf '%s\n' \
+                'ARCHES = set(ARCHES) | {"banana", "src"}' \
+                >> "$exact_path"
+            ;;
+        string-arches-model)
+            exact_path="$tmp/prov-missing-harness/obs_model.py"
+            cp "$exact_path" "$exact_path.orig"
+            printf '%s\n' 'ARCHES = "x86_64"' >> "$exact_path"
+            ;;
+        stub-fixture-model)
+            exact_path="$tmp/prov-missing-harness/fixture_model.py"
+            cp "$exact_path" "$exact_path.orig"
+            printf '%s\n' \
+                'MODELLED_ARCHES = frozenset({"x86_64", "noarch"})' \
+                'def spec_problems(text, base): return []' \
+                'def changes_problems(text): return []' \
+                'def config_problems(text): return []' \
+                'def multibuild_problems(data, flavors, parse): return []' \
+                'def validated_arches(value): return MODELLED_ARCHES' \
+                'def model_problems(model, arch): return []' \
+                > "$exact_path"
+            ;;
     esac
     set +e
     run_provision_stub_raw full "$full_result" \
@@ -1803,6 +1936,10 @@ for exact_case in extra-flavor duplicate-flavor junk-multibuild \
         || fail_test "$exact_case failure does not name its path: $(cat "$tmp/prov-exact-$exact_case.out")"
     [ ! -e "$tmp/prov-exact-$exact_case/count" ] \
         || fail_test "$exact_case provision sent requests before failing"
+    [ ! -e "$tmp/lua-marker" ] \
+        || fail_test "$exact_case executed lua during validation"
+    [ ! -e "$tmp/shell-marker" ] \
+        || fail_test "$exact_case executed shell during validation"
     case "$exact_case" in
         extra-flavor|duplicate-flavor|junk-multibuild)
             cp "$HARNESS_DIR/buildcrab-flavor.multibuild" \
@@ -1811,17 +1948,21 @@ for exact_case in extra-flavor duplicate-flavor junk-multibuild \
         base-declaration)
             rm "$tmp/prov-missing-harness/buildcrab-hello.multibuild"
             ;;
-        wrong-name)
+        wrong-name|conditional-name|duplicate-name|lowercase-name|section-name|name-only-spec|macro-conditional-name|macro-conditional-release|lua-summary|shell-summary|include-spec|expand-conditional|global-deferred-lua|nobrace-conditional)
             cp "$HARNESS_DIR/buildcrab-hello.spec" \
                 "$tmp/prov-missing-harness/buildcrab-hello.spec"
             ;;
-        garbage-changes)
+        garbage-changes|invalid-changes)
             cp "$HARNESS_DIR/buildcrab-hello.changes" \
                 "$tmp/prov-missing-harness/buildcrab-hello.changes"
             ;;
-        stub-model)
+        stub-model|inverse-model|banana-arches-model|string-arches-model)
             mv "$tmp/prov-missing-harness/obs_model.py.orig" \
                 "$tmp/prov-missing-harness/obs_model.py"
+            ;;
+        stub-fixture-model)
+            mv "$tmp/prov-missing-harness/fixture_model.py.orig" \
+                "$tmp/prov-missing-harness/fixture_model.py"
             ;;
     esac
 done
@@ -2311,7 +2452,8 @@ run_driver_case() {
     local dir="$tmp/driver-$mode"
     mkdir -p "$dir/harness/captures" "$dir/bin" "$dir/state"
     cp "$HARNESS_DIR/run-harness.sh" "$HARNESS_DIR/dualrun-compare.py" \
-        "$HARNESS_DIR/obs_model.py" "$HARNESS_DIR/engine-grammar.sh" \
+        "$HARNESS_DIR/obs_model.py" "$HARNESS_DIR/fixture_model.py" \
+        "$HARNESS_DIR/engine-grammar.sh" \
         "$HARNESS_DIR/corpus.sh" "$HARNESS_DIR/budget.sh" "$dir/harness/"
     echo 0 > "$dir/state/rebuilds"
     : > "$dir/state/rebuild-requests"
@@ -2352,6 +2494,12 @@ if [ "\${ENGINE_TARGET:-}" = "/harness/buildcrab" ] && [ "$mode" = "standup-fail
 fi
 if [ "\${ENGINE_TARGET:-}" = "/harness/buildcrab" ] && [ "$mode" = "captures-snapshot-fail" ]; then
     rm -rf "$dir/harness/captures"
+fi
+if [ "$mode" = "string-arches" ]; then
+    printf '%s\n' 'ARCHES = "x86_64"' >> "$dir/harness/obs_model.py"
+fi
+if [ "$mode" = "src-arches" ]; then
+    printf '%s\n' 'ARCHES = set(ARCHES) | {"banana", "src"}' >> "$dir/harness/obs_model.py"
 fi
 if [ "\${ENGINE_TARGET:-}" = "/harness/buildcrab" ] && [ "$mode" = "unresolvable-early-dispatch" ]; then
     mkdir -p "$dir/harness/captures/early1/inputs"
@@ -3030,6 +3178,8 @@ run_driver_case captures-snapshot-fail fail "capture snapshot failed"
 run_driver_case wrong-target fail "package step failures: 1"
 run_driver_case capture-exit-256 fail "capture exit code is not an exit code"
 run_driver_case standup-fail-engine fail "stand-up failed"
+run_driver_case string-arches fail "modelled arches unavailable"
+run_driver_case src-arches fail "modelled arches unavailable"
 # Full tier: the whole corpus dual-runs, including the failing
 # shape and the unresolvable control. The unresolvable proof is
 # a complete buildinfo document whose error field names the

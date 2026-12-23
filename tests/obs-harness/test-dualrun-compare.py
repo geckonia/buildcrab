@@ -2607,5 +2607,30 @@ for name, overrides in (
 ):
     run_case(name, overrides, True, stock_overrides=overrides)
 
+# The comparator validates the arch domain it holds at
+# load: a string ARCHES (substring membership) or one
+# widened with banana/src refuses instead of comparing
+# with a widened filename/meta domain.
+for arch_case, mutation in (
+    ("string", 'ARCHES = "x86_64"\n'),
+    ("banana-src", 'ARCHES = set(ARCHES) | {"banana", "src"}\n'),
+):
+    with tempfile.TemporaryDirectory() as arch_tmp:
+        arch_dir = Path(arch_tmp)
+        for name in ("dualrun-compare.py", "obs_model.py",
+                     "fixture_model.py"):
+            shutil.copy(HERE / name, arch_dir / name)
+        with open(arch_dir / "obs_model.py", "a",
+                  encoding="utf-8") as handle:
+            handle.write(mutation)
+        proc = subprocess.run(
+            [sys.executable, str(arch_dir / "dualrun-compare.py"),
+             str(arch_dir), str(arch_dir)],
+            capture_output=True, text=True, timeout=60)
+        assert proc.returncode != 0, arch_case
+        assert "not exactly the modelled arch domain" in (
+            proc.stdout + proc.stderr), (
+            arch_case, proc.stdout, proc.stderr)
+
 print("dualrun compare tests passed")
 sys.exit(0)

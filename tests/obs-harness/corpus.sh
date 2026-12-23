@@ -6,8 +6,11 @@
 # PACKAGES, or returns nonzero for an unknown tier.
 #
 # Smoke is the CI tier: three tiny packages covering the
-# success, failure, and no-dispatch shapes. Full adds the C
-# and Python corpus packages for local promotion evidence.
+# success, failure, and no-dispatch shapes. Full adds the C,
+# Python, multibuild-flavor, and sccache corpus packages for
+# local promotion evidence. A flavor entry names the OBS
+# build identity (package:flavor); its source package is the
+# part before the colon.
 # shellcheck shell=bash
 # PACKAGES is the output, read by the sourcing script.
 # shellcheck disable=SC2034
@@ -39,6 +42,8 @@ tier_packages() {
                 buildcrab-hello
                 buildcrab-c
                 buildcrab-python
+                buildcrab-flavor:extra
+                buildcrab-sccache
                 buildcrab-failing
                 buildcrab-unresolvable
             )

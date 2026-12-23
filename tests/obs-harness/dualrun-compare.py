@@ -23,7 +23,10 @@ buildstatistics schema, in schema order, with the units the
 worker writes; the download subtree is worker cache state
 between the sequential arms, domain-checked per arm but not
 shape-compared), `_buildenv` compares by presence in the binary
-list (its content names the build host and time), and the log
+list (its content names the build host and time), the
+sccache archive `_ccache.tar` compares by presence with its
+tar shape and type marker domain-checked per arm (cache
+entries are run state), and the log
 compares by canonical stage markers rather than verbatim text
 (the Wrote set is packaging order, not a stage sequence). The
 scheduler release incarnation differs between the sequential
@@ -59,8 +62,11 @@ source rpm's are relative source names), payload rows must
 parse as exact --dump rows whose mode, digest, size, rdev,
 owner, and symlink target agree with the file type, and a
 listed binary must be non-empty and a modelled name
-(_buildenv, _statistics, rpmlint.log, or an rpm of this
-package). _statistics and _buildenv values, the rpmlint
+(_buildenv, _statistics, rpmlint.log, _ccache.tar, or an rpm
+of this package). A multibuild flavor identity
+(package:flavor) names the source package before the colon
+for spec and rpm evidence; the identity itself is exact in
+result and _buildenv evidence. _statistics and _buildenv values, the rpmlint
 log frame, and the build-log marker sequence are likewise
 domain-checked per arm. The XML evidence (_statistics,
 _buildenv) is parsed through the one strict byte/construct
@@ -122,6 +128,7 @@ import os
 import re
 import stat
 import sys
+import tarfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -133,7 +140,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import obs_model
 
 # Binaries whose content is compared by shape or presence only.
-SHAPE_ONLY = {"_statistics"}
+SHAPE_ONLY = {"_statistics", "_ccache.tar"}
 PRESENCE_ONLY = {"_buildenv"}
 
 # The corpus shapes the comparison claims to measure. Other
@@ -163,15 +170,22 @@ RESULT_FIELDS = {
     "job_endtime",
 }
 PACKAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+# An OBS build identity: a source package, or one multibuild
+# flavor of it (package:flavor).
+IDENTITY_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._+-]*(:[A-Za-z0-9][A-Za-z0-9._+-]*)?")
+
+
+def source_package(package):
+    """The source package of an OBS build identity."""
+    return package.split(":", 1)[0] if isinstance(package, str) else package
 # The modelled binary names: OBS bookkeeping files plus rpms
 # of the snapshot package. Anything else listed is unmodelled
 # evidence and diffs, however identical both arms are.
-NON_RPM_BINARIES = {"_buildenv", "_statistics", "rpmlint.log"}
-ARCHES = {
-    "noarch", "x86_64", "aarch64", "i386", "i486", "i586",
-    "i686", "armv6l", "armv7l", "ppc64", "ppc64le", "s390",
-    "s390x", "riscv64", "loongarch64",
-}
+NON_RPM_BINARIES = {"_buildenv", "_statistics", "rpmlint.log", "_ccache.tar"}
+# The modelled arches are obs_model's, shared so an
+# ARCHES update cannot leave the comparator behind.
+ARCHES = obs_model.ARCHES
 # The corpus identity the harness provisions (run-harness.sh
 # PROJECT/REPO/ARCH): _buildenv and _statistics evidence must
 # name exactly this project/repository/arch, threaded through
@@ -271,8 +285,9 @@ def binary_name_ok(name, package):
     parsed = parse_rpm_filename(name)
     if parsed is None or not package:
         return False
-    return parsed["name"] == package or parsed["name"].startswith(
-        f"{package}-"
+    base = source_package(package)
+    return parsed["name"] == base or parsed["name"].startswith(
+        f"{base}-"
     )
 
 
@@ -458,7 +473,7 @@ def load_snapshot(path):
     for field in sorted(set(result) - RESULT_FIELDS):
         problems.append(f"result.json carries unknown field {field!r}")
     package = result.get("package")
-    if not isinstance(package, str) or not PACKAGE_RE.fullmatch(package):
+    if not isinstance(package, str) or not IDENTITY_RE.fullmatch(package):
         problems.append(f"result.json package is not a package name: {package!r}")
         result["package"] = None
     result_code = result.get("result_code")
@@ -784,7 +799,7 @@ def statistics_shape(snap, package, arch=EXPECTED_ARCH):
                 r"[A-Za-z0-9][A-Za-z0-9:._/@+-]*", text
             ))
         if element.tag == "file":
-            return text == f"{package}.spec"
+            return text == f"{source_package(package)}.spec"
         if element.tag == "buildtype":
             return text == "spec"
         if element.tag in ("readytime", "starttime", "endtime"):
@@ -1722,7 +1737,7 @@ def meta_problems(text, filename, package):
             and source["src"]
             and source["version"] == parsed_file["version"]
             and source["release"] == parsed_file["release"]
-            and source["name"] == package
+            and source["name"] == source_package(package)
         )
 
     try:
@@ -2255,7 +2270,7 @@ def payload_problems_and_rows(text, filename, package):
             problems.append(f"payload rows are out of order at {path!r}")
         seen.add(path)
         previous_path = path
-        if parsed_file["src"] and path == f"{package}.spec":
+        if parsed_file["src"] and path == f"{source_package(package)}.spec":
             spec_file_type = file_type
         if file_type == 0o100000:
             regular_rows += 1
@@ -2267,9 +2282,9 @@ def payload_problems_and_rows(text, filename, package):
         problems.append("payload is empty")
     if rows and not regular_rows:
         problems.append("payload carries no regular file")
-    if parsed_file["src"] and rows and f"{package}.spec" not in seen:
+    if parsed_file["src"] and rows and f"{source_package(package)}.spec" not in seen:
         problems.append(
-            f"payload lacks the source spec {package + '.spec'!r}"
+            f"payload lacks the source spec {source_package(package) + '.spec'!r}"
         )
     elif parsed_file["src"] and rows \
             and spec_file_type != 0o100000:
@@ -2277,7 +2292,7 @@ def payload_problems_and_rows(text, filename, package):
         # modelled SRPM shape, and the spec digest drop must
         # not hide its row.
         problems.append(
-            f"payload source spec {package + '.spec'!r} "
+            f"payload source spec {source_package(package) + '.spec'!r} "
             "is not a regular file"
         )
     return problems, rows
@@ -2322,8 +2337,8 @@ def normalized_meta(text, filename, package):
                 ):
                     base = dep_name[len("config("):].split(")", 1)[0]
                 own = (
-                    base == package
-                    or base.startswith(f"{package}-")
+                    base == source_package(package)
+                    or base.startswith(f"{source_package(package)}-")
                 )
                 epoch, colon, evr = parts[3].rpartition(":")
                 if own and (parts[3] == own_evr or evr == own_evr):
@@ -2355,7 +2370,7 @@ def normalized_payload_rows(rows, filename, package):
     out = []
     for row in rows:
         fields = row.split(" ")
-        if fields[0] == f"{package}.spec" and \
+        if fields[0] == f"{source_package(package)}.spec" and \
                 int(fields[3], 8) & 0o170000 == 0o100000:
             fields[1] = str(
                 int(fields[1]) - len(str(counter)) - len(bcnt)
@@ -2461,7 +2476,7 @@ def log_markers(text, package):
     line without the obs-build elapsed prefix, or naming
     another package's spec, is shaped garbage, not a stage.
     """
-    spec = f"{package}.spec"
+    spec = f"{source_package(package)}.spec"
     markers = []
     problems = []
     for raw in text.splitlines():
@@ -2583,6 +2598,146 @@ def file_digest(path):
     return digest.hexdigest()
 
 
+def ccache_archive_problems(snap):
+    """Shape errors in files/_ccache.tar; absent is no problem.
+
+    The archive is cache run state, compared by presence in
+    the binary list; per arm it must still be the archive
+    stock and the engine write, to the same shape the engine
+    validator applies at init: a bounded plain tar of plain
+    relative entries, no duplicates, no sparse encoding, no
+    reserved sentinel/names scratch, an exact sccache type
+    marker, and at least one regular-file cache entry beside
+    the marker. Garbage identical in both arms is broken
+    evidence, not parity.
+    """
+    if "_ccache.tar" not in snap["binaries"]:
+        return []
+    path = snap["dir"] / "files" / "_ccache.tar"
+    # Bounds match the engine archive validator: file size
+    # checked before parsing, entries counted while streaming
+    # (never loaded whole), so a real large cache archive is
+    # neither false-failed nor a memory hazard.
+    max_archive_bytes = 8 * 1024 * 1024 * 1024
+    max_entry_bytes = 1536 * 1024 * 1024
+    max_entries = 2_000_016
+    reserved = (".buildcrab-valid", ".buildcrab-valid.names")
+    try:
+        # The one regular-file open every snapshot read goes
+        # through: a FIFO or symlink at files/_ccache.tar is
+        # malformed evidence, never a blocked read or a
+        # followed link. Size is judged on that descriptor
+        # and the same open file feeds the tar reader.
+        with os.fdopen(_open_regular(path), "rb") as archive_file:
+            if os.fstat(archive_file.fileno()).st_size \
+                    > max_archive_bytes:
+                return ["_ccache.tar is over the cache archive size bound"]
+            # name -> is_dir, or None for an implied
+            # ancestor directory (engine validator shape).
+            seen = {}
+            marker = None
+            cache_entries = 0
+            count = 0
+            total_size = 0
+            with tarfile.open(fileobj=archive_file,
+                              mode="r:") as archive:
+                for member in archive:
+                    count += 1
+                    if count > max_entries:
+                        return ["_ccache.tar carries too many entries"]
+                    # Plain/sparse/mode shape first, before
+                    # the root-entry skip: a symlink named
+                    # ./ is not the stock root directory.
+                    if member.type == tarfile.GNUTYPE_SPARSE or any(
+                            key.startswith("GNU.sparse")
+                            for key in member.pax_headers):
+                        return [f"_ccache.tar entry is sparse-encoded: {member.name!r}"]
+                    if member.type not in (
+                            tarfile.REGTYPE, tarfile.AREGTYPE,
+                            tarfile.DIRTYPE):
+                        return [f"_ccache.tar entry is not plain: {member.name!r}"]
+                    if not member.name:
+                        return ["_ccache.tar entry has an empty name"]
+                    mode = member.mode
+                    usable = (mode & 0o700 == 0o700 if member.isdir()
+                              else mode & 0o400 == 0o400)
+                    if not usable or mode & 0o7000:
+                        return [
+                            f"_ccache.tar entry mode is not usable "
+                            f"cache content: {member.name!r} {mode:o}"]
+                    total_size += member.size
+                    if total_size > max_entry_bytes:
+                        return [
+                            "_ccache.tar entries total over the "
+                            "cache entry byte bound"]
+                    name = member.name
+                    while name.startswith("./"):
+                        name = name[2:]
+                    if name in ("", "."):
+                        if member.isfile():
+                            return [
+                                f"_ccache.tar entry is a file naming "
+                                f"a directory: {member.name!r}"]
+                        continue
+                    if member.isfile() and name.endswith("/"):
+                        return [
+                            f"_ccache.tar entry is a file naming "
+                            f"a directory: {member.name!r}"]
+                    name = name.rstrip("/")
+                    parts = name.split("/")
+                    if name.startswith("/") or any(
+                            part in ("", ".", "..") for part in parts):
+                        return [f"_ccache.tar entry escapes the cache: {name!r}"]
+                    if any(len(part.encode()) > 255 for part in parts):
+                        return [
+                            f"_ccache.tar entry component is over "
+                            f"255 bytes: {name!r}"]
+                    if len(name.encode()) > 1024:
+                        return [
+                            f"_ccache.tar entry name is over "
+                            f"1024 bytes: {name!r}"]
+                    # Order-symmetric conflicts, as the
+                    # engine validator: a repeated name, or
+                    # an entry under an earlier file,
+                    # refuses; an explicit directory after
+                    # its contents is ordinary tar shape.
+                    if name in seen and not (
+                            seen[name] is None and member.isdir()):
+                        return [f"_ccache.tar entry repeats a name: {name!r}"]
+                    for depth in range(1, len(parts)):
+                        ancestor = "/".join(parts[:depth])
+                        if seen.get(ancestor) is False:
+                            return [
+                                f"_ccache.tar entry sits under "
+                                f"file entry {ancestor!r}: {name!r}"]
+                        seen.setdefault(ancestor, None)
+                    seen[name] = member.isdir()
+                    if any(name == scratch or name.startswith(scratch + "/")
+                           for scratch in reserved):
+                        return [
+                            f"_ccache.tar entry uses a reserved name: {name!r}"]
+                    if name == ".build.ccache.type":
+                        if member.isfile():
+                            handle = archive.extractfile(member)
+                            # Bounded read; exactness is judged on the
+                            # whole marker, padding included.
+                            marker = handle.read(9) if handle else None
+                    elif name.startswith(".build.ccache.type/"):
+                        return [
+                            f"_ccache.tar entry sits under the type marker: "
+                            f"{name!r}"]
+                    elif member.isfile():
+                        cache_entries += 1
+    except (OSError, ValueError, tarfile.TarError) as error:
+        return [f"_ccache.tar is not a readable tar: {error!r}"]
+    problems = []
+    if marker not in (b"sccache", b"sccache\n"):
+        problems.append("_ccache.tar lacks the sccache type marker")
+    if not cache_entries:
+        problems.append("_ccache.tar carries no cache entries")
+    return problems
+
+
 def compare(
     stock_dir,
     engine_dir,
@@ -2604,7 +2759,7 @@ def compare(
         # verdict lines stay attributable to it. Validated like a
         # package name, so a crafted directory cannot forge one.
         for snap in (stock, engine):
-            if PACKAGE_RE.fullmatch(snap["dir"].name):
+            if IDENTITY_RE.fullmatch(snap["dir"].name):
                 package = snap["dir"].name
                 break
         else:
@@ -2923,6 +3078,8 @@ def compare(
         }
         for problem in buildenv_problems(snap, expected):
             diffs.append(f"{label} {problem}")
+        for problem in ccache_archive_problems(snap):
+            diffs.append(f"{label} {problem}")
         if "rpmlint.log" in snap["binaries"]:
             try:
                 rpmlint_text = read_regular_text(
@@ -3015,7 +3172,7 @@ def compare(
         own_binary = [
             name for name in rpms
             if not parse_rpm_filename(name)["src"]
-            and parse_rpm_filename(name)["name"] == arm_package
+            and parse_rpm_filename(name)["name"] == source_package(arm_package)
         ]
         if not own_binary:
             diffs.append(
@@ -3025,7 +3182,7 @@ def compare(
         own_source = [
             name for name in rpms
             if parse_rpm_filename(name)["src"]
-            and parse_rpm_filename(name)["name"] == arm_package
+            and parse_rpm_filename(name)["name"] == source_package(arm_package)
         ]
         if not own_source:
             diffs.append(

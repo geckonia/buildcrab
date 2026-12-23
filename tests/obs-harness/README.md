@@ -212,11 +212,22 @@ arms (stock, then engine) at the same srcmd5:
 1. `buildcrab-hello` — smoke + full tiers, both arms.
 2. `buildcrab-c` — C compile with subpackage, debuginfo, and debugsource (fixture project enables debuginfo).
 3. `buildcrab-python` — noarch Python with scriptlets.
-4. `buildcrab-failing` — smoke + full tiers; `%build` exits 1,
+4. `buildcrab-flavor:extra` — multibuild flavor; the build
+   only succeeds when the substituted flavor carries the
+   dispatched flavor, and the payload records it.
+5. `buildcrab-sccache` — C compile through the sccache
+   wrapper, provisioned by project-config `ccachetype` /
+   `useccache` buildflags; the build only succeeds when the
+   compiler environment names sccache. OBS keeps the
+   created `_ccache.tar` internal, outside the binary list
+   both arms snapshot; when an archive does appear in a
+   snapshot its tar shape and type marker are checked per
+   arm and cache entries compare as run state.
+6. `buildcrab-failing` — smoke + full tiers; `%build` exits 1,
    failure shape.
-5. `buildcrab-unresolvable` — smoke + full tiers;
+7. `buildcrab-unresolvable` — smoke + full tiers;
    scheduler-side control, no dispatch.
-6. A small real Factory package, once 1-5 are clean.
+8. A small real Factory package, once 1-7 are clean.
 
 Per package, the comparison asserts: result code, job code,
 and recorded exit code (an unchanged job, exit 2, retains
@@ -253,11 +264,14 @@ entry so SOURCE_DATE_EPOCH is the same in both arms and
 payload digests, build-id included, compare exact. The
 rpmlint check-time report and summary duration are run
 timing, dropped from the rpmlint comparison; findings
-compare verbatim. The failing package must fail the same way
+compare verbatim. A flavor identity (`package:flavor`)
+names the source package before the colon for spec and rpm
+evidence; the identity itself compares exact in result and
+`_buildenv` evidence. The failing package must fail the same way
 in both arms, and the unresolvable package must not dispatch
 in either. The stock arm also asserts the corpus baseline
-shape (SRPM/`_buildenv`/`_statistics` on success, debuginfo and
+shape (SRPM/`_buildenv`/`_statistics` on success, debuginfo, debugsource, and
 devel for `buildcrab-c`, the deliberate failure in the failing
-log), so a broken baseline fails as a baseline, not as an
-engine difference. A malformed or incomplete snapshot diffs;
+log, debuginfo for `buildcrab-sccache`), so a broken
+baseline fails as a baseline, not as an engine difference. A malformed or incomplete snapshot diffs;
 missing evidence never passes.

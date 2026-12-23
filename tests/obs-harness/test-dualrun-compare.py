@@ -13,11 +13,13 @@ needed.
 """
 
 import importlib.util
+import io
 import json
 import os
 import subprocess
 import shutil
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -234,7 +236,8 @@ def write_snapshot(root, **overrides):
             if isinstance(snap["statistics"], bytes):
                 return snap["statistics"]
             return snap["statistics"].replace(
-                "buildcrab-hello.spec", f"{package}.spec"
+                "buildcrab-hello.spec",
+                f"{package.split(':', 1)[0]}.spec",
             )
         if name == "rpmlint.log":
             return snap.get("rpmlint", RPMLINT)
@@ -336,6 +339,180 @@ def result(**fields):
 
 
 run_case("identical", {}, True)
+# A multibuild flavor identity (package:flavor) compares
+# clean on the source package's spec and rpm evidence, with
+# the identity exact in result/_buildenv evidence.
+run_case(
+    "flavor-identity",
+    {"result": result(package="buildcrab-hello:extra")},
+    True,
+    stock_overrides={"result": result(package="buildcrab-hello:extra")},
+)
+run_case(
+    "flavor-identity-differs",
+    {"result": result(package="buildcrab-hello:other")},
+    False,
+    "package differs",
+    stock_overrides={"result": result(package="buildcrab-hello:extra")},
+)
+
+
+def ccache_tar(marker=b"sccache\n", entries=("cache/entry",)):
+    return ccache_tar_raw(
+        [(".build.ccache.type", marker, tarfile.REGTYPE)]
+        + [(name, b"cache data\n", tarfile.REGTYPE) for name in entries])
+
+
+def ccache_tar_raw(specs):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for spec in specs:
+            name, data, kind = spec[:3]
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.type = kind
+            info.mode = 0o755 if kind == tarfile.DIRTYPE else 0o644
+            if len(spec) > 3:
+                info.mode = spec[3]
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+# The sccache archive compares by presence; its tar shape
+# and type marker are domain-checked per arm.
+ccache_binaries = BINARIES + ["_ccache.tar"]
+run_case(
+    "ccache-archive",
+    {"binaries": ccache_binaries,
+     "other": {"_ccache.tar": ccache_tar()}},
+    True,
+    stock_overrides={"binaries": ccache_binaries,
+                     "other": {"_ccache.tar": ccache_tar()}},
+)
+run_case(
+    "ccache-archive-garbage",
+    {"binaries": ccache_binaries,
+     "other": {"_ccache.tar": b"not a tar\n"}},
+    False,
+    "_ccache.tar is not a readable tar",
+    stock_overrides={"binaries": ccache_binaries,
+                     "other": {"_ccache.tar": b"not a tar\n"}},
+)
+run_case(
+    "ccache-archive-wrong-type",
+    {"binaries": ccache_binaries,
+     "other": {"_ccache.tar": ccache_tar(marker=b"ccache\n")}},
+    False,
+    "lacks the sccache type marker",
+    stock_overrides={"binaries": ccache_binaries,
+                     "other": {"_ccache.tar": ccache_tar()}},
+)
+run_case(
+    "ccache-archive-empty-cache",
+    {"binaries": ccache_binaries,
+     "other": {"_ccache.tar": ccache_tar(entries=())}},
+    False,
+    "carries no cache entries",
+    stock_overrides={"binaries": ccache_binaries,
+                     "other": {"_ccache.tar": ccache_tar()}},
+)
+
+# Shape parity with the engine archive validator: a directory
+# or reserved scratch entry is not cache content, reserved
+# names never ride in a packed archive, duplicates and sparse
+# entries refuse, and the marker content is exact.
+for case_name, tar_bytes, want in [
+    ("ccache-archive-dir-only",
+     ccache_tar_raw([(".build.ccache.type", b"sccache\n", tarfile.REGTYPE),
+                     ("cache/", b"", tarfile.DIRTYPE)]),
+     "carries no cache entries"),
+    ("ccache-archive-reserved-only",
+     ccache_tar_raw([(".build.ccache.type", b"sccache\n", tarfile.REGTYPE),
+                     (".buildcrab-valid", b"", tarfile.REGTYPE)]),
+     "reserved"),
+    ("ccache-archive-names-only",
+     ccache_tar_raw([(".build.ccache.type", b"sccache\n", tarfile.REGTYPE),
+                     (".buildcrab-valid.names", b"", tarfile.REGTYPE)]),
+     "reserved"),
+    ("ccache-archive-reserved-with-cache",
+     ccache_tar_raw([(".build.ccache.type", b"sccache\n", tarfile.REGTYPE), ("cache/entry", b"cache data\n", tarfile.REGTYPE),
+                     (".buildcrab-valid/keep", b"x", tarfile.REGTYPE)]),
+     "reserved"),
+    ("ccache-archive-duplicate-marker",
+     ccache_tar_raw([(".build.ccache.type", b"ccache\n", tarfile.REGTYPE),
+                     (".build.ccache.type", b"sccache\n", tarfile.REGTYPE), ("cache/entry", b"cache data\n", tarfile.REGTYPE)]),
+     "repeats"),
+    ("ccache-archive-duplicate-entry",
+     ccache_tar_raw([(".build.ccache.type", b"sccache\n", tarfile.REGTYPE), ("cache/entry", b"cache data\n", tarfile.REGTYPE),
+                     ("./cache/entry", b"other\n", tarfile.REGTYPE)]),
+     "repeats"),
+    ("ccache-archive-marker-padded",
+     ccache_tar(marker=b"sccache" + b" " * 200),
+     "lacks the sccache type marker"),
+    ("ccache-archive-sparse-entry",
+     ccache_tar_raw([(".build.ccache.type", b"sccache\n", tarfile.REGTYPE),
+                     ("cache/entry", b"x", tarfile.GNUTYPE_SPARSE)]),
+     "sparse"),
+    ("ccache-archive-root-symlink",
+     ccache_tar_raw([(".build.ccache.type", b"sccache\n", tarfile.REGTYPE),
+                     ("cache/entry", b"x", tarfile.REGTYPE),
+                     ("./", b"", tarfile.SYMTYPE)]),
+     "not plain"),
+    ("ccache-archive-under-file",
+     ccache_tar_raw([(".build.ccache.type", b"sccache\n", tarfile.REGTYPE),
+                     ("cache", b"x", tarfile.REGTYPE),
+                     ("cache/entry", b"x", tarfile.REGTYPE)]),
+     "sits under file entry"),
+    ("ccache-archive-setuid-entry",
+     ccache_tar_raw([(".build.ccache.type", b"sccache\n", tarfile.REGTYPE),
+                     ("cache/entry", b"x", tarfile.REGTYPE, 0o4755)]),
+     "mode is not usable"),
+    ("ccache-archive-unreadable-entry",
+     ccache_tar_raw([(".build.ccache.type", b"sccache\n", tarfile.REGTYPE),
+                     ("cache/entry", b"x", tarfile.REGTYPE, 0o200)]),
+     "mode is not usable"),
+    ("ccache-archive-contiguous-entry",
+     ccache_tar_raw([(".build.ccache.type", b"sccache\n", tarfile.REGTYPE),
+                     ("cache/entry", b"x", tarfile.CONTTYPE)]),
+     "not plain"),
+    ("ccache-archive-long-component",
+     ccache_tar_raw([(".build.ccache.type", b"sccache\n", tarfile.REGTYPE),
+                     ("cache/" + "a" * 256, b"x", tarfile.REGTYPE)]),
+     "component is over 255 bytes"),
+]:
+    run_case(
+        case_name,
+        {"binaries": ccache_binaries,
+         "other": {"_ccache.tar": tar_bytes}},
+        False,
+        want,
+        stock_overrides={"binaries": ccache_binaries,
+                         "other": {"_ccache.tar": ccache_tar()}},
+    )
+# A FIFO or symlink at files/_ccache.tar is malformed
+# evidence reported as a difference, never a blocked read
+# or a followed link to a valid archive.
+for case_name, mutate in [
+    ("ccache-archive-fifo",
+     lambda path: (path.unlink(), os.mkfifo(path))),
+    ("ccache-archive-symlink",
+     lambda path: (path.unlink(),
+                   path.symlink_to(path.parent / "_statistics"))),
+]:
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        overrides = {"binaries": ccache_binaries,
+                     "other": {"_ccache.tar": ccache_tar()}}
+        stock = write_snapshot(tmp / "stock", **overrides)
+        engine = write_snapshot(tmp / "engine", **overrides)
+        mutate(engine / "files" / "_ccache.tar")
+        _package, diffs = compare_mod.compare(stock, engine)
+        if not any("_ccache.tar is not a readable tar" in diff
+                   for diff in diffs):
+            raise AssertionError(
+                f"{case_name}: want unreadable-tar diff, got {diffs}")
+    finally:
+        shutil.rmtree(tmp)
 # A malformed bracketed URL/vendor is a per-arm metadata
 # problem, never a ValueError escaping the validator and
 # aborting the comparison (both arms, and one arm).

@@ -949,17 +949,24 @@ pub enum ErrorKind {
     /// The caller stopped the build (cancellation, resource-limit
     /// kill, timeout).
     Caller,
+    /// The recipe generated build-requirements the prepared root
+    /// does not satisfy; the caller re-resolves with the
+    /// generated set and redispatches. Never a recipe failure:
+    /// stock obs-build signals this with undocumented exit 9.
+    #[serde(rename = "generated-build-requires")]
+    GeneratedBuildRequires,
 }
 
 impl ErrorKind {
     /// Every error kind.
-    pub const ALL: [ErrorKind; 6] = [
+    pub const ALL: [ErrorKind; 7] = [
         ErrorKind::Engine,
         ErrorKind::Unsupported,
         ErrorKind::ContractMismatch,
         ErrorKind::InvalidRequest,
         ErrorKind::Recipe,
         ErrorKind::Caller,
+        ErrorKind::GeneratedBuildRequires,
     ];
 
     /// Stable kebab-case name; the serialized form is the same.
@@ -971,6 +978,7 @@ impl ErrorKind {
             ErrorKind::InvalidRequest => "invalid",
             ErrorKind::Recipe => "recipe",
             ErrorKind::Caller => "caller",
+            ErrorKind::GeneratedBuildRequires => "generated-build-requires",
         }
     }
 }

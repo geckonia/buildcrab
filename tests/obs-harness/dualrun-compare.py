@@ -62,12 +62,14 @@ source rpm's are relative source names), payload rows must
 parse as exact --dump rows whose mode, digest, size, rdev,
 owner, and symlink target agree with the file type, and a
 listed binary must be non-empty and a modelled name
-(_buildenv, _statistics, rpmlint.log, _ccache.tar, or an rpm
-of this package). A multibuild flavor identity
-(package:flavor) names the source package before the colon
-for spec and rpm evidence; the identity itself is exact in
-result and _buildenv evidence. _statistics and _buildenv values, the rpmlint
-log frame, and the build-log marker sequence are likewise
+(_buildenv, _statistics, rpmlint.log, _ccache.tar,
+_generated_buildreqs, or an rpm of this package). A
+multibuild flavor identity (package:flavor) names the
+source package before the colon for spec, rpm, and
+defining-evidence checks; the identity itself is exact
+in result and _buildenv evidence. _statistics and
+_buildenv values, the rpmlint log frame, and the
+build-log marker sequence are likewise
 domain-checked per arm. The XML evidence (_statistics,
 _buildenv) is parsed through the one strict byte/construct
 model in obs_model.py, shared with the shell parsers:
@@ -89,7 +91,12 @@ must list all required evidence -- its own binary rpm
 (an SRPM, _buildenv, _statistics, or rpmlint.log alone is
 not the package), its own source rpm, _buildenv,
 _statistics, and the rpmlint.log the postchecks produce
--- and its log must carry the building marker,
+-- and the genbuildreqs corpus package must list
+_generated_buildreqs carrying exactly its additional
+generated set (bash >= 1 and coreutils, without the
+unqualified static bash) in each arm, so identical
+omission, garbage, or a lost constraint diffs instead of
+comparing clean -- and its log must carry the building marker,
 the %prep/%build/%install sections, and Wrote lines for
 exactly the listed rpms. Free-text fields carry plausible
 domains too: a summary is words, a description or
@@ -184,7 +191,27 @@ def source_package(package):
 # The modelled binary names: OBS bookkeeping files plus rpms
 # of the snapshot package. Anything else listed is unmodelled
 # evidence and diffs, however identical both arms are.
-NON_RPM_BINARIES = {"_buildenv", "_statistics", "rpmlint.log", "_ccache.tar"}
+NON_RPM_BINARIES = {"_buildenv", "_statistics", "rpmlint.log",
+                    "_ccache.tar"}
+# The genbuildreqs corpus fixture's additional generated
+# set: %generate_buildrequires adds a constraint on the
+# static bash and coreutils, so a succeeded arm's
+# _generated_buildreqs carries exactly these lines (the
+# unqualified static bash is not additional).
+GENBUILDREQS_PACKAGE = "buildcrab-genbuildreqs"
+GENBUILDREQS_SET = {"bash >= 1", "coreutils"}
+# The python corpus fixture's defining evidence: its
+# %post/%preun install scriptlets, as rpm --scripts renders
+# them in the binary rpm's meta. A succeeded arm whose own
+# binary rpm lacks them is absence, however identical the
+# other arm is.
+PYTHON_PACKAGE = "buildcrab-python"
+PYTHON_SCRIPTLET_LINES = (
+    "postinstall scriptlet (using /bin/sh):",
+    'echo "buildcrab-python installed" >/dev/null',
+    "preuninstall scriptlet (using /bin/sh):",
+    'echo "buildcrab-python removed" >/dev/null',
+)
 # The modelled arches are the shared fixture validator's
 # exact domain, validated from the value obs_model
 # actually holds: a string ARCHES would make membership
@@ -305,6 +332,11 @@ def parse_rpm_filename(name):
 
 def binary_name_ok(name, package):
     """A modelled binary name for this snapshot package."""
+    if name == "_generated_buildreqs":
+        # Modelled only where the exact-set check judges its
+        # content; listed by any other package it is
+        # unmodelled evidence, never digest parity.
+        return source_package(package) == GENBUILDREQS_PACKAGE
     if name in NON_RPM_BINARIES:
         return True
     parsed = parse_rpm_filename(name)
@@ -473,6 +505,15 @@ def read_regular_bytes(path):
 
 def read_regular_text(path):
     return read_regular_bytes(path).decode("utf-8")
+
+
+def read_regular_text_bounded(path, limit):
+    """Regular-file text of at most limit bytes, else ValueError."""
+    with os.fdopen(_open_regular(path), "rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("file exceeds the modelled size bound")
+    return data.decode("utf-8")
 
 
 def load_snapshot(path):
@@ -3163,7 +3204,7 @@ def compare(
     # The failing corpus package must fail at its fixture, in
     # both arms: matching stage markers and status alone let an
     # unrelated failure in the same section look equivalent.
-    if package == "buildcrab-failing":
+    if source_package(package) == "buildcrab-failing":
         for label, snap in (("stock", stock), ("engine", engine)):
             if "buildcrab harness deliberate failure" not in snap["log.txt"]:
                 diffs.append(
@@ -3227,6 +3268,90 @@ def compare(
                     f"{label} succeeded but lists no {required}: "
                     f"{snap['binaries']!r}"
                 )
+        if source_package(arm_package) == GENBUILDREQS_PACKAGE:
+            # The build itself runs %generate_buildrequires
+            # once; a succeeded arm without that section did
+            # not prove the generated set survived the build,
+            # however exact the file beside it. Identical
+            # omission in both arms diffs per arm.
+            if "section %generate_buildrequires" not in markers:
+                diffs.append(
+                    f"{label} log lacks the "
+                    f"%generate_buildrequires section"
+                )
+            if "_generated_buildreqs" not in snap["binaries"]:
+                diffs.append(
+                    f"{label} succeeded but lists no "
+                    f"_generated_buildreqs: {snap['binaries']!r}"
+                )
+            else:
+                try:
+                    generated = read_regular_text_bounded(
+                        snap["dir"] / "files" / "_generated_buildreqs",
+                        4096,
+                    )
+                    # LF-terminated lines only, like every
+                    # other text evidence: CRLF/CR/control
+                    # separators or a missing final newline
+                    # are shaped garbage, never the set.
+                    if (
+                        not generated.endswith("\n")
+                        or "\r" in generated
+                        or not all(
+                            printable_line(line)
+                            for line in generated.split("\n")
+                        )
+                    ):
+                        lines = None
+                    else:
+                        lines = generated[:-1].split("\n")
+                except (OSError, ValueError):
+                    lines = None
+                if (
+                    lines is None
+                    or len(lines) != len(set(lines))
+                    or set(lines) != GENBUILDREQS_SET
+                ):
+                    shown = lines[:8] if lines is not None else None
+                    diffs.append(
+                        f"{label} _generated_buildreqs set is not "
+                        f"the additional generated set "
+                        f"{sorted(GENBUILDREQS_SET)!r}: {shown!r}"
+                    )
+        if source_package(arm_package) == PYTHON_PACKAGE:
+            for name in own_binary:
+                try:
+                    meta_lines = read_regular_text_bounded(
+                        snap["dir"] / "rpm" / f"{name}.meta", 65536
+                    ).splitlines()
+                except (OSError, ValueError):
+                    meta_lines = []
+                # Scoped to the SCRIPTS section with each
+                # header immediately followed by its echo:
+                # the lines relocated into free text, or
+                # bodies swapped between headers, are not
+                # the install scriptlets.
+                try:
+                    start = meta_lines.index("SCRIPTS") + 1
+                    end = meta_lines.index("TRIGGERS", start)
+                    section = meta_lines[start:end]
+                except ValueError:
+                    section = []
+                pairs = list(zip(
+                    PYTHON_SCRIPTLET_LINES[::2],
+                    PYTHON_SCRIPTLET_LINES[1::2],
+                ))
+                if not all(
+                    any(
+                        section[i:i + 2] == [header, body]
+                        for i in range(len(section) - 1)
+                    )
+                    for header, body in pairs
+                ):
+                    diffs.append(
+                        f"{label} succeeded but {name!r} lacks "
+                        f"the python install scriptlets"
+                    )
         if "building" not in markers:
             diffs.append(f"{label} succeeded but log lacks building marker")
         for section in ("%prep", "%build", "%install"):

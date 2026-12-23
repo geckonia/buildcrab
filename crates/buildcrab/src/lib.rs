@@ -31,7 +31,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 /// build software, return artifacts.
 ///
 /// With no `info`/`run` subcommand, argv is the obs-build worker
-/// surface: build flags and one recipe, exit codes 0-4, TOPDIR root
+/// surface: build flags and one recipe, exit codes 0-4 and 9 for generated build-requires, TOPDIR root
 /// layout. See `buildcrab --help` for that surface.
 #[derive(Debug, Parser)]
 #[command(

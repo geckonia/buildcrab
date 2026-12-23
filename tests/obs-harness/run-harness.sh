@@ -171,7 +171,7 @@ fail() {
 expected_result() {
     # The corpus baseline shape the stock arm must reproduce.
     case "$1" in
-        buildcrab-hello|buildcrab-c|buildcrab-python|buildcrab-flavor:extra|buildcrab-sccache) echo succeeded ;;
+        buildcrab-hello|buildcrab-c|buildcrab-python|buildcrab-flavor:extra|buildcrab-sccache|buildcrab-genbuildreqs) echo succeeded ;;
         buildcrab-failing) echo failed ;;
         buildcrab-unresolvable) echo unresolvable ;;
         *) echo unknown ;;
@@ -1071,6 +1071,14 @@ PYEOF
             stock_shape_fail "stock $pkg is not a corpus package"
             ;;
     esac
+    if [ "$pkg" = buildcrab-genbuildreqs ]; then
+        # Exact name, budget-bounded like every stock check:
+        # a baseline omitting _generated_buildreqs is broken,
+        # not an engine difference when the engine publishes it.
+        budget_run_bounded 30 grep -qx '_generated_buildreqs' \
+            "$dir/binaries.txt" \
+            || stock_shape_fail "stock $pkg binaries lack _generated_buildreqs"
+    fi
     if [ "$pkg" = buildcrab-c ]; then
         budget_run_bounded 30 grep -qE -- "-debuginfo-.*\.($arch_alt)\.rpm$" \
             "$dir/binaries.txt" \

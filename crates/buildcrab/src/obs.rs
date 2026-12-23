@@ -1,6 +1,6 @@
 //! OBS-compat surface: obs-build argv verbatim, quarantined at the
 //! edge. Thin adapter: parse argv into one typed request, call the
-//! engine, render the verdict as exit code 0-4, TOPDIR root layout,
+//! engine, render the verdict as exit code 0-4 and 9 for generated build-requires, TOPDIR root layout,
 //! timestamped log, and `_statistics`. No solving, fetching,
 //! signing, scheduling, VM, or shell semantics live here: flags
 //! for unsupported isolation or caller-owned work refuse at init
@@ -61,8 +61,8 @@ use buildcrab_backends::rpm::buildconfig::parse_buildconfig_for_arch;
 use buildcrab_backends::rpm::{MacroSet, validate_baselibs_internal_recipe};
 use buildcrab_core::backend::{Registry, validate_backend_init};
 use buildcrab_core::contract::{
-    BuildMetadata, BuildRequest, BuildUserRef, DepSet, DependencyRef, DistroConfig, Outcome,
-    RetryHint, RootLayout, RootPreparation, Stage, StagingMode, Verdict,
+    BuildMetadata, BuildRequest, BuildUserRef, DepSet, DependencyRef, DistroConfig, ErrorKind,
+    Outcome, RetryHint, RootLayout, RootPreparation, Stage, StagingMode, Verdict,
 };
 use buildcrab_core::engine;
 use buildcrab_core::{named_symlink_metadata, physical_path};
@@ -1988,7 +1988,9 @@ fn dep_with_file(name: &str, file: &str, at: &str, env: &Env) -> Result<Dependen
 
 /// Pure exit-code mapping from a verdict: 0 success, 2 success
 /// unchanged under the obs dispatch reason, 3 retry, 4 retry on
-/// another host, 1 any other failure. Exit 9 is never emitted.
+/// another host, 9 generated build-requires awaiting
+/// re-resolution (the stock bs_worker signal, emitted only for
+/// that typed verdict kind), 1 any other failure.
 pub fn exit_code(verdict: &Verdict, reason: Option<&str>) -> u8 {
     match verdict.outcome() {
         Outcome::Success => {
@@ -1997,6 +1999,12 @@ pub fn exit_code(verdict: &Verdict, reason: Option<&str>) -> u8 {
             } else {
                 0
             }
+        }
+        Outcome::Failure
+            if verdict.error_kind().and_then(|kind| kind.known())
+                == Some(ErrorKind::GeneratedBuildRequires) =>
+        {
+            9
         }
         Outcome::Failure => match verdict.retry() {
             RetryHint::Retry => 3,
@@ -6231,6 +6239,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exit_code(&failure, None), 1);
+        let genbuildreqs = Verdict::failure(
+            "0.1.0",
+            None,
+            Stage::Build,
+            ErrorKind::GeneratedBuildRequires,
+            "generated build-requires not satisfied",
+            ArtifactManifest::empty_incomplete(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(exit_code(&genbuildreqs, None), 9);
         assert_eq!(
             exit_code(&failure.clone().with_retry(RetryHint::Retry).unwrap(), None),
             3

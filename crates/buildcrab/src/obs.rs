@@ -238,6 +238,10 @@ pub struct ObsArgs {
     baselibs: Option<&'static str>,
     checks: Option<bool>,
     sccache: bool,
+    /// Bare `--ccache` (bs_worker spelling): cache enabled,
+    /// type carried by `--ccache-type`; without an sccache
+    /// type it is the ccache default and refuses.
+    ccache_bare: bool,
     /// Store locations by flag; at most one source may be given,
     /// each flag names its own store instead of conflating them.
     sccache_uri: Option<String>,
@@ -667,12 +671,7 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                         "--ccache value is not supported: sccache only".to_owned(),
                     ));
                 }
-                None => {
-                    return Err(refuse(
-                        "bare --ccache is not supported: sccache only (--ccache=sccache)"
-                            .to_owned(),
-                    ));
-                }
+                None => out.ccache_bare = true,
             },
             "ccache-type" => {
                 let value = take_value(&mut index)?;
@@ -827,6 +826,13 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
             store_sources.join(" and ")
         )));
     }
+    if out.ccache_bare && !out.sccache {
+        return Err(refuse(
+            "bare --ccache without --ccache-type=sccache is not supported: \
+             sccache only"
+                .to_owned(),
+        ));
+    }
     if out.sccache_create_archive && !out.sccache {
         return Err(refuse(
             "--ccache-create-archive without --sccache or a sccache store \
@@ -898,7 +904,10 @@ pub fn parse(args: &[String], env: &Env) -> Result<ObsArgs, ParseExit> {
                 out.baselibs.is_some(),
             ),
             ("--checks/--no-checks", out.checks.is_some()),
-            ("--sccache", out.sccache || out.sccache_create_archive),
+            (
+                "--sccache",
+                out.sccache || out.sccache_create_archive || out.ccache_bare,
+            ),
             ("--oldpackages", !out.oldpackages.is_empty()),
             (
                 "--copy-sources-asis/--linksources",
@@ -6114,6 +6123,24 @@ mod tests {
     }
 
     #[test]
+    fn bare_ccache_with_sccache_type_is_the_bs_worker_spelling() {
+        let parsed = parse_ok(&[
+            "--ccache",
+            "--ccache-create-archive",
+            "--ccache-type=sccache",
+            "demo.spec",
+        ]);
+        assert!(parsed.sccache);
+        assert!(parsed.sccache_create_archive);
+        // Bare --ccache alone is the ccache default: refused.
+        assert!(
+            parse_err(&["--ccache", "demo.spec"])
+                .message
+                .contains("--ccache")
+        );
+    }
+
+    #[test]
     fn inert_vm_plumbing_is_ignored_and_recorded() {
         let parsed = parse_ok(&[
             "--vm-type=podman",
@@ -6870,7 +6897,7 @@ mod tests {
         // adapter init, before --clean adoption can delete the
         // unmarked root or the layout is created.
         let cases: Vec<(&str, Vec<&str>)> = vec![
-            ("variant", vec!["--buildflavor", "foo"]),
+            ("disk_bytes", vec!["--vm-disk-size", "1024"]),
             ("build_user", vec!["--uid", "1000:1000"]),
             ("memory_bytes", vec!["--vm-memory", "512"]),
             ("baselibs", vec!["--baselibs"]),

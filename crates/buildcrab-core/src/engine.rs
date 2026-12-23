@@ -1636,30 +1636,30 @@ fn validate_created_sccache_archive(request: &BuildRequest) -> Result<(), Failur
 }
 
 /// Clear stale staged/sentinel/created archives so nothing
-/// stale is packed or read as fresh. The other directory's
-/// targets clear only when every component is a plain
-/// directory, so clearing never deletes through a symlink.
+/// stale is packed or read as fresh. Targets under the cache
+/// and other directories clear only when every component of
+/// the parent is a plain directory, so clearing never deletes
+/// through a symlink (a non-sccache build never creates the
+/// cache directory first, so the clear guards it itself).
 fn clear_sccache_leftovers(request: &BuildRequest, root_fs: &Path) -> Result<(), Failure> {
-    let other_plain = {
+    let plain_dir = |relative: &Path| {
         let mut current = root_fs.to_owned();
-        let mut plain = true;
-        for component in request.root_layout().other().components() {
+        for component in relative.components() {
             current.push(component);
             match std::fs::symlink_metadata(&current) {
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-                _ => {
-                    plain = false;
-                    break;
-                }
+                _ => return false,
             }
         }
-        plain
+        true
     };
-    let mut targets = vec![
-        Path::new(crate::sccache::STAGED_ARCHIVE).to_owned(),
-        Path::new(crate::sccache::VALID_SENTINEL).to_owned(),
-        Path::new(crate::sccache::NAMES_TMP).to_owned(),
-    ];
+    let other_plain = plain_dir(request.root_layout().other());
+    let cache_plain = plain_dir(Path::new(crate::sccache::CACHE_DIR));
+    let mut targets = vec![Path::new(crate::sccache::STAGED_ARCHIVE).to_owned()];
+    if cache_plain {
+        targets.push(Path::new(crate::sccache::VALID_SENTINEL).to_owned());
+        targets.push(Path::new(crate::sccache::NAMES_TMP).to_owned());
+    }
     if other_plain {
         targets.push(
             request
@@ -4798,6 +4798,7 @@ mod tests {
         let fixture = make_fixture();
         let root = fixture.dir.path().join("rootfs");
         fs::create_dir_all(root.join("OTHER")).unwrap();
+        fs::create_dir_all(root.join(crate::sccache::CACHE_DIR)).unwrap();
         let targets = [
             crate::sccache::STAGED_ARCHIVE.to_owned(),
             crate::sccache::VALID_SENTINEL.to_owned(),
@@ -4835,7 +4836,7 @@ mod tests {
     fn mutants_clear_sccache_leftovers_symlinks() {
         let fixture = make_fixture();
         let root = fixture.dir.path().join("rootfs");
-        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(root.join(crate::sccache::CACHE_DIR)).unwrap();
         // A symlink at a reserved path is unlinked, target kept.
         let target = fixture.dir.path().join("keep");
         fs::write(&target, "keep").unwrap();
@@ -4851,6 +4852,31 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, root.join("OTHER")).unwrap();
         clear_sccache_leftovers(&fixture.request, &root).unwrap();
         assert!(elsewhere.join(crate::sccache::ARCHIVE_NAME).exists());
+        // Cache directory as a symlink: the sentinel/names
+        // behind it are not cleared through the link (a
+        // non-sccache build never ensure_dir's the cache dir
+        // first, so the clear itself must guard the parent).
+        let cache_outside = fixture.dir.path().join("cache-outside");
+        std::fs::create_dir_all(&cache_outside).unwrap();
+        std::fs::write(cache_outside.join(".buildcrab-valid"), "keep").unwrap();
+        std::fs::write(cache_outside.join(".buildcrab-valid.names"), "keep").unwrap();
+        let root2 = fixture.dir.path().join("rootfs2");
+        std::fs::create_dir_all(&root2).unwrap();
+        std::os::unix::fs::symlink(&cache_outside, root2.join(crate::sccache::CACHE_DIR)).unwrap();
+        clear_sccache_leftovers(&fixture.request, &root2).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(cache_outside.join(".buildcrab-valid")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cache_outside.join(".buildcrab-valid.names")).unwrap(),
+            "keep"
+        );
+        // Cache path as a plain file: nothing to clear, no error.
+        let root3 = fixture.dir.path().join("rootfs3");
+        std::fs::create_dir_all(&root3).unwrap();
+        std::fs::write(root3.join(crate::sccache::CACHE_DIR), "file").unwrap();
+        clear_sccache_leftovers(&fixture.request, &root3).unwrap();
     }
 
     #[test]

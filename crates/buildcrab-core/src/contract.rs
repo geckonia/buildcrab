@@ -4285,7 +4285,15 @@ impl ClaimEvidenceRecord {
         let mut seen = std::collections::BTreeSet::new();
         if self.packages.is_empty()
             || self.packages.iter().any(|package| {
-                validate_package_name("packages", package).is_err() || !seen.insert(package)
+                // A corpus package is an OBS build identity:
+                // a package name, or one multibuild flavor
+                // of it (package:flavor), each segment a
+                // package name.
+                let identity_ok = package.split(':').count() <= 2
+                    && package
+                        .split(':')
+                        .all(|segment| validate_package_name("packages", segment).is_ok());
+                !identity_ok || !seen.insert(package)
             })
         {
             return Some("evidence packages are empty, repeated, or not package names");
@@ -6881,6 +6889,28 @@ mod tests {
             [ExecutionMode::EngineRoot, ExecutionMode::DeclarationLess]
         );
         assert_eq!(info.claimed().len(), 1);
+    }
+
+    #[test]
+    fn evidence_packages_may_name_a_multibuild_flavor() {
+        let record = |packages: Vec<String>| {
+            ClaimEvidenceRecord::new(
+                "run-1",
+                ClaimEvidenceVerdict::Clean,
+                packages,
+                "2026-12-23",
+                BuildRequest::CONTRACT_VERSION,
+                "rpm",
+                "openSUSE:Factory",
+                None,
+                vec!["x86_64".into()],
+                ExecutionMode::EngineRoot,
+            )
+        };
+        assert!(record(vec!["demo:extra".into()]).is_ok());
+        assert!(record(vec!["demo:extra:more".into()]).is_err());
+        assert!(record(vec!["demo:".into()]).is_err());
+        assert!(record(vec![":extra".into()]).is_err());
     }
 
     #[test]

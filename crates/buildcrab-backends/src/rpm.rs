@@ -374,7 +374,7 @@ impl RpmBackend {
         let path = recipe_inside_sources(request)?;
         let raw_source = std::fs::read_to_string(&path)
             .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
-        let source = substitute_obs_package(&raw_source, request)?;
+        let source = substitute_recipe_tokens(&raw_source, request)?;
         let summary = parse_spec(&source)?;
         // The scheduler release stamps the build, as stock
         // obs-build stamps it: defining the %release macro
@@ -799,7 +799,7 @@ impl RpmBackend {
         let path = recipe_inside_sources(request)?;
         let raw_source = std::fs::read_to_string(&path)
             .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
-        let source = substitute_obs_package(&raw_source, request)?;
+        let source = substitute_recipe_tokens(&raw_source, request)?;
         let summary = parse_spec(&source)?;
         self.declaration(request, &summary)
     }
@@ -977,19 +977,25 @@ fn validate_metadata(request: &BuildRequest) -> Result<(), BackendError> {
 
 /// Stock `substitutedeps` replaces `@OBS_PACKAGE@` in the
 /// recipe with the OBS package name and dies when the token
-/// is present with no package set. The same substitution
-/// runs before declaration and planning, so both see the
-/// recipe rpmbuild builds.
-fn substitute_obs_package(source: &str, request: &BuildRequest) -> Result<String, BackendError> {
-    if !source.contains("@OBS_PACKAGE@") {
-        return Ok(source.to_owned());
+/// is present with no package set; `@BUILD_FLAVOR@` is
+/// replaced with the multibuild flavor when one is set and
+/// left literal otherwise. The same substitution runs
+/// before declaration and planning, so both see the recipe
+/// rpmbuild builds.
+fn substitute_recipe_tokens(source: &str, request: &BuildRequest) -> Result<String, BackendError> {
+    let mut source = source.to_owned();
+    if source.contains("@OBS_PACKAGE@") {
+        let Some(package) = request.metadata().package() else {
+            return Err(BackendError::Unsupported(
+                "recipe contains @OBS_PACKAGE@ but no metadata package is set; refusing".into(),
+            ));
+        };
+        source = source.replace("@OBS_PACKAGE@", package);
     }
-    let Some(package) = request.metadata().package() else {
-        return Err(BackendError::Unsupported(
-            "recipe contains @OBS_PACKAGE@ but no metadata package is set; refusing".into(),
-        ));
-    };
-    Ok(source.replace("@OBS_PACKAGE@", package))
+    if let Some(variant) = request.variant() {
+        source = source.replace("@BUILD_FLAVOR@", variant);
+    }
+    Ok(source)
 }
 
 /// The `%directive` name a trimmed spec line carries, if any.
@@ -1211,6 +1217,8 @@ fn package_identity(request: &BuildRequest) -> Option<&str> {
 /// each flag's semantics demand.
 fn validate_buildflags(request: &BuildRequest, values: &[String]) -> Result<(), BackendError> {
     let mut full_timestamps: Option<&str> = None;
+    let mut ccache_type: Option<&str> = None;
+    let mut useccache_applies = false;
     for flag in values {
         let (name, value) = match flag.split_once(':') {
             Some((name, value)) => (name, Some(value)),
@@ -1259,6 +1267,34 @@ fn validate_buildflags(request: &BuildRequest, values: &[String]) -> Result<(), 
             // package does not apply to this build, naming
             // this one is honoured through sccache.
             "setvcs" => value.is_none(),
+            // ccachetype selects the cache the scheduler
+            // dispatch carries for useccache packages. It is
+            // judged after the loop against whether useccache
+            // applies here: a non-sccache type for this
+            // package refuses, for another package it changes
+            // nothing in this build.
+            "ccachetype" => {
+                let well_formed = argument
+                    && value.is_some_and(|value| {
+                        !value.contains(':')
+                            && value
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    });
+                if well_formed {
+                    match ccache_type {
+                        Some(existing) if Some(existing) != value => {
+                            return Err(BackendError::Unsupported(
+                                "buildflag ccachetype is not supported by this backend; \
+                                 refusing instead of dropping it"
+                                    .into(),
+                            ));
+                        }
+                        _ => ccache_type = value,
+                    }
+                }
+                well_formed
+            }
             "useccache" => {
                 // `useccache:<package>[:<flavor>]`: the package
                 // is the first segment only; a flavor named
@@ -1277,6 +1313,9 @@ fn validate_buildflags(request: &BuildRequest, values: &[String]) -> Result<(), 
                         package.is_none_or(|package| named == package)
                     }
                 };
+                if well_formed && applies {
+                    useccache_applies = true;
+                }
                 well_formed && (!applies || buildcrab_core::sccache::enabled(request))
             }
             "maxjobs" => value
@@ -1304,6 +1343,16 @@ fn validate_buildflags(request: &BuildRequest, values: &[String]) -> Result<(), 
                     .into(),
             ));
         }
+    }
+    if useccache_applies
+        && let Some(cache_type) = ccache_type
+        && cache_type != "sccache"
+    {
+        return Err(BackendError::Unsupported(
+            "buildflag ccachetype is not supported by this backend; refusing \
+             instead of dropping it"
+                .into(),
+        ));
     }
     if full_timestamps == Some("1") && request.changelog().is_some() {
         return Err(BackendError::Unsupported(
@@ -1582,16 +1631,18 @@ impl RecipeBackend for RpmBackend {
         // difference or contract change unclaims it until
         // re-proven.
         static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-2026-12-22",
+            corpus_run: "obs-harness-full-2026-12-23",
             verdict: ClaimVerdict::Clean,
             packages: &[
                 "buildcrab-hello",
                 "buildcrab-c",
                 "buildcrab-python",
+                "buildcrab-flavor:extra",
+                "buildcrab-sccache",
                 "buildcrab-failing",
                 "buildcrab-unresolvable",
             ],
-            date: "2026-12-22",
+            date: "2026-12-23",
             contract_version: 1,
             format: "rpm",
             distro: "openSUSE:Factory",
@@ -1614,6 +1665,7 @@ impl RecipeBackend for RpmBackend {
                 "SRPM spec payload digest and size stamped with the scheduler incarnation",
                 "_statistics values and download subtree, shape compared and domain-checked per arm",
                 "_buildenv content beyond presence and per-arm identity checks",
+                "_ccache.tar presence only if snapshotted, tar shape and marker checked per arm, absent in this run",
                 "build log text beyond canonical stage markers, and Wrote packaging order",
                 "payload mtimes",
                 "rpm buildhost and buildtime",
@@ -1633,6 +1685,7 @@ impl RecipeBackend for RpmBackend {
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
         &[
+            "variant",
             "defines",
             "with_features",
             "without_features",
@@ -2793,6 +2846,90 @@ mod tests {
         ] {
             assert!(plan(&flagged(vec![flag])).is_ok(), "{flag}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn variant_substitutes_the_build_flavor_token() {
+        let (dir, request) = plan_fixture(
+            "%define flavor @BUILD_FLAVOR@\nName: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n",
+        );
+        let backend = RpmBackend::new();
+        assert!(
+            backend.supported_request_fields().contains(&"variant"),
+            "{:?}",
+            backend.supported_request_fields()
+        );
+        let flavored = request.clone().with_variant("extra").unwrap();
+        let plan = backend
+            .plan(&PlanContext::new(&flavored, ExecutionMode::EngineRoot))
+            .unwrap();
+        let recipe = plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with("SPECS/demo.spec"))
+            .expect("substituted recipe is a config file");
+        assert!(
+            recipe.contents.contains("%define flavor extra"),
+            "{}",
+            recipe.contents
+        );
+        assert!(
+            !recipe.contents.contains("@BUILD_FLAVOR@"),
+            "{}",
+            recipe.contents
+        );
+        // No variant: the token stays literal, as stock
+        // substitutedeps leaves it without a flavor.
+        backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ccachetype_buildflag_is_judged_with_useccache() {
+        use buildcrab_core::contract::{BuildMetadata, DistroConfig};
+        let (dir, request) =
+            plan_fixture("Name: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n");
+        let backend = RpmBackend::new();
+        let plan = |request: &BuildRequest| {
+            backend.plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+        };
+        let flagged = |flags: Vec<&str>| {
+            request
+                .clone()
+                .with_distro(
+                    DistroConfig::new("example")
+                        .unwrap()
+                        .with_setting(
+                            "buildflags",
+                            flags.iter().map(|flag| (*flag).to_owned()).collect(),
+                        )
+                        .unwrap(),
+                )
+                .with_metadata(BuildMetadata::default().with_package("demo").unwrap())
+        };
+        // The project config carries ccachetype beside the
+        // package-scoped useccache: for another package it
+        // changes nothing here, and for this package the
+        // sccache type is honoured only with sccache enabled.
+        assert!(plan(&flagged(vec!["ccachetype:sccache", "useccache:other"])).is_ok());
+        assert!(plan(&flagged(vec!["ccachetype:sccache", "useccache:demo"])).is_err());
+        let sccache = flagged(vec!["ccachetype:sccache", "useccache:demo"])
+            .with_required_capabilities(vec!["sccache".to_owned()])
+            .unwrap();
+        assert!(plan(&sccache).is_ok());
+        // A non-sccache type applying to this package refuses
+        // even with sccache enabled: the engine would build
+        // with a different cache than the project selected.
+        let wrong_type = flagged(vec!["ccachetype:ccache", "useccache:demo"])
+            .with_required_capabilities(vec!["sccache".to_owned()])
+            .unwrap();
+        let error = plan(&wrong_type).unwrap_err();
+        assert!(error.to_string().contains("ccachetype"), "{error}");
+        assert!(plan(&flagged(vec!["ccachetype:"])).is_err());
+        assert!(plan(&flagged(vec!["ccachetype"])).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

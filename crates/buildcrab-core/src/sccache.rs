@@ -46,17 +46,17 @@ pub const STAGED_ARCHIVE: &str = ".sccache-archive.tar";
 /// Archive file name created under the layout other directory.
 pub const ARCHIVE_NAME: &str = "_ccache.tar";
 
-/// Root-relative sentinel the setup step writes only after
+/// Cache-directory sentinel the setup step writes only after
 /// the cache is proven usable (archive unpacked, type marker
 /// verified, or no store requested). The always-run wrapup
 /// packs only when the sentinel exists, so a failed setup
 /// never repacks an unvalidated or partial cache labelled
 /// sccache.
-pub const VALID_SENTINEL: &str = ".sccache-valid";
+pub const VALID_SENTINEL: &str = ".sccache/.buildcrab-valid";
 
-/// Root-relative wrapup scratch listing cache entry names
+/// Cache-directory wrapup scratch listing cache entry names
 /// for the pack name-length check.
-pub const NAMES_TMP: &str = ".sccache-valid.names";
+pub const NAMES_TMP: &str = ".sccache/.buildcrab-valid.names";
 
 const PROFILE_PATH: &str = "etc/profile.d/build_sccache.sh";
 
@@ -187,10 +187,18 @@ fn setup_step() -> Result<Step, BackendError> {
     // the existing cache stands. A ccache archive fed to
     // sccache refuses instead of poisoning the cache dir, and
     // the missing sentinel keeps wrapup from repacking it.
-    let script = "set -eu; rm -rf \"$3\"; \
+    // The sentinel and names scratch live inside the cache
+    // directory, so they are removed only after the cache
+    // path symlink check (never through a linked parent),
+    // again after unpack (archive content cannot pre-create
+    // the proof), and by an exit trap on any failure path.
+    let script = "set -eu; \
          p=\"$2\"; while [ \"$p\" != / ] && [ \"$p\" != . ]; do \
            if [ -L \"$p\" ]; then echo \"sccache cache path is a symlink\" >&2; exit 1; fi; \
            p=$(dirname \"$p\"); done; \
+         validated=0; \
+         trap 'if [ \"$validated\" != 1 ]; then rm -rf \"$3\" \"$4\" || :; fi' EXIT; \
+         rm -rf \"$3\" \"$4\"; \
          if { [ -e \"$1\" ] || [ -L \"$1\" ]; } && { [ ! -f \"$1\" ] || [ -L \"$1\" ]; }; then \
            echo \"staged sccache archive is not a plain file\" >&2; exit 1; fi; \
          if [ -f \"$1\" ]; then \
@@ -215,7 +223,8 @@ fn setup_step() -> Result<Step, BackendError> {
          elif [ -e \"$2/.build.ccache.type\" ] || [ -L \"$2/.build.ccache.type\" ]; then \
            echo \"existing cache type marker is not a regular file\" >&2; exit 1; \
          fi; \
-         sccache -s; : > \"$3\"";
+         rm -rf \"$3\" \"$4\"; \
+         sccache -s; : > \"$3\"; validated=1";
     Ok(Step::build(
         "sccache-setup",
         BuildCommand::new_typed(
@@ -227,6 +236,7 @@ fn setup_step() -> Result<Step, BackendError> {
                 root_path(Path::new(STAGED_ARCHIVE))?,
                 root_path(Path::new(CACHE_DIR))?,
                 root_path(Path::new(VALID_SENTINEL))?,
+                root_path(Path::new(NAMES_TMP))?,
             ],
         )?,
     )
@@ -275,22 +285,22 @@ fn wrapup_step(request: &BuildRequest, create_archive: bool) -> Result<Step, Bac
                     exit 0; \
                   fi; \
                   rm -f \"$1\" \"$1.tmp\"; rm -rf \"$3\"; \
-                  rm -f \"$4\"; \
+                  rm -rf \"$4\"; \
                   if ! find \"$2\" \\( -type l -o -type p -o -type s -o -type b -o -type c \\) -print > \"$4\"; then \
-                    rm -f \"$4\"; \
+                    rm -rf \"$4\"; \
                     echo \"sccache cache entry check failed; not packing\" >&2; exit 1; \
                   fi; \
                   if [ -s \"$4\" ]; then \
-                    rm -f \"$4\"; \
+                    rm -rf \"$4\"; \
                     echo \"sccache cache contains a non-regular entry; not packing\" >&2; exit 1; \
                   fi; \
-                  rm -f \"$4\"; \
+                  rm -rf \"$4\"; \
                   if ! (cd \"$2\" && LC_ALL=C find . -exec sh -c 'm=$1; shift; for f; do n=${f#./}; if [ \"${#n}\" -gt 1024 ]; then : > \"$m\"; fi; done' sh \"$4\" {} +); then \
-                    rm -f \"$4\"; \
+                    rm -rf \"$4\"; \
                     echo \"sccache cache entry name check failed; not packing\" >&2; exit 1; \
                   fi; \
                   if [ -e \"$4\" ]; then \
-                    rm -f \"$4\"; \
+                    rm -rf \"$4\"; \
                     echo \"sccache cache entry name over 1024 bytes; not packing\" >&2; exit 1; \
                   fi; \
                   echo sccache > \"$2/.build.ccache.type\"; \
@@ -454,9 +464,11 @@ fn validate_no_collision(
 /// conflicting names, no sparse encoding, bounded total
 /// size and entry count, and a type marker (when present)
 /// naming sccache. Link, device, fifo, and other entry
-/// types, absolute or `..` names, and non-tar/compressed
-/// content refuse naming the entry — the setup step extracts
-/// with the system tar only after this shape is proven, so
+/// types, absolute or `..` names, the reserved sentinel and
+/// names-scratch names inside the cache directory, and
+/// non-tar/compressed content refuse naming the entry — the
+/// setup step extracts with the system tar only after this
+/// shape is proven, so
 /// extraction can never write outside the cache directory
 /// through a link or an escaping name, and a ccache archive
 /// refuses at init instead of after extraction. Parsing is
@@ -505,6 +517,15 @@ pub fn validate_archive(path: &Path) -> Result<(), BackendError> {
             "sccache store archive {path:?} is not a plain tar archive: {error}"
         ))
     })?;
+    // Reserved names inside the cache directory: the setup
+    // sentinel and the wrapup names scratch. Archive content
+    // carrying either could forge the setup-valid proof or
+    // break the pack step, so both refuse, exact or under-name.
+    let reserved_names = [VALID_SENTINEL, NAMES_TMP].map(|path| {
+        path.strip_prefix(CACHE_DIR)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or(path)
+    });
     // true = explicit entry, false = implied ancestor dir.
     let mut seen: std::collections::BTreeMap<PathBuf, Option<bool>> =
         std::collections::BTreeMap::new();
@@ -668,6 +689,15 @@ pub fn validate_archive(path: &Path) -> Result<(), BackendError> {
                 ancestor = parent.parent();
             }
             seen.insert(normalised.clone(), Some(kind.is_dir()));
+        }
+        if reserved_names
+            .iter()
+            .any(|reserved| normalised == Path::new(reserved) || normalised.starts_with(reserved))
+        {
+            return Err(BackendError::Unsupported(format!(
+                "sccache store archive {path:?} entry {entry_path:?} uses a \
+                 reserved sccache scratch name"
+            )));
         }
         if normalised.starts_with(".build.ccache.type")
             && normalised != Path::new(".build.ccache.type")
@@ -922,15 +952,16 @@ mod tests {
         assert!(setup[1].contains(".build.ccache.type"), "{setup:?}");
         assert_eq!(setup[3], "/buildroot/.sccache-archive.tar");
         assert_eq!(setup[4], "/buildroot/.sccache");
-        assert_eq!(setup[5], "/buildroot/.sccache-valid");
-        assert!(setup[1].contains(".sccache-valid") || setup[1].contains("$3"));
+        assert_eq!(setup[5], "/buildroot/.sccache/.buildcrab-valid");
+        assert_eq!(setup[6], "/buildroot/.sccache/.buildcrab-valid.names");
+        assert!(setup[1].contains(".buildcrab-valid") || setup[1].contains("$3"));
         let wrapup = plan.build_steps()[2]
             .command
             .resolved_args("/buildroot")
             .unwrap();
         assert_eq!(wrapup[3], "/buildroot/OTHER/_ccache.tar");
         assert_eq!(wrapup[4], "/buildroot/.sccache");
-        assert_eq!(wrapup[5], "/buildroot/.sccache-valid");
+        assert_eq!(wrapup[5], "/buildroot/.sccache/.buildcrab-valid");
         // Created archive is a returned artifact.
         assert!(
             plan.artifact_specs()
@@ -1424,6 +1455,7 @@ mod tests {
                 .arg(dir.path().join("staged.tar"))
                 .arg(cache_arg)
                 .arg(dir.path().join("valid"))
+                .arg(dir.path().join("valid.names"))
                 .env(
                     "PATH",
                     format!(
@@ -1435,7 +1467,9 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        assert!(!run(&cache).status.success());
+        // Canonical: tempdir ancestors may be symlinks (macOS
+        // /var), which the component check would refuse first.
+        assert!(!run(&cache.canonicalize().unwrap()).status.success());
         let linked = dir.path().join("linked-cache");
         std::os::unix::fs::symlink(&cache, &linked).unwrap();
         assert!(!run(&linked).status.success());
@@ -1480,6 +1514,7 @@ mod tests {
         let archive = dir.path().join("OTHER/_ccache.tar");
         std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
         let run = || {
+            std::fs::create_dir_all(dir.path().join(CACHE_DIR)).unwrap();
             std::fs::write(dir.path().join(VALID_SENTINEL), "").unwrap();
             std::process::Command::new("sh")
                 .arg("-c")
@@ -1521,6 +1556,175 @@ mod tests {
         let output = run();
         assert!(!output.status.success());
         assert!(!archive.exists());
+    }
+
+    #[test]
+    fn archive_validation_refuses_reserved_sentinel_and_names() {
+        // The sentinel and names scratch live inside the cache
+        // directory; a store archive carrying either name (file,
+        // directory, or entries under it) could forge the
+        // setup-valid proof or break wrapup, so it refuses.
+        let dir = tempfile::tempdir().unwrap();
+        for (index, reserved) in [
+            (".buildcrab-valid", tar::EntryType::Regular),
+            ("./.buildcrab-valid", tar::EntryType::Directory),
+            (".buildcrab-valid/keep", tar::EntryType::Regular),
+            (".buildcrab-valid.names", tar::EntryType::Regular),
+            ("./.buildcrab-valid.names", tar::EntryType::Directory),
+            (".buildcrab-valid.names/keep", tar::EntryType::Regular),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("reserved-{index}.tar"));
+            write_archive(
+                &path,
+                &[
+                    (
+                        "./.build.ccache.type",
+                        tar::EntryType::Regular,
+                        b"sccache\n",
+                    ),
+                    (reserved.0, reserved.1, b"x"),
+                    ("cache/entry", tar::EntryType::Regular, b"data"),
+                ],
+            );
+            let error = validate_archive(&path).unwrap_err();
+            assert!(
+                error.to_string().contains("reserved"),
+                "{reserved:?}: {error}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_script_reserved_names_and_symlinked_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let write_stub = |code: i32| {
+            std::fs::write(bin.join("sccache"), format!("#!/bin/sh\nexit {code}\n")).unwrap();
+            std::fs::set_permissions(
+                bin.join("sccache"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o755),
+            )
+            .unwrap();
+        };
+        write_stub(0);
+        let request = request()
+            .with_required_capabilities(vec![CAPABILITY.into()])
+            .unwrap();
+        let plan = apply(plan(), &request).unwrap();
+        let args = plan.build_steps()[0]
+            .command
+            .resolved_args(dir.path().to_str().unwrap())
+            .unwrap();
+        // Run setup against a root layout: staged archive, cache
+        // directory, sentinel and names inside it.
+        let run = |root: &std::path::Path| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&args[1])
+                .arg("sccache-setup")
+                .arg(root.join(STAGED_ARCHIVE))
+                .arg(root.join(CACHE_DIR))
+                .arg(root.join(VALID_SENTINEL))
+                .arg(root.join(NAMES_TMP))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .output()
+                .unwrap()
+        };
+        // Canonical base: tempdir ancestors may be symlinks
+        // (macOS /var), which the component check refuses.
+        let base = dir.path().canonicalize().unwrap();
+        let layout = |name: &str, entries: &[(&str, tar::EntryType, &[u8])]| {
+            let root = base.join(name);
+            std::fs::create_dir_all(root.join(CACHE_DIR)).unwrap();
+            if !entries.is_empty() {
+                write_archive(&root.join(STAGED_ARCHIVE), entries);
+            }
+            root
+        };
+        // Archive-carried sentinel/names directories do not
+        // survive setup: the sentinel setup writes is a plain
+        // file and the names scratch is gone.
+        let root = layout(
+            "forged",
+            &[
+                (
+                    "./.build.ccache.type",
+                    tar::EntryType::Regular,
+                    b"sccache\n",
+                ),
+                (".buildcrab-valid", tar::EntryType::Directory, b""),
+                (".buildcrab-valid.names", tar::EntryType::Directory, b""),
+                ("cache/entry", tar::EntryType::Regular, b"data"),
+            ],
+        );
+        let output = run(&root);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(root.join(VALID_SENTINEL).is_file());
+        assert!(!root.join(NAMES_TMP).exists());
+        assert!(root.join(CACHE_DIR).join("cache/entry").is_file());
+        // A post-unpack failure (wrong type marker, then a
+        // failing sccache probe) leaves no packable sentinel,
+        // even when the archive carried one.
+        let root = layout(
+            "wrong-type",
+            &[
+                ("./.build.ccache.type", tar::EntryType::Regular, b"ccache\n"),
+                (".buildcrab-valid", tar::EntryType::Regular, b"forged"),
+                ("cache/entry", tar::EntryType::Regular, b"data"),
+            ],
+        );
+        assert!(!run(&root).status.success());
+        assert!(std::fs::symlink_metadata(root.join(VALID_SENTINEL)).is_err());
+        let root = layout(
+            "probe-fails",
+            &[
+                (
+                    "./.build.ccache.type",
+                    tar::EntryType::Regular,
+                    b"sccache\n",
+                ),
+                (".buildcrab-valid", tar::EntryType::Regular, b"forged"),
+                ("cache/entry", tar::EntryType::Regular, b"data"),
+            ],
+        );
+        write_stub(1);
+        assert!(!run(&root).status.success());
+        assert!(std::fs::symlink_metadata(root.join(VALID_SENTINEL)).is_err());
+        write_stub(0);
+        // A symlinked cache parent refuses before deleting
+        // anything through it.
+        let outside = base.join("outside");
+        std::fs::create_dir_all(outside.join(".buildcrab-valid")).unwrap();
+        std::fs::write(outside.join(".buildcrab-valid/keep"), "keep").unwrap();
+        std::fs::write(outside.join(".buildcrab-valid.names"), "keep").unwrap();
+        let root = base.join("linked");
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(CACHE_DIR)).unwrap();
+        assert!(!run(&root).status.success());
+        assert_eq!(
+            std::fs::read_to_string(outside.join(".buildcrab-valid/keep")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join(".buildcrab-valid.names")).unwrap(),
+            "keep"
+        );
     }
 
     #[test]

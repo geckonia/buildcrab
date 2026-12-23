@@ -59,8 +59,14 @@ jobs:
     # harness aggregate wait budget is 900s smoke (per-wait cap
     # 300s) with progress and deadline diagnostics, so a stuck
     # proof fails inside this budget instead of eating an hour
-    # to the job timeout.
-    timeout-minutes: 25
+    # to the job timeout. The job limit covers every step cap
+    # below with explicit cleanup/upload time, so a slow but
+    # in-budget run cannot lose its evidence to job
+    # cancellation: unit 10 + setup 12 (checkouts 2+2,
+    # toolchain 3, rpm install 2, buildx 2, runtime 1) +
+    # harness 18 + diagnostics 2 + list 1 + chmod 1 +
+    # upload 3 + teardown 2 = 49, inside 50.
+    timeout-minutes: 50
     env:
       COMPOSE: docker compose
       ENGINE: docker
@@ -68,6 +74,7 @@ jobs:
       FRONTEND_PORT: "3000"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
         with:
           persist-credentials: false
       # Fast checks that need no OBS: shim redaction/argument
@@ -75,7 +82,10 @@ jobs:
       # stubs, and the dual-run comparator against fabricated
       # snapshots. Fail before the stack stand-up.
       - name: Run shim and driver unit tests
-        timeout-minutes: 5
+        # The driver stub cases run the full arm sequence
+        # per case; the suite takes over five minutes on a
+        # hosted runner.
+        timeout-minutes: 10
         run: |
           bash tests/obs-harness/test-shims.sh
           python3 tests/obs-harness/test-dualrun-compare.py
@@ -84,9 +94,11 @@ jobs:
       # cargo and queries downloaded rpms with rpm; neither is
       # on the runner by default in the form needed.
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        timeout-minutes: 3
         with:
           toolchain: stable
       - name: Install rpm
+        timeout-minutes: 2
         run: |
           if ! command -v rpm >/dev/null; then
             sudo apt-get update
@@ -97,6 +109,7 @@ jobs:
       # cannot move under this job. Bump deliberately, the same
       # way action pins move.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
         with:
           repository: geckonia/geectl
           ref: e394fe84282c7f6031f10b4985a20cbd89e2bb2a
@@ -106,10 +119,12 @@ jobs:
       # image build can use the GitHub Actions cache backend
       # (docker-compose.cache.yml in the geectl fixture).
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        timeout-minutes: 2
       # Expose the Actions runtime to run steps: BuildKit's type=gha
       # cache backend reads it from the environment, and without
       # this the frontend build silently skips the cache.
       - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
+        timeout-minutes: 1
       - name: Run OBS harness
         timeout-minutes: 18
         env:
@@ -139,7 +154,7 @@ jobs:
           timeout 30 docker exec buildcrab-stage2-backend-1 sh -c 'ls -la /srv/obs/dods/.failed/ 2>&1; cat /srv/obs/dods/.failed/* 2>/dev/null; tail -60 /srv/obs/log/bs_dodup.log 2>&1; df -h /srv/obs 2>&1' || true
       - name: List captures and snapshots
         if: always()
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           for dir in captures dualrun; do
             if [ -d "tests/obs-harness/$dir" ]; then
@@ -151,12 +166,13 @@ jobs:
       # the upload fails and the differences are lost.
       - name: Make captures readable
         if: always()
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           sudo chmod -R a+rX tests/obs-harness/captures \
             tests/obs-harness/dualrun 2>/dev/null || true
       - name: Upload captures and snapshots
         if: always()
+        timeout-minutes: 3
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: obs-harness-captures

@@ -70,6 +70,13 @@ pub struct SpecSummary {
     pub version: String,
     pub release: String,
     pub epoch: Option<String>,
+    /// Modelled literal `%flavor` definition value: exactly
+    /// one unconditional `%define`/`%global flavor <literal>`
+    /// before the `Name:` tag and no other flavor definition
+    /// construct anywhere in the spec. Any other shape is
+    /// `None`, and macro-bearing package names then fail
+    /// closed instead of deriving from a guessed flavor.
+    pub flavor: Option<String>,
     /// `BuildArch:` values in declaration order.
     pub build_arch: Vec<String>,
     /// A main-package `BuildArch:` value sits inside a
@@ -112,6 +119,79 @@ pub struct SpecSummary {
 }
 
 impl SpecSummary {
+    /// Package name with the modelled flavor segments
+    /// expanded: `%{?flavor:-%{flavor}}`, `%{flavor}`, and
+    /// `%{?flavor}` against the modelled flavor definition.
+    /// Detection of those exact segments only, never general
+    /// macro evaluation: any other macro segment, or a flavor
+    /// segment with no modelled definition, fails closed as
+    /// [`BackendError::Unsupported`]. The summary is public, so
+    /// the flavor is checked against the same literal-only
+    /// grammar the parser models before substitution, and a
+    /// literal name is grammar-checked as it stands: a
+    /// hand-built summary never expands a macro-bearing flavor
+    /// into a package name.
+    pub fn expanded_package_name(&self, name: &str) -> Result<String, BackendError> {
+        if !name.contains('%') {
+            validate_literal_scalar("package name", name, package_name_grammar()).map_err(
+                |_| {
+                    BackendError::Unsupported(
+                        "package name does not form a package name; refusing".into(),
+                    )
+                },
+            )?;
+            return Ok(name.to_owned());
+        }
+        let mut expanded = String::new();
+        let mut rest = name;
+        while let Some(index) = rest.find('%') {
+            expanded.push_str(&rest[..index]);
+            rest = &rest[index..];
+            let (segment, value) = if let Some(after) = rest.strip_prefix("%{?flavor:-%{flavor}}") {
+                (after, true)
+            } else if let Some(after) = rest.strip_prefix("%{flavor}") {
+                (after, false)
+            } else if let Some(after) = rest.strip_prefix("%{?flavor}") {
+                (after, false)
+            } else {
+                return Err(BackendError::Unsupported(
+                    "package name carries macros outside the modelled flavor forms; \
+                     expected artifact names cannot be derived without expansion"
+                        .into(),
+                ));
+            };
+            let Some(flavor) = &self.flavor else {
+                return Err(BackendError::Unsupported(
+                    "package name carries the flavor macro but the spec carries no \
+                     modelled flavor definition; expected artifact names cannot be \
+                     derived without expansion"
+                        .into(),
+                ));
+            };
+            validate_flavor_literal(flavor).map_err(|_| {
+                BackendError::Unsupported(
+                    "modelled flavor definition is not a literal; expected artifact \
+                     names cannot be derived without expansion"
+                        .into(),
+                )
+            })?;
+            if value {
+                expanded.push('-');
+            }
+            expanded.push_str(flavor);
+            rest = segment;
+        }
+        expanded.push_str(rest);
+        validate_literal_scalar("package name", &expanded, package_name_grammar()).map_err(
+            |_| {
+                BackendError::Unsupported(
+                    "modelled flavor expansion does not form a package name; refusing".into(),
+                )
+            },
+        )?;
+        Ok(expanded)
+    }
+
     /// Main package name followed by subpackage names.
     pub fn package_names(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.name.as_str())
@@ -145,6 +225,228 @@ struct Partial {
     includes: usize,
     source_list: usize,
     patch_list: usize,
+}
+
+/// The modelled flavor definition value, when the spec
+/// carries exactly one: an unconditional
+/// `%define flavor <literal>` or `%global flavor <literal>`
+/// line before the `Name:` tag, with no other flavor
+/// definition construct anywhere in the file. The definition
+/// must precede `Name:` because rpm expands the tag where it
+/// stands; a later, conditional, repeated, comment-line, or
+/// brace-form or option-bearing (`%define -e`/`-g`)
+/// definition, an `%undefine`, an include, a load,
+/// Lua, or any generation hazard leaves the flavor unmodelled
+/// (`None`) rather than guessed. An escaped percent pair is
+/// literal text, never a construct: a `%%define flavor ...`
+/// mention in a comment or the changelog leaves the modelled
+/// definition in force, as rpm expands it. Escaped text a
+/// rescan reaches is a construct again -- `%{expand:...}`
+/// rescans its expansion and an expanding definition body
+/// (`%global`, `%define -e`/`-g`) expands at definition
+/// time -- so where either is present the scan
+/// stays raw and every mention counts. A dispatched
+/// multibuild flavor reaches this shape through
+/// `@BUILD_FLAVOR@` substitution before parsing, so the value
+/// read here is the value rpmbuild expands.
+fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Option<String> {
+    // Construct tails after a single `%`, in one pass that
+    // consumes `%%` pairs as the literal percent they are: an
+    // odd percent run ends in a real construct, an even run
+    // is literal text throughout.
+    let constructs: Vec<&str> = {
+        let mut tails = Vec::new();
+        let mut rest = source;
+        while let Some(index) = rest.find('%') {
+            let after = &rest[index + 1..];
+            if let Some(after) = after.strip_prefix('%') {
+                rest = after;
+            } else {
+                tails.push(after);
+                rest = after;
+            }
+        }
+        tails
+    };
+    // Whether a definition construct names `flavor`, and
+    // whether its body expands at definition time
+    // (`%global`, or `%define` with `-e`/`-g`): an
+    // option-bearing definition counts like the plain
+    // form, in every spelling rpm accepts.
+    let named = |tail: &str, construct: &str| -> Option<(bool, bool)> {
+        let after = tail.strip_prefix(construct)?;
+        let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':');
+        let (after, expand, global) = crate::rpm::scan::skip_define_options(after);
+        let name_len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        Some((
+            &after[..name_len] == "flavor",
+            construct.contains("global") || expand || global,
+        ))
+    };
+    // A rescan can reach escaped text anywhere in the file,
+    // so its presence keeps the raw substring scan: mentions
+    // count exactly as they did before escaped pairs were
+    // distinguished. The modelled flavor line itself is not
+    // a rescan of anything else.
+    let rescan = constructs.iter().any(|tail| {
+        tail.starts_with("{expand")
+            || ["define", "global", "{define", "{global"]
+                .iter()
+                .any(|construct| named(tail, construct) == Some((false, true)))
+    });
+    let present = |construct: &str| {
+        if rescan {
+            source.contains(construct)
+        } else {
+            constructs
+                .iter()
+                .any(|tail| tail.starts_with(&construct[1..]))
+        }
+    };
+    if scan.include_present
+        || scan
+            .lines
+            .iter()
+            .any(|line| line.hazards.package.is_some() || line.hazards.changelog.is_some())
+        || present("%dnl")
+        || present("%{lua")
+        || present("%lua")
+        || present("%{load")
+        || present("%load")
+    {
+        return None;
+    }
+    // Every flavor definition construct in the file, in any
+    // position: plain and brace define/global/undefine forms
+    // naming `flavor`. The modelled line is the only one.
+    let definitions = if rescan {
+        let mut definitions = 0usize;
+        for construct in [
+            "%define",
+            "%global",
+            "%undefine",
+            "%{define",
+            "%{global",
+            "%{undefine",
+        ] {
+            let mut rest = source;
+            while let Some(index) = rest.find(construct) {
+                let after = &rest[index + construct.len()..];
+                let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':');
+                let (after, _, _) = crate::rpm::scan::skip_define_options(after);
+                let name_len = after
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(after.len());
+                if &after[..name_len] == "flavor" {
+                    definitions += 1;
+                }
+                rest = &rest[index + construct.len()..];
+            }
+        }
+        definitions
+    } else {
+        constructs
+            .iter()
+            .filter(|tail| {
+                [
+                    "define",
+                    "global",
+                    "undefine",
+                    "{define",
+                    "{global",
+                    "{undefine",
+                ]
+                .iter()
+                .any(|construct| named(tail, construct).is_some_and(|(is_flavor, _)| is_flavor))
+            })
+            .count()
+    };
+    if definitions != 1 {
+        return None;
+    }
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.len() != scan.lines.len() {
+        return None;
+    }
+    // The main Name tag in the preamble, and the modelled
+    // definition line before it.
+    let mut flavor = None;
+    for (index, line) in lines.iter().enumerate() {
+        let scanned = &scan.lines[index];
+        if scanned.section.is_some() {
+            return None;
+        }
+        let trimmed = line.trim();
+        let mut tokens = trimmed.split_whitespace();
+        if let (Some("%define" | "%global"), Some("flavor"), Some(value), None) =
+            (tokens.next(), tokens.next(), tokens.next(), tokens.next())
+        {
+            if scanned.conditional_depth != 0 || validate_flavor_literal(value).is_err() {
+                return None;
+            }
+            flavor = Some(value.to_owned());
+        }
+        // A Name tag: identifier, optional space, colon.
+        let tag_len = trimmed
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(trimmed.len());
+        if trimmed[..tag_len].eq_ignore_ascii_case("name")
+            && trimmed[tag_len..].trim_start().starts_with(':')
+        {
+            if scanned.conditional_depth != 0 {
+                return None;
+            }
+            // Generation or a continuation before Name can
+            // redefine the flavor or consume the definition
+            // line; neither is modelled. An escaped `%%{` is
+            // literal text, not generation.
+            if lines[..index].iter().any(|line| {
+                line.trim_end().ends_with('\\')
+                    || if rescan {
+                        line.contains("%{")
+                    } else {
+                        unescaped_brace(line)
+                    }
+            }) {
+                return None;
+            }
+            return flavor;
+        }
+    }
+    None
+}
+
+/// Whether a line carries an unescaped `%{` generation
+/// construct, consuming `%%` pairs as literal percent.
+fn unescaped_brace(line: &str) -> bool {
+    let mut rest = line;
+    while let Some(index) = rest.find('%') {
+        let after = &rest[index + 1..];
+        if after.starts_with('{') {
+            return true;
+        }
+        rest = after.strip_prefix('%').unwrap_or(after);
+    }
+    false
+}
+
+/// The modelled flavor value grammar: a literal package-name
+/// segment, no macro segment at all. The parser models only
+/// this shape, and a summary built without [`parse_spec`] is
+/// held to it wherever the flavor is consumed, so a
+/// macro-bearing flavor never expands into a package or file
+/// name. `validate_literal_scalar` alone accepts well-formed
+/// macro segments, which is exactly what a flavor must not
+/// carry.
+pub(crate) fn validate_flavor_literal(flavor: &str) -> Result<(), BackendError> {
+    if flavor.contains('%') {
+        return Err(BackendError::InvalidRecipe(
+            "flavor must be a literal; macros are not modelled".into(),
+        ));
+    }
+    validate_literal_scalar("flavor", flavor, package_name_grammar())
 }
 
 /// Parse a spec file into its declaration summary. Macros are
@@ -539,6 +841,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         version,
         release,
         epoch: partial.epoch,
+        flavor: modelled_flavor(source, &scan),
         build_arch: partial.build_arch,
         build_arch_conditional: partial.build_arch_conditional || scan.build_arch_conditional,
         exclusive_arch: partial.exclusive_arch,
@@ -1788,6 +2091,7 @@ echo gcc
     fn parses_declaration_without_expanding_macros() {
         let summary = parse_spec(DEMO).unwrap();
         assert_eq!(summary.name, "demo%{?flavor:-%{flavor}}");
+        assert_eq!(summary.flavor.as_deref(), Some("plain"));
         assert_eq!(summary.version, "1.2");
         assert_eq!(summary.release, "3%{?dist}");
         assert_eq!(summary.epoch.as_deref(), Some("2"));

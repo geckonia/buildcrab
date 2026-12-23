@@ -4,7 +4,9 @@
 //! source package to `SRPMS/` under `_topdir`; modelled
 //! baselibs generation writes its packages beside them.
 //! Expected file names derive from the spec summary only when
-//! name, version, and release are literal; macro-bearing
+//! version and release are literal and the package name is
+//! literal or carries only the modelled flavor segments
+//! against a modelled flavor definition; other macro-bearing
 //! values fail closed as [`BackendError::Unsupported`] instead
 //! of being pattern-matched against guesses — expansion is
 //! `rpmbuild`'s job, and the engine reconciles against what
@@ -270,9 +272,9 @@ pub(crate) fn expected_artifacts_with_baselibs(
             packages.push((package.name.as_str(), arch));
         }
         for (package, arch) in packages {
-            let package = literal("package name", package)?;
+            let package = summary.expanded_package_name(package)?;
             expected.push(ExpectedArtifact {
-                package: package.to_owned(),
+                package: package.clone(),
                 kind: ArtifactKind::Binary,
                 directory: layout.rpms_for_arch(&arch)?,
                 file_name: format!("{package}-{version}-{release}.{arch}.rpm"),
@@ -281,7 +283,7 @@ pub(crate) fn expected_artifacts_with_baselibs(
         }
     }
     if stage.produces_source() {
-        let package = literal("package name", &summary.name)?;
+        let package = summary.expanded_package_name(&summary.name)?;
         // Excluded sources or patches make the source package a
         // `.nosrc.rpm`.
         let arch = if summary.excluded_sources.is_empty() && summary.excluded_patches.is_empty() {
@@ -290,7 +292,7 @@ pub(crate) fn expected_artifacts_with_baselibs(
             "nosrc"
         };
         expected.push(ExpectedArtifact {
-            package: package.to_owned(),
+            package: package.clone(),
             kind: ArtifactKind::Source,
             directory: layout.srpms.clone(),
             file_name: format!("{package}-{version}-{release}.{arch}.rpm"),
@@ -597,6 +599,332 @@ mod tests {
         .unwrap();
         let error = expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap_err();
         assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
+    }
+
+    #[test]
+    fn modelled_flavor_names_derive_artifacts() {
+        // The multibuild shape: one literal flavor definition
+        // before Name (the substituted @BUILD_FLAVOR@ line in
+        // a dispatched flavor build) and modelled flavor
+        // segments in the main and subpackage names.
+        let summary = parse_spec(
+            "%define flavor extra\nName: demo%{?flavor:-%{flavor}}\n\
+             Version: 1\nRelease: 2\n\n%package devel\n\n\
+             %package -n demo-%{flavor}-tools\n",
+        )
+        .unwrap();
+        let expected = expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap();
+        let names: Vec<&str> = expected.iter().map(|a| a.file_name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "demo-extra-1-2.x86_64.rpm",
+                "demo-extra-devel-1-2.x86_64.rpm",
+                "demo-extra-tools-1-2.x86_64.rpm",
+                "demo-extra-1-2.src.rpm"
+            ]
+        );
+        let packages: Vec<&str> = expected.iter().map(|a| a.package.as_str()).collect();
+        assert_eq!(
+            packages,
+            [
+                "demo-extra",
+                "demo-extra-devel",
+                "demo-extra-tools",
+                "demo-extra"
+            ]
+        );
+    }
+
+    #[test]
+    fn unmodelled_flavor_shapes_fail_closed() {
+        // Every shape outside the modelled definition and
+        // segments refuses derivation: no definition, a
+        // definition rpm expands too late or conditionally, a
+        // redefinition, a comment-line or brace definition, a
+        // macro or unsubstituted-token value, another macro
+        // segment, and the negated/unbraced flavor forms.
+        for spec in [
+            "Name: demo%{?flavor:-%{flavor}}\nVersion: 1\nRelease: 1\n",
+            "Name: demo%{?flavor:-%{flavor}}\n%define flavor extra\n\
+             Version: 1\nRelease: 1\n",
+            "%if 1\n%define flavor extra\n%endif\n\
+             Name: demo%{?flavor:-%{flavor}}\nVersion: 1\nRelease: 1\n",
+            "%define flavor one\n%define flavor two\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %define flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n%undefine flavor\n\
+             Name: demo%{?flavor:-%{flavor}}\nVersion: 1\nRelease: 1\n",
+            "%{define:flavor extra}\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n",
+            "%define other extra\n%define flavor %{other}\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor @BUILD_FLAVOR@\n\
+             Name: demo%{?flavor:-%{flavor}}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\nName: demo%{?dist}\n\
+             Version: 1\nRelease: 1\n",
+            "%define flavor extra\nName: demo%{!?flavor:-plain}\n\
+             Version: 1\nRelease: 1\n",
+            "%define flavor extra\nName: demo-%flavor\n\
+             Version: 1\nRelease: 1\n",
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: %{ver}\nRelease: 1\n",
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n\n%package -n demo-extra\n",
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n\n%package sub\n\
+             %define flavor evil\n",
+            // Option-bearing %define redefines the flavor
+            // in rpm: -e/-g combined, separate, and glued to
+            // the keyword, and the brace form, before Name
+            // and after it before a flavor subpackage.
+            "%define flavor extra\n%define -e flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n%define -g flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n%define -eg flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n%define -ge flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n%define -e -g flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n%define-e flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n%define-g flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n%define-eg flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n%{define:-e flavor evil}\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n%{define:-g flavor evil}\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n%{define: -eg flavor evil}\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %define -e flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define -e flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n",
+            "%define flavor extra\n%define -e flavor() evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n%define\t-e\tflavor\tevil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n\
+             Summary: x %define -e flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n%define -e flavor evil\n\
+             %package -n demo-%{flavor}-tools\n",
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n%define -g flavor evil\n\
+             %package -n demo-%{flavor}-tools\n",
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n%define -eg flavor evil\n\
+             %package -n demo-%{flavor}-tools\n",
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n%{define:-e flavor evil}\n\
+             %package -n demo-%{flavor}-tools\n",
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n%define-e flavor evil\n\
+             %package -n demo-%{flavor}-tools\n",
+        ] {
+            // A shape the summary itself refuses is fail
+            // closed before derivation, which is stronger.
+            let Ok(summary) = parse_spec(spec) else {
+                continue;
+            };
+            let error =
+                expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_))
+                    || matches!(error, BackendError::InvalidRecipe(_)),
+                "{spec:?}: {error}"
+            );
+        }
+        // The %global spelling and the %{?flavor} segment are
+        // modelled forms.
+        let summary = parse_spec(
+            "%global flavor plain\nName: demo%{?flavor}\n\
+             Version: 1\nRelease: 1\n",
+        )
+        .unwrap();
+        let expected = expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap();
+        assert_eq!(expected[0].file_name, "demoplain-1-1.x86_64.rpm");
+    }
+
+    #[test]
+    fn escaped_flavor_mentions_still_derive() {
+        // An escaped percent pair is literal text, never a
+        // definition: a mention in a comment or the changelog
+        // leaves the modelled flavor in force, as rpmspec
+        // expands it. The same holds for the other definition
+        // spellings and for escaped dnl/Lua/load mentions.
+        for spec in [
+            "%define flavor extra\n# %%define flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %%%%define flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%global flavor extra\n# %%define flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %%global flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %%undefine flavor\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %%{define:flavor evil}\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %%{global:flavor evil}\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %%{undefine:flavor}\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %%dnl mention\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %%{lua:print(1)}\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %%lua print\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %%{load:/nonexistent}\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %%load /nonexistent\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %%{flavor}\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n\n%description\ndemo\n\n\
+             %files\n\n%changelog\n\
+             * Mon Jan 01 2024 A <a@b> - 1-1\n\
+             - %%define flavor evil\n",
+        ] {
+            let summary = parse_spec(spec).unwrap();
+            assert_eq!(summary.flavor.as_deref(), Some("extra"), "{spec:?}");
+            let expected = expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap();
+            let names: Vec<&str> = expected.iter().map(|a| a.file_name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["demo-extra-1-1.x86_64.rpm", "demo-extra-1-1.src.rpm"],
+                "{spec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rescanned_escaped_flavor_mentions_fail_closed() {
+        // Escaped text a rescan reaches is a definition again:
+        // %{expand:...} rescans its expansion and a plain
+        // %global body expands at definition time, so an
+        // escaped define either reaches still redefines the
+        // flavor in rpmspec. An odd percent run ends in a real
+        // construct, and an escaped %dnl does not comment out
+        // the define after it.
+        for spec in [
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n\
+             # %{expand:%%define flavor evil}\n\
+             %package -n demo-%{flavor}-tools\n",
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n\n%description\n\
+             %{expand:%%define flavor evil}\n\
+             %package -n demo-%{flavor}-tools\n",
+            "%define flavor extra\n%global setter %%define flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %%%define flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n# %%dnl %define flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            // An option-bearing %define body expands at
+            // definition time like a %global body, so an
+            // escaped define it carries rescans too.
+            "%define flavor extra\n\
+             %define -e setter %%define flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\n\
+             %define -g setter %%define flavor evil\n\
+             Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n",
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n\
+             %{define:-e setter %%define flavor evil}\n\
+             %package -n demo-%{flavor}-tools\n",
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n\
+             %define -e setter %%define flavor evil\n\
+             %package -n demo-%{flavor}-tools\n",
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n\
+             %define -g setter %%define flavor evil\n\
+             %package -n demo-%{flavor}-tools\n",
+        ] {
+            let Ok(summary) = parse_spec(spec) else {
+                continue;
+            };
+            assert_eq!(summary.flavor, None, "{spec:?}");
+            let error =
+                expected_artifacts(&RpmConfig::default(), &request(), &summary).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_))
+                    || matches!(error, BackendError::InvalidRecipe(_)),
+                "{spec:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_expanded_names_refuse_source_stage() {
+        // Distinct declared names expanding to one package
+        // refuse on every stage, source-only included:
+        // rpmbuild refuses the spec, so predicting its SRPM
+        // name alone is still predicting a refused build.
+        let summary = parse_spec(
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n\n%package -n demo-extra\n",
+        )
+        .unwrap();
+        let mut config = RpmConfig::default();
+        config.set_stage(Some(crate::rpm::config::Stage::Source));
+        let error = expected_artifacts(&config, &request(), &summary).unwrap_err();
+        assert!(
+            matches!(&error, BackendError::InvalidRecipe(message) if message == "duplicate package name"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn hand_built_flavor_must_be_literal() {
+        // SpecSummary.flavor is public: a summary built without
+        // parse_spec carries the same literal-only grammar the
+        // parser models, so a macro-bearing flavor never
+        // expands into an expected file name.
+        let base = parse_spec(
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n",
+        )
+        .unwrap();
+        for flavor in [
+            "%{?dist}",
+            "%{lua:print(1)}",
+            "%%evil",
+            "",
+            "-evil",
+            "evil/x",
+            "evil flavor",
+            "@BUILD_FLAVOR@",
+        ] {
+            let mut summary = base.clone();
+            summary.flavor = Some(flavor.into());
+            assert!(
+                summary.expanded_package_name("demo-%{flavor}").is_err(),
+                "{flavor:?}"
+            );
+            assert!(
+                expected_artifacts(&RpmConfig::default(), &request(), &summary).is_err(),
+                "{flavor:?}"
+            );
+        }
+        // A literal name argument is grammar-checked too: the
+        // expansion entry point never returns a name rpmbuild
+        // cannot produce.
+        for name in ["", "-demo", "a/b", "de mo"] {
+            assert!(base.expanded_package_name(name).is_err(), "{name:?}");
+        }
+        assert_eq!(base.expanded_package_name("demo").unwrap(), "demo");
     }
 
     #[test]

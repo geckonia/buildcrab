@@ -1037,9 +1037,12 @@ pub enum ExecutionMode {
     /// wrappers); the engine runs the plan steps and collects
     /// artifacts without preparing a root itself.
     ProviderOwnsRoot,
-    /// The recipe has no static declaration form; the recipe tool
-    /// resolves and installs its own dependencies inside the
-    /// engine-prepared root.
+    /// The recipe has no static declaration form, so the backend
+    /// declares no inputs, dependencies, or exact outputs. The
+    /// caller resolves the dependency closure, the engine
+    /// prepares the root and installs the staged closure, and
+    /// the recipe tool builds inside it; output names are
+    /// placeholders matched by kind.
     DeclarationLess,
 }
 

@@ -105,13 +105,12 @@ pub fn run(
         state.stage_duration(Stage::Init),
     );
 
-    // Install steps (none for declaration-less, reuse, or an empty
-    // install plan).
+    // Install steps (none for root reuse or an empty install
+    // plan). Declaration-less plans install the caller-resolved
+    // closure like engine-root plans; only the declaration is
+    // absent.
     let install_steps = plan.install().steps();
     let skip_install = match (mode, request.root_preparation()) {
-        (ExecutionMode::DeclarationLess, _) => {
-            Some("declaration-less mode installs no dependencies")
-        }
         (_, RootPreparation::Reuse | RootPreparation::ReuseTopdir) => {
             Some("root preparation reuses the installed root")
         }
@@ -2487,9 +2486,7 @@ mod tests {
 
         fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
             let declaration = self.declare(context.request())?;
-            let install = if context.mode() == ExecutionMode::DeclarationLess {
-                InstallPlan::new(Vec::new()).unwrap()
-            } else {
+            let install = {
                 InstallPlan::new(vec![
                     Step::install(
                         "install",
@@ -2939,7 +2936,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_and_declaration_less_modes_skip_engine_install() {
+    fn provider_mode_skips_root_preparation_declaration_less_installs() {
         let fixture = make_fixture();
         let request = fixture
             .request
@@ -2966,10 +2963,10 @@ mod tests {
             &mut executor,
         );
         assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
-        assert_eq!(executor.ran, ["build"]);
+        assert_eq!(executor.ran, ["install", "scriptlets", "build"]);
         assert_eq!(
             verdict.stages()[1].outcome(),
-            StageOutcome::Skipped,
+            StageOutcome::Succeeded,
             "{verdict:?}"
         );
     }
@@ -3766,8 +3763,9 @@ mod tests {
 
     #[test]
     fn mutants_install_skip_reasons_are_exact() {
-        // Declaration-less: install steps exist in the plan shape
-        // the backend would declare, the mode skips them.
+        // Declaration-less installs the caller-resolved closure:
+        // the plan's install and scriptlet steps run, and only an
+        // empty install plan skips (covered below).
         let fixture = make_fixture();
         let request = fixture
             .request
@@ -3780,15 +3778,9 @@ mod tests {
             &mut executor,
         );
         assert_eq!(verdict.outcome(), Outcome::Success, "{verdict:?}");
-        assert_eq!(executor.ran, ["build"]);
-        assert_eq!(
-            mutants_stage_message(&verdict, Stage::Install),
-            Some("declaration-less mode installs no dependencies")
-        );
-        assert_eq!(
-            mutants_stage_message(&verdict, Stage::Scriptlet),
-            Some("declaration-less mode installs no dependencies")
-        );
+        assert_eq!(executor.ran, ["install", "scriptlets", "build"]);
+        assert_eq!(mutants_stage_message(&verdict, Stage::Install), None);
+        assert_eq!(mutants_stage_message(&verdict, Stage::Scriptlet), None);
         // Reuse and reuse-topdir skip install on a prepared root.
         for preparation in [RootPreparation::Reuse, RootPreparation::ReuseTopdir] {
             let fixture = make_fixture();

@@ -421,23 +421,20 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
         }
         if line.eq_ignore_ascii_case("Macros:") {
             let mut block = String::new();
-            let mut closed = false;
             for (_, block_line) in lines.by_ref() {
                 if block_line
                     .trim_matches(rpm_ws)
                     .eq_ignore_ascii_case(":Macros")
                 {
-                    closed = true;
                     break;
                 }
                 block.push_str(block_line);
                 block.push('\n');
             }
-            if !closed {
-                return Err(BackendError::InvalidRecipe(format!(
-                    "buildconfig line {line_number}: Macros: block is not closed by :Macros"
-                )));
-            }
+            // An unclosed block at end of file is the shape
+            // the scheduler generates: concatconfigs appends
+            // the final Macros: block without :Macros, and
+            // obs-build reads it to EOF.
             let macros = MacroSet::parse_rpmmacros(&block).map_err(|error| {
                 BackendError::InvalidRecipe(format!(
                     "buildconfig Macros: block at line {line_number}: {error}"
@@ -935,7 +932,10 @@ RegistryURL: https://registry.opensuse.org\n\
         }
         let error = parse_buildconfig("Frobnicate: yes\n").unwrap_err();
         assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
-        assert!(parse_buildconfig("Macros:\n%dist .example\n").is_err());
+        // Scheduler-generated buildconfig ends with an
+        // unclosed Macros: block; EOF closes it.
+        let eof_macros = parse_buildconfig("Macros:\n%dist .example\n").unwrap();
+        assert_eq!(eof_macros.macros.get("dist"), Some(".example"));
         assert!(parse_buildconfig("Release: 1\nRelease: 2\n").is_err());
     }
 

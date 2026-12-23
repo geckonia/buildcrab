@@ -2726,6 +2726,26 @@ fn ensure_dir_no_symlink(root: &Path, rel: &Path) -> Result<PathBuf, String> {
     Ok(current)
 }
 
+/// Ensure `root/rel` and record every component for chown, so
+/// no ensured directory (an architecture directory outside
+/// the modelled topdir dirs included) stays root-owned while
+/// its files are handed to the build user.
+fn ensure_dir_recorded(
+    root: &Path,
+    rel: &Path,
+    chown: &mut Vec<PathBuf>,
+) -> Result<PathBuf, String> {
+    let path = ensure_dir_no_symlink(root, rel)?;
+    let mut prefix = root.to_owned();
+    for component in rel.components() {
+        if let Component::Normal(name) = component {
+            prefix.push(name);
+            chown.push(prefix.clone());
+        }
+    }
+    Ok(path)
+}
+
 /// Write a marker file without following a symlink at the target
 /// and without truncating a hardlinked target through to another
 /// name for the same inode: the atomic rename replaces the name.
@@ -4678,7 +4698,7 @@ fn changelog_from_changes(
     view: &SourceView,
     distro: &DistroConfig,
     warnings: &mut Vec<String>,
-) -> Result<Option<(String, u64)>, String> {
+) -> Result<Option<(String, u64, String)>, String> {
     if changelog_full_timestamps(distro) {
         return Err(
             "buildflag changelogfulltimestamps is not supported; refusing              instead of stamping a different changelog heading form"
@@ -4789,7 +4809,16 @@ fn changelog_from_changes(
         return Ok(None);
     }
     let epoch = epoch.expect("non-empty .changes carries a latest epoch");
-    Ok(Some((converted, epoch)))
+    // The filename travels with the epoch: the request
+    // builder's epoch bounds (zero, beyond 2100-01-01) refuse
+    // after this path would otherwise be discarded, and the
+    // diagnostic must name the .changes like every other
+    // malformed-heading refusal above.
+    let changes_name = changes_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(Some((converted, epoch, changes_name)))
 }
 
 fn build_request(
@@ -4824,7 +4853,7 @@ fn build_request(
     // ambiguous `.changes` refuses here, before the root is
     // adopted, laid out, or marked.
     let mut warnings: Vec<String> = Vec::new();
-    let mut changelog_text: Option<(String, u64)> = None;
+    let mut changelog_text: Option<(String, u64, String)> = None;
     if args.changelog && backend == "rpm" {
         changelog_text = changelog_from_changes(recipe, view, &distro, &mut warnings)?;
     }
@@ -4952,14 +4981,14 @@ fn build_request(
             .with_release(release.clone())
             .map_err(|error| error.to_string())?;
     }
-    if let Some((changelog, epoch)) = changelog_text {
+    if let Some((changelog, epoch, changes_name)) = changelog_text {
         // Stock obs-build stamps SOURCE_DATE_EPOCH from the
         // latest .changes entry beside the changelog text;
         // carrying only the text would build at build time.
         request = request
             .with_changelog(changelog)
             .and_then(|request| request.with_source_date_epoch(epoch))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("{changes_name}: {error}"))?;
     }
     if args.baselibs == Some("baselibs-internal") {
         request = request.with_baselibs_internal(true);
@@ -5356,23 +5385,15 @@ fn write_layout(
     let mut chown: Vec<PathBuf> = Vec::new();
     // Every ensured directory and its intermediate components are
     // chowned, so no layout directory stays root-owned.
-    let ensure = |rel: &Path, chown: &mut Vec<PathBuf>| -> Result<PathBuf, String> {
-        let path = ensure_dir_no_symlink(root, rel)?;
-        let mut prefix = root.to_owned();
-        for component in rel.components() {
-            if let Component::Normal(name) = component {
-                prefix.push(name);
-                chown.push(prefix.clone());
-            }
-        }
-        Ok(path)
-    };
     for dir in recipe.build_type.topdir_dirs(&context.host_arch) {
-        ensure(&Path::new(TOPDIR).join(&dir), &mut chown)?;
+        ensure_dir_recorded(root, &Path::new(TOPDIR).join(&dir), &mut chown)?;
+        if recipe.build_type == BuildType::Spec {
+            ensure_dir_recorded(root, &Path::new(RPM_TOPDIR).join(&dir), &mut chown)?;
+        }
     }
-    ensure(Path::new(TOPDIR), &mut chown)?;
-    ensure(Path::new("home/abuild"), &mut chown)?;
-    ensure(Path::new(".build"), &mut chown)?;
+    ensure_dir_recorded(root, Path::new(TOPDIR), &mut chown)?;
+    ensure_dir_recorded(root, Path::new("home/abuild"), &mut chown)?;
+    ensure_dir_recorded(root, Path::new(".build"), &mut chown)?;
     // The marker was planted or validated by prepare_root; the
     // engine may have cleaned the root since, so re-plant a
     // missing marker and refuse an invalid one.
@@ -5441,7 +5462,7 @@ fn write_layout(
     }
     stage_rpm_artifacts(root, verdict, &mut chown)?;
     if args.statistics {
-        write_statistics(context, verdict)?;
+        write_statistics(context, verdict, &mut chown)?;
         chown.push(topdir.join("OTHER/_statistics"));
     }
     let (uid, gid) = args.uid.unwrap_or((DEFAULT_BUILD_UID, DEFAULT_BUILD_GID));
@@ -5469,7 +5490,7 @@ fn stage_rpm_artifacts(
         };
         let dest_rel = Path::new(TOPDIR).join(suffix);
         if let Some(parent) = dest_rel.parent() {
-            ensure_dir_no_symlink(root, parent)?;
+            ensure_dir_recorded(root, parent, chown)?;
         }
         copy_plain_file_relative(
             root,
@@ -5634,7 +5655,11 @@ fn clear_statistics(root: &Path) -> Result<(), String> {
 /// were measured), main_build=build, postchecks=artifacts.
 /// Unmeasured keys are omitted, never fabricated. An existing
 /// file that cannot be read is an error, not a silent truncate.
-fn write_statistics(context: &BuildContext, verdict: &Verdict) -> Result<(), String> {
+fn write_statistics(
+    context: &BuildContext,
+    verdict: &Verdict,
+    chown: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     let stage_secs = |stage: Stage| -> Option<u64> {
         verdict
             .stages()
@@ -5659,7 +5684,7 @@ fn write_statistics(context: &BuildContext, verdict: &Verdict) -> Result<(), Str
     }
     lines.push(("TIME_total", context.started.elapsed().as_secs()));
 
-    let other = ensure_dir_no_symlink(&context.root, &Path::new(TOPDIR).join("OTHER"))?;
+    let other = ensure_dir_recorded(&context.root, &Path::new(TOPDIR).join("OTHER"), chown)?;
     let path = other.join("_statistics");
     if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err(format!(
@@ -5862,6 +5887,7 @@ fn write_log(
             context.logfile.display()
         ));
     }
+    let mut log_chown: Vec<PathBuf> = Vec::new();
     if let Some(parent) = context
         .logfile
         .parent()
@@ -5875,7 +5901,7 @@ fn write_log(
                 .strip_prefix(&context.root)
                 .unwrap_or(Path::new(".build.log"));
             if let Some(rel_parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) {
-                ensure_dir_no_symlink(&context.root, rel_parent)?;
+                ensure_dir_recorded(&context.root, rel_parent, &mut log_chown)?;
             } else {
                 ensure_root_dir(&context.root)?;
             }
@@ -5895,7 +5921,8 @@ fn write_log(
     // in an unmarked root keep their caller's ownership.
     if logfile_owned(context) {
         let (uid, gid) = args.uid.unwrap_or((DEFAULT_BUILD_UID, DEFAULT_BUILD_GID));
-        chown_paths(std::slice::from_ref(&context.logfile), uid, gid)
+        log_chown.push(context.logfile.clone());
+        chown_paths(&log_chown, uid, gid)
     } else {
         Ok(())
     }
@@ -7188,8 +7215,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         let rpm_path = "home/abuild/rpmbuild/RPMS/x86_64/demo-1-1.x86_64.rpm";
+        // An architecture outside the modelled topdir dirs:
+        // its collection directory is created by staging and
+        // must be recorded for chown like the modelled ones.
+        let other_arch_path = "home/abuild/rpmbuild/RPMS/aarch64/demo-1-1.aarch64.rpm";
         let log_path = "home/abuild/rpmbuild/OTHER/rpmlint.log";
-        for path in [rpm_path, log_path] {
+        for path in [rpm_path, other_arch_path, log_path] {
             let full = root.join(path);
             fs::create_dir_all(full.parent().unwrap()).unwrap();
             fs::write(&full, b"artifact").unwrap();
@@ -7197,6 +7228,11 @@ mod tests {
         let manifest = ArtifactManifest::new(
             vec![
                 ArtifactRef::new("rpm", rpm_path)
+                    .unwrap()
+                    .with_size_bytes(8)
+                    .with_sha256("c7c5c1d70c5dec4416ab6158afd0b223ef40c29b1dc1f97ed9428b94d4cadb1c")
+                    .unwrap(),
+                ArtifactRef::new("rpm", other_arch_path)
                     .unwrap()
                     .with_size_bytes(8)
                     .with_sha256("c7c5c1d70c5dec4416ab6158afd0b223ef40c29b1dc1f97ed9428b94d4cadb1c")
@@ -7233,7 +7269,14 @@ mod tests {
             fs::read(root.join(TOPDIR).join("OTHER/rpmlint.log")).unwrap(),
             b"artifact"
         );
-        assert_eq!(chown.len(), 2);
+        assert!(
+            chown.contains(&root.join(TOPDIR).join("RPMS/aarch64")),
+            "additional arch dir not recorded for chown: {chown:?}"
+        );
+        assert!(
+            chown.contains(&root.join(TOPDIR).join("RPMS/aarch64/demo-1-1.aarch64.rpm")),
+            "additional arch artifact not recorded for chown: {chown:?}"
+        );
     }
 
     fn verdict_with_artifact(path: &str, size: u64) -> Verdict {
@@ -7469,6 +7512,47 @@ mod tests {
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(log.contains("demo.changes"), "{log}");
         assert!(!log.contains("does not claim"), "{log}");
+    }
+
+    #[test]
+    fn changelog_epoch_out_of_bounds_refuses_naming_changes() {
+        // The converter accepts epoch zero and dates beyond
+        // 2100-01-01; the request builder refuses both. The
+        // refusal names the .changes file, like a malformed
+        // heading, and --clean deletes nothing.
+        for heading in [
+            "Thu Jan  1 00:00:00 UTC 1970 - a@example.com",
+            "Sat Jan  2 00:00:00 UTC 2100 - a@example.com",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("keep"), "stock").unwrap();
+            let recipe = write_recipe(dir.path());
+            fs::write(
+                recipe.with_file_name("demo.changes"),
+                format!(
+                    "-------------------------------------------------------------------\n{heading}\n\n- fix thing\n"
+                ),
+            )
+            .unwrap();
+            let code = run_args(
+                &[
+                    "--clean",
+                    "--changelog",
+                    "--root",
+                    root.to_str().unwrap(),
+                    recipe.to_str().unwrap(),
+                ],
+                dir.path(),
+            );
+            assert_eq!(code, 1, "{heading}");
+            assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "stock");
+            assert!(!root.join(ENGINE_MARKER).exists(), "{heading}");
+            let log = fs::read_to_string(root.join(".build.log")).unwrap();
+            assert!(log.contains("demo.changes"), "{heading}: {log}");
+            assert!(log.contains("source_date_epoch"), "{heading}: {log}");
+        }
     }
 
     #[test]

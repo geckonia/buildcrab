@@ -83,19 +83,33 @@ if [ -n "${env_raw:-}" ]; then
     rm -f "$env_raw" || rec_fail=1
 fi
 
+# Engine grammar from the shared table beside this shim
+# (engine-grammar.sh, also sourced by run-harness.sh
+# classify_argv): lifecycle is one verb with no recipe and
+# no build flag; anything contradictory is treated as a
+# build so recording failure fails closed. A grammar that
+# cannot be loaded is itself recording failure and also
+# fails closed as a build, never as lifecycle.
 lifecycle=0
-case "${1:-}" in
-    --kill|--wipe|--sysrq) lifecycle=1 ;;
-esac
-
 root=
-prev=
-for arg in "$@"; do
-    if [ "$prev" = "--root" ]; then
-        root=$arg
+recipe=
+shim_path=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null) \
+    || shim_path=${BASH_SOURCE[0]}
+shim_dir=$(dirname "$shim_path")
+# shellcheck disable=SC1091 # engine-grammar.sh beside this shim
+if [ -f "$shim_dir/engine-grammar.sh" ] \
+    && . "$shim_dir/engine-grammar.sh"; then
+    engine_grammar_parse "$@"
+    root=$EG_ROOT
+    recipe=$EG_RECIPE
+    if [ "$EG_BAD" -eq 0 ] && [ "$EG_VERBS" -eq 1 ] \
+        && [ "$EG_RECIPES" -eq 0 ] && [ "$EG_BUILD_FLAG" -eq 0 ]; then
+        lifecycle=1
     fi
-    prev=$arg
-done
+else
+    echo "capture-shim: engine grammar unavailable beside $shim_path" >&2
+    rec_fail=1
+fi
 if [ -n "$root" ]; then
     if [ -d "$root" ]; then
         for f in "$root"/.build.*; do
@@ -109,17 +123,18 @@ if [ -n "$root" ]; then
         rec_fail=1
     fi
 fi
-# The recipe is the final argument on a build invocation.
-for last; do :; done
-if [ -n "${last:-}" ] && [ -f "$last" ]; then
-    cp -a "$last" "$dir/inputs/" || rec_fail=1
+if [ -n "$recipe" ] && [ -f "$recipe" ]; then
+    cp -a "$recipe" "$dir/inputs/" || rec_fail=1
 elif [ "$lifecycle" -eq 0 ]; then
-    echo "capture-shim: recipe ${last:-<none>} missing at entry" >&2
+    echo "capture-shim: recipe ${recipe:-<none>} missing at entry" >&2
     rec_fail=1
 fi
 
 start=$(date +%s)
-if [ -x "$target" ]; then
+# A searchable directory satisfies -x alone and would yield
+# shell status 126; the documented invalid-target status is
+# the recorded 1, so require a regular executable file.
+if [ -f "$target" ] && [ -x "$target" ]; then
     "$target" "$@"
     code=$?
 else

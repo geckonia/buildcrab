@@ -99,20 +99,26 @@ budget_deadline() {
     echo $(( SECONDS + wait ))
 }
 
-budget_timeout_seconds() {
-    # Remaining budget for `timeout`: at least 1, because
-    # `timeout 0` disables the bound entirely, and at most
-    # the maximum budget, so a wrapped remainder cannot
-    # unbound the command either.
-    local remaining
-    remaining="$(budget_remaining)" || remaining=1
-    if [ "$remaining" -lt 1 ]; then
-        remaining=1
+budget_bound_seconds() {
+    # $1 = per-call cap seconds; prints the bound a bounded
+    # command actually gets: the earlier of the cap and the
+    # remaining aggregate budget. The cap is validated (cap
+    # 0 would disable `timeout` entirely) and an exhausted
+    # budget refuses instead of granting a fresh allowance.
+    # This is the one calculation budget_run_bounded runs,
+    # so tests of it test the production bound.
+    local cap="$1" remaining bound
+    budget_positive_int budget_run_bounded_cap "$cap" || return 1
+    remaining="$(budget_remaining)" || return 1
+    if [ "$remaining" -le 0 ]; then
+        echo "budget_run_bounded: harness budget exhausted before command" >&2
+        return 1
     fi
-    if [ "$remaining" -gt "$BUDGET_MAX_SECONDS" ]; then
-        remaining="$BUDGET_MAX_SECONDS"
+    bound="$cap"
+    if [ "$remaining" -lt "$bound" ]; then
+        bound="$remaining"
     fi
-    echo "$remaining"
+    echo "$bound"
 }
 
 budget_poll_sleep() {
@@ -149,26 +155,208 @@ budget_poll_sleep() {
     sleep "$span"
 }
 
+budget_timeout_parts() {
+    # $1 = bound seconds; prints "duration grace grace-tenths".
+    # The kill grace is a quarter of the bound, clamped to
+    # [0.5, 5]s and reserved inside it, so duration grows
+    # monotonically with the bound and TERM+KILL together
+    # never pass it.
+    local bound_tenths=$(($1 * 10)) grace_tenths duration_tenths
+    grace_tenths=$((bound_tenths / 4))
+    if [ "$grace_tenths" -lt 5 ]; then
+        grace_tenths=5
+    fi
+    if [ "$grace_tenths" -gt 50 ]; then
+        grace_tenths=50
+    fi
+    duration_tenths=$((bound_tenths - grace_tenths))
+    echo "$((duration_tenths / 10)).$((duration_tenths % 10)) $((grace_tenths / 10)).$((grace_tenths % 10)) $grace_tenths $duration_tenths"
+}
+
+budget_now_ms() {
+    # Milliseconds since the epoch for elapsed checks. A
+    # date without %3N prints the literal text instead of
+    # digits; fall back to SECONDS so the sample is always
+    # arithmetic-safe, at start and end alike.
+    local now
+    now="$(date +%s%3N)"
+    case "$now" in
+        ""|*[!0-9]*) now=$((SECONDS * 1000)) ;;
+    esac
+    echo "$now"
+}
+
+budget_kill_group() {
+    # $1 = process group id, $2 = grace tenths. TERM the
+    # group, poll through the grace, KILL whatever remains:
+    # a TERM-ignoring descendant does not outlive the call.
+    local waited=0
+    kill -0 -- "-$1" 2>/dev/null || return 0
+    kill -TERM -- "-$1" 2>/dev/null || true
+    while [ "$waited" -lt "$2" ]; do
+        kill -0 -- "-$1" 2>/dev/null || break
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    kill -KILL -- "-$1" 2>/dev/null || true
+}
+
+# shellcheck disable=SC2154 # pid/watchdog/marker/grace_tenths are
+# budget_run_bounded locals, visible by dynamic scoping
+budget_bounded_signal() {
+    # $1 = exit code. INT/TERM to the harness forward to the
+    # bounded group with the same grace/KILL as a timeout
+    # instead of orphaning it.
+    local code="$1"
+    # Ignore, do not clear: a second signal during the
+    # kill grace must not kill the handler and orphan the
+    # group it is cleaning up.
+    trap '' INT TERM
+    if [ -z "${pid:-}" ] || [ -z "${watchdog:-}" ]; then
+        # Signal landed between a launch and its pid=$!:
+        # the bounded command is the first job, the
+        # watchdog the second.
+        # shellcheck disable=SC2046 # job pids, one per line
+        set -- $(jobs -p)
+        if [ -z "${pid:-}" ]; then
+            pid="${1:-}"
+        fi
+        if [ -z "${watchdog:-}" ]; then
+            watchdog="${2:-}"
+        fi
+    fi
+    if [ -n "${pid:-}" ]; then
+        budget_kill_group "$pid" "$grace_tenths"
+    fi
+    if [ -n "${watchdog:-}" ]; then
+        kill -KILL -- "-$watchdog" 2>/dev/null || true
+    fi
+    if [ -n "${marker:-}" ]; then
+        rm -f "$marker"
+    fi
+    exit "$code"
+}
+
 budget_run_bounded() {
     # $1 = per-call cap seconds, rest = command. Runs the
-    # command under `timeout` with a bound no larger than
-    # the remaining aggregate budget: engine exec/logs and
-    # diagnostics cannot block past the deadline the waits
-    # drew from. An exhausted budget refuses the command
-    # instead of granting it a fresh allowance.
-    local cap="$1" remaining bound
+    # command with a bound no larger than the remaining
+    # aggregate budget: engine exec/logs and diagnostics
+    # cannot block past the deadline the waits drew from.
+    # An exhausted budget refuses the command instead of
+    # granting it a fresh allowance.
+    #
+    # The command runs in its own process group (job
+    # control) under a watchdog: at bound-grace the whole
+    # group gets TERM, and after the grace the group gets
+    # KILL whether or not the leader already died on TERM.
+    # Plain `timeout --kill-after` only KILLs while the
+    # leader lives, so a TERM-ignoring descendant of a
+    # TERM-obeying leader would keep working on the shared
+    # instance after the harness advances. A descendant
+    # that setsid()s out of the group escapes this, as it
+    # escapes timeout; nothing here claims otherwise.
+    # Callers are noninteractive: the background group
+    # cannot read a tty. INT/TERM to the harness forward
+    # to the group instead of orphaning it; in a command
+    # substitution or pipeline the signal reaches the
+    # parent first and the group is still bounded by the
+    # watchdog, never indefinite.
+    #
+    # Every wait/kill is errexit-guarded: production
+    # callers run set -e with plain call sites, where a
+    # failing wait would exit the shell before cleanup
+    # and orphan the watchdog holding the output pipe.
+    local cap="${1:-}" bound duration grace_tenths duration_tenths
+    local marker pid watchdog rc watchdog_rc waited
+    local start_ms elapsed_ms had_monitor saved_traps
+    if [ "$#" -lt 2 ]; then
+        echo "budget_run_bounded: no command" >&2
+        return 125
+    fi
     shift
-    budget_positive_int budget_run_bounded_cap "$cap" || return 1
-    remaining="$(budget_remaining)" || return 1
-    if [ "$remaining" -le 0 ]; then
-        echo "budget_run_bounded: harness budget exhausted before command: $*" >&2
-        return 1
+    bound="$(budget_bound_seconds "$cap")" || return 1
+    read -r duration _ grace_tenths duration_tenths \
+        <<< "$(budget_timeout_parts "$bound")"
+    marker="$(mktemp)" || return 1
+    case "$-" in
+        *m*) had_monitor=1 ;;
+        *) had_monitor=0 ;;
+    esac
+    saved_traps="$(trap -p INT TERM)"
+    pid=""
+    watchdog=""
+    trap 'budget_bounded_signal 130' INT
+    trap 'budget_bounded_signal 143' TERM
+    start_ms="$(budget_now_ms)"
+    set -m
+    "$@" <&0 &
+    pid=$!
+    (
+        sleep "$duration"
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -TERM -- "-$pid" 2>/dev/null || true
+            printf x > "$marker" 2>/dev/null || true
+            waited=0
+            while [ "$waited" -lt "$grace_tenths" ]; do
+                kill -0 -- "-$pid" 2>/dev/null || break
+                sleep 0.1
+                waited=$((waited + 1))
+            done
+            kill -KILL -- "-$pid" 2>/dev/null || true
+            exit 124
+        fi
+        exit 0
+    ) &
+    watchdog=$!
+    if [ "$had_monitor" -eq 0 ]; then
+        set +m
     fi
-    bound="$cap"
-    if [ "$remaining" -lt "$bound" ]; then
-        bound="$remaining"
+    rc=0
+    wait "$pid" 2>/dev/null || rc=$?
+    elapsed_ms=$(($(budget_now_ms) - start_ms))
+    if [ -s "$marker" ] || [ "$elapsed_ms" -ge $((duration_tenths * 100 - 100)) ]; then
+        # Timed out, or the leader exited at the deadline
+        # where the watchdog may be mid-TERM: let the
+        # watchdog finish the grace KILL of the group
+        # even though the leader is reaped. Its exit
+        # code says whether it fired, so a leader that
+        # exited naturally at the deadline keeps its rc.
+        watchdog_rc=0
+        wait "$watchdog" 2>/dev/null || watchdog_rc=$?
+        if [ "$watchdog_rc" -ne 124 ]; then
+            # The leader exited at the deadline leaving
+            # descendants: the watchdog saw no leader to
+            # TERM, so the group cleanup is still owed.
+            budget_kill_group "$pid" "$grace_tenths"
+        fi
+        rm -f "$marker"
+        trap - INT TERM
+        eval "$saved_traps"
+        if [ "$watchdog_rc" -eq 124 ]; then
+            return 124
+        fi
+        return "$rc"
     fi
-    timeout --foreground "$bound" "$@"
+    kill -KILL -- "-$watchdog" 2>/dev/null || true
+    wait "$watchdog" 2>/dev/null || true
+    # The leader exited but may have left descendants in
+    # the group: a bounded harness command does not leave
+    # subprocesses working on the shared instance, whether
+    # it timed out or returned.
+    budget_kill_group "$pid" "$grace_tenths"
+    if [ -s "$marker" ]; then
+        # The watchdog fired between the leader wait and
+        # its cancellation; finish the group KILL here.
+        kill -KILL -- "-$pid" 2>/dev/null || true
+        rm -f "$marker"
+        trap - INT TERM
+        eval "$saved_traps"
+        return 124
+    fi
+    rm -f "$marker"
+    trap - INT TERM
+    eval "$saved_traps"
+    return "$rc"
 }
 
 curl_bounded() {
@@ -178,7 +366,11 @@ curl_bounded() {
     # request cannot block past every deadline silently. The
     # cap is validated: cap 0 would emit --max-time 0, which
     # disables curl's bound entirely.
-    local cap="$1" remaining max_time connect_time
+    local cap="${1:-}" remaining max_time connect_time
+    if [ "$#" -lt 2 ]; then
+        echo "curl_bounded: no request" >&2
+        return 1
+    fi
     shift
     budget_positive_int curl_bounded_cap "$cap" || return 1
     remaining="$(budget_remaining)" || return 1

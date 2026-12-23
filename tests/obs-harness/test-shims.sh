@@ -111,6 +111,14 @@ code=$?
 set -e
 [ "$code" -eq 0 ] \
     || fail_test "capture-shim lifecycle recording failure exited $code, want 0"
+set +e
+CAPTURE_DIR="$tmp/not-a-dir/captures" STOCK_ENGINE="$tmp/stock0" \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" --kill > /dev/null 2>&1
+code=$?
+set -e
+[ "$code" -eq 0 ] \
+    || fail_test "capture-shim root-first lifecycle recording failure exited $code, want 0"
 # Unchanged (2) is an accepted build: recording failure still
 # fails closed rather than passing on partial evidence.
 sed 's/exit 0/exit 2/' "$tmp/stock0" > "$tmp/stock2"
@@ -198,6 +206,20 @@ set -e
 capture="$(echo "$tmp"/captures-missing/*)"
 [ "$(cat "$capture/exit-code")" = "1" ] \
     || fail_test "capture-shim missing target exit not recorded as 1"
+# A directory target satisfies -x (searchable) but is not an
+# executable file: the documented invalid-target status 1,
+# never the shell's 126 for executing a directory.
+set +e
+CAPTURE_DIR="$tmp/captures-dir-target" ENGINE_TARGET="$tmp/root" \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/root" "$tmp/recipe.spec" > /dev/null 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] \
+    || fail_test "capture-shim directory target exited $code, want 1"
+capture="$(echo "$tmp"/captures-dir-target/*)"
+[ "$(cat "$capture/exit-code")" = "1" ] \
+    || fail_test "capture-shim directory target exit not recorded as 1"
 
 # mknod fallback: no container device -> plain file, exit 0, in
 # every argument form create_devs or a caller may use.
@@ -457,19 +479,44 @@ fi
 if budget_positive_int TEST abc 2>/dev/null; then
     fail_test "budget_positive_int accepted abc"
 fi
-export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 10 ))
-deadline="$(budget_deadline 600)"
-[ "$deadline" -le $((SECONDS + 10)) ] \
-    || fail_test "budget_deadline exceeded the aggregate deadline: $deadline"
-[ "$(budget_timeout_seconds)" -ge 1 ] \
-    || fail_test "budget_timeout_seconds below 1"
-export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) - 5 ))
-[ "$(budget_timeout_seconds)" = "1" ] \
-    || fail_test "budget_timeout_seconds did not clamp to 1"
+# Controlled clock: the epoch is fixed, so remaining-budget
+# assertions are exact instead of racing SECONDS ticks and
+# scheduler delays between setting a deadline and reading it.
+# shellcheck disable=SC2329 # invoked indirectly by budget.sh
+date() { echo 2000000000; }
+export HARNESS_DEADLINE_EPOCH=2000000010
+# Bounds measured around the call: SECONDS is real even
+# under the controlled epoch clock; retry so a scheduler
+# stall between the call and the read cannot flake it.
+deadline_ok=0
+for _ in 1 2 3; do
+    deadline="$(budget_deadline 600)"
+    deadline_span=$((deadline - SECONDS))
+    if [ "$deadline_span" -ge 9 ] && [ "$deadline_span" -le 10 ]; then
+        deadline_ok=1
+        break
+    fi
+done
+[ "$deadline_ok" -eq 1 ] \
+    || fail_test "budget_deadline span $deadline_span, want 9..10"
+# The production bound calculation: cap clamped to the
+# remaining budget, smaller cap kept, exhausted refused.
+[ "$(budget_bound_seconds 600)" = "10" ] \
+    || fail_test "budget_bound_seconds did not clamp to remaining"
+[ "$(budget_bound_seconds 3)" = "3" ] \
+    || fail_test "budget_bound_seconds did not keep the smaller cap"
+if budget_bound_seconds 0 2>/dev/null; then
+    fail_test "budget_bound_seconds accepted cap 0"
+fi
+export HARNESS_DEADLINE_EPOCH=1999999995
+if budget_bound_seconds 5 2>/dev/null; then
+    fail_test "budget_bound_seconds granted an exhausted budget"
+fi
 if curl_bounded 5 -fsS http://127.0.0.1:1/ 2>/dev/null; then
     fail_test "curl_bounded ran with an exhausted budget"
 fi
 unset HARNESS_DEADLINE_EPOCH
+unset -f date
 # The driver refuses a zero wait/budget before any stand-up.
 for env_pair in "WAIT_TIMEOUT_SECONDS=0" "WAIT_POLL_SECONDS=0" \
     "HARNESS_BUDGET_SECONDS=0" "WAIT_POLL_SECONDS=00" \
@@ -506,7 +553,10 @@ fi
 if HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 999999 )) budget_init 900 2>/dev/null; then
     fail_test "budget_init accepted a deadline beyond the maximum budget"
 fi
-export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 10 ))
+# Controlled clock again for the clamp assertions below.
+# shellcheck disable=SC2329 # invoked indirectly by budget.sh
+date() { echo 2000000000; }
+export HARNESS_DEADLINE_EPOCH=2000000010
 # curl_bounded validates its cap: cap 0 would emit
 # --max-time 0 and disable curl's bound entirely.
 # shellcheck disable=SC2329 # invoked indirectly by curl_bounded
@@ -518,7 +568,7 @@ for bad_cap in 0 00 010 08 99999999999999999999 abc; do
 done
 stub_out="$(curl_bounded 60 -fsS http://127.0.0.1/)"
 case "$stub_out" in
-    *"--max-time 10"*|*"--max-time 9"*) ;;
+    *"--max-time 10"*) ;;
     *) fail_test "curl_bounded did not clamp to remaining: $stub_out" ;;
 esac
 stub_out="$(curl_bounded 3 -fsS http://127.0.0.1/)"
@@ -538,17 +588,25 @@ fi
 slept=""
 # shellcheck disable=SC2329 # invoked indirectly by budget_poll_sleep
 sleep() { slept="$1"; }
-budget_poll_sleep $((SECONDS + 2)) 10 \
-    || fail_test "budget_poll_sleep refused with time left"
-[ "$slept" = "2" ] \
-    || fail_test "budget_poll_sleep slept $slept, want 2 (deadline-capped)"
-export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 3 ))
+# Bounds, not exact: a SECONDS tick between computing the
+# deadline and the call legitimately shortens the span;
+# retry so a scheduler stall cannot flake the assertion.
+slept_ok=0
+for _ in 1 2 3; do
+    slept=""
+    if budget_poll_sleep $((SECONDS + 2)) 10; then
+        case "$slept" in
+            1|2) slept_ok=1; break ;;
+        esac
+    fi
+done
+[ "$slept_ok" -eq 1 ] \
+    || fail_test "budget_poll_sleep slept $slept, want deadline-capped"
+export HARNESS_DEADLINE_EPOCH=2000000003
 budget_poll_sleep $((SECONDS + 100)) 10 \
     || fail_test "budget_poll_sleep refused with budget left"
-case "$slept" in
-    3|2) ;;
-    *) fail_test "budget_poll_sleep slept $slept, want budget-capped" ;;
-esac
+[ "$slept" = "3" ] \
+    || fail_test "budget_poll_sleep slept $slept, want 3 (budget-capped)"
 if budget_poll_sleep "$SECONDS" 10; then
     fail_test "budget_poll_sleep slept past its deadline"
 fi
@@ -556,6 +614,7 @@ if budget_poll_sleep $((SECONDS + 5)) 00 2>/dev/null; then
     fail_test "budget_poll_sleep accepted a zero poll interval"
 fi
 unset -f sleep
+unset -f date
 # Bounded commands draw from the remaining budget and
 # refuse an exhausted one instead of a fresh allowance.
 export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 1 ))
@@ -571,9 +630,215 @@ if budget_run_bounded 0 true 2>/dev/null; then
 fi
 budget_run_bounded 5 true \
     || fail_test "budget_run_bounded refused a bounded true"
+if budget_run_bounded 5 2>/dev/null; then
+    fail_test "budget_run_bounded accepted a cap with no command"
+fi
 export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) - 5 ))
 if budget_run_bounded 5 true 2>/dev/null; then
     fail_test "budget_run_bounded ran with an exhausted budget"
+fi
+# Duration/grace split is monotonic in the bound and the
+# grace stays inside it.
+[ "$(budget_timeout_parts 1)" = "0.5 0.5 5 5" ] \
+    || fail_test "budget_timeout_parts 1: $(budget_timeout_parts 1)"
+[ "$(budget_timeout_parts 3)" = "2.3 0.7 7 23" ] \
+    || fail_test "budget_timeout_parts 3: $(budget_timeout_parts 3)"
+[ "$(budget_timeout_parts 10)" = "7.5 2.5 25 75" ] \
+    || fail_test "budget_timeout_parts 10: $(budget_timeout_parts 10)"
+[ "$(budget_timeout_parts 11)" = "8.3 2.7 27 83" ] \
+    || fail_test "budget_timeout_parts 11: $(budget_timeout_parts 11)"
+[ "$(budget_timeout_parts 100)" = "95.0 5.0 50 950" ] \
+    || fail_test "budget_timeout_parts 100: $(budget_timeout_parts 100)"
+# A timed-out shell must not leave its subprocesses working
+# on the shared instance: the whole process group is
+# signalled, and the grace KILL lands even when the leader
+# dies on TERM but a descendant ignores it. The cap, not a
+# near deadline, sets the bound, so a stall before the call
+# cannot change it.
+export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 60 ))
+for child_kind in obeying ignoring; do
+    rm -f "$tmp/bounded-child.pid"
+    if [ "$child_kind" = obeying ]; then
+        # shellcheck disable=SC2016 # $1 is the inner shell's argument
+        child_script='sleep 30 & echo $! > "$1"; wait'
+    else
+        # shellcheck disable=SC2016 # $1 is the inner shell's argument
+        child_script='bash -c '\''trap "" TERM; while true; do sleep 1; done'\'' & echo $! > "$1"; wait'
+    fi
+    if budget_run_bounded 3 bash -c "$child_script" _ \
+        "$tmp/bounded-child.pid" 2>/dev/null; then
+        fail_test "budget_run_bounded let a $child_kind sleep shell finish"
+    fi
+    [ -s "$tmp/bounded-child.pid" ] \
+        || fail_test "budget_run_bounded $child_kind child never recorded its pid"
+    bounded_child="$(cat "$tmp/bounded-child.pid")"
+    child_dead=0
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        if ! kill -0 "$bounded_child" 2>/dev/null; then
+            child_dead=1
+            break
+        fi
+        sleep 0.1
+    done
+    if [ "$child_dead" -ne 1 ]; then
+        kill -9 "$bounded_child" 2>/dev/null || true
+        fail_test "budget_run_bounded left $child_kind spawned child $bounded_child running"
+    fi
+done
+# Production callers run set -e with plain call sites, where
+# errexit inside the function is live: a failing wait must
+# not exit the shell before watchdog cleanup, orphaning the
+# watchdog (holding the output pipe) and leaking the marker.
+mkdir -p "$tmp/bounded-tmp"
+run_plain_bounded() {
+    TMPDIR="$tmp/bounded-tmp" \
+        HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 60 )) \
+        bash -c 'set -euo pipefail; . "$1/budget.sh"; shift; budget_run_bounded "$@"' \
+        _ "$HARNESS_DIR" "$@"
+}
+plain_started=$SECONDS
+plain_rc=0
+run_plain_bounded 7 bash -c 'exit 3' 2>/dev/null || plain_rc=$?
+[ "$plain_rc" -eq 3 ] \
+    || fail_test "plain set -e bounded exit-3 returned $plain_rc, want 3"
+[ $((SECONDS - plain_started)) -le 4 ] \
+    || fail_test "plain set -e bounded exit-3 blocked on the watchdog"
+[ -z "$(ls -A "$tmp/bounded-tmp")" ] \
+    || fail_test "plain set -e bounded exit-3 leaked its marker"
+plain_started=$SECONDS
+plain_rc=0
+run_plain_bounded 3 sleep 30 2>/dev/null || plain_rc=$?
+[ "$plain_rc" -eq 124 ] \
+    || fail_test "plain set -e bounded timeout returned $plain_rc, want 124"
+[ $((SECONDS - plain_started)) -le 6 ] \
+    || fail_test "plain set -e bounded timeout overshot its bound"
+[ -z "$(ls -A "$tmp/bounded-tmp")" ] \
+    || fail_test "plain set -e bounded timeout leaked its marker"
+plain_rc=0
+# shellcheck disable=SC2016 # trap is the inner shell's
+run_plain_bounded 3 bash -c 'trap "exit 0" TERM; while true; do sleep 1; done' \
+    2>/dev/null || plain_rc=$?
+[ "$plain_rc" -eq 124 ] \
+    || fail_test "plain set -e bounded trap-exit-0 returned $plain_rc, want 124"
+[ -z "$(ls -A "$tmp/bounded-tmp")" ] \
+    || fail_test "plain set -e bounded trap-exit-0 leaked its marker"
+# Traps installed for forwarding do not outlive the call:
+# a stale trap would TERM a possibly-reused pgid on a later
+# signal. The caller's own traps survive.
+export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 60 ))
+budget_run_bounded 5 true \
+    || fail_test "budget_run_bounded refused a bounded true (trap restore)"
+[ -z "$(trap -p INT TERM)" ] \
+    || fail_test "budget_run_bounded left INT/TERM traps installed: $(trap -p INT TERM)"
+# A leader that exits leaving a descendant in its group does
+# not leave it working on the shared instance.
+rm -f "$tmp/bounded-child.pid"
+# shellcheck disable=SC2016 # $1 is the inner shell's argument
+budget_run_bounded 10 bash -c 'sleep 30 & echo $! > "$1"; exit 0' _ \
+    "$tmp/bounded-child.pid" \
+    || fail_test "budget_run_bounded refused a leader leaving a child"
+bounded_child="$(cat "$tmp/bounded-child.pid")"
+child_dead=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if ! kill -0 "$bounded_child" 2>/dev/null; then
+        child_dead=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "$child_dead" -ne 1 ]; then
+    kill -9 "$bounded_child" 2>/dev/null || true
+    fail_test "budget_run_bounded left a natural-exit descendant $bounded_child running"
+fi
+# A date without %3N prints the literal text: both clock
+# samples fall back instead of breaking arithmetic before
+# cleanup, on the success path and on timeout alike.
+export HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 60 ))
+# shellcheck disable=SC2329 # invoked indirectly by budget.sh
+date() {
+    case "$1" in
+        *%3N) echo "1234567890%3N" ;;
+        *) command date "$@" ;;
+    esac
+}
+budget_run_bounded 5 true \
+    || fail_test "budget_run_bounded broke on a literal %3N date"
+plain_rc=0
+budget_run_bounded 3 sleep 30 2>/dev/null || plain_rc=$?
+[ "$plain_rc" -eq 124 ] \
+    || fail_test "literal %3N timeout returned $plain_rc, want 124"
+unset -f date
+# TERM to the supervising shell while it waits: the handler
+# exits 143 and reaps the bounded group, including a
+# TERM-resistant descendant, instead of orphaning it.
+cat > "$tmp/bounded-term-inner.sh" <<'EOF'
+#!/usr/bin/env bash
+bash -c 'trap "" TERM; while true; do sleep 1; done' &
+echo $! > "$1"
+echo $$ > "$2"
+wait
+EOF
+cat > "$tmp/bounded-term-supervisor.sh" <<EOF
+#!/usr/bin/env bash
+. "$HARNESS_DIR/budget.sh"
+budget_run_bounded 10 bash "$tmp/bounded-term-inner.sh" \
+    "$tmp/bounded-term-child.pid" "$tmp/bounded-term-leader.pid"
+EOF
+rm -f "$tmp/bounded-term-child.pid" "$tmp/bounded-term-leader.pid"
+bash "$tmp/bounded-term-supervisor.sh" 2>/dev/null &
+term_supervisor=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 \
+    21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 \
+    41 42 43 44 45 46 47 48 49 50; do
+    [ -s "$tmp/bounded-term-child.pid" ] \
+        && [ -s "$tmp/bounded-term-leader.pid" ] && break
+    sleep 0.1
+done
+if [ ! -s "$tmp/bounded-term-child.pid" ]; then
+    kill -9 "$term_supervisor" 2>/dev/null || true
+    fail_test "TERM-case bounded child never recorded its pid"
+fi
+term_child="$(cat "$tmp/bounded-term-child.pid")"
+term_leader="$(cat "$tmp/bounded-term-leader.pid")"
+kill -TERM "$term_supervisor"
+plain_rc=0
+wait "$term_supervisor" 2>/dev/null || plain_rc=$?
+[ "$plain_rc" -eq 143 ] \
+    || fail_test "TERM while waiting exited $plain_rc, want 143"
+for term_pid in "$term_leader" "$term_child"; do
+    child_dead=0
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        if ! kill -0 "$term_pid" 2>/dev/null; then
+            child_dead=1
+            break
+        fi
+        sleep 0.1
+    done
+    if [ "$child_dead" -ne 1 ]; then
+        kill -9 "$term_pid" 2>/dev/null || true
+        fail_test "TERM while waiting left bounded pid $term_pid running"
+    fi
+done
+# The tier budget default is single-sourced: standalone
+# full-tier stand-up/provision export the full deadline,
+# never smoke's, and an unknown tier refuses.
+# shellcheck disable=SC1091
+. "$HARNESS_DIR/corpus.sh"
+[ "$(tier_budget_seconds smoke)" = "900" ] \
+    || fail_test "smoke tier budget is not 900"
+[ "$(tier_budget_seconds full)" = "5400" ] \
+    || fail_test "full tier budget is not 5400"
+if tier_budget_seconds garbage >/dev/null 2>&1; then
+    fail_test "tier_budget_seconds accepted an unknown tier"
+fi
+for tier_script in stand-up.sh provision-fixture.sh run-harness.sh; do
+    grep -q 'tier_budget_seconds' "$HARNESS_DIR/$tier_script" \
+        || fail_test "$tier_script does not use the shared tier budget"
+done
+if grep -n 'budget_init 900' "$HARNESS_DIR/stand-up.sh" \
+    "$HARNESS_DIR/provision-fixture.sh" \
+    "$HARNESS_DIR/run-harness.sh"; then
+    fail_test "a harness script hardcodes the smoke budget default"
 fi
 unset HARNESS_DEADLINE_EPOCH
 # No raw poll sleep or unbounded diagnostics call survives
@@ -912,6 +1177,54 @@ payload_out="$(printf '%s' "$dod_result<status package='buildcrab-hello' code='s
 payload_out="$(printf '%s' "$live_result" | dod_payload_state $payload_pkgs)"
 [ -z "$payload_out" ] \
     || fail_test "live-shape payload not ready: $payload_out"
+# Waiting is nonzero with the reasons on stdout: a
+# status-only caller must not read a blocked payload as
+# ready, and the polling caller keeps the reasons.
+set +e
+# shellcheck disable=SC2086
+payload_out="$(printf '%s' "$dod_result<status package='buildcrab-hello' code='blocked'><details>downloading 3 dod packages</details></status><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" | dod_payload_state $payload_pkgs)"
+payload_code=$?
+set -e
+[ "$payload_code" -ne 0 ] \
+    || fail_test "waiting payload exited zero"
+case "$payload_out" in
+    *"downloading 3 dod packages"*) ;;
+    *) fail_test "waiting payload lost its reasons: $payload_out" ;;
+esac
+# A retained full-tier project under smoke: the other
+# tier's corpus packages are allowed, completeness for
+# the selected packages is retained, and an unknown
+# package still blocks.
+retained_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-c' code='blocked'><details>downloading 3 dod packages</details></status><status package='buildcrab-python' code='failed'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+# shellcheck disable=SC2086
+payload_out="$(printf '%s' "$retained_result" | DOD_ALLOWED_PACKAGES="buildcrab-c buildcrab-python" dod_payload_state $payload_pkgs)"
+[ -z "$payload_out" ] \
+    || fail_test "retained full-tier payload not ready: $payload_out"
+set +e
+# shellcheck disable=SC2086
+payload_out="$(printf '%s' "$retained_result" | dod_payload_state $payload_pkgs)"
+payload_code=$?
+set -e
+[ "$payload_code" -ne 0 ] && [ -n "$payload_out" ] \
+    || fail_test "retained packages without allowance read as ready"
+set +e
+# shellcheck disable=SC2086
+payload_out="$(printf '%s' "$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-c' code='succeeded'/><status package='other' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" | DOD_ALLOWED_PACKAGES="buildcrab-c buildcrab-python" dod_payload_state $payload_pkgs)"
+payload_code=$?
+set -e
+[ "$payload_code" -ne 0 ] \
+    || fail_test "unknown package beside retained corpus read as ready"
+case "$payload_out" in
+    *"other: status for a non-corpus package"*) ;;
+    *) fail_test "unknown package not named: $payload_out" ;;
+esac
+set +e
+# shellcheck disable=SC2086
+payload_out="$(printf '%s' "$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-c' code='succeeded'/><status package='buildcrab-python' code='succeeded'/></result></resultlist>" | DOD_ALLOWED_PACKAGES="buildcrab-c buildcrab-python" dod_payload_state $payload_pkgs)"
+payload_code=$?
+set -e
+[ "$payload_code" -ne 0 ] \
+    || fail_test "incomplete selected corpus beside retained read as ready"
 for bad_dod in \
     "<resultlist><result><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" \
     "<resultlist><result project='buildcrab:stage2' repository='standard'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>" \
@@ -1080,6 +1393,236 @@ payload_out="$(printf '%s' "<!-- garbage -->$dod_doc" \
 [ -n "$payload_out" ] \
     || fail_test "comment payload readiness accepted"
 
+# The argv classifier reads argv once and validates it:
+# has_inline stays local, a build recipe comes from that
+# single read, and a missing/symlinked/non-regular argv
+# is a fail-closed read error, never zero tokens read as
+# lifecycle or no dispatch.
+sed -n '/^classify_argv() {/,/^}/p' "$HARNESS_DIR/run-harness.sh" \
+    > "$tmp/classify-argv.sh"
+# shellcheck disable=SC1091
+. "$HARNESS_DIR/engine-grammar.sh"
+# shellcheck disable=SC1091
+. "$tmp/classify-argv.sh"
+printf '%s\n' --root /root buildcrab-hello.spec > "$tmp/argv-build"
+has_inline=caller-value
+classify_argv "$tmp/argv-build" \
+    || fail_test "classify_argv refused a build argv"
+[ "$CLASS" = "build" ] && [ "$RECIPE" = "buildcrab-hello.spec" ] \
+    || fail_test "classify_argv build: CLASS=$CLASS RECIPE=$RECIPE"
+[ "$has_inline" = "caller-value" ] \
+    || fail_test "classify_argv leaked has_inline to the caller"
+printf '%s\n' --kill > "$tmp/argv-lifecycle"
+classify_argv "$tmp/argv-lifecycle" \
+    || fail_test "classify_argv refused a lifecycle argv"
+[ "$CLASS" = "lifecycle" ] \
+    || fail_test "classify_argv lifecycle: CLASS=$CLASS"
+if classify_argv "$tmp/argv-absent" 2>/dev/null; then
+    fail_test "classify_argv accepted a missing argv"
+fi
+if classify_argv "$tmp" 2>/dev/null; then
+    fail_test "classify_argv accepted a directory argv"
+fi
+ln -s "$tmp/argv-build" "$tmp/argv-link"
+if classify_argv "$tmp/argv-link" 2>/dev/null; then
+    fail_test "classify_argv accepted a symlinked argv"
+fi
+unset has_inline
+# shellcheck disable=SC2016 # literal grep pattern
+if grep -q 'tail -n 1 "$d/argv"' "$HARNESS_DIR/run-harness.sh"; then
+    fail_test "assert_no_capture re-reads argv with tail"
+fi
+# Grammar parity: the same argument vectors through both
+# classifiers -- run-harness classify_argv and the capture
+# shim's lifecycle decision (observed through recording
+# failure: lifecycle keeps the engine exit 0, a build fails
+# closed with 1). The tables are shared
+# (engine-grammar.sh); these vectors pin that both sides
+# derive the same lifecycle/build boundary from it.
+parity_vectors=(
+    "--kill"
+    "--root /r --wipe"
+    "--sysrq 1 --root /r"
+    "--vm-type none --kill"
+    "--vm-memory 512 --wipe"
+    "--root /r buildcrab-hello.spec"
+    "--root=/r --arch x86_64 buildcrab-hello.spec"
+    "-root /r -jobs 4 buildcrab-hello.spec"
+    "--kill buildcrab-hello.spec"
+    "--kill --wipe"
+    "--root /r --statistics --kill"
+    "--unknown-flag"
+    "--root"
+    "--sysrq 12"
+    "--vm-type bogus --kill"
+    "--clean=1 --root /r buildcrab-hello.spec"
+    "buildcrab-hello.spec"
+    "--root /r --reason= --kill"
+)
+for vector in "${parity_vectors[@]}"; do
+    # shellcheck disable=SC2086 # vector is a word list by design
+    printf '%s\n' $vector > "$tmp/argv-parity"
+    classify_argv "$tmp/argv-parity" \
+        || fail_test "classify_argv refused parity vector: $vector"
+    set +e
+    # shellcheck disable=SC2086 # vector is a word list by design
+    CAPTURE_DIR="$tmp/not-a-dir/captures" STOCK_ENGINE="$tmp/stock0" \
+        bash "$HARNESS_DIR/capture-shim.sh" $vector > /dev/null 2>&1
+    code=$?
+    set -e
+    if [ "$CLASS" = lifecycle ]; then
+        [ "$code" -eq 0 ] \
+            || fail_test "parity: classify lifecycle but shim exited $code: $vector"
+    else
+        [ "$code" -eq 1 ] \
+            || fail_test "parity: classify $CLASS but shim exited $code: $vector"
+    fi
+done
+# The arity/verb tables exist only in the shared grammar:
+# neither classifier carries its own copy to drift.
+for classifier in capture-shim.sh run-harness.sh; do
+    if grep -q 'vm-disk-clean|vmdisk-clean' "$HARNESS_DIR/$classifier"; then
+        fail_test "$classifier carries a duplicated grammar table"
+    fi
+done
+grep -q 'vm-disk-clean|vmdisk-clean' "$HARNESS_DIR/engine-grammar.sh" \
+    || fail_test "engine-grammar.sh lost the shared table"
+
+# wait_unresolvable timing: the proof deadline/elapsed and
+# requested_at start at the rebuild request, after the
+# initial result wait and history snapshot -- a late initial
+# result must not expire the proof, the evidence must record
+# the actual request time, and an early failure must not
+# carry a prior package's requested_at.
+sed -n '/^wait_unresolvable() {/,/^}/p' "$HARNESS_DIR/run-harness.sh" \
+    > "$tmp/wait-unresolvable.sh"
+(
+# Stub environment for the extracted wait_unresolvable:
+# read by that function, not by this script.
+# shellcheck disable=SC2034
+auth=()
+# shellcheck disable=SC2034
+BASE_URL=http://127.0.0.1:1
+# shellcheck disable=SC2034
+PROJECT=buildcrab:stage2
+# shellcheck disable=SC2034
+REPO=standard
+# shellcheck disable=SC2034
+ARCH=x86_64
+# shellcheck disable=SC1091
+. "$tmp/wait-unresolvable.sh"
+# shellcheck disable=SC2034
+WAIT_TIMEOUT_SECONDS=10
+# shellcheck disable=SC2034
+WAIT_POLL_SECONDS=1
+# shellcheck disable=SC2329 # invoked indirectly by the extracted function
+budget_deadline() { echo $((SECONDS + $1)); }
+# shellcheck disable=SC2329 # invoked indirectly by the extracted function
+budget_remaining() { echo 999; }
+# shellcheck disable=SC2329 # invoked indirectly by the extracted function
+budget_poll_sleep() { sleep 1; }
+# shellcheck disable=SC2329 # invoked indirectly by the extracted function
+snapshot_job_end() {
+    # shellcheck disable=SC2034 # read by wait_unresolvable
+    SNAPSHOT_END=0
+}
+# shellcheck disable=SC2329 # invoked indirectly by the extracted function
+result_code() { echo unresolvable; }
+# shellcheck disable=SC2329 # invoked indirectly by the extracted function
+curl_bounded() { echo '<buildinfo/>'; }
+# shellcheck disable=SC2329 # invoked indirectly by the extracted function
+obs_xml() { cat > /dev/null; }
+# shellcheck disable=SC2329 # invoked indirectly by the extracted function
+request_rebuild() {
+    # deadline/started are wait_unresolvable locals, visible
+    # here through bash dynamic scoping.
+    # shellcheck disable=SC2154
+    printf '%s %s %s\n' "$deadline" "$started" "$REQUESTED_AT" \
+        > "$tmp/unresolvable-request"
+}
+# shellcheck disable=SC2329 # invoked indirectly by the extracted function
+wait_result_present() { SECONDS=$((SECONDS + 100)); sleep 3; }
+REQUESTED_AT=12345
+proof_start_epoch=$(date +%s)
+proof_start_seconds=$SECONDS
+wait_unresolvable > /dev/null \
+    || fail_test "wait_unresolvable proof failed under stubs"
+read -r proof_deadline proof_started proof_requested \
+    < "$tmp/unresolvable-request"
+[ $((proof_deadline - proof_started)) -eq 10 ] \
+    || fail_test "unresolvable proof deadline not a full cap from rebuild: $proof_deadline-$proof_started"
+[ "$proof_started" -ge $((proof_start_seconds + 100)) ] \
+    || fail_test "unresolvable proof timer started before the initial wait"
+[ "$proof_requested" -ge $((proof_start_epoch + 2)) ] \
+    || fail_test "unresolvable requested_at $proof_requested predates the rebuild request"
+# shellcheck disable=SC2329 # invoked indirectly by the extracted function
+wait_result_present() { return 1; }
+REQUESTED_AT=12345
+if wait_unresolvable > /dev/null 2>&1; then
+    fail_test "wait_unresolvable accepted a missing initial result"
+fi
+[ -z "$REQUESTED_AT" ] \
+    || fail_test "wait_unresolvable carried stale requested_at $REQUESTED_AT"
+)
+
+# build_engine_binary diagnostics: prebuilt copy and chmod
+# failures route through fail with the path, like the
+# cargo-built copy; a directory BUILDCRAB_BIN is not an
+# executable file.
+sed -n '/^build_engine_binary() {/,/^}/p' "$HARNESS_DIR/run-harness.sh" \
+    > "$tmp/build-engine-binary.sh"
+(
+# shellcheck disable=SC1091
+. "$tmp/build-engine-binary.sh"
+# shellcheck disable=SC2329 # invoked indirectly by the extracted function
+fail() { echo "run-harness: $*" >&2; exit 1; }
+# shellcheck disable=SC2329 # invoked indirectly by the extracted function
+budget_run_bounded() { shift; "$@"; }
+mkdir -p "$tmp/prebuilt-harness" "$tmp/prebuilt-bin"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$tmp/prebuilt-bin/cp"
+chmod +x "$tmp/prebuilt-bin/cp"
+set +e
+prebuilt_out="$(
+    HARNESS_DIR="$tmp/prebuilt-harness" BUILDCRAB_BIN="$tmp/stock0" \
+        PATH="$tmp/prebuilt-bin:$PATH" build_engine_binary 2>&1
+)"
+code=$?
+set -e
+[ "$code" -ne 0 ] || fail_test "prebuilt copy failure passed"
+case "$prebuilt_out" in
+    *"cannot copy prebuilt buildcrab $tmp/stock0 to $tmp/prebuilt-harness/buildcrab"*) ;;
+    *) fail_test "prebuilt copy failure lacks fail diagnostic: $prebuilt_out" ;;
+esac
+rm "$tmp/prebuilt-bin/cp"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$tmp/prebuilt-bin/chmod"
+chmod +x "$tmp/prebuilt-bin/chmod"
+set +e
+prebuilt_out="$(
+    HARNESS_DIR="$tmp/prebuilt-harness" BUILDCRAB_BIN="$tmp/stock0" \
+        PATH="$tmp/prebuilt-bin:$PATH" build_engine_binary 2>&1
+)"
+code=$?
+set -e
+[ "$code" -ne 0 ] || fail_test "prebuilt chmod failure passed"
+case "$prebuilt_out" in
+    *"cannot make copied buildcrab executable: $tmp/prebuilt-harness/buildcrab"*) ;;
+    *) fail_test "prebuilt chmod failure lacks fail diagnostic: $prebuilt_out" ;;
+esac
+rm "$tmp/prebuilt-bin/chmod"
+set +e
+prebuilt_out="$(
+    HARNESS_DIR="$tmp/prebuilt-harness" BUILDCRAB_BIN="$tmp/root" \
+        build_engine_binary 2>&1
+)"
+code=$?
+set -e
+[ "$code" -ne 0 ] || fail_test "directory BUILDCRAB_BIN passed"
+case "$prebuilt_out" in
+    *"BUILDCRAB_BIN is not an executable file: $tmp/root"*) ;;
+    *) fail_test "directory BUILDCRAB_BIN lacks diagnostic: $prebuilt_out" ;;
+esac
+)
+
 # Progress on the capture grace and the backend-restart
 # wait, with the budget remaining in the failure.
 sed -n '/^find_capture() {/,/^}/p' "$HARNESS_DIR/run-harness.sh" \
@@ -1146,17 +1689,19 @@ esac
 # previous arm's job; every per-package failure is recorded
 # and the corpus, comparison, and report still cover every
 # package, so one blocker cannot hide the rest.
-# Job-history lookups in smoke order: stock hello snapshot/wait,
-# stock failing snapshot/wait, engine hello snapshot/wait, ...
+# Snapshot failures select by arm, package, and snapshot
+# phase (the pre-rebuild history lookup for that arm's
+# hello), never by global call count: a count can land in
+# the wrong arm while the rebuild total still looks right.
 run_driver_case() {
     local mode="$1" want_exit="$2" want_text="$3" tier="${4:-smoke}"
     local dir="$tmp/driver-$mode"
     mkdir -p "$dir/harness/captures" "$dir/bin" "$dir/state"
     cp "$HARNESS_DIR/run-harness.sh" "$HARNESS_DIR/dualrun-compare.py" \
-        "$HARNESS_DIR/obs_model.py" \
+        "$HARNESS_DIR/obs_model.py" "$HARNESS_DIR/engine-grammar.sh" \
         "$HARNESS_DIR/corpus.sh" "$HARNESS_DIR/budget.sh" "$dir/harness/"
     echo 0 > "$dir/state/rebuilds"
-    echo 0 > "$dir/state/histcalls"
+    : > "$dir/state/rebuild-requests"
     echo 0 > "$dir/state/resultcalls"
     echo stock > "$dir/state/arm"
     local pkg
@@ -1463,6 +2008,7 @@ case "\$url" in
         n=\$((\$(cat "\$state/rebuilds") + 1))
         echo "\$n" > "\$state/rebuilds"
         echo 1 > "\$state/rebuilt-\$pkg"
+        echo "\$arm \$pkg" >> "\$state/rebuild-requests"
         if [ "$mode" = "provision-inflight-stock" ] && [ "\$arm" = stock ] \
             && [ "\$pkg" = buildcrab-failing ] \
             && [ "\$(cat "\$state/result-\$pkg")" = building ]; then
@@ -1487,6 +2033,44 @@ case "\$url" in
                 mkdir -p "$dir/harness/captures/cap-\$n"
                 printf -- '--root\n/tmp/root\n%s.spec\n' "\$pkg" > "$dir/harness/captures/cap-\$n/argv"
                 chmod 000 "$dir/harness/captures/cap-\$n/argv"
+            fi
+            if [ "$mode" = "capture-argv-dangling-unresolvable" ]; then
+                mkdir -p "$dir/harness/captures/cap-\$n"
+                ln -s /nonexistent-argv "$dir/harness/captures/cap-\$n/argv"
+            fi
+            if [ "$mode" = "capture-hidden-unresolvable" ]; then
+                mkdir -p "$dir/harness/captures/.cap-\$n"
+                printf -- '--root\n/tmp/root\n%s.spec\n' "\$pkg" > "$dir/harness/captures/.cap-\$n/argv"
+                echo 1 > "$dir/harness/captures/.cap-\$n/exit-code"
+            fi
+            if [ "$mode" = "capture-argv-missing-unresolvable" ]; then
+                mkdir -p "$dir/harness/captures/cap-\$n/inputs"
+            fi
+            if [ "$mode" = "capture-argv-empty-unresolvable" ]; then
+                mkdir -p "$dir/harness/captures/cap-\$n"
+                : > "$dir/harness/captures/cap-\$n/argv"
+            fi
+            if [ "$mode" = "capture-recipe-less-unresolvable" ]; then
+                mkdir -p "$dir/harness/captures/cap-\$n"
+                printf -- '--root\n/tmp/root\n' > "$dir/harness/captures/cap-\$n/argv"
+            fi
+            if [ "$mode" = "capture-argv-junk-unresolvable" ]; then
+                mkdir -p "$dir/harness/captures/cap-\$n"
+                printf 'junk\n' > "$dir/harness/captures/cap-\$n/argv"
+            fi
+            if [ "$mode" = "capture-argv-newline-unresolvable" ]; then
+                mkdir -p "$dir/harness/captures/cap-\$n"
+                printf '\n' > "$dir/harness/captures/cap-\$n/argv"
+            fi
+            if [ "$mode" = "capture-lifecycle-unresolvable" ]; then
+                mkdir -p "$dir/harness/captures/cap-\$n"
+                printf -- '--root\n/tmp/root\n--kill\n' > "$dir/harness/captures/cap-\$n/argv"
+                echo /usr/lib/build/build > "$dir/harness/captures/cap-\$n/target"
+                echo 0 > "$dir/harness/captures/cap-\$n/exit-code"
+            fi
+            if [ "$mode" = "capture-contradictory-unresolvable" ]; then
+                mkdir -p "$dir/harness/captures/cap-\$n"
+                printf -- '--kill\n--root\n/tmp/root\n%s.spec\n' "\$pkg" > "$dir/harness/captures/cap-\$n/argv"
             fi
             exit 0
         fi
@@ -1520,6 +2104,9 @@ case "\$url" in
                 echo unchanged > "\$state/jobcode-\$pkg"
                 exit_code=2
                 ;;
+            capture-exit-256:engine:buildcrab-hello)
+                exit_code=256
+                ;;
         esac
         if [ "$mode" = "pre-rebuild" ] && [ "\$arm" = engine ]; then
             exit 0
@@ -1538,6 +2125,11 @@ case "\$url" in
         fi
         mkdir -p "$dir/harness/captures/cap-\$n/inputs"
         printf -- '--root\n/tmp/root\n%s\n' "\$recipe" > "$dir/harness/captures/cap-\$n/argv"
+        if [ "$mode" = "capture-argv-dangling-engine" ] \
+            && [ "\$arm" = engine ] && [ "\$pkg" = buildcrab-hello ]; then
+            rm "$dir/harness/captures/cap-\$n/argv"
+            ln -s /nonexistent-argv "$dir/harness/captures/cap-\$n/argv"
+        fi
         if [ "\$arm" = engine ]; then
             echo /harness/buildcrab > "$dir/harness/captures/cap-\$n/target"
         else
@@ -1548,33 +2140,39 @@ case "\$url" in
         echo x > "$dir/harness/captures/cap-\$n/inputs/.build.rpmlist"
         ;;
     *_jobhistory*)
-        c=\$((\$(cat "\$state/histcalls") + 1))
-        echo "\$c" > "\$state/histcalls"
-        case "$mode:\$c" in
-            snapshot-fail-stock:1|snapshot-fail-engine:5) exit 28 ;;
-            snapshot-garbage-engine:5)
+        pkg="\${url##*package=}"
+        pkg="\${pkg%%&*}"
+        # Snapshot phase: this arm has not requested a
+        # rebuild of this package yet. The terminal wait
+        # polls the same URL after the request and must not
+        # be the lookup that fails.
+        phase=poll
+        grep -qx "\$arm \$pkg" "\$state/rebuild-requests" \
+            || phase=snapshot
+        case "$mode:\$arm:\$pkg:\$phase" in
+            snapshot-fail-stock:stock:buildcrab-hello:snapshot) exit 28 ;;
+            snapshot-fail-engine:engine:buildcrab-hello:snapshot) exit 28 ;;
+            snapshot-garbage-engine:engine:buildcrab-hello:snapshot)
                 echo 'error <jobhistlist unavailable'
                 exit 0
                 ;;
-            snapshot-truncated-engine:5)
+            snapshot-truncated-engine:engine:buildcrab-hello:snapshot)
                 echo '<jobhistlist>'
                 exit 0
                 ;;
-            snapshot-truncated-entry-stock:1)
+            snapshot-truncated-entry-stock:stock:buildcrab-hello:snapshot)
                 echo "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64' endtime='100' code='succeeded'/>"
                 exit 0
                 ;;
-            snapshot-bare-engine:5)
+            snapshot-bare-engine:engine:buildcrab-hello:snapshot)
                 echo '<jobhistlist><jobhist/></jobhistlist>'
                 exit 0
                 ;;
-            snapshot-malformed-stock:1)
+            snapshot-malformed-stock:stock:buildcrab-hello:snapshot)
                 echo "<jobhistlist><jobhist package='buildcrab-hello' hostarch='x86_64'/></jobhistlist>"
                 exit 0
                 ;;
         esac
-        pkg="\${url##*package=}"
-        pkg="\${pkg%%&*}"
         # No job was ever dispatched for the unresolvable
         # control: its history is the empty list, never a
         # placeholder job code.
@@ -1714,9 +2312,22 @@ EOF
     case "$mode" in
         snapshot-*-stock|snapshot-*-engine)
             # Hello is not attempted in one arm; failing and
-            # unresolvable rebuild in both: 5, never 6.
+            # unresolvable rebuild in both: 5, never 6. The
+            # skipped request is that arm's hello specifically:
+            # the other arm's hello rebuild still happens.
             [ "$(cat "$dir/state/rebuilds")" -eq 5 ] \
                 || fail_test "driver case $mode rebuilds $(cat "$dir/state/rebuilds"), want 5 (failed package not rebuilt, corpus continued)"
+            case "$mode" in
+                *-stock) skipped_arm=stock; kept_arm=engine ;;
+                *) skipped_arm=engine; kept_arm=stock ;;
+            esac
+            if grep -qx "$skipped_arm buildcrab-hello" \
+                "$dir/state/rebuild-requests"; then
+                fail_test "driver case $mode rebuilt $skipped_arm buildcrab-hello after its snapshot failed"
+            fi
+            grep -qx "$kept_arm buildcrab-hello" \
+                "$dir/state/rebuild-requests" \
+                || fail_test "driver case $mode never rebuilt $kept_arm buildcrab-hello"
             ;;
         result-*-stock)
             # No stock package has a result; only the engine
@@ -1776,6 +2387,7 @@ run_driver_case snapshot-malformed-stock fail "job-history snapshot failed"
 run_driver_case snapshot-bare-engine fail "job-history snapshot failed"
 run_driver_case captures-snapshot-fail fail "capture snapshot failed"
 run_driver_case wrong-target fail "package step failures: 1"
+run_driver_case capture-exit-256 fail "capture exit code is not an exit code"
 run_driver_case standup-fail-engine fail "stand-up failed"
 # Full tier: the whole corpus dual-runs, including the failing
 # shape and the unresolvable control. The unresolvable proof is
@@ -1791,10 +2403,24 @@ run_driver_case full-happy pass "dual-run clean" full
 run_driver_case unresolvable-dispatched fail "dispatched in this arm" full
 run_driver_case unresolvable-early-dispatch fail "dispatched in this arm"
 run_driver_case metadata-query-fail fail "rpm meta missing"
+# Only the first two cases depend on permission denial
+# (chmod 000 evidence root can still read); the rest --
+# dangling links, hidden captures, malformed argv, lifecycle
+# classification -- run as root too.
 if [ "$(id -u)" -ne 0 ]; then
     run_driver_case capture-unreadable-unresolvable fail "dispatch cannot be disproven" full
     run_driver_case capture-argv-unreadable-unresolvable fail "dispatch cannot be disproven" full
 fi
+run_driver_case capture-argv-dangling-unresolvable fail "dispatch cannot be disproven" full
+run_driver_case capture-hidden-unresolvable fail "dispatched in this arm" full
+run_driver_case capture-argv-missing-unresolvable fail "dispatch cannot be disproven" full
+run_driver_case capture-argv-empty-unresolvable fail "dispatch cannot be disproven" full
+run_driver_case capture-argv-junk-unresolvable fail "dispatch cannot be disproven" full
+run_driver_case capture-argv-newline-unresolvable fail "dispatch cannot be disproven" full
+run_driver_case capture-lifecycle-unresolvable pass "dual-run clean" full
+run_driver_case capture-contradictory-unresolvable fail "dispatch cannot be disproven" full
+run_driver_case capture-recipe-less-unresolvable fail "dispatch cannot be disproven" full
+run_driver_case capture-argv-dangling-engine fail "a new capture is unreadable or symlinked"
 run_driver_case unresolvable-truncated fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-unrelated fail "expected unresolvable with buildinfo naming" full
 run_driver_case unresolvable-outside-error fail "expected unresolvable with buildinfo naming" full

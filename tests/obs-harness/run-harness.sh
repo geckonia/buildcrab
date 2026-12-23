@@ -81,6 +81,8 @@ PACKAGES=()
 . "$HARNESS_DIR/corpus.sh"
 # shellcheck disable=SC1091 # budget.sh beside this script
 . "$HARNESS_DIR/budget.sh"
+# shellcheck disable=SC1091 # engine-grammar.sh beside this script
+. "$HARNESS_DIR/engine-grammar.sh"
 if ! tier_packages "$TIER"; then
     echo "usage: run-harness.sh [smoke|full]" >&2
     exit 1
@@ -96,9 +98,10 @@ ARCH="${FIXTURE_ARCH:-x86_64}"
 # the long bound for cold caches. WAIT_TIMEOUT_SECONDS
 # overrides either.
 case "$TIER" in
-    smoke) default_wait=300; default_poll=5; default_budget=900 ;;
-    *) default_wait=2700; default_poll=15; default_budget=5400 ;;
+    smoke) default_wait=300; default_poll=5 ;;
+    *) default_wait=2700; default_poll=15 ;;
 esac
+default_budget="$(tier_budget_seconds "$TIER")"
 WAIT_TIMEOUT_SECONDS="${WAIT_TIMEOUT_SECONDS:-$default_wait}"
 WAIT_POLL_SECONDS="${WAIT_POLL_SECONDS:-$default_poll}"
 budget_positive_int WAIT_TIMEOUT_SECONDS "$WAIT_TIMEOUT_SECONDS" || exit 1
@@ -298,11 +301,20 @@ snapshot_job_end() {
 }
 
 snapshot_captures() {
+    if [ -L "$HARNESS_DIR/captures" ] || [ ! -d "$HARNESS_DIR/captures" ]; then
+        echo "run-harness: captures is not a directory; capture snapshot cannot be taken" >&2
+        return 1
+    fi
     # Sets CAPTURES_BEFORE to the capture directories present
     # now. A snapshot that cannot be taken fails before the
     # rebuild request, for the same reason as the job snapshot.
-    CAPTURES_BEFORE="$(budget_run_bounded 30 find "$HARNESS_DIR/captures" -mindepth 1 -maxdepth 1 -type d | budget_run_bounded 30 sort)" \
+    # %q-encoded one per line: a capture name containing a
+    # newline cannot forge membership for a different name.
+    local snapshot
+    snapshot="$(budget_run_bounded 30 bash -c 'set -o pipefail; find "$1/captures" -mindepth 1 -maxdepth 1 -print0 | sort -z |
+        while IFS= read -r -d "" d; do printf "%q\n" "$d"; done' _ "$HARNESS_DIR")" \
         || { echo "run-harness: capture snapshot failed before rebuild request" >&2; return 1; }
+    CAPTURES_BEFORE="$snapshot"
 }
 
 request_rebuild() {
@@ -474,12 +486,13 @@ wait_unresolvable() {
     # is not evidence the scheduler recomputed the expected
     # failure.
     local pkg="buildcrab-unresolvable" code body mismatches=0
-    local deadline
-    deadline="$(budget_deadline "$WAIT_TIMEOUT_SECONDS")"
-    local started=$SECONDS last_report=$SECONDS job_before job_after
+    local deadline started last_report job_before job_after
     TERM_RESULT=""
     TERM_JOB=""
     TERM_JOB_END=""
+    # No stale request time carries into this proof: an early
+    # failure records no requested_at at all.
+    REQUESTED_AT=""
     wait_result_present "$pkg" || return 1
     # Job-history baseline before the rebuild request: a newer
     # job after it is a dispatch, whatever the captures say.
@@ -490,6 +503,16 @@ wait_unresolvable() {
         return 1
     fi
     job_before="${SNAPSHOT_END:-0}"
+    # The proof deadline and elapsed timer start at the
+    # rebuild, still capped by the aggregate budget:
+    # wait_result_present above has a full wait budget of its
+    # own, and a late initial result must not leave the
+    # post-rebuild proof an already-expired deadline.
+    # requested_at likewise records the actual request time.
+    REQUESTED_AT="$(date +%s)"
+    deadline="$(budget_deadline "$WAIT_TIMEOUT_SECONDS")"
+    started=$SECONDS
+    last_report=$SECONDS
     request_rebuild "$pkg" || return 1
     while true; do
         code="$(result_code "$pkg")"
@@ -542,6 +565,57 @@ wait_unresolvable() {
     done
 }
 
+# classify_argv: engine-grammar classification of a capture
+# argv file, from the shared grammar table
+# (engine-grammar.sh, also sourced by capture-shim.sh, so
+# the two sides cannot disagree on whether a recording is
+# a build). Sets CLASS to lifecycle, build, or bad, and
+# RECIPE to the positional recipe for a build. A lifecycle
+# verb beside a recipe or any build flag, a second verb, an
+# unknown flag, or a missing value is bad: the engine
+# refuses those, so the capture cannot be read as either
+# shape. Inert VM plumbing stays lifecycle.
+classify_argv() {
+    local file="$1" token
+    local -a tokens=()
+    CLASS=bad
+    RECIPE=""
+    # Read and validate argv once, here: a missing,
+    # symlinked, non-regular, or unreadable argv is a read
+    # error (nonzero, fail-closed), never an empty token
+    # list the caller could read as lifecycle or no
+    # dispatch. The read loop alone swallows a directory
+    # read error into zero tokens.
+    if [ -L "$file" ] || [ ! -f "$file" ] || [ ! -r "$file" ]; then
+        return 1
+    fi
+    while IFS= read -r token || [ -n "$token" ]; do
+        tokens+=("$token")
+    done < "$file" || return 1
+    if [ "${#tokens[@]}" -gt 0 ]; then
+        engine_grammar_parse "${tokens[@]}"
+    else
+        engine_grammar_parse
+    fi
+    RECIPE="$EG_RECIPE"
+    if [ "$EG_BAD" -ne 0 ] || [ "$EG_VERBS" -gt 1 ]; then
+        CLASS=bad
+    elif [ "$EG_VERBS" -eq 1 ]; then
+        if [ "$EG_RECIPES" -gt 0 ] || [ "$EG_BUILD_FLAG" -ne 0 ]; then
+            CLASS=bad
+        else
+            CLASS=lifecycle
+        fi
+    elif [ "$EG_HAS_ROOT" -eq 1 ] && [ "$EG_RECIPES" -eq 1 ]; then
+        case "$RECIPE" in
+            *.spec) CLASS=build ;;
+            *) CLASS=bad ;;
+        esac
+    else
+        CLASS=bad
+    fi
+}
+
 find_capture() {
     # $1 = package, $2 = expected engine target. Sets
     # CAPTURE_DIR to the newest capture recorded since
@@ -551,7 +625,7 @@ find_capture() {
     # one invocation; the newest backs the terminal result).
     # Fails when none exists: without a recorded invocation
     # there is no observed exit code to compare.
-    local pkg="$1" want_target="$2" d recipe target f bad
+    local pkg="$1" want_target="$2" d recipe target f bad quoted
     # The capture is written before bs_worker reports the job
     # end, so it exists by the terminal result; a short grace
     # covers filesystem visibility, not a second build wait.
@@ -566,7 +640,8 @@ find_capture() {
     CAPTURE_COUNT=0
     CAPTURE_WRONG_TARGET=0
     CAPTURE_UNREADABLE=0
-    if [ ! -r "$HARNESS_DIR/captures" ] || [ ! -x "$HARNESS_DIR/captures" ]; then
+    if [ -L "$HARNESS_DIR/captures" ] || [ ! -d "$HARNESS_DIR/captures" ] \
+        || [ ! -r "$HARNESS_DIR/captures" ] || [ ! -x "$HARNESS_DIR/captures" ]; then
         # Capture evidence that cannot be enumerated proves
         # nothing: fail this package, never skip past it.
         echo "run-harness: captures directory is unreadable; $pkg capture evidence cannot be enumerated" >&2
@@ -577,16 +652,19 @@ find_capture() {
         CAPTURE_DIR=""
         CAPTURE_COUNT=0
         CAPTURE_UNREADABLE=0
-        for d in "$HARNESS_DIR"/captures/*/; do
-            [ -d "$d" ] || continue
+        for d in "$HARNESS_DIR"/captures/* \
+            "$HARNESS_DIR"/captures/.[!.]* \
+            "$HARNESS_DIR"/captures/..?*; do
+            [ -e "$d" ] || [ -L "$d" ] || continue
+            printf -v quoted '%q' "$d"
             case "
 $CAPTURES_BEFORE
 " in
                 *"
-${d%/}
+$quoted
 "*) continue ;;
             esac
-            if [ -L "${d%/}" ] || [ ! -r "$d" ] || [ ! -x "$d" ]; then
+            if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -r "$d" ] || [ ! -x "$d" ]; then
                 # A new capture that cannot be enumerated could
                 # be this arm's invocation (or a wrong-target
                 # one) hiding from correlation; record it
@@ -596,8 +674,13 @@ ${d%/}
             fi
             bad=0
             for f in argv target exit-code; do
-                if [ -e "$d/$f" ] && { [ ! -f "$d/$f" ] || [ ! -r "$d/$f" ] \
-                    || [ -L "$d/$f" ]; }; then
+                # -L first and independently: -e is false for
+                # a dangling symlink, so gating on it would
+                # skip the symlink check and let unreadable
+                # evidence count as no dispatch.
+                if [ -L "$d/$f" ] \
+                    || { [ -e "$d/$f" ] \
+                        && { [ ! -f "$d/$f" ] || [ ! -r "$d/$f" ]; }; }; then
                     bad=1
                 fi
             done
@@ -605,10 +688,27 @@ ${d%/}
                 CAPTURE_UNREADABLE=1
                 continue
             fi
-            [ -f "$d/exit-code" ] && [ -f "$d/argv" ] && [ -f "$d/target" ] \
+            if [ ! -f "$d/argv" ] || [ ! -s "$d/argv" ]; then
+                # The shim writes argv first: a new capture
+                # without it is incomplete evidence, not an
+                # in-progress invocation.
+                CAPTURE_UNREADABLE=1
+                continue
+            fi
+            classify_argv "$d/argv" || {
+                CAPTURE_UNREADABLE=1
+                continue
+            }
+            case "$CLASS" in
+                lifecycle) continue ;;
+                build) recipe="$RECIPE" ;;
+                *)
+                    CAPTURE_UNREADABLE=1
+                    continue
+                    ;;
+            esac
+            [ -f "$d/exit-code" ] && [ -f "$d/target" ] \
                 || continue
-            budget_run_bounded 10 grep -qx -- '--root' "$d/argv" 2>/dev/null || continue
-            recipe="$(budget_run_bounded 10 tail -n 1 "$d/argv" 2>/dev/null)" || continue
             case "$recipe" in
                 */"$pkg.spec"|"$pkg.spec") ;;
                 *) continue ;;
@@ -626,7 +726,7 @@ ${d%/}
             fi
             CAPTURE_COUNT=$((CAPTURE_COUNT + 1))
             if [ -z "$CAPTURE_DIR" ] || [ "$d" -nt "$CAPTURE_DIR" ]; then
-                CAPTURE_DIR="${d%/}"
+                CAPTURE_DIR="$d"
             fi
         done
         if [ -n "$CAPTURE_DIR" ]; then
@@ -648,31 +748,61 @@ ${d%/}
 assert_no_capture() {
     # $1 = package. The unresolvable control must not dispatch
     # in either arm: a new capture for its recipe is a dispatch.
-    local pkg="$1" d recipe
-    if [ ! -r "$HARNESS_DIR/captures" ] || [ ! -x "$HARNESS_DIR/captures" ]; then
+    local pkg="$1" d recipe quoted
+    if [ -L "$HARNESS_DIR/captures" ] || [ ! -d "$HARNESS_DIR/captures" ] \
+        || [ ! -r "$HARNESS_DIR/captures" ] || [ ! -x "$HARNESS_DIR/captures" ]; then
         echo "run-harness: captures directory is unreadable; $pkg dispatch cannot be disproven" >&2
         return 1
     fi
-    for d in "$HARNESS_DIR"/captures/*/; do
-        [ -d "$d" ] || continue
+    for d in "$HARNESS_DIR"/captures/* \
+        "$HARNESS_DIR"/captures/.[!.]* \
+        "$HARNESS_DIR"/captures/..?*; do
+        [ -e "$d" ] || [ -L "$d" ] || continue
+        printf -v quoted '%q' "$d"
         case "
 $CAPTURES_BEFORE
 " in
             *"
-${d%/}
+$quoted
 "*) continue ;;
         esac
-        if [ -L "${d%/}" ] || [ ! -r "$d" ] || [ ! -x "$d" ]; then
+        if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -r "$d" ] || [ ! -x "$d" ]; then
             echo "run-harness: $pkg has an unreadable new capture $d; dispatch cannot be disproven" >&2
             return 1
         fi
-        if [ -e "$d/argv" ] && { [ ! -f "$d/argv" ] || [ ! -r "$d/argv" ] \
-            || [ -L "$d/argv" ]; }; then
+        # -L independently: -e is false for a dangling
+        # argv symlink (see find_capture).
+        if [ -L "$d/argv" ] \
+            || { [ -e "$d/argv" ] \
+                && { [ ! -f "$d/argv" ] || [ ! -r "$d/argv" ]; }; }; then
             echo "run-harness: $pkg has an unreadable new capture $d; dispatch cannot be disproven" >&2
             return 1
         fi
-        [ -f "$d/argv" ] || continue
-        recipe="$(budget_run_bounded 10 tail -n 1 "$d/argv" 2>/dev/null)" || continue
+        # The shim writes argv first, before delegating: a
+        # new capture without a non-empty argv is incomplete
+        # evidence, and incomplete evidence cannot disprove
+        # a dispatch. A build invocation (--root) whose
+        # recipe line is missing is the same.
+        if [ ! -s "$d/argv" ]; then
+            echo "run-harness: $pkg has an incomplete new capture $d; dispatch cannot be disproven" >&2
+            return 1
+        fi
+        # The classifier reads argv once and validates it;
+        # RECIPE comes from that single read, never a
+        # second tail whose result lifecycle and malformed
+        # shapes would discard.
+        classify_argv "$d/argv" || {
+            echo "run-harness: $pkg has an unreadable new capture $d; dispatch cannot be disproven" >&2
+            return 1
+        }
+        case "$CLASS" in
+            lifecycle) continue ;;
+            build) recipe="$RECIPE" ;;
+            *)
+                echo "run-harness: $pkg has an incomplete or contradictory new capture $d; dispatch cannot be disproven" >&2
+                return 1
+                ;;
+        esac
         case "$recipe" in
             */"$pkg.spec"|"$pkg.spec")
                 echo "run-harness: $pkg dispatched in this arm (capture $d), expected no job" >&2
@@ -911,14 +1041,17 @@ run_arm() {
         package_fail "$arm arm stand-up failed; its packages are not attempted"
         return 0
     fi
-    if [ ! -r "$HARNESS_DIR/captures" ] || [ ! -x "$HARNESS_DIR/captures" ]; then
+    if [ -L "$HARNESS_DIR/captures" ] || [ ! -d "$HARNESS_DIR/captures" ] \
+        || [ ! -r "$HARNESS_DIR/captures" ] || [ ! -x "$HARNESS_DIR/captures" ]; then
         package_fail "$arm arm capture snapshot failed after stand-up (captures directory unreadable); its packages are not attempted"
         return 0
     fi
     for pkg in "${PACKAGES[@]}"; do
         if [ "$pkg" = buildcrab-unresolvable ]; then
             CAPTURES_BEFORE="$arm_captures_before"
-            REQUESTED_AT="$(date +%s)"
+            # wait_unresolvable records requested_at at its
+            # rebuild request; clear any prior package's.
+            REQUESTED_AT=""
             TERM_JOB_END=""
             if ! wait_unresolvable; then
                 package_fail "$arm/$pkg: unresolvable proof failed (result '${TERM_RESULT:-absent}')"
@@ -950,7 +1083,7 @@ run_arm() {
             continue
         fi
         before="${SNAPSHOT_END:-0}"
-        REQUESTED_AT="$(date +%s)"
+        REQUESTED_AT=""
         TERM_RESULT=""
         TERM_JOB=""
         TERM_JOB_END=""
@@ -958,6 +1091,11 @@ run_arm() {
             package_fail "$arm/$pkg: wipe request failed; package not attempted"
             continue
         fi
+        # requested_at is the actual rebuild request time,
+        # recorded immediately before it (not before the
+        # baselines/wipe), and stays empty if an earlier
+        # step failed.
+        REQUESTED_AT="$(date +%s)"
         if ! request_rebuild "$pkg"; then
             package_fail "$arm/$pkg: rebuild request failed; package not attempted"
             continue
@@ -968,6 +1106,15 @@ run_arm() {
         exit_code=""
         if ! find_capture "$pkg" "$target"; then
             package_fail "$arm/$pkg: no capture for this arm; exit code unobserved"
+            # The unreadable/wrong-target evidence is why no
+            # capture could be accepted; report it instead of
+            # dropping the flags with the failure.
+            if [ "$CAPTURE_WRONG_TARGET" -ne 0 ]; then
+                package_fail "$arm/$pkg: a capture delegated to the wrong engine"
+            fi
+            if [ "$CAPTURE_UNREADABLE" -ne 0 ]; then
+                package_fail "$arm/$pkg: a new capture is unreadable or symlinked; capture evidence cannot be enumerated"
+            fi
         else
             if [ "$CAPTURE_WRONG_TARGET" -ne 0 ]; then
                 package_fail "$arm/$pkg: a capture delegated to the wrong engine"
@@ -982,7 +1129,11 @@ run_arm() {
                     exit_code=""
                     ;;
                 *)
-                    if [ "${#exit_code}" -gt 3 ]; then
+                    # Decimal range, not only length: 256-999
+                    # is three digits but no exit code (the
+                    # comparator domain is 0-255); diagnose
+                    # the invalid capture at its source.
+                    if [ "${#exit_code}" -gt 3 ] || [ "$exit_code" -gt 255 ]; then
                         package_fail "$arm/$pkg: capture exit code is not an exit code: '$exit_code'"
                         exit_code=""
                     fi
@@ -1015,12 +1166,17 @@ build_engine_binary() {
     # entries are recorded as dual-run evidence, not asserted,
     # so the claim decision reads them from the snapshot.
     local repo_root target_dir
-    repo_root="$(cd "$HARNESS_DIR/../.." && pwd)"
-    mkdir -p "$HARNESS_DIR/dualrun"
+    repo_root="$(cd "$HARNESS_DIR/../.." && pwd)" \
+        || fail "cannot resolve the repository root from $HARNESS_DIR"
+    mkdir -p "$HARNESS_DIR/dualrun" \
+        || fail "cannot create $HARNESS_DIR/dualrun"
     if [ -n "${BUILDCRAB_BIN:-}" ]; then
-        [ -x "$BUILDCRAB_BIN" ] \
-            || fail "BUILDCRAB_BIN is not executable: $BUILDCRAB_BIN"
-        cp "$BUILDCRAB_BIN" "$HARNESS_DIR/buildcrab"
+        # A directory satisfies -x alone; require a regular
+        # executable file, like the capture shim target.
+        { [ -f "$BUILDCRAB_BIN" ] && [ -x "$BUILDCRAB_BIN" ]; } \
+            || fail "BUILDCRAB_BIN is not an executable file: $BUILDCRAB_BIN"
+        cp "$BUILDCRAB_BIN" "$HARNESS_DIR/buildcrab" \
+            || fail "cannot copy prebuilt buildcrab $BUILDCRAB_BIN to $HARNESS_DIR/buildcrab"
     else
         command -v cargo >/dev/null \
             || fail "cargo not found; set BUILDCRAB_BIN to a prebuilt buildcrab"
@@ -1033,9 +1189,10 @@ build_engine_binary() {
             *) target_dir="$repo_root/$target_dir" ;;
         esac
         cp "$target_dir/release/buildcrab" "$HARNESS_DIR/buildcrab" \
-            || fail "built buildcrab binary not found under $target_dir/release"
+            || fail "cannot copy built buildcrab $target_dir/release/buildcrab to $HARNESS_DIR/buildcrab"
     fi
-    chmod +x "$HARNESS_DIR/buildcrab"
+    chmod +x "$HARNESS_DIR/buildcrab" \
+        || fail "cannot make copied buildcrab executable: $HARNESS_DIR/buildcrab"
     budget_run_bounded 60 "$HARNESS_DIR/buildcrab" info \
         "$HARNESS_DIR/dualrun/buildcrab-info.json" \
         || fail "copied buildcrab binary does not answer the info surface"

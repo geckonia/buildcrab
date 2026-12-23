@@ -32,6 +32,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fixture_model import MODELLED_ARCHES
 
 ARCHES = MODELLED_ARCHES
+# Bdep arch spellings are a wider domain than the OBS host
+# arch: a deb bdep carries amd64/all, an arch bdep
+# x86_64/any. They widen only the bdep arch attribute,
+# never ARCHES itself.
+BDEP_ARCHES = ARCHES | {"amd64", "arm64", "all", "any"}
 # Package status codes (status code in a result list): the
 # scheduler packstatus values, with a scheduled package
 # mapped through its job status to dispatching, building,
@@ -61,8 +66,18 @@ NON_PROVING_CODES = {"disabled", "excluded", "unknown"}
 _PACKAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+:/@%~-]*")
 _MD5_RE = re.compile(r"[0-9a-f]{32}")
+# A version component never carries a hyphen: rpm forbids
+# it, and evr_ok's one hyphen is the version/release
+# separator. The exception is a deb/arch bdep version or
+# release, where the scheduler prints the Debian upstream
+# spelling (4.16.0-2+really2.41.5) beside the separate
+# release; that scope is the bdep domain in
+# buildinfo_modelled, keyed on the expected backend.
 _VERSION_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._+~^]*[A-Za-z0-9]|[A-Za-z0-9]")
+_BDEP_VERSION_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._+~^-]*[A-Za-z0-9]|[A-Za-z0-9]")
+BACKENDS = {"rpm", "deb", "arch", "flatpak"}
 _FILE_COMPONENT_RE = re.compile(r"[A-Za-z0-9._+-]+")
 
 
@@ -81,12 +96,17 @@ def canonical_int(text, low, high):
     return value if low <= value <= high else None
 
 
-def version_ok(text):
-    """An rpm version or release: alnum-led, digit-bearing."""
+def version_ok(text, allow_hyphen=False):
+    """A version or release: alnum-led, digit-bearing.
+
+    allow_hyphen is the deb/arch bdep scope only (see
+    _BDEP_VERSION_RE); every rpm-shaped caller stays strict.
+    """
+    pattern = _BDEP_VERSION_RE if allow_hyphen else _VERSION_RE
     return (
         isinstance(text, str)
         and len(text) <= 64
-        and bool(_VERSION_RE.fullmatch(text))
+        and bool(pattern.fullmatch(text))
         and any("0" <= char <= "9" for char in text)
     )
 
@@ -178,7 +198,7 @@ def _dep_ok(text):
     )
 
 
-def _domain(kind, value):
+def _domain(kind, value, allow_hyphen=False):
     if kind == "token":
         return len(value) <= 512 and bool(_TOKEN_RE.fullmatch(value))
     if kind == "package":
@@ -195,8 +215,14 @@ def _domain(kind, value):
         return len(value) <= 512 and project_path_ok(value)
     if kind == "arch":
         return value in ARCHES
+    if kind == "bdep_arch":
+        return value in BDEP_ARCHES
+    if kind == "backend":
+        return value in BACKENDS
     if kind == "version":
         return version_ok(value)
+    if kind == "bdep_version":
+        return version_ok(value, allow_hyphen=allow_hyphen)
     if kind == "evr":
         return evr_ok(value)
     if kind == "md5":
@@ -222,13 +248,15 @@ def _domain(kind, value):
     return False
 
 
-def _attrs_modelled(element, modelled, required):
+def _attrs_modelled(element, modelled, required,
+                    allow_hyphen=False):
     if not set(element.attrib) <= set(modelled):
         return False
     if not required <= set(element.attrib):
         return False
-    return all(_domain(modelled[name], value)
-               for name, value in element.attrib.items())
+    return all(
+        _domain(modelled[name], value, allow_hyphen=allow_hyphen)
+        for name, value in element.attrib.items())
 
 
 def _text_free(element):
@@ -240,6 +268,7 @@ def _text_free(element):
 _IDENTITY_DOMAINS = {
     "project": "project", "repository": "package",
     "arch": "arch", "package": "obs_package",
+    "backend": "backend",
 }
 
 
@@ -447,7 +476,8 @@ _BI_BDEP_ATTRS = {
     "cbpreinstall": "bool", "cbinstall": "bool",
     "runscripts": "bool", "notmeta": "bool", "noinstall": "bool",
     "installonly": "bool", "sysroot": "bool", "epoch": "epoch",
-    "version": "version", "release": "version", "arch": "arch",
+    "version": "bdep_version", "release": "bdep_version",
+    "arch": "bdep_arch",
     "hdrmd5": "md5", "project": "project",
     "repository": "package", "repoarch": "arch",
     "binary": "file", "package": "obs_package",
@@ -475,7 +505,8 @@ def buildinfo_modelled(root, expect):
     the rest of it is.
     """
     if not _expect_ok(
-            expect, ("project", "repository", "arch", "package")):
+            expect, ("project", "repository", "arch", "package",
+                     "backend")):
         return False
     if root.tag != "buildinfo":
         return False
@@ -519,7 +550,9 @@ def buildinfo_modelled(root, expect):
         elif tag == "bdep":
             if len(child) or (child.text or "").strip():
                 return False
-            if not _attrs_modelled(child, _BI_BDEP_ATTRS, {"name"}):
+            if not _attrs_modelled(
+                    child, _BI_BDEP_ATTRS, {"name"},
+                    allow_hyphen=expect["backend"] in ("deb", "arch")):
                 return False
             key = (tag, child.get("name"), child.get("arch"),
                    child.get("project"), child.get("repository"))

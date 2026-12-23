@@ -1,0 +1,1262 @@
+#!/usr/bin/env python3
+"""Unit checks for snapshot-extract.py against fabricated binaries.
+
+The extractor is the evidence-integrity boundary: container
+members it cannot encode refuse by name instead of dropping
+silently (duplicate/extra ar members, wrong debian-binary,
+trailing garbage, symlinked control members, duplicate
+.PKGINFO), meta encoding is total (framed primary with
+mode and digest, percent-encoded member names, strict
+UTF-8 -- a mode difference, invalid bytes, or a crafted
+member name cannot collide with another artifact), payload
+rows encode entry type and device numbers, paths with
+spaces percent-encode, and every failure is a named
+nonzero exit with no partial pair -- including a failure
+at the second replace, which rolls the first target back,
+concatenated compression streams and tar archives read
+whole under the cumulative cap (many small streams in
+linear time) with trailing garbage and truncated later
+streams refusing, sparse members and pax keywords the
+evidence does not carry refusing by name (global-header
+and member extended-header records raw-framed, duplicate
+pax keywords and GNU longname/longlink bytes after the
+NUL refusing, malformed pax numerics named, never
+tracebacks), a tool leaving a
+grandchild holding its pipes timing out at the bound,
+and no hang on a FIFO. Run by the obs-harness CI job
+before the stack stand-up; no OBS needed.
+"""
+
+import bz2
+import gzip
+import hashlib
+import importlib.util
+import io
+import lzma
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location(
+    "snapshot_extract", HERE / "snapshot-extract.py"
+)
+extract_mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(extract_mod)
+
+CTRL = b"Package: buildcrab-hello\nVersion: 1.0\nArchitecture: all\n"
+PKGINFO = b"pkgname = buildcrab-hello\npkgver = 1.0-1\narch = any\n"
+
+
+def tar_bytes(members, mode="w:xz"):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode=mode) as tar:
+        for name, data, typ, link, dev, member_mode in members:
+            info = tarfile.TarInfo(name)
+            info.mode = (
+                member_mode if member_mode is not None
+                else 0o755 if typ == tarfile.DIRTYPE else 0o644
+            )
+            info.type = typ
+            info.linkname = link
+            if dev:
+                info.devmajor, info.devminor = dev
+            if typ == tarfile.REGTYPE:
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+            else:
+                tar.addfile(info)
+    return buf.getvalue()
+
+
+def member(name, data=b"", typ=tarfile.REGTYPE, link="", dev=None,
+           mode=None):
+    return (name, data, typ, link, dev, mode)
+
+
+def ar(members):
+    out = b"!<arch>\n"
+    for entry in members:
+        name, data = entry[0], entry[1]
+        ar_mode = entry[2] if len(entry) > 2 else 0o100644
+        header = (
+            f"{name:<16}{0:<12}{0:<6}{0:<6}{ar_mode:<8o}"
+            f"{len(data):<10}`\n"
+        ).encode()
+        assert len(header) == 60
+        out += header + data + (b"\n" if len(data) % 2 else b"")
+    return out
+
+
+def deb(control=None, data=None, version=b"2.0\n", extra=(),
+        trailing=b"", dup_control=None, control_name="control.tar.xz",
+        data_name="data.tar.xz"):
+    if control is None:
+        control = [member("./control", CTRL),
+                   member("./postinst", b"#!/bin/sh\n")]
+    if data is None:
+        data = [member("./usr/share/buildcrab-hello/hello.txt", b"hi\n")]
+    members = [("debian-binary", version),
+               (control_name, tar_bytes(control))]
+    if dup_control is not None:
+        members.append((control_name, tar_bytes(dup_control)))
+    members += list(extra)
+    members.append((data_name, tar_bytes(data)))
+    return ar(members) + trailing
+
+
+def arch(members, mode="w:gz"):
+    return tar_bytes(members, mode=mode)
+
+
+def raw_header(name, size, typeflag=b"0", mode=0o644, extra=None):
+    """One raw ustar header block, for shapes tarfile's
+    writer cannot emit (sparse, global pax, crafted fields)."""
+    block = bytearray(512)
+    encoded = name.encode()
+    block[0:len(encoded)] = encoded
+    block[100:108] = b"%07o\0" % mode
+    block[108:116] = b"%07o\0" % 0
+    block[116:124] = b"%07o\0" % 0
+    block[124:136] = b"%011o\0" % size
+    block[136:148] = b"%011o\0" % 0
+    block[148:156] = b"        "
+    block[156:157] = typeflag
+    block[257:263] = b"ustar\0"
+    block[263:265] = b"00"
+    for offset, value in extra or ():
+        block[offset:offset + len(value)] = value
+    block[148:156] = b"%06o\0 " % sum(block)
+    return bytes(block)
+
+
+def raw_member(name, data, typeflag=b"0", mode=0o644, extra=None):
+    return raw_header(name, len(data), typeflag, mode, extra) \
+        + data + b"\0" * (-len(data) % 512)
+
+
+def pax_records(records):
+    out = b""
+    for keyword, value in records:
+        record = f" {keyword}={value}\n".encode()
+        length = len(record) + 1
+        while len(str(length)) + len(record) != length:
+            length = len(str(length)) + len(record)
+        out += str(length).encode() + record
+    return out
+
+
+tmp = Path(tempfile.mkdtemp())
+try:
+    def extract_bytes(name, data):
+        path = tmp / name
+        path.write_bytes(data)
+        return extract_mod.extract(path)
+
+    def refuses(name, data, want):
+        try:
+            got = extract_bytes(name, data)
+        except extract_mod.ExtractError as error:
+            assert want in str(error), (name, want, error)
+            return
+        raise AssertionError(f"{name}: want refusal {want!r}, got {got!r}")
+
+    # Clean deb: control meta plus maintainer-script digest,
+    # payload row encodes the file type.
+    meta, rows = extract_bytes("clean.deb", deb())
+    assert "Package: buildcrab-hello" in meta, meta
+    digest = hashlib.sha256(b"#!/bin/sh\n").hexdigest()
+    assert f"Control-File: postinst 0644 {digest}" in meta, meta
+    assert meta.startswith(
+        f"Control-Meta: {len(CTRL)} 0644 "
+        f"{hashlib.sha256(CTRL).hexdigest()}\n"
+    ), meta
+    for ar_name in ("control.tar.xz", "data.tar.xz", "debian-binary"):
+        assert f"Ar-Member: {ar_name} 0644" in meta, meta
+    assert rows == [
+        "/usr/share/buildcrab-hello/hello.txt f 3 0644 "
+        + hashlib.sha256(b"hi\n").hexdigest()
+    ], rows
+
+    # A second control archive is a duplicate ar member,
+    # never a choice between two control files.
+    refuses("dup.deb",
+            deb(dup_control=[member("./control", CTRL)]),
+            "duplicate ar member")
+    # Meta encoding is total: mode differences diff, invalid
+    # UTF-8 refuses instead of collapsing through replacement
+    # characters, and a crafted member name percent-encodes
+    # instead of forging an evidence line.
+    meta_755, _ = extract_bytes("m.deb", deb(control=[
+        member("./control", CTRL),
+        member("./postinst", b"#!/bin/sh\n", mode=0o755),
+    ]))
+    assert meta_755 != meta, meta_755
+    assert "Control-File: postinst 0755" in meta_755, meta_755
+    meta_ctrl_755, _ = extract_bytes("m.deb", deb(control=[
+        member("./control", CTRL, mode=0o755),
+        member("./postinst", b"#!/bin/sh\n"),
+    ]))
+    assert meta_ctrl_755 != meta, meta_ctrl_755
+    assert meta_ctrl_755.startswith(
+        f"Control-Meta: {len(CTRL)} 0755 "
+    ), meta_ctrl_755
+    ar_mode_meta, _ = extract_bytes("m.deb", ar([
+        ("debian-binary", b"2.0\n", 0o100755),
+        ("control.tar.xz", tar_bytes([member("./control", CTRL)])),
+        ("data.tar.xz", tar_bytes([member("./x", b"hi")])),
+    ]))
+    assert "Ar-Member: debian-binary 0755" in ar_mode_meta, ar_mode_meta
+    refuses("m.deb",
+            deb(control=[member("./control",
+                                CTRL + b"Description: \xff\n")]),
+            "not valid UTF-8")
+    refuses("m.deb",
+            deb(control=[member("./control",
+                                CTRL + b"Description: \xfe\n")]),
+            "not valid UTF-8")
+    refuses("m.deb", deb(control=[member("./control", b"")]),
+            "is empty")
+    post, pre = b"post-content", b"pre-content"
+    evil_name = (
+        f"postinst {hashlib.sha256(post).hexdigest()}"
+        "\nControl-File: prerm"
+    )
+    evil_meta, _ = extract_bytes("m.deb", deb(control=[
+        member("./control", CTRL), member("./" + evil_name, pre),
+    ]))
+    stock_meta, _ = extract_bytes("m.deb", deb(control=[
+        member("./control", CTRL),
+        member("./postinst", post), member("./prerm", pre),
+    ]))
+    assert evil_meta != stock_meta, (evil_meta, stock_meta)
+    assert "postinst%20" in evil_meta, evil_meta
+    assert "%0AControl-File:%20prerm" in evil_meta, evil_meta
+    # Root entries are evidence: the data tar root directory
+    # is a payload row, the control tar root a mode line.
+    root_meta, root_rows = extract_bytes("m.deb", deb(
+        control=[member("./", b"", tarfile.DIRTYPE, mode=0o700),
+                 member("./control", CTRL)],
+        data=[member("./", b"", tarfile.DIRTYPE),
+              member("./usr/x", b"hi\n")],
+    ))
+    assert "Control-File: . 0700 -" in root_meta, root_meta
+    assert "/ d 0 0755 -" in root_rows, root_rows
+
+    # Container-member evidence is never dropped silently.
+    evil_ctrl = [member("./control", b"Package: evil\nVersion: 9\n")]
+    refuses("v.deb", deb(version=b"9.9\n"), "debian-binary is not 2.0")
+    refuses("v.deb", deb(version=b"2.0"), "debian-binary is not 2.0")
+    refuses("v.deb", deb(extra=[("evil.txt", b"evil")]),
+            "ar members are not exactly")
+    refuses("v.deb", deb(extra=[("_gpgorigin", b"sig")]),
+            "ar members are not exactly")
+    refuses("v.deb", deb(trailing=b"GARBAGE!"), "trailing garbage")
+    refuses("v.deb", deb(trailing=b"\n"), "trailing garbage")
+    # Duplicate control tar, evil first: last-wins would hide it.
+    dup = ar([
+        ("debian-binary", b"2.0\n"),
+        ("control.tar.xz", tar_bytes(evil_ctrl)),
+        ("control.tar.xz", tar_bytes([member("./control", CTRL)])),
+        ("data.tar.xz", tar_bytes([member("./x", b"hi")])),
+    ])
+    refuses("v.deb", dup, "duplicate ar member")
+    # Second control tar under another compression is extra.
+    refuses("v.deb",
+            deb(extra=[("control.tar.gz",
+                        tar_bytes(evil_ctrl, mode="w:gz"))]),
+            "ar members are not exactly")
+    refuses("v.deb", deb(control=[member("./control", b"Package: evil\n"),
+                                  member("./control", CTRL)]),
+            "duplicate tar member")
+    refuses("v.deb",
+            deb(control=[member("./control", CTRL),
+                         member("./postinst", b"", tarfile.SYMTYPE,
+                                "/bin/evil")]),
+            "is not a regular file")
+    refuses("v.deb",
+            deb(control=[member("./control", b"", tarfile.SYMTYPE,
+                                "/bin/evil")]),
+            "is not a regular file")
+    refuses("v.deb", deb(control=[member("./postinst", b"x")]),
+            "lacks the control file")
+    refuses("v.deb", deb(control_name="control.tar.lz4"),
+            "unsupported tar compression")
+    # Payload shape: duplicate and traversal paths refuse.
+    refuses("v.deb",
+            deb(data=[member("./usr/x", b"a"), member("./usr/x", b"b")]),
+            "duplicate tar member")
+    refuses("v.deb",
+            deb(data=[member("./usr/x", b"a"), member("/usr/x", b"b")]),
+            "duplicate payload path")
+    refuses("v.deb", deb(data=[member("../etc/passwd", b"x")]),
+            "not normalized")
+    refuses("v.deb", deb(data=[member("./usr//x", b"x")]),
+            "not normalized")
+    refuses("v.deb", deb(data=[member("./usr/./x", b"x")]),
+            "not normalized")
+
+    # Payload rows encode type, rdev, and link kind; paths
+    # with spaces percent-encode instead of splitting.
+    meta, rows = extract_bytes("types.deb", deb(data=[
+        member("./usr/share/x", b"", tarfile.DIRTYPE),
+        member("./usr/share/x/hello world.txt", b"hi\n"),
+        member("./usr/share/x/link", b"", tarfile.SYMTYPE, "hello world.txt"),
+        member("./usr/share/x/hard", b"", tarfile.LNKTYPE,
+               "usr/share/x/hello world.txt"),
+        member("./usr/share/x/fifo", b"", tarfile.FIFOTYPE),
+        member("./usr/share/x/null", b"", tarfile.CHRTYPE, "", (1, 3)),
+        member("./usr/share/x/zero", b"", tarfile.CHRTYPE, "", (1, 5)),
+        member("./usr/share/x/sda", b"", tarfile.BLKTYPE, "", (8, 0)),
+    ]))
+    assert rows == sorted(rows), rows
+    by_path = {row.split()[0]: row for row in rows}
+    assert by_path["/usr/share/x"].split()[1] == "d", rows
+    assert "/usr/share/x/hello%20world.txt f 3 0644 " in \
+        by_path["/usr/share/x/hello%20world.txt"], rows
+    assert by_path["/usr/share/x/link"].endswith(
+        " l 0 0644 - hello%20world.txt"), rows
+    assert by_path["/usr/share/x/hard"].split()[1] == "h", rows
+    assert by_path["/usr/share/x/fifo"].split()[1] == "p", rows
+    assert by_path["/usr/share/x/null"].endswith(" c 0 0644 - 1,3"), rows
+    assert by_path["/usr/share/x/zero"].endswith(" c 0 0644 - 1,5"), rows
+    assert by_path["/usr/share/x/sda"].endswith(" b 0 0644 - 8,0"), rows
+    assert len(set(rows)) == len(rows), rows
+
+    # Arch: duplicate metadata, symlinked metadata, and
+    # unmodelled dotfile members refuse; .MTREE/.BUILDINFO
+    # are the only skipped members and must be regular.
+    payload = [member("usr/share/buildcrab-hello/hello.txt", b"hi\n")]
+    meta, rows = extract_bytes(
+        "clean.pkg.tar.gz",
+        arch([member(".PKGINFO", PKGINFO),
+              member(".INSTALL", b"post_install() { :; }\n"),
+              member(".MTREE", b"#mtree"),
+              member(".BUILDINFO", b"builddir = /x")] + payload),
+    )
+    assert "pkgname = buildcrab-hello" in meta, meta
+    assert meta.startswith(
+        f"pkginfo = {len(PKGINFO)} 0644 "
+        f"{hashlib.sha256(PKGINFO).hexdigest()}\n"
+    ), meta
+    install_digest = hashlib.sha256(
+        b"post_install() { :; }\n"
+    ).hexdigest()
+    assert f"install-script = 0644 {install_digest}" in meta, meta
+    assert "skipped-member = .BUILDINFO 0644" in meta, meta
+    assert "skipped-member = .MTREE 0644" in meta, meta
+    # Mode evidence: .INSTALL, .PKGINFO, and skipped-member
+    # modes diff; invalid UTF-8 .PKGINFO refuses.
+    meta_install_755, _ = extract_bytes(
+        "m.pkg.tar.gz",
+        arch([member(".PKGINFO", PKGINFO),
+              member(".INSTALL", b"post_install() { :; }\n",
+                     mode=0o755)] + payload),
+    )
+    assert "install-script = 0755" in meta_install_755
+    assert meta_install_755 != meta
+    meta_pkginfo_755, _ = extract_bytes(
+        "m.pkg.tar.gz",
+        arch([member(".PKGINFO", PKGINFO, mode=0o755)] + payload),
+    )
+    assert meta_pkginfo_755.startswith(
+        f"pkginfo = {len(PKGINFO)} 0755 "
+    ), meta_pkginfo_755
+    meta_mtree_755, _ = extract_bytes(
+        "m.pkg.tar.gz",
+        arch([member(".PKGINFO", PKGINFO),
+              member(".MTREE", b"#mtree", mode=0o755)] + payload),
+    )
+    assert "skipped-member = .MTREE 0755" in meta_mtree_755
+    refuses("m.pkg.tar.gz",
+            arch([member(".PKGINFO", PKGINFO + b"pkgdesc = \xff\n")]
+                 + payload),
+            "not valid UTF-8")
+    refuses("m.pkg.tar.gz",
+            arch([member(".PKGINFO", b"")] + payload), "is empty")
+    assert rows[0].split()[1] == "f", rows
+    refuses("v.pkg.tar.gz",
+            arch([member(".PKGINFO", b"pkgname = evil\n"),
+                  member(".PKGINFO", PKGINFO)] + payload),
+            "duplicate tar member")
+    refuses("v.pkg.tar.gz",
+            arch([member(".PKGINFO", PKGINFO),
+                  member(".INSTALL", b"evil"),
+                  member(".INSTALL", b"good")] + payload),
+            "duplicate tar member")
+    refuses("v.pkg.tar.gz",
+            arch([member(".PKGINFO", b"", tarfile.SYMTYPE, "/bin/evil")]
+                 + payload),
+            "is not a regular file")
+    refuses("v.pkg.tar.gz",
+            arch([member(".PKGINFO", PKGINFO),
+                  member(".INSTALL", b"", tarfile.SYMTYPE, "/bin/evil")]
+                 + payload),
+            "is not a regular file")
+    refuses("v.pkg.tar.gz",
+            arch([member(".PKGINFO", PKGINFO),
+                  member(".MTREE", b"a"), member(".MTREE", b"b")]
+                 + payload),
+            "duplicate tar member")
+    refuses("v.pkg.tar.gz",
+            arch([member(".PKGINFO", PKGINFO),
+                  member(".CHANGELOG", b"evil")] + payload),
+            "unmodelled metadata member")
+    refuses("v.pkg.tar.gz", arch(payload), "lacks .PKGINFO")
+
+    # Concatenated streams and archives are read whole: a
+    # second gzip/xz/bz2/zstd stream, a tar split across
+    # stream members, and a second tar archive after the
+    # first end marker all carry evidence, while trailing
+    # garbage, a truncated later stream, and non-zero tar
+    # padding refuse instead of dropping silently.
+    plain1 = tar_bytes(
+        [member(".PKGINFO", PKGINFO), member("usr/a", b"a\n")],
+        mode="w:",
+    )
+    plain2 = tar_bytes([member("usr/b", b"b\n")], mode="w:")
+    for ext, compress in (("gz", gzip.compress),
+                          ("xz", lzma.compress)):
+        meta, rows = extract_bytes(
+            f"multi.pkg.tar.{ext}",
+            compress(plain1) + compress(plain2),
+        )
+        assert [row.split()[0] for row in rows] == ["/usr/a", "/usr/b"], \
+            (ext, rows)
+        meta, rows = extract_bytes(
+            f"split.pkg.tar.{ext}",
+            compress(plain1[:700]) + compress(plain1[700:]),
+        )
+        assert [row.split()[0] for row in rows] == ["/usr/a"], (ext, rows)
+        refuses(f"v.pkg.tar.{ext}",
+                compress(plain1) + b"junkjunk",
+                "not a readable tar")
+        refuses(f"v.pkg.tar.{ext}",
+                compress(plain1) + compress(plain2)[:6],
+                "not a readable tar")
+        refuses(f"v.pkg.tar.{ext}",
+                compress(plain1 + b"X" * 512),
+                "trailing garbage")
+        refuses(f"v.pkg.tar.{ext}",
+                compress(b"X" * 10240),
+                "trailing garbage")
+    # Xz stream padding between streams is format padding;
+    # a non-multiple-of-four zero run is trailing garbage.
+    meta, rows = extract_bytes(
+        "pad.pkg.tar.xz",
+        lzma.compress(plain1) + b"\0" * 4 + lzma.compress(plain2),
+    )
+    assert [row.split()[0] for row in rows] == ["/usr/a", "/usr/b"], rows
+    refuses("v.pkg.tar.xz",
+            lzma.compress(plain1) + b"\0" * 2 + lzma.compress(plain2),
+            "trailing garbage")
+    refuses("v.pkg.tar.gz",
+            gzip.compress(plain1) + b"\0" * 4,
+            "not a readable tar")
+    # Deb nested tars: bz2 data streams concatenate, plain
+    # data archives concatenate, garbage-only plain data
+    # refuses instead of extracting as an empty payload.
+    data1 = tar_bytes([member("./usr/a", b"a\n")], mode="w:")
+    data2 = tar_bytes([member("./usr/b", b"b\n")], mode="w:")
+    meta, rows = extract_bytes("multi.deb", ar([
+        ("debian-binary", b"2.0\n"),
+        ("control.tar.gz",
+         gzip.compress(tar_bytes([member("./control", CTRL)],
+                                 mode="w:"))),
+        ("data.tar.bz2", bz2.compress(data1) + bz2.compress(data2)),
+    ]))
+    assert [row.split()[0] for row in rows] == ["/usr/a", "/usr/b"], rows
+    refuses("v.deb", ar([
+        ("debian-binary", b"2.0\n"),
+        ("control.tar.xz", tar_bytes([member("./control", CTRL)])),
+        ("data.tar.bz2", bz2.compress(data1) + b"junkjunk"),
+    ]), "not a readable tar")
+    refuses("v.deb", ar([
+        ("debian-binary", b"2.0\n"),
+        ("control.tar.xz", tar_bytes([member("./control", CTRL)])),
+        ("data.tar.bz2",
+         bz2.compress(data1) + bz2.compress(data2)[:6]),
+    ]), "not a readable tar")
+    meta, rows = extract_bytes("multi.deb", ar([
+        ("debian-binary", b"2.0\n"),
+        ("control.tar.xz", tar_bytes([member("./control", CTRL)])),
+        ("data.tar", data1 + data2),
+    ]))
+    assert [row.split()[0] for row in rows] == ["/usr/a", "/usr/b"], rows
+    refuses("v.deb", ar([
+        ("debian-binary", b"2.0\n"),
+        ("control.tar.xz", tar_bytes([member("./control", CTRL)])),
+        ("data.tar", b"X" * 10240),
+    ]), "trailing garbage")
+    # Non-zero member padding is hidden content: usr/a data
+    # sits at 1536 in plain1 (.PKGINFO header+data, usr/a
+    # header), so byte 1538 is its first padding byte.
+    padded = plain1[:1538] + b"X" + plain1[1539:]
+    refuses("v.pkg.tar.gz", gzip.compress(padded),
+            "padding is not zero")
+    if shutil.which("zstd"):
+        def zstd_bytes(data):
+            return subprocess.run(
+                ["zstd", "-c", "-q"], input=data,
+                capture_output=True, check=True,
+            ).stdout
+        meta, rows = extract_bytes(
+            "multi.pkg.tar.zst",
+            zstd_bytes(plain1) + zstd_bytes(plain2),
+        )
+        assert [row.split()[0] for row in rows] == ["/usr/a", "/usr/b"], \
+            rows
+        refuses("v.pkg.tar.zst",
+                zstd_bytes(plain1) + b"junkjunk", "zstd")
+
+    # Many small concatenated streams cost linear work:
+    # feeding the whole remainder per stream copies the
+    # unconsumed tail every time (200k empty gzip streams
+    # took ~19s that way, past the driver budget at the
+    # evidence cap). Chunked feeding from a tracked offset
+    # reads them in well under the bound, and a real stream
+    # after many empty ones still carries its evidence.
+    started = time.monotonic()
+    assert extract_mod.decompress_capped(
+        "x.pkg.tar.gz", gzip.compress(b"") * 200000
+    ) == b""
+    assert time.monotonic() - started < 10, \
+        "many small streams are not linear"
+    meta, rows = extract_bytes(
+        "many.pkg.tar.gz",
+        gzip.compress(b"") * 1000 + gzip.compress(plain1),
+    )
+    assert [row.split()[0] for row in rows] == ["/usr/a"], rows
+    # Xz stream padding past one feed chunk is still format
+    # padding; a non-multiple-of-four run still refuses.
+    meta, rows = extract_bytes(
+        "pad.pkg.tar.xz",
+        lzma.compress(plain1) + b"\0" * 8192 + lzma.compress(plain2),
+    )
+    assert [row.split()[0] for row in rows] == ["/usr/a", "/usr/b"], rows
+    refuses("v.pkg.tar.xz",
+            lzma.compress(plain1) + b"\0" * 8194 + lzma.compress(plain2),
+            "trailing garbage")
+    # A member larger than the feed chunk extracts whole.
+    big_content = bytes(range(256)) * 400
+    meta, rows = extract_bytes(
+        "big.pkg.tar.gz",
+        arch([member(".PKGINFO", PKGINFO),
+              member("usr/big", big_content)]),
+    )
+    assert rows == [
+        f"/usr/big f {len(big_content)} 0644 "
+        + hashlib.sha256(big_content).hexdigest()
+    ], rows
+
+    # Sparse members refuse by name in every position and
+    # shape (pax 1.0 last or not, GNU type S), never as a
+    # truncated/overlap artifact of expanded-size coverage
+    # math; an unmodelled type in a metadata member refuses
+    # like one in the payload.
+    sparse_records = [
+        ("GNU.sparse.major", "1"), ("GNU.sparse.minor", "0"),
+        ("GNU.sparse.name", "usr/sparse"),
+        ("GNU.sparse.realsize", "100005"),
+    ]
+    sparse_stored = b"2\n0\n5\n100000\n5\n".ljust(512, b"\0") \
+        + b"helloworld"
+    sparse_pax = raw_member(
+        "./PaxHeaders/s", pax_records(sparse_records), b"x"
+    ) + raw_member("./GNUSparseFile.0", sparse_stored)
+    pkginfo_raw = raw_member(".PKGINFO", PKGINFO)
+    refuses("v.pkg.tar.gz",
+            gzip.compress(pkginfo_raw + sparse_pax + b"\0" * 1024),
+            "sparse tar member")
+    refuses("v.pkg.tar.gz",
+            gzip.compress(pkginfo_raw + sparse_pax
+                          + raw_member("usr/a", b"a\n")
+                          + b"\0" * 1024),
+            "sparse tar member")
+    sparse_entries = b"%011o\0%011o\0" % (0, 5) \
+        + b"%011o\0%011o\0" % (100000, 5)
+    refuses("v.pkg.tar.gz",
+            gzip.compress(
+                pkginfo_raw
+                + raw_member("usr/sparse", b"helloworld", b"S",
+                             extra=[(386, sparse_entries),
+                                    (482, b"\0"),
+                                    (483, b"%011o\0" % 100005)])
+                + raw_member("usr/a", b"a\n") + b"\0" * 1024),
+            "sparse tar member")
+    refuses("v.pkg.tar.gz",
+            gzip.compress(raw_member(".PKGINFO", PKGINFO, b"7")
+                          + raw_member("usr/a", b"a\n")
+                          + b"\0" * 1024),
+            "unsupported tar type")
+
+    # Pax totality: keywords the evidence does not carry
+    # refuse (member comment/custom/xattr/hdrcharset, a
+    # global header's arbitrary or unmodelled records),
+    # excluded clock/user keywords extract, malformed
+    # numeric values refuse, and malformed pax numerics
+    # tarfile itself chokes on are named refusals, never
+    # ValueError/OverflowError tracebacks (refuses() only
+    # accepts ExtractError, so an escape fails the test).
+    def pax_member(records):
+        return gzip.compress(
+            pkginfo_raw
+            + raw_member("PaxHeaders/a", pax_records(records), b"x")
+            + raw_member("usr/a", b"a\n") + b"\0" * 1024
+        )
+    for records in (
+        [("comment", "hidden")],
+        [("evil", "hidden")],
+        [("SCHILY.xattr.user.evil", "hidden")],
+        [("hdrcharset", "BINARY")],
+        [("mtime", "abc")],
+        [("uid", "abc")],
+    ):
+        refuses("v.pkg.tar.gz", pax_member(records), "pax")
+    meta, rows = extract_bytes(
+        "ok.pkg.tar.gz", pax_member([("atime", "123.5"),
+                                     ("uname", "builder")])
+    )
+    assert [row.split()[0] for row in rows] == ["/usr/a"], rows
+    refuses("v.pkg.tar.gz",
+            pax_member([("size", "99999999999999999999")]),
+            "not a readable tar")
+    refuses("v.pkg.tar.gz",
+            pax_member([("GNU.sparse.major", "1"),
+                        ("GNU.sparse.minor", "0"),
+                        ("GNU.sparse.name", "usr/a"),
+                        ("GNU.sparse.realsize", "abc")]),
+            "not a readable tar")
+    base_raw = pkginfo_raw + raw_member("usr/a", b"a\n") + b"\0" * 1024
+    xgl_arbitrary = raw_member(
+        "global", b"ARBITRARY HIDDEN BYTES NOT PAX", b"g"
+    )
+    refuses("v.pkg.tar.gz",
+            gzip.compress(xgl_arbitrary + base_raw),
+            "pax global header")
+    refuses("v.pkg.tar.gz",
+            gzip.compress(pkginfo_raw + b"\0" * 1024
+                          + xgl_arbitrary + b"\0" * 1024),
+            "pax global header")
+    refuses("v.pkg.tar.gz",
+            gzip.compress(
+                raw_member("global",
+                           pax_records([("comment", "hidden")]), b"g")
+                + base_raw),
+            "pax global header")
+    refuses("v.pkg.tar.gz",
+            gzip.compress(
+                raw_member("global",
+                           pax_records([("path", "evil")]), b"g")
+                + base_raw),
+            "pax global header")
+    meta, rows = extract_bytes(
+        "ok.pkg.tar.gz",
+        gzip.compress(
+            raw_member("global", pax_records([("mtime", "123")]), b"g")
+            + base_raw),
+    )
+    assert [row.split()[0] for row in rows] == ["/usr/a"], rows
+    # Member pax/GNU longname raw framing: tarfile folds an
+    # x/X extended header and L/K longname/longlink into the
+    # following member, collapsing duplicate pax keywords
+    # (last wins) and stopping the long name at its first
+    # NUL, so the raw folded headers are validated like a
+    # global header's records: duplicate keywords, bytes
+    # after the records or the NUL, non-zero padding, a
+    # repeated folded header, and a modelled field carried
+    # by both mechanisms refuse instead of hiding the
+    # overridden value. Clean longname/longlink/pax-path
+    # members and a global header before the extended
+    # header still extract.
+    for records in (
+        [("path", "usr/evil"), ("path", "usr/a")],
+        [("size", "999"), ("size", "2")],
+        [("linkpath", "evil"), ("linkpath", "tgt")],
+        [("atime", "1"), ("atime", "2")],
+    ):
+        refuses("v.pkg.tar.gz", pax_member(records),
+                "repeats pax keyword")
+    def raw_chain(*parts, member_raw=None):
+        return gzip.compress(
+            pkginfo_raw + b"".join(parts)
+            + (member_raw if member_raw is not None
+               else raw_member("usr/a", b"a\n"))
+            + b"\0" * 1024
+        )
+    def x_header(records, typeflag=b"x"):
+        return raw_member(
+            "PaxHeaders/a", pax_records(records), typeflag
+        )
+    def long_header(data, typeflag):
+        return raw_member("././@LongLink", data, typeflag)
+    link_raw = raw_member("usr/link", b"", b"2",
+                          extra=[(157, b"tgt")])
+    # Chained GNU longname headers recurse inside tarfile;
+    # the RecursionError is the named unreadable-tar
+    # refusal, not a traceback.
+    refuses("v.pkg.tar.gz",
+            raw_chain(*[long_header(b"usr/long\0", b"L")] * 2000),
+            "not a readable tar")
+    refuses("v.pkg.tar.gz",
+            raw_chain(x_header(
+                [("path", "usr/evil"), ("path", "usr/a")], b"X")),
+            "repeats pax keyword")
+    refuses("v.pkg.tar.gz",
+            gzip.compress(
+                x_header([("path", "evil"), ("path", ".PKGINFO")])
+                + pkginfo_raw + raw_member("usr/a", b"a\n")
+                + b"\0" * 1024),
+            "repeats pax keyword")
+    atime_records = pax_records([("atime", "1")])
+    refuses("v.pkg.tar.gz",
+            raw_chain(raw_member(
+                "PaxHeaders/a", atime_records + b"\0JUNK", b"x")),
+            "bytes after its records")
+    refuses("v.pkg.tar.gz",
+            raw_chain(
+                raw_header("PaxHeaders/a", len(atime_records), b"x")
+                + atime_records + b"\0JUNK"
+                + b"\0" * (512 - len(atime_records) - 5)),
+            "padding is not zero")
+    path_records = pax_records([("path", "usr/b")])
+    refuses("v.pkg.tar.gz",
+            raw_chain(
+                raw_header("PaxHeaders/a", 5, b"x")
+                + path_records
+                + b"\0" * (512 - len(path_records))),
+            "not valid pax records")
+    refuses("v.pkg.tar.gz",
+            raw_chain(x_header([("path", "usr/evil")]),
+                      x_header([("path", "usr/a")])),
+            "pax extended header")
+    refuses("v.pkg.tar.gz",
+            raw_chain(x_header([("atime", "1")]),
+                      x_header([("path", "usr/b")])),
+            "pax extended header")
+    for data, typeflag, member_raw, want in (
+        (b"usr/long\0HIDDEN", b"L", None, "longname"),
+        (b"tgt\0HIDDEN", b"K", link_raw, "longlink"),
+        (b"usr/long", b"L", None, "longname"),
+        (b"tgt", b"K", link_raw, "longlink"),
+        (b"\0", b"L", None, "longname"),
+        (b"\0", b"K", link_raw, "longlink"),
+    ):
+        refuses("v.pkg.tar.gz",
+                raw_chain(long_header(data, typeflag),
+                          member_raw=member_raw),
+                want)
+    for data, typeflag, member_raw in (
+        (b"usr/long\0", b"L", None),
+        (b"tgt\0", b"K", link_raw),
+    ):
+        refuses("v.pkg.tar.gz",
+                raw_chain(
+                    raw_header("././@LongLink", len(data), typeflag)
+                    + data + b"\0JUNK"
+                    + b"\0" * (512 - len(data) - 5),
+                    member_raw=member_raw),
+                "padding is not zero")
+    refuses("v.pkg.tar.gz",
+            raw_chain(long_header(b"usr/evil\0", b"L"),
+                      long_header(b"usr/long\0", b"L")),
+            "longname")
+    refuses("v.pkg.tar.gz",
+            raw_chain(long_header(b"evil\0", b"K"),
+                      long_header(b"tgt\0", b"K"),
+                      member_raw=link_raw),
+            "longlink")
+    for parts, member_raw in (
+        ((long_header(b"usr/long\0", b"L"),
+          x_header([("path", "usr/a")])), None),
+        ((x_header([("path", "usr/a")]),
+          long_header(b"usr/long\0", b"L")), None),
+        ((long_header(b"tgt\0", b"K"),
+          x_header([("linkpath", "tgt")])), link_raw),
+        ((x_header([("linkpath", "tgt")]),
+          long_header(b"tgt\0", b"K")), link_raw),
+    ):
+        refuses("v.pkg.tar.gz",
+                raw_chain(*parts, member_raw=member_raw), "both")
+    for parts in (
+        (x_header([("atime", "1")]),
+         raw_member("global", pax_records([("path", "evil")]),
+                    b"g")),
+        (x_header([("atime", "1")]),
+         raw_member("global",
+                    pax_records([("comment", "hidden")]), b"g")),
+        (long_header(b"usr/long\0", b"L"),
+         raw_member("global", pax_records([("path", "evil")]),
+                    b"g")),
+        (x_header([("atime", "1")]),
+         raw_member("global",
+                    pax_records([("mtime", "1"), ("mtime", "2")]),
+                    b"g")),
+    ):
+        refuses("v.pkg.tar.gz", raw_chain(*parts),
+                "pax global header")
+    long_name = "usr/" + "a" * 120
+    meta, rows = extract_bytes(
+        "ok.pkg.tar.gz",
+        raw_chain(long_header(long_name.encode() + b"\0\0\0",
+                              b"L")),
+    )
+    assert [row.split()[0] for row in rows] == ["/" + long_name], \
+        rows
+    meta, rows = extract_bytes(
+        "ok.pkg.tar.gz",
+        raw_chain(long_header(b"long/target\0", b"K"),
+                  member_raw=link_raw),
+    )
+    assert rows[0].endswith(" long/target"), rows
+    meta, rows = extract_bytes(
+        "ok.pkg.tar.gz",
+        raw_chain(long_header(b"usr/longlink\0", b"L"),
+                  long_header(b"long/target\0", b"K"),
+                  member_raw=link_raw),
+    )
+    assert rows[0].startswith("/usr/longlink l "), rows
+    assert rows[0].endswith(" long/target"), rows
+    meta, rows = extract_bytes(
+        "ok.pkg.tar.gz",
+        raw_chain(long_header(b"usr/dir/\0", b"L"),
+                  member_raw=raw_member("usr/dir", b"", b"5")),
+    )
+    assert [row.split()[:2] for row in rows] == [["/usr/dir", "d"]], \
+        rows
+    meta, rows = extract_bytes(
+        "ok.pkg.tar.gz",
+        raw_chain(x_header([("path", "usr/b")])),
+    )
+    assert [row.split()[0] for row in rows] == ["/usr/b"], rows
+    meta, rows = extract_bytes(
+        "ok.pkg.tar.gz",
+        raw_chain(
+            raw_member("global", pax_records([("mtime", "1")]),
+                       b"g"),
+            x_header([("atime", "1"), ("path", "usr/b")])),
+    )
+    assert [row.split()[0] for row in rows] == ["/usr/b"], rows
+    meta, rows = extract_bytes(
+        "ok.pkg.tar.gz",
+        raw_chain(x_header([("atime", "1")]),
+                  long_header(b"usr/long\0", b"L")),
+    )
+    assert [row.split()[0] for row in rows] == ["/usr/long"], rows
+
+    # Header fields no row encodes refuse on the wrong
+    # member shape: device numbers on a regular file, a
+    # link target on a regular file, mode type bits.
+    refuses("v.pkg.tar.gz",
+            gzip.compress(
+                pkginfo_raw
+                + raw_member("usr/a", b"a\n",
+                             extra=[(329, b"%07o\0" % 99),
+                                    (337, b"%07o\0" % 88)])
+                + b"\0" * 1024),
+            "device numbers")
+    refuses("v.pkg.tar.gz",
+            gzip.compress(
+                pkginfo_raw
+                + raw_member("usr/a", b"a\n",
+                             extra=[(157, b"evil/target")])
+                + b"\0" * 1024),
+            "link target")
+    refuses("v.pkg.tar.gz",
+            gzip.compress(
+                pkginfo_raw
+                + raw_member("usr/a", b"a\n", mode=0o100644)
+                + b"\0" * 1024),
+            "mode out of range")
+
+    # Flatpak ostree rows: path is the remainder (spaces
+    # survive, percent-encoded), symlink target follows the
+    # one separator, directory dirmeta checksum is dropped.
+    checksum = "a" * 64
+    dirmeta = "b" * 64
+    listing = (
+        f"d00755 0 0      0 {checksum} {dirmeta} /\n"
+        f"d00755 0 0 0 {checksum} {dirmeta} /files\n"
+        f"-00644 0 0 3 {checksum} /files/hello world.txt\n"
+        f"l00777 0 0 15 {checksum} /files/link -> hello world.txt\n"
+    )
+    rows = extract_mod.flatpak_rows(listing)
+    assert rows == [
+        "/ d 0 0755 -",
+        "/files d 0 0755 -",
+        f"/files/hello%20world.txt f 3 0644 {checksum}",
+        "/files/link l 0 0777 - hello%20world.txt",
+    ], rows
+    for bad in (
+        "x00755 0 0 0 " + checksum + " /x\n",          # unknown type
+        "-00644 0 0 3 nothex /x\n",                    # bad checksum
+        "-00644 0 0 3 " + checksum + " relative\n",    # relative path
+        "d00755 0 0 0 " + checksum + " /x\n",          # dir w/o dirmeta
+        "l00777 0 0 0 " + checksum + " /x\n",          # symlink w/o target
+        "l00777 0 0 0 " + checksum + " /a -> b -> c\n",
+        "-00644 0 0 3 " + checksum + " /x\n"
+        "-00644 0 0 3 " + checksum + " /x\n",          # duplicate path
+        "-77777 0 0 3 " + checksum + " /x\n",          # mode past perm bits
+        "-644 0 0 3 " + checksum + " /x\n",            # mode not five digits
+        "-00644 0 0 03 " + checksum + " /x\n",         # leading-zero size
+        "-00644 0 0 " + "9" * 21 + " " + checksum + " /x\n",
+        "l00777 0 0 0 " + checksum + " /x -> a\x01b\n",
+        "-00644 0 0 3 " + checksum + " /\n",           # root not a directory
+    ):
+        try:
+            extract_mod.flatpak_rows(bad)
+        except extract_mod.ExtractError:
+            pass
+        else:
+            raise AssertionError(f"ostree rows accepted: {bad!r}")
+
+    # Failure contract, as a subprocess: named error, nonzero,
+    # no traceback, no partial pair, no FIFO hang.
+    def run_extract(args, timeout=10):
+        proc = subprocess.run(
+            [sys.executable, str(HERE / "snapshot-extract.py")] + args,
+            capture_output=True, text=True, timeout=timeout,
+        )
+        assert "Traceback" not in proc.stderr, proc.stderr
+        return proc
+
+    for suffix in ("deb", "pkg.tar.gz", "flatpak"):
+        fifo = tmp / f"fifo.{suffix}"
+        os.mkfifo(fifo)
+        proc = run_extract(
+            [str(fifo), str(tmp / "m"), str(tmp / "p")], timeout=5
+        )
+        assert proc.returncode == 1, (suffix, proc.stdout, proc.stderr)
+        assert "not a regular file" in proc.stderr, proc.stderr
+        assert not (tmp / "m").exists() and not (tmp / "p").exists()
+    link = tmp / "link.deb"
+    (tmp / "real.deb").write_bytes(deb())
+    link.symlink_to(tmp / "real.deb")
+    proc = run_extract([str(link), str(tmp / "m"), str(tmp / "p")])
+    assert proc.returncode == 1 and "symlink" in proc.stderr, proc.stderr
+    for ext, mode in (("xz", "w:xz"), ("gz", "w:gz"), ("bz2", "w:bz2")):
+        ctrl = tar_bytes([member("./control", CTRL)], mode=mode)
+        trunc = ar([
+            ("debian-binary", b"2.0\n"),
+            (f"control.tar.{ext}", ctrl[:len(ctrl) // 2]),
+            ("data.tar.xz", tar_bytes([member("./x", b"hi")])),
+        ])
+        path = tmp / f"trunc-{ext}.deb"
+        path.write_bytes(trunc)
+        proc = run_extract([str(path), str(tmp / "m"), str(tmp / "p")])
+        assert proc.returncode == 1, (ext, proc.stderr)
+        assert "snapshot-extract:" in proc.stderr, proc.stderr
+        assert not (tmp / "m").exists() and not (tmp / "p").exists()
+    if shutil.which("zstd"):
+        # Truncated zstd member: the tool failure is named.
+        ctrl = subprocess.run(
+            ["zstd", "-c", "-q"],
+            input=tar_bytes([member("./control", CTRL)], mode="w:"),
+            capture_output=True, check=True,
+        ).stdout
+        trunc = ar([
+            ("debian-binary", b"2.0\n"),
+            ("control.tar.zst", ctrl[:len(ctrl) // 2]),
+            ("data.tar.xz", tar_bytes([member("./x", b"hi")])),
+        ])
+        path = tmp / "trunc-zst.deb"
+        path.write_bytes(trunc)
+        proc = run_extract([str(path), str(tmp / "m"), str(tmp / "p")])
+        assert proc.returncode == 1, proc.stderr
+        assert "zstd" in proc.stderr, proc.stderr
+    # Partial pair: payload-out in a missing directory leaves
+    # no meta behind, and a stale pair is not half-replaced.
+    good = tmp / "good.deb"
+    good.write_bytes(deb())
+    meta_out = tmp / "pair.meta"
+    proc = run_extract(
+        [str(good), str(meta_out), str(tmp / "missing" / "pair.payload")]
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert "evidence write failed" in proc.stderr, proc.stderr
+    assert not meta_out.exists(), "partial evidence pair written"
+    # Second-replace failure: payload-out naming a directory
+    # refuses at preflight and the stale meta is preserved
+    # byte for byte; symmetrically for meta-out. Same path
+    # for both outputs refuses. No temporaries are left.
+    meta_out.write_text("stale meta\n")
+    payload_dir = tmp / "pair.payload"
+    payload_dir.mkdir()
+    proc = run_extract([str(good), str(meta_out), str(payload_dir)])
+    assert proc.returncode == 1, proc.stderr
+    assert "evidence write failed" in proc.stderr, proc.stderr
+    assert meta_out.read_text() == "stale meta\n", meta_out.read_text()
+    payload_out = tmp / "pair2.payload"
+    payload_out.write_text("stale payload\n")
+    meta_dir = tmp / "pair2.meta"
+    meta_dir.mkdir()
+    proc = run_extract([str(good), str(meta_dir), str(payload_out)])
+    assert proc.returncode == 1, proc.stderr
+    assert payload_out.read_text() == "stale payload\n"
+    proc = run_extract([str(good), str(meta_out), str(meta_out)])
+    assert proc.returncode == 1, proc.stderr
+    assert meta_out.read_text() == "stale meta\n"
+    assert not list(tmp.glob("*.tmp")) and not list(tmp.glob("*.bak")), \
+        list(tmp.iterdir())
+    # Rollback proper: a failure at the second replace
+    # (injected past preflight) restores both prior targets,
+    # and restores absence when neither existed.
+    real_replace = os.replace
+    calls = []
+    def flaky_replace(src, dst):
+        calls.append(dst)
+        # Backups rename aside first (two calls when both
+        # targets exist); fail the second evidence replace.
+        if len(calls) == 4:
+            raise OSError("injected second-replace failure")
+        return real_replace(src, dst)
+    meta_out.write_text("old meta\n")
+    payload_out.write_text("old payload\n")
+    os.replace = flaky_replace
+    try:
+        try:
+            extract_mod.write_pair(meta_out, "new meta\n",
+                                   payload_out, ["/x f 0 0644 -"])
+        except extract_mod.ExtractError as error:
+            assert "injected" in str(error), error
+        else:
+            raise AssertionError("write_pair accepted injected failure")
+    finally:
+        os.replace = real_replace
+    assert meta_out.read_text() == "old meta\n", meta_out.read_text()
+    assert payload_out.read_text() == "old payload\n"
+    # A failure at either backup rename preserves both
+    # existing targets byte for byte: the empty mkstemp
+    # placeholder is not a backup and must never be
+    # restored over the original.
+    for fail_call in (1, 2):
+        meta_out.write_text("old meta\n")
+        payload_out.write_text("old payload\n")
+        calls.clear()
+        def flaky_backup(src, dst, fail_call=fail_call):
+            calls.append(dst)
+            if len(calls) == fail_call:
+                raise OSError("injected backup-rename failure")
+            return real_replace(src, dst)
+        os.replace = flaky_backup
+        try:
+            try:
+                extract_mod.write_pair(
+                    meta_out, "new meta\n",
+                    payload_out, ["/x f 0 0644 -"],
+                )
+            except extract_mod.ExtractError as error:
+                assert "injected" in str(error), error
+            else:
+                raise AssertionError(
+                    "write_pair accepted backup failure"
+                )
+        finally:
+            os.replace = real_replace
+        assert meta_out.read_text() == "old meta\n", (
+            fail_call, meta_out.read_text())
+        assert payload_out.read_text() == "old payload\n", (
+            fail_call, payload_out.read_text())
+        assert not list(tmp.glob("*.tmp")) \
+            and not list(tmp.glob("*.bak")), list(tmp.iterdir())
+    fresh_meta, fresh_payload = tmp / "fresh.meta", tmp / "fresh.payload"
+    calls.clear()
+    def flaky_replace_fresh(src, dst):
+        calls.append(dst)
+        if len(calls) == 2:
+            raise OSError("injected second-replace failure")
+        return real_replace(src, dst)
+    os.replace = flaky_replace_fresh
+    try:
+        try:
+            extract_mod.write_pair(fresh_meta, "new meta\n",
+                                   fresh_payload, ["/x f 0 0644 -"])
+        except extract_mod.ExtractError:
+            pass
+        else:
+            raise AssertionError("write_pair accepted injected failure")
+    finally:
+        os.replace = real_replace
+    assert not fresh_meta.exists() and not fresh_payload.exists()
+    assert not list(tmp.glob("*.tmp")) and not list(tmp.glob("*.bak")), \
+        list(tmp.iterdir())
+    # Size caps: the binary, the decompressed tar, and tool
+    # output each refuse past the comparator's 64MiB evidence
+    # cap by name instead of loading whole into memory. The
+    # cap patches down so the fixtures stay tiny; the
+    # constant itself is pinned.
+    assert extract_mod.MAX_EVIDENCE_BYTES == 64 * 1024 * 1024
+    real_cap = extract_mod.MAX_EVIDENCE_BYTES
+    extract_mod.MAX_EVIDENCE_BYTES = 16384
+    try:
+        refuses("big.deb", deb() + b"\0" * 16384, "exceeds 16384 bytes")
+        bomb = arch([
+            member(".PKGINFO", PKGINFO),
+            member("usr/share/x/big", b"\0" * 65536),
+        ])
+        assert len(bomb) < 16384, len(bomb)
+        refuses("x-1.0-1-any.pkg.tar.gz", bomb,
+                "decompressed exceeds 16384 bytes")
+        bomb_xz = arch([
+            member(".PKGINFO", PKGINFO),
+            member("usr/share/x/big", b"\0" * 65536),
+        ], mode="w:xz")
+        refuses("x-1.0-1-any.pkg.tar.xz", bomb_xz,
+                "decompressed exceeds 16384 bytes")
+        refuses("big.flatpak", b"\0" * 16385, "exceeds 16384 bytes")
+        try:
+            extract_mod.run_tool(
+                [sys.executable, "-c",
+                 "import sys; sys.stdout.write('x' * 65536)"]
+            )
+        except extract_mod.ExtractError as error:
+            assert "output exceeds 16384 bytes" in str(error), error
+        else:
+            raise AssertionError("run_tool accepted oversized output")
+        # The cap is cumulative across concatenated streams:
+        # each stream here decompresses to 10240 bytes, under
+        # the patched cap alone and over it together.
+        multi1 = tar_bytes(
+            [member(".PKGINFO", PKGINFO), member("usr/a", b"a\n")],
+            mode="w:",
+        )
+        multi2 = tar_bytes([member("usr/b", b"b\n")], mode="w:")
+        assert len(multi1) == len(multi2) == 10240
+        refuses("x.pkg.tar.gz",
+                gzip.compress(multi1) + gzip.compress(multi2),
+                "decompressed exceeds 16384 bytes")
+        refuses("x.pkg.tar.xz",
+                lzma.compress(multi1) + lzma.compress(multi2),
+                "decompressed exceeds 16384 bytes")
+        # Under the cap the same shapes still extract.
+        meta, rows = extract_bytes("clean.deb", deb())
+        assert "Package: buildcrab-hello" in meta, meta
+    finally:
+        extract_mod.MAX_EVIDENCE_BYTES = real_cap
+    # run_tool's timeout bounds the joins, not only the wait:
+    # a tool that exits leaving a grandchild holding stdout,
+    # and a tool that hangs with such a grandchild, are both
+    # the named timeout at the bound instead of hanging until
+    # the grandchild lets go of the pipe.
+    real_timeout = extract_mod.TIMEOUT_SECONDS
+    extract_mod.TIMEOUT_SECONDS = 1
+    try:
+        for code in (
+            "import subprocess, sys;"
+            "subprocess.Popen([sys.executable, '-c',"
+            " 'import time; time.sleep(3)']);"
+            "print('hi', flush=True)",
+            "import subprocess, sys, time;"
+            "subprocess.Popen([sys.executable, '-c',"
+            " 'import time; time.sleep(3)']);"
+            "time.sleep(3)",
+        ):
+            started = time.monotonic()
+            try:
+                extract_mod.run_tool([sys.executable, "-c", code])
+            except extract_mod.ExtractError as error:
+                assert "timed out after 1s" in str(error), error
+            else:
+                raise AssertionError(
+                    "run_tool waited on a held pipe past its timeout"
+                )
+            assert time.monotonic() - started < 2.5, code
+        # The writer join is bounded the same way: a tool
+        # exiting with a grandchild holding stdin leaves the
+        # writer blocked on a full pipe, and a tool exiting
+        # 0 without consuming its input refuses instead of
+        # passing on partial evidence.
+        started = time.monotonic()
+        try:
+            extract_mod.run_tool(
+                [sys.executable, "-c",
+                 "import subprocess, sys;"
+                 "subprocess.Popen([sys.executable, '-c',"
+                 " 'import time; time.sleep(3)'])"],
+                b"x" * 1000000,
+            )
+        except extract_mod.ExtractError as error:
+            assert "timed out after 1s" in str(error), error
+        else:
+            raise AssertionError("run_tool writer join unbounded")
+        assert time.monotonic() - started < 2.5
+        try:
+            extract_mod.run_tool(
+                [sys.executable, "-c", "pass"], b"x" * 1000000
+            )
+        except extract_mod.ExtractError as error:
+            assert "I/O failed" in str(error), error
+        else:
+            raise AssertionError(
+                "run_tool accepted unconsumed input on exit 0"
+            )
+    finally:
+        extract_mod.TIMEOUT_SECONDS = real_timeout
+    # One deadline for the whole extraction: a second tool
+    # call draws from the same bound, so slow tools in
+    # sequence cannot each take a fresh timeout.
+    extract_mod.TIMEOUT_SECONDS = 30
+    extract_mod._EXTRACTION_DEADLINE = time.monotonic() + 0.6
+    try:
+        started = time.monotonic()
+        extract_mod.run_tool(
+            [sys.executable, "-c", "import time; time.sleep(0.4)"]
+        )
+        try:
+            extract_mod.run_tool(
+                [sys.executable, "-c", "import time; time.sleep(3)"]
+            )
+        except extract_mod.ExtractError as error:
+            assert "timed out" in str(error), error
+        else:
+            raise AssertionError(
+                "second tool got a fresh timeout past the "
+                "extraction deadline"
+            )
+        assert time.monotonic() - started < 2, \
+            time.monotonic() - started
+    finally:
+        extract_mod._EXTRACTION_DEADLINE = None
+        extract_mod.TIMEOUT_SECONDS = real_timeout
+    # The extraction deadline is restored on every exit:
+    # a stale global would bound a later direct run_tool
+    # call by this extraction's deadline. Success, named
+    # failure, and a preset caller deadline all restore.
+    good_deb = tmp / "deadline.deb"
+    good_deb.write_bytes(deb())
+    extract_mod._EXTRACTION_DEADLINE = None
+    extract_mod.extract(good_deb)
+    assert extract_mod._EXTRACTION_DEADLINE is None
+    sentinel = time.monotonic() + 3600
+    extract_mod._EXTRACTION_DEADLINE = sentinel
+    extract_mod.extract(good_deb)
+    assert extract_mod._EXTRACTION_DEADLINE == sentinel
+    try:
+        extract_mod.extract(tmp / "missing.deb")
+    except extract_mod.ExtractError:
+        pass
+    else:
+        raise AssertionError("missing deb extracted clean")
+    assert extract_mod._EXTRACTION_DEADLINE == sentinel
+    extract_mod._EXTRACTION_DEADLINE = None
+    # Garbage and unsupported suffix stay named refusals.
+    junk = tmp / "junk.deb"
+    junk.write_bytes(b"junk")
+    proc = run_extract([str(junk), str(tmp / "m"), str(tmp / "p")])
+    assert proc.returncode == 1 and "not an ar archive" in proc.stderr
+    junk_apk = tmp / "junk.apk"
+    junk_apk.write_bytes(b"junk")
+    proc = run_extract([str(junk_apk), str(tmp / "m"), str(tmp / "p")])
+    assert proc.returncode == 1
+    assert "unsupported binary format" in proc.stderr, proc.stderr
+    assert not (tmp / "m").exists() and not (tmp / "p").exists()
+finally:
+    shutil.rmtree(tmp)
+
+print("snapshot extract tests passed")
+sys.exit(0)

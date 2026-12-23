@@ -3,17 +3,29 @@
 # dispatch, bs_worker, engine invocation, result collection).
 #
 # CI runs the smoke tier only (every pull request, push to
-# main, and manual dispatch): three tiny packages (hello,
-# failing, unresolvable) dual-run, stock arm then buildcrab
-# engine arm, compared -- harness wiring and comparison proof
-# in minutes. The full corpus dual-run is local promotion
-# evidence, run on demand or nightly on a local box with warm
-# caches (run-harness.sh full); CI never runs it. Neither tier
-# is opt-in: a tier that cannot run fails, it never skips.
+# main, and manual dispatch), as a matrix over backends
+# (rpm, deb, arch, flatpak): three tiny packages (hello,
+# failing, unresolvable) per backend dual-run, stock arm
+# then buildcrab engine arm, compared -- harness wiring and
+# comparison proof in minutes. The rpm leg gates; the
+# deb/arch/flatpak legs are report-only prep until their
+# backend is claimed (continue-on-error, artifacts still
+# uploaded), because an unclaimed engine refuses at init
+# and those legs diff by design. Claiming a backend flips
+# its leg to gating in the same change. Apk has no harness
+# dimension yet (#60) and no matrix leg. The full corpus
+# dual-run is local promotion evidence, run on demand or
+# nightly on a local box with warm caches
+# (run-harness.sh full <backend>); CI never runs it.
+# Neither tier is opt-in: a tier that cannot run fails, it
+# never skips.
 #
 # rpm on Tumbleweed x86_64 is claimed on this corpus, so
-# the smoke comparison must stay clean. The assertions are
-# the claim gate; they are not weakened to pass. Snapshots and
+# its smoke comparison must stay clean. No deb/arch/flatpak
+# entry is claimed, so those engine arms refuse at init and
+# their legs report the differences as prep evidence, never
+# as proof. The assertions are the claim gate; they are not
+# weakened to pass on an unclaimed format. Snapshots and
 # captures upload as artifacts either way, so the exact
 # differences are readable from the run.
 #
@@ -53,25 +65,42 @@ concurrency:
 
 jobs:
   obs-harness:
+    strategy:
+      # One backend's differences must not cancel the others:
+      # the report artifact per leg is the promotion evidence.
+      fail-fast: false
+      matrix:
+        include:
+          - backend: rpm
+            gating: true
+          - backend: deb
+            gating: false
+          - backend: arch
+            gating: false
+          - backend: flatpak
+            gating: false
+    name: obs-harness (${{ matrix.backend }})
+    continue-on-error: ${{ !matrix.gating }}
     runs-on: ubuntu-latest
     # Quick smoke budget: provision, download-on-demand fetch,
     # engine build, and three tiny dual-run packages. The
     # harness aggregate wait budget is 900s smoke (per-wait cap
     # 300s) with progress and deadline diagnostics, so a stuck
     # proof fails inside this budget instead of eating an hour
-    # to the job timeout. Nominal budget: the 13 step caps
-    # below sum to 71 (checkout 5 + rpm install 5 + unit 15 +
-    # toolchain 5 + geectl checkout 5 + buildx 5 + runtime 2 +
-    # harness 18 + diagnostics 2 + list 1 + chmod 1 +
-    # upload 5 + teardown 2), and the job limit adds a
-    # 5-minute reserve for runner overhead outside the capped
-    # steps, so a slow but in-budget run cannot lose its
-    # evidence collection to job cancellation: 71 + 5 = 76.
-    # Network-bound
-    # setup steps get 5-minute caps with apt retries: a slow
-    # archive mirror must not fail the leg before the harness
-    # starts (proven by an apt timeout on slow downloads).
-    timeout-minutes: 76
+    # to the job timeout. Nominal budget: the step caps
+    # below sum to 76 on the worst leg/path (rpm failure:
+    # checkout 5 + rpm install 5 + unit 15 + evidence
+    # tools 5 + toolchain 5 + geectl checkout 5 + buildx 5 +
+    # runtime 2 + harness 18 + diagnostics 2 + list 1 +
+    # chmod 1 + upload 5 + teardown 2), and the job limit
+    # adds a 5-minute reserve for runner overhead outside
+    # the capped steps, so a slow but in-budget run cannot
+    # lose its evidence collection to job cancellation:
+    # 76 + 5 = 81. Network-bound setup steps get 5-minute
+    # caps with apt retries: a slow archive mirror must
+    # not fail the leg before the harness starts (proven
+    # by an apt timeout on slow downloads).
+    timeout-minutes: 81
     env:
       COMPOSE: docker compose
       ENGINE: docker
@@ -99,12 +128,38 @@ jobs:
         # The driver stub cases run the full arm sequence
         # per case; the suite takes over five minutes on a
         # hosted runner; the exact-identity cases added
-        # per-case provision runs past ten minutes.
+        # per-case provision runs past ten minutes. Once, on
+        # the gating rpm leg: the report-only legs must not
+        # mask a unit failure behind continue-on-error, nor
+        # repeat it.
+        if: matrix.backend == 'rpm'
         timeout-minutes: 15
         run: |
           bash tests/obs-harness/test-shims.sh
           python3 tests/obs-harness/test-dualrun-compare.py
+          python3 tests/obs-harness/test-snapshot-extract.py
           shellcheck tests/obs-harness/*.sh
+          python3 tests/obs-harness/corpus/deb/make-dsc.py --check
+          python3 tests/obs-harness/corpus/arch/check-srcinfo.py --check
+      # Snapshot evidence tools per backend: rpm queries,
+      # zstd for .pkg.tar.zst (and zstd-compressed .deb
+      # members), flatpak+ostree for bundle import.
+      - name: Install evidence tools
+        timeout-minutes: 5
+        run: |
+          case "${{ matrix.backend }}" in
+            rpm) pkgs="rpm" ;;
+            deb|arch) pkgs="zstd" ;;
+            flatpak) pkgs="flatpak ostree" ;;
+          esac
+          missing=()
+          for pkg in $pkgs; do
+            command -v "$pkg" >/dev/null || missing+=("$pkg")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::Retries=3 install -y "${missing[@]}"
+          fi
       # The driver builds the engine binary from this tree with
       # cargo and queries downloaded rpms with rpm; neither is
       # on the runner by default in the form needed.
@@ -143,7 +198,15 @@ jobs:
           # payload cache is not enabled: it is keyed to geectl's
           # fixture project, so this job fetches fresh.
           LIVE_CACHE: "1"
-        run: bash tests/obs-harness/run-harness.sh smoke
+          # Same Tumbleweed repository, served directly: the
+          # download.opensuse.org redirector sends runner egress
+          # to a mirror whose connection times out, so the
+          # download-on-demand metadata fetch never lands.
+          # Only the rpm/flatpak legs build against Tumbleweed;
+          # deb/arch take their provisioner defaults (an empty
+          # DOD_URL is unset there).
+          DOD_URL: ${{ (matrix.backend == 'rpm' || matrix.backend == 'flatpak') && 'https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/' || '' }}
+        run: bash tests/obs-harness/run-harness.sh smoke ${{ matrix.backend }}
       # Diagnostics are bounded per call and as a step: a
       # hung daemon or frontend must not eat the job timeout
       # after the harness already failed inside its budget.
@@ -156,7 +219,10 @@ jobs:
             echo "--- $svc ---"
             timeout 10 docker logs --tail 100 "buildcrab-stage2-$svc-1" 2>&1 || true
           done
-          curl --connect-timeout 5 --max-time 10 -sS -u Admin:opensuse http://127.0.0.1:3000/build/buildcrab:stage2/_result || true
+          for proj in buildcrab:stage2 buildcrab:stage2-deb buildcrab:stage2-arch buildcrab:stage2-flatpak; do
+            curl --connect-timeout 5 --max-time 10 -sS -u Admin:opensuse "http://127.0.0.1:3000/build/$proj/_result" || true
+            echo
+          done
           echo "--- bs_dodup ---"
           timeout 30 docker exec buildcrab-stage2-backend-1 sh -c 'ls -la /srv/obs/dods/.failed/ 2>&1; cat /srv/obs/dods/.failed/* 2>/dev/null; tail -60 /srv/obs/log/bs_dodup.log 2>&1; df -h /srv/obs 2>&1' || true
       - name: List captures and snapshots
@@ -182,7 +248,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: obs-harness-captures
+          name: obs-harness-captures-${{ matrix.backend }}
           path: |
             tests/obs-harness/captures
             tests/obs-harness/dualrun

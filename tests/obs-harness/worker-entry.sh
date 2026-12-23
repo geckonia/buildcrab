@@ -76,6 +76,18 @@ ls -l "$statedir/build/build"
 echo "worker-entry: init_buildsystem shim: $statedir/build/init_buildsystem"
 echo "worker-entry: mknod shim: $statedir/build/mknod"
 
+# bubblewrap cannot create a user namespace inside the
+# build-root chroot; bind the shim installer over
+# call-flatpak-builder (see call-flatpak-builder-shim.sh).
+# The recipe calls $BUILD_DIR/call-flatpak-builder and
+# BUILD_DIR is /usr/lib/build, not this directory, so a
+# symlink here would never be reached.
+install -D -m 0755 /usr/lib/build/call-flatpak-builder \
+    /usr/local/lib/call-flatpak-builder-stock
+mount --bind /harness/call-flatpak-builder-shim.sh \
+    /usr/lib/build/call-flatpak-builder
+echo "worker-entry: call-flatpak-builder shim bound over /usr/lib/build/call-flatpak-builder"
+
 chown -R obsrun:obsrun /srv/obs/run/
 exec /obs/src/backend/bs_worker --hardstatus \
     --root /var/cache/obs/worker/root_1 \

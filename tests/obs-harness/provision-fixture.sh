@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 # Create the buildcrab stage 2 fixture on the local OBS instance:
-# project buildcrab:stage2 with a download-on-demand Tumbleweed
-# repository, the Tumbleweed build config as _config, and the
-# corpus packages for the tier (FIXTURE_TIER=smoke, the default,
-# is hello/failing/unresolvable; full adds the C, Python,
-# multibuild-flavor, sccache, baselibs, and genbuildreqs
-# corpus packages). Shape follows geectl's
+# one project per backend (FIXTURE_BACKEND=rpm, the default, is
+# buildcrab:stage2; deb/arch/flatpak are buildcrab:stage2-<backend>)
+# with a download-on-demand repository for that backend, the
+# backend build config as _config, and the corpus packages for
+# the tier (FIXTURE_TIER=smoke, the default, is
+# hello/failing/unresolvable; full adds the richer corpus
+# packages -- rpm C, Python, multibuild-flavor, sccache,
+# baselibs, and genbuildreqs).
+# Apk has no harness dimension yet (#60) and is refused by
+# name. The deb/arch/flatpak repository and config shapes
+# follow the OBS user guide and are not yet proven against a
+# live instance; a wrong shape fails as a stock baseline
+# failure, never as a silent pass. Shape follows geectl's
 # tests/local_build_e2e/provision-fixture.sh; the difference is
 # that here the scheduler dispatches to a real worker instead of
 # the package being built locally.
@@ -26,10 +33,23 @@ set -euo pipefail
 
 : "${GEECTL_LIVE_URL:?GEECTL_LIVE_URL must be set}"
 : "${BACKEND_CONTAINER:?BACKEND_CONTAINER must be set}"
-: "${TUMBLEWEED_CONF:?TUMBLEWEED_CONF must be set}"
 BASE_URL="$GEECTL_LIVE_URL"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT="buildcrab:stage2"
+# shellcheck disable=SC1091 # corpus.sh beside this script
+. "$SCRIPT_DIR/corpus.sh"
+FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
+case "$(backend_status "$FIXTURE_BACKEND")" in
+    ok) ;;
+    no-harness)
+        echo "FIXTURE_BACKEND=apk has no harness dimension yet (dual-run corpus is #60); refusing" >&2
+        exit 1
+        ;;
+    *)
+        echo "FIXTURE_BACKEND must be rpm, deb, arch, or flatpak: got '$FIXTURE_BACKEND'" >&2
+        exit 1
+        ;;
+esac
+PROJECT="$(backend_project "$FIXTURE_BACKEND")"
 REPO="standard"
 PACKAGE="buildcrab-hello"
 ENGINE="${ENGINE:-podman}"
@@ -40,14 +60,88 @@ case "$ENGINE" in
         exit 1
         ;;
 esac
-# The download-on-demand base URL. The default is the content
-# CDN serving the Tumbleweed repository directly: the public
-# redirector picks mirrors whose connections time out or
-# trickle (GitHub runner egress, and a local run that fetched
-# 32 of 139 payload packages in five minutes), and the payload
-# fetch then eats the whole tier budget. Content is
-# checksum-verified by bs_dodup either way; DOD_URL overrides.
-DOD_URL="${DOD_URL:-https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/}"
+# The download-on-demand repository per backend: repotype and
+# default URL. Rpm and flatpak build against Tumbleweed; deb
+# against Debian trixie main in the <baseurl>/<dist>/
+# <components> form the OBS guide documents for repotype
+# deb; arch against the Arch core repository. The rpm/
+# flatpak default is the content CDN serving the Tumbleweed
+# repository directly: the public redirector picks mirrors
+# whose connections time out or trickle (GitHub runner
+# egress, and a local run that fetched 32 of 139 payload
+# packages in five minutes), and the payload fetch then
+# eats the whole tier budget. Content is checksum-verified
+# by bs_dodup either way; DOD_URL overrides.
+#
+# A repository carries one download element, so a backend
+# whose closure spans two sources gets an auxiliary project
+# the main repository paths to, the shape upstream uses
+# (path to OBS:Flatpak for flatpak, core+extra projects for
+# arch): arch paths to an extra-repository download project
+# (the core closure alone misses lmdb for krb5), flatpak
+# paths to a runtime project building the corpus runtime
+# packages (corpus/flatpak/runtime) against Tumbleweed,
+# because no Tumbleweed repository carries
+# org.freedesktop.Sdk-v24.08.
+# The aux project name is single-sourced in corpus.sh
+# (backend_aux_project); only the per-backend download
+# and package shapes live here.
+AUX_PROJECT="$(backend_aux_project "$FIXTURE_BACKEND")"
+AUX_DOD_URL=""
+AUX_PACKAGES=()
+case "$FIXTURE_BACKEND" in
+    arch)
+        AUX_DOD_URL="https://geo.mirror.pkgbuild.com/extra/os/x86_64/"
+        ;;
+    flatpak)
+        AUX_PACKAGES=(
+            org.freedesktop.Sdk-v24.08
+            org.freedesktop.Platform-v24.08
+        )
+        ;;
+esac
+case "$FIXTURE_BACKEND" in
+    rpm|flatpak)
+        REPOTYPE="rpmmd"
+        DOD_URL="${DOD_URL:-https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/}"
+        ;;
+    deb)
+        REPOTYPE="deb"
+        DOD_URL="${DOD_URL:-https://deb.debian.org/debian/trixie/main}"
+        ;;
+    arch)
+        REPOTYPE="arch"
+        DOD_URL="${DOD_URL:-https://geo.mirror.pkgbuild.com/core/os/x86_64/}"
+        ;;
+esac
+# The project _config: the maintained Tumbleweed config for
+# rpm, the in-tree config for the other backends. Flatpak's
+# is only the Type/BinaryType/Support lines: the Tumbleweed
+# closure (flatpak-builder and the base system) is
+# inherited through the repository path from the auxiliary
+# runtime project's config, the shape upstream uses with
+# OBS:Flatpak. Carrying the Tumbleweed config in both
+# projects duplicates its singleton directives in the
+# expanded buildconfig. FIXTURE_CONF overrides; a missing
+# config fails closed naming the piece instead of
+# provisioning a project the scheduler cannot build.
+case "$FIXTURE_BACKEND" in
+    rpm)
+        : "${TUMBLEWEED_CONF:?TUMBLEWEED_CONF must be set for the rpm backend}"
+        FIXTURE_CONF="${FIXTURE_CONF:-$TUMBLEWEED_CONF}"
+        ;;
+    flatpak)
+        : "${TUMBLEWEED_CONF:?TUMBLEWEED_CONF must be set for the flatpak backend}"
+        FIXTURE_CONF="${FIXTURE_CONF:-$SCRIPT_DIR/corpus/flatpak.conf}"
+        ;;
+    *)
+        FIXTURE_CONF="${FIXTURE_CONF:-$SCRIPT_DIR/corpus/$FIXTURE_BACKEND.conf}"
+        ;;
+esac
+if [ ! -f "$FIXTURE_CONF" ] || [ ! -s "$FIXTURE_CONF" ]; then
+    echo "fixture config for backend $FIXTURE_BACKEND not found or empty or not a regular file: $FIXTURE_CONF" >&2
+    exit 1
+fi
 case "$DOD_URL" in
     https://*/*) ;;
     *)
@@ -55,19 +149,29 @@ case "$DOD_URL" in
         exit 1
         ;;
 esac
+# The URL is interpolated into the project XML attribute:
+# quotes, angle brackets, ampersands, spaces, backslashes,
+# and control characters (a newline above all, but every
+# C0/DEL control) would break or forge the document. The
+# allowlist is the URL character set a repository URL
+# needs; anything outside it refuses, and the control
+# check is explicit so no control spelling slips a
+# character class.
 case "$DOD_URL" in
-    *['"<> ']*)
-        echo "DOD_URL must not contain quotes, angle brackets, or spaces: got '$DOD_URL'" >&2
+    *[!A-Za-z0-9:/?#@!\$\*+,._~%=-]*)
+        echo "DOD_URL must not contain quotes, angle brackets, ampersands, spaces, or control characters: got '$DOD_URL'" >&2
         exit 1
         ;;
 esac
+if LC_ALL=C grep -q '[[:cntrl:]]' < <(printf '%s' "$DOD_URL"); then
+    echo "DOD_URL must not contain quotes, angle brackets, ampersands, spaces, or control characters: got '$DOD_URL'" >&2
+    exit 1
+fi
 FIXTURE_TIER="${FIXTURE_TIER:-smoke}"
 PACKAGES=()
-# shellcheck disable=SC1091 # corpus.sh beside this script
-. "$SCRIPT_DIR/corpus.sh"
 # shellcheck disable=SC1091 # budget.sh beside this script
 . "$SCRIPT_DIR/budget.sh"
-if ! tier_packages "$FIXTURE_TIER"; then
+if ! tier_packages "$FIXTURE_BACKEND" "$FIXTURE_TIER"; then
     echo "FIXTURE_TIER must be smoke or full: got '$FIXTURE_TIER'" >&2
     exit 1
 fi
@@ -88,10 +192,10 @@ case "$FIXTURE_TIER" in
 esac
 POLL_TIMEOUT_SECONDS="${FIXTURE_POLL_TIMEOUT_SECONDS:-$default_poll}"
 DOD_RECHECK_TIMEOUT_SECONDS="${FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS:-$default_dod}"
-budget_positive_int FIXTURE_POLL_TIMEOUT_SECONDS "$POLL_TIMEOUT_SECONDS" || exit 1
-budget_positive_int FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS "$DOD_RECHECK_TIMEOUT_SECONDS" || exit 1
+budget_positive_int FIXTURE_POLL_TIMEOUT_SECONDS "$POLL_TIMEOUT_SECONDS" 86400 || exit 1
+budget_positive_int FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS "$DOD_RECHECK_TIMEOUT_SECONDS" 86400 || exit 1
 PAYLOAD_TIMEOUT_SECONDS="${FIXTURE_PAYLOAD_TIMEOUT_SECONDS:-$default_payload}"
-budget_positive_int FIXTURE_PAYLOAD_TIMEOUT_SECONDS "$PAYLOAD_TIMEOUT_SECONDS" || exit 1
+budget_positive_int FIXTURE_PAYLOAD_TIMEOUT_SECONDS "$PAYLOAD_TIMEOUT_SECONDS" 86400 || exit 1
 budget_init "$(tier_budget_seconds "$FIXTURE_TIER")" || exit 1
 # A retained project from a full-tier run still carries the
 # full corpus when smoke provisions over it: those packages
@@ -100,7 +204,7 @@ budget_init "$(tier_budget_seconds "$FIXTURE_TIER")" || exit 1
 # to the selected tier while completeness for the selected
 # packages (and refusal of unknown packages) is retained.
 selected_packages=("${PACKAGES[@]}")
-tier_packages full
+tier_packages "$FIXTURE_BACKEND" full
 DOD_ALLOWED_PACKAGES=""
 for pkg in "${PACKAGES[@]}"; do
     case " ${selected_packages[*]} " in
@@ -125,7 +229,49 @@ for pkg in "${selected_packages[@]}" $DOD_ALLOWED_PACKAGES; do
     esac
 done
 PACKAGES=("${selected_packages[@]}")
+# Runtime aggregate packages live in the main project
+# beside the corpus; they are known fixture packages, not
+# non-corpus noise in the payload result.
+for pkg in "${AUX_PACKAGES[@]}"; do
+    if [ "$FIXTURE_BACKEND" = flatpak ]; then
+        DOD_ALLOWED_PACKAGES="${DOD_ALLOWED_PACKAGES:+$DOD_ALLOWED_PACKAGES }$pkg"
+    fi
+done
 export DOD_ALLOWED_PACKAGES
+fixture_package_dir() {
+    # $1 = base package; prints its corpus directory: a
+    # package with sources beyond spec+changes keeps them
+    # together under corpus/<short name>/, the rest sit
+    # beside this script. Preflight and upload share the
+    # lookup, so they judge and send the same files.
+    if [ -d "$SCRIPT_DIR/corpus/${1#buildcrab-}" ]; then
+        printf '%s\n' "$SCRIPT_DIR/corpus/${1#buildcrab-}"
+    else
+        printf '%s\n' "$SCRIPT_DIR"
+    fi
+}
+# Every corpus file the upload loop would send must exist
+# before the project is created: a missing file detected
+# mid-upload leaves a partial fixture behind.
+for pkg in "${PACKAGES[@]}"; do
+    FILES=()
+    package_files "$FIXTURE_BACKEND" "$pkg"
+    for file in "${FILES[@]}"; do
+        if [ "$FIXTURE_BACKEND" = rpm ]; then
+            path="$(fixture_package_dir "${pkg%%:*}")/$file"
+        else
+            path="$SCRIPT_DIR/corpus/$FIXTURE_BACKEND/$pkg/$file"
+        fi
+        if [ ! -f "$path" ]; then
+            echo "corpus file missing for $FIXTURE_BACKEND/$pkg: $path" >&2
+            exit 1
+        fi
+    done
+    if [ "$FIXTURE_BACKEND" = rpm ] && [ ! -f "$(fixture_package_dir "${pkg%%:*}")/${pkg%%:*}.changes" ]; then
+        echo "corpus file missing for $FIXTURE_BACKEND/$pkg: $(fixture_package_dir "${pkg%%:*}")/${pkg%%:*}.changes" >&2
+        exit 1
+    fi
+done
 
 # Every fixture file provision uploads is required,
 # with its exact identity, before any PUT, modelled
@@ -155,18 +301,6 @@ require_fixture_file() {
         echo "required fixture file for $2 is not a" \
             "readable regular file with content: $1" >&2
         exit 1
-    fi
-}
-fixture_package_dir() {
-    # $1 = base package; prints its corpus directory: a
-    # package with sources beyond spec+changes keeps them
-    # together under corpus/<short name>/, the rest sit
-    # beside this script. Preflight and upload share the
-    # lookup, so they judge and send the same files.
-    if [ -d "$SCRIPT_DIR/corpus/${1#buildcrab-}" ]; then
-        printf '%s\n' "$SCRIPT_DIR/corpus/${1#buildcrab-}"
-    else
-        printf '%s\n' "$SCRIPT_DIR"
     fi
 }
 # The one baselibs fixture selector: validation and upload
@@ -716,9 +850,9 @@ then
         "whole: $SCRIPT_DIR/fixture_model.py" >&2
     exit 1
 fi
-require_fixture_file "$TUMBLEWEED_CONF" "the project config"
+require_fixture_file "$FIXTURE_CONF" "the project config"
 if ! budget_run_bounded 30 python3 /dev/fd/3 \
-    "$SCRIPT_DIR" "$TUMBLEWEED_CONF" 3<<'PYEOF'
+    "$SCRIPT_DIR" "$FIXTURE_CONF" 3<<'PYEOF'
 import sys
 
 sys.path.insert(0, sys.argv[1])
@@ -734,7 +868,7 @@ if fixture_model.config_problems(text):
 PYEOF
 then
     echo "project config carries no modelled directive:" \
-        "$TUMBLEWEED_CONF" >&2
+        "$FIXTURE_CONF" >&2
     exit 1
 fi
 require_fixture_file "$SCRIPT_DIR/obs_model.py" "the harness model"
@@ -762,27 +896,33 @@ then
         "$SCRIPT_DIR/obs_model.py" >&2
     exit 1
 fi
-declare -A selected_flavors=()
-bases=()
-for pkg in "${PACKAGES[@]}"; do
-    base="${pkg%%:*}"
-    case " ${bases[*]} " in
-        *" $base "*) ;;
-        *) bases+=("$base") ;;
-    esac
-    if [ "$pkg" != "$base" ]; then
-        selected_flavors["$base"]="${selected_flavors[$base]:-} ${pkg#*:}"
-    fi
-done
-for base in "${bases[@]}"; do
-    pkg_dir="$(fixture_package_dir "$base")"
-    require_fixture_file "$pkg_dir/$base.spec" "$base"
-    require_fixture_file "$pkg_dir/$base.changes" "$base"
-    check_baselibs_conf "$base" "$pkg_dir" || exit 1
-    identity_code=0
-    budget_run_bounded 30 python3 /dev/fd/3 \
-        "$SCRIPT_DIR" "$base" "$pkg_dir/$base.spec" \
-        "$pkg_dir/$base.changes" 3<<'PYEOF' || identity_code=$?
+# Spec/changes/_multibuild identity is the rpm corpus
+# shape; the other backends' corpus files are
+# existence-checked whole above and content-checked
+# by their own drift gates (make-dsc, check-srcinfo)
+# and the comparator.
+if [ "$FIXTURE_BACKEND" = rpm ]; then
+    declare -A selected_flavors=()
+    bases=()
+    for pkg in "${PACKAGES[@]}"; do
+        base="${pkg%%:*}"
+        case " ${bases[*]} " in
+            *" $base "*) ;;
+            *) bases+=("$base") ;;
+        esac
+        if [ "$pkg" != "$base" ]; then
+            selected_flavors["$base"]="${selected_flavors[$base]:-} ${pkg#*:}"
+        fi
+    done
+    for base in "${bases[@]}"; do
+        pkg_dir="$(fixture_package_dir "$base")"
+        require_fixture_file "$pkg_dir/$base.spec" "$base"
+        require_fixture_file "$pkg_dir/$base.changes" "$base"
+        check_baselibs_conf "$base" "$pkg_dir" || exit 1
+        identity_code=0
+        budget_run_bounded 30 python3 /dev/fd/3 \
+            "$SCRIPT_DIR" "$base" "$pkg_dir/$base.spec" \
+            "$pkg_dir/$base.changes" 3<<'PYEOF' || identity_code=$?
 import sys
 
 sys.path.insert(0, sys.argv[1])
@@ -804,42 +944,42 @@ except (OSError, UnicodeDecodeError):
 if fixture_model.changes_problems(changes):
     sys.exit(3)
 PYEOF
-    case "$identity_code" in
-        0) ;;
-        2)
-            echo "spec does not name package $base" \
-                "whole-document:" \
-                "$pkg_dir/$base.spec" >&2
-            exit 1
-            ;;
-        3)
-            echo "changes carries no valid changelog" \
-                "entry for $base:" \
-                "$pkg_dir/$base.changes" >&2
-            exit 1
-            ;;
-        *)
-            echo "fixture identity check failed for $base" >&2
-            exit 1
-            ;;
-    esac
-    multibuild_file="$pkg_dir/$base.multibuild"
-    flavors="${selected_flavors[$base]:-}"
-    if [ -z "$flavors" ]; then
-        if [ -e "$multibuild_file" ] || [ -L "$multibuild_file" ]; then
-            echo "_multibuild declares flavors no selected" \
-                "identity names for $base: $multibuild_file" >&2
-            exit 1
+        case "$identity_code" in
+            0) ;;
+            2)
+                echo "spec does not name package $base" \
+                    "whole-document:" \
+                    "$pkg_dir/$base.spec" >&2
+                exit 1
+                ;;
+            3)
+                echo "changes carries no valid changelog" \
+                    "entry for $base:" \
+                    "$pkg_dir/$base.changes" >&2
+                exit 1
+                ;;
+            *)
+                echo "fixture identity check failed for $base" >&2
+                exit 1
+                ;;
+        esac
+        multibuild_file="$pkg_dir/$base.multibuild"
+        flavors="${selected_flavors[$base]:-}"
+        if [ -z "$flavors" ]; then
+            if [ -e "$multibuild_file" ] || [ -L "$multibuild_file" ]; then
+                echo "_multibuild declares flavors no selected" \
+                    "identity names for $base: $multibuild_file" >&2
+                exit 1
+            fi
+            continue
         fi
-        continue
-    fi
-    require_fixture_file "$multibuild_file" "$base"
-    # Presence is not declaration: the _multibuild
-    # document, modelled whole, declares exactly the
-    # selected flavors -- no extra, duplicate, or
-    # unmodelled construct beside them.
-    if ! budget_run_bounded 30 python3 /dev/fd/3 \
-        "$SCRIPT_DIR" "$multibuild_file" "$flavors" 3<<'PYEOF'
+        require_fixture_file "$multibuild_file" "$base"
+        # Presence is not declaration: the _multibuild
+        # document, modelled whole, declares exactly the
+        # selected flavors -- no extra, duplicate, or
+        # unmodelled construct beside them.
+        if ! budget_run_bounded 30 python3 /dev/fd/3 \
+            "$SCRIPT_DIR" "$multibuild_file" "$flavors" 3<<'PYEOF'
 import sys
 
 sys.path.insert(0, sys.argv[1])
@@ -853,13 +993,14 @@ if fixture_model.multibuild_problems(
         obs_model.parse_xml_document):
     sys.exit(1)
 PYEOF
-    then
-        echo "_multibuild does not declare exactly the" \
-            "selected flavors$flavors for $base:" \
-            "$multibuild_file" >&2
-        exit 1
-    fi
-done
+        then
+            echo "_multibuild does not declare exactly the" \
+                "selected flavors$flavors for $base:" \
+                "$multibuild_file" >&2
+            exit 1
+        fi
+    done
+fi
 
 # OBS development bootstrap admin (published dev default, ephemeral
 # loopback instance only; never a real credential).
@@ -947,17 +1088,166 @@ if waiting:
 PYEOF
 }
 
+# Temporary files (aux config, buildinfo body) are removed
+# on every exit path, failure included: a mktemp whose
+# only removal is the success-path rm leaks on each failed
+# provision. One EXIT trap covers both, set before either
+# is created; the later body_file assignment reuses it.
+aux_conf=""
+body_file=""
+cleanup_temp_files() {
+    rm -f "$aux_conf" "$body_file"
+}
+trap cleanup_temp_files EXIT
+
 created_at="$(budget_run_bounded 30 "$ENGINE" exec "$BACKEND_CONTAINER" date +%s)"
 budget_positive_int container_date "$created_at" 9999999999 || exit 1
 # shellcheck disable=SC2016 # awk field, no shell expansion
 cookie_before="$(budget_run_bounded 30 "$ENGINE" exec "$BACKEND_CONTAINER" cat "$dod_cookie" 2>/dev/null | budget_run_bounded 10 awk '{print $1}' || true)"
 
+# The auxiliary project first: the main repository paths to
+# it, so it must exist (and, for flatpak, its runtime
+# packages must have built) before the main buildinfo can
+# resolve.
+if [ -n "$AUX_PROJECT" ]; then
+    echo "Creating auxiliary fixture project $AUX_PROJECT ..."
+    aux_download=""
+    if [ -n "$AUX_DOD_URL" ]; then
+        aux_download="<download arch=\"$ARCH\" url=\"$AUX_DOD_URL\" repotype=\"$REPOTYPE\"/>"
+    else
+        aux_download="<download arch=\"$ARCH\" url=\"$DOD_URL\" repotype=\"$REPOTYPE\"/>"
+    fi
+    curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
+        --data-binary @- "$BASE_URL/source/$AUX_PROJECT/_meta" <<XML
+<project name="$AUX_PROJECT">
+  <title>buildcrab stage 2 harness auxiliary fixture</title>
+  <description>Auxiliary source for the $FIXTURE_BACKEND fixture repository path.</description>
+  <!-- Publishing stays enabled: the main repository path
+       resolves against the auxiliary repository metadata
+       the publisher generates. -->
+  <repository name="$REPO">
+    $aux_download
+    <arch>$ARCH</arch>
+  </repository>
+</project>
+XML
+    if [ "${#AUX_PACKAGES[@]}" -gt 0 ]; then
+        # The auxiliary config is the Tumbleweed config
+        # reduced to its top-level directives plus the
+        # base closure: the main project inherits it
+        # through the repository path, and the full
+        # config's %if/Macros structure does not survive
+        # that concatenation (duplicate singleton
+        # directives, unclosed Macros block). The choice
+        # resolution (Prefer/Conflict/Ignore) is the
+        # maintained Tumbleweed set, not a local copy.
+        aux_conf="$(mktemp)"
+        # Output is byte-bounded inside awk: the config is
+        # a maintained text file far under the cap, and an
+        # unbounded reduction would fill the temp file (and
+        # then the project _config) with whatever a wrong
+        # or crafted TUMBLEWEED_CONF carries. Past the cap
+        # awk refuses by name and the EXIT trap removes
+        # the partial file; truncation is never uploaded.
+        # shellcheck disable=SC2016 # awk field, no shell expansion
+        budget_run_bounded 30 awk '
+            /^Macros:/ { inmacro = 1; next }
+            inmacro && /^:Macros/ { inmacro = 0; next }
+            inmacro { next }
+            /^%(if|ifarch|ifnarch)([[:space:]]|\()/ { depth++; next }
+            /^%endif/ { if (depth > 0) depth--; next }
+            depth > 0 { next }
+            {
+                bytes += length($0) + 1
+                if (bytes > 16777216) {
+                    print "auxiliary config exceeds 16777216 bytes" > "/dev/stderr"
+                    exit 1
+                }
+                print
+            }
+        ' "$TUMBLEWEED_CONF" > "$aux_conf"
+        printf '%s\n' \
+            'Preinstall: rpm' \
+            'ExpandFlags: preinstallexpand' \
+            'VMinstall: perl-base util-linux grep' \
+            'Preinstall: shadow' \
+            'Required: rpm-build' \
+            'Support: aaa_base bash coreutils perl shadow util-linux' \
+            'Support: brp-check-suse build-compare' \
+            'Macros:' \
+            '%_buildcrab_corpus 1' \
+            ':Macros' >> "$aux_conf"
+        curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
+            --data-binary @"$aux_conf" \
+            "$BASE_URL/source/$AUX_PROJECT/_config"
+        rm -f "$aux_conf"
+        aux_conf=""
+        for pkg in "${AUX_PACKAGES[@]}"; do
+            echo "Creating auxiliary fixture package $pkg ..."
+            curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
+                --data-binary @- "$BASE_URL/source/$AUX_PROJECT/$pkg/_meta" <<XML
+<package name="$pkg" project="$AUX_PROJECT"><title>buildcrab harness corpus runtime</title><description>Corpus runtime package for the buildcrab OBS harness.</description></package>
+XML
+            curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
+                --data-binary @"$SCRIPT_DIR/corpus/flatpak/runtime/$pkg.spec" \
+                "$BASE_URL/source/$AUX_PROJECT/$pkg/$pkg.spec"
+        done
+        echo "Waiting for the auxiliary packages to build ..."
+        aux_deadline="$(budget_deadline "$PAYLOAD_TIMEOUT_SECONDS")"
+        aux_started=$SECONDS
+        while true; do
+            aux_result="$(curl_bounded 30 -fsS "${auth[@]}" \
+                "$BASE_URL/build/$AUX_PROJECT/_result" \
+                2>/dev/null)" || aux_result=""
+            aux_codes="$(printf '%s' "$aux_result" \
+                | grep -o 'code="[^"]*"' | sort | uniq -c \
+                || true)"
+            if [ "$(printf '%s' "$aux_result" \
+                    | grep -c 'code="succeeded"' || true)" \
+                    -eq "${#AUX_PACKAGES[@]}" ]; then
+                echo "Auxiliary packages built after $((SECONDS - aux_started))s."
+                break
+            fi
+            # Broken/unresolvable is transient while the
+            # auxiliary download-on-demand metadata lands;
+            # only a dispatched build failure is terminal.
+            case "$aux_result" in
+                *'code="failed"'*)
+                    echo "auxiliary package build failed: $aux_codes" >&2
+                    printf '%s\n' "$aux_result" >&2
+                    exit 1
+                    ;;
+            esac
+            if [ "$SECONDS" -ge "$aux_deadline" ]; then
+                echo "auxiliary packages did not build within cap ${PAYLOAD_TIMEOUT_SECONDS}s: $aux_codes" >&2
+                exit 1
+            fi
+            budget_poll_sleep "$aux_deadline" 10 || true
+        done
+    fi
+fi
+
 echo "Creating fixture project $PROJECT on $BASE_URL ..."
+aux_path=""
+main_download="<download arch=\"$ARCH\" url=\"$DOD_URL\" repotype=\"$REPOTYPE\"/>"
+if [ -n "$AUX_PROJECT" ]; then
+    aux_path="<path project=\"$AUX_PROJECT\" repository=\"$REPO\"/>"
+fi
+if [ "$FIXTURE_BACKEND" = flatpak ]; then
+    # A repository carrying a download element resolves
+    # against download-on-demand sources only; the built
+    # runtime packages in the auxiliary project are
+    # invisible beside it. The flatpak repository paths
+    # to the auxiliary project alone, whose download
+    # element carries the Tumbleweed closure and whose
+    # built packages carry the runtimes.
+    main_download=""
+fi
 curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
     --data-binary @- "$BASE_URL/source/$PROJECT/_meta" <<XML
 <project name="$PROJECT">
   <title>buildcrab stage 2 harness fixture</title>
-  <description>Download-on-demand Tumbleweed repository so the scheduler can resolve the base-system dep set and dispatch to the harness worker.</description>
+  <description>Download-on-demand repository for the $FIXTURE_BACKEND backend so the scheduler can resolve the base-system dep set and dispatch to the harness worker.</description>
   <!-- Signing/publishing are not part of the harness comparison;
        the dev signd key fails digest checks and would leave the
        package stuck in signing. Build results and binaries stay
@@ -969,7 +1259,8 @@ curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: appli
     <enable repository="$REPO"/>
   </debuginfo>
   <repository name="$REPO">
-    <download arch="$ARCH" url="$DOD_URL" repotype="rpmmd"/>
+    $aux_path
+    $main_download
     <arch>$ARCH</arch>
   </repository>
 </project>
@@ -982,13 +1273,13 @@ echo "Uploading fixture project config ..."
 # adds the sccache dependency and the worker dispatch carries
 # the cache flags. Scoped to tiers carrying the package, so
 # the smoke config stays the plain Tumbleweed config.
-config_file="$TUMBLEWEED_CONF"
+config_file="$FIXTURE_CONF"
 config_tmp=""
 case " ${PACKAGES[*]} " in
     *" buildcrab-sccache "*)
         config_tmp="$(mktemp)"
         trap 'rm -f "$config_tmp"' EXIT
-        budget_run_bounded 30 cat "$TUMBLEWEED_CONF" > "$config_tmp"
+        budget_run_bounded 30 cat "$FIXTURE_CONF" > "$config_tmp"
         # Bounded like every provision read, and a read
         # failure propagates instead of looking like a
         # trailing newline (command substitution strips a
@@ -1030,22 +1321,37 @@ provision_fixture_package() {
         --data-binary @- "$BASE_URL/source/$PROJECT/$base/_meta" <<XML
 <package name="$base" project="$PROJECT"><title>buildcrab harness corpus package</title><description>Corpus package for the buildcrab OBS harness.</description></package>
 XML
-    curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
-        --data-binary @"$pkg_dir/$base.spec" \
-        "$BASE_URL/source/$PROJECT/$base/$base.spec"
-    # The .changes entry is the corpus SOURCE_DATE_EPOCH:
-    # both arms stamp the same changelog and build with the
-    # same epoch, so payload digests compare exact.
-    curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
-        --data-binary @"$pkg_dir/$base.changes" \
-        "$BASE_URL/source/$PROJECT/$base/$base.changes"
-    # Present exactly for flavor identities and
-    # validated whole (preflight above); a base
-    # package without one uploads none.
-    if [ -f "$pkg_dir/$base.multibuild" ]; then
+    FILES=()
+    package_files "$FIXTURE_BACKEND" "$base"
+    for file in "${FILES[@]}"; do
+        if [ "$FIXTURE_BACKEND" = rpm ]; then
+            path="$pkg_dir/$file"
+        else
+            path="$SCRIPT_DIR/corpus/$FIXTURE_BACKEND/$base/$file"
+        fi
+        if [ ! -f "$path" ]; then
+            echo "corpus file missing for $FIXTURE_BACKEND/$base: $path" >&2
+            exit 1
+        fi
         curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
-            --data-binary @"$pkg_dir/$base.multibuild" \
-            "$BASE_URL/source/$PROJECT/$base/_multibuild"
+            --data-binary @"$path" \
+            "$BASE_URL/source/$PROJECT/$base/$file"
+    done
+    if [ "$FIXTURE_BACKEND" = rpm ]; then
+        # The .changes entry is the corpus SOURCE_DATE_EPOCH:
+        # both arms stamp the same changelog and build with the
+        # same epoch, so payload digests compare exact.
+        curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
+            --data-binary @"$pkg_dir/$base.changes" \
+            "$BASE_URL/source/$PROJECT/$base/$base.changes"
+        # Present exactly for flavor identities and validated
+        # whole (preflight above); a base package without one
+        # uploads none.
+        if [ -f "$pkg_dir/$base.multibuild" ]; then
+            curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
+                --data-binary @"$pkg_dir/$base.multibuild" \
+                "$BASE_URL/source/$PROJECT/$base/_multibuild"
+        fi
     fi
     if is_baselibs_package "$base"; then
         curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
@@ -1058,35 +1364,59 @@ for pkg in "${PACKAGES[@]}"; do
     provision_fixture_package "$pkg"
 done
 
-echo "Waiting for the download-on-demand daemon to recheck $PROJECT/$REPO ..."
-deadline="$(budget_deadline "$DOD_RECHECK_TIMEOUT_SECONDS")"
-dod_started=$SECONDS
-dod_last_report=$SECONDS
-while true; do
-    printf '%s\n' "$PROJECT/$REPO" | budget_run_bounded 10 "$ENGINE" exec -i "$BACKEND_CONTAINER" \
-        tee /srv/obs/dods/buildcrab-stage2.recheck >/dev/null 2>&1 || true
-    # bs_dodup only rescans its directory on startup or when
-    # .changed appears; on a fixture rerun the scheduler does not
-    # rewrite the doddata entry, so touch it here.
-    budget_run_bounded 10 "$ENGINE" exec "$BACKEND_CONTAINER" touch /srv/obs/dods/.changed >/dev/null 2>&1 || true
-    # shellcheck disable=SC2016 # awk field, no shell expansion
-    cookie_epoch="$(budget_run_bounded 10 "$ENGINE" exec "$BACKEND_CONTAINER" cat "$dod_cookie" 2>/dev/null | budget_run_bounded 10 awk '{print $1}' || true)"
-    if dod_cookie_proves_recheck "$cookie_before" "$created_at" \
-        "$cookie_epoch" "$DOD_RECHECK_TIMEOUT_SECONDS"; then
-        echo "Download-on-demand daemon rechecked $PROJECT/$REPO."
-        break
-    fi
-    if [ "$SECONDS" -ge "$deadline" ]; then
-        echo "download-on-demand daemon did not recheck $PROJECT/$REPO within $((SECONDS - dod_started))s (cap ${DOD_RECHECK_TIMEOUT_SECONDS}s, budget remaining $(budget_remaining)s, cookie '${cookie_epoch:-absent}')" >&2
-        budget_run_bounded 30 "$ENGINE" exec "$BACKEND_CONTAINER" sh -c 'ls -la /srv/obs/dods/ 2>&1; tail -40 /srv/obs/log/bs_dodup.log 2>&1' >&2 || true
-        exit 1
-    fi
-    if [ $((SECONDS - dod_last_report)) -ge 60 ]; then
-        dod_last_report=$SECONDS
-        echo "still waiting for the download-on-demand recheck ($((SECONDS - dod_started))s, cookie '${cookie_epoch:-absent}', budget remaining $(budget_remaining)s) ..."
-    fi
-    budget_poll_sleep "$deadline" 10 || true
-done
+# Flatpak runtime binaries enter the main repository as
+# aggregates of the auxiliary packages: a repository path
+# alone does not put built packages in the pool beside
+# download-on-demand sources, the aggregate copies do.
+if [ "$FIXTURE_BACKEND" = flatpak ]; then
+    for pkg in "${AUX_PACKAGES[@]}"; do
+        echo "Creating runtime aggregate package $pkg ..."
+        curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
+            --data-binary @- "$BASE_URL/source/$PROJECT/$pkg/_meta" <<XML
+<package name="$pkg" project="$PROJECT"><title>buildcrab harness corpus runtime aggregate</title><description>Aggregate of the auxiliary runtime package.</description></package>
+XML
+        curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
+            --data-binary @- "$BASE_URL/source/$PROJECT/$pkg/_aggregate" <<XML
+<aggregatelist><aggregate project="$AUX_PROJECT"><package>$pkg</package></aggregate></aggregatelist>
+XML
+    done
+fi
+
+# A path-only repository (flatpak) has no download
+# element of its own: no cookie stamps, and the
+# auxiliary download was proven by its packages
+# building. The buildinfo wait below is the proof.
+if [ -n "$main_download" ]; then
+    echo "Waiting for the download-on-demand daemon to recheck $PROJECT/$REPO ..."
+    deadline="$(budget_deadline "$DOD_RECHECK_TIMEOUT_SECONDS")"
+    dod_started=$SECONDS
+    dod_last_report=$SECONDS
+    while true; do
+        printf '%s\n' "$PROJECT/$REPO" | budget_run_bounded 10 "$ENGINE" exec -i "$BACKEND_CONTAINER" \
+            tee "/srv/obs/dods/${PROJECT//:/-}.recheck" >/dev/null 2>&1 || true
+        # bs_dodup only rescans its directory on startup or when
+        # .changed appears; on a fixture rerun the scheduler does not
+        # rewrite the doddata entry, so touch it here.
+        budget_run_bounded 10 "$ENGINE" exec "$BACKEND_CONTAINER" touch /srv/obs/dods/.changed >/dev/null 2>&1 || true
+        # shellcheck disable=SC2016 # awk field, no shell expansion
+        cookie_epoch="$(budget_run_bounded 10 "$ENGINE" exec "$BACKEND_CONTAINER" cat "$dod_cookie" 2>/dev/null | budget_run_bounded 10 awk '{print $1}' || true)"
+        if dod_cookie_proves_recheck "$cookie_before" "$created_at" \
+            "$cookie_epoch" "$DOD_RECHECK_TIMEOUT_SECONDS"; then
+            echo "Download-on-demand daemon rechecked $PROJECT/$REPO."
+            break
+        fi
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "download-on-demand daemon did not recheck $PROJECT/$REPO within $((SECONDS - dod_started))s (cap ${DOD_RECHECK_TIMEOUT_SECONDS}s, budget remaining $(budget_remaining)s, cookie '${cookie_epoch:-absent}')" >&2
+            budget_run_bounded 30 "$ENGINE" exec "$BACKEND_CONTAINER" sh -c 'ls -la /srv/obs/dods/ 2>&1; tail -40 /srv/obs/log/bs_dodup.log 2>&1' >&2 || true
+            exit 1
+        fi
+        if [ $((SECONDS - dod_last_report)) -ge 60 ]; then
+            dod_last_report=$SECONDS
+            echo "still waiting for the download-on-demand recheck ($((SECONDS - dod_started))s, cookie '${cookie_epoch:-absent}', budget remaining $(budget_remaining)s) ..."
+        fi
+        budget_poll_sleep "$deadline" 10 || true
+    done
+fi
 
 buildinfo_resolved() {
     # $1 = buildinfo body file; prints the bdep count when the
@@ -1103,7 +1433,7 @@ buildinfo_resolved() {
     # the aggregate budget.
     budget_run_bounded 30 python3 /dev/fd/3 "$SCRIPT_DIR" "$1" \
         "${PROJECT:-}" "${REPO:-}" "${ARCH:-}" \
-        "${PACKAGE:-}" 3<<'PYEOF'
+        "${PACKAGE:-}" "${FIXTURE_BACKEND:-}" 3<<'PYEOF'
 import sys
 
 sys.path.insert(0, sys.argv[1])
@@ -1124,7 +1454,8 @@ if problem:
 # is not resolution evidence for this package.
 expect = dict(
     project=sys.argv[3], repository=sys.argv[4],
-    arch=sys.argv[5], package=sys.argv[6])
+    arch=sys.argv[5], package=sys.argv[6],
+    backend=sys.argv[7])
 if not obs_model.buildinfo_modelled(root, expect):
     sys.exit(1)
 if any(child.tag == "error" for child in root):
@@ -1142,7 +1473,7 @@ deadline="$(budget_deadline "$POLL_TIMEOUT_SECONDS")"
 buildinfo_started=$SECONDS
 buildinfo_last_report=$SECONDS
 body_file="$(mktemp)"
-trap 'rm -f "$body_file"' EXIT
+# Removed by the cleanup_temp_files EXIT trap above.
 attempt=0
 while true; do
     attempt=$((attempt + 1))
@@ -1176,7 +1507,7 @@ while true; do
         # a recheck so one transient fetch failure recovers here
         # instead of leaving the repository unresolvable.
         printf '%s\n' "$PROJECT/$REPO" | budget_run_bounded 10 "$ENGINE" exec -i "$BACKEND_CONTAINER" \
-            tee /srv/obs/dods/buildcrab-stage2.recheck >/dev/null 2>&1 || true
+            tee "/srv/obs/dods/${PROJECT//:/-}.recheck" >/dev/null 2>&1 || true
         budget_run_bounded 10 "$ENGINE" exec "$BACKEND_CONTAINER" touch /srv/obs/dods/.changed >/dev/null 2>&1 || true
     fi
     budget_poll_sleep "$deadline" 10 || true

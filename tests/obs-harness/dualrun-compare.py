@@ -139,6 +139,7 @@ from urllib.parse import urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixture_model
 import obs_model
+import postcheck_model
 
 # Binaries whose content is compared by shape or presence only.
 SHAPE_ONLY = {"_statistics", "_ccache.tar"}
@@ -2790,6 +2791,13 @@ def compare(
             package = "?"
     diffs = [f"stock snapshot: {p}" for p in stock_problems]
     diffs += [f"engine snapshot: {p}" for p in engine_problems]
+    # Post-build-checks and brp verdicts in the logs are
+    # judged findings, not waived log text: see
+    # postcheck_model.py and post-build-checks.md.
+    diffs += postcheck_model.diffs(
+        stock["log.txt"], stock["result"].get("result_code"),
+        engine["log.txt"], engine["result"].get("result_code"),
+    )
 
     sres, eres = stock["result"], engine["result"]
     if sres.get("package") != eres.get("package"):

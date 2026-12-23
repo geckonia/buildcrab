@@ -43,8 +43,14 @@ LOG = """\
 [    2s] Executing(%prep): /bin/sh -e /var/tmp/rpm-tmp.1
 [    3s] Executing(%build): /bin/sh -e /var/tmp/rpm-tmp.2
 [    4s] Executing(%install): /bin/sh -e /var/tmp/rpm-tmp.3
+[    5s] calling /usr/lib/rpm/brp-suse.d/brp-25-symlink
+[    5s] calling /usr/lib/rpm/brp-suse.d/brp-50-generate-fips-hmac
 [    5s] Wrote: /usr/src/packages/SRPMS/buildcrab-hello-1.0-1.src.rpm
 [    5s] Wrote: /usr/src/packages/RPMS/noarch/buildcrab-hello-1.0-1.noarch.rpm
+[    6s] ... running 00-check-install-rpms
+[    6s] ... installing all built rpms
+[    6s] ... running 99-check-remove-rpms
+[    6s] ... removing all built rpms
 [    6s] finished "build buildcrab-hello.spec" at Thu Dec 20 00:00:06 UTC 2026
 """
 PAYLOAD = (
@@ -836,6 +842,751 @@ run_case(
     {"rpmlint": RPMLINT.replace("W: no-url-tag", "E: no-binary")},
     False,
     "artifact content differs",
+)
+# Post-build-checks and brp verdicts are judged, not waived
+# with the rest of the log text: a clean postcheck section
+# passes, a failure the upstream scripts ignore (a
+# %posttrans scriptlet warning in a succeeded build) diffs
+# even when both arms carry it, a matched brp failure in
+# two failed arms is parity, and an infra failure that
+# stops a check running (/dev/fd missing) is Unknown in
+# either arm, never a silent pass.
+POSTCHECK_LINES = (
+    "[    6s] calling /usr/lib/rpm/brp-suse.d/brp-25-symlink\n"
+    "[    6s] calling /usr/lib/rpm/brp-suse.d/"
+    "brp-50-generate-fips-hmac\n"
+    "[    6s] ... running 00-check-install-rpms\n"
+    "[    6s] ... installing all built rpms\n"
+    "[    6s] ... running 50-check-filelist\n"
+    "[    6s] ... checking filelist\n"
+    "[    6s] ... running 50-check-installtest\n"
+    "[    6s] ... testing for pre/postinstall scripts "
+    "that are not idempotent\n"
+    "[    6s] ... running 99-check-remove-rpms\n"
+    "[    6s] ... removing all built rpms\n"
+)
+
+
+def postcheck_log(extra=""):
+    return LOG.replace(
+        "[    6s] finished",
+        POSTCHECK_LINES + extra + "[    7s] finished",
+    )
+
+
+def markerless_log(extra):
+    # The shape sits after the Wrote boundary and before
+    # the first running marker, so no check or brp scope
+    # is in force for it; the presence bracket and brp
+    # calls elsewhere in the log still judge clean.
+    return LOG.replace(
+        "[    6s] ... running 00-check-install-rpms\n",
+        extra + "[    6s] ... running 00-check-install-rpms\n",
+    )
+
+
+run_case(
+    "postcheck-clean",
+    {"log": postcheck_log()},
+    True,
+    stock_overrides={"log": postcheck_log()},
+)
+POSTTRANS_LINE = (
+    "[    6s] warning: %posttrans(buildcrab-hello-1.0-1.1.noarch) "
+    "scriptlet failed, exit status 1\n"
+)
+run_case(
+    "postcheck-posttrans-ignored-both",
+    {"log": postcheck_log(POSTTRANS_LINE)},
+    False,
+    "posttrans",
+    stock_overrides={"log": postcheck_log(POSTTRANS_LINE)},
+)
+run_case(
+    "postcheck-posttrans-stock-only",
+    {"log": postcheck_log()},
+    False,
+    "posttrans",
+    stock_overrides={"log": postcheck_log(POSTTRANS_LINE)},
+)
+# The scheduler incarnation in the scriptlet warning is
+# not a finding difference: the same %posttrans failure at
+# differing incarnations is one finding, judged in both.
+run_case(
+    "postcheck-posttrans-incarnation",
+    {"log": postcheck_log(POSTTRANS_LINE.replace("-1.1.", "-2.1."))},
+    False,
+    "succeeded but post-build/brp check failed",
+    stock_overrides={"log": postcheck_log(POSTTRANS_LINE)},
+)
+run_case(
+    "postcheck-posttrans-repeated-counted",
+    {"log": postcheck_log(POSTTRANS_LINE * 2)},
+    False,
+    "x2",
+    stock_overrides={"log": postcheck_log(POSTTRANS_LINE * 2)},
+)
+BRP_FAILED_LOG = (
+    "[    0s] started \"build buildcrab-hello.spec\" at "
+    "Thu Dec 20 00:00:00 UTC 2026\n"
+    "[    1s] ----- building buildcrab-hello.spec (user abuild)\n"
+    "[    2s] Executing(%prep): /bin/sh -e /var/tmp/rpm-tmp.1\n"
+    "[    3s] Executing(%build): /bin/sh -e /var/tmp/rpm-tmp.2\n"
+    "[    4s] Executing(%install): /bin/sh -e /var/tmp/rpm-tmp.3\n"
+    "[    5s] calling /usr/lib/rpm/brp-suse.d/brp-25-symlink\n"
+    "[    5s] ERROR: link target doesn\'t exist (neither in "
+    "build root nor in installed system):\n"
+    "[    5s]   usr/share/doc/buildcrab-hello/dangling -> "
+    "/usr/share/doc/buildcrab-hello/missing\n"
+    "[    5s] RPM build errors:\n"
+    "[    6s] failed \"build buildcrab-hello.spec\" at "
+    "Thu Dec 20 00:00:06 UTC 2026\n"
+)
+brp_failed = {
+    "result": result(
+        result_code="failed", job_code="failed", exit_code=1
+    ),
+    "binaries": ["_buildenv", "_statistics"],
+    "log": BRP_FAILED_LOG,
+}
+run_case(
+    "brp-symlink-failed-both",
+    brp_failed,
+    True,
+    stock_overrides=brp_failed,
+)
+run_case(
+    "brp-symlink-engine-succeeded",
+    {"log": postcheck_log()},
+    False,
+    "brp-25-symlink",
+    stock_overrides=brp_failed,
+)
+DEVFD_LINE = (
+    "[    6s] /usr/lib/rpm/brp-suse.d/brp-25-symlink: line 77: "
+    "/dev/fd/63: No such file or directory\n"
+)
+run_case(
+    "brp-devfd-unknown-both",
+    {"log": postcheck_log(DEVFD_LINE)},
+    False,
+    "unknown (infra)",
+    stock_overrides={"log": postcheck_log(DEVFD_LINE)},
+)
+run_case(
+    "brp-devfd-unknown-failed",
+    {
+        **brp_failed,
+        "log": BRP_FAILED_LOG.replace(
+            "ERROR: link target",
+            "/usr/lib/rpm/brp-suse.d/brp-75-ar: line 18: "
+            "/dev/fd/63: No such file or directory\n"
+            "[    5s] ERROR: link target",
+        ),
+    },
+    False,
+    "unknown (infra)",
+    stock_overrides=brp_failed,
+)
+# rpm --verify evidence in the postcheck section is judged:
+# a verify row after the checks start is a finding, and
+# the installtest filelist diff names the verify verdict.
+VERIFY_LINE = "[    6s] S.5....T.  c /etc/buildcrab-hello.conf\n"
+run_case(
+    "postcheck-rpm-verify-row",
+    {"log": postcheck_log(VERIFY_LINE)},
+    False,
+    "rpm-verify",
+    stock_overrides={"log": postcheck_log(VERIFY_LINE)},
+)
+run_case(
+    "postcheck-installtest-filelist",
+    {
+        "log": postcheck_log(
+            "[    6s] pre/postinstall/uninstall script of "
+            "buildcrab-hello-1.0-1.1.noarch.rpm modifies filelist!\n"
+        )
+    },
+    False,
+    "50-check-installtest",
+    stock_overrides={"log": postcheck_log()},
+)
+# Each rpm --verify header keeps its own check scope: the
+# permissions diff detail judges under the permissions
+# catch-all (unmodelled detail Unknown, generic ERROR
+# attributed to permissions), while the installtest
+# filelist diff keeps scriptlet scope (unmodelled detail
+# is scriptlet chatter, generic ERROR attributed to
+# installtest).
+for header, check, want_unknown in (
+    ("diff for both runs of rpm -V:",
+     "50-check-permissions", True),
+    ("filelist diff:", "50-check-installtest", False),
+):
+    judged = compare_mod.postcheck_model.findings(
+        f"{header}\n"
+        "unmodelled detail line\n"
+        "ERROR: something unexpected\n"
+    )
+    assert judged[0] == ("rpm-verify", "fail", ""), judged
+    assert (check, "fail", "something unexpected") in judged, judged
+    unknowns = [f for f in judged if f.kind == "unknown"]
+    assert bool(unknowns) == want_unknown, judged
+    if want_unknown:
+        assert unknowns == [
+            (check, "unknown", "unmodelled detail line")
+        ], judged
+# A control character in a running marker reaches no
+# verdict line raw: the check name is repr-escaped like
+# the subject at every print site.
+evil_log = postcheck_log(
+    "[    6s] ... running 50-check-x\x1b[31mRED\n"
+    "[    6s] ERROR: boom\x07bell\n"
+)
+tmp = Path(tempfile.mkdtemp())
+try:
+    stock = write_snapshot(tmp / "stock", log=postcheck_log())
+    engine = write_snapshot(tmp / "engine", log=evil_log)
+    _package, diffs = compare_mod.compare(stock, engine)
+    assert diffs
+    for diff in diffs:
+        assert "\x1b" not in diff and "\x07" not in diff, diff
+    assert any("50-check-x\\x1b[31mRED" in diff for diff in diffs), diffs
+finally:
+    shutil.rmtree(tmp)
+# A skipped postcheck section is not a clean verdict: the
+# checks never ran, so a succeeded arm diffs as Unknown.
+run_case(
+    "postcheck-skipped-cross",
+    {
+        "log": postcheck_log(
+            "[    6s] skipping installation due to "
+            "cross_sysroot being set.\n"
+        )
+    },
+    False,
+    "unknown (infra)",
+    stock_overrides={"log": postcheck_log()},
+)
+# Every judged signature diffs in a succeeded arm, both
+# arms identical: the check verdict is the finding, not a
+# cross-arm difference.
+for check, line in (
+    ("00-check-install-rpms",
+     "failed to install rpms, aborting build"),
+    ("99-check-remove-rpms",
+     "failed to remove rpms, aborting build"),
+    ("50-check-installtest",
+     "postinstall script of buildcrab-hello-1.0-1.noarch.rpm "
+     "failed"),
+    ("50-check-filelist",
+     "buildcrab-hello.rpm: directories not owned by a package:"),
+    ("50-check-gconf-scriptlets",
+     "ERROR: Missing or incorrectly used "
+     "%gconf_schemas_prereq"),
+    ("50-check-invalid-requires",
+     '"/usr/local/bin/foo" is not allowed as Requires.'),
+    ("50-check-kernel-build-id",
+     "... BuildID Mismatch vmlinux=abc vmlinuz=def"),
+    ("50-check-packaged-twice",
+     "found conflict of buildcrab-hello-1.0-1.noarch with "
+     "buildcrab-other-1.0-1.noarch:"),
+    ("50-check-permissions",
+     "ERROR: chkstat --level secure modified package "
+     "buildcrab-hello"),
+    ("50-check-invalid-provides",
+     "       has an unversioned self-provide. "),
+    ("brp-25-symlink",
+     "ERROR: usr/share/doc/buildcrab-hello/README points to "
+     "itself (as /usr/share/doc/buildcrab-hello/README)"),
+    ("brp-50-generate-fips-hmac",
+     "fipshmac (/usr/bin/fipshmac) is not executable"),
+    ("50-check-gconf-scriptlets",
+     "ERROR: buildcrab-hello: Missing or incorrect schemas "
+     "installation for /etc/gconf/schemas/buildcrab-hello.schemas"),
+    ("brp-25-symlink",
+     "ERROR: Link usr/bin/buildcrab-hello -> "
+     "/home/abuild/rpmbuild/BUILDROOT/usr/bin/buildcrab-hello "
+     "points inside build root!"),
+    ("brp-25-symlink",
+     "ERROR: link target usr/share/aclocal/buildcrab.m4 "
+     "points into automake directory"),
+    ("brp-50-generate-fips-hmac",
+     "brp-50-generate-fips-hmac (using /usr/bin/fipshmac) "
+     "failed"),
+    ("50-check-permissions",
+     "ERROR: expected permission level to be set to secure ?!"),
+    ("99-check-remove-rpms",
+     "proc is not mounted"),
+    ("brp-25-symlink",
+     "brp-symlink.prg: Segmentation fault"),
+    ("scriptlet",
+     "warning: %post(buildcrab-hello-1.0-1.noarch) scriptlet "
+     "failed, exit status 1"),
+):
+    log = postcheck_log(f"[    6s] {line}\n")
+    run_case(
+        f"postcheck-signature-{check}",
+        {"log": log},
+        False,
+        check,
+        stock_overrides={"log": log},
+    )
+# Warning-only and declared opt-out lines carry no finding:
+# libtool errors are warnings upstream, NO_BRP_* skips are
+# package choices the payload comparison judges.
+for name, line in (
+    ("libtool-warning",
+     "Error: Required library foo not found (required by "
+     "/usr/lib/libfoo.la from buildcrab-hello.rpm)."),
+    ("no-brp-skip", "NO_BRP_AR is set: skipping ar"),
+    ("lanana-warning",
+     'buildcrab-hello: Name of init script "foo" is not '
+     "LSB conform"),
+):
+    log = postcheck_log(f"[    6s] {line}\n")
+    run_case(
+        f"postcheck-no-finding-{name}",
+        {"log": log},
+        True,
+        stock_overrides={"log": log},
+    )
+# A dependency-install scriptlet warning before the
+# postcheck section is base-system noise in both arms, not
+# the built package's verdict: it carries no finding.
+dep_scriptlet_log = LOG.replace(
+    "[    2s] Executing(%prep)",
+    "[    1s] warning: %post(polkit-default-privs-1-1.noarch) "
+    "scriptlet failed, exit status 2\n"
+    "[    2s] Executing(%prep)",
+)
+run_case(
+    "postcheck-dep-scriptlet-noise",
+    {"log": dep_scriptlet_log},
+    True,
+    stock_overrides={"log": dep_scriptlet_log},
+)
+# An unmodelled ERROR inside the postcheck section is a
+# finding, never waived log text.
+run_case(
+    "postcheck-unmodelled-error",
+    {
+        "log": postcheck_log(
+            "[    6s] ERROR: frobnicate check exploded\n"
+        )
+    },
+    False,
+    "99-check-remove-rpms",
+    stock_overrides={"log": postcheck_log()},
+)
+# Declared opt-outs print their error evidence before
+# suppressing the failure upstream: the evidence is an
+# opt-out finding, not a succeeded-arm failure. Brp runs
+# in both arms, so stale-link opt-out evidence in one arm
+# only diffs; the kernel opt-out is stock-only postcheck
+# evidence and a clean engine arm stays clean.
+STALE_LINK_LINES = (
+    "[    6s] ERROR: link target doesn't exist (neither in "
+    "build root nor in installed system):\n"
+    "[    6s]   usr/share/doc/buildcrab-hello/dangling -> "
+    "/usr/share/doc/buildcrab-hello/missing\n"
+)
+run_case(
+    "brp-stale-link-opt-out-both",
+    {"log": postcheck_log(STALE_LINK_LINES)},
+    True,
+    stock_overrides={"log": postcheck_log(STALE_LINK_LINES)},
+)
+run_case(
+    "brp-stale-link-opt-out-stock-only",
+    {"log": postcheck_log()},
+    False,
+    "opt-out findings differ",
+    stock_overrides={"log": postcheck_log(STALE_LINK_LINES)},
+)
+KERNEL_OPT_OUT_LINES = (
+    "[    6s] ... running 50-check-kernel-build-id\n"
+    "[    6s] ... BuildID Mismatch vmlinux=abc vmlinuz=def\n"
+    "[    6s] ... Ignoring BuildID mismatch "
+    "(IGNORE_BUILDID_MISMATCH exists in kernel source dir)\n"
+)
+run_case(
+    "kernel-buildid-opt-out-stock-only",
+    {"log": postcheck_log()},
+    True,
+    stock_overrides={"log": postcheck_log(KERNEL_OPT_OUT_LINES)},
+)
+run_case(
+    "kernel-buildid-opt-out-both",
+    {"log": postcheck_log(KERNEL_OPT_OUT_LINES)},
+    True,
+    stock_overrides={"log": postcheck_log(KERNEL_OPT_OUT_LINES)},
+)
+# The debuginfo whatprovides half of invalid-requires: a
+# provider line is success evidence, a not-installed line
+# under the dependency-check header is the failure, and a
+# stock-only failure in two failed arms diffs.
+WHATPROVIDES_LINES = (
+    "[    6s] ... running 50-check-invalid-requires\n"
+    "[    6s] dependency check for "
+    "buildcrab-hello-debuginfo-1.0-1.1.x86_64.rpm:\n"
+    "[    6s] package libfoo.so.1()(64bit) is not installed\n"
+)
+failed_log_case = {
+    "result": result(
+        result_code="failed", job_code="failed", exit_code=1
+    ),
+    "binaries": ["_buildenv", "_statistics"],
+}
+run_case(
+    "postcheck-whatprovides-stock-only-failed",
+    {**failed_log_case, "log": postcheck_log()},
+    False,
+    "50-check-invalid-requires",
+    stock_overrides={
+        **failed_log_case,
+        "log": postcheck_log(WHATPROVIDES_LINES),
+    },
+)
+run_case(
+    "postcheck-whatprovides-provider-clean",
+    {"log": postcheck_log(WHATPROVIDES_LINES.replace(
+        "package libfoo.so.1()(64bit) is not installed",
+        "libfoo1-1.0-1.1.x86_64",
+    ))},
+    True,
+    stock_overrides={"log": postcheck_log()},
+)
+# The dependency-check scope consumes only whatprovides
+# evidence: provider lines stay clean across requirements
+# and headers, and a verdict shape of another check after
+# the header, with no intervening running marker, judges
+# under its own check instead of being swallowed.
+DEPENDENCY_LINES = (
+    "[    6s] dependency check for "
+    "buildcrab-hello-debuginfo-1.0-1.1.x86_64.rpm:\n"
+    "[    6s] libfoo1-1.0-1.1.x86_64\n"
+)
+run_case(
+    "postcheck-dependency-providers-clean",
+    {"log": postcheck_log(
+        DEPENDENCY_LINES
+        + "[    6s] libbar2-2.0-3.1.x86_64\n"
+        + DEPENDENCY_LINES.replace("hello", "other")
+    )},
+    True,
+    stock_overrides={"log": postcheck_log()},
+)
+for name, lines, text in (
+    ("postcheck-dependency-conflict",
+     "[    6s] found conflict of buildcrab-hello-1.0-1.x86_64 "
+     "with buildcrab-other-1.0-1.x86_64:\n"
+     "[    6s] - /usr/bin/buildcrab-hello\n",
+     "50-check-packaged-twice"),
+    ("postcheck-dependency-buildid",
+     "[    6s] ... BuildID Mismatch vmlinux=abc vmlinuz=def\n",
+     "50-check-kernel-build-id"),
+    ("postcheck-dependency-gconf-error",
+     "[    6s] ERROR: buildcrab-hello: Missing or incorrect "
+     "schemas installation for "
+     "/etc/gconf/schemas/buildcrab-hello.schemas\n",
+     "50-check-gconf-scriptlets"),
+    ("postcheck-dependency-generic-error",
+     "[    6s] ERROR: frobnicate check exploded\n",
+     "50-check-invalid-requires"),
+    ("postcheck-dependency-rpm-pipe",
+     "[    6s] rpm pipe\n",
+     "50-check-filelist"),
+    ("postcheck-dependency-giving-up",
+     "[    6s] Giving up\n",
+     "50-check-kernel-build-id"),
+    ("postcheck-dependency-stale-link",
+     "[    6s] ERROR: link target doesn't exist (neither in "
+     "build root nor in installed system):\n"
+     "[    6s]   usr/share/doc/buildcrab-hello/dangling -> "
+     "/usr/share/doc/buildcrab-hello/missing\n",
+     "brp-25-symlink"),
+    ("postcheck-dependency-unowned",
+     "[    6s] buildcrab-hello.rpm: directories not owned "
+     "by a package:\n"
+     "[    6s] - /usr/share/buildcrab-hello\n",
+     "50-check-filelist"),
+    ("postcheck-dependency-unversioned",
+     "[    6s] ERROR: /RPMS/x86_64/"
+     "buildcrab-hello-1.0-1.x86_64.rpm\n"
+     "[    6s]        has an unversioned self-provide. \n"
+     "[    6s]        Remove it, self-provides are done "
+     "automatically.\n",
+     "50-check-invalid-provides"),
+    ("postcheck-dependency-verify-row",
+     VERIFY_LINE,
+     "rpm-verify"),
+    ("postcheck-dependency-fatal",
+     "[    6s] Killed\n",
+     "50-check-invalid-requires"),
+    ("postcheck-dependency-unmodelled",
+     "[    6s] some unexpected output\n",
+     "50-check-invalid-requires"),
+    ("postcheck-dependency-provider-then-fail",
+     "[    6s] package libfoo.so.1()(64bit) is not "
+     "installed\n",
+     "50-check-invalid-requires"),
+):
+    run_case(
+        name,
+        {"log": postcheck_log()},
+        False,
+        text,
+        stock_overrides={
+            "log": postcheck_log(DEPENDENCY_LINES + lines),
+        },
+    )
+# Detail lines judge only under their header: a conflict
+# or unowned list line, or the invalid-provides ERROR
+# header, without the verdict line it details is itself
+# evidence, never waived.
+for name, lines, text in (
+    ("postcheck-packaged-twice-list-alone",
+     "[    6s] ... running 50-check-packaged-twice\n"
+     "[    6s] - /usr/bin/buildcrab-hello\n",
+     "50-check-packaged-twice"),
+    ("postcheck-filelist-list-alone",
+     "[    6s] ... running 50-check-filelist\n"
+     "[    6s] - /usr/share/buildcrab-hello\n",
+     "50-check-filelist"),
+    ("postcheck-invalid-provides-header-alone",
+     "[    6s] ... running 50-check-invalid-provides\n"
+     "[    6s] ERROR: /RPMS/x86_64/"
+     "buildcrab-hello-1.0-1.x86_64.rpm\n",
+     "50-check-invalid-provides"),
+):
+    run_case(
+        name,
+        {"log": postcheck_log()},
+        False,
+        text,
+        stock_overrides={"log": postcheck_log(lines)},
+    )
+# packaged-twice exits 1 on any findfileconflicts output,
+# not only a conflict header; checkdirs dying on its rpm
+# pipe and the kernel check giving up are Unknown.
+run_case(
+    "postcheck-packaged-twice-bad-rpm-stock-only-failed",
+    {**failed_log_case, "log": postcheck_log()},
+    False,
+    "50-check-packaged-twice",
+    stock_overrides={
+        **failed_log_case,
+        "log": postcheck_log(
+            "[    6s] ... running 50-check-packaged-twice\n"
+            "[    6s] Bad rpm /usr/src/packages/RPMS/x86_64/"
+            "buildcrab-hello-1.0-1.1.x86_64.rpm\n"
+        ),
+    },
+)
+# Unique verdict shapes judge with no running marker in
+# scope at all (markerless_log puts the shape before the
+# first marker, after the Wrote boundary), and a check
+# helper that cannot execute is Unknown: the check never
+# ran.
+for name, lines, text in (
+    ("postcheck-packaged-twice-bad-rpm-no-marker",
+     "[    6s] Bad rpm /usr/src/packages/RPMS/x86_64/"
+     "buildcrab-hello-1.0-1.1.x86_64.rpm\n",
+     "50-check-packaged-twice"),
+    ("postcheck-packaged-twice-missing-tags-no-marker",
+     "[    6s] /usr/src/packages/RPMS/x86_64/"
+     "buildcrab-hello-1.0-1.1.x86_64.rpm: missing rpm tags\n",
+     "50-check-packaged-twice"),
+    ("brp-symlink-helper-permission-denied",
+     "[    6s] /usr/lib/rpm/brp-suse.d/brp-25-symlink: "
+     "line 77: /usr/lib/rpm/brp-suse.d/brp-symlink.prg: "
+     "Permission denied\n",
+     "brp-25-symlink"),
+    ("postcheck-script-permission-denied",
+     "[    6s] /usr/lib/build/checks/50-check-filelist: "
+     "Permission denied\n",
+     "50-check-filelist"),
+    ("postcheck-script-exec-format-error",
+     "[    6s] /usr/lib/build/checks/50-check-filelist: "
+     "Exec format error\n",
+     "50-check-filelist"),
+    ("brp-symlink-helper-exec-format-error",
+     "[    6s] /usr/lib/rpm/brp-suse.d/brp-symlink.prg: "
+     "Exec format error\n",
+     "brp-25-symlink"),
+    ("postcheck-packaged-twice-died-no-marker",
+     "[    6s] Died at /usr/lib/build/checks-data/"
+     "findfileconflicts line 10.\n",
+     "50-check-packaged-twice"),
+    ("postcheck-checkdirs-died-no-marker",
+     "[    6s] Died at /usr/lib/build/checks-data/"
+     "checkdirs line 38.\n",
+     "50-check-filelist"),
+    ("postcheck-script-shell-prefixed-exec-failure",
+     "[    6s] bash: /usr/lib/build/checks/"
+     "50-check-installtest: Permission denied\n",
+     "50-check-installtest"),
+    ("postcheck-packaged-twice-pathless-die-no-marker",
+     "[    6s] open /usr/src/packages/RPMS/packages: "
+     "No such file or directory\n",
+     "50-check-packaged-twice"),
+    ("postcheck-packaged-twice-close-failed-no-marker",
+     "[    6s] close failed\n",
+     "50-check-packaged-twice"),
+    ("postcheck-packaged-twice-rpm-warn-no-marker",
+     "[    6s] /usr/src/packages/RPMS/x86_64/"
+     "buildcrab-hello-1.0-1.1.x86_64.rpm: Permission denied\n",
+     "50-check-packaged-twice"),
+):
+    run_case(
+        name,
+        {"log": markerless_log(lines)},
+        False,
+        text,
+        stock_overrides={"log": LOG},
+    )
+# Unmodelled output in a judge check scope is Unknown;
+# scriptlet chatter in install scope is not evidence.
+for name, lines, text in (
+    ("postcheck-filelist-out-of-memory",
+     "[    6s] ... running 50-check-filelist\n"
+     "[    6s] Out of memory!\n",
+     "50-check-filelist"),
+    ("postcheck-installtest-out-of-memory",
+     "[    6s] ... running 50-check-installtest\n"
+     "[    6s] Out of memory!\n",
+     "50-check-installtest"),
+    ("postcheck-gconf-unmodelled-output",
+     "[    6s] ... running 50-check-gconf-scriptlets\n"
+     "[    6s] rpm: some unexpected failure\n",
+     "50-check-gconf-scriptlets"),
+    ("postcheck-dependency-check-out-of-memory",
+     "[    6s] ... running 50-check-invalid-requires\n"
+     "[    6s] dependency check for "
+     "buildcrab-hello-debuginfo-1.0-1.1.x86_64.rpm:\n"
+     "[    6s] Out of memory!\n",
+     "50-check-invalid-requires"),
+    ("postcheck-packaged-twice-out-of-memory",
+     "[    6s] ... running 50-check-packaged-twice\n"
+     "[    6s] Out of memory!\n",
+     "50-check-packaged-twice"),
+    ("postcheck-dependency-check-segfault-core-dumped",
+     "[    6s] ... running 50-check-invalid-requires\n"
+     "[    6s] dependency check for "
+     "buildcrab-hello-debuginfo-1.0-1.1.x86_64.rpm:\n"
+     "[    6s] Segmentation fault (core dumped)\n",
+     "50-check-invalid-requires"),
+    ("postcheck-packaged-twice-segfault-core-dumped",
+     "[    6s] ... running 50-check-packaged-twice\n"
+     "[    6s] Segmentation fault (core dumped)\n",
+     "50-check-packaged-twice"),
+    ("postcheck-dependency-check-terminated",
+     "[    6s] ... running 50-check-invalid-requires\n"
+     "[    6s] dependency check for "
+     "buildcrab-hello-debuginfo-1.0-1.1.x86_64.rpm:\n"
+     "[    6s] Terminated\n",
+     "50-check-invalid-requires"),
+):
+    run_case(
+        name,
+        {"log": postcheck_log(lines)},
+        False,
+        text,
+        stock_overrides={"log": postcheck_log()},
+    )
+run_case(
+    "postcheck-scriptlet-chatter-clean",
+    {"log": postcheck_log(
+        "[    6s] hello from a package scriptlet\n"
+    )},
+    True,
+    stock_overrides={"log": postcheck_log(
+        "[    6s] hello from a package scriptlet\n"
+    )},
+)
+for name, lines, text in (
+    ("postcheck-checkdirs-rpm-pipe",
+     "[    6s] ... running 50-check-filelist\n"
+     "[    6s] rpm pipe\n",
+     "50-check-filelist"),
+    ("postcheck-kernel-giving-up",
+     "[    6s] ... running 50-check-kernel-build-id\n"
+     "[    6s] ... Unable to find base kernel rpm for "
+     "kernel-default\n"
+     "[    6s] Giving up\n",
+     "50-check-kernel-build-id"),
+):
+    run_case(
+        name,
+        {"log": postcheck_log(lines)},
+        False,
+        text,
+        stock_overrides={"log": postcheck_log(lines)},
+    )
+# A build-log section boundary ends check scope: lines
+# after it are not packaged-twice output.
+scope_boundary_log = postcheck_log(
+    "[    6s] ... running 50-check-packaged-twice\n"
+    "[    6s] finished \"build buildcrab-hello.spec\" at "
+    "Thu Dec 20 00:00:06 UTC 2026\n"
+    "[    6s] some later build output\n"
+).replace("[    7s] finished", "[    7s] RPMLINT report:")
+run_case(
+    "postcheck-scope-ends-at-finished",
+    {"log": scope_boundary_log},
+    True,
+    stock_overrides={"log": scope_boundary_log},
+)
+# Presence: a succeeded stock arm without the postcheck
+# bracket and a succeeded arm without the judged brp
+# calls are Unknown, never a silent pass. The engine arm
+# does not run post-build-checks, so its clean log needs
+# brp evidence only; failed arms need neither section
+# (brp-symlink-failed-both above is that shape).
+def log_without(*needles):
+    return "".join(
+        line for line in LOG.splitlines(True)
+        if not any(needle in line for needle in needles)
+    )
+
+
+bare_log = log_without(
+    "brp-suse.d", "running 00-check", "running 99-check",
+    "installing all built", "removing all built",
+)
+run_case(
+    "postcheck-presence-none-both-succeeded",
+    {"log": bare_log},
+    False,
+    "absent/incomplete (unknown)",
+    stock_overrides={"log": bare_log},
+)
+run_case(
+    "postcheck-presence-stock-no-postchecks",
+    {"log": LOG},
+    False,
+    "post-build-checks section absent/incomplete",
+    stock_overrides={"log": log_without(
+        "running 00-check", "running 99-check",
+        "installing all built", "removing all built",
+    )},
+)
+run_case(
+    "postcheck-presence-engine-no-brp",
+    {"log": log_without("brp-suse.d")},
+    False,
+    "engine succeeded but brp section absent/incomplete",
+    stock_overrides={"log": LOG},
+)
+run_case(
+    "postcheck-presence-engine-brp-only-clean",
+    {"log": log_without(
+        "running 00-check", "running 99-check",
+        "installing all built", "removing all built",
+    )},
+    True,
+    stock_overrides={"log": LOG},
 )
 # Only modelled check-time rows drop: a per-check row is
 # timing, but a finding inside the report block diffs, and
@@ -2618,7 +3369,7 @@ for arch_case, mutation in (
     with tempfile.TemporaryDirectory() as arch_tmp:
         arch_dir = Path(arch_tmp)
         for name in ("dualrun-compare.py", "obs_model.py",
-                     "fixture_model.py"):
+                     "fixture_model.py", "postcheck_model.py"):
             shutil.copy(HERE / name, arch_dir / name)
         with open(arch_dir / "obs_model.py", "a",
                   encoding="utf-8") as handle:

@@ -354,12 +354,263 @@ run_case(
     True,
     stock_overrides={"result": result(package="buildcrab-hello:extra")},
 )
+# A flavor spec whose Name carries the flavor segment
+# builds the flavor-suffixed main package and SRPM from the
+# source package's spec; that identity compares clean.
+flavor_binaries = [
+    name.replace("buildcrab-hello-1.0", "buildcrab-hello-extra-1.0")
+    for name in BINARIES]
+flavor_meta = META.replace("buildcrab-hello", "buildcrab-hello-extra")
+flavor_src_meta = (
+    flavor_meta
+    .replace(
+        "SOURCERPM buildcrab-hello-extra-1.0-1.src.rpm",
+        "SOURCERPM (none)")
+    .replace("PAYLOADCOMPRESSOR zstd", "PAYLOADCOMPRESSOR gzip")
+    .replace("PAYLOADFLAGS 19T0", "PAYLOADFLAGS 9")
+    .replace(
+        "REQUIRES rpmlib(PayloadFilesHavePrefix) 16777226 4.0-1\n", "")
+    .replace(
+        "REQUIRES rpmlib(PayloadIsZstd) 16777226 5.4.18-1\n", ""))
+flavor_snapshot = {
+    "result": result(package="buildcrab-hello:extra"),
+    "binaries": flavor_binaries,
+    "log": LOG.replace(
+        "buildcrab-hello-1.0", "buildcrab-hello-extra-1.0"),
+    "meta_by_name": {
+        "buildcrab-hello-extra-1.0-1.noarch.rpm": flavor_meta,
+        "buildcrab-hello-extra-1.0-1.src.rpm": flavor_src_meta,
+    },
+}
+run_case(
+    "flavor-suffixed-name",
+    dict(flavor_snapshot),
+    True,
+    stock_overrides=dict(flavor_snapshot),
+)
 run_case(
     "flavor-identity-differs",
     {"result": result(package="buildcrab-hello:other")},
     False,
     "package differs",
     stock_overrides={"result": result(package="buildcrab-hello:extra")},
+)
+
+# One main Name variant per arm: the source rpm, the main
+# binary, and every SOURCERPM reference must agree on it.
+# Mixed variants identical in both arms are broken evidence,
+# never parity -- each check choosing its own variant would
+# pass every pair below.
+mixed_suffixed_binary = {
+    "result": result(package="buildcrab-hello:extra"),
+    "binaries": [
+        "_buildenv",
+        "_statistics",
+        "buildcrab-hello-extra-1.0-1.noarch.rpm",
+        "buildcrab-hello-1.0-1.src.rpm",
+        "rpmlint.log",
+    ],
+    "log": LOG.replace(
+        "buildcrab-hello-1.0-1.noarch.rpm",
+        "buildcrab-hello-extra-1.0-1.noarch.rpm"),
+    "meta_by_name": {
+        "buildcrab-hello-extra-1.0-1.noarch.rpm": flavor_meta.replace(
+            "SOURCERPM buildcrab-hello-extra-1.0-1.src.rpm",
+            "SOURCERPM buildcrab-hello-1.0-1.src.rpm"),
+    },
+}
+run_case(
+    "flavor-mixed-suffixed-binary-unsuffixed-source",
+    dict(mixed_suffixed_binary),
+    False,
+    "mixed main name variants",
+    stock_overrides=dict(mixed_suffixed_binary),
+)
+mixed_unsuffixed_binary = {
+    "result": result(package="buildcrab-hello:extra"),
+    "binaries": [
+        "_buildenv",
+        "_statistics",
+        "buildcrab-hello-1.0-1.noarch.rpm",
+        "buildcrab-hello-extra-1.0-1.src.rpm",
+        "rpmlint.log",
+    ],
+    "log": LOG.replace(
+        "buildcrab-hello-1.0-1.src.rpm",
+        "buildcrab-hello-extra-1.0-1.src.rpm"),
+    "meta_by_name": {
+        "buildcrab-hello-1.0-1.noarch.rpm": META.replace(
+            "SOURCERPM buildcrab-hello-1.0-1.src.rpm",
+            "SOURCERPM buildcrab-hello-extra-1.0-1.src.rpm"),
+        "buildcrab-hello-extra-1.0-1.src.rpm": flavor_src_meta,
+    },
+}
+run_case(
+    "flavor-mixed-unsuffixed-binary-suffixed-source",
+    dict(mixed_unsuffixed_binary),
+    False,
+    "mixed main name variants",
+    stock_overrides=dict(mixed_unsuffixed_binary),
+)
+mixed_sourcerpm_ref = dict(flavor_snapshot)
+mixed_sourcerpm_ref["meta_by_name"] = {
+    "buildcrab-hello-extra-1.0-1.noarch.rpm": flavor_meta.replace(
+        "SOURCERPM buildcrab-hello-extra-1.0-1.src.rpm",
+        "SOURCERPM buildcrab-hello-1.0-1.src.rpm"),
+    "buildcrab-hello-extra-1.0-1.src.rpm": flavor_src_meta,
+}
+run_case(
+    "flavor-mixed-sourcerpm-reference",
+    dict(mixed_sourcerpm_ref),
+    False,
+    "SOURCERPM",
+    stock_overrides=dict(mixed_sourcerpm_ref),
+)
+mixed_both_binaries = {
+    "result": result(package="buildcrab-hello:extra"),
+    "binaries": flavor_binaries + ["buildcrab-hello-1.0-1.noarch.rpm"],
+    "log": flavor_snapshot["log"].replace(
+        "[    6s] ... running 00-check-install-rpms\n",
+        "[    5s] Wrote: /usr/src/packages/RPMS/noarch/"
+        "buildcrab-hello-1.0-1.noarch.rpm\n"
+        "[    6s] ... running 00-check-install-rpms\n"),
+    "meta_by_name": {
+        "buildcrab-hello-1.0-1.noarch.rpm": META.replace(
+            "SOURCERPM buildcrab-hello-1.0-1.src.rpm",
+            "SOURCERPM buildcrab-hello-extra-1.0-1.src.rpm"),
+        "buildcrab-hello-extra-1.0-1.noarch.rpm": flavor_meta,
+        "buildcrab-hello-extra-1.0-1.src.rpm": flavor_src_meta,
+    },
+}
+subpackage_meta = (
+    flavor_meta
+    .replace(
+        "NAME buildcrab-hello-extra",
+        "NAME buildcrab-hello-extra-devel")
+    .replace(
+        "PROVIDES buildcrab-hello-extra",
+        "PROVIDES buildcrab-hello-extra-devel"))
+flavor_subpackage = {
+    "result": result(package="buildcrab-hello:extra"),
+    "binaries": flavor_binaries + [
+        "buildcrab-hello-extra-devel-1.0-1.noarch.rpm"],
+    "log": flavor_snapshot["log"].replace(
+        "[    6s] ... running 00-check-install-rpms\n",
+        "[    5s] Wrote: /usr/src/packages/RPMS/noarch/"
+        "buildcrab-hello-extra-devel-1.0-1.noarch.rpm\n"
+        "[    6s] ... running 00-check-install-rpms\n"),
+    "meta_by_name": {
+        "buildcrab-hello-extra-1.0-1.noarch.rpm": flavor_meta,
+        "buildcrab-hello-extra-1.0-1.src.rpm": flavor_src_meta,
+        "buildcrab-hello-extra-devel-1.0-1.noarch.rpm": subpackage_meta,
+    },
+}
+run_case(
+    "flavor-suffixed-with-subpackage",
+    dict(flavor_subpackage),
+    True,
+    stock_overrides=dict(flavor_subpackage),
+)
+mixed_subpackage_ref = dict(flavor_subpackage)
+mixed_subpackage_ref["meta_by_name"] = dict(
+    flavor_subpackage["meta_by_name"],
+    **{
+        "buildcrab-hello-extra-devel-1.0-1.noarch.rpm":
+            subpackage_meta.replace(
+                "SOURCERPM buildcrab-hello-extra-1.0-1.src.rpm",
+                "SOURCERPM buildcrab-hello-1.0-1.src.rpm"),
+    })
+run_case(
+    "flavor-mixed-subpackage-sourcerpm-reference",
+    dict(mixed_subpackage_ref),
+    False,
+    "SOURCERPM",
+    stock_overrides=dict(mixed_subpackage_ref),
+)
+# The Wrote names carry the arm's one main Name variant
+# whatever the result: a failed arm whose log wrote the
+# other variant's source rpm beside this variant's binary
+# is mixed evidence identical in both arms, not parity.
+mixed_wrote_failed = dict(flavor_snapshot)
+mixed_wrote_failed["result"] = result(
+    package="buildcrab-hello:extra",
+    result_code="failed", job_code="failed", exit_code=1)
+mixed_wrote_failed["log"] = (
+    flavor_snapshot["log"]
+    .replace(
+        "buildcrab-hello-extra-1.0-1.src.rpm",
+        "buildcrab-hello-1.0-1.src.rpm")
+    .replace(
+        'finished "build buildcrab-hello.spec"',
+        'failed "build buildcrab-hello.spec"'))
+run_case(
+    "flavor-mixed-wrote-failed",
+    dict(mixed_wrote_failed),
+    False,
+    "mixed main name variants",
+    stock_overrides=dict(mixed_wrote_failed),
+)
+# Selection is shared across surfaces even when no main
+# binary or source rpm is listed: the Wrote variant and
+# the SOURCERPM variant must still agree with each other.
+mixed_wrote_sourcerpm = {
+    "result": result(
+        package="buildcrab-hello:extra",
+        result_code="failed", job_code="failed", exit_code=1),
+    "binaries": [
+        "_buildenv",
+        "_statistics",
+        "buildcrab-hello-devel-1.0-1.noarch.rpm",
+        "rpmlint.log",
+    ],
+    "log": flavor_snapshot["log"].replace(
+        'finished "build buildcrab-hello.spec"',
+        'failed "build buildcrab-hello.spec"'),
+    "meta_by_name": {
+        "buildcrab-hello-devel-1.0-1.noarch.rpm": META.replace(
+            "NAME buildcrab-hello", "NAME buildcrab-hello-devel"
+        ).replace(
+            "PROVIDES buildcrab-hello", "PROVIDES buildcrab-hello-devel"),
+    },
+}
+run_case(
+    "flavor-mixed-wrote-sourcerpm-no-main-listed",
+    dict(mixed_wrote_sourcerpm),
+    False,
+    "mixed main name variants",
+    stock_overrides=dict(mixed_wrote_sourcerpm),
+)
+# A flavor-suffixed binary beside the unsuffixed main
+# binary and unsuffixed source rpm is a subpackage of the
+# unsuffixed main (buildcrab-c:devel building buildcrab-c
+# plus buildcrab-c-devel), not a second main variant.
+unsuffixed_subpackage = {
+    "result": result(package="buildcrab-hello:devel"),
+    "binaries": BINARIES + ["buildcrab-hello-devel-1.0-1.noarch.rpm"],
+    "log": LOG.replace(
+        "[    6s] ... running 00-check-install-rpms\n",
+        "[    5s] Wrote: /usr/src/packages/RPMS/noarch/"
+        "buildcrab-hello-devel-1.0-1.noarch.rpm\n"
+        "[    6s] ... running 00-check-install-rpms\n"),
+    "meta_by_name": {
+        "buildcrab-hello-devel-1.0-1.noarch.rpm": META.replace(
+            "NAME buildcrab-hello", "NAME buildcrab-hello-devel"
+        ).replace(
+            "PROVIDES buildcrab-hello", "PROVIDES buildcrab-hello-devel"),
+    },
+}
+run_case(
+    "flavor-unsuffixed-main-suffixed-subpackage",
+    dict(unsuffixed_subpackage),
+    True,
+    stock_overrides=dict(unsuffixed_subpackage),
+)
+run_case(
+    "flavor-mixed-both-main-binaries",
+    dict(mixed_both_binaries),
+    False,
+    "mixed main name variants",
+    stock_overrides=dict(mixed_both_binaries),
 )
 
 

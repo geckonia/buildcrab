@@ -188,6 +188,73 @@ IDENTITY_RE = re.compile(
 def source_package(package):
     """The source package of an OBS build identity."""
     return package.split(":", 1)[0] if isinstance(package, str) else package
+
+
+def main_package_names(package):
+    """Modelled main package names for a build identity.
+
+    The source package name itself, and for a multibuild
+    flavor identity also the flavor-suffixed name a spec
+    `Name: <base>%{?flavor:-%{flavor}}` builds. The source
+    spec file keeps the source package name either way.
+    """
+    base = source_package(package)
+    names = {base}
+    if isinstance(package, str) and ":" in package:
+        names.add(f"{base}-{package.split(':', 1)[1]}")
+    return names
+
+
+def main_name_variants(package, binaries):
+    """Modelled main Name variants the listed rpms carry.
+
+    One arm builds one main Name: for a flavor identity the
+    unsuffixed and the flavor-suffixed spellings are the two
+    modelled variants, and an arm whose source rpm, main
+    binary, or SOURCERPM references mix them is broken
+    evidence, however identical the other arm is. Every
+    check reads the variant selected here instead of
+    choosing its own from main_package_names.
+    """
+    names = main_package_names(package)
+    variants = set()
+    source_names = set()
+    binary_names = set()
+    for name in binaries:
+        parsed = parse_rpm_filename(name)
+        if parsed is not None and parsed["name"] in names:
+            variants.add(parsed["name"])
+            if parsed["src"]:
+                source_names.add(parsed["name"])
+            else:
+                binary_names.add(parsed["name"])
+    # Source identity distinguishes a subpackage from a
+    # second main variant: the flavor-suffixed binary
+    # beside the unsuffixed main binary and unsuffixed
+    # source rpm is that main's subpackage
+    # (buildcrab-c:devel builds buildcrab-c plus
+    # buildcrab-c-devel). Every other mixed pair --
+    # suffixed binary with only an unsuffixed source,
+    # unsuffixed binary under a suffixed source, both
+    # binaries with no source identity -- stays mixed.
+    base = source_package(package)
+    if (len(names) == 2 and variants == names
+            and source_names == {base} and base in binary_names):
+        return {base}
+    return variants
+
+
+def selected_main_name(package, binaries):
+    """The arm's one main Name variant, or None.
+
+    None when no listed rpm carries a modelled main name,
+    and when the listed rpms mix variants -- the caller
+    reports the mix; no check may pick a side.
+    """
+    variants = main_name_variants(package, binaries)
+    return variants.pop() if len(variants) == 1 else None
+
+
 # The modelled binary names: OBS bookkeeping files plus rpms
 # of the snapshot package. Anything else listed is unmodelled
 # evidence and diffs, however identical both arms are.
@@ -1752,7 +1819,7 @@ def path_components_ok(components):
     )
 
 
-def meta_problems(text, filename, package):
+def meta_problems(text, filename, package, main_name=None):
     """Shape errors in one rpm meta evidence text.
 
     The head fields must appear exactly once, in query-format
@@ -1803,7 +1870,11 @@ def meta_problems(text, filename, package):
             and source["src"]
             and source["version"] == parsed_file["version"]
             and source["release"] == parsed_file["release"]
-            and source["name"] == source_package(package)
+            and (
+                source["name"] == main_name
+                if main_name is not None
+                else source["name"] in main_package_names(package)
+            )
         )
 
     try:
@@ -2507,14 +2578,19 @@ def canonical_markers(markers):
 
 # The one evidence-shape boundary: every rpm evidence kind is
 # validated through here before comparison, with the rpm
-# filename and snapshot package as context, so a new kind
-# cannot compare verbatim without a declared shape.
+# filename, snapshot package, and the arm's selected main
+# Name variant as context, so a new kind cannot compare
+# verbatim without a declared shape.
 EVIDENCE_VALIDATORS = {
-    "meta": lambda text, filename, package: (
-        meta_problems(text, filename, package),
+    "meta": lambda text, filename, package, main_name=None: (
+        meta_problems(text, filename, package, main_name),
         text,
     ),
-    "payload": payload_problems_and_rows,
+    # Payload shape does not read the selected main
+    # variant; adapt the shared callback signature here.
+    "payload": lambda text, filename, package, main_name=None: (
+        payload_problems_and_rows(text, filename, package)
+    ),
 }
 
 
@@ -3021,6 +3097,25 @@ def compare(
                     f"for {arm_package!r}: {name!r}"
                 )
 
+    # One main Name variant per arm, selected from the
+    # listed rpms: the source rpm and the main binary must
+    # carry the same variant, and every SOURCERPM reference
+    # is judged against the selection below. Mixed variants
+    # identical in both arms are broken evidence, not parity.
+    selected_main = {}
+    sourcerpm_refs = {"stock": set(), "engine": set()}
+    for label, snap in (("stock", stock), ("engine", engine)):
+        arm_package = snap["result"].get("package") or package
+        variants = main_name_variants(arm_package, snap["binaries"])
+        if len(variants) > 1:
+            diffs.append(
+                f"{label} binaries carry mixed main name "
+                f"variants: {sorted(variants)!r}"
+            )
+        selected_main[label] = (
+            variants.pop() if len(variants) == 1 else None
+        )
+
     # Per-binary evidence for every identity either arm
     # produced, paired by normalized name so meta and
     # payload compare across the incarnation change.
@@ -3087,8 +3182,18 @@ def compare(
                         parsed[label] = None
                         continue
                     raw = raw_names[label]
+                    if kind == "meta":
+                        for line in texts[label].splitlines():
+                            if line.startswith("SOURCERPM "):
+                                ref = parse_rpm_filename(
+                                    line[len("SOURCERPM "):]
+                                )
+                                if ref is not None and ref["name"] in \
+                                        main_package_names(package):
+                                    sourcerpm_refs[label].add(ref["name"])
                     problems, value = EVIDENCE_VALIDATORS[kind](
-                        texts[label], raw, package
+                        texts[label], raw, package,
+                        selected_main[label],
                     )
                     for problem in problems:
                         diffs.append(
@@ -3141,6 +3246,14 @@ def compare(
                 diffs.append(
                     f"artifact content differs for {identity!r}"
                 )
+
+    for label in ("stock", "engine"):
+        if len(sourcerpm_refs[label]) > 1:
+            diffs.append(
+                f"{label} SOURCERPM references carry mixed "
+                f"main name variants: "
+                f"{sorted(sourcerpm_refs[label])!r}"
+            )
 
     for label, snap in (("stock", stock), ("engine", engine)):
         expected = {
@@ -3201,6 +3314,41 @@ def compare(
             f"{canonical_markers(smarkers)!r} engine "
             f"{canonical_markers(emarkers)!r}"
         )
+    # The Wrote names carry the arm's one main Name variant
+    # whatever the result: a log that wrote the other
+    # variant's rpm beside this variant's is mixed evidence
+    # identical in both arms, not parity. The full
+    # wrote-equals-listed check stays success-only below,
+    # where the listed rpms are this build's output.
+    for label, snap, markers in (
+        ("stock", stock, smarkers),
+        ("engine", engine, emarkers),
+    ):
+        arm_package = snap["result"].get("package") or package
+        wrote = [
+            name.split(" ", 1)[1]
+            for name in markers if name.startswith("wrote ")
+        ]
+        wrote_variants = main_name_variants(arm_package, wrote)
+        selected = selected_main_name(arm_package, snap["binaries"])
+        # Selection is shared across surfaces: with no main
+        # binary or source rpm listed there is no selected
+        # variant, and the Wrote and SOURCERPM variants
+        # must still agree with each other.
+        surfaces = wrote_variants | sourcerpm_refs[label]
+        if selected is not None:
+            surfaces.add(selected)
+        if len(surfaces) > 1:
+            # Each surface separately: a uniform Wrote
+            # set is not blamed for a SOURCERPM or
+            # selection disagreement, and vice versa.
+            diffs.append(
+                f"{label} main name surfaces carry mixed main name "
+                f"variants: Wrote variants "
+                f"{sorted(wrote_variants)!r}, SOURCERPM "
+                f"variants {sorted(sourcerpm_refs[label])!r}, "
+                f"selected {selected!r}"
+            )
     # The failing corpus package must fail at its fixture, in
     # both arms: matching stage markers and status alone let an
     # unrelated failure in the same section look equivalent.
@@ -3242,12 +3390,14 @@ def compare(
             name for name in snap["binaries"]
             if parse_rpm_filename(name) is not None
         ]
+        variants = main_name_variants(arm_package, snap["binaries"])
+        main_name = selected_main_name(arm_package, snap["binaries"])
         own_binary = [
             name for name in rpms
             if not parse_rpm_filename(name)["src"]
-            and parse_rpm_filename(name)["name"] == source_package(arm_package)
+            and parse_rpm_filename(name)["name"] == main_name
         ]
-        if not own_binary:
+        if not own_binary and len(variants) <= 1:
             diffs.append(
                 f"{label} succeeded but lists no binary rpm of "
                 f"{arm_package!r}: {snap['binaries']!r}"
@@ -3255,9 +3405,9 @@ def compare(
         own_source = [
             name for name in rpms
             if parse_rpm_filename(name)["src"]
-            and parse_rpm_filename(name)["name"] == source_package(arm_package)
+            and parse_rpm_filename(name)["name"] == main_name
         ]
-        if not own_source:
+        if not own_source and len(variants) <= 1:
             diffs.append(
                 f"{label} succeeded but lists no source rpm of "
                 f"{arm_package!r}: {snap['binaries']!r}"

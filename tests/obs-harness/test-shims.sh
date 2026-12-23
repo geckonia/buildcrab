@@ -2771,6 +2771,13 @@ case "\$name" in
     buildcrab-sccache-*) srcname=buildcrab-sccache ;;
     *) srcname="\$name" ;;
 esac
+# The SRPM payload spec keeps the recipe name: the flavor
+# corpus binary is buildcrab-flavor-extra from
+# buildcrab-flavor.spec.
+case "\$srcname" in
+    buildcrab-flavor-extra) specname=buildcrab-flavor ;;
+    *) specname="\$srcname" ;;
+esac
 if [ "\$arch" = src ]; then
     sourcerpm="(none)"
     compressor=gzip
@@ -2789,7 +2796,7 @@ for arg in "\$@"; do
     case "\$arg" in
         --dump)
             if [ "\$arch" = src ]; then
-                echo "\$srcname.spec 24 1766000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0100644 root root 0 0 0 X"
+                echo "\$specname.spec 24 1766000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0100644 root root 0 0 0 X"
             else
                 echo "/usr/share/doc/\$name/README 24 1766000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0100644 root root 0 0 0 X"
             fi
@@ -2903,8 +2910,8 @@ binaries_for() {
             ;;
         buildcrab-flavor:extra:*)
             printf '%s\n' _buildenv _statistics rpmlint.log \\
-                buildcrab-flavor-1.0-1.noarch.rpm \\
-                buildcrab-flavor-1.0-1.src.rpm
+                buildcrab-flavor-extra-1.0-1.noarch.rpm \\
+                buildcrab-flavor-extra-1.0-1.src.rpm
             ;;
         buildcrab-sccache:*)
             printf '%s\n' _buildenv _statistics rpmlint.log _ccache.tar \\

@@ -1100,12 +1100,14 @@ PYEOF
             || stock_shape_fail "stock $pkg binaries lack debuginfo"
     fi
     if [ "$pkg" = buildcrab-flavor:extra ]; then
-        # The flavor spec declares BuildArch: noarch; the
-        # SRPM (buildcrab-flavor-1.0-1.src.rpm) must not
+        # The flavor spec declares BuildArch: noarch and
+        # its Name carries the flavor segment, so the
+        # binary is buildcrab-flavor-extra; the SRPM
+        # (buildcrab-flavor-extra-1.0-1.src.rpm) must not
         # stand in for the payload beside an unrelated
         # binary rpm.
         budget_run_bounded 30 grep -q \
-            '^buildcrab-flavor-.*\.noarch\.rpm$' \
+            '^buildcrab-flavor-extra-.*\.noarch\.rpm$' \
             "$dir/binaries.txt" \
             || stock_shape_fail "stock $pkg binaries lack the flavor noarch rpm"
     fi

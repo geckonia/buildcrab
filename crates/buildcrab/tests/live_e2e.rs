@@ -53,6 +53,9 @@ struct Case {
     /// Distro release for the request, when the backend binds
     /// one (flatpak: the manifest runtime version).
     distro_release: Option<&'static str>,
+    /// Scheduler release stamp for the request, when the case
+    /// stamps one (deb: an OBS-DCH-RELEASE .dsc).
+    release: Option<&'static str>,
     /// Extra environment for the builder steps.
     env: &'static [(&'static str, &'static str)],
     /// Declared output name from `declare`, or `None` when the
@@ -90,6 +93,7 @@ const RPM_HELLO: Case = Case {
     arch: "x86_64",
     distro: "opensuse-tumbleweed",
     distro_release: None,
+    release: None,
     env: HOME_ENV,
     declared_output: Some("buildcrab-e2e-hello"),
     artifact_specs: &[
@@ -129,6 +133,7 @@ const DEB_HELLO: Case = Case {
     arch: "amd64",
     distro: "ubuntu-24.04",
     distro_release: None,
+    release: None,
     env: HOME_ENV,
     declared_output: Some("buildcrab-e2e-hello"),
     // dpkg-buildpackage runs in the staged source root and writes
@@ -163,6 +168,40 @@ const DEB_DSC_HELLO: Case = Case {
     ..DEB_HELLO
 };
 
+// The stamped .dsc form: OBS-DCH-RELEASE: 1 plus a scheduler
+// release stamps the changelog version, rebuilds the source
+// package, and lists the stamped .dsc and source tarball in
+// .changes beside the .deb.
+const DEB_DSC_STAMPED: Case = Case {
+    fixture: "deb/dsc-stamped",
+    recipe: "buildcrab-e2e-hello_1.2.3.dsc",
+    release: Some("6.1"),
+    artifact_specs: &[
+        ("deb", "home/abuild/src/BUILD/*.deb"),
+        ("changes", "home/abuild/src/BUILD/*.changes"),
+        (
+            "dsc",
+            "home/abuild/src/BUILD/buildcrab-e2e-hello_1.2.3+6.1.dsc",
+        ),
+        (
+            "source-tarball",
+            "home/abuild/src/BUILD/buildcrab-e2e-hello_1.2.3+6.1.tar.*",
+        ),
+    ],
+    artifact_names: &[
+        "buildcrab-e2e-hello_1.2.3+6.1_all.deb",
+        "buildcrab-e2e-hello_1.2.3+6.1_amd64.changes",
+        "buildcrab-e2e-hello_1.2.3+6.1.dsc",
+        "buildcrab-e2e-hello_1.2.3+6.1.tar.xz",
+    ],
+    metadata_expect: &[
+        "Package: buildcrab-e2e-hello",
+        "Version: 1.2.3+6.1",
+        "Architecture: all",
+    ],
+    ..DEB_HELLO
+};
+
 const DEB_BROKEN: Case = Case {
     fixture: "deb/broken",
     metadata: None,
@@ -180,6 +219,7 @@ const ARCH_HELLO: Case = Case {
     arch: "x86_64",
     distro: "archlinux",
     distro_release: None,
+    release: None,
     env: &[
         ("HOME", "/buildroot/home/abuild"),
         ("PKGDEST", "/buildroot/home/abuild/out"),
@@ -220,6 +260,7 @@ const APK_HELLO: Case = Case {
     arch: "x86_64",
     distro: "alpine-3.22",
     distro_release: None,
+    release: None,
     env: HOME_ENV,
     declared_output: None,
     // The plan writes packages and index under OTHER/ and the
@@ -274,6 +315,7 @@ const FLATPAK_HELLO: Case = Case {
     // runtime and runtime version.
     distro: "org.freedesktop.Platform",
     distro_release: Some("24.08"),
+    release: None,
     env: HOME_ENV,
     declared_output: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
     // The backend declares the bundle under OTHER/ relative to the
@@ -608,6 +650,10 @@ fn run_case(case: &Case) {
         RootLayout::new(case_root.path.clone()).expect("root layout"),
     )
     .expect("build request");
+    let request = match case.release {
+        Some(release) => request.with_release(release).expect("release stamp"),
+        None => request,
+    };
     let registry = registry();
     let detected = registry
         .detect(case.recipe)
@@ -950,6 +996,12 @@ fn deb_hello_builds() {
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
 fn deb_dsc_hello_builds() {
     run_case(&DEB_DSC_HELLO);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn deb_dsc_stamped_builds() {
+    run_case(&DEB_DSC_STAMPED);
 }
 
 #[test]

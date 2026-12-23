@@ -8,9 +8,20 @@
 //! substvars or dependency relations. The `.dsc` form is the
 //! narrow native core: one `3.0 (native)` tarball beside the
 //! `.dsc`, opaque to declaration; quilt and other multi-file
-//! formats, PGP-signed `.dsc` files, and sibling
-//! `debian.tar.*`/`debian.obscpio` overlays fail closed naming
-//! the construct.
+//! formats, PGP-signed `.dsc` files, `DEBTRANSFORM*` fields,
+//! and sibling `debian.*` debtransform/overlay files beside
+//! either recipe form fail closed naming the construct.
+//!
+//! A scheduler `release` stamps only a `.dsc` carrying
+//! `OBS-DCH-RELEASE: 1`, as stock build-recipe-dsc does: the
+//! extracted changelog version gains `+<release>`, the source
+//! package is rebuilt with `-sa` so `.changes` lists the
+//! stamped `.dsc` and source tarball, and the declared
+//! artifact names carry the stamped version. An untagged
+//! `.dsc` and the `debian/control` form build at their recipe
+//! version. Debian version grammar and comparison come from
+//! the `debversion` crate; nothing here compares versions by
+//! hand.
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -292,25 +303,130 @@ fn required_field(paragraph: &Paragraph, field: &str) -> Result<String, BackendE
     }
 }
 
-/// Debian version shape: optional numeric epoch, then a version
-/// starting with a digit over the policy character set. The
-/// tarball name derives from the version without its epoch, as
-/// dpkg-source names it.
-fn version_without_epoch(version: &str) -> Option<&str> {
-    let rest = match version.split_once(':') {
-        Some((epoch, rest)) => {
-            if epoch.is_empty() || !epoch.chars().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            rest
+/// A modelled Debian version, parsed by the dedicated
+/// `debversion` parser, narrowed to the shapes dpkg accepts:
+/// upstream starting with a digit, a colon in the upstream
+/// part only when an epoch is present, and a trailing hyphen
+/// in the upstream part only when a Debian revision follows
+/// it (`1.0--1`); a trailing hyphen with no revision is the
+/// empty-revision form dpkg rejects.
+fn parse_debian_version(version: &str) -> Option<debversion::Version> {
+    let parsed = version.parse::<debversion::Version>().ok()?;
+    let modelled = parsed
+        .upstream_version
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit())
+        && (parsed.epoch.is_some() || !parsed.upstream_version.contains(':'))
+        && (parsed.debian_revision.is_some() || !parsed.upstream_version.ends_with('-'));
+    modelled.then_some(parsed)
+}
+
+/// The version without its epoch, as dpkg-source names the
+/// tarball and dpkg names the binary packages.
+fn version_without_epoch(version: &str) -> Option<String> {
+    let parsed = parse_debian_version(version)?;
+    Some(match &parsed.debian_revision {
+        Some(revision) => format!("{}-{revision}", parsed.upstream_version),
+        None => parsed.upstream_version.clone(),
+    })
+}
+
+/// The modelled scheduler release stamp: the concrete counter
+/// shape OBS substitutes for `<CI_CNT>.<B_CNT>` — digit
+/// segments joined by single dots. Anything else (a template,
+/// a hyphen that would split a Debian revision, an underscore
+/// Debian versions cannot carry) refuses naming the release,
+/// at init and again in declare/plan, never reaching the
+/// changelog.
+fn validate_release_stamp(release: Option<&str>) -> Result<(), BackendError> {
+    match release {
+        None => Ok(()),
+        Some(release)
+            if !release.is_empty()
+                && release.split('.').all(|segment| {
+                    !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit())
+                }) =>
+        {
+            Ok(())
         }
-        None => version,
+        Some(_) => Err(BackendError::Unsupported(
+            "deb release stamp is not a modelled scheduler counter (digit segments joined by dots)"
+                .into(),
+        )),
+    }
+}
+
+/// A release stamp to apply to an extracted `.dsc` source: the
+/// recipe source and version, the stamped version (epoch
+/// carried), its filename form (epoch dropped), and the
+/// binary outputs with the architecture their `.deb` file
+/// names carry (`all`, or the target architecture).
+struct ReleaseStamp {
+    source: String,
+    version: String,
+    stamped: String,
+    stamped_without_epoch: String,
+    outputs: Vec<(String, String)>,
+}
+
+/// The stamp for a tagged `.dsc`, or the refusal naming why
+/// the tag cannot be honoured: no release to stamp with, an
+/// unmodelled stamp shape, or a stamped version the dedicated
+/// parser does not order after the recipe version.
+fn release_stamp(
+    source: &str,
+    version: &str,
+    release: Option<&str>,
+    outputs: Vec<(String, String)>,
+    arch: &str,
+) -> Result<ReleaseStamp, BackendError> {
+    let Some(release) = release else {
+        return Err(BackendError::Unsupported(
+            ".dsc: OBS-DCH-RELEASE: 1 needs a scheduler release to stamp; refusing to build unstamped"
+                .into(),
+        ));
     };
-    let valid = rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | '~'));
-    valid.then_some(rest)
+    validate_release_stamp(Some(release))?;
+    let stamped = format!("{version}+{release}");
+    let (Some(base), Some(stamped_parsed)) = (
+        parse_debian_version(version),
+        parse_debian_version(&stamped),
+    ) else {
+        return Err(BackendError::Unsupported(
+            ".dsc: stamped version does not parse as a Debian version".into(),
+        ));
+    };
+    if stamped_parsed <= base {
+        return Err(BackendError::Unsupported(
+            ".dsc: stamped version does not order after the recipe version".into(),
+        ));
+    }
+    let stamped_without_epoch = version_without_epoch(&stamped).ok_or_else(|| {
+        BackendError::Unsupported(".dsc: stamped version does not parse as a Debian version".into())
+    })?;
+    // Every declared stamped file name must be creatable.
+    let mut names = vec![
+        format!("{source}_{stamped_without_epoch}.dsc"),
+        format!("{source}_{stamped_without_epoch}_{arch}.changes"),
+    ];
+    names.extend(
+        outputs
+            .iter()
+            .map(|(name, output_arch)| format!("{name}_{stamped_without_epoch}_{output_arch}.deb")),
+    );
+    if names.iter().any(|name| name.len() > 255) {
+        return Err(BackendError::Unsupported(
+            ".dsc: a stamped artifact file name is over the 255-byte file name limit".into(),
+        ));
+    }
+    Ok(ReleaseStamp {
+        source: source.to_owned(),
+        version: version.to_owned(),
+        stamped,
+        stamped_without_epoch,
+        outputs,
+    })
 }
 
 /// Binary outputs from the `.dsc` `Package-List`, the per-package
@@ -319,6 +435,10 @@ fn version_without_epoch(version: &str) -> Option<&str> {
 /// without `Package-List` cannot declare outputs.
 struct DscPackages {
     outputs: Vec<Output>,
+    /// Per output, the architecture its `.deb` file name
+    /// carries: `all` for an architecture-independent package,
+    /// the target architecture otherwise.
+    output_arches: Vec<String>,
     names: Vec<String>,
     aggregate_architectures: Vec<String>,
 }
@@ -331,6 +451,7 @@ fn dsc_outputs(paragraph: &Paragraph, arch: &str) -> Result<DscPackages, Backend
         ));
     };
     let mut outputs = Vec::new();
+    let mut output_arches = Vec::new();
     let mut names = Vec::new();
     let mut architectures: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
@@ -400,6 +521,21 @@ fn dsc_outputs(paragraph: &Paragraph, arch: &str) -> Result<DscPackages, Backend
             }
         }
         if arch_matches(".dsc Package-List", architecture.as_deref(), arch)? {
+            // `all` combines with nothing (arch_matches
+            // refuses the combination), so a matched package
+            // naming `all` is architecture-independent; every
+            // other matched package builds for the target.
+            let filename_arch = if architecture
+                .as_deref()
+                .unwrap_or_default()
+                .split_whitespace()
+                .any(|value| value == "all")
+            {
+                "all"
+            } else {
+                arch
+            };
+            output_arches.push(filename_arch.to_owned());
             outputs.push(Output {
                 name: name.to_owned(),
                 kind: "deb".into(),
@@ -419,6 +555,7 @@ fn dsc_outputs(paragraph: &Paragraph, arch: &str) -> Result<DscPackages, Backend
     }
     Ok(DscPackages {
         outputs,
+        output_arches,
         names,
         aggregate_architectures: aggregate_architectures(architectures),
     })
@@ -497,17 +634,25 @@ fn dsc_tarball(paragraph: &Paragraph, source: &str, version: &str) -> Result<Str
     }
 }
 
-/// A sibling `debian.tar.*`/`debian.obscpio` overlay changes the
-/// `debian/` tree dpkg-source extracts; ignoring it would build
-/// a different source than the caller staged, so it refuses
-/// naming the overlay.
-fn check_dsc_siblings(recipe_dir: &Path) -> Result<(), BackendError> {
-    let entries = std::fs::read_dir(recipe_dir).map_err(|error| {
-        BackendError::InvalidRecipe(format!("cannot read .dsc directory: {error}"))
+/// A sibling `debian.*` file is the debtransform form: stock
+/// runs the transformer over it, moves a sibling
+/// `debian.control` / `debian.changelog` over the `debian/`
+/// copies in the control form, and a `debian.tar.*` /
+/// `debian.obscpio` overlay changes the `debian/` tree.
+/// Ignoring any of them would build a different source than
+/// the caller staged, so every `debian.*` sibling beside
+/// either recipe form refuses naming the file; debtransform
+/// is not modelled. The staged inputs themselves are exempt
+/// by exact name: a source named `debian.foo` stages its
+/// `.dsc` recipe and tarball as `debian.*` files, and those
+/// are the declared inputs, not transform siblings.
+fn check_debian_siblings(dir: &Path, what: &str, staged: &[&str]) -> Result<(), BackendError> {
+    let entries = std::fs::read_dir(dir).map_err(|error| {
+        BackendError::InvalidRecipe(format!("cannot read {what} directory: {error}"))
     })?;
     for entry in entries {
         let entry = entry.map_err(|error| {
-            BackendError::InvalidRecipe(format!("cannot read .dsc directory: {error}"))
+            BackendError::InvalidRecipe(format!("cannot read {what} directory: {error}"))
         })?;
         let name = entry.file_name();
         #[cfg(unix)]
@@ -517,9 +662,13 @@ fn check_dsc_siblings(recipe_dir: &Path) -> Result<(), BackendError> {
         };
         #[cfg(not(unix))]
         let bytes = name.to_string_lossy().into_owned().into_bytes();
-        if bytes == b"debian.obscpio" || bytes.starts_with(b"debian.tar.") {
+        if bytes.starts_with(b"debian.")
+            && !staged
+                .iter()
+                .any(|name| name.as_bytes() == bytes.as_slice())
+        {
             return Err(BackendError::Unsupported(format!(
-                ".dsc: sibling {} overlay is not modelled; the debian/ tree it carries is not extracted",
+                "{what}: sibling {} is not modelled; debtransform and debian/ overlays are not applied",
                 named_value(&String::from_utf8_lossy(&bytes))
             )));
         }
@@ -527,7 +676,10 @@ fn check_dsc_siblings(recipe_dir: &Path) -> Result<(), BackendError> {
     Ok(())
 }
 
-fn declare_dsc(request: &BuildRequest) -> Result<Declaration, BackendError> {
+fn declare_dsc(
+    request: &BuildRequest,
+) -> Result<(Declaration, Option<ReleaseStamp>), BackendError> {
+    validate_request(request)?;
     let recipe_path = recipe_inside_sources(request)?;
     let text = std::fs::read_to_string(&recipe_path)
         .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
@@ -547,6 +699,14 @@ fn declare_dsc(request: &BuildRequest) -> Result<Declaration, BackendError> {
         ));
     }
     check_duplicate_fields(&paragraph, ".dsc")?;
+    for key in paragraph.keys() {
+        if key.to_ascii_uppercase().starts_with("DEBTRANSFORM") {
+            return Err(BackendError::Unsupported(format!(
+                ".dsc: {} is not modelled; debtransform is not applied",
+                named_value(&key)
+            )));
+        }
+    }
     let format = required_field(&paragraph, "Format")?;
     if format != "3.0 (native)" {
         return Err(BackendError::Unsupported(format!(
@@ -561,12 +721,13 @@ fn declare_dsc(request: &BuildRequest) -> Result<Declaration, BackendError> {
         ));
     }
     let version = required_field(&paragraph, "Version")?;
-    let Some(version) = version_without_epoch(&version) else {
+    let Some(version_without_epoch) = version_without_epoch(&version) else {
         return Err(BackendError::InvalidRecipe(".dsc: invalid Version".into()));
     };
     let deps = build_dependencies(&paragraph, ".dsc")?;
     let DscPackages {
         outputs,
+        output_arches,
         names: package_names,
         aggregate_architectures,
     } = dsc_outputs(&paragraph, request.arch())?;
@@ -604,7 +765,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<Declaration, BackendError> {
             ));
         }
     }
-    let tarball = dsc_tarball(&paragraph, &source, version)?;
+    let tarball = dsc_tarball(&paragraph, &source, &version_without_epoch)?;
     let parent = request.recipe().parent().unwrap_or_else(|| Path::new(""));
     let tarball_path = parent.join(&tarball);
     let physical = inside_sources(request, &tarball_path, ".dsc source tarball")?;
@@ -616,26 +777,72 @@ fn declare_dsc(request: &BuildRequest) -> Result<Declaration, BackendError> {
     let recipe_dir = recipe_path
         .parent()
         .ok_or_else(|| BackendError::InvalidRecipe(".dsc recipe has no parent directory".into()))?;
-    check_dsc_siblings(recipe_dir)?;
-    Ok(Declaration {
-        inputs: vec![
-            Input {
-                name: "recipe".into(),
-                source: InputSource::File(request.recipe().to_owned()),
-            },
-            Input {
-                name: format!("source:{tarball}"),
-                source: InputSource::File(tarball_path),
-            },
-        ],
-        dependencies: finish_dependencies(deps),
-        outputs,
-    })
+    let recipe_name = request
+        .recipe()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    check_debian_siblings(recipe_dir, ".dsc", &[recipe_name, &tarball])?;
+    // The release stamp is recipe opt-in, as stock: only
+    // `OBS-DCH-RELEASE: 1` stamps, and a tag that cannot be
+    // honoured refuses instead of building unstamped. An
+    // untagged .dsc accepts the scheduler release counter and
+    // builds at its recipe version; the stamp shape is still
+    // validated so an unmodelled value never passes silently.
+    let stamp = match paragraph.get("OBS-DCH-RELEASE") {
+        None => {
+            validate_release_stamp(request.release())?;
+            None
+        }
+        Some(value) if value.trim() == "1" => Some(release_stamp(
+            &source,
+            &version,
+            request.release(),
+            outputs
+                .iter()
+                .map(|output| output.name.clone())
+                .zip(output_arches)
+                .collect(),
+            request.arch(),
+        )?),
+        Some(value) => {
+            return Err(BackendError::Unsupported(format!(
+                ".dsc: OBS-DCH-RELEASE {} is not modelled; only OBS-DCH-RELEASE: 1 stamps",
+                named_value(value.trim())
+            )));
+        }
+    };
+    Ok((
+        Declaration {
+            inputs: vec![
+                Input {
+                    name: "recipe".into(),
+                    source: InputSource::File(request.recipe().to_owned()),
+                },
+                Input {
+                    name: format!("source:{tarball}"),
+                    source: InputSource::File(tarball_path),
+                },
+            ],
+            dependencies: finish_dependencies(deps),
+            outputs,
+        },
+        stamp,
+    ))
 }
 
 fn declare_control(request: &BuildRequest) -> Result<Declaration, BackendError> {
     validate_request(request)?;
+    // The control form carries no stamp opt-in: a scheduler
+    // release counter is accepted and the recipe version
+    // builds, as stock. The stamp shape still validates.
+    validate_release_stamp(request.release())?;
     validate_recipe_name(request, "debian/control")?;
+    let recipe_path = recipe_inside_sources(request)?;
+    let source_root = recipe_path.parent().and_then(Path::parent).ok_or_else(|| {
+        BackendError::InvalidRecipe("debian/control recipe has no source root".into())
+    })?;
+    check_debian_siblings(source_root, "debian/control", &[])?;
     let control = parse(&read_recipe(request)?, "debian/control")?;
     let mut source_name = None;
     let mut deps = Vec::new();
@@ -643,6 +850,13 @@ fn declare_control(request: &BuildRequest) -> Result<Declaration, BackendError> 
     let mut package_names = HashSet::new();
     for paragraph in control.paragraphs() {
         check_duplicate_fields(&paragraph, "debian/control")?;
+        if paragraph.get("OBS-DCH-RELEASE").is_some() {
+            return Err(BackendError::Unsupported(
+                "debian/control: OBS-DCH-RELEASE is not modelled in the control form; \
+                 the release stamp is a .dsc opt-in"
+                    .into(),
+            ));
+        }
         if paragraph.get("Source").is_some() && paragraph.get("Package").is_some() {
             return Err(BackendError::InvalidRecipe(
                 "debian/control: paragraph has both Source and Package".into(),
@@ -744,6 +958,55 @@ fn declare_control(request: &BuildRequest) -> Result<Declaration, BackendError> 
     })
 }
 
+/// The in-root changelog stamp step for a tagged `.dsc`:
+/// dpkg's own changelog parser judges the extracted tree
+/// (source and version must match the `.dsc` exactly, a
+/// missing or symlinked changelog and a pre-existing stamp
+/// temp file, symlink included, refuse), then the top
+/// entry's version token is rewritten by exact string prefix,
+/// never a pattern, and the parser re-judges the result.
+/// Values travel as positional parameters, never interpolated
+/// into the script text. The step runs directly as the build
+/// user, no login shell: stock enters one via `su -c ... -
+/// user`, sourcing the profile the executor already set up.
+fn stamp_step(stamp: &ReleaseStamp, extracted: &Path) -> Result<Step, BackendError> {
+    const SCRIPT: &str = "set -eu; \
+        fail() { echo \"deb-release-stamp: $1\" >&2; exit 1; }; \
+        test ! -L debian || fail \"debian is a symlink\"; \
+        test -f debian/changelog || fail \"no debian/changelog to stamp\"; \
+        test ! -L debian/changelog || fail \"debian/changelog is a symlink\"; \
+        test ! -e debian/changelog.buildcrab-tmp || fail \"stamp temp file exists\"; \
+        test ! -L debian/changelog.buildcrab-tmp || fail \"stamp temp file is a symlink\"; \
+        test \"$(dpkg-parsechangelog -S Source)\" = \"$1\" \
+        || fail \"changelog source does not match the .dsc Source\"; \
+        test \"$(dpkg-parsechangelog -S Version)\" = \"$2\" \
+        || fail \"changelog version does not match the .dsc Version\"; \
+        awk -v src=\"$1\" -v ver=\"$2\" -v stamped=\"$3\" \
+        'NR == 1 { prefix = src \" (\" ver \")\"; \
+        if (substr($0, 1, length(prefix)) != prefix) exit 1; \
+        $0 = src \" (\" stamped \")\" substr($0, length(prefix) + 1) } \
+        { print }' debian/changelog > debian/changelog.buildcrab-tmp \
+        || fail \"changelog top entry is not source (version)\"; \
+        mv debian/changelog.buildcrab-tmp debian/changelog; \
+        test \"$(dpkg-parsechangelog -S Version)\" = \"$3\" \
+        || fail \"stamped changelog version does not parse back\"";
+    Ok(Step::build(
+        "deb-release-stamp",
+        BuildCommand::new(
+            "/bin/sh",
+            vec![
+                "-c".into(),
+                SCRIPT.into(),
+                "deb-release-stamp".into(),
+                stamp.source.clone(),
+                stamp.version.clone(),
+                stamp.stamped.clone(),
+            ],
+        )?,
+    )
+    .with_workdir(workdir(extracted)?))
+}
+
 impl RecipeBackend for DebBackend {
     fn id(&self) -> &'static str {
         "deb"
@@ -756,9 +1019,18 @@ impl RecipeBackend for DebBackend {
     fn supported_request_fields(&self) -> &'static [&'static str] {
         &[
             "checks",
+            "release",
             buildcrab_core::sccache::FIELD_STORE,
             buildcrab_core::sccache::FIELD_CREATE_ARCHIVE,
         ]
+    }
+
+    fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
+        // `release` is advertised as supported, so an
+        // unmodelled stamp shape refuses at init, before an
+        // adapter touches the build root. Declare and plan
+        // re-check through the same helper.
+        validate_release_stamp(request.release())
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
@@ -769,7 +1041,7 @@ impl RecipeBackend for DebBackend {
         validate_request(request)?;
         let mut declaration = match recipe_form(request)? {
             RecipeForm::Control => declare_control(request),
-            RecipeForm::Dsc => declare_dsc(request),
+            RecipeForm::Dsc => declare_dsc(request).map(|(declaration, _stamp)| declaration),
         }?;
         buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
         Ok(declaration)
@@ -797,13 +1069,19 @@ impl RecipeBackend for DebBackend {
                 "deb declaration is static; declaration-less mode is not supported".into(),
             ));
         }
+        validate_request(request)?;
         validate_request_fields(request, self.supported_request_fields())?;
         // apt/dpkg run maintainer scripts for every installed
         // package; there is no scriptlet pass to defer to, so
         // `runscripts` is refused rather than claimed.
         validate_dependency_flags(request, &["preinstall", "noinstall"])?;
         validate_distro_settings(request, &[])?;
-        let declaration = self.declare(request)?;
+        let form = recipe_form(request)?;
+        let (mut declaration, stamp) = match form {
+            RecipeForm::Control => (declare_control(request)?, None),
+            RecipeForm::Dsc => declare_dsc(request)?,
+        };
+        buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
 
         // apt installs the resolved local packages; preinstall
         // dependencies go first. Signing stays outside the root.
@@ -838,12 +1116,26 @@ impl RecipeBackend for DebBackend {
         let install = InstallPlan::new(install_steps)
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
 
-        let form = recipe_form(request)?;
-        let mut args = vec![
-            "--build=any,all".into(),
-            "--unsigned-source".into(),
-            "--unsigned-changes".into(),
-        ];
+        // A stamped build rebuilds the source package at the
+        // stamped version and lists it: no binary-only
+        // --build restriction, and -sa forces the source
+        // tarball into .changes even when the previous
+        // changelog entry shares the upstream version, as
+        // stock does under OBS-DCH-RELEASE. An unstamped
+        // build stays binary-only.
+        let mut args = if stamp.is_some() {
+            vec![
+                "--unsigned-source".into(),
+                "--unsigned-changes".into(),
+                "-sa".into(),
+            ]
+        } else {
+            vec![
+                "--build=any,all".into(),
+                "--unsigned-source".into(),
+                "--unsigned-changes".into(),
+            ]
+        };
         if let Some(jobs) = request.jobs() {
             args.push(format!("--jobs={jobs}"));
         }
@@ -919,22 +1211,64 @@ impl RecipeBackend for DebBackend {
                         ],
                     )?,
                 );
+                let mut steps = vec![extract];
+                if let Some(stamp) = &stamp {
+                    steps.push(stamp_step(stamp, &extracted)?);
+                }
+                steps.push(buildpackage(&extracted)?);
                 (
-                    vec![extract, buildpackage(&extracted)?],
+                    steps,
                     layout.build().to_owned(),
                     vec![layout.build().to_owned()],
                 )
             }
         };
+        // A stamped build declares its artifact names
+        // exactly, stamped version and all, and requires the
+        // rebuilt .dsc, .changes, and source tarball -sa
+        // listed; a build that produces other names fails
+        // collection instead of misfiling. The tarball
+        // compression is dpkg-source's choice, so its name
+        // stays a glob over the stamped prefix.
+        let artifact_specs = match &stamp {
+            Some(stamp) => {
+                let version = &stamp.stamped_without_epoch;
+                let mut specs = Vec::new();
+                for (name, output_arch) in &stamp.outputs {
+                    specs.push(spec(
+                        &artifact_dir,
+                        "deb",
+                        &format!("{name}_{version}_{output_arch}.deb"),
+                    )?);
+                }
+                specs.push(spec(
+                    &artifact_dir,
+                    "changes",
+                    &format!("{}_{version}_{}.changes", stamp.source, request.arch()),
+                )?);
+                specs.push(spec(
+                    &artifact_dir,
+                    "dsc",
+                    &format!("{}_{version}.dsc", stamp.source),
+                )?);
+                specs.push(spec(
+                    &artifact_dir,
+                    "source-tarball",
+                    &format!("{}_{version}.tar.*", stamp.source),
+                )?);
+                specs
+            }
+            None => vec![
+                spec(&artifact_dir, "deb", "*.deb")?,
+                spec(&artifact_dir, "changes", "*.changes")?.optional(),
+                spec(&artifact_dir, "dsc", "*.dsc")?.optional(),
+            ],
+        };
         let plan = BuildPlan::new(declaration, context.mode())
             .with_install(install)
             .with_directories(directories)
             .with_build_steps(build_steps)
-            .with_artifact_specs(vec![
-                spec(&artifact_dir, "deb", "*.deb")?,
-                spec(&artifact_dir, "changes", "*.changes")?.optional(),
-                spec(&artifact_dir, "dsc", "*.dsc")?.optional(),
-            ]);
+            .with_artifact_specs(artifact_specs);
         let plan = buildcrab_core::sccache::apply(plan, request)?;
         plan.validate()?;
         Ok(plan)
@@ -1714,5 +2048,380 @@ mod tests {
             );
             assert!(artifacts_from_changes(&text).is_err(), "{name}");
         }
+    }
+    #[test]
+    fn dsc_obs_dch_release_stamps_plan_and_artifacts() {
+        // OBS-DCH-RELEASE: 1 with a scheduler release stamps
+        // the extracted changelog version with +<release>, as
+        // stock build-recipe-dsc does, and the stamped source
+        // package is rebuilt and listed: -sa forces the source
+        // tarball into .changes, and the declared artifact
+        // names carry the stamped version exactly.
+        let tagged = DSC.replace("Version: 1.0\n", "Version: 1.0\nOBS-DCH-RELEASE: 1\n");
+        let (dir, request) = dsc_fixture(&tagged, &["hello_1.0.tar.gz"]);
+        let request = request.with_release("6.1").unwrap();
+        let backend = DebBackend::new();
+        assert!(backend.supported_request_fields().contains(&"release"));
+        assert!(backend.validate_init(&request).is_ok());
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let steps = plan.build_steps();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].command.program(), "dpkg-source");
+        assert_eq!(steps[1].id, "deb-release-stamp");
+        assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
+        let stamp_args = format!("{:?}", steps[1].command.args());
+        for needle in ["hello", "1.0", "1.0+6.1", "dpkg-parsechangelog"] {
+            assert!(stamp_args.contains(needle), "{needle}: {stamp_args}");
+        }
+        assert_eq!(steps[2].command.program(), "dpkg-buildpackage");
+        let build_args = format!("{:?}", steps[2].command.args());
+        assert!(build_args.contains("-sa"), "{build_args}");
+        assert!(!build_args.contains("--build=any,all"), "{build_args}");
+        // No step enters a login shell: stock dsc builds via
+        // `su -c ... - user`, which sources the profile; the
+        // plan steps run directly as the build user.
+        assert!(steps.iter().all(|step| !step.login_shell));
+        let specs: Vec<_> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| (spec.kind(), spec.pattern(), spec.required()))
+            .collect();
+        assert_eq!(
+            specs,
+            [
+                ("deb", "BUILD/hello_1.0+6.1_amd64.deb", true),
+                ("deb", "BUILD/hello-data_1.0+6.1_all.deb", true),
+                ("changes", "BUILD/hello_1.0+6.1_amd64.changes", true),
+                ("dsc", "BUILD/hello_1.0+6.1.dsc", true),
+                ("source-tarball", "BUILD/hello_1.0+6.1.tar.*", true),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn release_without_obs_dch_tag_builds_unstamped() {
+        // Stock stamps only a .dsc carrying OBS-DCH-RELEASE: 1;
+        // an untagged .dsc and the debian/control form build at
+        // their recipe version even when the scheduler passes
+        // a release counter.
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
+        let request = request.with_release("6.1").unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps().len(), 2);
+        let build_args = format!("{:?}", plan.build_steps()[1].command.args());
+        assert!(build_args.contains("--build=any,all"), "{build_args}");
+        assert!(!build_args.contains("-sa"), "{build_args}");
+        assert_eq!(plan.artifact_specs()[0].pattern(), "BUILD/*.deb");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        let request = request.with_release("6.1").unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn release_stamp_shape_and_tag_refusals() {
+        // The modelled stamp is the scheduler counter shape;
+        // anything else refuses at init naming the release,
+        // before a root is touched.
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
+        for bad in [
+            "6-1",
+            "6_1",
+            "6.1+2",
+            "a.1",
+            "6.",
+            ".6",
+            "6..1",
+            "<CI_CNT>.<B_CNT>",
+        ] {
+            let request = request.clone().with_release(bad).unwrap();
+            let error = DebBackend::new().validate_init(&request).unwrap_err();
+            assert!(error.to_string().contains("release"), "{bad:?}: {error}");
+            assert!(
+                DebBackend::new()
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+        for good in ["6", "6.1", "2024.01.3"] {
+            let request = request.clone().with_release(good).unwrap();
+            assert!(DebBackend::new().validate_init(&request).is_ok(), "{good}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A tagged .dsc without a release cannot be stamped;
+        // a tag value other than 1 is not modelled. Both
+        // refuse naming the field instead of building
+        // unstamped or guessing.
+        let tagged = DSC.replace("Version: 1.0\n", "Version: 1.0\nOBS-DCH-RELEASE: 1\n");
+        let error = dsc_err(&tagged, &["hello_1.0.tar.gz"]);
+        assert!(
+            matches!(&error, BackendError::Unsupported(message)
+                if message.contains("OBS-DCH-RELEASE")),
+            "{error}"
+        );
+        let zero = DSC.replace("Version: 1.0\n", "Version: 1.0\nOBS-DCH-RELEASE: 0\n");
+        let (dir, request) = dsc_fixture(&zero, &["hello_1.0.tar.gz"]);
+        let request = request.with_release("6.1").unwrap();
+        let error = DebBackend::new().declare(&request).unwrap_err();
+        assert!(error.to_string().contains("OBS-DCH-RELEASE"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Debtransform shapes refuse naming the construct:
+        // a DEBTRANSFORM field in the .dsc, and a sibling
+        // debian.* file stock would transform.
+        let transform = DSC.replace(
+            "Version: 1.0\n",
+            "Version: 1.0\nDEBTRANSFORM-TAR: hello.tar.gz\n",
+        );
+        let error = dsc_err(&transform, &["hello_1.0.tar.gz"]);
+        assert!(
+            matches!(&error, BackendError::Unsupported(message)
+                if message.contains("DEBTRANSFORM-TAR")),
+            "{error}"
+        );
+        let error = dsc_err(DSC, &["hello_1.0.tar.gz", "debian.changelog"]);
+        assert!(
+            matches!(&error, BackendError::Unsupported(message)
+                if message.contains("debian.changelog")),
+            "{error}"
+        );
+
+        // The tag in debian/control is not the modelled form.
+        assert!(declare_err(
+            "Source: hello\nOBS-DCH-RELEASE: 1\n\nPackage: hello\nArchitecture: amd64\n"
+        ));
+    }
+
+    #[test]
+    fn dsc_stamped_epoch_version_drops_epoch_in_names() {
+        let tagged = DSC
+            .replace("Version: 1.0\n", "Version: 2:1.0-3\nOBS-DCH-RELEASE: 1\n")
+            .replace("hello_1.0.tar.gz", "hello_1.0-3.tar.gz");
+        let (dir, request) = dsc_fixture(&tagged, &["hello_1.0-3.tar.gz"]);
+        let request = request.with_release("6.1").unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let stamp_args = format!("{:?}", plan.build_steps()[1].command.args());
+        assert!(stamp_args.contains("2:1.0-3+6.1"), "{stamp_args}");
+        let patterns: Vec<_> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.pattern())
+            .collect();
+        assert!(
+            patterns.contains(&"BUILD/hello_1.0-3+6.1_amd64.deb"),
+            "{patterns:?}"
+        );
+        assert!(
+            patterns.contains(&"BUILD/hello_1.0-3+6.1.dsc"),
+            "{patterns:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plan_refuses_non_concrete_arch_for_both_forms() {
+        // The target architecture reaches the stamped artifact
+        // names exactly, so plan validates the request shape
+        // itself: a package architecture class or an uppercase
+        // token refuses instead of planning `_any`/`_all`
+        // `.changes` names, in either recipe form.
+        let tagged = DSC.replace("Version: 1.0\n", "Version: 1.0\nOBS-DCH-RELEASE: 1\n");
+        let (dir, request) = dsc_fixture(&tagged, &["hello_1.0.tar.gz"]);
+        let request = request.with_release("6.1").unwrap();
+        for arch in ["any", "all", "noarch", "AMD64"] {
+            let request = request.clone().with_arch(arch).unwrap();
+            let error = DebBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("architecture"),
+                "{arch}: {error}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: any\nDescription: hi\n");
+        let request = request.with_arch("any").unwrap();
+        let error = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("architecture"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn control_sibling_debian_overlay_refused() {
+        // Stock moves a sibling `debian.control` /
+        // `debian.changelog` over `debian/` before building,
+        // and a `debian.tar.*` / `debian.obscpio` overlay
+        // changes the tree: beside `debian/control` every
+        // `debian.*` sibling refuses naming the file, as
+        // beside a `.dsc`, instead of silently building the
+        // `debian/` copies.
+        for sibling in ["debian.changelog", "debian.control", "debian.obscpio"] {
+            let (dir, request) =
+                fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+            std::fs::write(dir.join(sibling), "opaque").unwrap();
+            let error = DebBackend::new().declare(&request).unwrap_err();
+            assert!(
+                matches!(&error, BackendError::Unsupported(message)
+                    if message.contains(sibling)),
+                "{sibling}: {error}"
+            );
+            let error = DebBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap_err();
+            assert!(error.to_string().contains(sibling), "{sibling}: {error}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn dsc_debian_prefixed_source_declares() {
+        // A source named `debian.foo` stages its recipe and
+        // tarball as `debian.*` files; those staged inputs are
+        // not debtransform siblings. An unrelated `debian.*`
+        // file beside them still refuses naming it.
+        let dsc = DSC
+            .replace("Source: hello", "Source: debian.foo")
+            .replace("Binary: hello, hello-data", "Binary: debian.foo")
+            .replace(
+                " hello deb misc optional arch=amd64\n hello-data deb misc optional arch=all\n",
+                " debian.foo deb misc optional arch=amd64\n",
+            )
+            .replace("Architecture: amd64 all", "Architecture: amd64")
+            .replace("hello_1.0.tar.gz", "debian.foo_1.0.tar.xz");
+        let (dir, request) = dsc_fixture(&dsc, &["debian.foo_1.0.tar.xz"]);
+        std::fs::write(dir.join("debian.foo_1.0.dsc"), &dsc).unwrap();
+        let request = request
+            .with_recipe(PathBuf::from("debian.foo_1.0.dsc"))
+            .unwrap();
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        assert_eq!(declaration.outputs[0].name, "debian.foo");
+        assert_eq!(declaration.inputs[1].name, "source:debian.foo_1.0.tar.xz");
+        assert!(
+            DebBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .is_ok()
+        );
+        for sibling in ["debian.changelog", "debian.foo_2.0.dsc"] {
+            std::fs::write(dir.join(sibling), "opaque").unwrap();
+            let error = DebBackend::new().declare(&request).unwrap_err();
+            assert!(
+                matches!(&error, BackendError::Unsupported(message)
+                    if message.contains(sibling)),
+                "{sibling}: {error}"
+            );
+            std::fs::remove_file(dir.join(sibling)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dsc_version_hyphen_and_colon_shapes() {
+        // dpkg accepts a hyphen in the upstream part when a
+        // Debian revision follows (`1.0--1`: upstream `1.0-`,
+        // revision `1`) and a colon in the upstream part when
+        // an epoch is present (`1:2:3`, file names carry
+        // `2:3`). A trailing hyphen with no revision and a
+        // colon with no epoch are bad syntax and refuse.
+        let hyphen = DSC
+            .replace("Version: 1.0\n", "Version: 1.0--1\nOBS-DCH-RELEASE: 1\n")
+            .replace("hello_1.0.tar.gz", "hello_1.0--1.tar.gz");
+        let (dir, request) = dsc_fixture(&hyphen, &["hello_1.0--1.tar.gz"]);
+        let request = request.with_release("6.1").unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let patterns: Vec<_> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.pattern())
+            .collect();
+        assert!(
+            patterns.contains(&"BUILD/hello_1.0--1+6.1_amd64.deb"),
+            "{patterns:?}"
+        );
+        assert!(
+            patterns.contains(&"BUILD/hello_1.0--1+6.1.dsc"),
+            "{patterns:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        let colon = DSC
+            .replace("Version: 1.0\n", "Version: 1:2:3\nOBS-DCH-RELEASE: 1\n")
+            .replace("hello_1.0.tar.gz", "hello_2:3.tar.gz");
+        let (dir, request) = dsc_fixture(&colon, &["hello_2:3.tar.gz"]);
+        let request = request.with_release("6.1").unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let patterns: Vec<_> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.pattern())
+            .collect();
+        assert!(
+            patterns.contains(&"BUILD/hello_2:3+6.1_amd64.deb"),
+            "{patterns:?}"
+        );
+        assert!(
+            patterns.contains(&"BUILD/hello_2:3+6.1.tar.*"),
+            "{patterns:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        for bad in ["1.0-", "1a:b"] {
+            let dsc = DSC.replace("Version: 1.0", &format!("Version: {bad}"));
+            let error = dsc_err(&dsc, &["hello_1.0.tar.gz"]);
+            assert!(
+                matches!(&error, BackendError::InvalidRecipe(message)
+                    if message.contains("invalid Version")),
+                "{bad}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn stamp_temp_guard_refuses_symlink() {
+        // `test -e` is false for a dangling symlink, so the
+        // stamp temp guard checks `-L` as well: a tarball
+        // carrying `debian/changelog.buildcrab-tmp` as a
+        // dangling symlink refuses instead of the rewrite
+        // following the link outside the extracted tree and
+        // `mv` leaving a symlinked changelog.
+        let tagged = DSC.replace("Version: 1.0\n", "Version: 1.0\nOBS-DCH-RELEASE: 1\n");
+        let (dir, request) = dsc_fixture(&tagged, &["hello_1.0.tar.gz"]);
+        let request = request.with_release("6.1").unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let script = format!("{:?}", plan.build_steps()[1].command.args());
+        assert!(
+            script.contains("test ! -e debian/changelog.buildcrab-tmp"),
+            "{script}"
+        );
+        assert!(
+            script.contains("test ! -L debian/changelog.buildcrab-tmp"),
+            "{script}"
+        );
+        assert!(script.contains("test ! -L debian ||"), "{script}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

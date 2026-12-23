@@ -212,7 +212,9 @@ arms (stock, then engine) at the same srcmd5:
 1. `buildcrab-hello` — smoke + full tiers, both arms.
 2. `buildcrab-c` — C compile with subpackage, debuginfo, and debugsource (fixture project enables debuginfo).
 3. `buildcrab-python` — noarch Python with scriptlets.
-4. `buildcrab-flavor:extra` — multibuild flavor; the build
+4. `buildcrab-flavor:extra` — multibuild flavor; the spec
+   `Name:` carries the flavor segment
+   (`buildcrab-flavor%{?flavor:-%{flavor}}`), the build
    only succeeds when the substituted flavor carries the
    dispatched flavor, and the payload records it.
 5. `buildcrab-sccache` — C compile through the sccache

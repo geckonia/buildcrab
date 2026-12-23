@@ -240,6 +240,8 @@ if fm.spec_problems(valid_spec, "pkg"):
     sys.exit(1)
 for good_spec in (
         "%define flavor @BUILD_FLAVOR@\n" + valid_spec,
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec.replace(
+            "Name: pkg", "Name: pkg%{?flavor:-%{flavor}}"),
         valid_spec.replace(
             "Summary:", "Epoch: 1\nSummary:"),
         valid_spec.replace(
@@ -346,6 +348,14 @@ for bad_spec in (
         "%define flavor evil\n" + valid_spec,
         "%define flavor pkg\n" + valid_spec.replace(
             "Name: pkg", "Name: %{flavor}"),
+        valid_spec.replace(
+            "Name: pkg", "Name: pkg%{?flavor:-%{flavor}}"),
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec.replace(
+            "Name: pkg", "Name: other%{?flavor:-%{flavor}}"),
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec.replace(
+            "Name: pkg", "Name: pkg-%{flavor}"),
+        "%define flavor @BUILD_FLAVOR@\n" + valid_spec.replace(
+            "Name: pkg", "Name: pkg%{?flavor}"),
         "%define flavor 9\n" + valid_spec.replace(
             "Version: 1.0", "Version: 1%{flavor}"),
         "%define flavor 9\n" + valid_spec.replace(

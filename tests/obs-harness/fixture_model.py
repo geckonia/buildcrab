@@ -104,7 +104,10 @@ def _version_ok(text):
 # value is not a section rpmspec honours, and a
 # second parser honouring it would judge a different
 # document. Identity and arch/OS buildability
-# tags carry literals only, in every section: a
+# tags carry literals only, in every section, except the
+# one modelled flavor Name form
+# (`Name: <base>%{?flavor:-%{flavor}}` beside the exact
+# flavor define line, judged in spec_problems): a
 # plain macro there expands to the literal define
 # this parse sees, while OBS @BUILD_FLAVOR@
 # substitution changes the value the build
@@ -239,6 +242,16 @@ _SPEC_TOKEN_RE = re.compile(
     re.DOTALL)
 _SPEC_FLAVOR_DEFINE_RE = re.compile(
     r"%define flavor [A-Za-z0-9@][A-Za-z0-9._+@-]*")
+# The one modelled macro-bearing Name form: the fixture
+# package name carrying the multibuild flavor segment.
+# spec_problems binds the literal to the fixture package
+# and requires the exact flavor define line beside it;
+# every other macro in a Name tag refuses as before.
+_SPEC_FLAVOR_NAME_RE = re.compile(
+    r"[ \t]*name[ \t]*:[ \t]*"
+    r"([A-Za-z0-9][A-Za-z0-9._+-]*)"
+    r"%\{\?flavor:-%\{flavor\}\}[ \t]*",
+    re.IGNORECASE)
 
 
 def _spec_preparse_problems(text):
@@ -264,9 +277,16 @@ def _spec_preparse_problems(text):
     """
     unescaped = text.replace("%%", "\x00")
     flavor_defines = 0
+    flavor_names = 0
     section = None
     for line in unescaped.splitlines():
         stripped = line.strip()
+        if _SPEC_FLAVOR_NAME_RE.fullmatch(line):
+            flavor_names += 1
+            if flavor_names > 1:
+                return ["unmodelled macro construct in spec: "
+                        + stripped]
+            continue
         if _SPEC_FLAVOR_DEFINE_RE.fullmatch(stripped):
             if stripped != "%define flavor @BUILD_FLAVOR@" \
                     and any(token in stripped
@@ -403,14 +423,44 @@ def spec_problems(text, base):
             or not description_bodies[0]:
         problems.append(
             "spec carries no main %description with a body")
-    rows = _rpmspec_packages(text)
+    # The modelled flavor Name form binds its literal to
+    # the fixture package and requires the exact flavor
+    # define line: without it the segment expands from
+    # whatever config defines flavor, not the dispatched
+    # multibuild flavor. rpmspec cannot parse the literal
+    # @BUILD_FLAVOR@ token in a Name, so the parse below
+    # substitutes a placeholder flavor value for the exact
+    # define line and judges the resulting identity shape;
+    # the dispatched flavor value itself is the multibuild
+    # declaration's, checked beside this.
+    flavor_names = [
+        match.group(1)
+        for line in text.splitlines()
+        if (match := _SPEC_FLAVOR_NAME_RE.fullmatch(line))]
+    expected_name = base
+    parse_text = text
+    if flavor_names:
+        defines = [
+            line for line in text.splitlines()
+            if line.strip() == "%define flavor @BUILD_FLAVOR@"]
+        if flavor_names != [base] or len(defines) != 1:
+            problems.append(
+                "modelled flavor Name does not name the "
+                f"fixture package {base!r} beside the exact "
+                "flavor define line")
+            return problems
+        expected_name = base + "-flavor"
+        parse_text = text.replace(
+            "%define flavor @BUILD_FLAVOR@",
+            "%define flavor flavor", 1)
+    rows = _rpmspec_packages(parse_text)
     if isinstance(rows, str):
         problems.append(rows)
         return problems
     name, version, release, epoch, summary = rows[0]
-    if name != base:
+    if name != expected_name:
         problems.append(
-            f"spec parses as {name!r}, want {base!r}")
+            f"spec parses as {name!r}, want {expected_name!r}")
     for label, value in (("Version", version),
                          ("Release", release)):
         if not _version_ok(value):
@@ -419,11 +469,11 @@ def spec_problems(text, base):
     if not summary.strip():
         problems.append("spec Summary is empty")
     for row in rows:
-        if row[0] != base \
-                and not row[0].startswith(base + "-"):
+        if row[0] != expected_name \
+                and not row[0].startswith(expected_name + "-"):
             problems.append(
                 f"spec parses package {row[0]!r} outside "
-                f"the {base!r} identity")
+                f"the {expected_name!r} identity")
         if row[1:4] != (version, release, epoch):
             problems.append(
                 f"spec package {row[0]!r} carries EVR "

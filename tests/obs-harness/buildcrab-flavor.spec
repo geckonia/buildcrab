@@ -1,5 +1,5 @@
 %define flavor @BUILD_FLAVOR@
-Name:           buildcrab-flavor
+Name:           buildcrab-flavor%{?flavor:-%{flavor}}
 Version:        1.0
 Release:        1
 Summary:        Multibuild flavor corpus package for the buildcrab OBS harness

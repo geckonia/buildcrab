@@ -14,7 +14,7 @@ artifact return. No shell recipe is parsed or evaluated.
 
 | | Declaration | Build in prepared root | Artifacts |
 |---|---|---|---|
-| deb | `debian/control` or `.dsc` via `deb822-lossless` crate (Apache-2.0) | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes`; `.dsc` first extracts with `dpkg-source --extract` | `*.deb` required, `*.changes`/`*.dsc` optional beside the source root |
+| deb | `debian/control` or `.dsc` via `deb822-lossless` crate (Apache-2.0), Debian versions via `debversion` crate (Apache-2.0) | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes`; `.dsc` first extracts with `dpkg-source --extract`; a stamped `.dsc` builds source-inclusive with `-sa` | `*.deb` required, `*.changes`/`*.dsc` optional beside the source root; a stamped build declares the exact stamped `.deb`/`.changes`/`.dsc`/source-tarball names, all required |
 | arch | `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) | `makepkg --noconfirm --log --holdver` | `*.pkg.tar.zst` beside the staged recipe |
 | apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | engine installs the caller-resolved closure as root (`apk --root <root> add --allow-untrusted --no-network --no-progress ./deps/...`, preinstall first; install steps run on the host, not chrooted, so `--root` names the prepared root as the executor sees it), then `abuild-keygen -a -n` and `abuild -m` (sources recipe, builds, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
 
@@ -27,9 +27,28 @@ is opaque to declaration; `dpkg-source --extract` verifies its
 checksums and unpacks it into a fresh directory under the
 layout build directory, and `dpkg-buildpackage` builds there.
 Quilt and other multi-file formats, PGP-signed `.dsc` files, a
-`.dsc` without `Package-List`, and sibling `debian.tar.*` /
-`debian.obscpio` overlays are `Unsupported` naming the
-construct, never approximated.
+`.dsc` without `Package-List`, `DEBTRANSFORM*` fields, and
+sibling `debian.*` debtransform/overlay files beside either
+recipe form are `Unsupported` naming the construct, never
+approximated.
+
+The scheduler `release` field is a counter stamp with stock
+opt-in semantics: only a `.dsc` carrying `OBS-DCH-RELEASE: 1`
+stamps. The modelled stamp is digit segments joined by dots
+(the concrete `<CI_CNT>.<B_CNT>` form); anything else refuses
+at init naming the release. A tagged `.dsc` stamps the
+extracted changelog's top version with `+<release>` — judged
+before and after by `dpkg-parsechangelog` in the root, exact
+string rewrite, no login shell — then rebuilds the source
+package with `dpkg-buildpackage --unsigned-source
+--unsigned-changes -sa`, so `.changes` lists the stamped
+`.dsc` and source tarball even when the previous changelog
+entry shares the upstream version. Declared artifact names
+carry the stamped version exactly (epoch dropped, as dpkg
+names files). A tag without a release, a tag value other
+than `1`, and the tag in `debian/control` refuse naming the
+field; an untagged `.dsc` and the control form accept the
+counter and build at their recipe version.
 
 Apk uses declaration-less mode, the obs-build shape: the
 caller resolves the dependency closure (the OBS scheduler

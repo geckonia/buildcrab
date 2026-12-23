@@ -25,7 +25,7 @@ One engine, two caller surfaces:
 - **bs_worker** (OBS): the standalone buildcrab binary with no
   subcommand token. The surface stays byte-compatible with the
   obs-build worker contract — argv, root layout, log shape,
-  `_statistics`, exit semantics 0-4 — and is not versioned by the
+  `_statistics`, exit semantics 0-4 and 9 for generated build-requires — and is not versioned by the
   scheme below. Deleted isolation and caller-owned work (VM
   types, shell, fetching, signing) refuse at init naming the
   flag; inert VM plumbing is accepted, ignored, and logged by
@@ -189,10 +189,26 @@ marked incomplete); stage timings and counters; log location.
 ## Error and auth boundaries
 
 Error kinds distinguish engine failure, unsupported, contract
-mismatch, invalid request, recipe-tool failure, and caller
-outcome (cancellation, resource-limit kill). A recipe failure is
-never reported as an engine failure or the reverse, and the
-engine claims no stage verdict for a build the caller stopped.
+mismatch, invalid request, recipe-tool failure, caller
+outcome (cancellation, resource-limit kill), and generated
+build-requires the prepared root does not satisfy. A recipe
+failure is never reported as an engine failure or the reverse,
+and the engine claims no stage verdict for a build the caller
+stopped. Dynamic build-requires (`%generate_buildrequires`)
+declares the static set; the plan probes the generated set
+before building and writes the additional requirements, by
+exact name-plus-constraint difference, to
+`OTHER/_generated_buildreqs`. When the build fails for missing
+generated dependencies the verdict kind is
+`generated-build-requires` and the caller re-resolves with that
+set and redispatches; only the OBS adapter renders the kind as
+the stock exit 9 bs_worker expects. Probe output is captured
+separately and replayed only on failure, so the build log
+carries the build's own %generate_buildrequires section once
+and no temporary buildreqs Wrote line. A probe that breaks
+its own contract — exit 11 with no buildreqs package, an
+unreadable probe package, a failed probe-owned stage — is
+an engine failure, never a recipe failure.
 
 Exit status and verdict must agree. A missing, unparsable, or
 schema-invalid verdict or info output is an engine failure:

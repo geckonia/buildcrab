@@ -1,0 +1,383 @@
+//! Dynamic build-requires (`%generate_buildrequires`) contract.
+//!
+//! Stock obs-build runs `rpmbuild -br`, diffs the generated
+//! requires against the static ones with `sort | uniq -u`, and
+//! exits 9 when the build then fails for missing generated
+//! dependencies. The symmetric difference drops a generated
+//! requirement that duplicates a static name regardless of its
+//! version constraint, and exit 9/11 are undocumented. Here the
+//! baseline is the rpm-expanded, target-applicable static set
+//! (`rpmspec --requires` in the root), the difference is exact
+//! name-plus-constraint equality, and the outcome is a typed
+//! verdict error kind; only the OBS adapter renders it as the
+//! stock exit 9 bs_worker expects.
+
+/// Probe script run in the prepared root before the build.
+/// Arguments: output path, SRPMS directory, static-command
+/// count, probe-command count, static command argv, probe
+/// command argv. Every stage writes a temp file and its exit
+/// status is checked; no pipeline masks a failure into an
+/// empty generated set. Probe output is captured to a temp
+/// log, never the build log: `rpmbuild -br` prints the
+/// %generate_buildrequires section and a Wrote line for the
+/// temporary buildreqs nosrc rpm, and the build that
+/// follows repeats the section, so a leaked probe breaks
+/// the log contract (duplicated section, unmodelled Wrote).
+/// On failure the captured diagnostics replay to stderr.
+/// A failure of a stage the probe itself owns — its temp
+/// files, its grep/sort diff, a `-br` exit 11 with no
+/// buildreqs package, an unreadable probe package — is a
+/// tool-contract failure, never the recipe's: the script
+/// ends the replay with the [`PROBE_CONTRACT_PREFIX`]
+/// diagnostic, which classification maps to the engine
+/// verdict kind. The static and probe commands keep their
+/// own diagnostics: they judge the recipe.
+pub const PROBE_SCRIPT: &str = "out=$1; srpms=$2; nstatic=$3; nprobe=$4; shift 4; \
+    run_slice() { skip=$1; n=$2; extra=$3; shift 3; i=0; \
+    for a in \"$@\"; do i=$((i+1)); \
+    if [ $i -gt $skip ] && [ $i -le $((skip+n)) ]; then set -- \"$@\" \"$a\"; fi; \
+    shift; done; \
+    if [ -n \"$extra\" ]; then \"$@\" \"$extra\"; else \"$@\"; fi; }; \
+    contract() { printf '\\n' >&2; \
+    echo \"error: buildcrab genbuildreqs probe contract failure: $1\" >&2; }; \
+    mkdir -p \"$(dirname \"$out\")\" \"$srpms\" \
+    || { contract 'cannot create the probe output directories'; exit 1; }; \
+    : > \"$out\" \
+    || { contract 'cannot write the generated-buildreqs output'; exit 1; }; \
+    rm -f \"$srpms\"/*.buildreqs.nosrc.rpm \
+    || { contract 'cannot remove stale buildreqs packages'; exit 1; }; \
+    static=$(mktemp) || { contract 'cannot create a probe temp file'; exit 1; }; \
+    gen=$(mktemp) || { contract 'cannot create a probe temp file'; exit 1; }; \
+    probelog=$(mktemp) || { contract 'cannot create a probe temp file'; exit 1; }; \
+    staticlog=$(mktemp) || { contract 'cannot create a probe temp file'; exit 1; }; \
+    trap 'rm -f \"$static\" \"$static.raw\" \"$static.filtered\" \"$gen\" \"$gen.raw\" \"$gen.filtered\" \"$probelog\" \"$staticlog\"' EXIT; \
+    replay() { cat \"$staticlog\" \"$probelog\" >&2; }; \
+    run_slice 0 \"$nstatic\" '' \"$@\" > \"$static.raw\" 2>\"$staticlog\"; st=$?; \
+    if [ $st -ne 0 ]; then replay; exit $st; fi; \
+    grep -v '^rpmlib(' \"$static.raw\" > \"$static.filtered\"; st=$?; \
+    if [ $st -gt 1 ]; then replay; \
+    contract 'cannot filter the static requirements'; exit $st; fi; \
+    sort -u \"$static.filtered\" > \"$static\"; st=$?; \
+    if [ $st -ne 0 ]; then replay; \
+    contract 'cannot sort the static requirements'; exit $st; fi; \
+    run_slice \"$nstatic\" \"$nprobe\" --nodeps \"$@\" >\"$probelog\" 2>&1; st=$?; \
+    if [ $st -eq 0 ]; then rm -f \"$srpms\"/*.buildreqs.nosrc.rpm \
+    || { replay; contract 'cannot remove the probe buildreqs package'; exit 1; }; \
+    exit 0; fi; \
+    if [ $st -ne 11 ]; then replay; exit $st; fi; \
+    reqs=; for f in \"$srpms\"/*.buildreqs.nosrc.rpm; do \
+    [ -f \"$f\" ] && reqs=$f; done; \
+    if [ -z \"$reqs\" ]; then replay; \
+    contract 'rpmbuild -br exited 11 without writing a buildreqs.nosrc.rpm'; \
+    exit 1; fi; \
+    rpm -qp --requires \"$reqs\" > \"$gen.raw\" 2>>\"$probelog\"; st=$?; \
+    rm -f \"$srpms\"/*.buildreqs.nosrc.rpm; rmst=$?; \
+    if [ $st -ne 0 ]; then replay; \
+    contract 'cannot read the buildreqs.nosrc.rpm written by rpmbuild -br'; \
+    exit $st; fi; \
+    if [ $rmst -ne 0 ]; then replay; \
+    contract 'cannot remove the probe buildreqs package'; exit $rmst; fi; \
+    grep -v '^rpmlib(' \"$gen.raw\" > \"$gen.filtered\"; st=$?; \
+    if [ $st -gt 1 ]; then replay; \
+    contract 'cannot filter the generated requirements'; exit $st; fi; \
+    sort -u \"$gen.filtered\" > \"$gen\"; st=$?; \
+    if [ $st -ne 0 ]; then replay; \
+    contract 'cannot sort the generated requirements'; exit $st; fi; \
+    grep -vxF -f \"$static\" \"$gen\" > \"$out\"; st=$?; \
+    if [ $st -gt 1 ]; then replay; \
+    contract 'cannot diff the generated requirements against the static set'; \
+    exit $st; fi; exit 0";
+
+/// Diagnostic prefix (after `error: `) the probe script
+/// ends a tool-contract failure with.
+pub const PROBE_CONTRACT_PREFIX: &str = "buildcrab genbuildreqs probe contract failure:";
+
+/// Every message the probe script ends a tool-contract
+/// failure with, after [`PROBE_CONTRACT_PREFIX`].
+/// Classification anchors on the final error line being
+/// exactly one of these: a copy printed by the recipe is
+/// followed by rpmbuild's own error line — glued onto an
+/// unterminated copy or on its own line — and neither
+/// form equals a known message, so neither claims the
+/// engine verdict.
+pub const PROBE_CONTRACT_MESSAGES: &[&str] = &[
+    "cannot create the probe output directories",
+    "cannot write the generated-buildreqs output",
+    "cannot remove stale buildreqs packages",
+    "cannot create a probe temp file",
+    "cannot filter the static requirements",
+    "cannot sort the static requirements",
+    "cannot remove the probe buildreqs package",
+    "rpmbuild -br exited 11 without writing a buildreqs.nosrc.rpm",
+    "cannot read the buildreqs.nosrc.rpm written by rpmbuild -br",
+    "cannot filter the generated requirements",
+    "cannot sort the generated requirements",
+    "cannot diff the generated requirements against the static set",
+];
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Run the probe script against fake static/probe/rpm
+    /// commands: the diff is constraint-aware, a corrupt
+    /// buildreqs package fails instead of writing an empty
+    /// set, and a zero-status probe writes an empty set.
+    /// Every stub records its argv, so the slice boundaries
+    /// and the appended `--nodeps` are pinned: a stub that
+    /// ignores its arguments would let the probe invocation
+    /// drift unnoticed.
+    #[test]
+    fn probe_script_diffs_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-genbuildreqs-probe-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("SRPMS")).unwrap();
+        std::fs::create_dir_all(dir.join("OTHER")).unwrap();
+        let write = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            path
+        };
+        // Static baseline: bash unconstrained, gcc >= 12.
+        let static_cmd = write(
+            "static",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}/static.argv\necho 'static diagnostic' >&2\nprintf 'bash\\ngcc >= 12\\n'\n",
+                dir.display()
+            ),
+        );
+        // Probe: emits the rpmbuild stage markers a real
+        // `rpmbuild -br` prints (Executing + Wrote nosrc),
+        // writes a buildreqs package, then exits 11
+        // (generated set written), 0 when $PROBE_ZERO is
+        // set (nothing generated), or 3 when $PROBE_FAIL is
+        // set. The markers are the probe's, not the build's:
+        // a successful probe must not leak them into the
+        // build log, where the build repeats the section
+        // and the temporary nosrc Wrote line is unmodelled.
+        let probe_cmd = write(
+            "probe",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {0}/probe.argv\necho 'Executing(%generate_buildrequires): /bin/sh -e /var/tmp/rpm-tmp.0'\necho 'Wrote: {0}/SRPMS/demo-1-1.buildreqs.nosrc.rpm'\necho 'probe diagnostic' >&2\nif [ -z \"$PROBE_NOSRC\" ]; then : > {0}/SRPMS/demo-1-1.buildreqs.nosrc.rpm; else printf 'unterminated probe tail'; fi\nif [ -n \"$PROBE_FAIL\" ]; then exit 3; fi\nif [ -n \"$PROBE_ZERO\" ]; then exit 0; fi\nexit 11\n",
+                dir.display()
+            ),
+        );
+        // rpm -qp: generated set, or corrupt when $CORRUPT set.
+        let rpm_cmd = write(
+            "rpm",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}/rpm.argv\nif [ -n \"$CORRUPT\" ]; then echo 'error: not an rpm' >&2; exit 1; fi\nprintf 'bash\\nbash >= 1\\ngcc >= 12\\nmake\\nrpmlib(DynamicBuildRequires) <= 4.15.0-1\\n'\n",
+                dir.display()
+            ),
+        );
+        // rm: pass-through, or failing when $RM_FAIL set,
+        // so a probe-owned removal stage can break.
+        let _rm_cmd = write(
+            "rm",
+            "#!/bin/sh\nif [ -n \"$RM_FAIL\" ]; then echo 'rm: cannot remove' >&2; exit 1; fi\nPATH=/usr/bin:/bin exec rm \"$@\"\n",
+        );
+        let out = dir.join("OTHER/_generated_buildreqs");
+        // Multi-argument static and probe commands, so the
+        // recorded argv pins the slice boundaries: the
+        // static command gets exactly its arguments, the
+        // probe its arguments plus the appended --nodeps
+        // that forces generation for satisfied requirements.
+        let run = |corrupt: bool,
+                   probe_zero: bool,
+                   probe_fail: bool,
+                   probe_nosrc: bool,
+                   rm_fail: bool| {
+            for name in ["static.argv", "probe.argv", "rpm.argv"] {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(PROBE_SCRIPT)
+                .arg("buildcrab-genbuildreqs")
+                .arg(&out)
+                .arg(dir.join("SRPMS"))
+                .arg("3")
+                .arg("3")
+                .arg(&static_cmd)
+                .arg("-q")
+                .arg("--requires")
+                .arg(&probe_cmd)
+                .arg("-br")
+                .arg("demo.spec")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        dir.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("CORRUPT", if corrupt { "1" } else { "" })
+                .env("PROBE_ZERO", if probe_zero { "1" } else { "" })
+                .env("PROBE_FAIL", if probe_fail { "1" } else { "" })
+                .env("PROBE_NOSRC", if probe_nosrc { "1" } else { "" })
+                .env("RM_FAIL", if rm_fail { "1" } else { "" })
+                .output()
+                .unwrap()
+        };
+        let recorded = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let assert_invocations = || {
+            assert_eq!(recorded("static.argv"), "-q\n--requires\n");
+            assert_eq!(recorded("probe.argv"), "-br\ndemo.spec\n--nodeps\n");
+        };
+        let _ = rpm_cmd;
+        // The contract diagnostic is the final error line
+        // and classifies as the tool-contract kind.
+        let assert_contract_failure = |output: &std::process::Output| {
+            let logged = String::from_utf8_lossy(&output.stderr);
+            let last_error = logged
+                .lines()
+                .map(str::trim)
+                .rev()
+                .find(|line| line.starts_with("error:"))
+                .unwrap_or_default();
+            assert!(
+                last_error.starts_with(&format!("error: {PROBE_CONTRACT_PREFIX}")),
+                "contract diagnostic must end the replay: {logged}"
+            );
+            match super::super::failure::classify_rpmbuild(output.status.code(), &logged) {
+                super::super::failure::RpmbuildOutcome::Failed(failure) => {
+                    assert_eq!(
+                        failure.kind,
+                        super::super::failure::FailureKind::ToolContract
+                    )
+                }
+                super::super::failure::RpmbuildOutcome::Success => {
+                    panic!("contract failure classified as success")
+                }
+            }
+        };
+        assert!(PROBE_SCRIPT.contains(PROBE_CONTRACT_PREFIX));
+        for message in PROBE_CONTRACT_MESSAGES {
+            assert!(
+                PROBE_SCRIPT.contains(message),
+                "script lost contract message {message:?}"
+            );
+        }
+        let output = run(false, false, false, false, false);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Successful probe output is captured, not logged:
+        // neither stage marker nor diagnostic reaches the
+        // build log.
+        let logged = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !logged.contains("Executing(%generate_buildrequires)")
+                && !logged.contains("buildreqs.nosrc.rpm")
+                && !logged.contains("probe diagnostic")
+                && !logged.contains("static diagnostic"),
+            "probe output leaked into the build log: {logged}"
+        );
+        assert_invocations();
+        assert_eq!(
+            recorded("rpm.argv"),
+            format!(
+                "-qp\n--requires\n{}/SRPMS/demo-1-1.buildreqs.nosrc.rpm\n",
+                dir.display()
+            )
+        );
+        // bash >= 1 is additional beside static bash; exact
+        // duplicates and rpmlib lines are dropped.
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "bash >= 1\nmake\n");
+        // An unreadable probe package is a tool-contract
+        // failure: diagnostics replay, the contract
+        // diagnostic ends them, and classification gives
+        // the engine-mapped kind, never the recipe's.
+        let output = run(true, false, false, false, false);
+        assert!(!output.status.success(), "corrupt reqs must fail");
+        let logged = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            logged.contains("probe diagnostic") && logged.contains("error: not an rpm"),
+            "failure must replay probe diagnostics: {logged}"
+        );
+        assert_contract_failure(&output);
+        assert_invocations();
+        // Exit 11 with no buildreqs package written breaks
+        // the same contract: rpm is never queried and the
+        // verdict is the engine's, not the recipe's.
+        // The probe log ends unterminated here: the
+        // contract diagnostic must still start its own
+        // line or the final-error-line anchor misses it.
+        let output = run(false, false, false, true, false);
+        assert_eq!(output.status.code(), Some(1));
+        assert_contract_failure(&output);
+        assert_invocations();
+        assert!(
+            !dir.join("rpm.argv").exists(),
+            "missing buildreqs package must not query rpm"
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
+        // A failed stale-package removal is a probe-owned
+        // stage: contract failure before anything runs,
+        // never a stale set silently diffed.
+        let output = run(false, false, false, false, true);
+        assert_eq!(output.status.code(), Some(1));
+        assert_contract_failure(&output);
+        assert!(
+            !dir.join("static.argv").exists(),
+            "failed removal must stop the probe before the static command"
+        );
+        // A failing probe replays its captured output and
+        // keeps its exit status.
+        let output = run(false, false, true, false, false);
+        assert_eq!(output.status.code(), Some(3));
+        let logged = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            logged.contains("Executing(%generate_buildrequires)")
+                && logged.contains("probe diagnostic")
+                && logged.contains("static diagnostic"),
+            "failing probe must replay diagnostics: {logged}"
+        );
+        assert_invocations();
+        // Zero-status probe: nothing generated, so the set
+        // is empty, the buildreqs package the probe wrote
+        // is removed, and rpm is never queried.
+        let output = run(false, true, false, false, false);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_invocations();
+        let logged = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !logged.contains("Executing(%generate_buildrequires)")
+                && !logged.contains("probe diagnostic"),
+            "zero-status probe output leaked: {logged}"
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
+        assert!(
+            !dir.join("SRPMS/demo-1-1.buildreqs.nosrc.rpm").exists(),
+            "zero-status probe must not leave a buildreqs package"
+        );
+        assert!(
+            !dir.join("rpm.argv").exists(),
+            "zero-status probe must not query rpm"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

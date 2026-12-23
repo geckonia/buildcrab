@@ -15,6 +15,7 @@ pub mod buildconfig;
 pub mod changelog;
 pub mod config;
 pub mod failure;
+pub mod genbuildreqs;
 pub mod plan;
 pub(crate) mod scan;
 pub mod spec;
@@ -222,13 +223,10 @@ impl RpmBackend {
                     .into(),
             ));
         }
-        if summary.dynamic_build_requires {
-            return Err(BackendError::Unsupported(
-                "dynamic build-requires (%generate_buildrequires) is not supported; \
-                 the dependency set is not static"
-                    .into(),
-            ));
-        }
+        // Dynamic build-requires declares the static set; the
+        // generated set is probed in the plan and, when the root
+        // does not satisfy it, reported as a typed
+        // generated-build-requires verdict for re-resolution.
         if summary.dynamic_build_requires {
             self.metrics
                 .increment("backend.rpm.declare.dynamic_build_requires");
@@ -277,6 +275,13 @@ impl RpmBackend {
             outputs.push(Output {
                 name: "rpmlint.log".into(),
                 kind: "rpmlint".into(),
+                name_is_placeholder: false,
+            });
+        }
+        if summary.dynamic_build_requires {
+            outputs.push(Output {
+                name: "_generated_buildreqs".into(),
+                kind: "generated-buildreqs".into(),
                 name_is_placeholder: false,
             });
         }
@@ -781,13 +786,125 @@ impl RpmBackend {
         let rpmlint_step =
             Step::build("rpmlint", BuildCommand::new_typed("/bin/sh", rpmlint_args)?);
 
+        // Dynamic build-requires: probe with `rpmbuild -br`
+        // before the build, as stock obs-build does, and write
+        // the additional generated requirements to
+        // OTHER/_generated_buildreqs. The baseline is the
+        // rpm-expanded static set from `rpmspec --requires`
+        // with the same target and macro transport, never the
+        // macro-unexpanded conditional union the declaration
+        // carries. Exit 11 from -br means the generated set
+        // was written, not a failure; the diff is exact-line
+        // (name plus constraint), never stock `uniq -u`. When
+        // the build then fails for missing generated
+        // dependencies, the verdict kind is
+        // generated-build-requires and this file carries the
+        // set to re-resolve.
+        let mut build_steps = Vec::new();
+        if summary.dynamic_build_requires {
+            let probe = rpmbuild_command_for_stage(&config, &staged_request, Stage::BuildRequires)?;
+            let generated = if other.is_absolute() {
+                format!("{}/_generated_buildreqs", other.to_string_lossy())
+            } else {
+                format!(
+                    "/{}/_generated_buildreqs",
+                    buildcrab_core::backend::posix_path(&other)?
+                )
+            };
+            let srpms = layout.srpms.clone();
+            let srpms_text = if srpms.is_absolute() {
+                srpms.to_string_lossy().into_owned()
+            } else {
+                format!("/{}", buildcrab_core::backend::posix_path(&srpms)?)
+            };
+            // Static baseline command: rpmspec with the probe
+            // invocation's target, defines, features, and
+            // recipe, -br replaced by the requires query.
+            // Allowlisted: rpmbuild-only flags (buildroot,
+            // nodeps, nocheck, verbosity) are dropped, since
+            // rpmspec rejects or is corrupted by them; an
+            // unrecognised probe argument refuses instead of
+            // being copied blindly.
+            let mut static_args: Vec<StepText> = Vec::new();
+            let probe_args = probe.command.args();
+            let mut index = 0;
+            while index < probe_args.len() {
+                let arg = &probe_args[index];
+                let text = arg.resolve("");
+                let take_value = |static_args: &mut Vec<StepText>| {
+                    static_args.push(arg.clone());
+                    if let Some(value) = probe_args.get(index + 1) {
+                        static_args.push(value.clone());
+                    }
+                };
+                match text.as_str() {
+                    "-br" => {
+                        static_args.push(StepText::literal("-q"));
+                        static_args.push(StepText::literal("--srpm"));
+                        static_args.push(StepText::literal("--requires"));
+                    }
+                    "--target" | "--define" | "--with" | "--without" => {
+                        take_value(&mut static_args);
+                        index += 1;
+                    }
+                    "--buildroot" => index += 1,
+                    "--nodeps" | "--nocheck" | "--verbose" | "--quiet" => {}
+                    _ if text.starts_with("--undefine=") => {
+                        static_args.push(arg.clone());
+                    }
+                    _ if index + 1 == probe_args.len() => {
+                        // The recipe path, last argument.
+                        static_args.push(arg.clone());
+                    }
+                    _ => {
+                        return Err(BackendError::Unsupported(format!(
+                            "probe argument {text:?} has no rpmspec baseline form; refusing"
+                        )));
+                    }
+                }
+                index += 1;
+            }
+            let mut args = vec![
+                StepText::literal("-c"),
+                StepText::literal(genbuildreqs::PROBE_SCRIPT),
+                StepText::literal("buildcrab-genbuildreqs"),
+                step_path(&generated, other.is_absolute())?,
+                step_path(&srpms_text, srpms.is_absolute())?,
+                StepText::literal((static_args.len() + 1).to_string()),
+                StepText::literal((probe.command.args().len() + 1).to_string()),
+                StepText::literal("rpmspec"),
+            ];
+            args.extend(static_args);
+            args.push(StepText::literal(probe.command.program().to_owned()));
+            args.extend(probe.command.args().iter().cloned());
+            build_steps.push(
+                Step::build("genbuildreqs", BuildCommand::new_typed("/bin/sh", args)?)
+                    .with_login_shell(true)
+                    .with_env(build_step.env.clone()),
+            );
+            // The generated set is a declared output: collected
+            // into the manifest and staged to the collection
+            // OTHER directory, so the caller re-resolving on
+            // exit 9 actually receives it. The probe writes it
+            // before the build, so required is safe.
+            specs.push(
+                ArtifactSpec::new(
+                    "generated-buildreqs",
+                    generated.trim_start_matches('/').to_owned(),
+                )
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+            );
+        }
+        build_steps.push(build_step);
+        build_steps.push(rpmlint_step);
+
         let directories = TopdirLayout::from_config(&config).directories();
         let plan = BuildPlan::new(declaration, context.mode())
             .with_install(install)
             .with_config_files(config_files)
             .with_staging(staging)
             .with_directories(directories)
-            .with_build_steps(vec![build_step, rpmlint_step])
+            .with_build_steps(build_steps)
             .with_artifact_specs(specs);
         let plan = buildcrab_core::sccache::apply(plan, request)?;
         plan.validate()?;
@@ -1756,7 +1873,7 @@ impl RecipeBackend for RpmBackend {
             }
         };
         let kind = match failure.kind {
-            FailureKind::MissingBuildDependencies => ErrorKind::Engine,
+            FailureKind::MissingBuildDependencies | FailureKind::ToolContract => ErrorKind::Engine,
             FailureKind::SpecError | FailureKind::MacroError | FailureKind::ArchExcluded => {
                 ErrorKind::Unsupported
             }
@@ -1766,6 +1883,7 @@ impl RecipeBackend for RpmBackend {
             | FailureKind::MissingFiles
             | FailureKind::MissingSource
             | FailureKind::Unknown => ErrorKind::Recipe,
+            FailureKind::GeneratedBuildRequires => ErrorKind::GeneratedBuildRequires,
         };
         let mut detail = format!("rpmbuild failure: {}", failure.kind.as_str());
         if let Some(section) = &failure.section {
@@ -1789,6 +1907,27 @@ mod tests {
             buildcrab_core::contract::RootLayout::new(crate::test_root()).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn probe_contract_failure_is_an_engine_verdict() {
+        // The genbuildreqs probe breaking its own contract
+        // is the engine's failure; an unrecognised rpmbuild
+        // failure stays the recipe's.
+        let backend = RpmBackend::new();
+        let contract = backend.classify_failure(
+            ContractStage::Build,
+            Some(1),
+            "error: buildcrab genbuildreqs probe contract failure: rpmbuild -br exited 11 without writing a buildreqs.nosrc.rpm\n",
+        );
+        assert_eq!(contract.kind, ErrorKind::Engine);
+        assert!(
+            contract.detail.contains("tool-contract"),
+            "{}",
+            contract.detail
+        );
+        let unknown = backend.classify_failure(ContractStage::Build, Some(1), "");
+        assert_eq!(unknown.kind, ErrorKind::Recipe);
     }
 
     #[test]
@@ -1933,14 +2072,125 @@ mod tests {
             2
         );
         assert!(RpmBackend::new().capabilities().contains(&"debuginfo"));
-        // BuildConflicts and dynamic build-requires fail closed.
-        for spec in [
+        // BuildConflicts fail closed; dynamic build-requires
+        // declares the static set and plans the genbuildreqs
+        // probe before rpmbuild.
+        std::fs::write(
+            dir.join("demo.spec"),
             "Name: demo\nVersion: 1\nRelease: 1\nBuildConflicts: bad\n",
-            "Name: demo\nVersion: 1\nRelease: 1\n%generate_buildrequires\n",
-        ] {
-            std::fs::write(dir.join("demo.spec"), spec).unwrap();
-            assert!(RpmBackend::new().declare(&request).is_err(), "{spec}");
-        }
+        )
+        .unwrap();
+        assert!(RpmBackend::new().declare(&request).is_err());
+        std::fs::write(
+            dir.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: demo-1.tar.gz\nBuildRequires: bash\n%generate_buildrequires\necho bash\n",
+        )
+        .unwrap();
+        let declaration = RpmBackend::new().declare(&request).unwrap();
+        assert_eq!(declaration.dependencies.len(), 1);
+        let dynamic_plan = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(dynamic_plan.build_steps()[0].id, "genbuildreqs");
+        assert!(
+            dynamic_plan
+                .artifact_specs()
+                .iter()
+                .any(|spec| spec.kind() == "generated-buildreqs" && spec.required()),
+            "{:?}",
+            dynamic_plan.artifact_specs()
+        );
+        assert_eq!(dynamic_plan.build_steps()[1].command.program(), "rpmbuild");
+        let probe_args: Vec<String> = dynamic_plan.build_steps()[0]
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve("/"))
+            .collect();
+        assert!(
+            probe_args
+                .iter()
+                .any(|arg| arg.contains("_generated_buildreqs")),
+            "{probe_args:?}"
+        );
+        assert!(probe_args.iter().any(|arg| arg == "-br"), "{probe_args:?}");
+        assert!(
+            probe_args.iter().any(|arg| arg == "rpmspec"),
+            "{probe_args:?}"
+        );
+        assert!(
+            probe_args.iter().any(|arg| arg == "--requires"),
+            "{probe_args:?}"
+        );
+        // The resolved slices, counts included: the script
+        // receives nstatic/nprobe then the two commands
+        // with their program names. checks=false puts
+        // --nocheck on the rpmbuild probe only (rpmspec
+        // rejects it), and a configured --buildroot and
+        // its value stay out of the rpmspec slice entirely
+        // while the probe keeps both. Token presence alone
+        // would not pin which slice a flag landed in, nor
+        // that the counts match the slices.
+        let nocheck_request = request.clone().with_checks(false);
+        let mut probe_config = RpmConfig::default();
+        probe_config
+            .set_buildroot(Some(PathBuf::from("/configured/buildroot")))
+            .unwrap();
+        let nocheck_plan = RpmBackend::with_config(probe_config)
+            .plan(&PlanContext::new(
+                &nocheck_request,
+                ExecutionMode::EngineRoot,
+            ))
+            .unwrap();
+        let nocheck_args: Vec<String> = nocheck_plan.build_steps()[0]
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve("/buildroot"))
+            .collect();
+        assert_eq!(nocheck_args[0], "-c", "{nocheck_args:?}");
+        assert_eq!(nocheck_args[2], "buildcrab-genbuildreqs");
+        let nstatic: usize = nocheck_args[5].parse().unwrap();
+        let nprobe: usize = nocheck_args[6].parse().unwrap();
+        assert_eq!(
+            nocheck_args.len(),
+            7 + nstatic + nprobe,
+            "counts must cover exactly the two slices: {nocheck_args:?}"
+        );
+        let static_slice = &nocheck_args[7..7 + nstatic];
+        let probe_slice = &nocheck_args[7 + nstatic..];
+        assert_eq!(
+            static_slice,
+            [
+                "rpmspec",
+                "-q",
+                "--srpm",
+                "--requires",
+                "--target",
+                "x86_64",
+                "--undefine=_enable_debug_packages",
+                "--define",
+                "_topdir /buildroot",
+                "SPECS/demo.spec",
+            ],
+            "rpmspec slice must carry no --buildroot, its value, or --nocheck"
+        );
+        assert_eq!(
+            probe_slice,
+            [
+                "rpmbuild",
+                "-br",
+                "--target",
+                "x86_64",
+                "--buildroot",
+                "/configured/buildroot",
+                "--undefine=_enable_debug_packages",
+                "--define",
+                "_topdir /buildroot",
+                "--nocheck",
+                "SPECS/demo.spec",
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

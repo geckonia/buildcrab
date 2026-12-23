@@ -29,6 +29,16 @@ pub enum FailureKind {
     BuildScriptFailed,
     /// Non-zero exit with no recognised signature.
     Unknown,
+    /// Exit 11 with dynamic build-requires: rpmbuild generated
+    /// requirements the root does not satisfy. Stock obs-build
+    /// maps this to undocumented exit 9; the verdict carries it
+    /// as a typed kind instead.
+    GeneratedBuildRequires,
+    /// The genbuildreqs probe broke its own contract (exit 11
+    /// with no buildreqs package, an unreadable probe package,
+    /// a failed probe-owned stage): the tooling failed, not
+    /// the recipe.
+    ToolContract,
 }
 
 impl FailureKind {
@@ -44,6 +54,8 @@ impl FailureKind {
             FailureKind::ArchExcluded => "arch-excluded",
             FailureKind::BuildScriptFailed => "build-script-failed",
             FailureKind::Unknown => "unknown",
+            FailureKind::GeneratedBuildRequires => "generated-build-requires",
+            FailureKind::ToolContract => "tool-contract",
         }
     }
 }
@@ -134,10 +146,39 @@ pub fn classify_rpmbuild(exit_code: Option<i32>, output: &str) -> RpmbuildOutcom
         let line = line.trim();
         line.contains("Patch failed") || line.contains("does not apply")
     });
-    let kind = if section.as_deref() == Some("prep") && patch_failed {
+    // The probe ends a tool-contract failure with its own
+    // diagnostic after replaying the captured logs, so it
+    // anchors as the final error line and outranks every
+    // signature in the replay. The line must equal one of
+    // the probe's finite known messages exactly: a copy
+    // printed by the recipe is followed by rpmbuild's own
+    // error line — glued onto an unterminated copy or on
+    // its own line — and neither form equals a known
+    // message, so neither claims the engine verdict.
+    let probe_contract = errors.last().is_some_and(|line| {
+        super::genbuildreqs::PROBE_CONTRACT_MESSAGES
+            .iter()
+            .any(|message| {
+                error_body(line)
+                    == format!("{} {message}", super::genbuildreqs::PROBE_CONTRACT_PREFIX)
+            })
+    });
+    let kind = if probe_contract {
+        FailureKind::ToolContract
+    } else if section.as_deref() == Some("prep") && patch_failed {
         FailureKind::PatchFailed
     } else if section.is_some() {
         FailureKind::BuildScriptFailed
+    } else if exit_code == Some(11)
+        && has("Failed build dependencies")
+        && output
+            .lines()
+            .any(|line| line.starts_with("Wrote: ") && line.ends_with(".buildreqs.nosrc.rpm"))
+    {
+        // rpmbuild exits 11 for any missing build dependency;
+        // the buildreqs nosrc package marks the dynamic case,
+        // where re-resolution with the generated set can help.
+        FailureKind::GeneratedBuildRequires
     } else if has("Failed build dependencies") {
         FailureKind::MissingBuildDependencies
     } else if has("Bad source") || has("Bad patch") {
@@ -216,7 +257,60 @@ mod tests {
             classify_rpmbuild(Some(0), "error: expected test diagnostic\n"),
             RpmbuildOutcome::Success
         );
+        assert_eq!(
+            kind(
+                Some(11),
+                "error: Failed build dependencies:\n\tfoo >= 2 is needed\nWrote: /topdir/SRPMS/demo-1-1.buildreqs.nosrc.rpm\n"
+            ),
+            FailureKind::GeneratedBuildRequires
+        );
+        // Static missing dependencies also exit 11, without the
+        // buildreqs package: not a re-resolution signal.
+        assert_eq!(
+            kind(
+                Some(11),
+                "error: Failed build dependencies:\n\tfoo is needed\n"
+            ),
+            FailureKind::MissingBuildDependencies
+        );
         assert_eq!(kind(None, ""), FailureKind::Unknown);
+        // A probe contract failure ends the replayed
+        // diagnostics with its own final error line.
+        assert_eq!(
+            kind(
+                Some(1),
+                "error: Failed build dependencies:\nerror: buildcrab genbuildreqs probe contract failure: rpmbuild -br exited 11 without writing a buildreqs.nosrc.rpm\n"
+            ),
+            FailureKind::ToolContract
+        );
+        // A recipe-printed copy is followed by rpmbuild's
+        // own error line: the section failure stands.
+        assert_eq!(
+            kind(
+                Some(1),
+                "error: buildcrab genbuildreqs probe contract failure: spoof\nerror: Bad exit status from /var/tmp/rpm-tmp (%build)\n"
+            ),
+            FailureKind::BuildScriptFailed
+        );
+        // An unterminated copy glues rpmbuild's error line
+        // onto the spoof: the glued line equals no known
+        // contract message and does not claim the engine.
+        assert_eq!(
+            kind(
+                Some(1),
+                "error: buildcrab genbuildreqs probe contract failure: spooferror: Bad exit status from /var/tmp/rpm-tmp (%build)\n"
+            ),
+            FailureKind::Unknown
+        );
+        // Nor does a final line carrying the prefix with a
+        // message the probe never emits.
+        assert_eq!(
+            kind(
+                Some(1),
+                "error: buildcrab genbuildreqs probe contract failure: invented\n"
+            ),
+            FailureKind::Unknown
+        );
     }
 
     #[test]
@@ -235,6 +329,11 @@ mod tests {
             (FailureKind::ArchExcluded, "arch-excluded"),
             (FailureKind::BuildScriptFailed, "build-script-failed"),
             (FailureKind::Unknown, "unknown"),
+            (
+                FailureKind::GeneratedBuildRequires,
+                "generated-build-requires",
+            ),
+            (FailureKind::ToolContract, "tool-contract"),
         ] {
             assert_eq!(kind.as_str(), name);
         }

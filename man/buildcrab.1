@@ -8,7 +8,7 @@ buildcrab \- Rust build engine replacing obs\-build
 .SH DESCRIPTION
 Rust build engine replacing obs\-build: minimal container, add deps, build software, return artifacts.
 .PP
-With no `info`/`run` subcommand, argv is the obs\-build worker surface: build flags and one recipe, exit codes 0\-4, TOPDIR root layout. See `buildcrab \-\-help` for that surface.
+With no `info`/`run` subcommand, argv is the obs\-build worker surface: build flags and one recipe, exit codes 0\-4 and 9 for generated build\-requires, TOPDIR root layout. See `buildcrab \-\-help` for that surface.
 .SH OPTIONS
 .TP
 \fB\-h\fR, \fB\-\-help\fR

@@ -4,7 +4,8 @@
 # repository, the Tumbleweed build config as _config, and the
 # corpus packages for the tier (FIXTURE_TIER=smoke, the default,
 # is hello/failing/unresolvable; full adds the C, Python,
-# multibuild-flavor, and sccache corpus packages). Shape
+# multibuild-flavor, sccache, and genbuildreqs corpus
+# packages). Shape
 # follows geectl's
 # tests/local_build_e2e/provision-fixture.sh; the difference is
 # that here the scheduler dispatches to a real worker instead of

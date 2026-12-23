@@ -587,6 +587,33 @@ run_case(
     True,
     stock_overrides={"log": generate_log},
 )
+# A successful genbuildreqs probe plus the build log is
+# generate_log above: one %generate_buildrequires section
+# (the build's) and no temporary buildreqs Wrote line.
+# Probe output leaking into the engine log repeats the
+# section and names the temporary nosrc rpm: that log
+# shape is rejected, never modelled away.
+probe_leak_log = generate_log.replace(
+    "[    2s] Executing(%prep)",
+    "[    2s] Executing(%generate_buildrequires): /bin/sh -e /var/tmp/rpm-tmp.0\n"
+    "[    2s] Wrote: /usr/src/packages/SRPMS/"
+    "buildcrab-hello-1.0-1.buildreqs.nosrc.rpm\n"
+    "[    2s] Executing(%prep)",
+)
+run_case(
+    "log-genbuildreqs-probe-leak",
+    {"log": probe_leak_log},
+    False,
+    "log Wrote line names another rpm",
+    stock_overrides={"log": generate_log},
+)
+run_case(
+    "log-genbuildreqs-probe-leak-both-arms",
+    {"log": probe_leak_log},
+    False,
+    "log section markers are duplicated",
+    stock_overrides={"log": probe_leak_log},
+)
 run_case(
     "payload-mtime",
     {"payload": PAYLOAD.replace("1766000000", "1766000999")},
@@ -1932,6 +1959,323 @@ run_case(
     False,
     "log markers differ",
     stock_overrides=failing,
+)
+# Genbuildreqs shape: the full-tier case proves the generated
+# set survived only if each succeeded arm lists
+# _generated_buildreqs carrying exactly the additional set
+# (bash >= 1 and coreutils, without the unqualified static
+# bash). Identical omission, garbage, or a lost constraint
+# in both arms is a per-arm difference, never parity.
+genbuildreqs = {
+    "result": result(package="buildcrab-genbuildreqs"),
+    "binaries": [
+        "_buildenv",
+        "_statistics",
+        "_generated_buildreqs",
+        "buildcrab-genbuildreqs-1.0-1.noarch.rpm",
+        "buildcrab-genbuildreqs-1.0-1.src.rpm",
+        "rpmlint.log",
+    ],
+    # Successful probe plus build log: exactly one
+    # %generate_buildrequires section (the build's), no
+    # temporary buildreqs Wrote line from the probe.
+    "log": LOG.replace(
+        "buildcrab-hello", "buildcrab-genbuildreqs"
+    ).replace(
+        "[    3s] Executing(%build)",
+        "[    2s] Executing(%generate_buildrequires): "
+        "/bin/sh -e /var/tmp/rpm-tmp.0\n"
+        "[    3s] Executing(%build)",
+    ),
+    "meta": META.replace("buildcrab-hello", "buildcrab-genbuildreqs"),
+    "payload": PAYLOAD.replace(
+        "buildcrab-hello", "buildcrab-genbuildreqs"
+    ),
+    "other": {"_generated_buildreqs": "bash >= 1\ncoreutils\n"},
+}
+_gen_src = "buildcrab-genbuildreqs-1.0-1.src.rpm"
+genbuildreqs["meta_by_name"] = {
+    _gen_src: genbuildreqs["meta"].replace(
+        "SOURCERPM buildcrab-genbuildreqs-1.0-1.src.rpm",
+        "SOURCERPM (none)",
+    )
+    .replace("PAYLOADCOMPRESSOR zstd", "PAYLOADCOMPRESSOR gzip")
+    .replace("PAYLOADFLAGS 19T0", "PAYLOADFLAGS 9")
+    .replace(
+        "REQUIRES rpmlib(PayloadFilesHavePrefix) 16777226 4.0-1\n", ""
+    )
+    .replace("REQUIRES rpmlib(PayloadIsZstd) 16777226 5.4.18-1\n", "")
+}
+genbuildreqs["payload_by_name"] = {
+    _gen_src: genbuildreqs["payload"].replace(
+        "/usr/share/doc/buildcrab-genbuildreqs/README",
+        "buildcrab-genbuildreqs.spec",
+    )
+}
+run_case(
+    "genbuildreqs-identical", genbuildreqs, True,
+    stock_overrides=genbuildreqs,
+)
+genbuildreqs_omitted = {
+    **genbuildreqs,
+    "binaries": [
+        name for name in genbuildreqs["binaries"]
+        if name != "_generated_buildreqs"
+    ],
+}
+run_case(
+    "genbuildreqs-omitted-both", genbuildreqs_omitted, False,
+    "lists no _generated_buildreqs",
+    stock_overrides=genbuildreqs_omitted,
+)
+genbuildreqs_no_section = {
+    **genbuildreqs,
+    "log": genbuildreqs["log"].replace(
+        "[    2s] Executing(%generate_buildrequires): "
+        "/bin/sh -e /var/tmp/rpm-tmp.0\n",
+        "",
+    ),
+}
+run_case(
+    "genbuildreqs-section-omitted-both",
+    genbuildreqs_no_section, False,
+    "log lacks the %generate_buildrequires section",
+    stock_overrides=genbuildreqs_no_section,
+)
+run_case(
+    "genbuildreqs-omitted-engine", genbuildreqs_omitted, False,
+    "engine succeeded but lists no _generated_buildreqs",
+    stock_overrides=genbuildreqs,
+)
+for name, content in (
+    ("genbuildreqs-garbage-both", "content buildcrab-genbuildreqs _generated_buildreqs\n"),
+    ("genbuildreqs-lost-constraint-both", "bash\ncoreutils\n"),
+    ("genbuildreqs-static-included-both", "bash\nbash >= 1\ncoreutils\n"),
+    ("genbuildreqs-duplicate-both", "bash >= 1\nbash >= 1\ncoreutils\n"),
+):
+    overrides = {
+        **genbuildreqs,
+        "other": {"_generated_buildreqs": content},
+    }
+    run_case(
+        name, overrides, False,
+        "_generated_buildreqs set is not",
+        stock_overrides=overrides,
+    )
+# _generated_buildreqs is modelled only for the genbuildreqs
+# package: identical garbage listed by another corpus
+# package is unmodelled evidence, never digest parity.
+hello_generated = {
+    "binaries": BINARIES + ["_generated_buildreqs"],
+    "other": {"_generated_buildreqs": "garbage\n"},
+}
+run_case(
+    "hello-generated-buildreqs-garbage-both", hello_generated, False,
+    "binary name is not modelled evidence",
+    stock_overrides=hello_generated,
+)
+# Python shape: the install scriptlets are the package's
+# defining evidence; identical omission in both succeeded
+# arms diffs per arm, never parity.
+python_scripts = (
+    "SCRIPTS\n"
+    "postinstall scriptlet (using /bin/sh):\n"
+    'echo "buildcrab-python installed" >/dev/null\n'
+    "preuninstall scriptlet (using /bin/sh):\n"
+    'echo "buildcrab-python removed" >/dev/null\n'
+)
+python_pkg = {
+    "result": result(package="buildcrab-python"),
+    "binaries": [
+        "_buildenv",
+        "_statistics",
+        "buildcrab-python-1.0-1.noarch.rpm",
+        "buildcrab-python-1.0-1.src.rpm",
+        "rpmlint.log",
+    ],
+    "log": LOG.replace("buildcrab-hello", "buildcrab-python"),
+    "meta": META.replace(
+        "buildcrab-hello", "buildcrab-python"
+    ).replace("SCRIPTS\n", python_scripts),
+    "payload": PAYLOAD.replace("buildcrab-hello", "buildcrab-python"),
+}
+_py_src = "buildcrab-python-1.0-1.src.rpm"
+python_pkg["meta_by_name"] = {
+    _py_src: python_pkg["meta"].replace(python_scripts, "SCRIPTS\n")
+    .replace(
+        "SOURCERPM buildcrab-python-1.0-1.src.rpm", "SOURCERPM (none)"
+    )
+    .replace("PAYLOADCOMPRESSOR zstd", "PAYLOADCOMPRESSOR gzip")
+    .replace("PAYLOADFLAGS 19T0", "PAYLOADFLAGS 9")
+    .replace(
+        "REQUIRES rpmlib(PayloadFilesHavePrefix) 16777226 4.0-1\n", ""
+    )
+    .replace("REQUIRES rpmlib(PayloadIsZstd) 16777226 5.4.18-1\n", "")
+}
+python_pkg["payload_by_name"] = {
+    _py_src: python_pkg["payload"].replace(
+        "/usr/share/doc/buildcrab-python/README",
+        "buildcrab-python.spec",
+    )
+}
+run_case(
+    "python-identical", python_pkg, True, stock_overrides=python_pkg,
+)
+python_no_scripts = {
+    **python_pkg,
+    "meta": python_pkg["meta"].replace(python_scripts, "SCRIPTS\n"),
+}
+run_case(
+    "python-scriptlets-omitted-both", python_no_scripts, False,
+    "lacks the python install scriptlets",
+    stock_overrides=python_no_scripts,
+)
+# The exact-set check is LF-shaped like every other text
+# evidence: identical CRLF or a missing final newline in
+# both arms diffs, never clean.
+for name, content in (
+    ("genbuildreqs-crlf-both", "bash >= 1\r\ncoreutils\r\n"),
+    ("genbuildreqs-no-final-newline-both", "bash >= 1\ncoreutils"),
+):
+    overrides = {
+        **genbuildreqs,
+        "other": {"_generated_buildreqs": content},
+    }
+    run_case(
+        name, overrides, False,
+        "_generated_buildreqs set is not",
+        stock_overrides=overrides,
+    )
+# Python scriptlet lines outside the SCRIPTS section, or
+# with swapped bodies, are not the install scriptlets:
+# identical relocation/swap in both arms diffs.
+python_relocated = {
+    **python_pkg,
+    "meta": python_pkg["meta"].replace(python_scripts, "SCRIPTS\n")
+    .replace(
+        "- corpus package\n",
+        "- corpus package\n"
+        + python_scripts.removeprefix("SCRIPTS\n"),
+    ),
+}
+run_case(
+    "python-scriptlets-relocated-both", python_relocated, False,
+    "lacks the python install scriptlets",
+    stock_overrides=python_relocated,
+)
+python_swapped = {
+    **python_pkg,
+    "meta": python_pkg["meta"].replace(
+        'echo "buildcrab-python installed" >/dev/null',
+        'echo "buildcrab-python removed" >/dev/null',
+        1,
+    ).replace(
+        "preuninstall scriptlet (using /bin/sh):\n"
+        'echo "buildcrab-python removed" >/dev/null',
+        "preuninstall scriptlet (using /bin/sh):\n"
+        'echo "buildcrab-python installed" >/dev/null',
+        1,
+    ),
+}
+run_case(
+    "python-scriptlets-swapped-both", python_swapped, False,
+    "lacks the python install scriptlets",
+    stock_overrides=python_swapped,
+)
+# A flavor identity (package:flavor) carries the source
+# package's defining evidence: identical omission in both
+# arms diffs per arm, and the evidence present compares
+# clean, for each fixture that has defining evidence.
+genbuildreqs_flavor = {
+    **genbuildreqs,
+    "result": result(package="buildcrab-genbuildreqs:extra"),
+}
+run_case(
+    "genbuildreqs-flavor-identical", genbuildreqs_flavor, True,
+    stock_overrides=genbuildreqs_flavor,
+)
+genbuildreqs_flavor_omitted = {
+    **genbuildreqs_flavor,
+    "binaries": [
+        name for name in genbuildreqs["binaries"]
+        if name != "_generated_buildreqs"
+    ],
+}
+run_case(
+    "genbuildreqs-flavor-omitted-both",
+    genbuildreqs_flavor_omitted, False,
+    "lists no _generated_buildreqs",
+    stock_overrides=genbuildreqs_flavor_omitted,
+)
+genbuildreqs_flavor_no_section = {
+    **genbuildreqs_flavor,
+    "log": genbuildreqs_no_section["log"],
+}
+run_case(
+    "genbuildreqs-flavor-section-omitted-both",
+    genbuildreqs_flavor_no_section, False,
+    "log lacks the %generate_buildrequires section",
+    stock_overrides=genbuildreqs_flavor_no_section,
+)
+genbuildreqs_flavor_garbage = {
+    **genbuildreqs_flavor,
+    "other": {"_generated_buildreqs": "bash\ncoreutils\n"},
+}
+run_case(
+    "genbuildreqs-flavor-garbage-both",
+    genbuildreqs_flavor_garbage, False,
+    "_generated_buildreqs set is not",
+    stock_overrides=genbuildreqs_flavor_garbage,
+)
+hello_flavor_generated = {
+    **hello_generated,
+    "result": result(package="buildcrab-hello:extra"),
+}
+run_case(
+    "hello-flavor-generated-buildreqs-garbage-both",
+    hello_flavor_generated, False,
+    "binary name is not modelled evidence",
+    stock_overrides=hello_flavor_generated,
+)
+python_flavor = {
+    **python_pkg,
+    "result": result(package="buildcrab-python:extra"),
+}
+run_case(
+    "python-flavor-identical", python_flavor, True,
+    stock_overrides=python_flavor,
+)
+python_flavor_no_scripts = {
+    **python_no_scripts,
+    "result": result(package="buildcrab-python:extra"),
+}
+run_case(
+    "python-flavor-scriptlets-omitted-both",
+    python_flavor_no_scripts, False,
+    "lacks the python install scriptlets",
+    stock_overrides=python_flavor_no_scripts,
+)
+failing_flavor = {
+    **failing,
+    "result": {
+        **failing["result"], "package": "buildcrab-failing:extra",
+    },
+}
+run_case(
+    "failing-flavor-identical", failing_flavor, True,
+    stock_overrides=failing_flavor,
+)
+failing_flavor_no_deliberate = {
+    **failing_flavor,
+    "log": failing_log.replace(
+        "buildcrab harness deliberate failure\n", ""
+    ),
+}
+run_case(
+    "failing-flavor-no-deliberate-both",
+    failing_flavor_no_deliberate, False,
+    "stock log lacks the deliberate failure message",
+    stock_overrides=failing_flavor_no_deliberate,
 )
 # Unresolvable shape: no dispatch in either arm is clean; a
 # dispatched job or an exit code is a difference.

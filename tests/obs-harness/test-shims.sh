@@ -1484,7 +1484,7 @@ run_provision_stub() {
         fail_test "stubbed $1 provision failed"
     fi
 }
-full_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-c' code='succeeded'/><status package='buildcrab-python' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+full_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-c' code='succeeded'/><status package='buildcrab-python' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/></result></resultlist>"
 run_provision_stub full "$full_result" "$tmp/prov-full"
 config_body="$(provision_body "$tmp/prov-full" /source/buildcrab:stage2/_config)" \
     || fail_test "full provision sent no _config"
@@ -1501,14 +1501,15 @@ flavor_spec_body="$(provision_body "$tmp/prov-full" /source/buildcrab:stage2/bui
 cmp "$HARNESS_DIR/buildcrab-flavor.spec" "$flavor_spec_body" \
     || fail_test "full flavor spec body differs from the corpus spec"
 for upload in buildcrab-sccache.spec buildcrab-sccache.changes \
-        buildcrab-flavor.changes; do
+        buildcrab-flavor.changes buildcrab-genbuildreqs.spec \
+        buildcrab-genbuildreqs.changes; do
     upload_pkg="${upload%.*}"
     upload_body="$(provision_body "$tmp/prov-full" "/source/buildcrab:stage2/$upload_pkg/$upload")" \
         || fail_test "full provision sent no $upload"
     cmp "$HARNESS_DIR/$upload" "$upload_body" \
         || fail_test "full $upload body differs from the corpus file"
 done
-for meta_pkg in buildcrab-flavor buildcrab-sccache; do
+for meta_pkg in buildcrab-flavor buildcrab-sccache buildcrab-genbuildreqs; do
     provision_body "$tmp/prov-full" \
         "/source/buildcrab:stage2/$meta_pkg/_meta" > /dev/null \
         || fail_test "full provision sent no _meta for $meta_pkg"
@@ -1523,7 +1524,7 @@ config_body="$(provision_body "$tmp/prov-smoke" /source/buildcrab:stage2/_config
     || fail_test "smoke provision sent no _config"
 cmp "$tmp/tumbleweed.conf" "$config_body" \
     || fail_test "smoke _config is not the unmodified Tumbleweed config"
-if grep -rq '_multibuild\|buildcrab-flavor\|buildcrab-sccache' \
+if grep -rq '_multibuild\|buildcrab-flavor\|buildcrab-sccache\|buildcrab-genbuildreqs' \
         "$tmp/prov-smoke" --include='*.url'; then
     fail_test "smoke provision sent full-tier package requests"
 fi
@@ -2428,7 +2429,8 @@ esac
 # each rebuild also records a capture for the package's recipe
 # under the current arm's engine target, mirroring the shim.
 # Modes: happy, unchanged, engine-failed, metadata-diff,
-# stock-failed, stock-no-{binary-rpm,rpmlint}, wrong-spec,
+# stock-failed, stock-no-{binary-rpm,rpmlint,generated-buildreqs},
+# wrong-spec,
 # pre-rebuild, provision-inflight-stock,
 # stale-{stock,engine},
 # empty-history, snapshot-fail-{stock,engine},
@@ -2463,7 +2465,8 @@ run_driver_case() {
     local pkg
     for pkg in buildcrab-hello buildcrab-c buildcrab-python \
         buildcrab-flavor:extra buildcrab-sccache \
-        buildcrab-failing buildcrab-unresolvable; do
+        buildcrab-failing buildcrab-unresolvable \
+        buildcrab-genbuildreqs; do
         echo $(( $(date +%s) - 1000 )) > "$dir/state/jobend-$pkg"
         echo 0 > "$dir/state/rebuilt-$pkg"
         case "$pkg" in
@@ -2637,7 +2640,16 @@ CHANGELOG 1766000000 Harness <harness@example.invalid>
 META
             exit 0
             ;;
-        --scripts|--triggers|--filetriggers)
+        --scripts)
+            if [ "\$name" = buildcrab-python ] && [ "\$arch" != src ]; then
+                printf '%s\n' 'postinstall scriptlet (using /bin/sh):' \
+                    'echo "buildcrab-python installed" >/dev/null' \
+                    'preuninstall scriptlet (using /bin/sh):' \
+                    'echo "buildcrab-python removed" >/dev/null'
+            fi
+            exit 0
+            ;;
+        --triggers|--filetriggers)
             exit 0
             ;;
     esac
@@ -2707,6 +2719,16 @@ binaries_for() {
                 buildcrab-sccache-debuginfo-1.0-1.x86_64.rpm \\
                 buildcrab-sccache-debugsource-1.0-1.x86_64.rpm
             ;;
+        buildcrab-genbuildreqs:stock:stock-no-generated-buildreqs)
+            printf '%s\n' _buildenv _statistics rpmlint.log \\
+                buildcrab-genbuildreqs-1.0-1.noarch.rpm \\
+                buildcrab-genbuildreqs-1.0-1.src.rpm
+            ;;
+        buildcrab-genbuildreqs:*)
+            printf '%s\n' _buildenv _statistics rpmlint.log _generated_buildreqs \\
+                buildcrab-genbuildreqs-1.0-1.noarch.rpm \\
+                buildcrab-genbuildreqs-1.0-1.src.rpm
+            ;;
         buildcrab-failing:*)
             printf '%s\n' _buildenv _statistics
             ;;
@@ -2736,6 +2758,9 @@ with tarfile.open(fileobj=buffer, mode="w") as archive:
         archive.addfile(info, io.BytesIO(data))
 sys.stdout.buffer.write(buffer.getvalue())
 PYEOF
+            ;;
+        _generated_buildreqs)
+            printf '%s\n' 'bash >= 1' coreutils
             ;;
         rpmlint.log)
             printf '%s\n' \
@@ -2769,6 +2794,9 @@ log_for() {
         return
     fi
     echo "[    2s] Executing(%prep): /bin/sh -e /var/tmp/rpm-tmp.1"
+    if [ "\$pkg" = buildcrab-genbuildreqs ]; then
+        echo "[    2s] Executing(%generate_buildrequires): /bin/sh -e /var/tmp/rpm-tmp.0"
+    fi
     echo "[    3s] Executing(%build): /bin/sh -e /var/tmp/rpm-tmp.2"
     if [ "\$pkg" = buildcrab-failing ]; then
         echo "buildcrab harness deliberate failure"
@@ -3006,7 +3034,7 @@ case "\$url" in
             echo '<resultlist><result project="buildcrab:stage2" repository="standard" arch="x86_64"><status package="buildcrab-hello" code="succeeded"/>'
         else
             printf '<resultlist><result project="buildcrab:stage2" repository="standard" arch="x86_64">'
-            for p in buildcrab-hello buildcrab-c buildcrab-python buildcrab-flavor:extra buildcrab-sccache buildcrab-failing buildcrab-unresolvable; do
+            for p in buildcrab-hello buildcrab-c buildcrab-python buildcrab-flavor:extra buildcrab-sccache buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs; do
                 printf '<status package="%s" code="%s"/>' "\$p" "\$(cat "\$state/result-\$p")"
             done
             printf '</result></resultlist>\n'
@@ -3048,7 +3076,7 @@ case "\$url" in
         pkg="\${pkg##*/}"
         log_for "\$pkg"
         ;;
-    */buildcrab-hello|*/buildcrab-c|*/buildcrab-python|*/buildcrab-flavor:extra|*/buildcrab-sccache|*/buildcrab-failing|*/buildcrab-unresolvable)
+    */buildcrab-hello|*/buildcrab-c|*/buildcrab-python|*/buildcrab-flavor:extra|*/buildcrab-sccache|*/buildcrab-failing|*/buildcrab-unresolvable|*/buildcrab-genbuildreqs)
         pkg="\${url##*/}"
         if [ "$mode" = "binaries-unicode-stock" ] && [ "\$arm" = stock ]; then
             printf '<binarylist><binary filename="_buildenv" size="\\xc2\\xb2" mtime="1"/></binarylist>\\n'
@@ -3200,6 +3228,7 @@ run_driver_case src-arches fail "modelled arches unavailable"
 # missing capability is. A dispatched unresolvable package
 # fails as a dispatch, in either arm.
 run_driver_case full-happy pass "dual-run clean" full
+run_driver_case stock-no-generated-buildreqs fail "stock buildcrab-genbuildreqs binaries lack _generated_buildreqs" full
 run_driver_case unresolvable-dispatched fail "dispatched in this arm" full
 run_driver_case unresolvable-early-dispatch fail "dispatched in this arm"
 run_driver_case metadata-query-fail fail "rpm meta missing"

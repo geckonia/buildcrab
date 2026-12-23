@@ -227,7 +227,10 @@ arms (stock, then engine) at the same srcmd5:
    failure shape.
 7. `buildcrab-unresolvable` — smoke + full tiers;
    scheduler-side control, no dispatch.
-8. A small real Factory package, once 1-7 are clean.
+8. `buildcrab-genbuildreqs` — full tier;
+   `%generate_buildrequires` additional set in
+   `OTHER/_generated_buildreqs`, build succeeds.
+9. A small real Factory package, once 1-8 are clean.
 
 Per package, the comparison asserts: result code, job code,
 and recorded exit code (an unchanged job, exit 2, retains

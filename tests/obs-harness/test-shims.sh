@@ -4057,6 +4057,34 @@ for evil_line in \
     "  printf -v \"\$x\" evil" \
     "  declare \"\$x=evil\"" \
     '  depends[a[0]]=evil' \
+    '  printf>/dev/null -v depends evil' \
+    "  eval>/dev/null \"\$x\"" \
+    '  source>/dev/null ./evil' \
+    '  read</dev/null depends' \
+    '  unset>/dev/null depends' \
+    '  "prin"tf -v depends evil' \
+    "  \"ev\"al \"\$x\"" \
+    "  'prin'tf -v depends evil" \
+    '  pr"in"tf -v depends evil' \
+    "  \$'eval' \"\$x\"" \
+    "  declare \$x=evil" \
+    "  export \$x=evil" \
+    "  local \${x}=evil" \
+    "  readonly \$x=evil" \
+    "  declare -n r=\$x" \
+    "  declare -n r=\"\$x\"" \
+    '  local -n r' \
+    '  printf -vdepends evil' \
+    '  read -adepends < /dev/null' \
+    "  declare dep\$x=evil" \
+    "  declare \$(echo depends)=evil" \
+    '  depends[a[b[0]]]=evil' \
+    '  (( depends = 1 ))' \
+    '  coproc depends { echo hi; }' \
+    '  exec {depends}>/tmp/x' \
+    "  \$cmd -v depends evil" \
+    '  p* -v depends evil' \
+    "  trap \"\$cmd\" EXIT" \
     ; do
     cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
         "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
@@ -4066,7 +4094,7 @@ for evil_line in \
         buildcrab-hello >"$tmp/drift.out" 2>&1; then
         fail_test "check-srcinfo accepted unread assignment: $evil_line"
     fi
-    grep -qE 'depends assignment|indirect assignment|eval inside|source inside' "$tmp/drift.out" \
+    grep -qE 'depends assignment|indirect assignment|eval inside|source inside|dynamic command inside|trap inside' "$tmp/drift.out" \
         || fail_test "check-srcinfo unread-assignment refusal unnamed: $evil_line: $(cat "$tmp/drift.out")"
 done
 # The one-line function body path refuses the same
@@ -4078,6 +4106,34 @@ for evil_line in \
     'depends[0]=evil' \
     '>/dev/null printf -v depends evil' \
     'depends[a[0]]=evil' \
+    'printf>/dev/null -v depends evil' \
+    "eval>/dev/null \"\$x\"" \
+    'source>/dev/null ./evil' \
+    'read</dev/null depends' \
+    'unset>/dev/null depends' \
+    '"prin"tf -v depends evil' \
+    "\"ev\"al \"\$x\"" \
+    "'prin'tf -v depends evil" \
+    'pr"in"tf -v depends evil' \
+    "\$'eval' \"\$x\"" \
+    "declare \$x=evil" \
+    "export \$x=evil" \
+    "local \${x}=evil" \
+    "readonly \$x=evil" \
+    "declare -n r=\$x" \
+    "declare -n r=\"\$x\"" \
+    'local -n r' \
+    'printf -vdepends evil' \
+    'read -adepends < /dev/null' \
+    "declare dep\$x=evil" \
+    "declare \$(echo depends)=evil" \
+    'depends[a[b[0]]]=evil' \
+    '(( depends = 1 ))' \
+    'coproc depends { echo hi; }' \
+    'exec {depends}>/tmp/x' \
+    "\$cmd -v depends evil" \
+    'p* -v depends evil' \
+    "trap \"\$cmd\" EXIT" \
     ; do
     cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
         "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
@@ -4087,8 +4143,40 @@ for evil_line in \
         buildcrab-hello >"$tmp/drift.out" 2>&1; then
         fail_test "check-srcinfo accepted one-line unread assignment: $evil_line"
     fi
-    grep -q 'depends assignment' "$tmp/drift.out" \
+    grep -qE 'depends assignment|indirect assignment|eval in|source in|dynamic command in|trap in' "$tmp/drift.out" \
         || fail_test "check-srcinfo one-line refusal unnamed: $evil_line: $(cat "$tmp/drift.out")"
+done
+# A command word or target split across physical lines
+# (backslash continuation, unterminated quote) refuses
+# whole, and expansions in value position or a case
+# pattern are recipe code, not unread assignments.
+for evil_line in \
+    '  printf -v \\\n  depends evil' \
+    "  'prin\ntf' -v depends evil" \
+    ; do
+    cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    sed -i "s|^package() {|package() {\n$evil_line|" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    if python3 "$tmp/arch-drift/check-srcinfo.py" \
+        buildcrab-hello >"$tmp/drift.out" 2>&1; then
+        fail_test "check-srcinfo accepted split unread assignment: $evil_line"
+    fi
+    grep -qE 'depends assignment|unterminated quote' "$tmp/drift.out" \
+        || fail_test "check-srcinfo split refusal unnamed: $evil_line: $(cat "$tmp/drift.out")"
+done
+for legit_line in \
+    "  read -p \"\$prompt\" line < /dev/null" \
+    "  declare x=\$y" \
+    "  case \$x in *.txt) echo hi;; *) echo other;; esac" \
+    ; do
+    cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    sed -i "s|^package() {|package() {\n$legit_line|" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+        >"$tmp/drift.out" 2>&1 \
+        || fail_test "check-srcinfo refused legit line: $legit_line: $(cat "$tmp/drift.out")"
 done
 cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
     "$tmp/arch-drift/buildcrab-hello/PKGBUILD"

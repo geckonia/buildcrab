@@ -212,6 +212,16 @@ impl RecipeBackend for FlatpakBackend {
         &["release"]
     }
 
+    fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
+        // `release` is advertised as supported, so a suffix
+        // the bundle name cannot carry refuses at init, before
+        // an adapter touches the build root: `--clean
+        // --release 1-2` must not delete an unmarked root and
+        // only then refuse in declare/plan. The bundle name
+        // re-checks through the same helper.
+        validate_release_suffix(request.release())
+    }
+
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
         &[]
     }
@@ -1030,6 +1040,27 @@ fn validate_offline_sources(manifest: &Manifest, arch: &str) -> Result<(), Backe
     Ok(())
 }
 
+/// A release suffix the bundle file name can carry: nonempty,
+/// ASCII alphanumerics and `.`/`_`/`~`/`+` only. Shared by
+/// `validate_init` and the bundle name so init and plan
+/// refuse the same values.
+fn validate_release_suffix(release: Option<&str>) -> Result<(), BackendError> {
+    match release {
+        None => Ok(()),
+        Some(release)
+            if !release.is_empty()
+                && release
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '+')) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(BackendError::Unsupported(
+            "flatpak bundle release is not a valid release suffix".into(),
+        )),
+    }
+}
+
 /// Bundle file name: `<app-id>-<build-version>[-<release>].flatpak`.
 pub fn bundle_file_name(
     manifest: &Manifest,
@@ -1037,24 +1068,13 @@ pub fn bundle_file_name(
 ) -> Result<String, BackendError> {
     manifest::validate_id("app-id", &manifest.app_id)?;
     manifest::validate_branch("build-version", &manifest.build_version)?;
+    validate_release_suffix(release)?;
     let name = match release {
         None => format!("{}-{}.flatpak", manifest.app_id, manifest.build_version),
-        Some(release)
-            if !release.is_empty()
-                && release
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '+')) =>
-        {
-            format!(
-                "{}-{}-{release}.flatpak",
-                manifest.app_id, manifest.build_version
-            )
-        }
-        Some(_) => {
-            return Err(BackendError::Unsupported(
-                "flatpak bundle release is not a valid release suffix".into(),
-            ));
-        }
+        Some(release) => format!(
+            "{}-{}-{release}.flatpak",
+            manifest.app_id, manifest.build_version
+        ),
     };
     // The bundle is one file-name component under the other
     // directory; the
@@ -1413,6 +1433,27 @@ modules:
         );
         assert!(!command.args().iter().any(|arg| arg.contains("gpg")));
         assert!(bundle(&manifest(), "x86_64", Some("../1")).is_err());
+    }
+
+    #[test]
+    fn validate_init_refuses_invalid_release_suffix() {
+        // `release` is advertised as supported, so a suffix
+        // the bundle name cannot carry refuses at init, before
+        // an adapter touches the build root: `--clean
+        // --release 1-2` must not delete an unmarked root and
+        // only then refuse in declare/plan.
+        let backend = FlatpakBackend::default();
+        for bad in ["1-2", "../1", "a b"] {
+            let request = request().with_release(bad).unwrap();
+            let error = backend.validate_init(&request).unwrap_err();
+            assert!(error.to_string().contains("release"), "{bad:?}: {error}");
+        }
+        assert!(
+            backend
+                .validate_init(&request().with_release("1.2").unwrap())
+                .is_ok()
+        );
+        assert!(backend.validate_init(&request()).is_ok());
     }
 
     #[test]

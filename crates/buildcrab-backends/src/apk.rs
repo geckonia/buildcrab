@@ -1,30 +1,37 @@
-//! Alpine backend: build delegated to `abuild -r` in the
-//! prepared root.
+//! Alpine backend: build delegated to `abuild -m` in the
+//! prepared root, the obs-build shape.
 //!
 //! `APKBUILD` is shell and Alpine has no static declaration
 //! form (no `.SRCINFO` equivalent, no maintained parser
 //! crate), so declaration is unsupported rather than a
 //! hand-rolled shell scan: this is the declaration-less
-//! execution mode. `abuild` itself sources the recipe inside
-//! the root, installs `makedepends` (`-r`), builds, indexes.
-//! The engine stages the source tree, sets `REPODEST` to the
-//! layout other directory under the root, and collects the
-//! packages and index there. Signing uses an ephemeral
-//! per-build key: a keygen step generates it in the root
-//! before `abuild`, `APK` points `apk index` at its public
-//! half, the public key returns with the artifacts, and real
-//! signing is after return.
+//! execution mode. The caller resolves the dependency closure
+//! (the OBS scheduler parses `APKBUILD` server-side), the
+//! engine installs the staged packages as root with
+//! `apk --root <root> add --allow-untrusted`, and `abuild -m`
+//! sources the recipe inside the root, builds, and indexes. `abuild -r`
+//! is never used: it installs through the setuid
+//! `abuild-sudo` helper, which the runner's
+//! `no-new-privileges` and empty supplementary groups block,
+//! and obs-build does not use it either. The engine stages
+//! the source tree, sets `REPODEST` to the layout other
+//! directory under the root, and collects the packages and
+//! index there. Signing uses an ephemeral per-build key: a
+//! keygen step generates it in the root before `abuild`,
+//! `APK` points `apk index` at its public half, the public
+//! key returns with the artifacts, and real signing is after
+//! return.
 
 use std::collections::BTreeMap;
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, Declaration, Output, PlanContext, RecipeBackend,
-    recipe_inside_sources, validate_dependency_flags, validate_request_fields,
+    recipe_inside_sources, staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
-use buildcrab_core::install::Step;
-use buildcrab_core::runner::StepText;
+use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
+use buildcrab_core::runner::{PosixPath, StepText};
 
 use super::{
     staged_recipe_dir, validate_distro_settings, validate_recipe_name, validate_request, workdir,
@@ -66,15 +73,38 @@ impl RecipeBackend for ApkBackend {
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
-        &[]
+        &["preinstall", "noinstall"]
+    }
+
+    fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
+        // `checks` is advertised as supported, so the one
+        // value that cannot be honoured refuses at init, before
+        // an adapter touches the build root: `--clean
+        // --no-checks` must not delete an unmarked root and
+        // only then refuse in `plan`. abuild has no
+        // disable-check flag (`-C` changes directory); a recipe
+        // disables its check phase with `options="!check"`.
+        // Refuse rather than emit argv that changes directory
+        // or silently checks. `plan` re-checks through this
+        // same hook, so the two cannot drift.
+        if request.checks() == Some(false) {
+            return Err(BackendError::Unsupported(
+                "checks=false cannot be honoured for apk: abuild has no \
+                 disable-check flag; the recipe disables checks with \
+                 options=\"!check\""
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         validate_recipe_name(request, "APKBUILD")?;
         recipe_inside_sources(request)?;
         Err(BackendError::Unsupported(
-            "APKBUILD has no static declaration form; abuild sources it inside the \
-             prepared root and installs makedepends itself (abuild -r)"
+            "APKBUILD has no static declaration form; the caller resolves the \
+             dependency closure, the engine installs it in the prepared root, \
+             and abuild sources the recipe there (abuild -m)"
                 .into(),
         ))
     }
@@ -90,8 +120,8 @@ impl RecipeBackend for ApkBackend {
         }
         if context.mode() == ExecutionMode::EngineRoot {
             return Err(BackendError::Unsupported(
-                "apk has no static declaration; engine-root mode cannot install its \
-                 dependencies — declaration-less only"
+                "apk has no static declaration; engine-root mode requires one — \
+                 declaration-less only"
                     .into(),
             ));
         }
@@ -99,15 +129,56 @@ impl RecipeBackend for ApkBackend {
         validate_recipe_name(request, "APKBUILD")?;
         recipe_inside_sources(request)?;
         validate_request_fields(request, self.supported_request_fields())?;
-        validate_dependency_flags(request, &[])?;
+        // apk runs package scripts during `apk add`; there is
+        // no scriptlet pass to defer to, so `runscripts` is
+        // refused rather than claimed.
+        validate_dependency_flags(request, &["preinstall", "noinstall"])?;
         validate_distro_settings(request, &[])?;
-        if !request.dependencies().is_empty() {
-            return Err(BackendError::Unsupported(
-                "apk declaration-less mode resolves dependencies inside the root; \
-                 a resolved dependency set cannot be honoured"
-                    .into(),
-            ));
+        // The checks=false refusal is shared with init: see
+        // `validate_init`.
+        self.validate_init(request)?;
+        // apk installs the caller-resolved local packages as
+        // root, preinstall dependencies first, the obs-build
+        // `pkg_install_apk` shape. Staged files are trusted as
+        // placed by the caller, hence --allow-untrusted; the
+        // engine never fetches. Install steps run on the host,
+        // not chrooted into the prepared root, so both batches
+        // target it explicitly with `--root`: the root path
+        // segment resolves against the root as the executor
+        // sees it (container mount point or prepared root
+        // directory), as the rpm backend's `--root` does.
+        // Without it `apk add` targets the host `/`.
+        let staged = staged_dependencies(request)?;
+        let mut install_steps = Vec::new();
+        for (id, preinstall) in [("preinstall", true), ("install", false)] {
+            let files: Vec<String> = staged
+                .iter()
+                .filter(|(_, dependency, _)| {
+                    dependency.is_preinstall() == preinstall && !dependency.is_noinstall()
+                })
+                .map(|(_, _, path)| {
+                    buildcrab_core::backend::posix_path(path).map(|path| format!("./{path}"))
+                })
+                .collect::<Result<_, _>>()?;
+            if !files.is_empty() {
+                let mut args = vec![
+                    StepText::literal("--root"),
+                    StepText::root_path(PosixPath::root()),
+                    StepText::literal("add"),
+                    StepText::literal("--allow-untrusted"),
+                    StepText::literal("--no-network"),
+                    StepText::literal("--no-progress"),
+                ];
+                args.extend(files.into_iter().map(StepText::literal));
+                install_steps.push(Step::install(
+                    id,
+                    InstallPhase::Bulk,
+                    BuildCommand::new_typed("apk", args)?,
+                ));
+            }
         }
+        let install = InstallPlan::new(install_steps)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
         let layout = request.root_layout();
         let other = layout.other().to_owned();
         let other_posix = buildcrab_core::backend::posix_path(&other)?;
@@ -142,10 +213,11 @@ impl RecipeBackend for ApkBackend {
             "ABUILD_USERDIR".into(),
             StepText::root_path(keys_path.clone()),
         )]));
-        let mut args = vec!["-r".into()];
-        if request.checks() == Some(false) {
-            args.push("-C".into());
-        }
+        // `-m` is monochrome, the obs-build argv. Dependency
+        // checking stays on: a makedepend the caller-resolved
+        // closure missed fails the build instead of building
+        // against a different root.
+        let args = vec!["-m".into()];
         let mut env = BTreeMap::from([
             ("REPODEST".into(), repodest),
             (
@@ -195,6 +267,7 @@ impl RecipeBackend for ApkBackend {
                 .collect(),
         };
         let plan = BuildPlan::new(declaration, context.mode())
+            .with_install(install)
             .with_directories(vec![other, keys_dir])
             .with_build_steps(vec![keygen_step, build_step])
             .with_artifact_specs(specs);
@@ -307,7 +380,7 @@ mod tests {
         );
         assert_eq!(steps[1].id, "abuild");
         assert_eq!(steps[1].command.program(), "abuild");
-        assert_eq!(steps[1].command.args(), ["-r"]);
+        assert_eq!(steps[1].command.args(), ["-m"]);
         assert_eq!(
             steps[1].workdir.as_ref().map(|dir| dir.as_str()),
             Some("/SOURCES")
@@ -338,6 +411,106 @@ mod tests {
             "{:?}",
             built.directories()
         );
+    }
+
+    #[test]
+    fn plan_installs_resolved_dependencies_as_root() {
+        use buildcrab_core::contract::DependencyRef;
+        // The caller resolves the closure (the OBS scheduler
+        // parses APKBUILD server-side); the engine installs the
+        // staged packages as root before abuild, preinstall
+        // first, noinstall excluded. abuild itself never
+        // installs: no `-r`, no setuid helper.
+        let preinstall = DependencyRef::new("musl")
+            .unwrap()
+            .with_preinstall(true)
+            .with_location("musl-1.2.5-r0.apk")
+            .unwrap();
+        let bulk = DependencyRef::new("build-base")
+            .unwrap()
+            .with_location("build-base-0.5-r3.apk")
+            .unwrap();
+        let skipped = DependencyRef::new("linux-headers")
+            .unwrap()
+            .with_noinstall(true)
+            .with_location("linux-headers-6.14-r0.apk")
+            .unwrap();
+        let resolved =
+            request().with_dependencies([preinstall, bulk, skipped].into_iter().collect());
+        let built = plan(&resolved).unwrap();
+        let steps = built.install().steps();
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        for (step, file) in steps.iter().zip([
+            "./deps/0-musl-1.2.5-r0.apk",
+            "./deps/1-build-base-0.5-r3.apk",
+        ]) {
+            assert_eq!(step.command.program(), "apk");
+            // Install steps run on the host, not chrooted, so
+            // both batches target the prepared root explicitly:
+            // the root path segment resolves against the root
+            // as the executor sees it, never the host `/`.
+            assert_eq!(
+                step.command.resolved_args("/prepared-root").unwrap(),
+                [
+                    "--root",
+                    "/prepared-root",
+                    "add",
+                    "--allow-untrusted",
+                    "--no-network",
+                    "--no-progress",
+                    file
+                ]
+            );
+            assert_eq!(step.workdir, None);
+        }
+        assert_eq!(built.build_steps()[1].command.args(), ["-m"]);
+        // A resolved dependency without a staged location
+        // refuses: the engine never fetches.
+        let unlocated = request()
+            .with_dependencies([DependencyRef::new("musl").unwrap()].into_iter().collect());
+        assert!(plan(&unlocated).is_err());
+        // runscripts cannot be honoured: apk runs package
+        // scripts during `apk add`, with no deferral pass.
+        let runscripts = request().with_dependencies(
+            [DependencyRef::new("musl")
+                .unwrap()
+                .with_runscripts(true)
+                .with_location("musl-1.2.5-r0.apk")
+                .unwrap()]
+            .into_iter()
+            .collect(),
+        );
+        assert!(plan(&runscripts).is_err());
+    }
+
+    #[test]
+    fn plan_refuses_checks_off() {
+        // abuild has no disable-check flag (`-C` changes
+        // directory); a recipe disables its check phase with
+        // `options="!check"`. Refuse rather than emit argv
+        // that changes directory or silently runs checks.
+        let off = request().with_checks(false);
+        let error = plan(&off).unwrap_err();
+        assert!(error.to_string().contains("checks"), "{error}");
+        let on = request().with_checks(true);
+        assert!(plan(&on).is_ok());
+    }
+
+    #[test]
+    fn validate_init_refuses_checks_off() {
+        // `checks` is advertised as supported, so the value
+        // refusal must run at init, before an adapter touches
+        // the build root: `--clean --no-checks` must not delete
+        // an unmarked root and only then refuse in `plan`.
+        let off = request().with_checks(false);
+        let error = ApkBackend::new().validate_init(&off).unwrap_err();
+        assert!(error.to_string().contains("checks=false"), "{error}");
+        assert!(
+            ApkBackend::new()
+                .validate_init(&request().with_checks(true))
+                .is_ok()
+        );
+        assert!(ApkBackend::new().validate_init(&request()).is_ok());
     }
 
     #[test]

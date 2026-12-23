@@ -16,7 +16,7 @@ artifact return. No shell recipe is parsed or evaluated.
 |---|---|---|---|
 | deb | `debian/control` or `.dsc` via `deb822-lossless` crate (Apache-2.0) | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes`; `.dsc` first extracts with `dpkg-source --extract` | `*.deb` required, `*.changes`/`*.dsc` optional beside the source root |
 | arch | `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) | `makepkg --noconfirm --log --holdver` | `*.pkg.tar.zst` beside the staged recipe |
-| apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | `abuild-keygen -a -n`, then `abuild -r` (sources recipe, installs makedepends, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
+| apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | engine installs the caller-resolved closure as root (`apk --root <root> add --allow-untrusted --no-network --no-progress ./deps/...`, preinstall first; install steps run on the host, not chrooted, so `--root` names the prepared root as the executor sees it), then `abuild-keygen -a -n` and `abuild -m` (sources recipe, builds, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
 
 The deb `.dsc` form is the narrow native core: `Format:
 3.0 (native)`, one tarball beside the `.dsc` named as
@@ -31,14 +31,23 @@ Quilt and other multi-file formats, PGP-signed `.dsc` files, a
 `debian.obscpio` overlays are `Unsupported` naming the
 construct, never approximated.
 
-Apk uses declaration-less mode: the engine prepares the root,
-skips dependency installation, and `abuild -r` installs
-makedepends inside it. The plan generates the ephemeral signing
-key in the root before `abuild`, sets `REPODEST` to the layout
-other directory under the root and `APK` to a keys directory
-holding the public key, and declares the packages, the index,
-and the public key as required outputs. Its network policy and
-root shape are not corpus-proven, so apk remains unclaimed.
+Apk uses declaration-less mode, the obs-build shape: the
+caller resolves the dependency closure (the OBS scheduler
+parses `APKBUILD` server-side), the engine prepares the root
+and installs the staged closure as root, and `abuild -m`
+builds as the build user with dependency checking on.
+`abuild -r` is never used: it installs through the setuid
+`abuild-sudo` helper, which `no-new-privileges` and empty
+supplementary groups block, and obs-build installs the
+closure itself instead. `checks=false` refuses: abuild has
+no disable-check flag (`-C` changes directory); a recipe
+disables its check phase with `options="!check"`. The plan
+generates the ephemeral signing key in the root before
+`abuild`, sets `REPODEST` to the layout other directory
+under the root and `APK` to a keys directory holding the
+public key, and declares the packages, the index, and the
+public key as required outputs. Apk remains unclaimed until
+a dual-run corpus against stock obs-build is clean.
 
 ## Official clean-room wrappers
 
@@ -102,14 +111,16 @@ refused rather than resolved first-wins, and the target
 architecture must be a concrete arch/distro token, not
 `any`/`all`/`noarch`. Step cwd: a step with no workdir runs at
 the root in every executor, and install argv is root-relative
-(deb `./deps/...`, Arch `deps/...`, rpm `--root .`); build cwd
+(deb `./deps/...`, Arch `deps/...`, rpm and apk
+`--root <root>` naming the prepared root, since install steps
+run on the host, not chrooted); build cwd
 is the source root for deb (the extracted tree for the
 `.dsc` form; `.changes` lands in its parent) and
 the recipe directory for Arch/apk. Step argv and environment
 paths inside the root are root-relative (`StepText`): the
 executor resolves them against the root as the step sees it —
 container mount point or prepared root directory — never the
-host layout root, so apk `REPODEST`/`ABUILD_USERDIR`/`APK`,
+host layout root, so apk `--root` and `REPODEST`/`ABUILD_USERDIR`/`APK`,
 rpm `_topdir`, and the flatpak installation directories
 (`FLATPAK_SYSTEM_DIR`/`FLATPAK_USER_DIR`/`FLATPAK_CONFIG_DIR`
 on the install and builder steps, when the declared
@@ -140,7 +151,7 @@ Executor deployment is an open blocker, not decided here: the
 binary runs steps in-root, the per-step container executor is
 library-only, and a root engine refuses build-user steps
 because it cannot clear supplementary groups (`setgroups`)
-before dropping identity. A claimed deb/Arch build needs one
+before dropping identity. A claimed deb/Arch/apk build needs one
 shape proven end to end — root install steps, then build-user
 build steps, in one plan.
 

@@ -48,10 +48,9 @@ Per case, in order:
    through `run_container` (typed argv, no shell, no network),
    with the step environment and workdir; output is captured to
    `out/build.log`. The rpm case also stages the topdir from the
-   backend's staging plan. The apk corpus cases remove the `-r`
-   dependency-install flag, for the reason in the gaps below.
-   The harness runs every command as the build user and runs no
-   install step (see gaps).
+   backend's staging plan. The harness runs corpus build
+   commands as the build user and, outside the isolated apk
+   install case, runs no install step (see gaps).
 4. `artifacts::collect` collects the declared globs from the root.
    Collected file names must match the declaration: exact name
    and version where the declaration is exact, wildcard name
@@ -90,7 +89,7 @@ supported (see `design.md`).
 | rpm | `rpmbuild -ba --target x86_64` | openSUSE Tumbleweed + `rpm-build` | `buildcrab-e2e-hello-1.2.3-1.noarch.rpm` + `.src.rpm`, metadata via `rpm -qp` | `%install` exits 3 |
 | deb | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes` (`.dsc` form: `dpkg-source --extract` first) | Ubuntu 24.04 + `build-essential`, `dpkg-dev`, `debhelper` | `buildcrab-e2e-hello_1.2.3_all.deb` from both `debian/control` and `.dsc`+tarball fixtures, metadata via `dpkg-deb --field` | `dh` build override exits 3 |
 | arch | `makepkg --noconfirm --log --holdver` | Arch Linux + `base-devel` | `buildcrab-e2e-hello-1.2.3-1-any.pkg.tar.zst`, metadata via `.PKGINFO` | `build()` exits 3 |
-| apk | `abuild` (see gaps) | Alpine + `alpine-sdk` | `buildcrab-e2e-hello-1.2.3-r0.apk`, metadata via `.PKGINFO` | `build()` exits 3 |
+| apk | `abuild-keygen -a -n`, then `abuild -m`; isolated install case runs `apk --root <root> add` batches | Alpine + `alpine-sdk` | `buildcrab-e2e-hello-1.2.3-r0.apk`, metadata via `.PKGINFO`; staged makedepends verified inside the build root and absent outside it | `build()` exits 3 |
 | flatpak | `flatpak-builder` + `flatpak build-bundle` | Ubuntu 24.04 + `flatpak-builder`, Freedesktop 24.08 runtime/SDK | `org.buildcrab.E2eHello-1.2.3.flatpak` under `OTHER/` | module build exits 3 |
 
 The flatpak image carries the Freedesktop runtime/SDK, so its
@@ -115,16 +114,6 @@ tier.
 Each gap has a case or an explicit harness step, so fixing the
 engine turns the pin red and the workaround comes out.
 
-- **apk `abuild -r`.** The backend command installs build
-  dependencies through the setuid `abuild-apk` helper and requires
-  `abuild` group membership; the runner drops all capabilities,
-  sets `no-new-privileges`, and sets no supplementary groups, so
-  the backend argv cannot run today. `apk_backend_command_gap`
-  pins that failure. The corpus cases run plain `abuild` with
-  dependencies preinstalled in the image, and say so. Signing is
-  engine configuration that does not exist yet: the harness
-  generates the ephemeral key (`abuild-keygen -a -n`) and points
-  `APK` at a keys directory so `apk index` trusts it.
 - **flatpak bubblewrap.** `flatpak-builder` sandboxes modules with
   bwrap. The builder step declares nested user namespaces and
   the runner disables the SELinux label and unmasks /proc for
@@ -155,20 +144,29 @@ engine turns the pin red and the workaround comes out.
   install and builder steps, after uninstalling whatever
   the system directory already held) and refuses any other
   resolved dependency, RPM/tarball runtime unpack included;
-  apk installs through `abuild -r` (see above). The corpus harness
-  runs no install step, so corpus images preinstall the declared
-  dependencies and install argv is unit-tested, not corpus-proven.
+  apk installs the caller-resolved closure with
+  `apk --root <root> add --allow-untrusted --no-network --no-progress ./deps/...`
+  as root, preinstall first, and `abuild -m` builds as the
+  build user. Corpus images preinstall the declared
+  dependencies for the build cases; the isolated
+  `apk_install_plan_targets_prepared_root` case (smoke tier)
+  stages local makedepends absent from the initial root,
+  executes both apk install batches as root, and verifies
+  each package inside the build root and absent outside it.
+  Deb, Arch, rpm, and flatpak install argv remains
+  unit-tested, not corpus-proven.
   Arch `PKGDEST` is harness-set environment; the apk plan sets
   `REPODEST` and the signing environment itself.
 - **Step workdir and identity.** A step with no workdir runs at
-  the root in every executor; install argv and the rpm/flatpak
-  build argv are root-relative, and root-relative step argv
+  the root in every executor; install argv and the rpm/flatpak/apk
+  build argv and environment are root-relative, and root-relative step argv
   and environment paths resolve against the root as the step
   sees it. The harness honours step workdir and environment,
   resolving root-relative paths against its staged source
-  tree stand-in, but forces the build user for every command,
-  so root install steps followed by build-user build steps
-  are not corpus-proven.
+  tree stand-in, but forces the build user for corpus build
+  commands; only the isolated apk install case runs root
+  install steps, so a full root-install-then-build-user-build
+  plan is not corpus-proven.
 - **Executor deployment.** The binary runs steps in-root
   (`RootExecutor`); the per-step container executor is
   library-only. The engine owns the identity drop: a step at a

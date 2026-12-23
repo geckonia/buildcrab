@@ -11,10 +11,7 @@
 //!
 //! Cases drive the real backends through the core registry:
 //! detection by recipe name, `declare` for the declared outputs, and
-//! the backend plan's build steps run inside the root. Where a
-//! backend plan cannot run under the runner's isolation, the case
-//! says so explicitly and pins the failure instead of silently
-//! substituting another command (see the apk cases).
+//! the backend plan's build steps run inside the root, as declared.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,7 +26,7 @@ use buildcrab_core::artifacts::{self, ArtifactSpec};
 use buildcrab_core::backend::{
     BackendError, BuildCommand, InputSource, PlanContext, RecipeBackend, Registry, StagingSource,
 };
-use buildcrab_core::contract::{BuildRequest, DistroConfig, RootLayout};
+use buildcrab_core::contract::{BuildRequest, DependencyRef, DistroConfig, RootLayout};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{
     BuildUser, ContainerEngine, ContainerSpec, Invocation, PosixPath, ProcessError,
@@ -56,12 +53,6 @@ struct Case {
     /// Distro release for the request, when the backend binds
     /// one (flatpak: the manifest runtime version).
     distro_release: Option<&'static str>,
-    /// One argv entry removed from the plan steps before they
-    /// run, for a step flag the runner cannot honour (apk `-r`
-    /// dependency installation through the setuid helper; the
-    /// gap case runs the plan without the removal and pins the
-    /// failure). `None` runs the plan as declared.
-    strip_plan_arg: Option<&'static str>,
     /// Extra environment for the builder steps.
     env: &'static [(&'static str, &'static str)],
     /// Declared output name from `declare`, or `None` when the
@@ -99,7 +90,6 @@ const RPM_HELLO: Case = Case {
     arch: "x86_64",
     distro: "opensuse-tumbleweed",
     distro_release: None,
-    strip_plan_arg: None,
     env: HOME_ENV,
     declared_output: Some("buildcrab-e2e-hello"),
     artifact_specs: &[
@@ -139,7 +129,6 @@ const DEB_HELLO: Case = Case {
     arch: "amd64",
     distro: "ubuntu-24.04",
     distro_release: None,
-    strip_plan_arg: None,
     env: HOME_ENV,
     declared_output: Some("buildcrab-e2e-hello"),
     // dpkg-buildpackage runs in the staged source root and writes
@@ -191,7 +180,6 @@ const ARCH_HELLO: Case = Case {
     arch: "x86_64",
     distro: "archlinux",
     distro_release: None,
-    strip_plan_arg: None,
     env: &[
         ("HOME", "/buildroot/home/abuild"),
         ("PKGDEST", "/buildroot/home/abuild/out"),
@@ -214,14 +202,16 @@ const ARCH_BROKEN: Case = Case {
     ..ARCH_HELLO
 };
 
-// The backend plan is keygen then `abuild -r`: dependency
-// installation goes through the setuid `abuild-apk` helper, which
-// the runner's `no-new-privileges` and missing supplementary
-// groups block. The corpus cases run the plan steps with `-r`
-// removed and build deps preinstalled in the image, so the
-// keygen, signing environment, index, and public key are the
-// plan's own; `apk_backend_command_gap` runs the plan as
-// declared and pins the failure.
+// The backend plan is keygen then `abuild -m`, the obs-build
+// shape: dependencies are installed by the engine as root from
+// the caller-resolved closure, never by abuild through the
+// setuid `abuild-sudo` helper (`-r`), so the plan runs as
+// declared under the runner's `no-new-privileges` and empty
+// supplementary groups. The corpus harness runs no install
+// step for this case, so the image preinstalls the declared
+// makedepends and abuild's dependency checking verifies them;
+// `apk_install_plan_targets_prepared_root` executes the
+// install plan against staged local makedepends instead.
 const APK_HELLO: Case = Case {
     backend: "apk",
     fixture: "apk/hello",
@@ -230,7 +220,6 @@ const APK_HELLO: Case = Case {
     arch: "x86_64",
     distro: "alpine-3.22",
     distro_release: None,
-    strip_plan_arg: Some("-r"),
     env: HOME_ENV,
     declared_output: None,
     // The plan writes packages and index under OTHER/ and the
@@ -270,19 +259,6 @@ const APK_BROKEN: Case = Case {
     ..APK_HELLO
 };
 
-/// The apk backend plan as declared, which fails under the
-/// runner: `abuild -r` needs the setuid `abuild-apk` helper and
-/// `abuild` group membership.
-const APK_BACKEND_GAP: Case = Case {
-    strip_plan_arg: None,
-    artifact_specs: &[("apk", "home/abuild/src/OTHER/**/*.apk")],
-    metadata: None,
-    metadata_expect: &[],
-    broken: true,
-    log_marker: "abuild-apk",
-    ..APK_HELLO
-};
-
 // flatpak-builder sandboxes modules with bubblewrap. The
 // builder step declares nested user namespaces; the runner
 // disables the SELinux label for that invocation alone, which
@@ -298,7 +274,6 @@ const FLATPAK_HELLO: Case = Case {
     // runtime and runtime version.
     distro: "org.freedesktop.Platform",
     distro_release: Some("24.08"),
-    strip_plan_arg: None,
     env: HOME_ENV,
     declared_output: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
     // The backend declares the bundle under OTHER/ relative to the
@@ -533,10 +508,21 @@ fn run_step(
     executor: &mut LogExecutor,
     metrics: &std::sync::Arc<Metrics>,
 ) -> ProcessOutcome {
+    run_step_as(image, root, step, RunAs::BuildUser, executor, metrics)
+}
+
+fn run_step_as(
+    image: &str,
+    root: &RootSpec,
+    step: StepRun,
+    run_as: RunAs,
+    executor: &mut LogExecutor,
+    metrics: &std::sync::Arc<Metrics>,
+) -> ProcessOutcome {
     let env: BTreeMap<String, String> = step.env.into_iter().collect();
     let spec = ContainerSpec::new(ContainerEngine::Podman, image, root.clone(), step.command)
         .expect("container spec")
-        .with_run_as(RunAs::BuildUser)
+        .with_run_as(run_as)
         .with_env(env)
         .with_nested_userns(step.nested_userns)
         .with_workdir(PosixPath::new(step.workdir).expect("workdir"));
@@ -736,15 +722,10 @@ fn run_case(case: &Case) {
                 env.extend(step.env.iter().map(|(key, value)| {
                     (key.clone(), value.resolve("/buildroot/home/abuild/src"))
                 }));
-                let mut args = step
+                let args = step
                     .command
                     .resolved_args("/buildroot/home/abuild/src")
                     .expect("expansion-safe root prefix");
-                if let Some(strip) = case.strip_plan_arg
-                    && let Some(position) = args.iter().position(|arg| arg == strip)
-                {
-                    args.remove(position);
-                }
                 StepRun {
                     command: BuildCommand::new(step.command.program(), args)
                         .expect("plan step names a program"),
@@ -1001,10 +982,255 @@ fn apk_broken_fails_closed() {
     run_case(&APK_BROKEN);
 }
 
+/// Isolated apk install-plan case: staged local makedepends
+/// absent from the initial root install into the prepared
+/// root, never into the container/host root around it. The
+/// hello corpus case cannot prove this: `build-base` is
+/// already in the image's `alpine-sdk` and the harness runs
+/// only build steps there. Here both install batches
+/// (preinstall, then bulk) execute as root with the plan's
+/// resolved argv, and each package is verified available
+/// inside the build root (payload and apk database) and
+/// absent outside it, in the same container invocation that
+/// ran the install step. The recipe build step does not run:
+/// `abuild` also requires the implicit `build-base` closure,
+/// which an isolated root holding only the staged
+/// makedepends does not carry.
 #[test]
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
-fn apk_backend_command_gap() {
-    run_case(&APK_BACKEND_GAP);
+fn apk_install_plan_targets_prepared_root() {
+    require_podman();
+    let image = ensure_image(&APK_HELLO);
+    let case_root = CaseRoot::new(&APK_HELLO);
+    let metrics = Metrics::new();
+    let user = BuildUser::abuild(1000, 1000).expect("build user");
+    let root = RootSpec::new(case_root.path.clone(), "buildcrab-e2e", user).expect("root spec");
+    prepare_root(&root, &metrics).expect("prepare root");
+
+    let home = case_root.path.join("home/abuild");
+    let staged_src = home.join("src");
+    copy_fixture(&corpus_dir().join("apk/install"), &staged_src);
+    let recipe = fs::read_to_string(staged_src.join("APKBUILD")).expect("read install recipe");
+    // (package name, preinstall): one staged package per
+    // install batch, neither present in the image.
+    let packages = [
+        ("buildcrab-e2e-preinstall", true),
+        ("buildcrab-e2e-makedepend", false),
+    ];
+    for (name, _) in packages {
+        assert!(
+            recipe.contains(name),
+            "install recipe must declare makedepend {name}:\n{recipe}"
+        );
+    }
+
+    // Build the staged makedepend packages with abuild, the
+    // shape a caller-resolved closure carries.
+    let keys_dir = "/buildroot/home/abuild/.config/abuild";
+    fs::create_dir_all(home.join(".config/abuild")).expect("create abuild keys dir");
+    let prep_env: Vec<(String, String)> = [
+        ("HOME", "/buildroot/home/abuild"),
+        ("ABUILD_USERDIR", keys_dir),
+        ("REPODEST", "/buildroot/home/abuild/makedepend-repo"),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .chain([("APK".to_owned(), format!("apk --keys-dir {keys_dir}"))])
+    .collect();
+    let mut executor = LogExecutor { log: String::new() };
+    let outcome = run_step(
+        &image,
+        &root,
+        StepRun {
+            command: argv_command(&["abuild-keygen", "-a", "-n"]),
+            env: prep_env.clone(),
+            workdir: "/home/abuild".into(),
+            nested_userns: false,
+        },
+        &mut executor,
+        &metrics,
+    );
+    assert!(outcome.success(), "abuild-keygen failed:\n{}", executor.log);
+    for (name, _) in packages {
+        let src_dir = home.join("makedepend-src").join(name);
+        copy_fixture(&corpus_dir().join("apk/makedepend"), &src_dir);
+        let apkbuild = src_dir.join("APKBUILD");
+        let text = fs::read_to_string(&apkbuild).expect("read makedepend recipe");
+        fs::write(&apkbuild, text.replace("buildcrab-e2e-makedepend", name))
+            .expect("name makedepend recipe");
+        let outcome = run_step(
+            &image,
+            &root,
+            StepRun {
+                command: argv_command(&["abuild", "-m"]),
+                env: prep_env.clone(),
+                workdir: format!("/home/abuild/makedepend-src/{name}"),
+                nested_userns: false,
+            },
+            &mut executor,
+            &metrics,
+        );
+        assert!(
+            outcome.success(),
+            "building staged makedepend {name} failed:\n{}",
+            executor.log
+        );
+    }
+
+    // Stage each built package at the plan's deps/ path and
+    // plan with the caller-resolved closure.
+    fn find_package(dir: &Path, file_name: &str) -> Option<PathBuf> {
+        for entry in fs::read_dir(dir).ok()? {
+            let path = entry.ok()?.path();
+            if path.is_dir() {
+                if let Some(found) = find_package(&path, file_name) {
+                    return Some(found);
+                }
+            } else if path.file_name().is_some_and(|name| name == file_name) {
+                return Some(path);
+            }
+        }
+        None
+    }
+    let mut dependencies = Vec::new();
+    for (index, (name, preinstall)) in packages.into_iter().enumerate() {
+        let file_name = format!("{name}-1.0-r0.apk");
+        let built = find_package(&home.join("makedepend-repo"), &file_name)
+            .unwrap_or_else(|| panic!("built makedepend {file_name} not found"));
+        let staged = staged_src.join("deps").join(format!("{index}-{file_name}"));
+        fs::create_dir_all(staged.parent().expect("deps dir")).expect("create deps dir");
+        fs::copy(&built, &staged).expect("stage makedepend package");
+        dependencies.push(
+            DependencyRef::new(name)
+                .expect("dependency name")
+                .with_preinstall(preinstall)
+                .with_location(&file_name)
+                .expect("dependency location"),
+        );
+    }
+    let request = BuildRequest::new(
+        None,
+        "APKBUILD",
+        staged_src.clone(),
+        "x86_64",
+        DistroConfig::new("alpine-3.22").expect("distro config"),
+        RootLayout::new(case_root.path.clone()).expect("root layout"),
+    )
+    .expect("build request")
+    .with_dependencies(dependencies.into_iter().collect());
+    let backend = ApkBackend::new();
+    let plan = backend
+        .plan(&PlanContext::new(&request, backend.default_mode()))
+        .expect("apk plan");
+    let steps = plan.install().steps();
+    assert_eq!(steps.len(), 2, "preinstall and bulk batches: {steps:?}");
+
+    // The staged source tree is the harness prepared-root
+    // stand-in, as in run_case. Seed the apk database and
+    // package cache a preinstall-image root carries (cache
+    // link relative, so it names the root's cache both in a
+    // chroot and under the stand-in prefix); the staged
+    // makedepends are absent from it.
+    let root_in_container = "/buildroot/home/abuild/src";
+    for (name, _) in packages {
+        assert!(
+            !staged_src.join("usr/bin").join(name).exists(),
+            "{name} must be absent from the initial root"
+        );
+    }
+    let outcome = run_step_as(
+        &image,
+        &root,
+        StepRun::plain(
+            argv_command(&[
+                "sh",
+                "-c",
+                "apk add --initdb --root \"$1\" --no-network --no-progress && \
+                 mkdir -p \"$1/var/cache/apk\" \"$1/etc/apk\" && \
+                 ln -sfn ../../var/cache/apk \"$1/etc/apk/cache\"",
+                "sh",
+                root_in_container,
+            ]),
+            "/home/abuild/src",
+        ),
+        RunAs::Root,
+        &mut executor,
+        &metrics,
+    );
+    assert!(
+        outcome.success(),
+        "prepared-root apk database seed failed:\n{}",
+        executor.log
+    );
+
+    // Execute each install step as root. The wrapper checks
+    // absence before and presence inside / absence outside
+    // after, in the same container invocation: an install
+    // targeting the container root would be invisible to a
+    // later invocation, whose filesystem starts from the
+    // image again.
+    let wrapper = r#"
+root=$1; pkg=$2; shift 2
+test ! -e "/usr/bin/$pkg" || exit 11
+test ! -e "$root/usr/bin/$pkg" || exit 12
+if apk info -e "$pkg" >/dev/null 2>&1; then exit 13; fi
+if apk --root "$root" info -e "$pkg" >/dev/null 2>&1; then exit 14; fi
+"$@"
+rc=$?
+if [ $rc -ne 0 ]; then exit $rc; fi
+test -x "$root/usr/bin/$pkg" || exit 15
+test ! -e "/usr/bin/$pkg" || exit 16
+apk --root "$root" info -e "$pkg" >/dev/null || exit 17
+if apk info -e "$pkg" >/dev/null 2>&1; then exit 18; fi
+"$root/usr/bin/$pkg"
+"#;
+    for (step, (name, _)) in steps.iter().zip(packages) {
+        assert_eq!(
+            step.run_as,
+            RunAs::Root,
+            "install step {} identity",
+            step.id
+        );
+        let resolved = step
+            .command
+            .resolved_args(root_in_container)
+            .expect("expansion-safe root prefix");
+        let mut argv: Vec<&str> = vec!["sh", "-c", wrapper, "sh", root_in_container, name];
+        argv.push(step.command.program());
+        argv.extend(resolved.iter().map(String::as_str));
+        let outcome = run_step_as(
+            &image,
+            &root,
+            StepRun::plain(argv_command(&argv), "/home/abuild/src"),
+            RunAs::Root,
+            &mut executor,
+            &metrics,
+        );
+        assert!(
+            outcome.success(),
+            "install step {} must install {name} into the prepared root only:\n{}",
+            step.id,
+            executor.log
+        );
+        assert!(
+            executor.log.contains(&format!("{name}-ok")),
+            "installed {name} payload must run from the build root:\n{}",
+            executor.log
+        );
+        // The resolved argv targets the prepared root
+        // explicitly, with a non-`/` root.
+        assert!(
+            resolved
+                .windows(2)
+                .any(|pair| pair == ["--root", root_in_container]),
+            "install step {} argv must carry --root {root_in_container}: {resolved:?}",
+            step.id
+        );
+        assert!(
+            staged_src.join("usr/bin").join(name).exists(),
+            "{name} payload must be inside the build root after install"
+        );
+    }
 }
 
 #[test]

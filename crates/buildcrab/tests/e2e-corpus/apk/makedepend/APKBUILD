@@ -1,0 +1,21 @@
+pkgname=buildcrab-e2e-makedepend
+pkgver=1.0
+pkgrel=0
+pkgdesc="Live e2e staged makedepend"
+url="https://example.invalid/buildcrab-e2e"
+arch="noarch"
+license="Apache-2.0"
+depends=""
+makedepends=""
+source=""
+options="!check"
+
+build() {
+	return 0
+}
+
+package() {
+	mkdir -p "$pkgdir/usr/bin"
+	printf '#!/bin/sh\necho buildcrab-e2e-makedepend-ok\n' > "$pkgdir/usr/bin/buildcrab-e2e-makedepend"
+	chmod 0755 "$pkgdir/usr/bin/buildcrab-e2e-makedepend"
+}

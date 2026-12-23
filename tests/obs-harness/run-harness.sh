@@ -311,6 +311,7 @@ snapshot_captures() {
     # %q-encoded one per line: a capture name containing a
     # newline cannot forge membership for a different name.
     local snapshot
+    # shellcheck disable=SC2016 # / are the inner shell arguments
     snapshot="$(budget_run_bounded 30 bash -c 'set -o pipefail; find "$1/captures" -mindepth 1 -maxdepth 1 -print0 | sort -z |
         while IFS= read -r -d "" d; do printf "%q\n" "$d"; done' _ "$HARNESS_DIR")" \
         || { echo "run-harness: capture snapshot failed before rebuild request" >&2; return 1; }

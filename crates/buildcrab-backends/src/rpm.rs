@@ -366,12 +366,23 @@ impl RpmBackend {
             self.config.effective_stage().produces_binary(),
         )?;
         let mut outputs: Vec<Output> = Vec::new();
+        // Modelled flavor names declare the package rpmbuild
+        // writes; a name outside the modelled forms keeps its
+        // declared form here and refuses at artifact
+        // derivation, where exact names are predicted.
+        let declared_name = |name: &str| {
+            summary
+                .expanded_package_name(name)
+                .unwrap_or_else(|_| name.to_owned())
+        };
         if self.config.effective_stage().produces_binary() {
-            outputs.extend(summary.package_names().map(|name| Output {
-                name: name.to_owned(),
-                kind: "rpm".into(),
-                name_is_placeholder: false,
-            }));
+            for name in summary.package_names() {
+                outputs.push(Output {
+                    name: declared_name(name),
+                    kind: "rpm".into(),
+                    name_is_placeholder: false,
+                });
+            }
             outputs.extend(generated.iter().map(|package| Output {
                 name: package.generated.clone(),
                 kind: "rpm".into(),
@@ -386,7 +397,7 @@ impl RpmBackend {
         }
         if self.config.effective_stage().produces_source() {
             outputs.push(Output {
-                name: summary.name.clone(),
+                name: declared_name(&summary.name),
                 kind: "srpm".into(),
                 name_is_placeholder: false,
             });
@@ -1726,6 +1737,9 @@ pub(crate) fn validate_declaration(
             spec::package_name_grammar(),
         )?;
     }
+    if let Some(flavor) = &summary.flavor {
+        spec::validate_flavor_literal(flavor)?;
+    }
     spec::validate_literal_scalar("Version", &summary.version, spec::version_release_grammar())?;
     spec::validate_literal_scalar("Release", &summary.release, spec::version_release_grammar())?;
     if let Some(epoch) = &summary.epoch {
@@ -1733,8 +1747,17 @@ pub(crate) fn validate_declaration(
     }
     // Package names are unique across the main package and every
     // subpackage, wherever the duplicates sit in the list.
-    let mut names: Vec<&str> = Vec::new();
+    // Distinct declared names can expand to one package
+    // through the modelled flavor; that collision refuses
+    // here, in the shared validation, so every stage
+    // (source-only included) refuses the spec rpmbuild
+    // refuses. A name outside the modelled forms keeps its
+    // declared form and refuses at artifact derivation.
+    let mut names: Vec<String> = Vec::new();
     for name in summary.package_names() {
+        let name = summary
+            .expanded_package_name(name)
+            .unwrap_or_else(|_| name.to_owned());
         if names.contains(&name) {
             return Err(BackendError::InvalidRecipe("duplicate package name".into()));
         }
@@ -2585,6 +2608,50 @@ mod tests {
     }
 
     #[test]
+    fn declaration_outputs_expand_modelled_flavor_names() {
+        let summary = parse_spec(
+            "%define flavor extra\nName: demo%{?flavor:-%{flavor}}\n\
+             Version: 1\nRelease: 1\n\n%package devel\n",
+        )
+        .unwrap();
+        let declaration = RpmBackend::new().declaration(&request(), &summary).unwrap();
+        assert_eq!(
+            declaration
+                .outputs
+                .iter()
+                .map(|o| (o.name.as_str(), o.kind.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("demo-extra", "rpm"),
+                ("demo-extra-devel", "rpm"),
+                ("demo-extra", "srpm"),
+                ("rpmlint.log", "rpmlint")
+            ]
+        );
+    }
+
+    #[test]
+    fn declaration_duplicate_expanded_names_refuse_source_stage() {
+        // The expanded-duplicate refusal is shared
+        // validation, not a binary-output check: a
+        // source-only declaration refuses the same spec.
+        let summary = parse_spec(
+            "%define flavor extra\nName: demo-%{flavor}\n\
+             Version: 1\nRelease: 1\n\n%package -n demo-extra\n",
+        )
+        .unwrap();
+        let mut config = RpmConfig::default();
+        config.set_stage(Some(Stage::Source));
+        let error = RpmBackend::with_config(config)
+            .declaration(&request(), &summary)
+            .unwrap_err();
+        assert!(
+            matches!(&error, BackendError::InvalidRecipe(message) if message == "duplicate package name"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn plan_sequences_install_build_and_artifacts() {
         let dir = std::env::temp_dir().join(format!("buildcrab-rpm-plan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3003,6 +3070,19 @@ mod tests {
         summary.name = "demo%{?flavor:-%{flavor}}".into();
         summary.version = "%{ver}".into();
         assert!(RpmBackend::new().declaration(&request(), &summary).is_ok());
+
+        // A hand-built flavor is a literal or it is refused:
+        // the modelled definition value never carries macros
+        // into a declared output name.
+        for flavor in ["%{?dist}", "%{lua:print(1)}", "%%evil", "", "-evil"] {
+            let mut summary = base.clone();
+            summary.name = "demo-%{flavor}".into();
+            summary.flavor = Some(flavor.into());
+            assert!(
+                RpmBackend::new().declaration(&request(), &summary).is_err(),
+                "{flavor:?}"
+            );
+        }
 
         // Duplicate package names are refused wherever they sit.
         let mut summary = base;
@@ -3724,7 +3804,7 @@ mod tests {
     #[test]
     fn variant_substitutes_the_build_flavor_token() {
         let (dir, request) = plan_fixture(
-            "%define flavor @BUILD_FLAVOR@\nName: demo\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n",
+            "%define flavor @BUILD_FLAVOR@\nName: demo%{?flavor:-%{flavor}}\nVersion: 1\nRelease: 1\nSource0: demo.tar.gz\n",
         );
         let backend = RpmBackend::new();
         assert!(
@@ -3751,11 +3831,33 @@ mod tests {
             "{}",
             recipe.contents
         );
+        // The substituted definition derives the exact
+        // flavor artifact names in the plan.
+        let patterns: Vec<String> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| format!("{spec:?}"))
+            .collect();
+        assert!(
+            patterns
+                .iter()
+                .any(|pattern| pattern.contains("demo-extra-1-1.x86_64.rpm")),
+            "{patterns:?}"
+        );
+        assert!(
+            patterns
+                .iter()
+                .any(|pattern| pattern.contains("demo-extra-1-1.src.rpm")),
+            "{patterns:?}"
+        );
         // No variant: the token stays literal, as stock
-        // substitutedeps leaves it without a flavor.
-        backend
-            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
-            .unwrap();
+        // substitutedeps leaves it without a flavor, and the
+        // macro-bearing name derives no artifact names.
+        assert!(
+            backend
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

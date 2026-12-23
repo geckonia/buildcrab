@@ -807,8 +807,83 @@ impl Position {
 
 /// Sequential scan state: macro taint in definition order.
 /// One macro stack level: body, option spec, conditional,
-/// registration.
-type BodyLevel = (String, Option<String>, bool, bool);
+/// registration, and the definition-time expansion capture
+/// for an expanding definition.
+type BodyLevel = (
+    String,
+    Option<String>,
+    bool,
+    bool,
+    Option<CapturedExpansion>,
+    Option<usize>,
+);
+
+/// What an expanding definition's body expanded to at
+/// definition time, judged against the state then: later
+/// redefinition or scope exit of a referenced name does
+/// not change the captured value.
+#[derive(Clone)]
+struct CapturedExpansion {
+    empty: bool,
+    must_empty: bool,
+    fragments: (String, bool),
+}
+
+/// The tracked state of one name before a parametric
+/// invocation's local definition shadowed it, restored
+/// when the invocation scope ends.
+struct LocalSnapshot {
+    name: String,
+    tainted: Option<Taint>,
+    bodies: Option<Vec<String>>,
+    parametric_bodies: Option<Vec<Option<String>>>,
+    body_levels: Option<Vec<BodyLevel>>,
+    defined: bool,
+    defined_certain: bool,
+    undefined_certain: bool,
+    maybe: bool,
+    uncertain: bool,
+    conditional: bool,
+    tag_registered: bool,
+    underlying_gone: bool,
+}
+
+/// A stored macro body with its definition-time
+/// continuation joins applied, as the expansion text
+/// rpm rescans: a single trailing backslash joins the
+/// definition lines and leaves the newline, an odd run
+/// past one is escaped backslashes plus a join that
+/// removes the newline, and an even run is escaped
+/// backslashes before a real newline.
+fn joined_continuations(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(char) = chars.next() {
+        if char != '\\' {
+            out.push(char);
+            continue;
+        }
+        let mut run = 1usize;
+        while chars.peek() == Some(&'\\') {
+            chars.next();
+            run += 1;
+        }
+        if chars.peek() == Some(&'\n') {
+            chars.next();
+            if run == 1 {
+                out.push('\n');
+            } else if run % 2 == 1 {
+                out.extend(std::iter::repeat_n('\\', run - 1));
+            } else {
+                out.extend(std::iter::repeat_n('\\', run));
+                out.push('\n');
+            }
+        } else {
+            out.extend(std::iter::repeat_n('\\', run));
+        }
+    }
+    out
+}
 
 struct Scanner {
     /// Nested-argument descent depth, bounded so deeply
@@ -899,6 +974,13 @@ struct Scanner {
     newline_cache: RefCell<HashMap<String, bool>>,
     executed_defining: RefCell<HashSet<String>>,
     local_define_depth: Cell<usize>,
+    /// Local-definition snapshots per parametric invocation
+    /// scope, innermost last: a plain %define inside the
+    /// scope registers for invocations within it and is
+    /// restored away when the scope ends, while %global
+    /// and %define -g persist.
+    local_frames: Vec<(usize, Vec<LocalSnapshot>)>,
+    next_local_scope: usize,
     defines_cache: RefCell<HashMap<String, (u64, bool)>>,
     references_cache: RefCell<HashMap<String, Option<HashSet<String>>>>,
     /// Every undefined name some cached judgement
@@ -1739,9 +1821,10 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 continues = definition_continues(physical[lookahead]);
                 lookahead += 1;
             }
-            let hazards = if definition.global && !scanner.branch_dead() {
-                // A %global body expands at definition time:
-                // side effects and newline generation in it
+            let hazards = if definition.expand && !scanner.branch_dead() {
+                // An expanding body (%global, %define -e/-g)
+                // runs at definition time: side effects and
+                // newline generation in it
                 // happen whether or not the name is invoked.
                 scanner.register_side_effects(&logical, true);
                 scanner.executed_global_hazards(&logical)
@@ -1753,6 +1836,8 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 &logical,
                 scanner.registration_conditional(),
                 definition.options.clone(),
+                definition.expand,
+                None,
             );
             in_continuation = definition_continues(text);
             continuation_chains = true;
@@ -2069,7 +2154,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                     scanner.tag_registered.insert(name.clone());
                 }
                 scanner.registration_level = true;
-                scanner.register(&name, value.trim(), conditional, None);
+                scanner.register(&name, value.trim(), conditional, None, false, None);
                 if conditional {
                     scanner.uncertain_names.insert(name);
                 }
@@ -2096,7 +2181,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                     scanner.undefined_certain.remove(*name);
                     scanner.underlying_gone.remove(*name);
                     scanner.registration_level = true;
-                    scanner.register(name, "x", false, None);
+                    scanner.register(name, "x", false, None, false, None);
                 }
             }
         }
@@ -2220,26 +2305,72 @@ fn directive_name(trimmed: &str) -> Option<(&str, &str)> {
 struct Definition<'a> {
     name: String,
     body: &'a str,
+    /// The definition is global: `%global`, or `%define -g`.
     global: bool,
+    /// The body expands at definition time: `%global`, or
+    /// `%define` with `-e` or `-g`.
+    expand: bool,
     /// `Some(spec)` for a parametric definition, where the
     /// spec is the getopt option string; `None` is plain.
     options: Option<String>,
+}
+
+/// Skip `%define` option tokens (`-e`/`-g`, combined,
+/// separate, or glued to the keyword; a name attached to
+/// the options is counted conservatively) before
+/// the defined name, returning the remainder and whether
+/// the options expand the body at definition time (`-e`)
+/// or define globally (`-g`). Only `%define` takes
+/// options in rpm; callers counting definition constructs
+/// conservatively skip them after `%global`/`%undefine`
+/// too, where rpm errors, so an option-bearing spelling
+/// never hides a name from the count.
+pub(crate) fn skip_define_options(rest: &str) -> (&str, bool, bool) {
+    let mut rest = rest;
+    let mut expand = false;
+    let mut global = false;
+    loop {
+        let trimmed = trim_separator_start(rest);
+        let Some(after_dash) = trimmed.strip_prefix('-') else {
+            return (trimmed, expand, global);
+        };
+        let run = after_dash
+            .find(|c: char| c != 'e' && c != 'g')
+            .unwrap_or(after_dash.len());
+        if run == 0 {
+            return (trimmed, expand, global);
+        }
+        expand |= after_dash[..run].contains('e');
+        global |= after_dash[..run].contains('g');
+        rest = &after_dash[run..];
+        if !rest.starts_with(is_separator_whitespace) {
+            // Attached to the name: the name starts here.
+            return (rest, expand, global);
+        }
+    }
 }
 
 /// A `%define` / `%global` line: the macro name and its
 /// body. Parametric forms carry the body after the
 /// parameter list.
 fn macro_definition(trimmed: &str) -> Option<Definition<'_>> {
-    let (global, rest) =
+    let (global_keyword, rest) =
         [("%global", true), ("%define", false)]
             .iter()
             .find_map(|(keyword, global)| {
                 trimmed
                     .strip_prefix(keyword)
-                    .filter(|rest| rest.starts_with(is_separator_whitespace))
+                    .filter(|rest| {
+                        rest.starts_with(is_separator_whitespace)
+                            || (!global && rest.starts_with('-'))
+                    })
                     .map(|rest| (*global, rest))
             })?;
-    let rest = trim_separator_start(rest);
+    let (rest, expand, option_global) = if global_keyword {
+        (trim_separator_start(rest), false, false)
+    } else {
+        skip_define_options(rest)
+    };
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(rest.len());
@@ -2259,7 +2390,8 @@ fn macro_definition(trimmed: &str) -> Option<Definition<'_>> {
     Some(Definition {
         name: name.to_owned(),
         body,
-        global,
+        global: global_keyword || option_global,
+        expand: global_keyword || expand || option_global,
         options,
     })
 }
@@ -2677,6 +2809,8 @@ impl Scanner {
             newline_cache: RefCell::new(HashMap::new()),
             executed_defining: RefCell::new(HashSet::new()),
             local_define_depth: Cell::new(0),
+            local_frames: Vec::new(),
+            next_local_scope: 0,
             defines_cache: RefCell::new(HashMap::new()),
             references_cache: RefCell::new(HashMap::new()),
             undefined_referenced: RefCell::new(HashSet::new()),
@@ -2858,7 +2992,7 @@ impl Scanner {
             self.tag_registered.insert(name.clone());
         }
         self.registration_level = true;
-        self.register(&name, value, conditional, None);
+        self.register(&name, value, conditional, None, false, None);
         if conditional || uncertain {
             self.uncertain_names.insert(name);
         }
@@ -2896,7 +3030,7 @@ impl Scanner {
     /// open.
     fn undefine_name(&mut self, name: &str) {
         if let Some(levels) = self.body_levels.get_mut(name)
-            && let Some((_, _, conditional, registration)) = levels.pop()
+            && let Some((_, _, conditional, registration, _, _)) = levels.pop()
         {
             let remaining = levels.clone();
             if remaining.is_empty() {
@@ -3007,7 +3141,7 @@ impl Scanner {
         let alternatives: Vec<BodyLevel> = levels.to_vec();
         let top_conditional = levels.last().is_some_and(|level| level.2);
         let mut taint = Taint::default();
-        for (body, options, _, _) in &alternatives {
+        for (body, options, _, _, _, _) in &alternatives {
             taint.or(self.body_taint(body, options.as_deref()));
         }
         self.tainted.insert(name.to_owned(), taint);
@@ -3327,7 +3461,15 @@ impl Scanner {
         }
     }
 
-    fn register(&mut self, name: &str, body: &str, conditional: bool, options: Option<String>) {
+    fn register(
+        &mut self,
+        name: &str,
+        body: &str,
+        conditional: bool,
+        options: Option<String>,
+        expand: bool,
+        local_scope: Option<usize>,
+    ) {
         if self.suppress_registration {
             // A definition in a certainly-dead branch does
             // not happen: an untracked name stays undefined.
@@ -3351,12 +3493,26 @@ impl Scanner {
             self.clear_caches();
         }
         let taint = self.body_taint(body, options.as_deref());
+        // An expanding body (%global, %define -e/-g) expands
+        // at definition time: capture what it expanded to
+        // against the current state, before this
+        // registration changes it.
+        let captured = expand.then(|| {
+            let state = ParamState::no_argument(options.is_some());
+            CapturedExpansion {
+                empty: self.text_is_empty_depth(body, &mut Vec::new(), &state, 0),
+                must_empty: self.text_must_be_empty(body, &mut Vec::new(), &state, 0),
+                fragments: self.text_fragments(body, 0, &mut Vec::new()),
+            }
+        });
         let registration = std::mem::take(&mut self.registration_level);
         self.body_levels.entry(name.to_owned()).or_default().push((
             body.to_owned(),
             options.clone(),
             conditional,
             registration,
+            captured,
+            local_scope,
         ));
         if conditional {
             self.tainted.entry(name.to_owned()).or_default().or(taint);
@@ -3447,7 +3603,9 @@ impl Scanner {
                         effects.changelog |= hazards.changelog.is_some();
                         effects.package |= hazards.package.is_some();
                         effects.include |= hazards.include;
-                        if name == "global" {
+                        if macro_definition(&text[index..])
+                            .is_some_and(|definition| definition.expand)
+                        {
                             effects.or(self.body_effects(line));
                         }
                     }
@@ -3493,12 +3651,15 @@ impl Scanner {
                         match (name, argument) {
                             ("define" | "global", Some(argument)) => {
                                 effects.defines = true;
-                                if let Some((_, body, _)) = brace_definition(argument) {
+                                if let Some(definition) =
+                                    brace_definition(argument, name == "global")
+                                {
+                                    let body = definition.body;
                                     let hazards = self.analyse(body, Position::Body);
                                     effects.changelog |= hazards.changelog.is_some();
                                     effects.package |= hazards.package.is_some();
                                     effects.include |= hazards.include;
-                                    if name == "global" {
+                                    if definition.expand {
                                         // The body expands at
                                         // definition time.
                                         effects.or(self.body_effects(body));
@@ -3594,6 +3755,146 @@ impl Scanner {
         effects
     }
 
+    /// Register a definition local to the innermost
+    /// parametric invocation scope: visible to invocations
+    /// inside the scope, restored away at its end. With no
+    /// scope open the name stays unregistered, as before.
+    fn register_local(
+        &mut self,
+        name: &str,
+        body: &str,
+        conditional: bool,
+        options: Option<String>,
+        expand: bool,
+    ) {
+        let Some((scope, frame)) = self.local_frames.last_mut() else {
+            return;
+        };
+        let scope = *scope;
+        if !frame.iter().any(|snapshot| snapshot.name == name) {
+            frame.push(LocalSnapshot {
+                name: name.to_owned(),
+                tainted: self.tainted.get(name).copied(),
+                bodies: self.bodies.get(name).cloned(),
+                parametric_bodies: self.parametric_bodies.get(name).cloned(),
+                body_levels: self.body_levels.get(name).cloned(),
+                defined: self.defined.contains(name),
+                defined_certain: self.defined_certain.contains(name),
+                undefined_certain: self.undefined_certain.contains(name),
+                maybe: self.maybe_names.contains(name),
+                uncertain: self.uncertain_names.contains(name),
+                conditional: self.conditional_names.contains(name),
+                tag_registered: self.tag_registered.contains(name),
+                underlying_gone: self.underlying_gone.contains(name),
+            });
+        }
+        self.register(name, body, conditional, options, expand, Some(scope));
+    }
+
+    fn push_local_frame(&mut self) {
+        let scope = self.next_local_scope;
+        self.next_local_scope += 1;
+        self.local_frames.push((scope, Vec::new()));
+    }
+
+    fn restore_snapshot(&mut self, snapshot: LocalSnapshot) {
+        let name = &snapshot.name;
+        match snapshot.tainted {
+            Some(taint) => {
+                self.tainted.insert(name.clone(), taint);
+            }
+            None => {
+                self.tainted.remove(name);
+            }
+        }
+        match snapshot.bodies {
+            Some(bodies) => {
+                self.bodies.insert(name.clone(), bodies);
+            }
+            None => {
+                self.bodies.remove(name);
+            }
+        }
+        match snapshot.parametric_bodies {
+            Some(bodies) => {
+                self.parametric_bodies.insert(name.clone(), bodies);
+            }
+            None => {
+                self.parametric_bodies.remove(name);
+            }
+        }
+        match snapshot.body_levels {
+            Some(levels) => {
+                self.body_levels.insert(name.clone(), levels);
+            }
+            None => {
+                self.body_levels.remove(name);
+            }
+        }
+        for (set, present) in [
+            (&mut self.defined, snapshot.defined),
+            (&mut self.defined_certain, snapshot.defined_certain),
+            (&mut self.undefined_certain, snapshot.undefined_certain),
+            (&mut self.maybe_names, snapshot.maybe),
+            (&mut self.uncertain_names, snapshot.uncertain),
+            (&mut self.conditional_names, snapshot.conditional),
+            (&mut self.tag_registered, snapshot.tag_registered),
+            (&mut self.underlying_gone, snapshot.underlying_gone),
+        ] {
+            if present {
+                set.insert(name.clone());
+            } else {
+                set.remove(name);
+            }
+        }
+    }
+
+    /// End the innermost parametric invocation scope.
+    /// Level provenance is carried on the level itself:
+    /// local levels of this scope above the last retained
+    /// (persistent or outer) level are restored away, a
+    /// local level under a persistent level stays on the
+    /// stack and resurfaces when the persistent level is
+    /// undefined, and undefines inside the scope have
+    /// already popped the actual levels they named.
+    fn restore_local_frame(&mut self) {
+        let Some((scope, frame)) = self.local_frames.pop() else {
+            return;
+        };
+        if frame.is_empty() {
+            return;
+        }
+        for snapshot in frame.into_iter().rev() {
+            let current = self
+                .body_levels
+                .get(&snapshot.name)
+                .cloned()
+                .unwrap_or_default();
+            if current.is_empty() {
+                // Every level was undefined inside the
+                // scope; that state already stands.
+                continue;
+            }
+            let keep = current
+                .iter()
+                .rposition(|level| level.5 != Some(scope))
+                .map_or(0, |index| index + 1);
+            if keep == 0 {
+                // Only this scope's local levels remain:
+                // the shadowed state is restored.
+                self.restore_snapshot(snapshot);
+                continue;
+            }
+            if keep < current.len() {
+                let final_levels = current[..keep].to_vec();
+                self.body_levels
+                    .insert(snapshot.name.clone(), final_levels.clone());
+                self.restore_levels(&snapshot.name, &final_levels);
+            }
+        }
+        self.clear_caches();
+    }
+
     /// Register definitions and undefinitions anywhere in
     /// `text`, brace and plain alike: rpm executes plain
     /// `%define`/`%global` wherever expansion reaches them,
@@ -3636,19 +3937,41 @@ impl Scanner {
                 }
                 ConstructKind::Plain { name } => match name {
                     "define" | "global" => {
-                        if name == "define" && self.local_define_depth.get() > 0 {
-                            // Local to the parametric invocation.
-                        } else if let Some(definition) = macro_definition(&text[index..]) {
+                        if let Some(definition) = macro_definition(&text[index..]) {
+                            // A plain %define inside a parametric
+                            // body is local to the invocation;
+                            // %global and %define -g persist. An
+                            // expanding local body (%define -e)
+                            // still expands at definition time,
+                            // so its side effects -- a persistent
+                            // nested definition included --
+                            // register before the local name is
+                            // suppressed.
+                            let local = name == "define"
+                                && !definition.global
+                                && self.local_define_depth.get() > 0;
                             let body = definition_body_lines(definition.body);
-                            if definition.global {
+                            if definition.expand {
                                 self.register_side_effects(body, true);
                             }
-                            self.register(
-                                &definition.name,
-                                body,
-                                conditional,
-                                definition.options.clone(),
-                            );
+                            if local {
+                                self.register_local(
+                                    &definition.name,
+                                    body,
+                                    conditional,
+                                    definition.options.clone(),
+                                    definition.expand,
+                                );
+                            } else {
+                                self.register(
+                                    &definition.name,
+                                    body,
+                                    conditional,
+                                    definition.options.clone(),
+                                    definition.expand,
+                                    None,
+                                );
+                            }
                         }
                         // The definition body is the rest of
                         // the line plus its continuation
@@ -3706,7 +4029,15 @@ impl Scanner {
                                     .flatten();
                                 let parametric =
                                     options.is_some() || self.body_parametric(name, body_index);
-                                let substituted = substitute_params(
+                                // The outer definition's
+                                // continuation join leaves a
+                                // newline in the stored body,
+                                // not a definition-body
+                                // continuation: a plain
+                                // definition in the expansion
+                                // ends at that newline and the
+                                // next line executes.
+                                let substituted = joined_continuations(&substitute_params(
                                     body,
                                     name,
                                     if parametric {
@@ -3716,15 +4047,17 @@ impl Scanner {
                                     },
                                     Some(argument),
                                     false,
-                                );
+                                ));
                                 if parametric {
                                     self.local_define_depth
                                         .set(self.local_define_depth.get() + 1);
+                                    self.push_local_frame();
                                 }
                                 self.register_side_effects(&substituted, conditional);
                                 if parametric {
                                     self.local_define_depth
                                         .set(self.local_define_depth.get() - 1);
+                                    self.restore_local_frame();
                                 }
                             }
                         }
@@ -3736,13 +4069,35 @@ impl Scanner {
                     argument,
                 } => match (name, argument) {
                     ("define" | "global", Some(argument)) if !is_conditional => {
-                        if name == "define" && self.local_define_depth.get() > 0 {
-                            // Local to the parametric invocation.
-                        } else if let Some((defined, body, options)) = brace_definition(argument) {
-                            if name == "global" {
-                                self.register_side_effects(body, true);
+                        if let Some(definition) = brace_definition(argument, name == "global") {
+                            // As the plain arm: an expanding
+                            // local body registers its side
+                            // effects before the local name is
+                            // suppressed.
+                            let local = name == "define"
+                                && !definition.global
+                                && self.local_define_depth.get() > 0;
+                            if definition.expand {
+                                self.register_side_effects(definition.body, true);
                             }
-                            self.register(&defined, body, conditional || is_conditional, options);
+                            if local {
+                                self.register_local(
+                                    &definition.name,
+                                    definition.body,
+                                    conditional || is_conditional,
+                                    definition.options.clone(),
+                                    definition.expand,
+                                );
+                            } else {
+                                self.register(
+                                    &definition.name,
+                                    definition.body,
+                                    conditional || is_conditional,
+                                    definition.options.clone(),
+                                    definition.expand,
+                                    None,
+                                );
+                            }
                         }
                     }
                     ("undefine", Some(argument)) if !is_conditional => {
@@ -3789,7 +4144,7 @@ impl Scanner {
                                         .flatten();
                                     let parametric =
                                         options.is_some() || self.body_parametric(name, body_index);
-                                    let substituted = substitute_params(
+                                    let substituted = joined_continuations(&substitute_params(
                                         body,
                                         name,
                                         if parametric {
@@ -3799,13 +4154,14 @@ impl Scanner {
                                         },
                                         argument,
                                         true,
-                                    );
+                                    ));
                                     // A parametric body's plain
                                     // definitions are local; only
                                     // %global persists.
                                     if parametric {
                                         self.local_define_depth
                                             .set(self.local_define_depth.get() + 1);
+                                        self.push_local_frame();
                                     }
                                     self.register_side_effects(
                                         &substituted,
@@ -3814,6 +4170,7 @@ impl Scanner {
                                     if parametric {
                                         self.local_define_depth
                                             .set(self.local_define_depth.get() - 1);
+                                        self.restore_local_frame();
                                     }
                                 }
                             }
@@ -3861,9 +4218,10 @@ impl Scanner {
         let body = trim_ascii_start(&trimmed[1..]);
         if let Some(definition) = macro_definition(body) {
             let conditional = self.registration_conditional();
-            if definition.global {
-                // A comment %global body expands at
-                // definition time like a %global line.
+            if definition.expand {
+                // A comment expanding body (%global,
+                // %define -e/-g) expands at definition time
+                // like a %global line.
                 self.register_side_effects(definition.body, true);
                 hazards.merge(self.executed_global_hazards(definition.body));
             }
@@ -3872,6 +4230,8 @@ impl Scanner {
                 definition.body,
                 conditional,
                 definition.options.clone(),
+                definition.expand,
+                None,
             );
             return hazards;
         }
@@ -3974,8 +4334,9 @@ impl Scanner {
                     if name == "load" {
                         hazards.add_include("%load".to_owned());
                     }
-                    if name == "global"
+                    if matches!(name, "define" | "global")
                         && let Some(definition) = macro_definition(&text[index..])
+                        && definition.expand
                     {
                         hazards.merge(self.executed_global_hazards(definition.body));
                     }
@@ -4008,12 +4369,15 @@ impl Scanner {
                         }
                     } else {
                         match (name, argument) {
-                            ("global", Some(argument)) => {
-                                if let Some((_, body, _)) = brace_definition(argument) {
-                                    hazards.merge(self.executed_global_hazards(body));
+                            ("define" | "global", Some(argument)) => {
+                                if let Some(definition) =
+                                    brace_definition(argument, name == "global")
+                                    && definition.expand
+                                {
+                                    hazards.merge(self.executed_global_hazards(definition.body));
                                 }
                             }
-                            ("define" | "undefine", _) => {}
+                            ("undefine", _) => {}
                             ("load", Some(_)) => {
                                 hazards.add_include("%{load:...}".to_owned());
                             }
@@ -4586,7 +4950,15 @@ impl Scanner {
                         visited.push((*name).to_owned());
                         let empty = self.bodies.get(*name).is_some_and(|bodies| {
                             bodies.iter().enumerate().any(|(index, body)| {
-                                self.text_is_empty_depth(body, visited, &states[index], depth + 1)
+                                match self.captured_expansion(name, index) {
+                                    Some(captured) => captured.empty,
+                                    None => self.text_is_empty_depth(
+                                        body,
+                                        visited,
+                                        &states[index],
+                                        depth + 1,
+                                    ),
+                                }
                             })
                         });
                         visited.pop();
@@ -4744,7 +5116,15 @@ impl Scanner {
                         visited.push((*name).to_owned());
                         let empty = self.bodies.get(*name).is_some_and(|bodies| {
                             bodies.iter().enumerate().all(|(index, body)| {
-                                self.text_must_be_empty(body, visited, &states[index], depth + 1)
+                                match self.captured_expansion(name, index) {
+                                    Some(captured) => captured.must_empty,
+                                    None => self.text_must_be_empty(
+                                        body,
+                                        visited,
+                                        &states[index],
+                                        depth + 1,
+                                    ),
+                                }
                             })
                         });
                         visited.pop();
@@ -4794,7 +5174,10 @@ impl Scanner {
         visited.push(name.to_owned());
         let empty = bodies.iter().enumerate().all(|(index, body)| {
             let state = ParamState::no_argument(self.body_parametric(name, index));
-            self.text_must_be_empty(body, visited, &state, depth + 1)
+            match self.captured_expansion(name, index) {
+                Some(captured) => captured.must_empty,
+                None => self.text_must_be_empty(body, visited, &state, depth + 1),
+            }
         });
         visited.pop();
         if self.cycle_hits.get() == cycle_hits {
@@ -4845,11 +5228,17 @@ impl Scanner {
         visited.push(name.to_owned());
         let empty = if must {
             bodies.iter().enumerate().all(|(index, body)| {
-                self.text_must_be_empty(body, visited, &states[index], depth + 1)
+                match self.captured_expansion(name, index) {
+                    Some(captured) => captured.must_empty,
+                    None => self.text_must_be_empty(body, visited, &states[index], depth + 1),
+                }
             })
         } else {
             bodies.iter().enumerate().any(|(index, body)| {
-                self.text_is_empty_depth(body, visited, &states[index], depth + 1)
+                match self.captured_expansion(name, index) {
+                    Some(captured) => captured.empty,
+                    None => self.text_is_empty_depth(body, visited, &states[index], depth + 1),
+                }
             })
         };
         visited.pop();
@@ -4973,6 +5362,18 @@ impl Scanner {
     /// Whether any tracked body of `name` can expand to
     /// nothing. A conditional definition may or may not
     /// take effect, so can-be-empty is any body, not all.
+    /// The definition-time expansion capture for the
+    /// tracked body at `index`, when that body was an
+    /// expanding definition. Tracked bodies are the last
+    /// levels of the stack: an unconditional definition
+    /// replaces the bodies while its level stacks.
+    fn captured_expansion(&self, name: &str, index: usize) -> Option<&CapturedExpansion> {
+        let bodies = self.bodies.get(name)?;
+        let levels = self.body_levels.get(name)?;
+        let offset = levels.len().saturating_sub(bodies.len());
+        levels.get(offset + index)?.4.as_ref()
+    }
+
     fn body_is_empty_depth(&self, name: &str, visited: &mut Vec<String>, depth: usize) -> bool {
         if self.tick() {
             return true;
@@ -4996,7 +5397,10 @@ impl Scanner {
         visited.push(name.to_owned());
         let empty = bodies.iter().enumerate().any(|(index, body)| {
             let state = ParamState::no_argument(self.body_parametric(name, index));
-            self.text_is_empty_depth(body, visited, &state, depth + 1)
+            match self.captured_expansion(name, index) {
+                Some(captured) => captured.empty,
+                None => self.text_is_empty_depth(body, visited, &state, depth + 1),
+            }
         });
         visited.pop();
         if self.cycle_hits.get() == cycle_hits {
@@ -5158,9 +5562,20 @@ impl Scanner {
         }
         let mut segments: Vec<Segment> = Vec::new();
         let mut index = 0;
+        // Whether everything before the current sequence on
+        // the line can expand to nothing. Literal prefix text
+        // (`- %%define ...` in a changelog entry) puts the
+        // sequence midline, where an escaped name is literal
+        // text rpm never rescans into a directive; only a
+        // sequence a header rescan can reach composes a name.
+        let mut prefix_can_empty = true;
+        let mut sequence_prefix_can_empty = true;
         macro_rules! evaluate {
             () => {
                 if !segments.is_empty() {
+                    if first_only && !sequence_prefix_can_empty {
+                        return hazards;
+                    }
                     let mut prefix_can_empty = true;
                     for start in 0..segments.len() {
                         if start > 0 && !segments[start - 1].can_empty {
@@ -5205,6 +5620,9 @@ impl Scanner {
                     option_reference(tail).map(|(_, _, consumed)| consumed)
                 };
                 if let Some(consumed) = parameter_len {
+                    if segments.is_empty() {
+                        sequence_prefix_can_empty = prefix_can_empty;
+                    }
                     segments.push(Segment {
                         fragments: String::new(),
                         percent: true,
@@ -5221,6 +5639,9 @@ impl Scanner {
                             // `%-` expands to nothing and
                             // glues the next name into
                             // header position.
+                            if segments.is_empty() {
+                                sequence_prefix_can_empty = prefix_can_empty;
+                            }
                             segments.push(Segment {
                                 fragments: String::new(),
                                 percent: true,
@@ -5229,12 +5650,16 @@ impl Scanner {
                             });
                         } else {
                             evaluate!();
+                            prefix_can_empty = false;
                         }
                     }
                     ConstructKind::Escaped => {
                         // `%%` contributes the percent a
                         // composed name needs; the fragments
                         // after it spell the name.
+                        if segments.is_empty() {
+                            sequence_prefix_can_empty = prefix_can_empty;
+                        }
                         segments.push(Segment {
                             fragments: String::new(),
                             percent: true,
@@ -5250,6 +5675,10 @@ impl Scanner {
                             &text[index..construct.end],
                             &mut Vec::new(),
                         );
+                        if segments.is_empty() {
+                            sequence_prefix_can_empty = prefix_can_empty;
+                        }
+                        prefix_can_empty &= can_empty;
                         segments.push(Segment {
                             fragments: text_fragments,
                             percent,
@@ -5257,6 +5686,9 @@ impl Scanner {
                             literal: false,
                         });
                     }
+                }
+                if matches!(construct.kind, ConstructKind::Escaped) {
+                    prefix_can_empty = false;
                 }
                 index = construct.end.max(index + 1);
             } else if byte.is_ascii_alphanumeric() || byte == b'_' {
@@ -5267,6 +5699,10 @@ impl Scanner {
                 {
                     index += 1;
                 }
+                if segments.is_empty() {
+                    sequence_prefix_can_empty = prefix_can_empty;
+                }
+                prefix_can_empty = false;
                 segments.push(Segment {
                     fragments: text[start..index].to_ascii_lowercase(),
                     percent: false,
@@ -5275,6 +5711,12 @@ impl Scanner {
                 });
             } else {
                 evaluate!();
+                if byte == b'\n' {
+                    // A new line is a new header position.
+                    prefix_can_empty = true;
+                } else if !is_rpm_whitespace(byte as char) {
+                    prefix_can_empty = false;
+                }
                 index += 1;
             }
         }
@@ -5449,8 +5891,11 @@ impl Scanner {
         visited.push(name.to_owned());
         let mut fragments = String::new();
         let mut percent = false;
-        for body in bodies {
-            let (body_fragments, body_percent) = self.text_fragments(body, depth + 1, visited);
+        for (index, body) in bodies.iter().enumerate() {
+            let (body_fragments, body_percent) = match self.captured_expansion(name, index) {
+                Some(captured) => captured.fragments.clone(),
+                None => self.text_fragments(body, depth + 1, visited),
+            };
             fragments.push_str(&body_fragments);
             percent |= body_percent;
         }
@@ -5545,9 +5990,11 @@ impl Scanner {
             hazards.add_include("%load".to_owned());
             return;
         }
-        if name == "global" && position != Position::Body {
+        if matches!(name, "define" | "global") && position != Position::Body {
             let text = format!("%{name}{rest}");
-            if let Some(definition) = macro_definition(&text) {
+            if let Some(definition) = macro_definition(&text)
+                && definition.expand
+            {
                 hazards.merge(self.executed_global_hazards(definition.body));
             }
         }
@@ -5708,11 +6155,11 @@ impl Scanner {
                 // A %global body expands at definition time,
                 // so its executed hazards count wherever the
                 // definition sits.
-                if let Some((_, body, _)) = brace_definition(argument) {
+                if let Some(definition) = brace_definition(argument, name == "global") {
                     if position == Position::Body {
-                        hazards.merge(self.analyse(body, Position::Body));
-                    } else if name == "global" {
-                        hazards.merge(self.executed_global_hazards(body));
+                        hazards.merge(self.analyse(definition.body, Position::Body));
+                    } else if definition.expand {
+                        hazards.merge(self.executed_global_hazards(definition.body));
                     }
                 }
             }
@@ -6153,8 +6600,12 @@ impl Scanner {
 
 /// A brace definition argument (`name body`, parametric
 /// forms included): the defined name and its body.
-fn brace_definition(argument: &str) -> Option<(String, &str, Option<String>)> {
-    let argument = trim_separator_start(argument);
+fn brace_definition(argument: &str, global_keyword: bool) -> Option<Definition<'_>> {
+    let (argument, expand, option_global) = if global_keyword {
+        (trim_separator_start(argument), false, false)
+    } else {
+        skip_define_options(argument)
+    };
     let end = argument
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(argument.len());
@@ -6171,7 +6622,13 @@ fn brace_definition(argument: &str) -> Option<(String, &str, Option<String>)> {
     } else {
         (trim_separator_start(tail), None)
     };
-    Some((name.to_owned(), body, options))
+    Some(Definition {
+        name: name.to_owned(),
+        body,
+        global: global_keyword || option_global,
+        expand: global_keyword || expand || option_global,
+        options,
+    })
 }
 
 /// Whether every character of `needle` appears in
@@ -6262,6 +6719,172 @@ mod tests {
             "%define setter %{define:subpkg %package sub}\nSummary: demo %setter\n%subpkg\n",
         ));
         assert!(package, "setter package form");
+    }
+
+    #[test]
+    fn option_bearing_define_registers() {
+        // %define -e/-g (combined, separate, glued, brace,
+        // comment) defines its name like the plain form, and
+        // its body expands at definition time like %global.
+        for form in [
+            "%define -e subpkg %package sub\n%subpkg\n",
+            "%define -g subpkg %package sub\n%subpkg\n",
+            "%define -eg subpkg %package sub\n%subpkg\n",
+            "%define -e -g subpkg %package sub\n%subpkg\n",
+            "%define-e subpkg %package sub\n%subpkg\n",
+            "%{define:-e subpkg %package sub}\n%subpkg\n",
+            "# %define -e subpkg %package sub\n%subpkg\n",
+        ] {
+            let (_, package, _) = hazards(&spec(form));
+            assert!(package, "package hazard for {form:?}");
+        }
+        for form in [
+            "%define -e x %{define:oldlog %changelog}\n%oldlog\n- old\n",
+            "%define -g x %{define:oldlog %changelog}\n%oldlog\n- old\n",
+            "%define-eg x %{define:oldlog %changelog}\n%oldlog\n- old\n",
+            "%{define:-e x %{define:oldlog %changelog}}\n%oldlog\n- old\n",
+            "# %define -e x %{define:oldlog %changelog}\n%oldlog\n- old\n",
+            // A -g definition inside a parametric body is
+            // global: it persists past the invocation, where
+            // a plain %define there stays local.
+            "%define setter(x) %define -g inner %changelog\n\
+             %setter y\n%inner\n- old\n",
+            "%define setter(x) %{define:-g inner %changelog}\n\
+             %setter y\n%inner\n- old\n",
+        ] {
+            let (changelog, _, _) = hazards(&spec(form));
+            assert!(changelog, "changelog hazard for {form:?}");
+        }
+    }
+
+    #[test]
+    fn local_define_scope_registers_persistent_nested() {
+        // A local expanding definition inside a parametric
+        // invocation still expands its body at definition
+        // time: a persistent nested definition in that body
+        // registers, plain and brace alike, even though the
+        // local name itself does not persist.
+        for form in [
+            "%define setter(x) %define -e inner %{global:oldlog %changelog}\n%setter y\n%oldlog\n- old\n",
+            "%define setter(x) %{define:-e inner %{global:oldlog %changelog}}\n%{setter:y}\n%oldlog\n- old\n",
+            "%define setter(x) %define -e inner %global oldlog %changelog\n%setter y\n%oldlog\n- old\n",
+        ] {
+            let (changelog, _, _) = hazards(&spec(form));
+            assert!(changelog, "changelog hazard for {form:?}");
+        }
+        for form in [
+            "%define setter(x) %define -e inner %{global:e %{nil}}\n%setter y\n%{e} %include file\n",
+            "%define setter(x) %{define:-e inner %{global:e %{nil}}}\n%{setter:y}\n%{e} %include file\n",
+            "%define setter(x) %define -e inner %define -e inner2 %{global:e %{nil}}\n%setter y\n%{e} %include file\n",
+            "%define setter(x) %define -e inner %{global:e %{nil}}\n# %setter y\n%{e} %include file\n",
+        ] {
+            let (_, _, include) = hazards(&spec(form));
+            assert!(include, "include hazard for {form:?}");
+        }
+        // A non-expanding local definition invoked inside
+        // the same parametric scope executes there: a
+        // persistent nested definition in its body
+        // registers, plain and brace alike.
+        for form in [
+            "%define setter(x) %{define:inner %{global:e %{nil}}}%{inner}\n%{setter:y}\n%{e} %include file\n",
+            "%define setter(x) %{define:inner %{global:e %{nil}}}%{?inner:%{inner}}\n%{setter:y}\n%{e} %include file\n",
+            "%define setter(x) %{define:inner(y) %{global:e %{nil}}}%{inner:z}\n%{setter:y}\n%{e} %include file\n",
+            "%define setter(x) %{define:inner %{nil}}%{global:inner %{nil}}\n%{setter:y}\n%{inner} %include file\n",
+        ] {
+            let (_, _, include) = hazards(&spec(form));
+            assert!(include, "include hazard for {form:?}");
+        }
+        // The local name itself still does not persist: an
+        // inner defined only inside the invocation is gone
+        // after it, and a shadowed outer definition is
+        // restored.
+        assert_eq!(
+            hazards(&spec(
+                "%define setter(x) %{define:inner %{global:e %{nil}}}%{inner}\n%{setter:y}\n%{inner} %include file\n"
+            )),
+            (false, false, false)
+        );
+        let (_, _, include) = hazards(&spec(
+            "%define inner %{nil}\n%define setter(x) %{define:inner %changelog}\n%{setter:y}\n%{inner} %include file\n",
+        ));
+        assert!(include, "shadowed outer definition restored");
+        // A plain local definition invoked on the
+        // continuation line of the parametric body executes
+        // in scope: the outer definition's continuation
+        // join leaves a newline, not a definition-body
+        // continuation, in the expansion.
+        for form in [
+            "%define setter(x) %define inner %{global:e %{nil}} \\\n%inner\n%setter y\n%{e} %include file\n",
+            "%define setter(x) %define inner %{global:e %{nil}} \\\n%{inner}\n%setter y\n%{e} %include file\n",
+        ] {
+            let (_, _, include) = hazards(&spec(form));
+            assert!(include, "include hazard for {form:?}");
+        }
+        // A persistent definition over a local retains the
+        // local level under it: undefining the persistent
+        // level resurfaces the local body.
+        let (_, _, include) = hazards(&spec(
+            "%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%undefine inner\n%{inner} %include file\n",
+        ));
+        assert!(include, "local level resurfaces after undefine");
+        assert_eq!(
+            hazards(&spec(
+                "%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%{inner} %include file\n"
+            )),
+            (false, false, false),
+            "persistent level is the active body"
+        );
+        // An expanding definition captures its body's
+        // emptiness at definition time: a local (or later
+        // undefined/redefined) name it referenced does not
+        // change the captured value.
+        for form in [
+            "%define setter(x) %{define:inner %{nil}}%{global:alias %{inner}}\n%{setter:y}\n%{alias} %include file\n",
+            "%define inner %{nil}\n%global alias %{inner}\n%undefine inner\n%{alias} %include file\n",
+            "%define inner %{nil}\n%global alias %{inner}\n%define inner x\n%{alias} %include file\n",
+            "%define inner %{nil}\n%global alias %inc%{inner}\n%define inner x\n%{alias}lude file\n",
+        ] {
+            let (_, _, include) = hazards(&spec(form));
+            assert!(include, "include hazard for {form:?}");
+        }
+        // Stack provenance is carried on the level: an
+        // undefine inside the scope pops the actual local
+        // level, and a persistent definition after it is
+        // the active body past the scope.
+        let (_, _, include) = hazards(&spec(
+            "%define setter(x) %{define:inner %{nil}}%{undefine:inner}%{global:inner %{nil}}\n%{setter:y}\n%{inner} %include file\n",
+        ));
+        assert!(include, "persistent level after in-scope undefine");
+        // Captured expansion replaces body judgement: an
+        // expanding body that captured a non-empty value
+        // stays non-empty when the referenced name is
+        // later redefined empty.
+        assert_eq!(
+            hazards(&spec(
+                "%define inner x\n%global alias %{inner}\n%define inner %{nil}\n%{alias} %include file\n"
+            )),
+            (false, false, false),
+            "captured non-empty value stands"
+        );
+        // An odd backslash run past one is an escaped
+        // backslash plus a continuation join: the next
+        // line is definition body, not an invocation.
+        assert_eq!(
+            hazards(&spec(
+                "%define setter(x) %define inner %{global:e %{nil}} \\\\\n%inner\n%setter y\n%{e} %include file\n"
+            )),
+            (false, false, false),
+            "escaped backslash continuation joins body"
+        );
+        // A plain nested definition in that expanding body
+        // is still local to the parametric invocation: it
+        // does not persist past it.
+        for form in [
+            "%define setter(x) %define -e inner %{define:e %{nil}}\n%setter y\n%{e} %include file\n",
+            "%define setter(x) %{define:-e inner %{define:e %{nil}}}\n%{setter:y}\n%{e} %include file\n",
+        ] {
+            assert_eq!(hazards(&spec(form)), (false, false, false), "{form:?}");
+        }
     }
 
     #[test]
@@ -7365,6 +7988,9 @@ mod tests {
             ("x %{nil} %if 0\n%package sub\n%endif\n", 2, None, None, false), // an-text-prefix
             ("%%changelog\n- x\n", 0, Some((HazardKind::SplicedName, "%changelog")), None, false), // an-escaped-header
             ("Summary: %%changelog\n", 0, None, None, false), // an-escaped-midline
+            ("- %%define flavor evil\n", 0, None, None, false), // an-escaped-bullet
+            ("- %%package sub\n", 0, None, None, false), // an-escaped-bullet-pkg
+            ("%changelog\n* Mon Jan 01 2024 A <a@b> - 1-1\n- %%define flavor evil\n", 2, None, None, false), // an-escaped-changelog
             ("%%package sub\n", 0, None, Some((HazardKind::SplicedName, "%package")), false), // an-escaped-pkg
             ("%%include f\n", 0, Some((HazardKind::Include, "%include")), None, true), // an-escaped-include
             ("%%if 0\n%package sub\n%endif\n", 0, Some((HazardKind::SplicedName, "%if")), Some((HazardKind::SplicedName, "%if")), false), // an-escaped-directive

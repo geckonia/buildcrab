@@ -317,135 +317,23 @@ impl RpmBackend {
         // request layout, distro macros, caller defines/features.
         let mut config = self.config.clone();
         config.set_topdir(topdir_from_layout(request)?)?;
-        // Only `macros`, `optflags`, `release`, and
-        // `buildflags` are applied; every other
-        // setting is refused naming the key, never dropped
-        // unverified. Solver-side buildconfig directives belong
-        // in the resolved dependency set the caller sends.
-        let mut distro_release: Option<&str> = None;
-        let mut distro_optflags: Option<String> = None;
-        for (key, values) in request.distro().settings() {
-            match key.as_str() {
-                "macros" => {
-                    if values.iter().all(|value| value.trim_ascii().is_empty()) {
-                        return Err(BackendError::Unsupported(
-                            "distro setting \"macros\" carries no macro definitions".into(),
-                        ));
-                    }
-                    // Values are physical macro lines; parse
-                    // them joined so backslash continuations
-                    // stay one definition.
-                    let macros = MacroSet::parse_rpmmacros(&format!("{}\n", values.join("\n")))?;
-                    config.macros_mut().merge(&macros);
-                }
-                "release" => {
-                    let [setting] = values.as_slice() else {
-                        return Err(BackendError::Unsupported(
-                            "distro setting \"release\" must carry exactly one value".into(),
-                        ));
-                    };
-                    if setting.contains('<') {
-                        // A buildconfig Release template
-                        // (`<CI_CNT>.<B_CNT>`): honoured against
-                        // the scheduler-substituted concrete
-                        // request release it must match, never
-                        // stamped or defined as-is.
-                        match request.release() {
-                            Some(release) if release_template_matches(setting, release) => {}
-                            Some(_) => {
-                                return Err(BackendError::Unsupported(
-                                    "request release does not match the distro release \
-                                     template; refusing"
-                                        .into(),
-                                ));
-                            }
-                            None => {
-                                return Err(BackendError::Unsupported(
-                                    "distro release is a template needing the \
-                                     scheduler-substituted concrete release; refusing"
-                                        .into(),
-                                ));
-                            }
-                        }
-                    } else {
-                        if let Some(release) = request.release()
-                            && setting != release
-                        {
-                            return Err(BackendError::Unsupported(
-                                "distro release setting conflicts with the request release".into(),
-                            ));
-                        }
-                        distro_release = Some(setting);
-                    }
-                }
-                "optflags" => {
-                    let [setting] = values.as_slice() else {
-                        return Err(BackendError::Unsupported(
-                            "distro setting \"optflags\" must carry exactly one value".into(),
-                        ));
-                    };
-                    // rpmrc form: `<arch> <flags>`. The arch
-                    // must be the request arch; flags are
-                    // rpmrc text carried verbatim into
-                    // ~/.rpmrc, never echoed on refusal.
-                    let (arch, flags) = setting
-                        .split_once(|c: char| c.is_ascii_whitespace())
-                        .map(|(arch, flags)| (arch, flags.trim_ascii()))
-                        .unwrap_or((setting.as_str(), ""));
-                    if arch != request.arch() || flags.is_empty() || flags.contains('\n') {
-                        return Err(BackendError::Unsupported(
-                            "distro optflags do not name the request arch with flags; refusing"
-                                .into(),
-                        ));
-                    }
-                    distro_optflags = Some(setting.clone());
-                }
-                "buildflags" => validate_buildflags(request, values)?,
-                _ => {
-                    return Err(BackendError::Unsupported(format!(
-                        "distro setting {key:?} is not supported by this backend"
-                    )));
-                }
-            }
-        }
-        for define in request.defines() {
-            let (name, value) = match define.split_once([' ', '\t']) {
-                Some((name, value)) => (name, value.trim_ascii()),
-                None => (define.as_str(), ""),
-            };
-            config.macros_mut().define(name, value)?;
-        }
-        let effective_release = request.release().or(distro_release);
-        if let Some(release) = effective_release {
-            buildcrab_core::contract::validate_canonical_release(release)
-                .map_err(|error| BackendError::Unsupported(error.to_string()))?;
-            config.macros_mut().define("release", release)?;
-        }
-        for feature in request.with_features() {
-            config.with_feature(feature.clone())?;
-        }
-        for feature in request.without_features() {
-            config.without_feature(feature.clone())?;
-        }
+        // Distro settings, defines, release, and features are
+        // applied through the shared value validation: see
+        // `apply_request_values`.
+        let (distro_optflags, effective_release) = apply_request_values(&mut config, request)?;
+        let effective_release = effective_release.as_deref();
         if request.checks() == Some(false) {
             config.set_nocheck(true);
         }
         if let Some(jobs) = request.jobs() {
             config.set_jobs(Some(jobs));
         }
-        // Metadata stamps, each consumed: disturl/vcs are rpm
-        // macros, incarnation/buildtime/disturl/release render
-        // into the stock `.buildenv` config file below, the
+        // Metadata stamps are applied in `apply_request_values`
+        // above (disturl/vcs macros, host-arch refusal);
+        // incarnation/buildtime/disturl/release render into
+        // the stock `.buildenv` config file below and the
         // package stamp substitutes `@OBS_PACKAGE@` in the
-        // recipe, and a host arch differing from the target is
-        // a cross build and refuses.
-        validate_metadata(request)?;
-        if let Some(disturl) = request.metadata().disturl() {
-            config.macros_mut().define("disturl", disturl)?;
-        }
-        if let Some(vcs) = request.metadata().vcs() {
-            config.macros_mut().define("vcs", vcs)?;
-        }
+        // recipe.
         // A dangling distro continuation would swallow the
         // plan's own appended macro lines into its body;
         // refuse it before appending anything.
@@ -915,6 +803,158 @@ impl RpmBackend {
         let summary = parse_spec(&source)?;
         self.declaration(request, &summary)
     }
+}
+
+/// Apply the request values this backend advertises support
+/// for — metadata stamps, changelog text, distro settings,
+/// defines, release, build-condition features — to
+/// `config`, refusing every value that cannot
+/// be honoured naming it. Shared by `plan` (which applies to
+/// the build config) and `validate_init` (which applies to a
+/// scratch clone and discards it), so an unhonourable value
+/// refuses at init, before an adapter touches the build
+/// root, and the two surfaces cannot drift. Returns the
+/// distro optflags line and the effective release.
+fn apply_request_values(
+    config: &mut RpmConfig,
+    request: &BuildRequest,
+) -> Result<(Option<String>, Option<String>), BackendError> {
+    // Metadata stamps: a host arch differing from the target
+    // is a cross build and refuses. Changelog text is
+    // validated in its pure form here; stamping it into the
+    // recipe stays plan work. The disturl/vcs macro defines
+    // land at the end, below.
+    validate_metadata(request)?;
+    if let Some(changelog) = request.changelog() {
+        changelog::validate_changelog_text(changelog)?;
+    }
+    // Only `macros`, `optflags`, `release`, and
+    // `buildflags` are applied; every other
+    // setting is refused naming the key, never dropped
+    // unverified. Solver-side buildconfig directives belong
+    // in the resolved dependency set the caller sends.
+    let mut distro_release: Option<&str> = None;
+    let mut distro_optflags: Option<String> = None;
+    for (key, values) in request.distro().settings() {
+        match key.as_str() {
+            "macros" => {
+                if values.iter().all(|value| value.trim_ascii().is_empty()) {
+                    return Err(BackendError::Unsupported(
+                        "distro setting \"macros\" carries no macro definitions".into(),
+                    ));
+                }
+                // Values are physical macro lines; parse
+                // them joined so backslash continuations
+                // stay one definition.
+                let macros = MacroSet::parse_rpmmacros(&format!("{}\n", values.join("\n")))?;
+                config.macros_mut().merge(&macros);
+            }
+            "release" => {
+                let [setting] = values.as_slice() else {
+                    return Err(BackendError::Unsupported(
+                        "distro setting \"release\" must carry exactly one value".into(),
+                    ));
+                };
+                if setting.contains('<') {
+                    // A buildconfig Release template
+                    // (`<CI_CNT>.<B_CNT>`): honoured against
+                    // the scheduler-substituted concrete
+                    // request release it must match, never
+                    // stamped or defined as-is.
+                    match request.release() {
+                        Some(release) if release_template_matches(setting, release) => {}
+                        Some(_) => {
+                            return Err(BackendError::Unsupported(
+                                "request release does not match the distro release \
+                                 template; refusing"
+                                    .into(),
+                            ));
+                        }
+                        None => {
+                            return Err(BackendError::Unsupported(
+                                "distro release is a template needing the \
+                                 scheduler-substituted concrete release; refusing"
+                                    .into(),
+                            ));
+                        }
+                    }
+                } else {
+                    if let Some(release) = request.release()
+                        && setting != release
+                    {
+                        return Err(BackendError::Unsupported(
+                            "distro release setting conflicts with the request release".into(),
+                        ));
+                    }
+                    distro_release = Some(setting);
+                }
+            }
+            "optflags" => {
+                let [setting] = values.as_slice() else {
+                    return Err(BackendError::Unsupported(
+                        "distro setting \"optflags\" must carry exactly one value".into(),
+                    ));
+                };
+                // rpmrc form: `<arch> <flags>`. The arch
+                // must be the request arch; flags are
+                // rpmrc text carried verbatim into
+                // ~/.rpmrc, never echoed on refusal.
+                let (arch, flags) = setting
+                    .split_once(|c: char| c.is_ascii_whitespace())
+                    .map(|(arch, flags)| (arch, flags.trim_ascii()))
+                    .unwrap_or((setting.as_str(), ""));
+                if arch != request.arch() || flags.is_empty() || flags.contains('\n') {
+                    return Err(BackendError::Unsupported(
+                        "distro optflags do not name the request arch with flags; refusing".into(),
+                    ));
+                }
+                distro_optflags = Some(setting.clone());
+            }
+            "buildflags" => validate_buildflags(request, values)?,
+            _ => {
+                return Err(BackendError::Unsupported(format!(
+                    "distro setting {key:?} is not supported by this backend"
+                )));
+            }
+        }
+    }
+    for define in request.defines() {
+        let (name, value) = match define.split_once([' ', '\t']) {
+            Some((name, value)) => (name, value.trim_ascii()),
+            None => (define.as_str(), ""),
+        };
+        config.macros_mut().define(name, value)?;
+    }
+    let effective_release = request.release().or(distro_release).map(str::to_owned);
+    if let Some(release) = effective_release.as_deref() {
+        buildcrab_core::contract::validate_canonical_release(release)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+        config.macros_mut().define("release", release)?;
+    }
+    for feature in request.with_features() {
+        config.with_feature(feature.clone())?;
+    }
+    for feature in request.without_features() {
+        config.without_feature(feature.clone())?;
+    }
+    // disturl/vcs metadata stamps are rpm macros, defined
+    // last so they win over distro macros and caller defines
+    // naming the same macro (later entries win), as the plan
+    // defined them after every other request value. Defining
+    // them here, not only in plan, means a value the macro
+    // file cannot carry (a trailing continuation) refuses at
+    // init, not after an adapter adopted the root.
+    if let Some(disturl) = request.metadata().disturl() {
+        config.macros_mut().define("disturl", disturl)?;
+    }
+    if let Some(vcs) = request.metadata().vcs() {
+        config.macros_mut().define("vcs", vcs)?;
+    }
+    // A dangling distro continuation would swallow the
+    // plan's own appended macro lines into its body; refuse
+    // it here so init sees the same refusal as plan.
+    config.macros().validate_rpmmacros()?;
+    Ok((distro_optflags, effective_release))
 }
 
 /// Metadata subfields this backend cannot honour refuse
@@ -1627,9 +1667,13 @@ impl RecipeBackend for RpmBackend {
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
         validate_metadata(request)?;
-        if let Some(values) = request.distro().settings().get("buildflags") {
-            validate_buildflags(request, values)?;
-        }
+        // Every advertised field/setting value the plan would
+        // refuse refuses here too, applied to a scratch clone
+        // of the backend config and discarded: `--clean` must
+        // not delete an unmarked root before the refusal.
+        // `plan` re-checks through the same code.
+        let mut scratch = self.config.clone();
+        apply_request_values(&mut scratch, request)?;
         Ok(())
     }
 
@@ -2203,6 +2247,168 @@ mod tests {
         );
         assert!(plan(&bad).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn validate_init_refuses_unhonourable_values() {
+        // Advertised fields and distro-setting keys whose
+        // values cannot be honoured refuse at init, before an
+        // adapter touches the build root: `--clean` must not
+        // delete an unmarked root and only then refuse in
+        // `plan`. The plan re-checks through the same code.
+        use buildcrab_core::contract::DistroConfig;
+        let backend = RpmBackend::new();
+        let base = request();
+        assert!(backend.validate_init(&base).is_ok());
+        let distro = |key: &str, values: Vec<String>| {
+            base.clone().with_distro(
+                DistroConfig::new("example")
+                    .unwrap()
+                    .with_setting(key, values)
+                    .unwrap(),
+            )
+        };
+        let cases: Vec<(&str, BuildRequest)> = vec![
+            ("macros empty", distro("macros", vec![])),
+            ("macros blank", distro("macros", vec!["  ".into()])),
+            (
+                "optflags wrong arch",
+                distro("optflags", vec!["aarch64 -O2".into()]),
+            ),
+            (
+                "optflags no flags",
+                distro("optflags", vec!["x86_64".into()]),
+            ),
+            (
+                "optflags two values",
+                distro("optflags", vec!["x86_64 -O2".into(), "x86_64 -O3".into()]),
+            ),
+            (
+                "release template alone",
+                distro("release", vec!["1.<CI_CNT>".into()]),
+            ),
+            (
+                "release two values",
+                distro("release", vec!["2".into(), "3".into()]),
+            ),
+            (
+                "release conflict",
+                base.clone().with_release("9").unwrap().with_distro(
+                    DistroConfig::new("example")
+                        .unwrap()
+                        .with_setting("release", vec!["2".into()])
+                        .unwrap(),
+                ),
+            ),
+            ("unknown setting", distro("nonsense", vec!["gcc".into()])),
+            (
+                "define invalid name",
+                base.clone()
+                    .with_defines(vec!["9bad value".into()])
+                    .unwrap(),
+            ),
+            (
+                "feature both ways",
+                base.clone()
+                    .with_with_features(vec!["foo".into()])
+                    .unwrap()
+                    .with_without_features(vec!["foo".into()])
+                    .unwrap(),
+            ),
+            (
+                "release not canonical",
+                base.clone().with_release("a b").unwrap(),
+            ),
+            (
+                "vcs trailing continuation",
+                base.clone().with_metadata(
+                    buildcrab_core::contract::BuildMetadata::default()
+                        .with_vcs("https://example.com/repo\\")
+                        .unwrap(),
+                ),
+            ),
+            (
+                "disturl trailing continuation",
+                base.clone().with_metadata(
+                    buildcrab_core::contract::BuildMetadata::default()
+                        .with_disturl("https://example.com/foo\\")
+                        .unwrap(),
+                ),
+            ),
+            (
+                "changelog no heading",
+                base.clone().with_changelog("hello").unwrap(),
+            ),
+            (
+                "changelog unescaped percent",
+                base.clone()
+                    .with_changelog("* Mon Dec  1 2025 a@example.com\n- 100% done\n")
+                    .unwrap(),
+            ),
+        ];
+        for (name, request) in cases {
+            assert!(
+                backend.validate_init(&request).is_err(),
+                "{name}: validate_init accepted an unhonourable value"
+            );
+        }
+        // Honourable values pass init.
+        for request in [
+            distro("macros", vec!["%vendor example".into()]),
+            distro("optflags", vec!["x86_64 -O2".into()]),
+            distro("release", vec!["2".into()]),
+            base.clone()
+                .with_defines(vec!["flavor plain".into()])
+                .unwrap()
+                .with_with_features(vec!["foo".into()])
+                .unwrap()
+                .with_release("6.1")
+                .unwrap()
+                .with_changelog("* Mon Dec  1 2025 a@example.com\n- fix thing\n")
+                .unwrap()
+                .with_metadata(
+                    buildcrab_core::contract::BuildMetadata::default()
+                        .with_vcs("https://example.com/repo")
+                        .unwrap(),
+                ),
+        ] {
+            assert!(backend.validate_init(&request).is_ok(), "{request:?}");
+        }
+    }
+
+    #[test]
+    fn metadata_macros_win_over_caller_defines() {
+        // disturl/vcs stamps are defined after distro macros
+        // and caller defines, so a conflicting --define cannot
+        // silently replace the honoured metadata macro while
+        // .buildenv renders the stamp.
+        let request = request()
+            .with_defines(vec![
+                "disturl https://example.com/overridden".into(),
+                "vcs https://example.com/overridden".into(),
+            ])
+            .unwrap()
+            .with_metadata(
+                buildcrab_core::contract::BuildMetadata::default()
+                    .with_disturl("https://example.com/stamp")
+                    .unwrap()
+                    .with_vcs("https://example.com/stamp-repo")
+                    .unwrap(),
+            );
+        let mut config = RpmConfig::default();
+        apply_request_values(&mut config, &request).unwrap();
+        let rendered = config.macros().render_rpmmacros();
+        for stamp in [
+            "%disturl https://example.com/stamp",
+            "%vcs https://example.com/stamp-repo",
+        ] {
+            let stamp_at = rendered.rfind(stamp).unwrap();
+            let overridden_at = rendered.rfind("overridden").unwrap();
+            assert!(
+                stamp_at > overridden_at,
+                "{stamp} does not win in:\n{rendered}"
+            );
+        }
     }
 
     #[test]

@@ -6945,6 +6945,59 @@ mod tests {
     }
 
     #[test]
+    fn clean_unhonourable_values_refuse_at_init_and_delete_nothing() {
+        // Advertised fields whose values the backend cannot
+        // honour refuse at init naming the value, before
+        // --clean adoption can delete the unmarked root: the
+        // sentinel stays intact and the unclaimed-target
+        // diagnostic does not mask the refusal. Same pattern
+        // as apk checks=false, other backends.
+        let cases: Vec<(&str, &str, Vec<&str>, &str)> = vec![
+            (
+                "flatpak.yaml",
+                "app-id: org.example.App\n",
+                vec!["--release", "1-2"],
+                "release",
+            ),
+            (
+                "demo.spec",
+                "Name: demo\nVersion: 1\nRelease: 1\n",
+                vec!["--with", "foo", "--without", "foo"],
+                "both --with and --without",
+            ),
+        ];
+        for (name, content, extra, needle) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("keep"), "keep").unwrap();
+            let sources = dir.path().join("sources");
+            fs::create_dir_all(&sources).unwrap();
+            let recipe = sources.join(name);
+            fs::write(&recipe, content).unwrap();
+            let mut args = vec!["--clean", "--root", root.to_str().unwrap()];
+            args.extend(extra);
+            args.push(recipe.to_str().unwrap());
+            assert_eq!(run_args(&args, dir.path()), 1, "{name}");
+            assert_eq!(
+                fs::read_to_string(root.join("keep")).unwrap(),
+                "keep",
+                "{name}: --clean deleted the root before refusing"
+            );
+            assert!(!root.join(ENGINE_MARKER).exists(), "{name}");
+            let log = fs::read_to_string(root.join(".build.log")).unwrap();
+            assert!(
+                log.contains(needle),
+                "{name}: log does not name the refused value: {log}"
+            );
+            assert!(
+                !log.contains("does not claim"),
+                "{name}: refusal masked by unclaimed-target diagnostic: {log}"
+            );
+        }
+    }
+
+    #[test]
     fn clean_preinstall_inputs_delete_nothing_and_name_the_field() {
         // A rpmlist preinstall image and the
         // preinstall+noinstall combination are refused at

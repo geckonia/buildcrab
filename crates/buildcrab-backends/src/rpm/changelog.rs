@@ -171,7 +171,7 @@ fn refuse(hazard: &Hazard) -> BackendError {
 
 /// The stamped text must be rpm changelog body text: entry
 /// headings first, no line that could open a spec section.
-fn validate_changelog_text(changelog: &str) -> Result<(), BackendError> {
+pub(crate) fn validate_changelog_text(changelog: &str) -> Result<(), BackendError> {
     let unsupported = |message: &str| BackendError::Unsupported(message.to_owned());
     if changelog.trim().is_empty() {
         return Err(unsupported("changelog text is empty; refusing to stamp it"));

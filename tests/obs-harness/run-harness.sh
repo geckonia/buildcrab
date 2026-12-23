@@ -142,7 +142,7 @@ fail() {
 expected_result() {
     # The corpus baseline shape the stock arm must reproduce.
     case "$1" in
-        buildcrab-hello|buildcrab-c|buildcrab-python) echo succeeded ;;
+        buildcrab-hello|buildcrab-c|buildcrab-python|buildcrab-flavor:extra|buildcrab-sccache) echo succeeded ;;
         buildcrab-failing) echo failed ;;
         buildcrab-unresolvable) echo unresolvable ;;
         *) echo unknown ;;
@@ -710,8 +710,10 @@ $quoted
             esac
             [ -f "$d/exit-code" ] && [ -f "$d/target" ] \
                 || continue
+            # A flavor entry builds from the source
+            # package's spec (package:flavor -> package.spec).
             case "$recipe" in
-                */"$pkg.spec"|"$pkg.spec") ;;
+                */"${pkg%%:*}.spec"|"${pkg%%:*}.spec") ;;
                 *) continue ;;
             esac
             target="$(budget_run_bounded 10 cat "$d/target" 2>/dev/null)" || continue
@@ -734,13 +736,13 @@ $quoted
             return 0
         fi
         if [ "$SECONDS" -ge "$deadline" ]; then
-            echo "run-harness: no new $pkg.spec capture recorded within ${grace}s grace (budget remaining $(budget_remaining)s)" >&2
+            echo "run-harness: no new ${pkg%%:*}.spec capture recorded within ${grace}s grace (budget remaining $(budget_remaining)s)" >&2
             return 1
         fi
         if [ -z "$last_report" ] \
             || [ $((SECONDS - last_report)) -ge 60 ]; then
             last_report=$SECONDS
-            echo "$pkg: waiting for a new $pkg.spec capture ($((SECONDS - started))s, grace ${grace}s, budget remaining $(budget_remaining)s)"
+            echo "$pkg: waiting for a new ${pkg%%:*}.spec capture ($((SECONDS - started))s, grace ${grace}s, budget remaining $(budget_remaining)s)"
         fi
         budget_poll_sleep "$deadline" "$WAIT_POLL_SECONDS" || true
     done
@@ -805,7 +807,7 @@ $quoted
                 ;;
         esac
         case "$recipe" in
-            */"$pkg.spec"|"$pkg.spec")
+            */"${pkg%%:*}.spec"|"${pkg%%:*}.spec")
                 echo "run-harness: $pkg dispatched in this arm (capture $d), expected no job" >&2
                 return 1
                 ;;
@@ -964,6 +966,31 @@ assert_stock_shape() {
     # aborting on a baseline shape would hide the engine arm's
     # evidence for the whole corpus.
     local pkg="$1" dir="$HARNESS_DIR/dualrun/stock/$1"
+    # The modelled binary arches, derived from
+    # obs_model.ARCHES (the one list) once for every
+    # stock-shape rpm check below, so an ARCHES update
+    # cannot leave a check behind. Derivation failure
+    # is a stock-shape failure, never a guessed list.
+    local arch_alt
+    arch_alt="$(budget_run_bounded 30 python3 /dev/fd/3 \
+        "$HARNESS_DIR" 3<<'PYEOF'
+import re
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import obs_model
+
+arches = sorted(obs_model.ARCHES)
+if not arches or not all(
+        re.fullmatch(r"[A-Za-z0-9_]+", arch) for arch in arches):
+    sys.exit(1)
+print("|".join(arches))
+PYEOF
+    )" || arch_alt=""
+    if [ -z "$arch_alt" ]; then
+        stock_shape_fail "stock $pkg modelled arches unavailable"
+        arch_alt='no-modelled-arch'
+    fi
     local want
     want="$(expected_result "$pkg")"
     if [ "$TERM_RESULT" != "$want" ]; then
@@ -988,7 +1015,7 @@ assert_stock_shape() {
             # success shape the comparison claims to measure,
             # however identically the engine arm matches it.
             budget_run_bounded 30 grep -qE \
-                '\.(noarch|x86_64|aarch64|i386|i486|i586|i686|armv6l|armv7l|ppc64|ppc64le|s390|s390x|riscv64|loongarch64)\.rpm$' \
+                "\.($arch_alt)\.rpm$" \
                 "$dir/binaries.txt" \
                 || stock_shape_fail "stock $pkg binaries lack a binary rpm"
             [ -s "$dir/log.txt" ] \
@@ -1008,12 +1035,34 @@ assert_stock_shape() {
             ;;
     esac
     if [ "$pkg" = buildcrab-c ]; then
-        budget_run_bounded 30 grep -q -- '-debuginfo-.*\.rpm$' \
+        budget_run_bounded 30 grep -qE -- "-debuginfo-.*\.($arch_alt)\.rpm$" \
             "$dir/binaries.txt" \
             || stock_shape_fail "stock $pkg binaries lack debuginfo"
-        budget_run_bounded 30 grep -q -- '-devel-.*\.rpm$' \
+        budget_run_bounded 30 grep -qE -- "-debugsource-.*\.($arch_alt)\.rpm$" \
+            "$dir/binaries.txt" \
+            || stock_shape_fail "stock $pkg binaries lack debugsource"
+        budget_run_bounded 30 grep -qE -- "-devel-.*\.($arch_alt)\.rpm$" \
             "$dir/binaries.txt" \
             || stock_shape_fail "stock $pkg binaries lack the devel subpackage"
+    fi
+    if [ "$pkg" = buildcrab-sccache ]; then
+        # OBS keeps the created _ccache.tar internal: it is
+        # not in the binary list either arm snapshots. The
+        # sccache evidence is the wrapper compile itself
+        # (the spec fails without it) plus debuginfo here.
+        budget_run_bounded 30 grep -qE -- "-debuginfo-.*\.($arch_alt)\.rpm$" \
+            "$dir/binaries.txt" \
+            || stock_shape_fail "stock $pkg binaries lack debuginfo"
+    fi
+    if [ "$pkg" = buildcrab-flavor:extra ]; then
+        # The flavor spec declares BuildArch: noarch; the
+        # SRPM (buildcrab-flavor-1.0-1.src.rpm) must not
+        # stand in for the payload beside an unrelated
+        # binary rpm.
+        budget_run_bounded 30 grep -q \
+            '^buildcrab-flavor-.*\.noarch\.rpm$' \
+            "$dir/binaries.txt" \
+            || stock_shape_fail "stock $pkg binaries lack the flavor noarch rpm"
     fi
 }
 

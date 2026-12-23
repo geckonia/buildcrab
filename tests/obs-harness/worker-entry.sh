@@ -42,23 +42,38 @@ ensure_container_marker() {
 }
 ensure_container_marker /run/.containerenv
 
+setup_build_dir() {
+    # $1 = statedir, $2 = stock build dir, $3 = harness dir.
+    # The stock symlink loop runs first; the engine swap and
+    # the mknod/init_buildsystem shims overwrite their stock
+    # links after it, so the final targets are the shims --
+    # a loop running last would silently restore stock
+    # init_buildsystem and lose the dev/fd repair.
+    local statedir="$1" stock_dir="$2" harness_dir="$3" f
+    rm -rf "$statedir/build"
+    mkdir -p "$statedir/build"
+    for f in "$stock_dir"/*; do
+        ln -sfn "$f" "$statedir/build/$(basename "$f")"
+    done
+    if [ -n "${BUILD_ENGINE:-}" ]; then
+        ln -sfn "$BUILD_ENGINE" "$statedir/build/build"
+    fi
+    # Rootless user namespaces forbid mknod; provide device
+    # nodes by bind mount instead (see mknod-bind-shim.sh).
+    # The engine puts $BUILD_DIR first in PATH (build
+    # script), ahead of /usr/bin, so the shims live in the
+    # statedir/build symlink directory.
+    ln -sfn "$harness_dir/mknod-bind-shim.sh" "$statedir/build/mknod"
+    ln -sfn "$harness_dir/init-buildsystem-shim.sh" \
+        "$statedir/build/init_buildsystem"
+}
+
 statedir=/srv/obs/run/worker/1
-rm -rf "$statedir/build"
-mkdir -p "$statedir/build" /var/cache/obs/worker/root_1 /var/cache/obs/worker/cache
-for f in /usr/lib/build/*; do
-    ln -sfn "$f" "$statedir/build/$(basename "$f")"
-done
-if [ -n "${BUILD_ENGINE:-}" ]; then
-    ln -sfn "$BUILD_ENGINE" "$statedir/build/build"
-fi
+mkdir -p /var/cache/obs/worker/root_1 /var/cache/obs/worker/cache
+setup_build_dir "$statedir" /usr/lib/build /harness
 echo "worker-entry: build engine: $(readlink -f "$statedir/build/build")"
 ls -l "$statedir/build/build"
-
-# Rootless user namespaces forbid mknod; provide device nodes by
-# bind mount instead (see mknod-bind-shim.sh). The engine puts
-# $BUILD_DIR first in PATH (build script), ahead of /usr/bin, so
-# the shim lives in the statedir/build symlink directory.
-ln -sfn /harness/mknod-bind-shim.sh "$statedir/build/mknod"
+echo "worker-entry: init_buildsystem shim: $statedir/build/init_buildsystem"
 echo "worker-entry: mknod shim: $statedir/build/mknod"
 
 chown -R obsrun:obsrun /srv/obs/run/

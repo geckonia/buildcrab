@@ -221,6 +221,83 @@ capture="$(echo "$tmp"/captures-dir-target/*)"
 [ "$(cat "$capture/exit-code")" = "1" ] \
     || fail_test "capture-shim directory target exit not recorded as 1"
 
+# init_buildsystem shim: stock init runs unchanged, then the
+# dev/fd symlinks create_devs would make are restored; a
+# failing init keeps its exit code and repairs nothing.
+mkdir -p "$tmp/initroot/dev"
+# shellcheck disable=SC2016 # stub expands its own $* and code
+printf '#!/usr/bin/env bash\necho "init $*" >> "%s/init-args"\nexit "${INIT_STUB_CODE:-0}"\n' "$tmp" > "$tmp/init-stub"
+chmod +x "$tmp/init-stub"
+BUILD_ROOT="$tmp/initroot" INIT_BUILDSYSTEM_REAL="$tmp/init-stub" \
+    bash "$HARNESS_DIR/init-buildsystem-shim.sh" --clean demo.spec
+[ "$(readlink "$tmp/initroot/dev/fd")" = "/proc/self/fd" ] \
+    || fail_test "init shim did not restore dev/fd"
+[ "$(readlink "$tmp/initroot/dev/stdin")" = "fd/0" ] \
+    || fail_test "init shim did not restore dev/stdin"
+grep -q "init --clean demo.spec" "$tmp/init-args" \
+    || fail_test "init shim did not delegate argv verbatim"
+rm "$tmp/initroot/dev/fd"
+set +e
+BUILD_ROOT="$tmp/initroot" INIT_BUILDSYSTEM_REAL="$tmp/init-stub" \
+    INIT_STUB_CODE=3 bash "$HARNESS_DIR/init-buildsystem-shim.sh" --clean
+code=$?
+set -e
+[ "$code" -eq 3 ] || fail_test "init shim exit $code, want stock 3"
+[ ! -e "$tmp/initroot/dev/fd" ] \
+    || fail_test "init shim repaired after a failed init"
+# dev/fd as a directory: the repair cannot happen, so the shim
+# fails loudly naming the path instead of linking inside it.
+mkdir -p "$tmp/initroot/dev/fd"
+set +e
+BUILD_ROOT="$tmp/initroot" INIT_BUILDSYSTEM_REAL="$tmp/init-stub" \
+    bash "$HARNESS_DIR/init-buildsystem-shim.sh" --clean \
+    > "$tmp/init-dir.out" 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] || fail_test "init shim dev/fd directory exited $code, want 1"
+grep -Fq "$tmp/initroot/dev/fd" "$tmp/init-dir.out" \
+    || fail_test "init shim dev/fd directory failure does not name the path"
+[ ! -e "$tmp/initroot/dev/fd/fd" ] \
+    || fail_test "init shim linked inside the dev/fd directory"
+rmdir "$tmp/initroot/dev/fd"
+# A non-fd conflict is the same loud failure: a directory at
+# dev/stdout is named, never linked inside.
+rm -f "$tmp/initroot/dev/stdout"
+mkdir -p "$tmp/initroot/dev/stdout"
+set +e
+BUILD_ROOT="$tmp/initroot" INIT_BUILDSYSTEM_REAL="$tmp/init-stub" \
+    bash "$HARNESS_DIR/init-buildsystem-shim.sh" --clean \
+    > "$tmp/init-stdout.out" 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] || fail_test "init shim dev/stdout directory exited $code, want 1"
+grep -Fq "$tmp/initroot/dev/stdout" "$tmp/init-stdout.out" \
+    || fail_test "init shim dev/stdout directory failure does not name the path"
+[ ! -e "$tmp/initroot/dev/stdout/stdout" ] \
+    || fail_test "init shim linked inside the dev/stdout directory"
+rmdir "$tmp/initroot/dev/stdout"
+# Missing dev after a successful stock init is a loud failure,
+# never a silent skip; same for an unset BUILD_ROOT.
+mkdir -p "$tmp/initroot-nodev"
+set +e
+BUILD_ROOT="$tmp/initroot-nodev" INIT_BUILDSYSTEM_REAL="$tmp/init-stub" \
+    bash "$HARNESS_DIR/init-buildsystem-shim.sh" --clean \
+    > "$tmp/init-nodev.out" 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] || fail_test "init shim missing dev exited $code, want 1"
+grep -Fq "$tmp/initroot-nodev/dev" "$tmp/init-nodev.out" \
+    || fail_test "init shim missing dev failure does not name the path"
+set +e
+env -u BUILD_ROOT INIT_BUILDSYSTEM_REAL="$tmp/init-stub" \
+    bash "$HARNESS_DIR/init-buildsystem-shim.sh" --clean \
+    > "$tmp/init-noroot.out" 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] || fail_test "init shim unset BUILD_ROOT exited $code, want 1"
+grep -q "BUILD_ROOT" "$tmp/init-noroot.out" \
+    || fail_test "init shim unset BUILD_ROOT failure does not name it"
+
 # mknod fallback: no container device -> plain file, exit 0, in
 # every argument form create_devs or a caller may use.
 mkdir -p "$tmp/dev"
@@ -353,6 +430,48 @@ ensure_container_marker "$tmp/containerenv" \
 grep -q '^ensure_container_marker /run/.containerenv$' \
     "$HARNESS_DIR/worker-entry.sh" \
     || fail_test "worker-entry does not ensure /run/.containerenv"
+
+# Worker setup final targets: the stock symlink loop must
+# not overwrite the shims. Run the extracted setup against
+# a fake stock dir carrying its own init_buildsystem/build
+# and check where every link finally points.
+sed -n '/^setup_build_dir() {/,/^}/p' \
+    "$HARNESS_DIR/worker-entry.sh" > "$tmp/setup-build-dir.sh"
+[ -s "$tmp/setup-build-dir.sh" ] \
+    || fail_test "worker-entry has no setup_build_dir"
+# shellcheck disable=SC1091
+. "$tmp/setup-build-dir.sh"
+mkdir -p "$tmp/stockbuild" "$tmp/workerstate"
+for stock_file in build init_buildsystem Build.pm; do
+    echo stock > "$tmp/stockbuild/$stock_file"
+done
+BUILD_ENGINE="$tmp/stock0" setup_build_dir \
+    "$tmp/workerstate" "$tmp/stockbuild" "$HARNESS_DIR"
+[ "$(readlink "$tmp/workerstate/build/init_buildsystem")" \
+    = "$HARNESS_DIR/init-buildsystem-shim.sh" ] \
+    || fail_test "worker setup final init_buildsystem is not the shim: $(readlink "$tmp/workerstate/build/init_buildsystem")"
+[ "$(readlink "$tmp/workerstate/build/mknod")" \
+    = "$HARNESS_DIR/mknod-bind-shim.sh" ] \
+    || fail_test "worker setup final mknod is not the shim"
+[ "$(readlink "$tmp/workerstate/build/build")" = "$tmp/stock0" ] \
+    || fail_test "worker setup final build is not BUILD_ENGINE"
+[ "$(readlink "$tmp/workerstate/build/Build.pm")" \
+    = "$tmp/stockbuild/Build.pm" ] \
+    || fail_test "worker setup lost the stock Build.pm link"
+# Without BUILD_ENGINE the stock build link stands, and the
+# shims still win over the stock loop.
+# shellcheck disable=SC2016 # $1..$4 are the inner bash's
+env -u BUILD_ENGINE bash -c '
+    . "$1"
+    setup_build_dir "$2" "$3" "$4"
+' _ "$tmp/setup-build-dir.sh" "$tmp/workerstate" \
+    "$tmp/stockbuild" "$HARNESS_DIR"
+[ "$(readlink "$tmp/workerstate/build/build")" \
+    = "$tmp/stockbuild/build" ] \
+    || fail_test "worker setup without BUILD_ENGINE lost stock build"
+[ "$(readlink "$tmp/workerstate/build/init_buildsystem")" \
+    = "$HARNESS_DIR/init-buildsystem-shim.sh" ] \
+    || fail_test "worker setup without BUILD_ENGINE lost the init shim"
 
 # Buildinfo resolution evidence: only a complete buildinfo
 # document with bdeps and no error element resolves; a
@@ -1200,6 +1319,19 @@ retained_result="$dod_result<status package='buildcrab-hello' code='succeeded'/>
 payload_out="$(printf '%s' "$retained_result" | DOD_ALLOWED_PACKAGES="buildcrab-c buildcrab-python" dod_payload_state $payload_pkgs)"
 [ -z "$payload_out" ] \
     || fail_test "retained full-tier payload not ready: $payload_out"
+# A multibuild flavor lists its source package beside the
+# flavor identity; the base is allowed corpus, and the
+# flavor itself must still be present.
+flavor_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+payload_out="$(printf '%s' "$flavor_result" | DOD_ALLOWED_PACKAGES="buildcrab-flavor" dod_payload_state buildcrab-hello buildcrab-flavor:extra buildcrab-failing buildcrab-unresolvable)"
+[ -z "$payload_out" ] \
+    || fail_test "flavor payload with base package not ready: $payload_out"
+set +e
+payload_out="$(printf '%s' "$flavor_result" | DOD_ALLOWED_PACKAGES="buildcrab-flavor" dod_payload_state buildcrab-hello buildcrab-flavor:other buildcrab-failing buildcrab-unresolvable)"
+payload_code=$?
+set -e
+[ "$payload_code" -ne 0 ] && [ -n "$payload_out" ] \
+    || fail_test "absent flavor beside its base read as ready"
 set +e
 # shellcheck disable=SC2086
 payload_out="$(printf '%s' "$retained_result" | dod_payload_state $payload_pkgs)"
@@ -1247,6 +1379,452 @@ payload_out="$(printf '%s' "$live_result" | PROJECT='' dod_payload_state $payloa
     || payload_out="${payload_out:-lookup failed}"
 [ -n "$payload_out" ] \
     || fail_test "payload readiness accepted an empty project expectation"
+
+# Full-tier provisioning requests, stubbed end to end: the
+# stub driver above supplies finished snapshots, so only a
+# stubbed provision run can catch dropped build flags or a
+# missing _multibuild upload. Fake curl records every
+# request URL and body; fake podman answers the container
+# date/cookie probes. Full must scope useccache to the
+# sccache package, provision the flavor under its base
+# package (the result list carries the base beside the
+# flavor identity, allowed corpus), and upload _multibuild
+# to the base package; smoke config stays byte-identical
+# to the Tumbleweed config and carries none of it.
+mkdir -p "$tmp/provbin"
+cat > "$tmp/provbin/curl" <<'EOF'
+#!/usr/bin/env bash
+url="" out="" data=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        --data-binary) data="$2"; shift 2 ;;
+        http*) url="$1"; shift ;;
+        *) shift ;;
+    esac
+done
+n="$(cat "$PROVISION_LOG/count" 2>/dev/null || echo 0)"
+n=$((n + 1))
+echo "$n" > "$PROVISION_LOG/count"
+printf '%s\n' "$url" > "$PROVISION_LOG/$n.url"
+case "$data" in
+    @-) cat > "$PROVISION_LOG/$n.body" ;;
+    @*) cat "${data#@}" > "$PROVISION_LOG/$n.body" ;;
+    *) : > "$PROVISION_LOG/$n.body" ;;
+esac
+case "$url" in
+    */_buildinfo)
+        printf '%s' '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc"/></buildinfo>' > "$out"
+        printf '200'
+        ;;
+    */_result) cat "$PROVISION_RESULT" ;;
+esac
+EOF
+cat > "$tmp/provbin/podman" <<'EOF'
+#!/usr/bin/env bash
+# exec [-i] <container> <command...>
+shift
+[ "${1:-}" = "-i" ] && shift
+shift
+case "${1:-}" in
+    date) echo 1000000 ;;
+    cat)
+        n="$(cat "$PROVISION_LOG/cookie-count" 2>/dev/null || echo 0)"
+        n=$((n + 1))
+        echo "$n" > "$PROVISION_LOG/cookie-count"
+        if [ "$n" -eq 1 ]; then echo 999999; else echo 1000001; fi
+        ;;
+    tee) cat > /dev/null ;;
+    *) : ;;
+esac
+EOF
+chmod +x "$tmp/provbin/curl" "$tmp/provbin/podman"
+# No trailing newline: the separator before the appended
+# build flags is provision's to add, exactly once.
+printf 'Macros:\n%%define _x 1' > "$tmp/tumbleweed.conf"
+provision_body() {
+    # $1 = request log dir, $2 = URL suffix; prints the
+    # recorded body path, nonzero when no request matches.
+    local f url
+    for f in "$1"/*.url; do
+        url="$(cat "$f")"
+        case "$url" in
+            *"$2") echo "${f%.url}.body"; return 0 ;;
+        esac
+    done
+    return 1
+}
+run_provision_stub_raw() {
+    # $1 = tier, $2 = _result document, $3 = request log
+    # dir, $4 = harness dir holding provision-fixture.sh,
+    # $5 = Tumbleweed config (default the stub config),
+    # $6 = fixture arch (default x86_64).
+    # Returns the provision exit code.
+    mkdir -p "$3"
+    printf '%s' "$2" > "$tmp/prov-result-$1"
+    PATH="$tmp/provbin:$PATH" \
+        PROVISION_LOG="$3" \
+        PROVISION_RESULT="$tmp/prov-result-$1" \
+        GEECTL_LIVE_URL=http://127.0.0.1:9 \
+        BACKEND_CONTAINER=stub-backend \
+        ENGINE=podman \
+        TUMBLEWEED_CONF="${5:-$tmp/tumbleweed.conf}" \
+        FIXTURE_TIER="$1" \
+        FIXTURE_ARCH="${6:-x86_64}" \
+        FIXTURE_POLL_TIMEOUT_SECONDS=5 \
+        FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS=5 \
+        FIXTURE_PAYLOAD_TIMEOUT_SECONDS=5 \
+        HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 3600 )) \
+        bash "$4/provision-fixture.sh" > "$3.out" 2>&1
+}
+run_provision_stub() {
+    # $1 = tier, $2 = _result document, $3 = request log dir.
+    if ! run_provision_stub_raw "$1" "$2" "$3" "$HARNESS_DIR"; then
+        cat "$3.out" >&2
+        fail_test "stubbed $1 provision failed"
+    fi
+}
+full_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-c' code='succeeded'/><status package='buildcrab-python' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+run_provision_stub full "$full_result" "$tmp/prov-full"
+config_body="$(provision_body "$tmp/prov-full" /source/buildcrab:stage2/_config)" \
+    || fail_test "full provision sent no _config"
+printf 'Macros:\n%%define _x 1\nBuildFlags: ccachetype:sccache\nBuildFlags: useccache:buildcrab-sccache\n' \
+    > "$tmp/prov-config-want"
+cmp "$tmp/prov-config-want" "$config_body" \
+    || fail_test "full _config lacks the scoped sccache build flags: $(cat "$config_body")"
+multibuild_body="$(provision_body "$tmp/prov-full" /source/buildcrab:stage2/buildcrab-flavor/_multibuild)" \
+    || fail_test "full provision sent no _multibuild for the flavor base package"
+cmp "$HARNESS_DIR/buildcrab-flavor.multibuild" "$multibuild_body" \
+    || fail_test "full _multibuild body is not the corpus multibuild file"
+flavor_spec_body="$(provision_body "$tmp/prov-full" /source/buildcrab:stage2/buildcrab-flavor/buildcrab-flavor.spec)" \
+    || fail_test "full provision sent no flavor spec under the base package"
+cmp "$HARNESS_DIR/buildcrab-flavor.spec" "$flavor_spec_body" \
+    || fail_test "full flavor spec body differs from the corpus spec"
+for upload in buildcrab-sccache.spec buildcrab-sccache.changes \
+        buildcrab-flavor.changes; do
+    upload_pkg="${upload%.*}"
+    upload_body="$(provision_body "$tmp/prov-full" "/source/buildcrab:stage2/$upload_pkg/$upload")" \
+        || fail_test "full provision sent no $upload"
+    cmp "$HARNESS_DIR/$upload" "$upload_body" \
+        || fail_test "full $upload body differs from the corpus file"
+done
+for meta_pkg in buildcrab-flavor buildcrab-sccache; do
+    provision_body "$tmp/prov-full" \
+        "/source/buildcrab:stage2/$meta_pkg/_meta" > /dev/null \
+        || fail_test "full provision sent no _meta for $meta_pkg"
+done
+if grep -rq 'buildcrab-flavor:extra\|buildcrab-flavor\.multibuild' \
+        "$tmp/prov-full" --include='*.url'; then
+    fail_test "full provision addressed the flavor identity as a package"
+fi
+smoke_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+run_provision_stub smoke "$smoke_result" "$tmp/prov-smoke"
+config_body="$(provision_body "$tmp/prov-smoke" /source/buildcrab:stage2/_config)" \
+    || fail_test "smoke provision sent no _config"
+cmp "$tmp/tumbleweed.conf" "$config_body" \
+    || fail_test "smoke _config is not the unmodified Tumbleweed config"
+if grep -rq '_multibuild\|buildcrab-flavor\|buildcrab-sccache' \
+        "$tmp/prov-smoke" --include='*.url'; then
+    fail_test "smoke provision sent full-tier package requests"
+fi
+# A flavor identity without a usable _multibuild
+# declaration must fail before any PUT, naming the
+# path: uploading the base spec and changes and
+# continuing would test a build identity that was
+# never declared. Missing, a directory, an unreadable
+# file, an empty file, and a declaration of another
+# flavor are all that failure.
+mkdir -p "$tmp/prov-missing-harness"
+cp "$HARNESS_DIR/provision-fixture.sh" \
+    "$HARNESS_DIR/corpus.sh" "$HARNESS_DIR/budget.sh" \
+    "$HARNESS_DIR/obs_model.py" \
+    "$HARNESS_DIR"/*.spec "$HARNESS_DIR"/*.changes \
+    "$tmp/prov-missing-harness/"
+for bad_case in missing directory wrong-flavor empty unreadable; do
+    case "$bad_case" in
+        missing) ;;
+        directory)
+            mkdir "$tmp/prov-missing-harness/buildcrab-flavor.multibuild"
+            ;;
+        wrong-flavor)
+            rmdir "$tmp/prov-missing-harness/buildcrab-flavor.multibuild"
+            printf '<multibuild>\n  <flavor>other</flavor>\n</multibuild>\n' \
+                > "$tmp/prov-missing-harness/buildcrab-flavor.multibuild"
+            ;;
+        empty)
+            : > "$tmp/prov-missing-harness/buildcrab-flavor.multibuild"
+            ;;
+        unreadable)
+            # Root reads regardless of mode bits.
+            [ "$(id -u)" -ne 0 ] || continue
+            cp "$HARNESS_DIR/buildcrab-flavor.multibuild" \
+                "$tmp/prov-missing-harness/buildcrab-flavor.multibuild"
+            chmod 000 \
+                "$tmp/prov-missing-harness/buildcrab-flavor.multibuild"
+            ;;
+    esac
+    set +e
+    run_provision_stub_raw full "$full_result" \
+        "$tmp/prov-$bad_case" "$tmp/prov-missing-harness"
+    bad_code=$?
+    set -e
+    [ "$bad_code" -ne 0 ] \
+        || fail_test "$bad_case _multibuild provision succeeded"
+    grep -qF \
+        "$tmp/prov-missing-harness/buildcrab-flavor.multibuild" \
+        "$tmp/prov-$bad_case.out" \
+        || fail_test "$bad_case _multibuild failure does not name its path: $(cat "$tmp/prov-$bad_case.out")"
+    [ ! -e "$tmp/prov-$bad_case/count" ] \
+        || fail_test "$bad_case _multibuild provision sent requests before failing"
+done
+# The project config is a fixture file too: a missing
+# Tumbleweed config fails before the project _meta PUT,
+# naming its path, never after partial provisioning.
+set +e
+run_provision_stub_raw full "$full_result" \
+    "$tmp/prov-missing-config" "$HARNESS_DIR" \
+    "$tmp/no-such-tumbleweed.conf"
+bad_code=$?
+set -e
+[ "$bad_code" -ne 0 ] \
+    || fail_test "missing Tumbleweed config provision succeeded"
+grep -qF "$tmp/no-such-tumbleweed.conf" \
+    "$tmp/prov-missing-config.out" \
+    || fail_test "missing config failure does not name its path: $(cat "$tmp/prov-missing-config.out")"
+[ ! -e "$tmp/prov-missing-config/count" ] \
+    || fail_test "missing config provision sent requests before failing"
+# Empty uploaded fixture files are the same failure:
+# an empty config, spec, or changes must fail pre-PUT
+# naming its path, never upload and fail late in the
+# waits. A _multibuild beside a base package is
+# uploaded, so it is validated too: malformed content
+# and a directory both fail pre-PUT. The shared XML
+# model is required on the smoke tier as well, where
+# no flavor identity imports it during preflight.
+rm -f "$tmp/prov-missing-harness/buildcrab-flavor.multibuild"
+cp "$HARNESS_DIR/buildcrab-flavor.multibuild" \
+    "$tmp/prov-missing-harness/buildcrab-flavor.multibuild"
+: > "$tmp/empty-tumbleweed.conf"
+for empty_case in config spec changes; do
+    case "$empty_case" in
+        config)
+            empty_path="$tmp/empty-tumbleweed.conf"
+            empty_harness="$HARNESS_DIR"
+            empty_conf="$tmp/empty-tumbleweed.conf"
+            ;;
+        spec|changes)
+            empty_path="$tmp/prov-missing-harness/buildcrab-hello.$empty_case"
+            : > "$empty_path"
+            empty_harness="$tmp/prov-missing-harness"
+            empty_conf="$tmp/tumbleweed.conf"
+            ;;
+    esac
+    set +e
+    run_provision_stub_raw full "$full_result" \
+        "$tmp/prov-empty-$empty_case" "$empty_harness" \
+        "$empty_conf"
+    bad_code=$?
+    set -e
+    [ "$bad_code" -ne 0 ] \
+        || fail_test "empty $empty_case provision succeeded"
+    grep -qF "$empty_path" "$tmp/prov-empty-$empty_case.out" \
+        || fail_test "empty $empty_case failure does not name its path: $(cat "$tmp/prov-empty-$empty_case.out")"
+    [ ! -e "$tmp/prov-empty-$empty_case/count" ] \
+        || fail_test "empty $empty_case provision sent requests before failing"
+    if [ "$empty_case" != config ]; then
+        cp "$HARNESS_DIR/buildcrab-hello.$empty_case" "$empty_path"
+    fi
+done
+for base_case in malformed directory; do
+    case "$base_case" in
+        malformed)
+            printf 'not xml\n' \
+                > "$tmp/prov-missing-harness/buildcrab-hello.multibuild"
+            ;;
+        directory)
+            rm "$tmp/prov-missing-harness/buildcrab-hello.multibuild"
+            mkdir "$tmp/prov-missing-harness/buildcrab-hello.multibuild"
+            ;;
+    esac
+    set +e
+    run_provision_stub_raw full "$full_result" \
+        "$tmp/prov-base-$base_case" "$tmp/prov-missing-harness"
+    bad_code=$?
+    set -e
+    [ "$bad_code" -ne 0 ] \
+        || fail_test "base $base_case _multibuild provision succeeded"
+    grep -qF \
+        "$tmp/prov-missing-harness/buildcrab-hello.multibuild" \
+        "$tmp/prov-base-$base_case.out" \
+        || fail_test "base $base_case _multibuild failure does not name its path: $(cat "$tmp/prov-base-$base_case.out")"
+    [ ! -e "$tmp/prov-base-$base_case/count" ] \
+        || fail_test "base $base_case _multibuild provision sent requests before failing"
+done
+rmdir "$tmp/prov-missing-harness/buildcrab-hello.multibuild"
+mv "$tmp/prov-missing-harness/obs_model.py" \
+    "$tmp/prov-missing-harness/obs_model.py.hidden"
+set +e
+run_provision_stub_raw smoke "$smoke_result" \
+    "$tmp/prov-missing-model" "$tmp/prov-missing-harness"
+bad_code=$?
+set -e
+mv "$tmp/prov-missing-harness/obs_model.py.hidden" \
+    "$tmp/prov-missing-harness/obs_model.py"
+[ "$bad_code" -ne 0 ] \
+    || fail_test "missing obs_model smoke provision succeeded"
+grep -qF "$tmp/prov-missing-harness/obs_model.py" \
+    "$tmp/prov-missing-model.out" \
+    || fail_test "missing obs_model failure does not name its path: $(cat "$tmp/prov-missing-model.out")"
+[ ! -e "$tmp/prov-missing-model/count" ] \
+    || fail_test "missing obs_model provision sent requests before failing"
+# Whitespace-only fixture files and an importable but
+# wrong-content model are the empty-equivalent forms:
+# both must fail pre-PUT naming the path, on the tier
+# that would otherwise upload or import them first.
+printf ' \n\t\n' > "$tmp/whitespace-tumbleweed.conf"
+for ws_case in config spec changes; do
+    case "$ws_case" in
+        config)
+            ws_path="$tmp/whitespace-tumbleweed.conf"
+            ws_harness="$HARNESS_DIR"
+            ws_conf="$tmp/whitespace-tumbleweed.conf"
+            ;;
+        spec|changes)
+            ws_path="$tmp/prov-missing-harness/buildcrab-hello.$ws_case"
+            printf ' \n\t\n' > "$ws_path"
+            ws_harness="$tmp/prov-missing-harness"
+            ws_conf="$tmp/tumbleweed.conf"
+            ;;
+    esac
+    set +e
+    run_provision_stub_raw full "$full_result" \
+        "$tmp/prov-whitespace-$ws_case" "$ws_harness" \
+        "$ws_conf"
+    bad_code=$?
+    set -e
+    [ "$bad_code" -ne 0 ] \
+        || fail_test "whitespace-only $ws_case provision succeeded"
+    grep -qF "$ws_path" "$tmp/prov-whitespace-$ws_case.out" \
+        || fail_test "whitespace-only $ws_case failure does not name its path: $(cat "$tmp/prov-whitespace-$ws_case.out")"
+    [ ! -e "$tmp/prov-whitespace-$ws_case/count" ] \
+        || fail_test "whitespace-only $ws_case provision sent requests before failing"
+    if [ "$ws_case" != config ]; then
+        cp "$HARNESS_DIR/buildcrab-hello.$ws_case" "$ws_path"
+    fi
+done
+cp "$tmp/prov-missing-harness/obs_model.py" \
+    "$tmp/prov-missing-harness/obs_model.py.orig"
+printf '# not the harness model\n' \
+    > "$tmp/prov-missing-harness/obs_model.py"
+set +e
+run_provision_stub_raw smoke "$smoke_result" \
+    "$tmp/prov-wrong-model" "$tmp/prov-missing-harness"
+bad_code=$?
+set -e
+mv "$tmp/prov-missing-harness/obs_model.py.orig" \
+    "$tmp/prov-missing-harness/obs_model.py"
+[ "$bad_code" -ne 0 ] \
+    || fail_test "wrong-content obs_model smoke provision succeeded"
+grep -qF "$tmp/prov-missing-harness/obs_model.py" \
+    "$tmp/prov-wrong-model.out" \
+    || fail_test "wrong-content obs_model failure does not name its path: $(cat "$tmp/prov-wrong-model.out")"
+[ ! -e "$tmp/prov-wrong-model/count" ] \
+    || fail_test "wrong-content obs_model provision sent requests before failing"
+# Exact identity, not presence: an extra or duplicate
+# declared flavor, a declaration beside a base package,
+# unmodelled _multibuild constructs, a spec naming
+# another package, garbage changes, a comment-only
+# config, an unmodelled fixture arch, and a model whose
+# parsers accept everything all fail pre-PUT naming
+# the path.
+for exact_case in extra-flavor duplicate-flavor junk-multibuild \
+        base-declaration wrong-name garbage-changes \
+        comment-config bad-arch stub-model; do
+    exact_path="$tmp/prov-missing-harness/buildcrab-flavor.multibuild"
+    exact_conf="$tmp/tumbleweed.conf"
+    exact_arch=x86_64
+    case "$exact_case" in
+        extra-flavor)
+            printf '<multibuild>\n  <flavor>extra</flavor>\n  <flavor>sneaky</flavor>\n</multibuild>\n' \
+                > "$exact_path"
+            ;;
+        duplicate-flavor)
+            printf '<multibuild>\n  <flavor>extra</flavor>\n  <flavor>extra</flavor>\n</multibuild>\n' \
+                > "$exact_path"
+            ;;
+        junk-multibuild)
+            printf '<multibuild>junk<flavor>extra</flavor><bogus/></multibuild>\n' \
+                > "$exact_path"
+            ;;
+        base-declaration)
+            cp "$HARNESS_DIR/buildcrab-flavor.multibuild" "$exact_path"
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.multibuild"
+            printf '<multibuild>\n  <flavor>sneaky</flavor>\n</multibuild>\n' \
+                > "$exact_path"
+            ;;
+        wrong-name)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.spec"
+            printf 'Name: other-package\nVersion: 1.0\n' > "$exact_path"
+            ;;
+        garbage-changes)
+            exact_path="$tmp/prov-missing-harness/buildcrab-hello.changes"
+            printf 'garbage\n' > "$exact_path"
+            ;;
+        comment-config)
+            exact_path="$tmp/comment-tumbleweed.conf"
+            printf '# only a comment\n' > "$exact_path"
+            exact_conf="$exact_path"
+            ;;
+        bad-arch)
+            exact_path="$tmp/prov-missing-harness/obs_model.py"
+            exact_arch=banana
+            ;;
+        stub-model)
+            exact_path="$tmp/prov-missing-harness/obs_model.py"
+            cp "$exact_path" "$exact_path.orig"
+            printf '%s\n' 'ARCHES = {"x86_64"}' \
+                'def parse_xml_document(data):' \
+                '    return (object(), None)' \
+                'def dod_waiting(root, packages, expect, allowed=()):' \
+                '    return []' \
+                'def buildinfo_modelled(root, expect):' \
+                '    return True' > "$exact_path"
+            ;;
+    esac
+    set +e
+    run_provision_stub_raw full "$full_result" \
+        "$tmp/prov-exact-$exact_case" \
+        "$tmp/prov-missing-harness" "$exact_conf" "$exact_arch"
+    bad_code=$?
+    set -e
+    [ "$bad_code" -ne 0 ] \
+        || fail_test "$exact_case provision succeeded"
+    grep -qF "$exact_path" "$tmp/prov-exact-$exact_case.out" \
+        || fail_test "$exact_case failure does not name its path: $(cat "$tmp/prov-exact-$exact_case.out")"
+    [ ! -e "$tmp/prov-exact-$exact_case/count" ] \
+        || fail_test "$exact_case provision sent requests before failing"
+    case "$exact_case" in
+        extra-flavor|duplicate-flavor|junk-multibuild)
+            cp "$HARNESS_DIR/buildcrab-flavor.multibuild" \
+                "$tmp/prov-missing-harness/buildcrab-flavor.multibuild"
+            ;;
+        base-declaration)
+            rm "$tmp/prov-missing-harness/buildcrab-hello.multibuild"
+            ;;
+        wrong-name)
+            cp "$HARNESS_DIR/buildcrab-hello.spec" \
+                "$tmp/prov-missing-harness/buildcrab-hello.spec"
+            ;;
+        garbage-changes)
+            cp "$HARNESS_DIR/buildcrab-hello.changes" \
+                "$tmp/prov-missing-harness/buildcrab-hello.changes"
+            ;;
+        stub-model)
+            mv "$tmp/prov-missing-harness/obs_model.py.orig" \
+                "$tmp/prov-missing-harness/obs_model.py"
+            ;;
+    esac
+done
 
 # XML bytes and constructs are modelled whole by the one
 # strict parser in obs_model.py, for every shell evidence
@@ -1458,6 +2036,12 @@ parity_vectors=(
     "--clean=1 --root /r buildcrab-hello.spec"
     "buildcrab-hello.spec"
     "--root /r --reason= --kill"
+    "--root /r --ccache=banana demo.spec"
+    "--root /r --ccache=sccache demo.spec"
+    "--root /r --ccache demo.spec"
+    "--root /r --ccache --ccache-type=sccache demo.spec"
+    "--root /r --ccache-type=banana demo.spec"
+    "--root /r --ccache-type sccache demo.spec"
 )
 for vector in "${parity_vectors[@]}"; do
     # shellcheck disable=SC2086 # vector is a word list by design
@@ -1477,6 +2061,35 @@ for vector in "${parity_vectors[@]}"; do
         [ "$code" -eq 1 ] \
             || fail_test "parity: classify $CLASS but shim exited $code: $vector"
     fi
+done
+# Cache flags mirror obs.rs exactly: an inline --ccache
+# value other than sccache and a --ccache-type other than
+# sccache are bad; bare --ccache never swallows the next
+# token, whether it is the recipe or another flag.
+for cache_vector in \
+    "--root /r --ccache=sccache demo.spec" \
+    "--root /r --ccache demo.spec" \
+    "--root /r --ccache --ccache-type=sccache demo.spec" \
+    "--root /r --ccache-type sccache demo.spec" \
+    "--root /r --ccache-type=sccache demo.spec"; do
+    # shellcheck disable=SC2086 # vector is a word list by design
+    printf '%s\n' $cache_vector > "$tmp/argv-cache"
+    classify_argv "$tmp/argv-cache" \
+        || fail_test "classify_argv refused cache vector: $cache_vector"
+    [ "$CLASS" = build ] && [ "$RECIPE" = demo.spec ] \
+        || fail_test "cache vector $cache_vector: CLASS=$CLASS RECIPE=$RECIPE"
+done
+for cache_vector in \
+    "--root /r --ccache=banana demo.spec" \
+    "--root /r --ccache=ccache demo.spec" \
+    "--root /r --ccache-type=banana demo.spec" \
+    "--root /r --ccache-type banana demo.spec"; do
+    # shellcheck disable=SC2086 # vector is a word list by design
+    printf '%s\n' $cache_vector > "$tmp/argv-cache"
+    classify_argv "$tmp/argv-cache" \
+        || fail_test "classify_argv refused cache vector: $cache_vector"
+    [ "$CLASS" = bad ] \
+        || fail_test "cache vector $cache_vector: CLASS=$CLASS, want bad"
 done
 # The arity/verb tables exist only in the shared grammar:
 # neither classifier carries its own copy to drift.
@@ -1706,6 +2319,7 @@ run_driver_case() {
     echo stock > "$dir/state/arm"
     local pkg
     for pkg in buildcrab-hello buildcrab-c buildcrab-python \
+        buildcrab-flavor:extra buildcrab-sccache \
         buildcrab-failing buildcrab-unresolvable; do
         echo $(( $(date +%s) - 1000 )) > "$dir/state/jobend-$pkg"
         echo 0 > "$dir/state/rebuilt-$pkg"
@@ -1813,6 +2427,7 @@ version="\${rest##*-}"
 name="\${rest%-*}"
 case "\$name" in
     buildcrab-c-*) srcname=buildcrab-c ;;
+    buildcrab-sccache-*) srcname=buildcrab-sccache ;;
     *) srcname="\$name" ;;
 esac
 if [ "\$arch" = src ]; then
@@ -1820,7 +2435,7 @@ if [ "\$arch" = src ]; then
     compressor=gzip
     payloadflags=9
     case "\$srcname" in
-        buildcrab-c) metaarch=x86_64 ;;
+        buildcrab-c|buildcrab-sccache) metaarch=x86_64 ;;
         *) metaarch=noarch ;;
     esac
 else
@@ -1923,12 +2538,25 @@ binaries_for() {
                 buildcrab-c-1.0-1.src.rpm \\
                 buildcrab-c-1.0-1.x86_64.rpm \\
                 buildcrab-c-debuginfo-1.0-1.x86_64.rpm \\
+                buildcrab-c-debugsource-1.0-1.x86_64.rpm \\
                 buildcrab-c-devel-1.0-1.x86_64.rpm
             ;;
         buildcrab-python:*)
             printf '%s\n' _buildenv _statistics rpmlint.log \\
                 buildcrab-python-1.0-1.noarch.rpm \\
                 buildcrab-python-1.0-1.src.rpm
+            ;;
+        buildcrab-flavor:extra:*)
+            printf '%s\n' _buildenv _statistics rpmlint.log \\
+                buildcrab-flavor-1.0-1.noarch.rpm \\
+                buildcrab-flavor-1.0-1.src.rpm
+            ;;
+        buildcrab-sccache:*)
+            printf '%s\n' _buildenv _statistics rpmlint.log _ccache.tar \\
+                buildcrab-sccache-1.0-1.src.rpm \\
+                buildcrab-sccache-1.0-1.x86_64.rpm \\
+                buildcrab-sccache-debuginfo-1.0-1.x86_64.rpm \\
+                buildcrab-sccache-debugsource-1.0-1.x86_64.rpm
             ;;
         buildcrab-failing:*)
             printf '%s\n' _buildenv _statistics
@@ -1942,10 +2570,23 @@ content_for() {
     # length the binary list must name as its size.
     case "\$2" in
         _statistics)
-            printf '<buildstatistics><times><total><time unit="s">6</time></total></times><info><workerid>%s</workerid><file>%s.spec</file></info></buildstatistics>\n' "\$arm" "\$1"
+            printf '<buildstatistics><times><total><time unit="s">6</time></total></times><info><workerid>%s</workerid><file>%s.spec</file></info></buildstatistics>\n' "\$arm" "\${1%%:*}"
             ;;
         _buildenv)
             printf '<buildinfo project="buildcrab:stage2" repository="standard" package="%s"><arch>x86_64</arch><srcmd5>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</srcmd5><release>1</release><config>%%define _project buildcrab:stage2</config><bdep name="bash" version="5.3.20" release="11.1" arch="x86_64" hdrmd5="cccccccccccccccccccccccccccccccc" project="buildcrab:stage2" repository="standard"/></buildinfo>\n' "\$1"
+            ;;
+        _ccache.tar)
+            python3 <<'PYEOF'
+import io, sys, tarfile
+buffer = io.BytesIO()
+with tarfile.open(fileobj=buffer, mode="w") as archive:
+    for name, data in [(".build.ccache.type", b"sccache\n"),
+                       ("cache/entry", b"cache data\n")]:
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        archive.addfile(info, io.BytesIO(data))
+sys.stdout.buffer.write(buffer.getvalue())
+PYEOF
             ;;
         rpmlint.log)
             printf '%s\n' \
@@ -1971,8 +2612,8 @@ log_for() {
     if [ "\$pkg" = buildcrab-unresolvable ]; then
         exit 22
     fi
-    echo "[    0s] started \\"build \$pkg.spec\\" at Thu Dec 20 00:00:00 UTC 2026"
-    echo "[    1s] ----- building \$pkg.spec (user abuild)"
+    echo "[    0s] started \\"build \${pkg%%:*}.spec\\" at Thu Dec 20 00:00:00 UTC 2026"
+    echo "[    1s] ----- building \${pkg%%:*}.spec (user abuild)"
     if [ "\$arm:$mode" = "engine:engine-failed" ] && [ "\$pkg" = buildcrab-hello ]; then
         echo "[    2s] recipe type spec is not claimed by any backend; refusing"
         echo "[    2s] failed \\"build \$pkg.spec\\" at Thu Dec 20 00:00:02 UTC 2026"
@@ -1993,9 +2634,9 @@ log_for() {
         esac
     done
     if [ "\$result" = failed ]; then
-        echo "[    6s] failed \\"build \$pkg.spec\\" at Thu Dec 20 00:00:06 UTC 2026"
+        echo "[    6s] failed \\"build \${pkg%%:*}.spec\\" at Thu Dec 20 00:00:06 UTC 2026"
     else
-        echo "[    6s] finished \\"build \$pkg.spec\\" at Thu Dec 20 00:00:06 UTC 2026"
+        echo "[    6s] finished \\"build \${pkg%%:*}.spec\\" at Thu Dec 20 00:00:06 UTC 2026"
     fi
 }
 case "\$url" in
@@ -2111,7 +2752,7 @@ case "\$url" in
         if [ "$mode" = "pre-rebuild" ] && [ "\$arm" = engine ]; then
             exit 0
         fi
-        recipe="\$pkg.spec"
+        recipe="\${pkg%%:*}.spec"
         if [ "$mode" = "wrong-spec" ] && [ "\$arm" = engine ]; then
             recipe=buildcrab-c.spec
         fi
@@ -2208,7 +2849,7 @@ case "\$url" in
             echo '<resultlist><result project="buildcrab:stage2" repository="standard" arch="x86_64"><status package="buildcrab-hello" code="succeeded"/>'
         else
             printf '<resultlist><result project="buildcrab:stage2" repository="standard" arch="x86_64">'
-            for p in buildcrab-hello buildcrab-c buildcrab-python buildcrab-failing buildcrab-unresolvable; do
+            for p in buildcrab-hello buildcrab-c buildcrab-python buildcrab-flavor:extra buildcrab-sccache buildcrab-failing buildcrab-unresolvable; do
                 printf '<status package="%s" code="%s"/>' "\$p" "\$(cat "\$state/result-\$p")"
             done
             printf '</result></resultlist>\n'
@@ -2250,7 +2891,7 @@ case "\$url" in
         pkg="\${pkg##*/}"
         log_for "\$pkg"
         ;;
-    */buildcrab-hello|*/buildcrab-c|*/buildcrab-python|*/buildcrab-failing|*/buildcrab-unresolvable)
+    */buildcrab-hello|*/buildcrab-c|*/buildcrab-python|*/buildcrab-flavor:extra|*/buildcrab-sccache|*/buildcrab-failing|*/buildcrab-unresolvable)
         pkg="\${url##*/}"
         if [ "$mode" = "binaries-unicode-stock" ] && [ "\$arm" = stock ]; then
             printf '<binarylist><binary filename="_buildenv" size="\\xc2\\xb2" mtime="1"/></binarylist>\\n'

@@ -3,8 +3,9 @@
 # project buildcrab:stage2 with a download-on-demand Tumbleweed
 # repository, the Tumbleweed build config as _config, and the
 # corpus packages for the tier (FIXTURE_TIER=smoke, the default,
-# is hello/failing/unresolvable; full adds the C and Python
-# corpus packages). Shape follows geectl's
+# is hello/failing/unresolvable; full adds the C, Python,
+# multibuild-flavor, and sccache corpus packages). Shape
+# follows geectl's
 # tests/local_build_e2e/provision-fixture.sh; the difference is
 # that here the scheduler dispatches to a real worker instead of
 # the package being built locally.
@@ -109,8 +110,210 @@ for pkg in "${PACKAGES[@]}"; do
             ;;
     esac
 done
+# A multibuild flavor identity (package:flavor) also lists
+# its source package in the result list; the base package
+# is known corpus beside the flavor, selected or retained.
+for pkg in "${selected_packages[@]}" $DOD_ALLOWED_PACKAGES; do
+    case "$pkg" in
+        *:*)
+            base="${pkg%%:*}"
+            case " ${selected_packages[*]} $DOD_ALLOWED_PACKAGES " in
+                *" $base "*) ;;
+                *) DOD_ALLOWED_PACKAGES="${DOD_ALLOWED_PACKAGES:+$DOD_ALLOWED_PACKAGES }$base" ;;
+            esac
+            ;;
+    esac
+done
 PACKAGES=("${selected_packages[@]}")
 export DOD_ALLOWED_PACKAGES
+
+# Every fixture file provision uploads is required,
+# with its exact identity, before any PUT: the project
+# config carries a directive; each selected package's
+# spec names that package and its changes carries a
+# changelog header; a _multibuild declaration exists
+# exactly when flavor identities are selected and
+# declares exactly those flavors, whole-document. The
+# shared XML model the evidence parsers judge with is
+# required too, on every tier, providing the parsers
+# and the modelled arches the fixture arch must name.
+# A missing, empty, or wrong declaration fails here
+# with its path; it never uploads the base package and
+# continues toward a build identity it never declared,
+# and never partially provisions first.
+require_fixture_file() {
+    # $1 = path, $2 = owner label. Content is required,
+    # not just presence: an empty or whitespace-only
+    # file uploads and fails only downstream, after
+    # partial provisioning.
+    if [ ! -f "$1" ] || [ ! -r "$1" ] || [ ! -s "$1" ] \
+        || ! budget_run_bounded 30 grep -qa '[^[:space:]]' "$1"; then
+        echo "required fixture file for $2 is not a" \
+            "readable regular file with content: $1" >&2
+        exit 1
+    fi
+}
+require_fixture_file "$TUMBLEWEED_CONF" "the project config"
+if ! budget_run_bounded 30 grep -qaE \
+    '^[[:space:]]*[^#[:space:]]' "$TUMBLEWEED_CONF"; then
+    echo "project config carries no directive:" \
+        "$TUMBLEWEED_CONF" >&2
+    exit 1
+fi
+require_fixture_file "$SCRIPT_DIR/obs_model.py" "the harness model"
+# Importable is not sufficient: the model must provide
+# the evidence parsers provision judges with, reject
+# unmodelled documents, and name the modelled arches
+# the fixture arch belongs to, or a wrong-content
+# model fails only after every PUT.
+if ! budget_run_bounded 30 python3 /dev/fd/3 \
+    "$SCRIPT_DIR" "$ARCH" 3<<'PYEOF'
+import re
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import obs_model
+
+required = ("parse_xml_document", "dod_waiting",
+            "buildinfo_modelled")
+if not all(callable(getattr(obs_model, name, None))
+           for name in required):
+    sys.exit(1)
+arches = getattr(obs_model, "ARCHES", None)
+if not isinstance(arches, (set, frozenset)) or not arches \
+        or not all(isinstance(arch, str)
+                   and re.fullmatch(r"[A-Za-z0-9_]+", arch)
+                   for arch in arches):
+    sys.exit(1)
+if sys.argv[2] not in arches or sys.argv[2] in ("noarch", "src"):
+    sys.exit(1)
+root, problem = obs_model.parse_xml_document(b"<resultlist>")
+if problem is None:
+    sys.exit(1)
+root, problem = obs_model.parse_xml_document(
+    b"<resultlist><result project='p' repository='r' "
+    b"arch='x86_64'/></resultlist>")
+if problem is not None or root is None:
+    sys.exit(1)
+expect = dict(project="p", repository="r", arch="x86_64")
+if obs_model.dod_waiting(root, ["pkg"], expect) == []:
+    sys.exit(1)
+if obs_model.buildinfo_modelled(
+        root, dict(expect, package="pkg")):
+    sys.exit(1)
+PYEOF
+then
+    echo "harness model does not provide the modelled" \
+        "evidence parsers for arch $ARCH:" \
+        "$SCRIPT_DIR/obs_model.py" >&2
+    exit 1
+fi
+declare -A selected_flavors=()
+bases=()
+for pkg in "${PACKAGES[@]}"; do
+    base="${pkg%%:*}"
+    case " ${bases[*]} " in
+        *" $base "*) ;;
+        *) bases+=("$base") ;;
+    esac
+    if [ "$pkg" != "$base" ]; then
+        selected_flavors["$base"]="${selected_flavors[$base]:-} ${pkg#*:}"
+    fi
+done
+for base in "${bases[@]}"; do
+    require_fixture_file "$SCRIPT_DIR/$base.spec" "$base"
+    require_fixture_file "$SCRIPT_DIR/$base.changes" "$base"
+    identity_code=0
+    budget_run_bounded 30 python3 /dev/fd/3 \
+        "$base" "$SCRIPT_DIR/$base.spec" \
+        "$SCRIPT_DIR/$base.changes" 3<<'PYEOF' || identity_code=$?
+import re
+import sys
+
+base, spec_path, changes_path = sys.argv[1:4]
+with open(spec_path, encoding="utf-8", errors="replace") as handle:
+    spec = handle.read()
+name = None
+for line in spec.splitlines():
+    match = re.match(r"Name:[ \t]*(\S+)[ \t]*$", line)
+    if match:
+        name = match.group(1)
+        break
+if name != base:
+    sys.exit(2)
+with open(changes_path, encoding="utf-8",
+          errors="replace") as handle:
+    lines = [line for line in handle.read().splitlines()
+             if line.strip()]
+header = re.compile(
+    r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun) "
+    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+    r"\d{1,2} \d{2}:\d{2}:\d{2} \S+ \d{4} - .+")
+if len(lines) < 2 or set(lines[0]) != {"-"} \
+        or len(lines[0]) < 3 or not header.fullmatch(lines[1]):
+    sys.exit(3)
+PYEOF
+    case "$identity_code" in
+        0) ;;
+        2)
+            echo "spec does not name package $base:" \
+                "$SCRIPT_DIR/$base.spec" >&2
+            exit 1
+            ;;
+        3)
+            echo "changes carries no changelog header" \
+                "for $base: $SCRIPT_DIR/$base.changes" >&2
+            exit 1
+            ;;
+        *)
+            echo "fixture identity check failed for $base" >&2
+            exit 1
+            ;;
+    esac
+    multibuild_file="$SCRIPT_DIR/$base.multibuild"
+    flavors="${selected_flavors[$base]:-}"
+    if [ -z "$flavors" ]; then
+        if [ -e "$multibuild_file" ] || [ -L "$multibuild_file" ]; then
+            echo "_multibuild declares flavors no selected" \
+                "identity names for $base: $multibuild_file" >&2
+            exit 1
+        fi
+        continue
+    fi
+    require_fixture_file "$multibuild_file" "$base"
+    # Presence is not declaration: the _multibuild
+    # document, modelled whole, declares exactly the
+    # selected flavors -- no extra, duplicate, or
+    # unmodelled construct beside them.
+    if ! budget_run_bounded 30 python3 /dev/fd/3 \
+        "$SCRIPT_DIR" "$multibuild_file" "$flavors" 3<<'PYEOF'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import obs_model
+
+with open(sys.argv[2], "rb") as handle:
+    data = handle.read()
+root, problem = obs_model.parse_xml_document(data)
+if problem or root is None or root.tag != "multibuild" \
+        or root.attrib or (root.text or "").strip():
+    sys.exit(1)
+declared = []
+for child in root:
+    if child.tag != "flavor" or child.attrib or len(child) \
+            or (child.tail or "").strip():
+        sys.exit(1)
+    declared.append((child.text or "").strip())
+if sorted(declared) != sorted(sys.argv[3].split()):
+    sys.exit(1)
+PYEOF
+    then
+        echo "_multibuild does not declare exactly the" \
+            "selected flavors$flavors for $base:" \
+            "$multibuild_file" >&2
+        exit 1
+    fi
+done
 
 # OBS development bootstrap admin (published dev default, ephemeral
 # loopback instance only; never a real credential).
@@ -227,24 +430,69 @@ curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: appli
 XML
 
 echo "Uploading fixture project config ..."
+# The sccache corpus package is provisioned the way a real
+# project enables it: the project config selects the sccache
+# type and scopes useccache to that package, so the scheduler
+# adds the sccache dependency and the worker dispatch carries
+# the cache flags. Scoped to tiers carrying the package, so
+# the smoke config stays the plain Tumbleweed config.
+config_file="$TUMBLEWEED_CONF"
+config_tmp=""
+case " ${PACKAGES[*]} " in
+    *" buildcrab-sccache "*)
+        config_tmp="$(mktemp)"
+        trap 'rm -f "$config_tmp"' EXIT
+        budget_run_bounded 30 cat "$TUMBLEWEED_CONF" > "$config_tmp"
+        # Bounded like every provision read, and a read
+        # failure propagates instead of looking like a
+        # trailing newline (command substitution strips a
+        # trailing newline, so empty means the config
+        # already ends with one, or is empty).
+        config_last_byte="$(budget_run_bounded 30 tail -c 1 "$config_tmp")" || exit 1
+        if [ -n "$config_last_byte" ]; then
+            printf '\n' >> "$config_tmp"
+        fi
+        printf '%s\n' \
+            'BuildFlags: ccachetype:sccache' \
+            'BuildFlags: useccache:buildcrab-sccache' >> "$config_tmp"
+        config_file="$config_tmp"
+        ;;
+esac
 curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
-    --data-binary @"$TUMBLEWEED_CONF" "$BASE_URL/source/$PROJECT/_config"
+    --data-binary @"$config_file" "$BASE_URL/source/$PROJECT/_config"
+if [ -n "$config_tmp" ]; then
+    rm -f "$config_tmp"
+    trap - EXIT
+fi
 
 for pkg in "${PACKAGES[@]}"; do
-    echo "Creating fixture package $pkg ..."
+    # A flavor entry (package:flavor) is the OBS build
+    # identity; the source package it provisions is the part
+    # before the colon, carrying the spec, changes, and the
+    # _multibuild file that declares the flavor.
+    base="${pkg%%:*}"
+    echo "Creating fixture package $base ..."
     curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
-        --data-binary @- "$BASE_URL/source/$PROJECT/$pkg/_meta" <<XML
-<package name="$pkg" project="$PROJECT"><title>buildcrab harness corpus package</title><description>Corpus package for the buildcrab OBS harness.</description></package>
+        --data-binary @- "$BASE_URL/source/$PROJECT/$base/_meta" <<XML
+<package name="$base" project="$PROJECT"><title>buildcrab harness corpus package</title><description>Corpus package for the buildcrab OBS harness.</description></package>
 XML
     curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
-        --data-binary @"$SCRIPT_DIR/$pkg.spec" \
-        "$BASE_URL/source/$PROJECT/$pkg/$pkg.spec"
+        --data-binary @"$SCRIPT_DIR/$base.spec" \
+        "$BASE_URL/source/$PROJECT/$base/$base.spec"
     # The .changes entry is the corpus SOURCE_DATE_EPOCH:
     # both arms stamp the same changelog and build with the
     # same epoch, so payload digests compare exact.
     curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
-        --data-binary @"$SCRIPT_DIR/$pkg.changes" \
-        "$BASE_URL/source/$PROJECT/$pkg/$pkg.changes"
+        --data-binary @"$SCRIPT_DIR/$base.changes" \
+        "$BASE_URL/source/$PROJECT/$base/$base.changes"
+    # Present exactly for flavor identities and
+    # validated whole (preflight above); a base
+    # package without one uploads none.
+    if [ -f "$SCRIPT_DIR/$base.multibuild" ]; then
+        curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
+            --data-binary @"$SCRIPT_DIR/$base.multibuild" \
+            "$BASE_URL/source/$PROJECT/$base/_multibuild"
+    fi
 done
 
 echo "Waiting for the download-on-demand daemon to recheck $PROJECT/$REPO ..."

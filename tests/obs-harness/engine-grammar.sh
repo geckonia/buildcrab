@@ -63,6 +63,18 @@ engine_grammar_parse() {
         # token unless it starts with - (engine grammar).
         value="$inline"
         case "$name" in
+            ccache)
+                # Bare --ccache (bs_worker spelling) or
+                # --ccache=sccache only; any other inline
+                # value is what obs.rs refuses, and the bare
+                # form never consumes the next token.
+                if [ "$has_inline" -eq 1 ] \
+                    && [ "$inline" != sccache ]; then
+                    EG_BAD=1
+                fi
+                EG_BUILD_FLAG=1
+                continue
+                ;;
             kill|wipe)
                 [ "$has_inline" -eq 1 ] && EG_BAD=1
                 EG_VERBS=$((EG_VERBS + 1))
@@ -84,7 +96,7 @@ engine_grammar_parse() {
             logfile|uid|release|buildflavor|build-flavor|obs-multibuild|obsmultibuild|obs-package|\
             obspackage|disturl|incarnation|buildtime|vcs|reason|jobs|\
             threads|define|with|without|extra-packs|extrapacks|X|\
-            target|stage|buildtool-opt|ccache|ccache-type|sccache-uri|\
+            target|stage|buildtool-opt|ccache-type|sccache-uri|\
             sccache-archive|oldpackages|vm-memory|xenmemory|memory|\
             vm-disk-size|vmdisk-rootsize|vm-swap-size|vmdisk-swapsize|\
             vm-type|verbose|vm-disk|vm-swap|xenswap|swap|\
@@ -125,6 +137,11 @@ engine_grammar_parse() {
                     none|chroot|podman|docker|nspawn) ;;
                     *) EG_BAD=1 ;;
                 esac
+                ;;
+            ccache-type)
+                # obs.rs refuses any type but sccache.
+                [ "$value" = sccache ] || EG_BAD=1
+                EG_BUILD_FLAG=1
                 ;;
             verbose|vm-disk|vm-swap|xenswap|swap|\
             vm-disk-filesystem|vmdisk-filesystem|\

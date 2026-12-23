@@ -179,6 +179,13 @@ def _domain(kind, value):
     if kind == "package":
         return len(value) <= 256 and bool(
             _PACKAGE_RE.fullmatch(value))
+    if kind == "obs_package":
+        # An OBS build identity: a source package, or a
+        # multibuild flavor of one (package:flavor). Binary
+        # package and repository names stay "package".
+        return len(value) <= 256 and bool(value) and all(
+            _PACKAGE_RE.fullmatch(segment)
+            for segment in value.split(":")) and value.count(":") <= 1
     if kind == "project":
         return len(value) <= 512 and project_path_ok(value)
     if kind == "arch":
@@ -227,13 +234,13 @@ def _text_free(element):
 
 _IDENTITY_DOMAINS = {
     "project": "project", "repository": "package",
-    "arch": "arch", "package": "package",
+    "arch": "arch", "package": "obs_package",
 }
 
 
 def package_name_ok(name):
-    """A package name in its plausible domain."""
-    return isinstance(name, str) and _domain("package", name)
+    """An OBS package identity in its plausible domain."""
+    return isinstance(name, str) and _domain("obs_package", name)
 
 
 def _expect_ok(expect, keys):
@@ -426,7 +433,7 @@ _BI_REPEATABLE = {
 }
 _BI_ROOT_ATTRS = {
     "project": "project", "repository": "package",
-    "package": "package", "releasename": "token",
+    "package": "obs_package", "releasename": "token",
     "srcserver": "token", "reposerver": "token",
     "downloadurl": "token",
 }
@@ -438,7 +445,7 @@ _BI_BDEP_ATTRS = {
     "version": "version", "release": "version", "arch": "arch",
     "hdrmd5": "md5", "project": "project",
     "repository": "package", "repoarch": "arch",
-    "binary": "file", "package": "package",
+    "binary": "file", "package": "obs_package",
     "srcmd5": "md5", "annotation": "printable",
 }
 _BI_PATH_ATTRS = {
@@ -447,7 +454,7 @@ _BI_PATH_ATTRS = {
 }
 _BI_PREIMAGE_ATTRS = {
     "project": "project", "repository": "package",
-    "repoarch": "arch", "package": "package",
+    "repoarch": "arch", "package": "obs_package",
     "filename": "file", "hdrmd5": "md5", "url": "token",
 }
 
@@ -629,7 +636,7 @@ def result_modelled(root, expect):
                 return None
             if not _attrs_modelled(
                     status,
-                    {"package": "package", "code": "token"},
+                    {"package": "obs_package", "code": "token"},
                     {"package", "code"}):
                 return None
             package = status.get("package")
@@ -681,7 +688,7 @@ def job_history_modelled(root, package, arch):
     # adds repository/arch; this endpoint never does, so
     # either attribute is unmodelled here.
     modelled = {
-        "package": "package", "rev": "int", "srcmd5": "md5",
+        "package": "obs_package", "rev": "int", "srcmd5": "md5",
         "versrel": "evr", "bcnt": "bcnt", "readytime": "int",
         "starttime": "int", "endtime": "int", "code": "token",
         "uri": "token", "workerid": "token",

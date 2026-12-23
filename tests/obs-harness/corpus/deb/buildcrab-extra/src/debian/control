@@ -1,0 +1,20 @@
+Source: buildcrab-extra
+Section: misc
+Priority: optional
+Maintainer: Buildcrab Harness <harness@example.invalid>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+
+Package: buildcrab-extra
+Architecture: all
+Depends: ${misc:Depends}, buildcrab-extra-data
+Description: Richer corpus package for the buildcrab OBS harness
+ Split package with a maintainer script and a conffile,
+ the deb full-tier shape beyond the smoke hello.
+
+Package: buildcrab-extra-data
+Architecture: all
+Depends: ${misc:Depends}
+Description: Data subpackage for the buildcrab OBS harness
+ Payload half of the split deb corpus package.

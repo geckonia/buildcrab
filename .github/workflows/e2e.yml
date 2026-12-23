@@ -55,6 +55,7 @@ jobs:
           deb_hello_builds
           deb_dsc_hello_builds
           arch_hello_builds
+          arch_hello_stamped_builds
           apk_hello_builds
           apk_install_plan_targets_prepared_root
           flatpak_hello_builds

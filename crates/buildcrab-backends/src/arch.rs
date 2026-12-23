@@ -6,30 +6,52 @@
 //! `.SRCINFO` is Arch's static metadata form for exactly this;
 //! a recipe without one is unsupported (generate it inside a
 //! sandbox with `makepkg --printsrcinfo`, never on the host).
+//! The one recipe rewrite is the scheduler release stamp: a
+//! concrete `<CI_CNT>.<B_CNT>` pkgrel replaces the single
+//! literal top-level `pkgrel=` line in a staged copy makepkg
+//! reads through `-p`. Stamping is modelled only for the
+//! allowlist shape named in `stamp_pkgrel`: a recipe the
+//! dedicated bash parser parses without error, built from
+//! modelled node kinds, modelled builtins and shell modes,
+//! and identifier-validated name positions. Outside that
+//! shape stamping refuses naming the construct instead of
+//! guessing. The parser never evaluates the recipe, and
+//! the exact stamped artifact spec is the backstop if a
+//! recipe reassigns pkgrel in a way the modelled shape
+//! does not name.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use std::str::FromStr;
 
-use alpm_srcinfo::SourceInfoV1;
-use alpm_types::{Source, SystemArchitecture};
+use alpm_srcinfo::{MergedPackage, SourceInfoV1};
+use alpm_types::{PackageRelease, Source, SystemArchitecture};
 use std::collections::BTreeMap;
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
-    PlanContext, RecipeBackend, StagingEntry, StagingSource, inside_sources, recipe_inside_sources,
-    staged_dependencies, validate_dependency_flags, validate_request_fields,
+    BackendError, BuildCommand, BuildPlan, ConfigFile, Declaration, Dependency, Input, InputSource,
+    Output, PlanContext, RecipeBackend, StagingEntry, StagingSource, inside_sources,
+    recipe_inside_sources, staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 
 use super::{
-    check_unique, recipe_path, staged_recipe_dir, validate_bare_filename,
+    check_unique, read_recipe, recipe_path, staged_recipe_dir, validate_bare_filename,
     validate_declared_source_url, validate_distro_settings, validate_recipe_name, validate_request,
     workdir,
 };
+
+/// Staged name of the release-stamped recipe copy beside the
+/// staged `PKGBUILD`; makepkg reads it through `-p`, which
+/// requires the build script in the directory makepkg is
+/// called from. The engine refuses a config destination that
+/// would overwrite a staged source file, so a source tree
+/// already carrying this name refuses instead of being
+/// silently replaced.
+const STAMPED_RECIPE: &str = "PKGBUILD.buildcrab-stamped";
 
 /// The Arch backend.
 #[derive(Debug, Default)]
@@ -49,32 +71,2014 @@ fn parse_arch(request: &BuildRequest) -> Result<SystemArchitecture, BackendError
         .map_err(|_| BackendError::Unsupported("invalid Arch architecture".into()))
 }
 
-impl RecipeBackend for ArchBackend {
-    fn id(&self) -> &'static str {
-        "arch"
+/// The scheduler release stamp as a pkgrel: the concrete
+/// `<CI_CNT>.<B_CNT>` form OBS substitutes from its release
+/// template, judged by the alpm `PackageRelease` parser. A
+/// stamp without the minor counter, a non-canonical spelling
+/// (`06.1`), or anything the parser refuses is not a stamp
+/// this backend applies; it refuses naming the field rather
+/// than passing an unvalidated value into the recipe.
+fn validate_release_stamp(release: Option<&str>) -> Result<Option<PackageRelease>, BackendError> {
+    let Some(release) = release else {
+        return Ok(None);
+    };
+    let stamp = PackageRelease::from_str(release)
+        .ok()
+        .filter(|stamp| stamp.minor.is_some() && stamp.to_string() == release);
+    match stamp {
+        Some(stamp) => Ok(Some(stamp)),
+        None => Err(BackendError::Unsupported(format!(
+            "release {release:?} is not a concrete <CI_CNT>.<B_CNT> pkgrel stamp"
+        ))),
+    }
+}
+
+/// Whether `text` assigns `pkgrel` through an operator
+/// after the name, as in arithmetic and `let` forms:
+/// `pkgrel = 2`, `pkgrel+=1`, `pkgrel++`, `++pkgrel`,
+/// `pkgrel[0]=2`. Comparisons (`pkgrel == 2`) and longer
+/// names (`mypkgrel=2`) do not assign `pkgrel`.
+fn pkgrel_assign_op(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(found) = text[start..].find("pkgrel") {
+        let index = start + found;
+        let before_ok =
+            index == 0 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
+        let after = index + "pkgrel".len();
+        let after_ok =
+            after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+        if before_ok && after_ok {
+            let before = text[..index].trim_end();
+            if before.ends_with("++") || before.ends_with("--") {
+                return true;
+            }
+            let mut rest = text[after..].trim_start();
+            if let Some(subscript) = rest.strip_prefix('[')
+                && let Some(close) = subscript.find(']')
+            {
+                rest = subscript[close + 1..].trim_start();
+            }
+            if rest.starts_with("++")
+                || rest.starts_with("--")
+                || rest.starts_with("+=")
+                || rest.starts_with("-=")
+                || rest.starts_with("*=")
+                || rest.starts_with("/=")
+                || rest.starts_with("%=")
+                || rest.starts_with("<<=")
+                || rest.starts_with(">>=")
+                || rest.starts_with("&=")
+                || rest.starts_with("|=")
+                || rest.starts_with("^=")
+                || (rest.starts_with('=') && !rest.starts_with("=="))
+            {
+                return true;
+            }
+        }
+        start = after;
+    }
+    false
+}
+
+/// Whether `name` is a shell identifier, the only form a
+/// name position may carry in the modelled shape. A brace
+/// or glob expansion, a subscript spelling, or any other
+/// word form in a name position is unmodelled: bash
+/// expands it before the builtin sees the name, so the
+/// literal text does not name the variable assigned.
+fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Whether `name` is a modelled command word: a literal
+/// external command, path, or recipe function name. A
+/// brace, glob, tilde, or other expansion spelling is
+/// unmodelled, as is any character bash would expand or
+/// split before the command runs. The `:` and `[`
+/// builtins and the `.` source form are the modelled
+/// punctuation names; `.` then refuses as a sourced file.
+fn is_command_word(name: &str) -> bool {
+    matches!(name, ":" | "[" | ".")
+        || (!name.is_empty()
+            && name.chars().all(|ch| {
+                ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '+')
+            }))
+}
+
+/// The syntax node kinds the modelled shape is built
+/// from. A node kind outside this list refuses: the scan
+/// judges every construct it stamps, and a construct it
+/// does not name is not modelled by default.
+const MODELLED_NODE_KINDS: &[&str] = &[
+    "ansi_c_string",
+    "arithmetic_expansion",
+    "array",
+    "binary_expression",
+    "brace_expression",
+    "c_style_for_statement",
+    "case_item",
+    "case_statement",
+    "command",
+    "command_name",
+    "command_substitution",
+    "comment",
+    "compound_statement",
+    "concatenation",
+    "declaration_command",
+    "do_group",
+    "elif_clause",
+    "else_clause",
+    "expansion",
+    "extglob_pattern",
+    "file_descriptor",
+    "file_redirect",
+    "for_statement",
+    "function_definition",
+    "heredoc_body",
+    "heredoc_content",
+    "heredoc_end",
+    "heredoc_redirect",
+    "heredoc_start",
+    "herestring_redirect",
+    "if_statement",
+    "list",
+    "negated_command",
+    "number",
+    "parenthesized_expression",
+    "pipeline",
+    "postfix_expression",
+    "prefix_expression",
+    "process_substitution",
+    "program",
+    "raw_string",
+    "redirected_statement",
+    "regex",
+    "simple_expansion",
+    "special_variable_name",
+    "string",
+    "string_content",
+    "subscript",
+    "subshell",
+    "ternary_expression",
+    "test_command",
+    "test_operator",
+    "translated_string",
+    "unary_expression",
+    "unset_command",
+    "variable_assignment",
+    "variable_assignments",
+    "variable_name",
+    "while_statement",
+    "word",
+];
+
+/// The modelled form of one shell word: a literal name the
+/// scan can judge, or a form whose value it cannot see
+/// (indirect expansion) or must not decode (ANSI-C and
+/// translated quoting, whose escapes can spell a name the
+/// literal text does not show).
+enum WordForm {
+    Literal(String),
+    Indirect,
+    AnsiC,
+    Translated,
+}
+
+/// Context a node sits in, for assignment judgement: an
+/// assignment inside a conditional block, subshell, group,
+/// pipeline, or arithmetic context is not the modelled
+/// top-level literal.
+#[derive(Clone, Copy, Default)]
+struct Ctx {
+    conditional: bool,
+    subshell: bool,
+    grouped: bool,
+    joined: bool,
+    negated: bool,
+    arithmetic: bool,
+}
+
+/// The stamp scan over one parsed recipe. The bash parser
+/// (`tree-sitter-bash`) decides syntax — heredoc bodies,
+/// multiline strings, continuations between words, and
+/// argument position are its nodes, not a line scan — and
+/// this walk judges only the modelled shape over that
+/// tree. Nothing is evaluated.
+struct Scan<'a> {
+    source: &'a str,
+    /// Byte offset of the first function definition; the
+    /// header before it carries the stricter bound.
+    header_end: usize,
+    /// Byte range of the single modelled literal
+    /// assignment, once found.
+    literal: Option<(usize, usize)>,
+    declared: &'a PackageRelease,
+}
+
+impl Scan<'_> {
+    fn refuse(&self, reason: &str) -> BackendError {
+        BackendError::Unsupported(format!("PKGBUILD pkgrel is {reason}; refusing to stamp it"))
     }
 
-    fn recipe_patterns(&self) -> &'static [&'static str] {
-        &["PKGBUILD"]
+    fn text(&self, node: tree_sitter::Node<'_>) -> &str {
+        &self.source[node.byte_range()]
     }
 
-    fn recipe_name(&self) -> Option<&'static str> {
-        Some("PKGBUILD")
+    fn children<'t>(&self, node: tree_sitter::Node<'t>) -> Vec<tree_sitter::Node<'t>> {
+        let mut cursor = node.walk();
+        node.children(&mut cursor).collect()
     }
 
-    fn supported_request_fields(&self) -> &'static [&'static str] {
-        &[
-            "checks",
-            buildcrab_core::sccache::FIELD_STORE,
-            buildcrab_core::sccache::FIELD_CREATE_ARCHIVE,
-        ]
+    fn named_children<'t>(&self, node: tree_sitter::Node<'t>) -> Vec<tree_sitter::Node<'t>> {
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor).collect()
     }
 
-    fn supported_dependency_flags(&self) -> &'static [&'static str] {
-        &["preinstall", "noinstall"]
+    fn arguments<'t>(&self, node: tree_sitter::Node<'t>) -> Vec<tree_sitter::Node<'t>> {
+        let mut cursor = node.walk();
+        node.children_by_field_name("argument", &mut cursor)
+            .collect()
     }
 
-    fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+    /// The modelled form of a word node. Quoting that only
+    /// groups a literal (`'eval'`, `e''val`, `\eval`) is
+    /// normalised; a word carrying an expansion is
+    /// indirect, and ANSI-C or translated quoting is its
+    /// own class. A node kind the shape does not model as
+    /// a literal word is indirect, never literal by
+    /// default. Concatenation parts are judged with an
+    /// explicit stack, so nesting depth is bounded by the
+    /// refusal below rather than the call stack.
+    fn word_form(&self, node: tree_sitter::Node<'_>) -> WordForm {
+        let mut literal = String::new();
+        let mut stack = vec![(node, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth > 256 {
+                return WordForm::Indirect;
+            }
+            match node.kind() {
+                "ansi_c_string" => return WordForm::AnsiC,
+                "translated_string" => return WordForm::Translated,
+                "expansion"
+                | "simple_expansion"
+                | "command_substitution"
+                | "arithmetic_expansion"
+                | "process_substitution" => return WordForm::Indirect,
+                "raw_string" => {
+                    let text = self.text(node);
+                    literal.push_str(
+                        text.strip_prefix('\'')
+                            .and_then(|rest| rest.strip_suffix('\''))
+                            .unwrap_or(text),
+                    );
+                }
+                "string" => {
+                    if node.named_child_count() > 0 {
+                        return WordForm::Indirect;
+                    }
+                    let text = self.text(node);
+                    let inner = text
+                        .strip_prefix('"')
+                        .and_then(|rest| rest.strip_suffix('"'))
+                        .unwrap_or(text);
+                    literal.push_str(&unescape(inner));
+                }
+                "command_name" | "concatenation" => {
+                    let children = self.named_children(node);
+                    if children.is_empty() && node.kind() == "command_name" {
+                        continue;
+                    }
+                    for child in children.into_iter().rev() {
+                        stack.push((child, depth + 1));
+                    }
+                }
+                "word"
+                | "number"
+                | "variable_name"
+                | "special_variable_name"
+                | "extglob_pattern"
+                | "regex"
+                | "brace_expression"
+                | "heredoc_start"
+                | "file_descriptor" => {
+                    let text = self.text(node);
+                    if text.contains('$') {
+                        return WordForm::Indirect;
+                    }
+                    literal.push_str(&unescape(text));
+                }
+                _ => return WordForm::Indirect,
+            }
+        }
+        WordForm::Literal(literal)
+    }
+
+    /// A word in a name position (command name, dynamic
+    /// target, declaration name) must be a literal the scan
+    /// can judge: ANSI-C and translated quoting can spell
+    /// the name through escapes, an expansion hides it, and
+    /// a continuation splitting the word is unmodelled.
+    fn literal_name(
+        &self,
+        node: tree_sitter::Node<'_>,
+        ansi: &'static str,
+        translated: &'static str,
+        indirect: &'static str,
+    ) -> Result<String, BackendError> {
+        if self.text(node).contains("\\\n") || self.text(node).contains("\\\r\n") {
+            return Err(self.refuse("joined by a continuation splitting a word"));
+        }
+        match self.word_form(node) {
+            WordForm::Literal(name) => Ok(name),
+            WordForm::AnsiC => Err(self.refuse(ansi)),
+            WordForm::Translated => Err(self.refuse(translated)),
+            WordForm::Indirect => Err(self.refuse(indirect)),
+        }
+    }
+
+    /// A dynamic-assignment target (`printf -v`, `read`,
+    /// `mapfile`, `getopts`, `wait -p`): an
+    /// identifier-validated literal name, or an element of
+    /// one whose subscript assigns nothing, is modelled
+    /// unless it names `pkgrel`. A brace, glob, or other
+    /// expansion spelling refuses as an unmodelled word
+    /// form, because bash expands it before the builtin
+    /// sees the target; an indirect or escape-quoted
+    /// target refuses as its class.
+    fn check_target(
+        &self,
+        node: tree_sitter::Node<'_>,
+        assigned: &'static str,
+        indirect: &'static str,
+        unmodelled: &'static str,
+    ) -> Result<(), BackendError> {
+        let name = self.literal_name(
+            node,
+            "assigned through ANSI-C quoting in a dynamic target",
+            "assigned through translated quoting in a dynamic target",
+            indirect,
+        )?;
+        self.check_target_text(&name, assigned, unmodelled)
+    }
+
+    fn check_target_text(
+        &self,
+        name: &str,
+        assigned: &'static str,
+        unmodelled: &'static str,
+    ) -> Result<(), BackendError> {
+        let (base, subscript) = match name.split_once('[') {
+            Some((base, rest)) => match rest.strip_suffix(']') {
+                Some(index) if !index.is_empty() => (base, Some(index)),
+                _ => return Err(self.refuse(unmodelled)),
+            },
+            None => (name, None),
+        };
+        if !is_identifier(base) {
+            return Err(self.refuse(unmodelled));
+        }
+        if base == "pkgrel" || subscript.is_some_and(pkgrel_assign_op) {
+            return Err(self.refuse(assigned));
+        }
+        Ok(())
+    }
+
+    /// Walk the tree in source order, refusing the first
+    /// construct outside the modelled shape. The traversal
+    /// is iterative with an explicit stack and a depth
+    /// bound, so unmodelled nesting refuses naming the
+    /// syntax instead of overflowing the call stack. A
+    /// node kind outside the modelled list refuses.
+    fn walk(&mut self, root: tree_sitter::Node<'_>) -> Result<(), BackendError> {
+        let mut stack = vec![(root, "", Ctx::default(), 0usize)];
+        while let Some((node, parent, ctx, depth)) = stack.pop() {
+            if depth > 256 {
+                return Err(self.refuse("in a recipe with unmodelled shell syntax"));
+            }
+            if node.is_named() && !MODELLED_NODE_KINDS.contains(&node.kind()) {
+                return Err(self.refuse("in a recipe with unmodelled shell syntax"));
+            }
+            match node.kind() {
+                "function_definition" => {
+                    // The definition names the function, it
+                    // does not run it: `source() { ... }`
+                    // sources nothing. The name is a
+                    // modelled command word and only the
+                    // body is scanned.
+                    if let Some(name) = node.child_by_field_name("name")
+                        && !is_command_word(self.text(name))
+                    {
+                        return Err(self.refuse("assigned through an unmodelled command word"));
+                    }
+                    if let Some(body) = node.child_by_field_name("body") {
+                        stack.push((body, node.kind(), ctx, depth + 1));
+                    }
+                    continue;
+                }
+                "ansi_c_string" if node.start_byte() < self.header_end => {
+                    return Err(self.refuse("assigned through ANSI-C quoting in the header"));
+                }
+                "translated_string" if node.start_byte() < self.header_end => {
+                    return Err(self.refuse("assigned through translated quoting in the header"));
+                }
+                "expansion" => self.check_expansion(node)?,
+                "subscript" => {
+                    if let Some(index) = node.child_by_field_name("index")
+                        && pkgrel_assign_op(self.text(index))
+                    {
+                        return Err(self.refuse("assigned by arithmetic in a subscript"));
+                    }
+                }
+                "array" => {
+                    // An element subscript is arithmetic:
+                    // `other=([pkgrel++]=x)` assigns.
+                    for element in self.named_children(node) {
+                        let text = self.text(element);
+                        if let Some(rest) = text.strip_prefix('[')
+                            && let Some((index, tail)) = rest.split_once(']')
+                            && (tail.starts_with('=') || tail.starts_with("+="))
+                            && pkgrel_assign_op(index)
+                        {
+                            return Err(self.refuse("assigned by arithmetic in a subscript"));
+                        }
+                    }
+                }
+                "binary_expression" => {
+                    // A `[[ ... ]]` arithmetic comparison
+                    // evaluates its operands:
+                    // `[[ pkgrel=2 -eq 2 ]]` assigns. An
+                    // arithmetic-context assignment is
+                    // judged by the same arm through
+                    // `check_arithmetic`.
+                    let operator = node.child_by_field_name("operator");
+                    if operator.is_some_and(|operator| operator.kind() == "test_operator") {
+                        let operator = operator.map(|operator| self.text(operator));
+                        if matches!(
+                            operator,
+                            Some("-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")
+                        ) {
+                            for side in ["left", "right"] {
+                                if let Some(operand) = node.child_by_field_name(side)
+                                    && let WordForm::Literal(text) = self.word_form(operand)
+                                    && pkgrel_assign_op(&text)
+                                {
+                                    return Err(
+                                        self.refuse("assigned by arithmetic in a test command")
+                                    );
+                                }
+                            }
+                        }
+                    } else if ctx.arithmetic {
+                        self.check_arithmetic(node)?;
+                    }
+                }
+                "postfix_expression" | "prefix_expression" if ctx.arithmetic => {
+                    self.check_arithmetic(node)?;
+                }
+                "variable_assignment" => self.check_assignment(node, parent, ctx)?,
+                "declaration_command" => {
+                    let keyword = self
+                        .children(node)
+                        .first()
+                        .map(|child| self.text(*child).to_owned())
+                        .unwrap_or_default();
+                    let args: Vec<_> = self
+                        .named_children(node)
+                        .into_iter()
+                        .filter(|arg| !self.is_fd_alloc_arg(*arg))
+                        .collect();
+                    self.check_declaration(&keyword, &args)?;
+                }
+                "unset_command" => {
+                    let args: Vec<_> = self
+                        .named_children(node)
+                        .into_iter()
+                        .filter(|arg| !self.is_fd_alloc_arg(*arg))
+                        .collect();
+                    self.check_unset(&args)?;
+                }
+                "command" => self.check_command(node)?,
+                "for_statement" => {
+                    if let Some(variable) = node.child_by_field_name("variable") {
+                        if !is_identifier(self.text(variable)) {
+                            return Err(self.refuse(
+                                "assigned through an unmodelled word form in a loop variable",
+                            ));
+                        }
+                        if self.text(variable) == "pkgrel" {
+                            let keyword = self
+                                .children(node)
+                                .first()
+                                .map(|child| self.text(*child))
+                                .unwrap_or_default();
+                            return Err(self.refuse(if keyword == "select" {
+                                "assigned as a select loop variable"
+                            } else {
+                                "assigned as a for loop variable"
+                            }));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let children = self.children(node);
+            let mut framed = Vec::with_capacity(children.len());
+            for child in children {
+                let mut child_ctx = ctx;
+                match node.kind() {
+                    "if_statement" | "while_statement" | "case_statement" | "do_group"
+                    | "case_item" | "elif_clause" | "else_clause" => {
+                        child_ctx.conditional = true;
+                    }
+                    "for_statement" if child.kind() == "do_group" => {
+                        child_ctx.conditional = true;
+                    }
+                    "c_style_for_statement" => {
+                        if child.kind() == "do_group" {
+                            child_ctx.conditional = true;
+                        } else {
+                            child_ctx.arithmetic = true;
+                        }
+                    }
+                    "subshell" | "command_substitution" | "process_substitution" => {
+                        child_ctx.subshell = true;
+                    }
+                    "compound_statement" => {
+                        let opener = self
+                            .children(node)
+                            .first()
+                            .map(|first| self.text(*first))
+                            .unwrap_or_default();
+                        if opener == "((" {
+                            child_ctx.arithmetic = true;
+                        } else if opener == "{" {
+                            child_ctx.grouped = true;
+                        }
+                    }
+                    "arithmetic_expansion" => child_ctx.arithmetic = true,
+                    "pipeline" | "list" => child_ctx.joined = true,
+                    "negated_command" => child_ctx.negated = true,
+                    _ => {}
+                }
+                framed.push((child, node.kind(), child_ctx, depth + 1));
+            }
+            stack.extend(framed.into_iter().rev());
+        }
+        Ok(())
+    }
+
+    /// A parameter expansion assigning `pkgrel`
+    /// (`${pkgrel:=2}`, `${pkgrel[0]:=2}`) or assigning
+    /// through an indirect name (`${!r:=2}`) refuses; an
+    /// indirect expansion anywhere in the header is an
+    /// unmodelled class. Reads (`${pkgrel:-2}`, `${!r}` in
+    /// a function) are modelled.
+    fn check_expansion(&self, node: tree_sitter::Node<'_>) -> Result<(), BackendError> {
+        let text = self.text(node);
+        let Some(inner) = text
+            .strip_prefix("${")
+            .and_then(|rest| rest.strip_suffix('}'))
+        else {
+            return Ok(());
+        };
+        if node.start_byte() < self.header_end && inner.starts_with('!') {
+            return Err(self.refuse("assigned through an indirect expansion in the header"));
+        }
+        let (indirect, rest) = match inner.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, inner),
+        };
+        let name_len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let (name, mut after) = rest.split_at(name_len);
+        if let Some(subscript) = after.strip_prefix('[')
+            && let Some(close) = subscript.find(']')
+        {
+            after = &subscript[close + 1..];
+        }
+        let assigns =
+            after.starts_with(":=") || (after.starts_with('=') && !after.starts_with("=="));
+        if assigns && indirect {
+            return Err(self.refuse("assigned by an indirect parameter expansion"));
+        }
+        if assigns && name == "pkgrel" {
+            return Err(self.refuse("assigned by a parameter expansion"));
+        }
+        Ok(())
+    }
+
+    /// An arithmetic assignment to `pkgrel` in an
+    /// arithmetic context (`((pkgrel=2))`, `$((pkgrel++))`,
+    /// `$[pkgrel=2]`, a C-style for loop) refuses.
+    fn check_arithmetic(&self, node: tree_sitter::Node<'_>) -> Result<(), BackendError> {
+        let assigns = match node.kind() {
+            "binary_expression" => {
+                let operator = node
+                    .child_by_field_name("operator")
+                    .map(|child| self.text(child))
+                    .unwrap_or_default();
+                let left = node
+                    .child_by_field_name("left")
+                    .map(|child| self.text(child))
+                    .unwrap_or_default();
+                matches!(
+                    operator,
+                    "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" | "&=" | "|=" | "^="
+                ) && (left == "pkgrel" || left.starts_with("pkgrel["))
+            }
+            _ => self.named_children(node).first().is_some_and(|operand| {
+                let text = self.text(*operand);
+                text == "pkgrel" || text.starts_with("pkgrel[")
+            }),
+        };
+        if assigns {
+            return Err(self.refuse("assigned by an arithmetic command"));
+        }
+        Ok(())
+    }
+
+    /// One `name=value` assignment. The name is an
+    /// identifier-validated literal. Only the single
+    /// literal top-level `pkgrel=` line is modelled; an
+    /// assignment prefix to a modelled command
+    /// (`pkgrel=2 true`) assigns nothing in the shell and
+    /// is modelled, a prefix to a special builtin refuses
+    /// in `check_command`, and every other `pkgrel`
+    /// assignment refuses naming its context. Assignments
+    /// to other names are modelled; their values are
+    /// still walked.
+    fn check_assignment(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        parent: &str,
+        ctx: Ctx,
+    ) -> Result<(), BackendError> {
+        let Some(name_node) = node.child_by_field_name("name") else {
+            return Err(self.refuse("assigned through an unmodelled word form in an assignment"));
+        };
+        let base_name = if name_node.kind() == "subscript" {
+            name_node
+                .child_by_field_name("name")
+                .map(|name| self.text(name))
+                .unwrap_or_default()
+        } else {
+            self.text(name_node)
+        };
+        if !is_identifier(base_name) {
+            return Err(self.refuse("assigned through an unmodelled word form in an assignment"));
+        }
+        let is_pkgrel = self.text(name_node) == "pkgrel"
+            || (name_node.kind() == "subscript"
+                && name_node
+                    .child_by_field_name("name")
+                    .is_some_and(|name| self.text(name) == "pkgrel"));
+        if !is_pkgrel {
+            return Ok(());
+        }
+        if parent == "command" {
+            // An environment prefix for one command; the
+            // shell variable does not change for a modelled
+            // command. A prefix to a special builtin, whose
+            // assignment can persist, refuses in
+            // `check_command`.
+            return Ok(());
+        }
+        if parent == "declaration_command" {
+            return Err(self.refuse("assigned through a declaration"));
+        }
+        if name_node.kind() == "subscript"
+            || node
+                .child_by_field_name("value")
+                .is_some_and(|value| value.kind() == "array")
+        {
+            return Err(self.refuse("assigned as an array"));
+        }
+        if self
+            .children(node)
+            .iter()
+            .any(|child| self.text(*child) == "+=")
+        {
+            return Err(self.refuse("assigned by appending to the literal"));
+        }
+        if parent == "c_style_for_statement" {
+            return Err(self.refuse("assigned by an arithmetic command"));
+        }
+        if node.start_byte() >= self.header_end {
+            return Err(self.refuse("assigned after a function definition"));
+        }
+        if ctx.subshell {
+            return Err(self.refuse("assigned inside a subshell or parenthesised construct"));
+        }
+        if ctx.grouped {
+            return Err(self.refuse("assigned inside a grouped construct"));
+        }
+        if ctx.conditional {
+            return Err(self.refuse("assigned inside a conditional block"));
+        }
+        if ctx.joined {
+            return Err(self.refuse("joined to the previous command by a continuation"));
+        }
+        if ctx.negated {
+            return Err(self.refuse("assigned in a negated command"));
+        }
+        if parent != "program" {
+            // An assignment joined to the previous
+            // statement by a continuation
+            // (`pkgname=hello \\<newline>pkgrel=1`) is
+            // part of that statement, not the literal line.
+            let before = self.source[..node.start_byte()].trim_end();
+            if before.ends_with('\\') {
+                return Err(self.refuse("joined to the previous command by a continuation"));
+            }
+            return Err(self.refuse("not a single literal top-level assignment"));
+        }
+        if node.start_position().column != 0 {
+            return Err(self.refuse("assigned indented, not at column zero"));
+        }
+        if self.literal.is_some() {
+            return Err(self.refuse("assigned more than once"));
+        }
+        // The line carries the assignment alone, with at
+        // most a trailing semicolon and comment: a trailing
+        // command is a different shape.
+        let line_end = self.source[node.end_byte()..]
+            .find('\n')
+            .map(|offset| node.end_byte() + offset)
+            .unwrap_or(self.source.len());
+        let trailing = self.source[node.end_byte()..line_end].trim();
+        let trailing = trailing
+            .strip_prefix(';')
+            .map(str::trim)
+            .unwrap_or(trailing);
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return Err(self.refuse("not a single literal top-level assignment"));
+        }
+        let Some(value) = node.child_by_field_name("value") else {
+            return Err(self.refuse("not a literal pkgrel"));
+        };
+        let literal = match value.kind() {
+            "number" | "word" => {
+                let text = self.text(value);
+                if text.contains('\\') || text.contains('$') {
+                    return Err(self.refuse("not a literal pkgrel"));
+                }
+                text.to_owned()
+            }
+            "raw_string" | "string" if value.named_child_count() == 0 => {
+                match self.word_form(value) {
+                    WordForm::Literal(text) => text,
+                    _ => return Err(self.refuse("not a literal pkgrel")),
+                }
+            }
+            _ => return Err(self.refuse("not a literal pkgrel")),
+        };
+        let original = PackageRelease::from_str(&literal)
+            .ok()
+            .filter(|parsed| parsed.to_string() == literal)
+            .ok_or_else(|| self.refuse("not a literal pkgrel"))?;
+        if &original != self.declared {
+            return Err(BackendError::Unsupported(format!(
+                "PKGBUILD pkgrel {original} does not match the .SRCINFO \
+                 pkgrel {}; refusing to stamp a recipe whose \
+                 declaration disagrees with it",
+                self.declared
+            )));
+        }
+        self.literal = Some((node.start_byte(), node.end_byte()));
+        Ok(())
+    }
+
+    /// Adjacent argument nodes form one shell word the
+    /// parser split (`declare pkgre{l,}=2` is a name node
+    /// beside a concatenation). Merge each run of adjacent
+    /// arguments so the word is judged whole.
+    fn merged_args<'t>(&self, args: &[tree_sitter::Node<'t>]) -> Vec<Vec<tree_sitter::Node<'t>>> {
+        let mut merged: Vec<Vec<tree_sitter::Node<'t>>> = Vec::new();
+        for arg in args {
+            match merged.last_mut() {
+                Some(run)
+                    if run
+                        .last()
+                        .is_some_and(|last| last.end_byte() == arg.start_byte()) =>
+                {
+                    run.push(*arg);
+                }
+                _ => merged.push(vec![*arg]),
+            }
+        }
+        merged
+    }
+
+    /// The literal text of one merged argument word, or
+    /// the refusal for an indirect or escape-quoted form.
+    fn merged_literal(
+        &self,
+        run: &[tree_sitter::Node<'_>],
+        ansi: &'static str,
+        translated: &'static str,
+        indirect: &'static str,
+    ) -> Result<String, BackendError> {
+        let mut literal = String::new();
+        for node in run {
+            literal.push_str(&self.literal_name(*node, ansi, translated, indirect)?);
+        }
+        Ok(literal)
+    }
+
+    /// A declaration command (`declare`, `typeset`,
+    /// `local`, `export`, `readonly`) in the modelled
+    /// shape: modelled attribute flags only, and every
+    /// name an identifier-validated literal, an element of
+    /// one, or an assignment to one. Naming `pkgrel`, a
+    /// nameref to `pkgrel` or through an indirect or
+    /// unmodelled name, a targetless nameref (whose target
+    /// was set earlier), an integer or trace attribute
+    /// (whose values arithmetic-evaluate or run a trap),
+    /// or an unmodelled flag refuses. Declarations of
+    /// other names are modelled.
+    fn check_declaration(
+        &self,
+        keyword: &str,
+        args: &[tree_sitter::Node<'_>],
+    ) -> Result<(), BackendError> {
+        let assigned = match keyword {
+            "declare" => "assigned through declare",
+            "typeset" => "assigned through typeset",
+            "local" => "assigned through local",
+            "export" => "assigned through export",
+            _ => "assigned through readonly",
+        };
+        let mut nameref = false;
+        let mut options = true;
+        for run in self.merged_args(args) {
+            let first = run[0];
+            if run.len() == 1 && first.kind() == "variable_assignment" {
+                let name = first
+                    .child_by_field_name("name")
+                    .map(|name| self.text(name))
+                    .unwrap_or_default();
+                let base = name.split('[').next().unwrap_or_default();
+                if !is_identifier(base) {
+                    return Err(
+                        self.refuse("assigned through an unmodelled word form in a declaration")
+                    );
+                }
+                if base == "pkgrel" {
+                    return Err(self.refuse(assigned));
+                }
+                if nameref && let Some(value) = first.child_by_field_name("value") {
+                    let target = self.literal_name(
+                        value,
+                        "assigned through an ANSI-C nameref",
+                        "assigned through a translated nameref",
+                        "assigned through an indirect declare nameref",
+                    )?;
+                    self.check_target_text(
+                        &target,
+                        "assigned through a declare nameref",
+                        "assigned through an unmodelled word form in a nameref",
+                    )?;
+                }
+                options = false;
+                continue;
+            }
+            let name = self.merged_literal(
+                &run,
+                "assigned through ANSI-C quoting in a declaration",
+                "assigned through translated quoting in a declaration",
+                "assigned through an indirect declaration",
+            )?;
+            if options && name == "--" {
+                options = false;
+                continue;
+            }
+            if options
+                && name.len() > 1
+                && (name.starts_with('-') || name.starts_with('+'))
+                && !name[1..].contains('=')
+            {
+                let enabling = name.starts_with('-');
+                for flag in name[1..].chars() {
+                    let modelled = match keyword {
+                        "export" => enabling && matches!(flag, 'f' | 'n' | 'p'),
+                        "readonly" => enabling && matches!(flag, 'a' | 'A' | 'f' | 'p'),
+                        _ => matches!(
+                            flag,
+                            'a' | 'A' | 'f' | 'F' | 'g' | 'l' | 'n' | 'p' | 'r' | 'u' | 'x'
+                        ),
+                    };
+                    if !modelled {
+                        // The integer attribute
+                        // arithmetic-evaluates later values
+                        // (`declare -i x; x=pkgrel=2`) and
+                        // the trace attribute runs the DEBUG
+                        // trap; every other unmodelled flag
+                        // refuses the same way. Removing a
+                        // known attribute (`declare +i`) is
+                        // modelled.
+                        let removing_known = !enabling
+                            && matches!(keyword, "declare" | "typeset" | "local")
+                            && matches!(flag, 'i' | 't');
+                        if !removing_known {
+                            return Err(
+                                self.refuse("assigned through an unmodelled declaration attribute")
+                            );
+                        }
+                    }
+                    if flag == 'n' && enabling && matches!(keyword, "declare" | "typeset" | "local")
+                    {
+                        nameref = true;
+                    }
+                }
+                continue;
+            }
+            options = false;
+            // A name, an element, or an assignment word
+            // (`declare 'x=2'` reached as one literal).
+            let base = name
+                .split(['[', '='])
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('+');
+            if !is_identifier(base) {
+                return Err(
+                    self.refuse("assigned through an unmodelled word form in a declaration")
+                );
+            }
+            if base == "pkgrel" {
+                return Err(self.refuse(assigned));
+            }
+            if nameref {
+                // `declare -n r` after `r=pkgrel` makes
+                // `r` a nameref to pkgrel, and a nameref
+                // assignment word names its target in the
+                // value the same way.
+                if let Some((_, target)) = name.split_once('=') {
+                    self.check_target_text(
+                        target,
+                        "assigned through a declare nameref",
+                        "assigned through an unmodelled word form in a nameref",
+                    )?;
+                } else {
+                    return Err(self.refuse("assigned through a declare nameref"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `unset` in the modelled shape: modelled flags only
+    /// and every name an identifier-validated literal or
+    /// element. Unsetting `pkgrel`, or unsetting through
+    /// an indirect, escape-quoted, or unmodelled name,
+    /// refuses: a later default assignment would set the
+    /// value the stamp cannot see.
+    fn check_unset(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
+        let mut options = true;
+        for run in self.merged_args(args) {
+            let name = self.merged_literal(
+                &run,
+                "unset through ANSI-C quoting",
+                "unset through translated quoting",
+                "unset through an indirect name",
+            )?;
+            if options && name == "--" {
+                options = false;
+                continue;
+            }
+            if options && name.len() > 1 && name.starts_with('-') && !name.contains('=') {
+                if !name[1..]
+                    .chars()
+                    .all(|flag| matches!(flag, 'v' | 'f' | 'n'))
+                {
+                    return Err(self.refuse("unset through an unmodelled unset option"));
+                }
+                continue;
+            }
+            options = false;
+            self.check_target_text(
+                &name,
+                "unset before assignment",
+                "unset through an unmodelled word form",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// One command in the allowlist shape. Prefixes
+    /// (`command`, `builtin`, `time`, redirects, assignment
+    /// prefixes) are unwrapped to the command that
+    /// actually runs. The command word is a modelled
+    /// literal: an external command, a path, a recipe
+    /// function, or a builtin in the modelled set, judged
+    /// by its own check where its options can assign or
+    /// execute. A builtin outside the modelled set
+    /// (`eval`, a sourced file, `trap`, `alias`, `exec`,
+    /// `coproc`, `enable`, `history`, `fc`, `bind`,
+    /// `compgen`, `complete`, and the rest), an indirect,
+    /// escape-quoted, assignment-shaped, or unmodelled
+    /// command word, an assignment prefix naming `pkgrel`
+    /// to a special builtin, and `return` or `exit` in
+    /// the header refuse naming the shape. Ordinary
+    /// external commands and argument words are modelled:
+    /// a child process cannot assign a shell variable.
+    fn check_command(&self, node: tree_sitter::Node<'_>) -> Result<(), BackendError> {
+        let Some(name_node) = node.child_by_field_name("name") else {
+            return Ok(());
+        };
+        // An assignment prefix naming `pkgrel` is modelled
+        // only for a command whose environment it merely
+        // sets. To a special builtin it can persist (in
+        // POSIX mode it does), so that shape refuses
+        // whatever mode the recipe enables.
+        let prefix_assigns_pkgrel = self.children(node).iter().any(|child| {
+            child.kind() == "variable_assignment"
+                && child.child_by_field_name("name").is_some_and(|name| {
+                    self.text(name) == "pkgrel"
+                        || (name.kind() == "subscript"
+                            && name
+                                .child_by_field_name("name")
+                                .is_some_and(|base| self.text(base) == "pkgrel"))
+                })
+        });
+        let mut name = self.command_name(name_node)?;
+        let args: Vec<_> = self
+            .arguments(node)
+            .into_iter()
+            .filter(|arg| !self.is_fd_alloc_arg(*arg))
+            .collect();
+        let mut offset = 0;
+        let mut allow_time = true;
+        loop {
+            match name.as_str() {
+                "command" | "builtin" => {
+                    let mut lookup = false;
+                    while offset < args.len() {
+                        let Some(text) = self.literal_arg(args[offset]) else {
+                            break;
+                        };
+                        if text == "--" {
+                            offset += 1;
+                            break;
+                        }
+                        if !text.starts_with('-') || text == "-" {
+                            break;
+                        }
+                        if name == "builtin"
+                            || !text[1..].chars().all(|c| matches!(c, 'p' | 'v' | 'V'))
+                        {
+                            return Err(
+                                self.refuse("assigned through an unmodelled command prefix")
+                            );
+                        }
+                        lookup |= text.contains('v') || text.contains('V');
+                        offset += 1;
+                    }
+                    if lookup || offset >= args.len() {
+                        return Ok(());
+                    }
+                    name = self.command_name(args[offset])?;
+                    offset += 1;
+                    allow_time = false;
+                }
+                "time" if allow_time => {
+                    while offset < args.len() {
+                        let Some(text) = self.literal_arg(args[offset]) else {
+                            break;
+                        };
+                        if text == "-p" || text == "--" || text == "!" {
+                            offset += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if offset >= args.len() {
+                        return Ok(());
+                    }
+                    // `time pkgrel=2` is an assignment
+                    // statement under the time keyword, not
+                    // a command; `time FOO=1 true` is an
+                    // environment prefix for the command.
+                    if let Some(text) = self.literal_arg(args[offset])
+                        && is_assignment_word(&text)
+                    {
+                        if text.starts_with("pkgrel=") || text.starts_with("pkgrel+=") {
+                            return Err(self.refuse("assigned after the time keyword"));
+                        }
+                        offset += 1;
+                        if offset >= args.len() {
+                            return Ok(());
+                        }
+                    }
+                    name = self.command_name(args[offset])?;
+                    offset += 1;
+                }
+                _ => break,
+            }
+        }
+        let rest = &args[offset..];
+        if prefix_assigns_pkgrel
+            && matches!(
+                name.as_str(),
+                "break"
+                    | ":"
+                    | "."
+                    | "continue"
+                    | "eval"
+                    | "exec"
+                    | "exit"
+                    | "export"
+                    | "readonly"
+                    | "return"
+                    | "set"
+                    | "shift"
+                    | "times"
+                    | "trap"
+                    | "unset"
+            )
+        {
+            return Err(self.refuse("assigned through an assignment prefix to a special builtin"));
+        }
+        match name.as_str() {
+            "eval" => Err(self.refuse("assigned through eval")),
+            "source" | "." => Err(self.refuse("possibly assigned by a sourced file")),
+            "trap" => Err(self.refuse("assigned through a trap")),
+            "alias" => Err(self.refuse("assigned through an alias")),
+            "unalias" => Err(self.refuse("assigned through unalias")),
+            "exec" => Err(self.refuse("assigned through exec")),
+            "coproc" => Err(self.refuse("assigned through a coproc")),
+            "enable" => Err(self.refuse("assigned through enable")),
+            "history" => Err(self.refuse("assigned through history")),
+            "fc" => Err(self.refuse("assigned through fc")),
+            "bind" => Err(self.refuse("assigned through bind")),
+            "compgen" => Err(self.refuse("assigned through compgen")),
+            "complete" => Err(self.refuse("assigned through complete")),
+            "compopt" => Err(self.refuse("assigned through compopt")),
+            "caller" => Err(self.refuse("assigned through caller")),
+            "suspend" => Err(self.refuse("assigned through suspend")),
+            "logout" => Err(self.refuse("assigned through logout")),
+            "return" if node.start_byte() < self.header_end => {
+                Err(self.refuse("assigned after a return in the header"))
+            }
+            "exit" if node.start_byte() < self.header_end => {
+                Err(self.refuse("assigned after an exit in the header"))
+            }
+            "declare" | "typeset" | "local" | "export" | "readonly" => {
+                self.check_declaration(&name, rest)
+            }
+            "unset" => self.check_unset(rest),
+            "printf" => self.check_printf(rest),
+            "read" => self.check_read(rest),
+            "mapfile" | "readarray" => self.check_mapfile(&name, rest),
+            "getopts" => match rest.get(1) {
+                Some(target) => self.check_target(
+                    *target,
+                    "assigned through getopts",
+                    "assigned through an indirect getopts target",
+                    "assigned through an unmodelled word form in a getopts target",
+                ),
+                None => Ok(()),
+            },
+            "let" => {
+                for arg in rest {
+                    let text = self.literal_name(
+                        *arg,
+                        "assigned through ANSI-C quoting in let",
+                        "assigned through translated quoting in let",
+                        "assigned through an indirect let",
+                    )?;
+                    // An unquoted brace, glob, or subscript
+                    // spelling expands before `let` sees
+                    // the expression; a quoted expression
+                    // is judged on its text.
+                    if matches!(arg.kind(), "word" | "concatenation")
+                        && text.contains(['{', '}', '*', '?', '[', ']', '~'])
+                    {
+                        return Err(self.refuse("assigned through an unmodelled word form in let"));
+                    }
+                    if pkgrel_assign_op(&text) {
+                        return Err(self.refuse("assigned through let"));
+                    }
+                }
+                Ok(())
+            }
+            "wait" => self.check_wait(rest),
+            "jobs" => self.check_jobs(rest),
+            "set" => self.check_set(rest),
+            "shopt" => self.check_shopt(rest),
+            // Modelled builtins whose every form assigns
+            // at most its own state (the directory stack,
+            // positional parameters, limits, the hash
+            // table) and executes no shell code, plus
+            // `return` and `exit` after the header.
+            ":" | "[" | "bg" | "break" | "cd" | "continue" | "dirs" | "disown" | "echo"
+            | "exit" | "false" | "fg" | "hash" | "help" | "kill" | "popd" | "pushd" | "pwd"
+            | "return" | "shift" | "test" | "times" | "true" | "type" | "ulimit" | "umask" => {
+                Ok(())
+            }
+            // A literal external command, path, or recipe
+            // function: a child process or a walked
+            // function body, neither of which assigns
+            // `pkgrel` outside the judged constructs.
+            _ => Ok(()),
+        }
+    }
+
+    /// `wait` in the modelled shape: `-f` and `-n` are
+    /// modelled, a `-p` target is an identifier-validated
+    /// name other than `pkgrel`, and a jobspec argument
+    /// is data. An expansion in option position or an
+    /// unmodelled option refuses.
+    fn check_wait(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
+        let mut index = 0;
+        let mut options = true;
+        while index < args.len() {
+            let arg = args[index];
+            let Some(text) = self.literal_arg(arg) else {
+                // A quoted expansion is one jobspec word
+                // (`wait "$pid"`); followed by a literal
+                // name it could be `-p` naming that target,
+                // and an unquoted expansion splits into
+                // options. Both refuse.
+                let followed_by_name = args
+                    .get(index + 1)
+                    .and_then(|next| self.literal_arg(*next))
+                    .is_some_and(|next| is_identifier(&next));
+                if arg.kind() != "string" || followed_by_name {
+                    return Err(self.refuse("assigned through an unmodelled wait option"));
+                }
+                index += 1;
+                continue;
+            };
+            if options && text == "--" {
+                options = false;
+                index += 1;
+                continue;
+            }
+            if options && text.len() > 1 && text.starts_with('-') && !text.contains('=') {
+                let cluster = &text[1..];
+                let mut consumed_next = false;
+                for (position, option) in cluster.char_indices() {
+                    match option {
+                        'f' | 'n' => {}
+                        'p' => {
+                            let attached = &cluster[position + option.len_utf8()..];
+                            if attached.is_empty() {
+                                if let Some(target) = args.get(index + 1) {
+                                    self.check_target(
+                                        *target,
+                                        "assigned through wait",
+                                        "assigned through an indirect wait target",
+                                        "assigned through an unmodelled word form in a wait target",
+                                    )?;
+                                }
+                                consumed_next = true;
+                            } else {
+                                self.check_target_text(
+                                    attached,
+                                    "assigned through wait",
+                                    "assigned through an unmodelled word form in a wait target",
+                                )?;
+                            }
+                            break;
+                        }
+                        _ => {
+                            return Err(self.refuse("assigned through an unmodelled wait option"));
+                        }
+                    }
+                }
+                index += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+            options = false;
+            index += 1;
+        }
+        Ok(())
+    }
+
+    /// `jobs` in the modelled shape: listing options and
+    /// jobspec arguments are modelled; `-x`, which runs a
+    /// command per job, an expansion in option position,
+    /// and an unmodelled option refuse.
+    fn check_jobs(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
+        let mut index = 0;
+        let mut options = true;
+        while index < args.len() {
+            let arg = args[index];
+            let Some(text) = self.literal_arg(arg) else {
+                if arg.kind() != "string" || index + 1 < args.len() {
+                    return Err(self.refuse("assigned through an unmodelled jobs option"));
+                }
+                index += 1;
+                continue;
+            };
+            if options && text == "--" {
+                options = false;
+                index += 1;
+                continue;
+            }
+            if options && text.len() > 1 && text.starts_with('-') {
+                for option in text[1..].chars() {
+                    match option {
+                        'l' | 'n' | 'p' | 'r' | 's' => {}
+                        'x' => return Err(self.refuse("assigned through jobs -x")),
+                        _ => {
+                            return Err(self.refuse("assigned through an unmodelled jobs option"));
+                        }
+                    }
+                }
+                index += 1;
+                continue;
+            }
+            options = false;
+            index += 1;
+        }
+        Ok(())
+    }
+
+    /// `set` in the modelled shape: enabling a modelled
+    /// mode (`-e`, `-u`, `-x`, `-o pipefail`, and the
+    /// other modes that neither assign nor change how
+    /// assignments and command words are read) and
+    /// disabling any known mode are modelled, as are
+    /// positional arguments after `--` or a first
+    /// positional word. Enabling POSIX, keyword, monitor,
+    /// noexec, privileged, trace, or any other unmodelled
+    /// mode, and an expansion in option position, refuse.
+    fn check_set(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
+        const MODELLED: &[char] = &['a', 'b', 'B', 'C', 'e', 'f', 'h', 'P', 'u', 'v', 'x'];
+        const KNOWN: &[char] = &[
+            'a', 'b', 'B', 'C', 'e', 'E', 'f', 'h', 'H', 'k', 'm', 'n', 'p', 'P', 't', 'T', 'u',
+            'v', 'x',
+        ];
+        const MODELLED_OPTIONS: &[&str] = &[
+            "allexport",
+            "braceexpand",
+            "hashall",
+            "noclobber",
+            "noglob",
+            "notify",
+            "nounset",
+            "physical",
+            "pipefail",
+            "verbose",
+            "xtrace",
+            "errexit",
+        ];
+        const KNOWN_OPTIONS: &[&str] = &[
+            "allexport",
+            "braceexpand",
+            "emacs",
+            "errexit",
+            "errtrace",
+            "functrace",
+            "hashall",
+            "histexpand",
+            "history",
+            "ignoreeof",
+            "interactive-comments",
+            "keyword",
+            "monitor",
+            "noclobber",
+            "noexec",
+            "noglob",
+            "nolog",
+            "notify",
+            "nounset",
+            "onecmd",
+            "physical",
+            "pipefail",
+            "posix",
+            "privileged",
+            "verbose",
+            "vi",
+            "xtrace",
+        ];
+        let mut index = 0;
+        while index < args.len() {
+            let arg = args[index];
+            let Some(text) = self.literal_arg(arg) else {
+                return Err(self.refuse("assigned through an unmodelled shell mode"));
+            };
+            if text == "--" || text == "-" || text == "+" {
+                return Ok(());
+            }
+            if text.len() > 1 && (text.starts_with('-') || text.starts_with('+')) {
+                let enabling = text.starts_with('-');
+                let cluster = &text[1..];
+                let mut consumed_next = false;
+                for (position, option) in cluster.char_indices() {
+                    if option == 'o' {
+                        if position + option.len_utf8() != cluster.len() {
+                            return Err(self.refuse("assigned through an unmodelled shell mode"));
+                        }
+                        // `set -o` with no name prints the modes.
+                        if let Some(next) = args.get(index + 1) {
+                            let Some(option_name) = self.literal_arg(*next) else {
+                                return Err(
+                                    self.refuse("assigned through an unmodelled shell mode")
+                                );
+                            };
+                            if !KNOWN_OPTIONS.contains(&option_name.as_str())
+                                || (enabling && !MODELLED_OPTIONS.contains(&option_name.as_str()))
+                            {
+                                return Err(
+                                    self.refuse("assigned through an unmodelled shell mode")
+                                );
+                            }
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    if !KNOWN.contains(&option) || (enabling && !MODELLED.contains(&option)) {
+                        return Err(self.refuse("assigned through an unmodelled shell mode"));
+                    }
+                }
+                index += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+            // A first positional word ends option parsing;
+            // the rest set positional parameters.
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    /// `shopt` in the modelled shape: enabling a modelled
+    /// glob or match mode, disabling any mode, and
+    /// printing or querying modes are modelled. Enabling
+    /// alias expansion, lastpipe, sourcepath, or any
+    /// other unmodelled mode, and an expansion in option
+    /// or name position, refuse. `-o` names are judged
+    /// as `set` modes.
+    fn check_shopt(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
+        const MODELLED: &[&str] = &[
+            "dotglob",
+            "extglob",
+            "failglob",
+            "globstar",
+            "nocaseglob",
+            "nocasematch",
+            "nullglob",
+        ];
+        let mut enabling: Option<bool> = None;
+        let mut set_options = false;
+        let mut options = true;
+        for arg in args {
+            let Some(text) = self.literal_arg(*arg) else {
+                return Err(self.refuse("assigned through an unmodelled shell mode"));
+            };
+            if options && text == "--" {
+                options = false;
+                continue;
+            }
+            if options && text.len() > 1 && text.starts_with('-') {
+                for option in text[1..].chars() {
+                    match option {
+                        's' => enabling = Some(true),
+                        'u' => enabling = Some(false),
+                        'p' | 'q' => {}
+                        'o' => set_options = true,
+                        _ => {
+                            return Err(self.refuse("assigned through an unmodelled shell mode"));
+                        }
+                    }
+                }
+                continue;
+            }
+            options = false;
+            if enabling == Some(true) {
+                let modelled = if set_options {
+                    matches!(
+                        text.as_str(),
+                        "allexport"
+                            | "braceexpand"
+                            | "errexit"
+                            | "hashall"
+                            | "noclobber"
+                            | "noglob"
+                            | "notify"
+                            | "nounset"
+                            | "physical"
+                            | "pipefail"
+                            | "verbose"
+                            | "xtrace"
+                    )
+                } else {
+                    MODELLED.contains(&text.as_str())
+                };
+                if !modelled {
+                    return Err(self.refuse("assigned through an unmodelled shell mode"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The literal command name of a command word, or the
+    /// refusal for an indirect, escape-quoted,
+    /// assignment-shaped, or unmodelled one (`$c`,
+    /// `$'eval'`, `pkgrel\=2`, a brace or glob spelling).
+    fn command_name(&self, node: tree_sitter::Node<'_>) -> Result<String, BackendError> {
+        let name = self.literal_name(
+            node,
+            "assigned through an ANSI-C command word",
+            "assigned through a translated command word",
+            "assigned through an indirect command word",
+        )?;
+        if is_assignment_word(&name) {
+            // An assignment-shaped word joined to the
+            // previous command by a continuation
+            // (`pkgname=hello \\<newline>pkgrel=1`) is an
+            // argument of that command, not the literal.
+            let before = self.source[..node.start_byte()].trim_end();
+            if before.ends_with('\\') {
+                return Err(self.refuse("joined to the previous command by a continuation"));
+            }
+            return Err(self.refuse("not a single literal top-level assignment"));
+        }
+        if !is_command_word(&name) {
+            return Err(self.refuse("assigned through an unmodelled command word"));
+        }
+        Ok(name)
+    }
+
+    /// The literal text of an argument word, when it has
+    /// one; options and prefix words are judged on this.
+    fn literal_arg(&self, node: tree_sitter::Node<'_>) -> Option<String> {
+        match self.word_form(node) {
+            WordForm::Literal(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Whether an argument node is a file descriptor
+    /// allocation (`{fd}` immediately before a redirection
+    /// operator), which the parser reads as a brace
+    /// argument. It is not a target, name, or option of
+    /// the command it rides on; `fd_allocation` judges the
+    /// allocated name.
+    fn is_fd_alloc_arg(&self, node: tree_sitter::Node<'_>) -> bool {
+        let text = self.text(node);
+        text.strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+            .is_some_and(is_identifier)
+            && matches!(
+                self.source.as_bytes().get(node.end_byte()),
+                Some(b'<') | Some(b'>')
+            )
+    }
+
+    /// `printf` in the modelled shape: `-v` with an
+    /// identifier-validated target other than `pkgrel`, a
+    /// literal or escape-quoted format, and argument words
+    /// are modelled. `printf --` stops option parsing, so
+    /// a following `-v` is the format. An unmodelled
+    /// option, and an expansion in option position that
+    /// could split or spell `-v` before a target and a
+    /// value, refuse.
+    fn check_printf(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
+        let mut index = 0;
+        while index < args.len() {
+            let arg = args[index];
+            let Some(text) = self.literal_arg(arg) else {
+                match self.word_form(arg) {
+                    // An escape-quoted format is data.
+                    WordForm::AnsiC | WordForm::Translated => return Ok(()),
+                    // A quoted expansion format is one word;
+                    // with a target and a value after it, it
+                    // could spell `-v`. With fewer words it
+                    // cannot assign.
+                    WordForm::Indirect if arg.kind() == "string" && args.len() - index <= 2 => {
+                        return Ok(());
+                    }
+                    _ => {
+                        return Err(self.refuse("assigned through an unmodelled printf option"));
+                    }
+                }
+            };
+            if text == "--" || !text.starts_with('-') || text == "-" {
+                return Ok(());
+            }
+            if text == "-v" {
+                if let Some(target) = args.get(index + 1) {
+                    self.check_target(
+                        *target,
+                        "assigned through printf -v",
+                        "assigned through an indirect printf -v",
+                        "assigned through an unmodelled word form in a printf target",
+                    )?;
+                }
+                index += 2;
+            } else if let Some(target) = text.strip_prefix("-v") {
+                self.check_target_text(
+                    target.strip_prefix('=').unwrap_or(target),
+                    "assigned through printf -v",
+                    "assigned through an unmodelled word form in a printf target",
+                )?;
+                index += 1;
+            } else {
+                return Err(self.refuse("assigned through an unmodelled printf option"));
+            }
+        }
+        Ok(())
+    }
+
+    /// `read` in the modelled shape: modelled options,
+    /// option arguments as data (`-p` prompt and the
+    /// rest), and identifier-validated targets other than
+    /// `pkgrel`, including the `-a` array name. An
+    /// unmodelled option refuses.
+    fn check_read(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
+        let mut index = 0;
+        while index < args.len() {
+            let Some(text) = self.literal_arg(args[index]) else {
+                break;
+            };
+            if text == "--" {
+                index += 1;
+                break;
+            }
+            if !text.starts_with('-') || text == "-" {
+                break;
+            }
+            let cluster = &text[1..];
+            let mut consumed_next = false;
+            for (position, option) in cluster.char_indices() {
+                if matches!(option, 'a' | 'd' | 'i' | 'n' | 'N' | 'p' | 't' | 'u') {
+                    let attached = &cluster[position + option.len_utf8()..];
+                    if option == 'a' {
+                        if attached.is_empty() {
+                            if let Some(target) = args.get(index + 1) {
+                                self.check_target(
+                                    *target,
+                                    "assigned through read",
+                                    "assigned through an indirect read target",
+                                    "assigned through an unmodelled word form in a read target",
+                                )?;
+                            }
+                            consumed_next = true;
+                        } else {
+                            self.check_target_text(
+                                attached,
+                                "assigned through read",
+                                "assigned through an unmodelled word form in a read target",
+                            )?;
+                        }
+                    } else if attached.is_empty() {
+                        consumed_next = true;
+                    }
+                    break;
+                }
+                if !matches!(option, 'e' | 'r' | 's') {
+                    return Err(self.refuse("assigned through an unmodelled read option"));
+                }
+            }
+            index += if consumed_next { 2 } else { 1 };
+        }
+        for target in &args[index.min(args.len())..] {
+            self.check_target(
+                *target,
+                "assigned through read",
+                "assigned through an indirect read target",
+                "assigned through an unmodelled word form in a read target",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `mapfile`/`readarray` in the modelled shape:
+    /// modelled options and an identifier-validated target
+    /// other than `pkgrel`. A `-C` callback runs a recipe
+    /// function per line and an unmodelled option refuse.
+    fn check_mapfile(
+        &self,
+        name: &str,
+        args: &[tree_sitter::Node<'_>],
+    ) -> Result<(), BackendError> {
+        let (assigned, indirect, unmodelled) = if name == "mapfile" {
+            (
+                "assigned through mapfile",
+                "assigned through an indirect mapfile target",
+                "assigned through an unmodelled word form in a mapfile target",
+            )
+        } else {
+            (
+                "assigned through readarray",
+                "assigned through an indirect readarray target",
+                "assigned through an unmodelled word form in a readarray target",
+            )
+        };
+        let mut index = 0;
+        while index < args.len() {
+            let Some(text) = self.literal_arg(args[index]) else {
+                break;
+            };
+            if text == "--" {
+                index += 1;
+                break;
+            }
+            if !text.starts_with('-') || text == "-" {
+                break;
+            }
+            let cluster = &text[1..];
+            let mut consumed_next = false;
+            for (position, option) in cluster.char_indices() {
+                if option == 'C' {
+                    return Err(self.refuse("assigned through a mapfile callback"));
+                }
+                if matches!(option, 'c' | 'd' | 'n' | 'O' | 's' | 'u') {
+                    if cluster[position + option.len_utf8()..].is_empty() {
+                        consumed_next = true;
+                    }
+                    break;
+                }
+                if option != 't' {
+                    return Err(self.refuse("assigned through an unmodelled mapfile option"));
+                }
+            }
+            index += if consumed_next { 2 } else { 1 };
+        }
+        for target in &args[index.min(args.len())..] {
+            self.check_target(*target, assigned, indirect, unmodelled)?;
+        }
+        Ok(())
+    }
+}
+
+/// Remove backslash escapes from a literal word: `\eval`
+/// and `e\val` name the same command as `eval`.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next()
+                && next != '\n'
+            {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Whether a literal word is assignment-shaped
+/// (`name=value`, `name+=value`, `name[subscript]=value`)
+/// rather than a command name or argument.
+fn is_assignment_word(text: &str) -> bool {
+    let name_len = text
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(text.len());
+    if name_len == 0
+        || text[..name_len]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let mut rest = &text[name_len..];
+    if let Some(subscript) = rest.strip_prefix('[') {
+        match subscript.find(']') {
+            Some(close) => rest = &subscript[close + 1..],
+            None => return false,
+        }
+    }
+    rest.starts_with('=') || rest.starts_with("+=")
+}
+
+/// The first function definition in the tree, in source
+/// order: the modelled header ends there. Iterative, so
+/// nesting depth cannot overflow the call stack before
+/// the scan's depth bound refuses.
+fn first_function_start(root: tree_sitter::Node<'_>) -> Option<usize> {
+    let mut first = None;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "function_definition" {
+            first = Some(first.map_or(node.start_byte(), |known: usize| {
+                known.min(node.start_byte())
+            }));
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    first
+}
+
+/// Byte ranges whose text carries no shell words: quoted
+/// strings, heredoc bodies, and comments. A continuation
+/// or a brace spelling inside one splits and assigns
+/// nothing. Iterative for the same depth bound.
+fn excluded_ranges(root: tree_sitter::Node<'_>) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if matches!(
+            node.kind(),
+            "string"
+                | "raw_string"
+                | "heredoc_body"
+                | "comment"
+                | "ansi_c_string"
+                | "translated_string"
+        ) {
+            ranges.push((node.start_byte(), node.end_byte()));
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    ranges
+}
+
+fn in_ranges(ranges: &[(usize, usize)], index: usize) -> bool {
+    ranges
+        .iter()
+        .any(|(start, end)| index >= *start && index < *end)
+}
+
+/// Refuse a continuation splitting a word anywhere in
+/// the recipe (`pkg\<newline>rel=2` in the header, in a
+/// declaration, or in `package()`): the modelled shape
+/// does not name a word split that way. A continuation
+/// between words (`printf -v \<newline>pkgrel`, a long
+/// command continued after a space) is modelled, and one
+/// inside a quoted string, heredoc body, or comment
+/// splits nothing.
+fn continuation_split(source: &str, ranges: &[(usize, usize)]) -> Option<&'static str> {
+    let bytes = source.as_bytes();
+    for index in 0..bytes.len() {
+        if bytes[index] != b'\\' {
+            continue;
+        }
+        let newline = bytes.get(index + 1) == Some(&b'\n')
+            || (bytes.get(index + 1) == Some(&b'\r') && bytes.get(index + 2) == Some(&b'\n'));
+        if !newline || in_ranges(ranges, index) {
+            continue;
+        }
+        let glued = index > 0
+            && !matches!(
+                bytes[index - 1],
+                b' ' | b'\t'
+                    | b'\n'
+                    | b'\r'
+                    | b';'
+                    | b'&'
+                    | b'|'
+                    | b'('
+                    | b')'
+                    | b'{'
+                    | b'}'
+                    | b'<'
+                    | b'>'
+            );
+        if glued {
+            return Some("joined by a continuation splitting a word");
+        }
+    }
+    None
+}
+
+/// Refuse a file descriptor allocation naming `pkgrel`
+/// (`true {pkgrel}>file` assigns the allocated descriptor
+/// number). The parser reads the allocation as a brace
+/// argument beside the redirect, so the shape is judged
+/// on the source: a whole `{name}` word immediately
+/// before a redirection operator. An allocation to
+/// another identifier and a brace argument word
+/// (`echo {a,b}`) are modelled.
+fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<&'static str> {
+    let bytes = source.as_bytes();
+    for index in 0..bytes.len() {
+        if bytes[index] != b'{' || in_ranges(ranges, index) {
+            continue;
+        }
+        let word_start = index == 0
+            || matches!(
+                bytes[index - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'(' | b')'
+            );
+        if !word_start {
+            continue;
+        }
+        let Some(close) = source[index..].find('}') else {
+            continue;
+        };
+        let name = &source[index + 1..index + close];
+        let redirect = matches!(bytes.get(index + close + 1), Some(b'<') | Some(b'>'));
+        if redirect && is_identifier(name) && name == "pkgrel" {
+            return Some("assigned through a file descriptor allocation");
+        }
+    }
+    None
+}
+
+/// Rewrite the single literal top-level `pkgrel=` line to
+/// the stamped pkgrel. makepkg has no supported pkgrel
+/// override: a trailing `pkgrel=<stamp>` argument and a
+/// `pkgrel` environment value both lose to the recipe
+/// assignment, so the modelled mechanism is this one line
+/// replacement in a staged copy.
+///
+/// The modelled shape is an allowlist, stated plainly:
+/// the recipe parses without error under the dedicated
+/// bash parser, from modelled node kinds, within a
+/// bounded nesting depth; exactly one literal `pkgrel=`
+/// assignment sits at column zero before any function
+/// definition, outside any conditional block, subshell,
+/// group, pipeline, or list, carrying the `.SRCINFO`
+/// pkgrel, alone on its line but for a trailing semicolon
+/// or comment; every name position (assignment,
+/// declaration, dynamic target, loop variable, unset,
+/// file descriptor allocation) carries an
+/// identifier-validated literal other than `pkgrel`,
+/// except the one literal assignment; every command word
+/// is a modelled literal external command, path, recipe
+/// function, or builtin in the modelled set, with
+/// modelled options and shell modes only; and no
+/// continuation splits a word anywhere. Prefixes
+/// (`command -p`, `time -p`, `builtin --`, redirects,
+/// assignment prefixes) are unwrapped to the command
+/// that actually runs before judging it. A builtin
+/// outside the modelled set, an unmodelled mode or
+/// option, an indirect, escape-quoted, brace, glob, or
+/// other expansion word form in a name, command, or
+/// option position, a dynamic assignment to `pkgrel`, or
+/// `return`/`exit` in the header refuses naming the
+/// construct instead of guessing which value makepkg
+/// would honour. Inside the shape, comments, quoted
+/// strings including multiline, heredoc bodies, argument
+/// words, brace and glob arguments, and a conditional
+/// block opened and closed on one line carry no
+/// assignments and stay modelled. Only the assignment
+/// token changes; quoting is dropped and a trailing
+/// semicolon or comment stays as written. The exact
+/// stamped artifact spec remains the backstop for a
+/// reassignment the modelled shape does not name: it
+/// fails collection rather than shipping a wrong pkgrel.
+fn stamp_pkgrel(
+    source: &str,
+    stamp: &PackageRelease,
+    declared: &PackageRelease,
+) -> Result<String, BackendError> {
+    let refuse = |reason: &str| {
+        BackendError::Unsupported(format!("PKGBUILD pkgrel is {reason}; refusing to stamp it"))
+    };
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .map_err(|_| refuse("in a recipe with unmodelled shell syntax"))?;
+    let tree = parser
+        .parse(source, None)
+        .ok_or_else(|| refuse("in a recipe with unmodelled shell syntax"))?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return Err(refuse("in a recipe with unmodelled shell syntax"));
+    }
+    let header_end = first_function_start(root).unwrap_or(source.len());
+    let ranges = excluded_ranges(root);
+    if let Some(reason) = continuation_split(source, &ranges) {
+        return Err(refuse(reason));
+    }
+    if let Some(reason) = fd_allocation(source, &ranges) {
+        return Err(refuse(reason));
+    }
+    let mut scan = Scan {
+        source,
+        header_end,
+        literal: None,
+        declared,
+    };
+    scan.walk(root)?;
+    let Some((start, end)) = scan.literal else {
+        return Err(refuse("missing a literal top-level assignment"));
+    };
+    let mut stamped = String::with_capacity(source.len());
+    stamped.push_str(&source[..start]);
+    stamped.push_str("pkgrel=");
+    stamped.push_str(&stamp.to_string());
+    stamped.push_str(&source[end..]);
+    Ok(stamped)
+}
+
+impl ArchBackend {
+    /// The declaration plus the merged packages it was derived
+    /// from, so the plan stamps and names artifacts from the
+    /// same validated `.SRCINFO` parse.
+    fn declaration(
+        &self,
+        request: &BuildRequest,
+    ) -> Result<(Declaration, Vec<MergedPackage>, String), BackendError> {
+        validate_release_stamp(request.release())?;
         let arch = parse_arch(request)?;
         validate_recipe_name(request, "PKGBUILD")?;
         recipe_inside_sources(request)?;
@@ -187,6 +2191,7 @@ impl RecipeBackend for ArchBackend {
                         };
                         validate_bare_filename(".SRCINFO source location", location_name)?;
                         if location_name == ".SRCINFO"
+                            || location_name == STAMPED_RECIPE
                             || recipe_name.as_deref() == Some(location_name)
                         {
                             return Err(BackendError::InvalidRecipe(
@@ -232,7 +2237,10 @@ impl RecipeBackend for ArchBackend {
                     ));
                 };
                 validate_bare_filename(".SRCINFO source name", name)?;
-                if name == ".SRCINFO" || recipe_name.as_deref() == Some(name) {
+                if name == ".SRCINFO"
+                    || name == STAMPED_RECIPE
+                    || recipe_name.as_deref() == Some(name)
+                {
                     return Err(BackendError::InvalidRecipe(
                         ".SRCINFO source collides with the recipe files".into(),
                     ));
@@ -268,7 +2276,46 @@ impl RecipeBackend for ArchBackend {
                 .collect(),
         };
         buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
-        Ok(declaration)
+        Ok((declaration, packages, source_info.base.name.to_string()))
+    }
+}
+
+impl RecipeBackend for ArchBackend {
+    fn id(&self) -> &'static str {
+        "arch"
+    }
+
+    fn recipe_patterns(&self) -> &'static [&'static str] {
+        &["PKGBUILD"]
+    }
+
+    fn recipe_name(&self) -> Option<&'static str> {
+        Some("PKGBUILD")
+    }
+
+    fn supported_request_fields(&self) -> &'static [&'static str] {
+        &[
+            "checks",
+            "release",
+            buildcrab_core::sccache::FIELD_STORE,
+            buildcrab_core::sccache::FIELD_CREATE_ARCHIVE,
+        ]
+    }
+
+    fn supported_dependency_flags(&self) -> &'static [&'static str] {
+        &["preinstall", "noinstall"]
+    }
+
+    fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
+        // `release` is advertised as supported, so a stamp
+        // shape the plan cannot apply refuses at init, before
+        // a root is touched, not after staging.
+        validate_release_stamp(request.release()).map(|_| ())
+    }
+
+    fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        self.declaration(request)
+            .map(|(declaration, _, _)| declaration)
     }
 
     fn capabilities(&self) -> &'static [&'static str] {
@@ -301,7 +2348,8 @@ impl RecipeBackend for ArchBackend {
         // `runscripts` is refused rather than claimed.
         validate_dependency_flags(request, &["preinstall", "noinstall"])?;
         validate_distro_settings(request, &[])?;
-        let declaration = self.declare(request)?;
+        let stamp = validate_release_stamp(request.release())?;
+        let (declaration, packages, pkgbase) = self.declaration(request)?;
 
         // pacman installs the resolved local packages; preinstall
         // dependencies go first.
@@ -343,35 +2391,147 @@ impl RecipeBackend for ArchBackend {
             }
         }
 
+        // A release stamp rewrites the one literal pkgrel
+        // line in a staged recipe copy beside the original;
+        // the original stays staged untouched and makepkg
+        // reads the copy through `-p`. A source file already
+        // carrying the stamped name refuses here, naming it,
+        // instead of being overwritten in the root.
+        let mut config_files = Vec::new();
+        if let Some(stamp) = &stamp {
+            let beside = recipe_path(request).with_file_name(STAMPED_RECIPE);
+            if beside.symlink_metadata().is_ok() {
+                return Err(BackendError::Unsupported(format!(
+                    "source tree already carries {STAMPED_RECIPE}; \
+                     refusing to stamp over it"
+                )));
+            }
+            let declared = &packages[0].version.pkgrel;
+            let contents = stamp_pkgrel(&read_recipe(request)?, stamp, declared)?;
+            config_files.push(ConfigFile {
+                path: recipe_dir.join(STAMPED_RECIPE),
+                contents,
+                mode: 0o644,
+            });
+        }
+
         // Dependencies are installed by the engine from the
         // declaration, so no --syncdeps/sudo; integrity checks
         // stay on; --holdver keeps artifact names predictable
         // from .SRCINFO. Signing is detached, after the build.
+        // The step declares a login shell once, as stock's
+        // `su -` entry does; stock then sources /etc/profile
+        // a second time explicitly, which is not replicated.
         let mut args = vec!["--noconfirm".into(), "--log".into(), "--holdver".into()];
+        if stamp.is_some() {
+            args.push("-p".into());
+            args.push(STAMPED_RECIPE.into());
+        }
         if request.checks() == Some(false) {
             args.push("--nocheck".into());
         }
         let mut build_step = Step::build("makepkg", BuildCommand::new("makepkg", args)?)
-            .with_workdir(workdir(&recipe_dir)?);
+            .with_workdir(workdir(&recipe_dir)?)
+            .with_login_shell(true);
         if let Some(jobs) = request.jobs() {
             build_step = build_step.with_env(BTreeMap::from([(
                 "MAKEFLAGS".into(),
                 format!("-j{jobs}").into(),
             )]));
         }
-        let spec = ArtifactSpec::new(
-            "pkg.tar.zst",
-            format!(
-                "{}/*.pkg.tar.zst",
-                buildcrab_core::backend::posix_path(&recipe_dir)?
-            ),
-        )
-        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+        // A stamped build declares the exact artifact names
+        // makepkg produces for the declared packages, stamped
+        // pkgrel included:
+        // `<name>-[<epoch>:]<pkgver>-<pkgrel>-<arch>.pkg.tar.zst`.
+        // The debug package makepkg may also write, when the
+        // recipe carries `options=(debug)` or the root
+        // makepkg.conf enables it, is declared as an exact
+        // optional spec under the pkgbase name, for each
+        // declared architecture and the target architecture,
+        // so stamping never drops it from collection the way
+        // exact-only names would; matching nothing is fine
+        // when no debug package is produced. An unstamped
+        // build keeps the beside-the-recipe glob, which
+        // collects the debug package with the rest.
+        let specs = match &stamp {
+            Some(stamp) => {
+                let recipe_dir = buildcrab_core::backend::posix_path(&recipe_dir)?;
+                let mut specs = packages
+                    .iter()
+                    .map(|package| {
+                        let epoch = package
+                            .version
+                            .epoch
+                            .as_ref()
+                            .map(|epoch| format!("{epoch}:"))
+                            .unwrap_or_default();
+                        ArtifactSpec::new(
+                            "pkg.tar.zst",
+                            format!(
+                                "{}/{}-{}{}-{}-{}.pkg.tar.zst",
+                                recipe_dir,
+                                package.name,
+                                epoch,
+                                package.version.pkgver,
+                                stamp,
+                                package.architecture,
+                            ),
+                        )
+                        .map_err(|error| BackendError::Unsupported(error.to_string()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut architectures: Vec<String> = Vec::new();
+                for architecture in packages
+                    .iter()
+                    .map(|package| package.architecture.to_string())
+                    .chain([request.arch().to_owned()])
+                {
+                    if !architectures.contains(&architecture) {
+                        architectures.push(architecture);
+                    }
+                }
+                let epoch = packages[0]
+                    .version
+                    .epoch
+                    .as_ref()
+                    .map(|epoch| format!("{epoch}:"))
+                    .unwrap_or_default();
+                for architecture in architectures {
+                    let pattern = format!(
+                        "{}/{}-debug-{}{}-{}-{}.pkg.tar.zst",
+                        recipe_dir, pkgbase, epoch, packages[0].version.pkgver, stamp, architecture,
+                    );
+                    // A declared package already carrying the
+                    // debug name is collected by its required
+                    // spec; never declare the name twice.
+                    if specs.iter().any(|spec| spec.pattern() == pattern) {
+                        continue;
+                    }
+                    specs.push(
+                        ArtifactSpec::new("pkg.tar.zst", pattern)
+                            .map_err(|error| BackendError::Unsupported(error.to_string()))?
+                            .optional(),
+                    );
+                }
+                specs
+            }
+            None => vec![
+                ArtifactSpec::new(
+                    "pkg.tar.zst",
+                    format!(
+                        "{}/*.pkg.tar.zst",
+                        buildcrab_core::backend::posix_path(&recipe_dir)?
+                    ),
+                )
+                .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+            ],
+        };
         let plan = BuildPlan::new(declaration, context.mode())
             .with_install(install)
+            .with_config_files(config_files)
             .with_staging(staging)
             .with_build_steps(vec![build_step])
-            .with_artifact_specs(vec![spec]);
+            .with_artifact_specs(specs);
         let plan = buildcrab_core::sccache::apply(plan, request)?;
         plan.validate()?;
         Ok(plan)
@@ -392,7 +2552,11 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("PKGBUILD"), "pkgname=hello\n").unwrap();
+        std::fs::write(
+            dir.join("PKGBUILD"),
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n",
+        )
+        .unwrap();
         if with_srcinfo {
             std::fs::write(dir.join(".SRCINFO"), SRCINFO).unwrap();
         }
@@ -512,14 +2676,19 @@ mod tests {
         // No step text carries a root-relative path: install
         // argv is `deps/...`, the build workdir is typed, so a
         // expansion-unsafe mount point changes only the typed
-        // `--workdir`/`--mount` values.
+        // `--workdir`/`--mount` values. The makepkg step
+        // declares a login shell, which the container
+        // executor refuses (image profile, not root profile);
+        // mount resolution is exercised on the same step
+        // without the declaration.
         let (dir, request) = fixture(true);
         let plan = ArchBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
+        assert!(plan.build_steps()[0].login_shell);
+        let steps = [plan.build_steps()[0].clone().with_login_shell(false)];
         for mount in ["/build root", "/build%nil"] {
-            let invocations =
-                super::super::run_steps_under_expansion_unsafe_mount(plan.build_steps(), mount);
+            let invocations = super::super::run_steps_under_expansion_unsafe_mount(&steps, mount);
             assert_eq!(invocations.len(), 1, "{mount}");
             let args = &invocations[0].args;
             assert!(
@@ -700,6 +2869,1600 @@ mod tests {
         assert!(ArchBackend::new().declare(&request).is_ok());
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(outside);
+    }
+
+    fn plan_with(
+        pkgbuild: &str,
+        srcinfo: &str,
+        release: Option<&str>,
+    ) -> Result<BuildPlan, BackendError> {
+        let (dir, request) = fixture_srcinfo(srcinfo);
+        std::fs::write(dir.join("PKGBUILD"), pkgbuild).unwrap();
+        let request = match release {
+            Some(release) => request.with_release(release).unwrap(),
+            None => request,
+        };
+        let result =
+            ArchBackend::new().plan(&PlanContext::new(&request, ExecutionMode::EngineRoot));
+        let _ = std::fs::remove_dir_all(dir);
+        result
+    }
+
+    #[test]
+    fn release_stamp_shape_validated_at_init() {
+        let backend = ArchBackend::new();
+        assert!(backend.supported_request_fields().contains(&"release"));
+        let (dir, request) = fixture(true);
+        for good in ["6.1", "1.1", "10.20"] {
+            let request = request.clone().with_release(good).unwrap();
+            assert!(backend.validate_init(&request).is_ok(), "{good}");
+        }
+        for bad in [
+            "6",
+            "6.1.2",
+            "<CI_CNT>.<B_CNT>",
+            "a.b",
+            "6.",
+            ".1",
+            "06.1",
+            "6.01",
+            "+6.1",
+            "99999999999999999999999999.1",
+        ] {
+            let request = request.clone().with_release(bad).unwrap();
+            let error = backend.validate_init(&request).unwrap_err();
+            assert!(error.to_string().contains("release"), "{bad:?}: {error}");
+            assert!(
+                backend
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn release_stamp_rewrites_pkgrel_and_names_artifacts() {
+        let plan = plan_with(
+            "pkgname=hello\npkgver=1.0\npkgrel=1 # bump\narch=('x86_64')\n\npackage() {\n  install -D hello.txt \"$pkgdir/usr/share/hello.txt\"\n}\n",
+            SRCINFO,
+            Some("6.1"),
+        )
+        .unwrap();
+        let step = &plan.build_steps()[0];
+        assert_eq!(
+            step.command.args(),
+            [
+                "--noconfirm",
+                "--log",
+                "--holdver",
+                "-p",
+                "PKGBUILD.buildcrab-stamped"
+            ]
+        );
+        // Login shell declared once; no explicit profile source.
+        assert!(step.login_shell);
+        let effective = step.effective_command();
+        assert_eq!(effective.program(), "/bin/bash");
+        assert_eq!(effective.args()[0].as_literal(), Some("-l"));
+        assert!(
+            !effective
+                .args()
+                .iter()
+                .any(|arg| arg.contains("/etc/profile")),
+            "{:?}",
+            effective.args()
+        );
+        assert_eq!(plan.config_files().len(), 1);
+        assert_eq!(
+            plan.config_files()[0].path,
+            PathBuf::from("SOURCES/PKGBUILD.buildcrab-stamped")
+        );
+        assert!(
+            plan.config_files()[0]
+                .contents
+                .contains("pkgrel=6.1 # bump\n"),
+            "{}",
+            plan.config_files()[0].contents
+        );
+        let patterns: Vec<&str> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.pattern())
+            .collect();
+        assert_eq!(
+            patterns,
+            [
+                "SOURCES/hello-1.0-6.1-x86_64.pkg.tar.zst",
+                "SOURCES/hello-debug-1.0-6.1-x86_64.pkg.tar.zst"
+            ]
+        );
+        assert!(plan.artifact_specs()[0].required());
+        assert!(!plan.artifact_specs()[1].required());
+    }
+
+    #[test]
+    fn release_stamp_names_split_epoch_any_artifacts() {
+        let plan = plan_with(
+            "pkgbase=hello\npkgname=(hello hello-tools)\npkgver=1.0\npkgrel='1.2'\nepoch=2\narch=('any')\n",
+            "pkgbase = hello\n\tpkgver = 1.0\n\tpkgrel = 1.2\n\tepoch = 2\n\tarch = any\n\npkgname = hello\n\npkgname = hello-tools\n",
+            Some("6.1"),
+        )
+        .unwrap();
+        assert!(
+            plan.config_files()[0].contents.contains("pkgrel=6.1\n"),
+            "{}",
+            plan.config_files()[0].contents
+        );
+        let patterns: Vec<&str> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.pattern())
+            .collect();
+        assert!(
+            plan.artifact_specs()[..2]
+                .iter()
+                .all(|spec| spec.required())
+        );
+        assert!(
+            plan.artifact_specs()[2..]
+                .iter()
+                .all(|spec| !spec.required())
+        );
+        assert_eq!(
+            patterns,
+            [
+                "SOURCES/hello-2:1.0-6.1-any.pkg.tar.zst",
+                "SOURCES/hello-tools-2:1.0-6.1-any.pkg.tar.zst",
+                "SOURCES/hello-debug-2:1.0-6.1-any.pkg.tar.zst",
+                "SOURCES/hello-debug-2:1.0-6.1-x86_64.pkg.tar.zst"
+            ]
+        );
+    }
+
+    #[test]
+    fn unstamped_plan_keeps_glob_and_no_stamped_recipe() {
+        let plan = plan_with(
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n",
+            SRCINFO,
+            None,
+        )
+        .unwrap();
+        assert!(plan.config_files().is_empty());
+        assert!(
+            !plan.build_steps()[0]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg.as_literal() == Some("-p"))
+        );
+        assert!(plan.build_steps()[0].login_shell);
+        assert_eq!(plan.artifact_specs()[0].pattern(), "SOURCES/*.pkg.tar.zst");
+    }
+
+    #[test]
+    fn release_stamp_refuses_unmodelled_pkgrel() {
+        for (name, pkgbuild) in [
+            ("missing", "pkgname=hello\npkgver=1.0\narch=('x86_64')\n"),
+            (
+                "duplicate",
+                "pkgname=hello\npkgrel=1\npkgrel=1\narch=('x86_64')\n",
+            ),
+            (
+                "non-literal",
+                "pkgname=hello\npkgrel=$_rel\narch=('x86_64')\n",
+            ),
+            (
+                "append",
+                "pkgname=hello\npkgrel=1\npkgrel+=.1\narch=('x86_64')\n",
+            ),
+            ("indented", "pkgname=hello\n  pkgrel=1\narch=('x86_64')\n"),
+            (
+                "conditional",
+                "pkgname=hello\nif true; then\npkgrel=1\nfi\narch=('x86_64')\n",
+            ),
+            (
+                "conditional one-liner",
+                "pkgname=hello\n[[ -n $CARCH ]] && pkgrel=1\narch=('x86_64')\n",
+            ),
+            (
+                "function-scoped",
+                "pkgname=hello\narch=('x86_64')\npackage() {\n  pkgrel=1\n}\n",
+            ),
+            (
+                "package override",
+                "pkgname=hello\npkgrel=1\narch=('x86_64')\npackage() {\n  pkgrel=2\n}\n",
+            ),
+            (
+                "late assignment",
+                "pkgname=hello\narch=('x86_64')\npackage() {\n  true\n}\npkgrel=1\n",
+            ),
+            (
+                "trailing command",
+                "pkgname=hello\npkgrel=1; true\narch=('x86_64')\n",
+            ),
+            (
+                "srcinfo mismatch",
+                "pkgname=hello\npkgrel=2\narch=('x86_64')\n",
+            ),
+        ] {
+            let error = plan_with(pkgbuild, SRCINFO, Some("6.1")).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{name}: {error}"
+            );
+            assert!(error.to_string().contains("pkgrel"), "{name}: {error}");
+        }
+        // A comment naming pkgrel and a use of the variable are
+        // not assignments and stay modelled.
+        let plan = plan_with(
+            "# pkgrel=9 is stale\npkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\nsource=(\"hello-$pkgrel.tar.gz\")\n",
+            SRCINFO,
+            Some("6.1"),
+        )
+        .unwrap();
+        assert!(plan.config_files()[0].contents.contains("# pkgrel=9"));
+        assert!(plan.config_files()[0].contents.contains("pkgrel=6.1\n"));
+    }
+
+    #[test]
+    fn release_stamp_refuses_dynamic_and_joined_pkgrel() {
+        // Copy-and-mutate: the modelled literal recipe plus one
+        // dynamic or joined assignment form, or the literal
+        // itself joined to a previous command. Every form
+        // refuses naming pkgrel and the shape; no shell is
+        // evaluated to decide.
+        let base = "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n";
+        for (name, pkgbuild, shape) in [
+            ("printf -v", format!("{base}printf -v pkgrel 2\n"), "printf"),
+            (
+                "printf -vpkgrel",
+                format!("{base}printf -vpkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "printf -v quoted",
+                format!("{base}printf -v 'pkgrel' 2\n"),
+                "printf",
+            ),
+            (
+                "printf -v indirect",
+                format!("{base}r=pkgrel\nprintf -v \"$r\" 2\n"),
+                "printf",
+            ),
+            ("read", format!("{base}read -r pkgrel <<<2\n"), "read"),
+            ("read bare", format!("{base}read pkgrel\n"), "read"),
+            (
+                "while read condition",
+                format!("{base}while read -r pkgrel; do :; done <rel\n"),
+                "read",
+            ),
+            (
+                "if eval condition",
+                format!("{base}if eval \"pkgrel=2\"; then :; fi\n"),
+                "eval",
+            ),
+            (
+                "mapfile",
+                format!("{base}mapfile -t pkgrel <rel\n"),
+                "mapfile",
+            ),
+            (
+                "readarray",
+                format!("{base}readarray pkgrel <rel\n"),
+                "readarray",
+            ),
+            (
+                "for loop variable",
+                format!("{base}for pkgrel in 2; do :; done\n"),
+                "for",
+            ),
+            (
+                "select loop variable",
+                format!("{base}select pkgrel in 2; do break; done\n"),
+                "select",
+            ),
+            (
+                "unset plus default assign",
+                format!("{base}unset pkgrel\n: ${{pkgrel:=2}}\n"),
+                "unset",
+            ),
+            (
+                "parameter assign",
+                format!("{base}: ${{pkgrel:=2}}\n"),
+                "parameter",
+            ),
+            (
+                "parameter assign in string",
+                format!("pkgdesc=\"${{pkgrel:=2}}\"\n{base}"),
+                "parameter",
+            ),
+            ("array element", format!("{base}pkgrel[0]=2\n"), "array"),
+            ("array assign", format!("{base}pkgrel=(2)\n"), "array"),
+            ("array append", format!("{base}pkgrel+=(2)\n"), "array"),
+            (
+                "eval double quoted",
+                format!("{base}eval \"pkgrel=2\"\n"),
+                "eval",
+            ),
+            (
+                "eval single quoted",
+                format!("{base}eval 'pkgrel=2'\n"),
+                "eval",
+            ),
+            (
+                "nameref",
+                format!("{base}declare -n r=pkgrel\nr=2\n"),
+                "nameref",
+            ),
+            ("declare", format!("{base}declare pkgrel=2\n"), "declare"),
+            ("export", format!("{base}export pkgrel=2\n"), "export"),
+            ("readonly", format!("{base}readonly pkgrel=2\n"), "readonly"),
+            ("source", format!("{base}source ./other.sh\n"), "sourced"),
+            ("dot source", format!("{base}. ./other.sh\n"), "sourced"),
+            ("let", format!("{base}let pkgrel=2\n"), "let"),
+            (
+                "arithmetic assign",
+                format!("{base}(( pkgrel = 2 ))\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic increment",
+                format!("{base}((pkgrel++))\n"),
+                "arithmetic",
+            ),
+            (
+                "and continuation",
+                "pkgname=hello\ntrue &&\npkgrel=1\narch=('x86_64')\n".to_owned(),
+                "continuation",
+            ),
+            (
+                "or continuation",
+                "pkgname=hello\ntrue ||\npkgrel=1\narch=('x86_64')\n".to_owned(),
+                "continuation",
+            ),
+            (
+                "pipe continuation",
+                "pkgname=hello\ntrue |\npkgrel=1\narch=('x86_64')\n".to_owned(),
+                "continuation",
+            ),
+            (
+                "backslash continuation",
+                "pkgname=hello \\\npkgrel=1\narch=('x86_64')\n".to_owned(),
+                "continuation",
+            ),
+            (
+                "subshell literal",
+                "pkgname=hello\n(\npkgrel=1\n)\narch=('x86_64')\n".to_owned(),
+                "subshell",
+            ),
+            (
+                "subshell second assignment",
+                format!("{base}(\npkgrel=2\n)\n"),
+                "subshell",
+            ),
+            (
+                "command substitution literal",
+                format!("{base}x=$(\npkgrel=2\n)\n"),
+                "subshell",
+            ),
+            (
+                "grouped literal",
+                "pkgname=hello\n{\npkgrel=1\n}\narch=('x86_64')\n".to_owned(),
+                "grouped",
+            ),
+        ] {
+            let error = plan_with(&pkgbuild, SRCINFO, Some("6.1")).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{name}: {error}"
+            );
+            assert!(error.to_string().contains("pkgrel"), "{name}: {error}");
+            assert!(error.to_string().contains(shape), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn release_stamp_models_comments_strings_and_closed_blocks() {
+        for (name, pkgbuild) in [
+            (
+                "trailing comment",
+                "pkgname=hello # pkgrel=2 was wrong\npkgver=1.0\npkgrel=1\narch=('x86_64')\n",
+            ),
+            (
+                "double-quoted string",
+                "pkgname=hello\npkgdesc=\"set pkgrel=1 now\"\npkgrel=1\narch=('x86_64')\n",
+            ),
+            (
+                "single-quoted string",
+                "pkgname=hello\npkgdesc='pkgrel=9'\npkgrel=1\narch=('x86_64')\n",
+            ),
+            (
+                "comment with block words",
+                "# if ( pkgrel=2\npkgname=hello\npkgrel=1\narch=('x86_64')\n",
+            ),
+            (
+                "string with block words",
+                "pkgname=hello\npkgdesc=\"if (debug) build\"\npkgrel=1\narch=('x86_64')\n",
+            ),
+            (
+                "one-line if",
+                "pkgname=hello\nif true; then :; fi\npkgrel=1\narch=('x86_64')\n",
+            ),
+            (
+                "one-line for",
+                "pkgname=hello\nfor i in 1 2; do :; done\npkgrel=1\narch=('x86_64')\n",
+            ),
+            (
+                "one-line case",
+                "pkgname=hello\ncase $CARCH in x86_64) ;; *) ;; esac\npkgrel=1\narch=('x86_64')\n",
+            ),
+            (
+                "multiline array before literal",
+                "pkgname=hello\ndepends=(\n'glibc'\n)\npkgrel=1\narch=('x86_64')\n",
+            ),
+            (
+                "printf use",
+                "pkgname=hello\npkgrel=1\nprintf '%s\\n' \"$pkgrel\"\narch=('x86_64')\n",
+            ),
+            (
+                "read other variable",
+                "pkgname=hello\npkgrel=1\nread -r other <<<x\narch=('x86_64')\n",
+            ),
+            (
+                "function named like a builtin",
+                "pkgname=hello\npkgrel=1\narch=('x86_64')\nsource() {\n  true\n}\n",
+            ),
+            (
+                "command words as arguments",
+                "pkgname=hello\npkgrel=1\necho source eval\narch=('x86_64')\n",
+            ),
+        ] {
+            let plan = plan_with(pkgbuild, SRCINFO, Some("6.1"))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(
+                plan.config_files()[0].contents.contains("pkgrel=6.1\n")
+                    || plan.config_files()[0].contents.contains("pkgrel=6.1 "),
+                "{name}: {}",
+                plan.config_files()[0].contents
+            );
+        }
+    }
+
+    #[test]
+    fn release_stamp_refuses_unmodelled_construct_classes() {
+        // Copy-and-mutate over the construct classes the
+        // modelled shape excludes: continuations splitting a
+        // word, command prefixes, ANSI-C and translated
+        // quoting in a name position, indirect targets and
+        // expansions, arithmetic subscripts, and indirect
+        // execution. Every form refuses naming pkgrel and
+        // the class; no shell is evaluated to decide.
+        let base = "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n";
+        for (name, pkgbuild, shape) in [
+            (
+                "continuation printf",
+                format!("{base}printf -v \\\npkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "continuation read",
+                format!("{base}read -r \\\npkgrel\n"),
+                "read",
+            ),
+            (
+                "continuation for",
+                format!("{base}for \\\npkgrel in 2; do :; done\n"),
+                "for",
+            ),
+            (
+                "continuation split name",
+                format!("{base}pkg\\\nrel=2\n"),
+                "continuation",
+            ),
+            (
+                "command prefix eval",
+                format!("{base}command -p eval \"pkgrel=2\"\n"),
+                "eval",
+            ),
+            (
+                "time prefix eval",
+                format!("{base}time -p eval \"pkgrel=2\"\n"),
+                "eval",
+            ),
+            (
+                "builtin prefix eval",
+                format!("{base}builtin -- eval \"pkgrel=2\"\n"),
+                "eval",
+            ),
+            (
+                "redirect prefix eval",
+                format!("{base}>/dev/null eval \"pkgrel=2\"\n"),
+                "eval",
+            ),
+            (
+                "redirect prefix read",
+                format!("{base}</dev/null read -r pkgrel\n"),
+                "read",
+            ),
+            (
+                "command declare",
+                format!("{base}command declare pkgrel=2\n"),
+                "declare",
+            ),
+            (
+                "builtin printf",
+                format!("{base}builtin printf -v pkgrel 2\n"),
+                "printf",
+            ),
+            ("time assignment", format!("{base}time pkgrel=2\n"), "time"),
+            (
+                "printf subscript target",
+                format!("{base}printf -v pkgrel[0] 2\n"),
+                "printf",
+            ),
+            (
+                "printf subscript assignment target",
+                format!("{base}printf -v 'a[pkgrel=2]' x\n"),
+                "printf",
+            ),
+            (
+                "ansi-c read target",
+                format!("{base}read -r $'pkgrel'\n"),
+                "ANSI-C",
+            ),
+            (
+                "ansi-c declare",
+                format!("{base}declare $'pkgrel=2'\n"),
+                "ANSI-C",
+            ),
+            (
+                "ansi-c eval",
+                format!("{base}$'eval' \"pkgrel=2\"\n"),
+                "ANSI-C",
+            ),
+            (
+                "ansi-c quote then assignment",
+                format!("{base}x=$'\\'' ; pkgrel=2\n"),
+                "ANSI-C",
+            ),
+            (
+                "translated declare",
+                format!("{base}declare $\"pkgrel=2\"\n"),
+                "translated",
+            ),
+            (
+                "quoted eval",
+                format!("{base}'eval' \"pkgrel=2\"\n"),
+                "eval",
+            ),
+            (
+                "indirect read",
+                format!("{base}r=pkgrel\nread -r $r\n"),
+                "indirect",
+            ),
+            (
+                "indirect declare",
+                format!("{base}r=pkgrel\ndeclare $r\n"),
+                "indirect",
+            ),
+            (
+                "indirect declare assignment",
+                format!("{base}declare \"$r=2\"\n"),
+                "indirect",
+            ),
+            (
+                "indirect unset",
+                format!("{base}r=pkgrel\nunset $r\n"),
+                "indirect",
+            ),
+            (
+                "indirect expansion assignment",
+                format!("{base}: ${{!r:=2}}\n"),
+                "indirect",
+            ),
+            (
+                "element expansion assignment",
+                format!("{base}: ${{pkgrel[0]:=2}}\n"),
+                "parameter",
+            ),
+            (
+                "targetless nameref",
+                format!("{base}r=pkgrel\ndeclare -n r\nr=2\n"),
+                "nameref",
+            ),
+            ("getopts", format!("{base}getopts a pkgrel\n"), "getopts"),
+            (
+                "read array target",
+                format!("{base}read -a pkgrel <<<2\n"),
+                "read",
+            ),
+            (
+                "old arithmetic expansion",
+                format!("{base}x=$[pkgrel=2]\n"),
+                "arithmetic",
+            ),
+            (
+                "subscript arithmetic assignment",
+                format!("{base}a[pkgrel=2]=x\n"),
+                "arithmetic",
+            ),
+            (
+                "subscript arithmetic increment",
+                format!("{base}a[pkgrel++]=x\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic for loop",
+                format!("{base}for ((pkgrel=0; pkgrel<2; pkgrel++)); do :; done\n"),
+                "arithmetic",
+            ),
+            (
+                "pipe-stderr joined literal",
+                "pkgname=hello\ntrue |&\npkgrel=1\narch=('x86_64')\n".to_owned(),
+                "continuation",
+            ),
+            (
+                "odd-backslash joined literal",
+                "pkgname=hello\ntrue \\\\\\\npkgrel=1\narch=('x86_64')\n".to_owned(),
+                "continuation",
+            ),
+            (
+                "indirect command word",
+                format!("{base}c=eval\n$c \"pkgrel=2\"\n"),
+                "indirect",
+            ),
+            ("trap", format!("{base}trap 'pkgrel=2' DEBUG\n"), "trap"),
+            ("alias", format!("{base}alias e=eval\n"), "alias"),
+            ("exec", format!("{base}exec true\n"), "exec"),
+            ("coproc", format!("{base}coproc true\n"), "coproc"),
+            (
+                "ansi-c in header",
+                format!("{base}x=$'hello\\n'\n"),
+                "ANSI-C",
+            ),
+            (
+                "indirect expansion in header",
+                format!("{base}x=${{!r}}\n"),
+                "indirect",
+            ),
+            ("return in header", format!("{base}return\n"), "return"),
+            ("enable", format!("{base}enable -n eval\n"), "enable"),
+            (
+                "unquoted heredoc expansion assignment",
+                format!("{base}cat <<EOF\n${{pkgrel:=2}}\nEOF\n"),
+                "parameter",
+            ),
+            (
+                "command eval",
+                format!("{base}command eval \"pkgrel=2\"\n"),
+                "eval",
+            ),
+            (
+                "assignment prefix eval",
+                format!("{base}FOO=1 eval \"pkgrel=2\"\n"),
+                "eval",
+            ),
+            (
+                "assignment prefix declare",
+                format!("{base}FOO=1 declare pkgrel=2\n"),
+                "declare",
+            ),
+            (
+                "negated eval",
+                format!("{base}! eval \"pkgrel=2\"\n"),
+                "eval",
+            ),
+            (
+                "eval in command substitution",
+                format!("{base}x=$(eval \"pkgrel=2\")\n"),
+                "eval",
+            ),
+            (
+                "source in package",
+                format!("{base}package() {{\n  source ./other.sh\n}}\n"),
+                "sourced",
+            ),
+            (
+                "trap in package",
+                format!("{base}package() {{\n  trap 'pkgrel=2' EXIT\n}}\n"),
+                "trap",
+            ),
+            (
+                "indirect command in package",
+                format!("{base}package() {{\n  c=eval\n  $c \"pkgrel=2\"\n}}\n"),
+                "indirect",
+            ),
+            (
+                "ansi-c eval in package",
+                format!("{base}package() {{\n  $'eval' \"pkgrel=2\"\n}}\n"),
+                "ANSI-C",
+            ),
+            (
+                "declare global in package",
+                format!("{base}package() {{\n  declare -g pkgrel=2\n}}\n"),
+                "declare",
+            ),
+            (
+                "local nameref in package",
+                format!("{base}package() {{\n  local -n r=pkgrel\n}}\n"),
+                "nameref",
+            ),
+            (
+                "read array cluster",
+                format!("{base}read -ra pkgrel <<<2\n"),
+                "read",
+            ),
+            (
+                "read prompt target",
+                format!("{base}read -p prompt pkgrel\n"),
+                "read",
+            ),
+            (
+                "mapfile origin target",
+                format!("{base}mapfile -O 1 pkgrel <rel\n"),
+                "mapfile",
+            ),
+            (
+                "mapfile callback",
+                format!("{base}mapfile -C callback other <rel\n"),
+                "mapfile",
+            ),
+            ("unset quoted", format!("{base}unset 'pkgrel'\n"), "unset"),
+            (
+                "case body assignment",
+                format!("{base}case x in x) pkgrel=2 ;; esac\n"),
+                "conditional",
+            ),
+            (
+                "while condition assignment",
+                format!("{base}while pkgrel=2; do :; done\n"),
+                "conditional",
+            ),
+            (
+                "redirected assignment",
+                format!("{base}pkgrel=2 >file\n"),
+                "syntax",
+            ),
+            (
+                "empty literal",
+                "pkgname=hello\npkgrel=\narch=('x86_64')\n".to_owned(),
+                "literal",
+            ),
+            ("quoted let", format!("{base}let 'pkgrel = 2'\n"), "let"),
+            (
+                "printf string target",
+                format!("{base}printf -v \"pkgrel\" 2\n"),
+                "printf",
+            ),
+            (
+                "read concatenation target",
+                format!("{base}read pkg''rel\n"),
+                "read",
+            ),
+            (
+                "declare raw string",
+                format!("{base}declare 'pkgrel=2'\n"),
+                "declare",
+            ),
+            (
+                "concatenation eval",
+                format!("{base}e''val \"pkgrel=2\"\n"),
+                "eval",
+            ),
+            (
+                "command source",
+                format!("{base}command source ./other.sh\n"),
+                "sourced",
+            ),
+            (
+                "time negated eval",
+                format!("{base}time ! eval \"pkgrel=2\"\n"),
+                "eval",
+            ),
+            (
+                "expansion subscript arithmetic",
+                format!("{base}x=${{a[pkgrel=2]}}\n"),
+                "arithmetic",
+            ),
+        ] {
+            let error = plan_with(&pkgbuild, SRCINFO, Some("6.1")).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{name}: {error}"
+            );
+            assert!(error.to_string().contains("pkgrel"), "{name}: {error}");
+            assert!(error.to_string().contains(shape), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn release_stamp_models_heredocs_multiline_and_argument_words() {
+        // Heredoc bodies and multiline quoted strings carry
+        // no assignments, and a `pkgrel=` word in argument
+        // position assigns nothing: the modelled literal
+        // still stamps. `printf --` stops option parsing,
+        // and a trailing semicolon on the literal is
+        // modelled.
+        let base = "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n";
+        for (name, pkgbuild) in [
+            (
+                "heredoc in package",
+                format!(
+                    "{base}package() {{\n  cat > \"$pkgdir/usr/bin/hello\" <<'EOF'\n#!/bin/sh\nsource /etc/hello.conf\npkgrel=9\nEOF\n}}\n"
+                ),
+            ),
+            (
+                "heredoc before literal",
+                "pkgname=hello\ncat <<'EOF'\npkgrel=9\nEOF\npkgrel=1\narch=('x86_64')\n"
+                    .to_owned(),
+            ),
+            (
+                "multiline double-quoted string",
+                "pkgname=hello\npkgdesc=\"first line\npkgrel=2\nlast line\"\npkgrel=1\narch=('x86_64')\n"
+                    .to_owned(),
+            ),
+            (
+                "multiline single-quoted string",
+                "pkgname=hello\npkgdesc='first line\npkgrel=2\nlast line'\npkgrel=1\narch=('x86_64')\n"
+                    .to_owned(),
+            ),
+            ("echo argument", format!("{base}echo pkgrel=2\n")),
+            (
+                "grep argument",
+                format!("{base}grep -q pkgrel=1 PKGBUILD\n"),
+            ),
+            ("env argument", format!("{base}env pkgrel=2 true\n")),
+            ("xargs argument", format!("{base}xargs echo pkgrel=2\n")),
+            (
+                "assignment prefix to a command",
+                format!("{base}pkgrel=2 true\n"),
+            ),
+            (
+                "array element word",
+                "pkgname=hello\ndepends=(pkgrel=2)\npkgrel=1\narch=('x86_64')\n".to_owned(),
+            ),
+            (
+                "multiline array element word",
+                "pkgname=hello\ndepends=(\npkgrel=2\n)\npkgrel=1\narch=('x86_64')\n".to_owned(),
+            ),
+            (
+                "case pattern word",
+                format!("{base}case $CARCH in pkgrel=2) ;; *) ;; esac\n"),
+            ),
+            ("printf dash dash", format!("{base}printf -- -v pkgrel\n")),
+            (
+                "printf format word",
+                format!("{base}printf 'pkgrel=2\\n'\n"),
+            ),
+            (
+                "semicolon literal",
+                "pkgname=hello\npkgrel=1;\narch=('x86_64')\n".to_owned(),
+            ),
+            (
+                "semicolon comment literal",
+                "pkgname=hello\npkgrel=1; # release\narch=('x86_64')\n".to_owned(),
+            ),
+            ("command lookup", format!("{base}command -v eval\n")),
+            (
+                "read prompt option",
+                format!("{base}read -p prompt other\n"),
+            ),
+            (
+                "ansi-c argument in package",
+                format!("{base}package() {{\n  printf $'hello\\n'\n}}\n"),
+            ),
+            (
+                "indirect read in package",
+                format!("{base}package() {{\n  echo ${{!array[@]}}\n}}\n"),
+            ),
+            (
+                "unquoted heredoc in package",
+                format!("{base}package() {{\n  cat <<EOF\nhello $pkgname\nEOF\n}}\n"),
+            ),
+            (
+                "quoted literal",
+                "pkgname=hello\npkgrel='1'\narch=('x86_64')\n".to_owned(),
+            ),
+            (
+                "ordinary header constructs",
+                "pkgname=hello\npkgver=1.0\npkgrel=1\nepoch=1\npkgdesc=\"Hello ${pkgname}\"\narch=('x86_64')\nsource=(\"${pkgname}-${pkgver}.tar.gz\")\nsha256sums=('SKIP')\noptions=('!strip')\nif [[ $CARCH == x86_64 ]]; then\n  depends+=('glibc')\nfi\nfor _arch in x86_64; do\n  depends+=(\"lib-$_arch\")\ndone\n"
+                    .to_owned(),
+            ),
+            (
+                "ordinary package constructs",
+                format!(
+                    "{base}package() {{\n  cd \"$srcdir/hello\"\n  local -a files=(a b)\n  declare -A seen=()\n  mapfile -t lines < list.txt\n  while IFS= read -r line; do\n    install -Dm755 \"$line\" \"$pkgdir/usr/bin/$line\"\n  done < <(find . -type f)\n  case $CARCH in x86_64) ;; *) ;; esac\n  if [[ -d doc ]]; then\n    install -Dm644 doc/README \"$pkgdir/usr/share/doc/README\"\n  fi\n  return 0\n}}\n"
+                ),
+            ),
+            (
+                "tab-stripped heredoc in package",
+                format!(
+                    "{base}package() {{\n  cat > \"$pkgdir/etc/hello.conf\" <<-EOF\n\tpkgrel=9\n\tEOF\n}}\n"
+                ),
+            ),
+            (
+                "arithmetic and parameter reads",
+                format!("{base}x=$((pkgrel + 1))\ny=${{pkgrel:-2}}\nz=${{#pkgrel}}\n"),
+            ),
+            (
+                "subscript other assignment",
+                format!("{base}a[other=1]=x\nb[mypkgrel=2]=y\n"),
+            ),
+            (
+                "builtin and lookup in package",
+                format!(
+                    "{base}package() {{\n  builtin cd \"$srcdir\"\n  command -v make\n  time make\n}}\n"
+                ),
+            ),
+            (
+                "exit in package",
+                format!("{base}package() {{\n  exit 1\n}}\n"),
+            ),
+            (
+                "read other from pkgrel value",
+                format!("{base}read -r other <<<\"$pkgrel\"\n"),
+            ),
+            (
+                "declare other from pkgrel",
+                format!("{base}declare other=$pkgrel\nexport other\nunset other\n"),
+            ),
+            ("getopts other", format!("{base}getopts a other\n")),
+            ("printf other target", format!("{base}printf -v other 2\n")),
+            ("shopt in header", format!("{base}shopt -s extglob\n")),
+            (
+                "env clean argument",
+                format!("{base}env -i pkgrel=2 true\n"),
+            ),
+        ] {
+            let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(
+                plan.config_files()[0].contents.contains("pkgrel=6.1"),
+                "{name}: {}",
+                plan.config_files()[0].contents
+            );
+        }
+    }
+
+    #[test]
+    fn release_stamp_refuses_unmodelled_word_forms_and_builtins() {
+        // Copy-and-mutate over the allowlist bound: a name
+        // position carries an identifier-validated literal
+        // or refuses, a builtin outside the modelled set or
+        // a mode outside the modelled set refuses, and a
+        // continuation splitting a word refuses anywhere.
+        // Every form refuses naming pkgrel and the shape; no
+        // shell is evaluated to decide.
+        let base = "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n";
+        for (name, pkgbuild, shape) in [
+            (
+                "brace read target",
+                format!("{base}read pkgre{{l,}}\n"),
+                "read",
+            ),
+            (
+                "brace printf target",
+                format!("{base}printf -v pkgre{{l,}} 2\n"),
+                "printf",
+            ),
+            (
+                "brace declare",
+                format!("{base}declare pkgre{{l,}}=2\n"),
+                "declaration",
+            ),
+            (
+                "brace export",
+                format!("{base}export pkgre{{l,}}=2\n"),
+                "declaration",
+            ),
+            ("brace let", format!("{base}let pkgre{{l,}}=2\n"), "let"),
+            (
+                "brace getopts target",
+                format!("{base}getopts a pkgre{{l,}}\n"),
+                "getopts",
+            ),
+            ("brace unset", format!("{base}unset pkgre{{l,}}\n"), "unset"),
+            (
+                "brace nameref target",
+                format!("{base}declare -n r=pkgre{{,l}}\nr=2\n"),
+                "nameref",
+            ),
+            (
+                "brace command read target",
+                format!("{base}command read pkgre{{l,}}\n"),
+                "read",
+            ),
+            (
+                "brace declare global in package",
+                format!("{base}package() {{\n  declare -g pkgre{{l,}}=2\n}}\n"),
+                "declaration",
+            ),
+            ("glob read target", format!("{base}read pkgre?\n"), "read"),
+            (
+                "glob declare",
+                format!("{base}declare pkgre?=2\n"),
+                "declaration",
+            ),
+            (
+                "glob printf target",
+                format!("{base}printf -v pkgrel* 2\n"),
+                "printf",
+            ),
+            (
+                "continuation plain after function",
+                format!("{base}package() {{\n  true\n}}\npkg\\\nrel=2\n"),
+                "continuation",
+            ),
+            (
+                "continuation declare in package",
+                format!("{base}package() {{\n  declare pkg\\\nrel=2\n}}\n"),
+                "continuation",
+            ),
+            (
+                "continuation readonly",
+                format!("{base}readonly pkg\\\nrel=2\n"),
+                "continuation",
+            ),
+            (
+                "continuation array assignment",
+                format!("{base}pkg\\\nrel[0]=2\n"),
+                "continuation",
+            ),
+            (
+                "file descriptor allocation",
+                format!("{base}true {{pkgrel}}>/tmp/x\n"),
+                "file descriptor",
+            ),
+            (
+                "file descriptor allocation in package",
+                format!("{base}package() {{\n  cat {{pkgrel}}<list.txt\n}}\n"),
+                "file descriptor",
+            ),
+            ("wait target", format!("{base}wait -p pkgrel\n"), "wait"),
+            (
+                "wait cluster target",
+                format!("{base}wait -np pkgrel\n"),
+                "wait",
+            ),
+            (
+                "brace wait target",
+                format!("{base}wait -p pkgre{{l,}}\n"),
+                "wait",
+            ),
+            (
+                "history and fc",
+                format!("{base}history -s pkgrel=2\nfc -s\n"),
+                "history",
+            ),
+            ("fc", format!("{base}fc -s\n"), "fc"),
+            (
+                "jobs execute",
+                format!("{base}jobs -x eval \"pkgrel=2\"\n"),
+                "jobs",
+            ),
+            (
+                "posix mode",
+                format!("{base}set -o posix\npkgrel=2 :\n"),
+                "shell mode",
+            ),
+            (
+                "posix mode through shopt",
+                format!("{base}shopt -so posix\n"),
+                "shell mode",
+            ),
+            ("keyword mode", format!("{base}set -k\n"), "shell mode"),
+            (
+                "alias expansion mode",
+                format!("{base}shopt -s expand_aliases\n"),
+                "shell mode",
+            ),
+            (
+                "lastpipe mode",
+                format!("{base}shopt -s lastpipe\n"),
+                "shell mode",
+            ),
+            (
+                "integer declaration",
+                format!("{base}declare -i other\n"),
+                "declaration attribute",
+            ),
+            (
+                "integer declaration assignment",
+                format!("{base}declare -i other=pkgrel=2\n"),
+                "declaration attribute",
+            ),
+            (
+                "special builtin prefix",
+                format!("{base}pkgrel=2 :\n"),
+                "special builtin",
+            ),
+            (
+                "special builtin export prefix",
+                format!("{base}pkgrel=2 export FOO=1\n"),
+                "special builtin",
+            ),
+            ("bind", format!("{base}bind -x '\"x\": pkgrel=2'\n"), "bind"),
+            ("compgen", format!("{base}compgen -F helper\n"), "compgen"),
+            (
+                "complete",
+                format!("{base}complete -F helper hello\n"),
+                "complete",
+            ),
+            ("caller", format!("{base}caller\n"), "caller"),
+            ("suspend", format!("{base}suspend\n"), "suspend"),
+            ("logout", format!("{base}logout\n"), "logout"),
+            ("unalias", format!("{base}unalias hello\n"), "unalias"),
+            (
+                "test arithmetic assignment",
+                format!("{base}[[ pkgrel=2 -eq 2 ]]\n"),
+                "arithmetic",
+            ),
+            (
+                "array subscript element assignment",
+                format!("{base}other=([pkgrel++]=x)\n"),
+                "arithmetic",
+            ),
+            (
+                "printf expansion option",
+                format!("{base}opts='-v pkgrel'\nprintf $opts 2\n"),
+                "printf",
+            ),
+            (
+                "wait expansion option",
+                format!("{base}opts='-p pkgrel'\nwait $opts\n"),
+                "wait",
+            ),
+            (
+                "set expansion mode",
+                format!("{base}opts='-o posix'\nset $opts\n"),
+                "shell mode",
+            ),
+            (
+                "brace command word",
+                format!("{base}pkgre{{l,}}\n"),
+                "command word",
+            ),
+            (
+                "glob command word",
+                format!("{base}pkgrel*\n"),
+                "command word",
+            ),
+            (
+                "wait element target",
+                format!("{base}wait -p 'pkgrel[0]'\n"),
+                "wait",
+            ),
+            (
+                "jobs cluster execute",
+                format!("{base}jobs -lx eval x\n"),
+                "jobs",
+            ),
+            (
+                "keyword mode by name",
+                format!("{base}set -o keyword\n"),
+                "shell mode",
+            ),
+            (
+                "trace declaration",
+                format!("{base}declare -t other\n"),
+                "declaration attribute",
+            ),
+            (
+                "printf expansion format",
+                format!("{base}fmt=-v\nprintf \"$fmt\" pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "wait expansion before name",
+                format!("{base}opts=-p\nwait \"$opts\" pkgrel\n"),
+                "wait",
+            ),
+            (
+                "jobs expansion before command",
+                format!("{base}opts=-x\njobs \"$opts\" eval x\n"),
+                "jobs",
+            ),
+            (
+                "read unknown option",
+                format!("{base}read -z other\n"),
+                "read",
+            ),
+            (
+                "mapfile unknown option",
+                format!("{base}mapfile -z other <list.txt\n"),
+                "mapfile",
+            ),
+            (
+                "printf unknown option",
+                format!("{base}printf -x hi\n"),
+                "printf",
+            ),
+            (
+                "unset unknown option",
+                format!("{base}unset -z other\n"),
+                "unset",
+            ),
+            (
+                "declare unknown attribute",
+                format!("{base}declare -z other\n"),
+                "declaration attribute",
+            ),
+            (
+                "getopts element target",
+                format!("{base}getopts a 'pkgrel[0]'\n"),
+                "getopts",
+            ),
+            ("let bracket glob", format!("{base}let pkgrel[=]2\n"), "let"),
+            (
+                "test arithmetic right operand",
+                format!("{base}[[ $other -eq pkgrel=2 ]]\n"),
+                "arithmetic",
+            ),
+            (
+                "echo file descriptor allocation",
+                format!("{base}echo {{pkgrel}}>/tmp/x\n"),
+                "file descriptor",
+            ),
+            (
+                "special builtin times prefix",
+                format!("{base}pkgrel=2 times\n"),
+                "special builtin",
+            ),
+            (
+                "special builtin shift prefix",
+                format!("{base}pkgrel=2 shift\n"),
+                "special builtin",
+            ),
+            (
+                "special builtin unset prefix",
+                format!("{base}pkgrel=2 unset other\n"),
+                "special builtin",
+            ),
+            (
+                "command wait target",
+                format!("{base}command wait -p pkgrel\n"),
+                "wait",
+            ),
+            (
+                "builtin jobs execute",
+                format!("{base}builtin jobs -x eval x\n"),
+                "jobs",
+            ),
+            (
+                "time wait target",
+                format!("{base}time wait -p pkgrel\n"),
+                "wait",
+            ),
+            (
+                "quoted nameref target",
+                format!("{base}declare -n r='pkgrel'\n"),
+                "nameref",
+            ),
+            (
+                "nameref subscript assignment",
+                format!("{base}declare -n r='other[pkgrel=2]'\n"),
+                "nameref",
+            ),
+            (
+                "local integer in package",
+                format!("{base}package() {{\n  local -i other\n}}\n"),
+                "declaration attribute",
+            ),
+            ("monitor mode", format!("{base}set -m\n"), "shell mode"),
+            ("noexec mode", format!("{base}set -n\n"), "shell mode"),
+            (
+                "autocd mode",
+                format!("{base}shopt -s autocd\n"),
+                "shell mode",
+            ),
+            ("fc list", format!("{base}fc -l\n"), "fc"),
+            (
+                "compopt",
+                format!("{base}compopt -o default hello\n"),
+                "compopt",
+            ),
+            (
+                "tilde command word",
+                format!("{base}~/bin/tool\n"),
+                "command word",
+            ),
+            (
+                "brace assignment command word",
+                format!("{base}pkgre{{l,}}=2\n"),
+                "command word",
+            ),
+            (
+                "arithmetic expansion increment",
+                format!("{base}other=$((pkgrel++))\n"),
+                "arithmetic",
+            ),
+            (
+                "heredoc file descriptor allocation",
+                format!("{base}cat {{pkgrel}}<<EOF\nhi\nEOF\n"),
+                "file descriptor",
+            ),
+            (
+                "continuation split command name",
+                format!("{base}ev\\\nal \"pkgrel=2\"\n"),
+                "continuation",
+            ),
+            (
+                "continuation split option",
+                format!("{base}printf -\\\nv pkgrel 2\n"),
+                "continuation",
+            ),
+            (
+                "exec file descriptor allocation",
+                format!("{base}exec {{fd}}>/tmp/x\n"),
+                "exec",
+            ),
+            (
+                "indirect printf target",
+                format!("{base}r=pkgrel\nprintf -v $r 2\n"),
+                "indirect",
+            ),
+            (
+                "indirect getopts target",
+                format!("{base}r=pkgrel\ngetopts a $r\n"),
+                "indirect",
+            ),
+            (
+                "indirect wait target",
+                format!("{base}r=pkgrel\nwait -p $r\n"),
+                "indirect",
+            ),
+            (
+                "command history",
+                format!("{base}command history -s pkgrel=2\n"),
+                "history",
+            ),
+            ("builtin fc", format!("{base}builtin fc -s\n"), "fc"),
+        ] {
+            let error = plan_with(&pkgbuild, SRCINFO, Some("6.1")).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{name}: {error}"
+            );
+            assert!(error.to_string().contains("pkgrel"), "{name}: {error}");
+            assert!(error.to_string().contains(shape), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn release_stamp_models_allowlisted_constructs() {
+        // Ordinary recipe constructs inside the allowlist
+        // shape still stamp: modelled builtins and modes,
+        // external command words, brace and glob argument
+        // words, a continuation between words, and a file
+        // descriptor allocation to another name.
+        let base = "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n";
+        for (name, pkgbuild) in [
+            (
+                "modelled modes",
+                format!(
+                    "{base}package() {{\n  set -euo pipefail\n  set +e\n  set -- \"$@\"\n  shopt -s nullglob extglob\n  shopt -u nullglob\n}}\n"
+                ),
+            ),
+            (
+                "modelled target builtins",
+                format!(
+                    "{base}package() {{\n  wait \"$pid\"\n  jobs -l\n  printf -v other '%s' x\n  read -r other <list.txt\n}}\n"
+                ),
+            ),
+            (
+                "file descriptor allocation to another name",
+                format!("{base}package() {{\n  read -r line {{fd}}<list.txt\n}}\n"),
+            ),
+            (
+                "brace and glob arguments",
+                format!(
+                    "{base}package() {{\n  echo {{a,b}} *.txt\n  install -Dm755 a b \"$pkgdir/usr/share/\"\n}}\n"
+                ),
+            ),
+            (
+                "continuation between words",
+                format!(
+                    "{base}package() {{\n  install -Dm755 hello.txt \\\n    \"$pkgdir/usr/share/hello.txt\"\n}}\n"
+                ),
+            ),
+            (
+                "external command words",
+                format!(
+                    "{base}build() {{\n  ./configure --prefix=/usr\n  g++ -o hello hello.cc\n  python3.11 -m build\n  x86_64-pc-linux-gnu-strip hello\n  msg2 \"built\"\n}}\n"
+                ),
+            ),
+            (
+                "modelled builtins",
+                format!(
+                    "{base}package() {{\n  pushd \"$srcdir\"\n  dirs -v\n  popd\n  test -f hello.txt\n  [ -f hello.txt ]\n  type -P make\n  hash -r\n  ulimit -n 1024\n  umask 022\n  shift\n}}\n"
+                ),
+            ),
+            (
+                "arithmetic and test reads",
+                format!(
+                    "{base}package() {{\n  local total=$((pkgrel + 1))\n  if [[ $pkgrel -eq 1 ]]; then\n    echo \"$total\"\n  fi\n  for ((i = 0; i < 2; i++)); do\n    echo \"$i\"\n  done\n}}\n"
+                ),
+            ),
+            (
+                "declarations of other names",
+                format!(
+                    "{base}package() {{\n  declare -g other=1\n  local -a files=(a b)\n  declare -A seen=()\n  export other\n}}\n"
+                ),
+            ),
+            (
+                "array subscript elements",
+                format!("{base}other=([0]=x [1]=y)\n"),
+            ),
+            (
+                "helper function",
+                format!(
+                    "{base}_helper() {{\n  local value=1\n  echo \"$value\"\n}}\npackage() {{\n  _helper\n}}\n"
+                ),
+            ),
+            (
+                "disabling modes",
+                format!(
+                    "{base}package() {{\n  set +o posix\n  shopt -u expand_aliases\n  shopt -q nullglob\n  shopt nullglob\n  shopt -p\n}}\n"
+                ),
+            ),
+            (
+                "declaration forms of other names",
+                format!(
+                    "{base}package() {{\n  declare +i other\n  declare -p other\n  export -n other\n  readonly -a other\n  unset -n ref\n}}\n"
+                ),
+            ),
+            (
+                "printf expansion format one argument",
+                format!("{base}package() {{\n  fmt='hi %s\\n'\n  printf \"$fmt\" x\n}}\n"),
+            ),
+            (
+                "job specifications",
+                format!(
+                    "{base}package() {{\n  wait %1\n  wait -f \"$pid\"\n  jobs %1\n  jobs -r\n}}\n"
+                ),
+            ),
+            (
+                "nameref to an element",
+                format!("{base}package() {{\n  declare -n ref=other[0]\n  echo \"$ref\"\n}}\n"),
+            ),
+            (
+                "positional mode words",
+                format!("{base}package() {{\n  set -- -o posix\n  set foo -o posix\n}}\n"),
+            ),
+            (
+                "function declaration forms",
+                format!(
+                    "{base}_helper() {{\n  true\n}}\npackage() {{\n  export -f _helper\n  unset -f _helper\n}}\n"
+                ),
+            ),
+            (
+                "directory and test builtins",
+                format!(
+                    "{base}package() {{\n  cd -\n  pushd +1\n  dirs -c\n  test -v pkgrel\n  [[ -v pkgrel ]]\n}}\n"
+                ),
+            ),
+            (
+                "continuation after operator",
+                format!("{base}package() {{\n  true &&\\\n    true\n}}\n"),
+            ),
+            (
+                "brace values and extglob pattern",
+                format!(
+                    "{base}package() {{\n  for value in {{a,b}}; do\n    echo \"$value\"\n  done\n  case $value in +(a)) ;; *) ;; esac\n}}\n"
+                ),
+            ),
+            (
+                "arithmetic and parameter reads",
+                format!(
+                    "{base}package() {{\n  local total=$((pkgrel > 0 ? 1 : 2))\n  echo \"${{other:=2}} $total\"\n}}\n"
+                ),
+            ),
+            (
+                "array element reads",
+                format!("{base}other=([pkgrel]=x [0]=pkgrel=2)\n"),
+            ),
+            (
+                "brace argument and descriptor forms",
+                format!(
+                    "{base}package() {{\n  true {{other}}>/tmp/x\n  echo {{pkgrel}}\n  true >&{{pkgrel}}\n}}\n"
+                ),
+            ),
+            (
+                "assignment prefix to modelled commands",
+                format!("{base}pkgrel=2 declare other=1\npkgrel=2 cd /tmp\n"),
+            ),
+            (
+                "dashed helper and path command",
+                format!(
+                    "{base}foo-bar() {{\n  true\n}}\npackage() {{\n  foo-bar\n  /usr/bin/install -Dm755 a \"$pkgdir/a\"\n}}\n"
+                ),
+            ),
+            (
+                "element and array targets",
+                format!("{base}package() {{\n  printf -v other[0] x\n  read -a other <<<x\n}}\n"),
+            ),
+        ] {
+            let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(
+                plan.config_files()[0].contents.contains("pkgrel=6.1"),
+                "{name}: {}",
+                plan.config_files()[0].contents
+            );
+        }
+    }
+
+    #[test]
+    fn release_stamp_refuses_deeply_nested_recipe() {
+        // Unmodelled nesting refuses instead of overflowing
+        // the stack: the traversal is iterative and
+        // depth-bounded, and a nested command substitution
+        // in command position refuses as an indirect
+        // command word before the bound.
+        let nested = format!(
+            "pkgname=hello\npkgrel=1\narch=('x86_64')\nx={}true{}\n",
+            "$(".repeat(10_000),
+            ")".repeat(10_000)
+        );
+        let error = plan_with(&nested, SRCINFO, Some("6.1")).unwrap_err();
+        assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
+        assert!(error.to_string().contains("pkgrel"), "{error}");
+        let nested = format!(
+            "pkgname=hello\npkgrel=1\narch=('x86_64')\npackage() {{\n{}true{}\n}}\n",
+            "(".repeat(10_000),
+            ")".repeat(10_000)
+        );
+        let error = plan_with(&nested, SRCINFO, Some("6.1")).unwrap_err();
+        assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
+        assert!(error.to_string().contains("pkgrel"), "{error}");
+        assert!(error.to_string().contains("syntax"), "{error}");
+    }
+
+    #[test]
+    fn release_stamp_declares_optional_debug_artifact() {
+        // The debug package makepkg may write (recipe
+        // `options=(debug)` or a root makepkg.conf enabling
+        // it) is an exact optional spec beside the required
+        // declared packages, with or without the option in
+        // .SRCINFO; stamping never drops it from collection.
+        for srcinfo in [
+            SRCINFO,
+            "pkgbase = hello\n\tpkgver = 1.0\n\tpkgrel = 1\n\tarch = x86_64\n\toptions = debug\n\npkgname = hello\n",
+            "pkgbase = hello\n\tpkgver = 1.0\n\tpkgrel = 1\n\tarch = x86_64\n\toptions = !debug\n\npkgname = hello\n",
+        ] {
+            let plan = plan_with(
+                "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n",
+                srcinfo,
+                Some("6.1"),
+            )
+            .unwrap();
+            let specs: Vec<(&str, bool)> = plan
+                .artifact_specs()
+                .iter()
+                .map(|spec| (spec.pattern(), spec.required()))
+                .collect();
+            assert_eq!(
+                specs,
+                [
+                    ("SOURCES/hello-1.0-6.1-x86_64.pkg.tar.zst", true),
+                    ("SOURCES/hello-debug-1.0-6.1-x86_64.pkg.tar.zst", false),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn release_stamp_refuses_stamped_name_collision() {
+        let (dir, request) = fixture(true);
+        std::fs::write(dir.join(STAMPED_RECIPE), "pkgrel=9\n").unwrap();
+        let request = request.with_release("6.1").unwrap();
+        let error = ArchBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains(STAMPED_RECIPE), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

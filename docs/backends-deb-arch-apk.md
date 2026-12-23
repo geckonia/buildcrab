@@ -15,8 +15,70 @@ artifact return. No shell recipe is parsed or evaluated.
 | | Declaration | Build in prepared root | Artifacts |
 |---|---|---|---|
 | deb | `debian/control` or `.dsc` via `deb822-lossless` crate (Apache-2.0), Debian versions via `debversion` crate (Apache-2.0) | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes`; `.dsc` first extracts with `dpkg-source --extract`; a stamped `.dsc` builds source-inclusive with `-sa` | `*.deb` required, `*.changes`/`*.dsc` optional beside the source root; a stamped build declares the exact stamped `.deb`/`.changes`/`.dsc`/source-tarball names, all required |
-| arch | `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) | `makepkg --noconfirm --log --holdver` | `*.pkg.tar.zst` beside the staged recipe |
+| arch | `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) | `makepkg --noconfirm --log --holdver`, plus `-p PKGBUILD.buildcrab-stamped` when a release stamp applies | `*.pkg.tar.zst` beside the staged recipe; exact stamped names plus an exact optional debug-package name when a release stamp applies |
 | apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | engine installs the caller-resolved closure as root (`apk --root <root> add --allow-untrusted --no-network --no-progress ./deps/...`, preinstall first; install steps run on the host, not chrooted, so `--root` names the prepared root as the executor sees it), then `abuild-keygen -a -n` and `abuild -m` (sources recipe, builds, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
+
+Arch honours the `release` request field as a pkgrel stamp:
+only the concrete `<CI_CNT>.<B_CNT>` form OBS substitutes from
+its release template, judged by the alpm `PackageRelease`
+parser in canonical spelling; any other shape refuses at
+init naming the field. makepkg has no supported pkgrel
+override (a trailing `pkgrel=` argument and a `pkgrel`
+environment value both lose to the recipe assignment), so
+the plan stages a recipe copy, `PKGBUILD.buildcrab-stamped`,
+beside the untouched original and makepkg reads it through
+`-p`. The copy rewrites exactly one literal top-level
+`pkgrel=` line, before any function definition and outside
+any conditional block, subshell, group, pipeline, or list,
+whose value equals the `.SRCINFO` pkgrel, alone on its
+line but for a trailing semicolon or comment. The
+modelled shape is an allowlist: the dedicated bash
+parser (`tree-sitter-bash`) parses the recipe without
+error, from modelled node kinds within a bounded
+nesting depth; every name position (assignment,
+declaration, dynamic target, loop variable, unset, file
+descriptor allocation) carries an identifier-validated
+literal other than `pkgrel`, except the one literal
+assignment; every command word is a modelled literal
+external command, path, recipe function, or builtin in
+the modelled set, with modelled options and shell modes
+only; and no continuation splits a word anywhere. A
+builtin outside the modelled set (`eval`, a sourced
+file, `trap`, `alias`, `exec`, `coproc`, `enable`,
+`history`, `fc`, `bind`, `compgen`, `complete`, and the
+rest), an unmodelled mode or option, an indirect,
+escape-quoted, brace, glob, or other expansion word form
+in a name, command, or option position, a dynamic
+assignment to `pkgrel` (`printf -v`, `read`, `mapfile`,
+`getopts`, `wait -p`, a loop variable, a parameter or
+arithmetic assignment, an array element, a declaration,
+a nameref, a file descriptor allocation), a missing,
+repeated, indented, conditional, joined,
+function-scoped, or non-literal assignment, and
+`return`/`exit` in the header are `Unsupported` naming
+the shape, never shell evaluation. Inside the modelled
+shape, comments, quoted strings, heredoc bodies,
+argument words (`echo pkgrel=2`), brace and glob
+arguments, and a conditional block opened and closed on
+one line carry no assignments and stay modelled. The
+exact stamped artifact names below are the backstop for a
+reassignment the modelled shape does not name: collection
+fails rather than shipping a wrong pkgrel.
+A source tree already carrying the stamped name refuses
+rather than being overwritten. A stamped plan declares the
+exact artifact names makepkg produces for the declared
+packages,
+`<name>-[<epoch>:]<pkgver>-<stamped pkgrel>-<arch>.pkg.tar.zst`
+beside the recipe, plus the debug package makepkg may
+write (recipe `options=(debug)` or a root `makepkg.conf`
+enabling it) as an exact optional spec,
+`<pkgbase>-debug-[<epoch>:]<pkgver>-<stamped pkgrel>-<arch>.pkg.tar.zst`,
+for each declared architecture and the target
+architecture, so stamping never drops it from collection;
+an unstamped plan keeps the `*.pkg.tar.zst` glob, which
+collects the debug package with the rest. The makepkg step declares a login
+shell once, so the root profile is sourced once before the
+build.
 
 The deb `.dsc` form is the narrow native core: `Format:
 3.0 (native)`, one tarball beside the `.dsc` named as

@@ -54,7 +54,8 @@ struct Case {
     /// one (flatpak: the manifest runtime version).
     distro_release: Option<&'static str>,
     /// Scheduler release stamp for the request, when the case
-    /// stamps one (deb: an OBS-DCH-RELEASE .dsc).
+    /// stamps one (deb: an OBS-DCH-RELEASE .dsc;
+    /// arch: the pkgrel stamp).
     release: Option<&'static str>,
     /// Extra environment for the builder steps.
     env: &'static [(&'static str, &'static str)],
@@ -239,6 +240,18 @@ const ARCH_BROKEN: Case = Case {
     metadata_expect: &[],
     broken: true,
     log_marker: "buildcrab-e2e deliberate failure",
+    ..ARCH_HELLO
+};
+
+// The scheduler release stamp rewrites the literal pkgrel in
+// a staged recipe copy makepkg reads through `-p`: the
+// artifact name, the .PKGINFO pkgver, and the makepkg log
+// marker all carry the stamped pkgrel, not the recipe's.
+const ARCH_HELLO_STAMPED: Case = Case {
+    release: Some("6.1"),
+    artifact_names: &["buildcrab-e2e-hello-1.2.3-6.1-any.pkg.tar.zst"],
+    metadata_expect: &["pkgname = buildcrab-e2e-hello", "pkgver = 1.2.3-6.1"],
+    log_marker: "Finished making: buildcrab-e2e-hello 1.2.3-6.1",
     ..ARCH_HELLO
 };
 
@@ -1020,6 +1033,12 @@ fn arch_hello_builds() {
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
 fn arch_broken_fails_closed() {
     run_case(&ARCH_BROKEN);
+}
+
+#[test]
+#[ignore = "live e2e: run scripts/e2e-live.sh"]
+fn arch_hello_stamped_builds() {
+    run_case(&ARCH_HELLO_STAMPED);
 }
 
 #[test]

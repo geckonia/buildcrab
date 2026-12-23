@@ -853,7 +853,7 @@ def model_problems(model, arch):
                                 "waiting payload waiting")
             if model.buildinfo_modelled(
                     waiting_root,
-                    dict(expect, package="pkg")):
+                    dict(expect, package="pkg", backend="rpm")):
                 problems.append("model models a result list "
                                 "as buildinfo")
         bi_root, problem = model.parse_xml_document(
@@ -864,12 +864,14 @@ def model_problems(model, arch):
             problems.append("model rejects a modelled "
                             "buildinfo document")
         elif not model.buildinfo_modelled(
-                bi_root, dict(expect, package="pkg")):
+                bi_root, dict(expect, package="pkg",
+                              backend="rpm")):
             problems.append("model does not model a "
                             "buildinfo carrying the "
                             "expected identity")
         elif model.buildinfo_modelled(
-                bi_root, dict(expect, package="other")):
+                bi_root, dict(expect, package="other",
+                              backend="rpm")):
             problems.append("model models a buildinfo for "
                             "another package")
     except Exception:  # noqa: BLE001 - a raising model refuses

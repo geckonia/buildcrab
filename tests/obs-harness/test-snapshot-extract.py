@@ -876,12 +876,13 @@ try:
 
     # Flatpak ostree rows: path is the remainder (spaces
     # survive, percent-encoded), symlink target follows the
-    # one separator, directory dirmeta checksum is dropped.
+    # one separator, directory dirmeta checksum is dropped,
+    # and padding between dirmeta and path is separator.
     checksum = "a" * 64
     dirmeta = "b" * 64
     listing = (
         f"d00755 0 0      0 {checksum} {dirmeta} /\n"
-        f"d00755 0 0 0 {checksum} {dirmeta} /files\n"
+        f"d00755 0 0 0 {checksum} {dirmeta}   /files\n"
         f"-00644 0 0 3 {checksum} /files/hello world.txt\n"
         f"l00777 0 0 15 {checksum} /files/link -> hello world.txt\n"
     )

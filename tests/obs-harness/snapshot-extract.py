@@ -1383,7 +1383,10 @@ def flatpak_rows(listing):
             # before the path; dirmeta names uid/gid/mode, so
             # it is dropped like uids/gids. The tree checksum
             # covers children and is likewise not row content.
-            parts = rest.split(" ", 1)
+            # Fields are whitespace-separated and the path is
+            # the remainder, as on file/symlink rows: padding
+            # between dirmeta and path is separator, not path.
+            parts = rest.split(None, 1)
             if len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
                 raise ExtractError(f"ostree ls row malformed: {line!r}")
             entry_path = parts[1]

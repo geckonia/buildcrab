@@ -85,10 +85,14 @@ COMMENT_BOUNDARY = " \t;|&()<>"
 # Commands that execute text the line parser cannot read:
 # eval/source/. inside a function can assign any metadata
 # unseen, quoted or constructed, so they refuse by name.
+# The search is not anchored to command position: a
+# redirection prefix (>/dev/null source ./evil), a
+# backslash or empty-quote spelling (\printf, prin''tf,
+# ''eval) reaches the same command, so the word refuses
+# wherever it stands as a token on the normalized line.
 DYNAMIC_RE = re.compile(
-    r"(?:^|[;|&({]\s*|\b(?:if|then|else|elif|while|until|do"
-    r"|command|builtin)\s+|!\s*)"
-    r"['\"]?(eval|source|\.)['\"]?(?=\s|$|[;|&])"
+    r"(?<![A-Za-z0-9_./-])['\"]?(eval|source|\.)['\"]?"
+    r"(?=\s|$|[;|&])"
 )
 
 
@@ -96,13 +100,42 @@ DYNAMIC_RE = re.compile(
 # printf -v, read, mapfile, unset, a for/select loop
 # variable, getopts, or a nameref target (declare -n
 # r=key) assign metadata where no key= spelling appears.
+# Same unanchored token search as DYNAMIC_RE.
 ASSIGN_BUILTIN_RE = re.compile(
-    r"(?:^|[;|&({]\s*|\b(?:if|then|else|elif|while|until"
-    r"|do|command|builtin)\s+|!\s*)"
-    r"['\"]?(?:printf|read|mapfile|readarray|unset"
-    r"|declare|local|export|typeset|for|select|getopts)"
-    r"['\"]?(?=\s|$|[;|&])"
+    r"(?<![A-Za-z0-9_./-])['\"]?(?:printf|read|mapfile"
+    r"|readarray|unset|declare|local|export|typeset|for"
+    r"|select|getopts)['\"]?(?=\s|$|[;|&])"
 )
+
+# An indirect assignment target: the variable name itself
+# is an expansion (printf -v "$x", declare "$x=evil",
+# read "$x"), so no bare metadata key appears to mention.
+INDIRECT_TARGET_RE = re.compile(
+    r"(?:-v\s*['\"]?\$\{?[A-Za-z_]"
+    r"|['\"]\$\{?[A-Za-z_][A-Za-z0-9_]*\}?="
+    r"|\b(?:read|mapfile|readarray|unset|getopts)\b"
+    r"[^;|&]*['\"]?\$\{?[A-Za-z_])"
+)
+
+
+def normalize_search(line):
+    """Line with command-word spellings folded.
+
+    Empty quote pairs and a backslash before a letter are
+    how bash spells the same command word (prin''tf,
+    \\printf); folding them lets the token searches above
+    see the word makepkg runs.
+    """
+    folded = line
+    while "''" in folded or '""' in folded:
+        folded = folded.replace("''", "").replace('""', "")
+    return re.sub(r"\\([A-Za-z])", r"\1", folded)
+
+
+def dynamic_command(uncommented):
+    """The dynamic-execution word a line carries, or None."""
+    match = DYNAMIC_RE.search(normalize_search(uncommented))
+    return match.group(1) if match is not None else None
 
 
 def unread_assignment(uncommented):
@@ -113,21 +146,30 @@ def unread_assignment(uncommented):
     plain key= assignment is returned too; callers that
     model plain assignments compare against it.
     """
+    # The subscript may itself carry a subscript
+    # (depends[a[0]]=evil); one nesting level is modelled
+    # in the mention.
     mentioned = [
         key for key in sorted(METADATA_KEYS)
         if re.search(
-            rf"(?<![A-Za-z0-9_]){key}(?:\[[^\]]*\])?\+?=",
+            rf"(?<![A-Za-z0-9_]){key}"
+            rf"(?:\[(?:[^\[\]]|\[[^\[\]]*\])*\])?\+?=",
             uncommented)
     ]
     if mentioned:
         return mentioned
-    if ASSIGN_BUILTIN_RE.search(uncommented):
-        return [
+    normalized = normalize_search(uncommented)
+    if ASSIGN_BUILTIN_RE.search(normalized):
+        bare = [
             key for key in sorted(METADATA_KEYS)
             if re.search(
                 rf"(?<![A-Za-z0-9_$]){key}(?![A-Za-z0-9_])",
-                uncommented)
+                normalized)
         ]
+        if bare:
+            return bare
+        if INDIRECT_TARGET_RE.search(normalized):
+            return ["indirect"]
     return []
 
 
@@ -353,10 +395,10 @@ def pkgbuild_fields(text):
                     # instead of passing unread.
                     if body.strip() not in ("", "}"):
                         uncommented = strip_comment(stripped)
-                        dynamic = DYNAMIC_RE.search(uncommented)
+                        dynamic = dynamic_command(uncommented)
                         if dynamic is not None:
                             raise ValueError(
-                                f"PKGBUILD {dynamic.group(1)} in "
+                                f"PKGBUILD {dynamic} in "
                                 f"one-line function {name!r} is "
                                 "not modelled by the drift check"
                             )
@@ -431,10 +473,10 @@ def pkgbuild_fields(text):
         # execution (eval/source/.) refuses outright: its
         # text can be constructed past any spelling search.
         uncommented = strip_comment(stripped)
-        dynamic = DYNAMIC_RE.search(uncommented)
+        dynamic = dynamic_command(uncommented)
         if dynamic is not None:
             raise ValueError(
-                f"PKGBUILD {dynamic.group(1)} inside "
+                f"PKGBUILD {dynamic} inside "
                 f"{function}() is not modelled by the drift "
                 f"check: {line!r}"
             )

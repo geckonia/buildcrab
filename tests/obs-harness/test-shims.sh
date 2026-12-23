@@ -3845,7 +3845,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     tier_packages rpm smoke || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
     tier_packages rpm full || exit 1
-    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-c buildcrab-python buildcrab-failing buildcrab-unresolvable" ] || exit 1
+    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-c buildcrab-python buildcrab-flavor:extra buildcrab-sccache buildcrab-failing buildcrab-unresolvable" ] || exit 1
     for backend in deb arch flatpak; do
         tier_packages "$backend" smoke || exit 1
         [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
@@ -3873,6 +3873,9 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     ! backend_aux_project apk || exit 1
     ! backend_aux_project bogus || exit 1
     [ "$(backend_recipe rpm buildcrab-hello)" = "buildcrab-hello.spec" ] || exit 1
+    [ "$(backend_recipe rpm buildcrab-flavor:extra)" = "buildcrab-flavor.spec" ] || exit 1
+    [ "$(corpus_expected_result buildcrab-flavor:extra)" = succeeded ] || exit 1
+    [ "$(corpus_expected_result buildcrab-sccache)" = succeeded ] || exit 1
     [ "$(backend_recipe deb buildcrab-hello)" = "buildcrab-hello_1.0.dsc" ] || exit 1
     [ "$(backend_recipe arch buildcrab-hello)" = "PKGBUILD" ] || exit 1
     [ "$(backend_recipe flatpak buildcrab-hello)" = "flatpak.yaml" ] || exit 1
@@ -4046,6 +4049,14 @@ for evil_line in \
     '  declare -n ref=depends' \
     '  depends[0]=evil' \
     '  depends[0]+=evil' \
+    '  >/dev/null printf -v depends evil' \
+    '  >/dev/null source ./evil' \
+    '  \\printf -v depends evil' \
+    "  prin''tf -v depends evil" \
+    "  ''eval \"\$x\"" \
+    "  printf -v \"\$x\" evil" \
+    "  declare \"\$x=evil\"" \
+    '  depends[a[0]]=evil' \
     ; do
     cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
         "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
@@ -4055,7 +4066,7 @@ for evil_line in \
         buildcrab-hello >"$tmp/drift.out" 2>&1; then
         fail_test "check-srcinfo accepted unread assignment: $evil_line"
     fi
-    grep -qE 'depends assignment|eval inside' "$tmp/drift.out" \
+    grep -qE 'depends assignment|indirect assignment|eval inside|source inside' "$tmp/drift.out" \
         || fail_test "check-srcinfo unread-assignment refusal unnamed: $evil_line: $(cat "$tmp/drift.out")"
 done
 # The one-line function body path refuses the same
@@ -4065,6 +4076,8 @@ for evil_line in \
     'printf -v depends evil' \
     'unset depends' \
     'depends[0]=evil' \
+    '>/dev/null printf -v depends evil' \
+    'depends[a[0]]=evil' \
     ; do
     cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
         "$tmp/arch-drift/buildcrab-hello/PKGBUILD"

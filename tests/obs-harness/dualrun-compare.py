@@ -1175,7 +1175,6 @@ META_SHAPED_RE = re.compile(
     )
     + r")(?: |$)"
 )
-TOKEN_RE = re.compile(r"[^\s\x00-\x1f\x7f]+")
 OWNER_RE = re.compile(r"[a-z_][a-z0-9_-]*")
 DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 # rpm dependency flag bits (rpmsenseFlags): LESS/GREATER/
@@ -1535,7 +1534,8 @@ def summary_ok(text):
         len(words) >= 2
         and sum(len(word) >= 2 for word in words) >= 2
         and all(
-            any(char.isalnum() for char in token)
+            not token
+            or any(char.isalnum() for char in token)
             or token in ("&", "+", "-")
             for token in text.split(" ")
         )
@@ -2281,10 +2281,6 @@ def payload_problems_and_rows(text, filename, package):
             "is not a regular file"
         )
     return problems, rows
-
-
-def token_ok(value):
-    return bool(TOKEN_RE.fullmatch(value))
 
 
 def normalized_meta(text, filename, package):

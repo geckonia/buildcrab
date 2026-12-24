@@ -9152,15 +9152,7 @@ fn literal_packages(
             .chain(make_dependencies.iter())
             .chain(check_dependencies.iter())
         {
-            let dep_name = dep.split(['<', '>', '=']).next().unwrap_or_default();
-            let constraint = &dep[dep_name.len()..];
-            let operator_ok = constraint.is_empty()
-                || [">=", "<=", ">", "<", "="].iter().any(|op| {
-                    constraint
-                        .strip_prefix(op)
-                        .is_some_and(|v| !v.is_empty() && !v.starts_with(['<', '>', '=']))
-                });
-            if alpm_types::Name::from_str(dep_name).is_err() || !operator_ok {
+            if alpm_types::PackageRelation::from_str(dep).is_err() {
                 return Err(refuse(format!(
                     "PKGBUILD dependency {dep:?} is not a valid \
                      package name"
@@ -20577,6 +20569,10 @@ mod tests {
             "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('glibc=>1.0')\n",
             "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('glibc==1.0')\n",
             "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('glibc<=>1.0')\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('glibc>= 1.0')\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('glibc>=1.0=2')\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('glibc>=:')\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('glibc>=../evil')\n",
         ] {
             let (dir, request) = fixture(false);
             std::fs::write(dir.join("PKGBUILD"), recipe).unwrap();

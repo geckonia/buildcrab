@@ -1560,6 +1560,7 @@ fn distro_from_buildconfig_identity(
     .any(|name| distribution.starts_with(name))
         && !distribution_tumbleweed
         && !distribution_leap;
+    let distribution_arch = distribution.starts_with("Arch");
     let other_family = plain_nonzero("sle_version")
         || plain_nonzero("fedora")
         || plain_nonzero("rhel")
@@ -1678,6 +1679,7 @@ fn distro_from_buildconfig_identity(
         "sle_version",
         "fedora",
         "rhel",
+        "arch_linux",
     ]
     .iter()
     .any(|name| macros.is_defined(name))
@@ -1714,7 +1716,24 @@ fn distro_from_buildconfig_identity(
     let archlinux = config.binary_type.as_deref() == Some("arch")
         || config.recipe_type.as_deref() == Some("arch");
     if archlinux {
-        if identity_macros_present {
+        // The arch_linux define and Arch distribution
+        // naming agree with the arch proof; any other
+        // identity macro beside it contradicts.
+        let arch_conflict = [
+            "suse_version",
+            "is_opensuse",
+            "leap_version",
+            "_vendor",
+            "sle_version",
+            "fedora",
+            "rhel",
+        ]
+        .iter()
+        .any(|name| macros.is_defined(name))
+            || distribution_tumbleweed
+            || distribution_leap
+            || (distribution_other && !distribution_arch);
+        if arch_conflict {
             return Err(disagree());
         }
         return match DistroConfig::new(id).ok() {
@@ -1924,17 +1943,6 @@ fn resolve_distro(
     Ok((distro, warnings))
 }
 
-/// Buildconfig directives as distro settings: only what the
-/// engine consumes travels. Solver and publishing directives
-/// (Substitute, Prefer, Conflict, FileProvides, RepoURL, ...)
-/// are already reflected in the resolved rpmlist and dispatch
-/// the worker hands over; carrying them would refuse every
-/// real prjconf for data no layer here re-decides. Directives
-/// that change what the build produces and are not modelled
-/// (Target) refuse, and a Type or Binarytype naming a
-/// format other than the recipe's own refuses naming the
-/// mismatch: a buildconfig for another format is not this
-/// build's configuration.
 /// The macro name one rendered macro line defines or
 /// undefines (`%name value`, `%define name value`,
 /// `%global name value`, `%undefine name`), or `None` for
@@ -1957,6 +1965,17 @@ fn macro_line_name(line: &str) -> Option<&str> {
         .then_some(name)
 }
 
+/// Buildconfig directives as distro settings: only what the
+/// engine consumes travels. Solver and publishing directives
+/// (Substitute, Prefer, Conflict, FileProvides, RepoURL, ...)
+/// are already reflected in the resolved rpmlist and dispatch
+/// the worker hands over; carrying them would refuse every
+/// real prjconf for data no layer here re-decides. Directives
+/// that change what the build produces and are not modelled
+/// (Target) refuse, and a Type or Binarytype naming a
+/// format other than the recipe's own refuses naming the
+/// mismatch: a buildconfig for another format is not this
+/// build's configuration.
 fn buildconfig_settings(
     config: &buildcrab_backends::rpm::buildconfig::BuildConfig,
     arch: &str,
@@ -2126,7 +2145,12 @@ fn buildconfig_settings(
             ];
             for value in &values {
                 let trimmed = value.trim_start();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
+                let dnl = trimmed.strip_prefix("%dnl").is_some_and(|rest| {
+                    rest.chars()
+                        .next()
+                        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                });
+                if trimmed.is_empty() || trimmed.starts_with('#') || dnl {
                     continue;
                 }
                 let name = macro_line_name(trimmed);

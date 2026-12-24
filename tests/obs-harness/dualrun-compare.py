@@ -3809,10 +3809,9 @@ def normalized_format_meta(fmt, text, stamp=None):
     written; a malformed header compares verbatim and
     diffs through the identity problems. The verified
     scheduler stamp drops from the modelled identity
-    lines only (arch pkgver and own-name dependency
-    EVRs, deb Version and own-name (= version)
-    dependencies); an unverified stamp, or a sibling
-    dependency at the stamped version, compares exact
+    lines only (arch pkgver and dependency EVRs pinned
+    at the package version, deb Version and own-name (= version)
+    dependencies); an unverified stamp compares exact
     and diffs rather than hiding.
     """
     if fmt in ("deb", "arch"):
@@ -3872,12 +3871,18 @@ def normalized_format_meta(fmt, text, stamp=None):
         for line in lines:
             if line == f"pkgver = {pkgver}":
                 line = f"pkgver = {version}-incarnation"
-            elif pkgname and line.split(" = ", 1)[0] in (
+            elif line.split(" = ", 1)[0] in (
                 "depend", "optdepend", "provides",
                 "conflict", "replaces",
-            ) and line.endswith(
-                f" = {pkgname}={version}-{pkgrel}"
+            ) and re.fullmatch(
+                r"(depend|optdepend|provides|conflict|replaces)"
+                r" = [^=<> ]+=" + re.escape(version) + "-"
+                + re.escape(pkgrel),
+                line,
             ):
+                # Own-name and split-sibling pins at
+                # =$pkgver-$pkgrel carry the same pkgrel
+                # slot; it drops with pkgver's.
                 line = line[: -len(pkgrel)] + "incarnation"
             out.append(line)
         return "\n".join(out)

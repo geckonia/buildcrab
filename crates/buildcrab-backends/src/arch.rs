@@ -7988,6 +7988,30 @@ fn ansi_c_units(content: &str) -> Vec<Option<char>> {
 
 /// Remove backslash escapes from a literal word: `\eval`
 /// and `e\val` name the same command as `eval`.
+/// Inside double quotes bash keeps a backslash before
+/// ordinary characters literal; only $, `, ", \ and
+/// newline are escaped.
+fn unescape_double_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some(next @ ('$' | '`' | '"' | '\\')) => out.push(next),
+                Some('\n') => {}
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -8559,7 +8583,9 @@ fn literal_decl_word(source: &str, node: tree_sitter::Node<'_>) -> Option<String
     match node.kind() {
         "word" | "number" => {
             let raw = text(node);
-            if raw.contains('$') || raw.contains('`') {
+            if raw.contains('$') || raw.contains('`') || raw.contains('{') || raw.contains('}') {
+                // Brace expansion would declare the literal
+                // braces as a name bash never produces.
                 None
             } else {
                 Some(unescape(raw))
@@ -8582,7 +8608,7 @@ fn literal_decl_word(source: &str, node: tree_sitter::Node<'_>) -> Option<String
             let raw = text(node);
             raw.strip_prefix('"')
                 .and_then(|rest| rest.strip_suffix('"'))
-                .map(unescape)
+                .map(unescape_double_quoted)
         }
         "concatenation" => {
             let mut cursor = node.walk();
@@ -8617,6 +8643,9 @@ fn literal_values(
         let mut cursor = value.walk();
         let mut values = Vec::new();
         for child in value.named_children(&mut cursor) {
+            if child.kind() == "comment" {
+                continue;
+            }
             values.push(literal_decl_word(source, child).ok_or_else(refuse)?);
         }
         Ok(values)
@@ -8647,56 +8676,104 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
         base: HashMap::new(),
         overrides: HashMap::new(),
     };
-    // Walk every assignment; its place decides whether it is
-    // modelled. Top-level direct children and package
-    // function bodies are modelled; anything else assigning
-    // a judged variable refuses.
-    fn walk(
+    // The modelled shape: top-level literal assignments and
+    // function definitions only. Any other top-level
+    // statement (command, conditional, loop, dynamic
+    // execution) can mutate the metadata makepkg evaluates,
+    // so it refuses instead of declaring pre-mutation
+    // values. Package bodies may run commands, but a
+    // dynamic mutation of a judged variable there refuses
+    // the same way.
+    fn record(
+        target: &mut HashMap<String, Vec<String>>,
+        name: &str,
+        append: bool,
+        values: Vec<String>,
+    ) -> Result<(), BackendError> {
+        match target.entry(name.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if append {
+                    e.get_mut().extend(values);
+                    Ok(())
+                } else {
+                    Err(BackendError::Unsupported(format!(
+                        "PKGBUILD {name} is assigned more than once; \
+                         declaration needs the static form"
+                    )))
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(values);
+                Ok(())
+            }
+        }
+    }
+    fn assignment(source: &str, node: tree_sitter::Node<'_>) -> Option<(String, bool)> {
+        let name = node
+            .child_by_field_name("name")
+            .map(|n| source[n.byte_range()].to_owned())?;
+        let append = source[node.byte_range()]
+            .split('=')
+            .next()
+            .is_some_and(|lhs| lhs.trim_end().ends_with('+'));
+        Some((name, append))
+    }
+    fn dynamic_mutation(source: &str, node: tree_sitter::Node<'_>) -> bool {
+        // eval/source execute text the declaration cannot
+        // see; unset/printf -v/mapfile/read/let and
+        // arithmetic assign through forms the assignment
+        // walk does not judge.
+        let text = &source[node.byte_range()];
+        let first = text.split_whitespace().next().unwrap_or_default();
+        if matches!(first, "eval" | "source" | ".") {
+            return true;
+        }
+        if matches!(
+            first,
+            "unset"
+                | "printf"
+                | "mapfile"
+                | "read"
+                | "let"
+                | "declare"
+                | "local"
+                | "export"
+                | "readonly"
+                | "typeset"
+        ) && DECLARED_VARS.iter().any(|var| {
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|token| token == *var)
+        }) {
+            return true;
+        }
+        (node.kind() == "arithmetic_expansion"
+            || node.kind() == "command" && (text.starts_with("((") || text.starts_with("let ")))
+            && DECLARED_VARS.iter().any(|var| text.contains(var))
+    }
+    fn scan_body(
         source: &str,
         node: tree_sitter::Node<'_>,
-        place: &Place,
+        package: Option<&str>,
         decl: &mut LiteralDeclaration,
+        direct: bool,
     ) -> Result<(), BackendError> {
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             match child.kind() {
-                "function_definition" => {
-                    let name = child
-                        .child_by_field_name("name")
-                        .map(|n| &source[n.byte_range()])
-                        .unwrap_or_default();
-                    let package = if name == "package" {
-                        Some(String::new())
-                    } else {
-                        name.strip_prefix("package_").map(str::to_owned)
-                    };
-                    if let Some(package) = package
-                        && let Some(body) = child.child_by_field_name("body")
-                    {
-                        walk(source, body, &Place::Package(package), decl)?;
-                        continue;
-                    }
-                    walk(source, child, &Place::Other, decl)?;
-                }
                 "variable_assignment" => {
-                    let name = child
-                        .child_by_field_name("name")
-                        .map(|n| &source[n.byte_range()])
-                        .unwrap_or_default();
-                    let Some(base) = declared_var(name) else {
+                    let Some((name, append)) = assignment(source, child) else {
                         continue;
                     };
-                    let append = source[child.byte_range()]
-                        .split('=')
-                        .next()
-                        .is_some_and(|lhs| lhs.trim_end().ends_with('+'));
-                    let values = literal_values(source, child, name)?;
-                    let target = match place {
-                        Place::Top => &mut decl.base,
-                        Place::Package(package)
-                            if PACKAGE_OVERRIDE_VARS.contains(&base) && name == base =>
+                    let Some(base) = declared_var(&name) else {
+                        continue;
+                    };
+                    match package {
+                        Some(package)
+                            if direct && PACKAGE_OVERRIDE_VARS.contains(&base) && name == base =>
                         {
-                            decl.overrides.entry(package.clone()).or_default()
+                            let values = literal_values(source, child, &name)?;
+                            let target = decl.overrides.entry(package.to_owned()).or_default();
+                            record(target, &name, append, values)?;
                         }
                         _ => {
                             return Err(BackendError::Unsupported(format!(
@@ -8705,50 +8782,81 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                                  the static form"
                             )));
                         }
-                    };
-                    match target.entry(name.to_owned()) {
-                        std::collections::hash_map::Entry::Occupied(mut e) => {
-                            if append {
-                                e.get_mut().extend(values);
-                            } else {
-                                return Err(BackendError::Unsupported(format!(
-                                    "PKGBUILD {name} is assigned more than \
-                                     once; declaration needs the static form"
-                                )));
-                            }
-                        }
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            e.insert(values);
-                        }
                     }
                 }
-                _ => {
-                    let inner = match place {
-                        Place::Top => Place::Other,
-                        Place::Package(_) => Place::Other,
-                        Place::Other => Place::Other,
-                    };
-                    // A compound statement directly under the
-                    // root or a package body keeps its place:
-                    // function bodies are compound statements.
-                    let inner = if child.kind() == "compound_statement" {
-                        place.clone()
-                    } else {
-                        inner
-                    };
-                    walk(source, child, &inner, decl)?;
+                "command" | "declaration_command" => {
+                    if dynamic_mutation(source, child) {
+                        return Err(BackendError::Unsupported(
+                            "PKGBUILD mutates declaration metadata \
+                             dynamically; declaration needs the static form"
+                                .into(),
+                        ));
+                    }
+                    scan_body(source, child, package, decl, false)?;
                 }
+                "function_definition" => {
+                    return Err(BackendError::Unsupported(
+                        "PKGBUILD defines a function inside a function; \
+                         declaration needs the static form"
+                            .into(),
+                    ));
+                }
+                _ => scan_body(source, child, package, decl, false)?,
             }
         }
         Ok(())
     }
-    #[derive(Clone)]
-    enum Place {
-        Top,
-        Package(String),
-        Other,
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        match child.kind() {
+            "comment" => {}
+            "variable_assignment" => {
+                let Some((name, append)) = assignment(source, child) else {
+                    continue;
+                };
+                if declared_var(&name).is_none() {
+                    continue;
+                }
+                let values = literal_values(source, child, &name)?;
+                record(&mut decl.base, &name, append, values)?;
+            }
+            "function_definition" => {
+                let name = child
+                    .child_by_field_name("name")
+                    .map(|n| &source[n.byte_range()])
+                    .unwrap_or_default();
+                let package = if name == "package" {
+                    Some(String::new())
+                } else {
+                    name.strip_prefix("package_").map(str::to_owned)
+                };
+                let body = child.child_by_field_name("body");
+                match (package, body) {
+                    (Some(package), Some(body)) if body.kind() == "compound_statement" => {
+                        scan_body(source, body, Some(&package), &mut decl, true)?;
+                    }
+                    (Some(_), _) => {
+                        return Err(BackendError::Unsupported(
+                            "PKGBUILD package function is not a compound \
+                             body; declaration needs the static form"
+                                .into(),
+                        ));
+                    }
+                    (None, Some(body)) => {
+                        scan_body(source, body, None, &mut decl, false)?;
+                    }
+                    (None, None) => {}
+                }
+            }
+            other => {
+                return Err(BackendError::Unsupported(format!(
+                    "PKGBUILD top-level {other} is not modelled; \
+                     declaration needs the static form (literal \
+                     assignments and function definitions only)"
+                )));
+            }
+        }
     }
-    walk(source, root, &Place::Top, &mut decl)?;
     Ok(decl)
 }
 
@@ -8805,7 +8913,25 @@ fn literal_packages(
                 .into(),
         ));
     }
+    let mut seen = std::collections::HashSet::new();
+    for name in &names {
+        if !seen.insert(name) {
+            return Err(refuse(format!(
+                "PKGBUILD pkgname {name:?} is declared more than once"
+            )));
+        }
+        if alpm_types::Name::from_str(name).is_err() {
+            return Err(refuse(format!(
+                "PKGBUILD pkgname {name:?} is not a valid package name"
+            )));
+        }
+    }
     let pkgbase = scalar("pkgbase")?.unwrap_or_else(|| names[0].clone());
+    if alpm_types::Name::from_str(&pkgbase).is_err() {
+        return Err(refuse(format!(
+            "PKGBUILD pkgbase {pkgbase:?} is not a valid package name"
+        )));
+    }
     let pkgver = required("pkgver")?;
     let pkgrel_text = required("pkgrel")?;
     let pkgrel = PackageRelease::from_str(&pkgrel_text)
@@ -8817,7 +8943,21 @@ fn literal_packages(
                  package release"
             ))
         })?;
+    if pkgver.is_empty()
+        || pkgver
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '-' | '/' | ':'))
+    {
+        return Err(refuse(format!(
+            "PKGBUILD pkgver {pkgver:?} is not a valid package version"
+        )));
+    }
     let epoch = scalar("epoch")?;
+    if let Some(epoch) = &epoch
+        && (epoch.is_empty() || !epoch.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err(refuse(format!("PKGBUILD epoch {epoch:?} is not a number")));
+    }
     let arches = decl.base.get("arch").cloned().unwrap_or_default();
     if arches.is_empty() {
         return Err(refuse(
@@ -8861,10 +9001,19 @@ fn literal_packages(
         } else {
             continue;
         };
-        let dependencies = overrides
+        // A package depends override replaces the base
+        // depends; the arch-specific depends still apply,
+        // matching the .SRCINFO declaration of the same
+        // recipe.
+        let mut dependencies = overrides
             .and_then(|o| o.get("depends"))
             .cloned()
-            .unwrap_or_else(|| merged("depends"));
+            .unwrap_or_else(|| decl.base.get("depends").cloned().unwrap_or_default());
+        for suffix in [target_arch, "any"] {
+            if let Some(extra) = decl.base.get(&format!("depends_{suffix}")) {
+                dependencies.extend(extra.iter().cloned());
+            }
+        }
         packages.push(DeclaredPackage {
             name: name.clone(),
             architecture,
@@ -9417,9 +9566,9 @@ impl RecipeBackend for ArchBackend {
             Some(values) => match values.as_slice() {
                 [value]
                     if !value.is_empty()
-                        && !value
-                            .chars()
-                            .any(|c| c.is_control() || c == '"' || c == '$' || c == '`') =>
+                        && !value.chars().any(|c| {
+                            c.is_control() || c == '"' || c == '\\' || c == '$' || c == '`'
+                        }) =>
                 {
                     value.clone()
                 }
@@ -9432,12 +9581,30 @@ impl RecipeBackend for ArchBackend {
                 }
             },
         };
+        // TOPDIR is the recipe dir's parent in the root
+        // layout (usr/src/packages under OBS, the root
+        // itself under the default layout); the config,
+        // BUILDDIR/PKGDEST and the artifact specs all
+        // derive from it, matching the --config
+        // ../makepkg.conf the steps read.
+        let topdir = recipe_dir
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_default();
+        let topdir_abs = format!("/{}", topdir.display())
+            .trim_end_matches('/')
+            .to_owned();
+        let archpkgs = if topdir.as_os_str().is_empty() {
+            "ARCHPKGS".to_owned()
+        } else {
+            format!("{}/ARCHPKGS", topdir.display())
+        };
         config_files.push(ConfigFile {
-            path: PathBuf::from("usr/src/packages/makepkg.conf"),
+            path: topdir.join("makepkg.conf"),
             contents: format!(
                 "source /etc/makepkg.conf\n\
-                 BUILDDIR=/usr/src/packages/BUILD\n\
-                 PKGDEST=/usr/src/packages/ARCHPKGS\n\
+                 BUILDDIR={topdir_abs}/BUILD\n\
+                 PKGDEST={topdir_abs}/ARCHPKGS\n\
                  PACKAGER=\"{packager}\"\n"
             ),
             mode: 0o644,
@@ -9459,7 +9626,7 @@ impl RecipeBackend for ArchBackend {
         // makepkg.conf the adapter writes (BUILDDIR/PKGDEST/
         // PACKAGER) with PGP source verification skipped as
         // stock skips it. Dependencies are installed by the
-        // engine from the declaration, so no --syncdeps/sudo.
+        // engine from the declaration, so its -s syncdeps finds them installed and no sudo runs.
         // The steps declare a login shell once, as stock's
         // `su -` entry does; stock then sources /etc/profile
         // a second time explicitly, which is not replicated.
@@ -9509,7 +9676,7 @@ impl RecipeBackend for ArchBackend {
         // collects the debug package with the rest.
         let specs = match &stamp {
             Some(stamp) => {
-                let recipe_dir = "usr/src/packages/ARCHPKGS".to_owned();
+                let recipe_dir = archpkgs.clone();
                 let mut specs = packages
                     .iter()
                     .map(|package| {
@@ -9568,11 +9735,8 @@ impl RecipeBackend for ArchBackend {
                 specs
             }
             None => vec![
-                ArtifactSpec::new(
-                    "pkg.tar.zst",
-                    "usr/src/packages/ARCHPKGS/*.pkg.tar.zst".to_owned(),
-                )
-                .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+                ArtifactSpec::new("pkg.tar.zst", format!("{archpkgs}/*.pkg.tar.zst"))
+                    .map_err(|error| BackendError::Unsupported(error.to_string()))?,
             ],
         };
         let plan = BuildPlan::new(declaration, context.mode())
@@ -10099,8 +10263,8 @@ mod tests {
         assert_eq!(
             patterns,
             [
-                "usr/src/packages/ARCHPKGS/hello-1.0-6.1-x86_64.pkg.tar.zst",
-                "usr/src/packages/ARCHPKGS/hello-debug-1.0-6.1-x86_64.pkg.tar.zst"
+                "ARCHPKGS/hello-1.0-6.1-x86_64.pkg.tar.zst",
+                "ARCHPKGS/hello-debug-1.0-6.1-x86_64.pkg.tar.zst"
             ]
         );
         assert!(plan.artifact_specs()[0].required());
@@ -10138,10 +10302,10 @@ mod tests {
         assert_eq!(
             patterns,
             [
-                "usr/src/packages/ARCHPKGS/hello-2:1.0-6.1-any.pkg.tar.zst",
-                "usr/src/packages/ARCHPKGS/hello-tools-2:1.0-6.1-any.pkg.tar.zst",
-                "usr/src/packages/ARCHPKGS/hello-debug-2:1.0-6.1-any.pkg.tar.zst",
-                "usr/src/packages/ARCHPKGS/hello-debug-2:1.0-6.1-x86_64.pkg.tar.zst"
+                "ARCHPKGS/hello-2:1.0-6.1-any.pkg.tar.zst",
+                "ARCHPKGS/hello-tools-2:1.0-6.1-any.pkg.tar.zst",
+                "ARCHPKGS/hello-debug-2:1.0-6.1-any.pkg.tar.zst",
+                "ARCHPKGS/hello-debug-2:1.0-6.1-x86_64.pkg.tar.zst"
             ]
         );
     }
@@ -10163,10 +10327,7 @@ mod tests {
                 .any(|arg| arg.as_literal() == Some("-p"))
         );
         assert!(plan.build_steps()[0].login_shell);
-        assert_eq!(
-            plan.artifact_specs()[0].pattern(),
-            "usr/src/packages/ARCHPKGS/*.pkg.tar.zst"
-        );
+        assert_eq!(plan.artifact_specs()[0].pattern(), "ARCHPKGS/*.pkg.tar.zst");
     }
 
     #[test]
@@ -20083,14 +20244,8 @@ mod tests {
             assert_eq!(
                 specs,
                 [
-                    (
-                        "usr/src/packages/ARCHPKGS/hello-1.0-6.1-x86_64.pkg.tar.zst",
-                        true
-                    ),
-                    (
-                        "usr/src/packages/ARCHPKGS/hello-debug-1.0-6.1-x86_64.pkg.tar.zst",
-                        false
-                    ),
+                    ("ARCHPKGS/hello-1.0-6.1-x86_64.pkg.tar.zst", true),
+                    ("ARCHPKGS/hello-debug-1.0-6.1-x86_64.pkg.tar.zst", false),
                 ]
             );
         }
@@ -20163,6 +20318,89 @@ mod tests {
                 .iter()
                 .any(|dep| dep.name == "glibc")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn literal_declaration_refuses_top_level_mutation() {
+        for recipe in [
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=(glibc)\nunset depends\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\neval 'depends=(cmake)'\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\nsource ./common.sh\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\nlet pkgver=2\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n((pkgrel++))\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\nif false; then\npackage() { depends=(cmake); }\nfi\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() ( depends=(cmake) )\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=(glibc{,-32})\n",
+            "pkgname='../evil*'\npkgver=1.0\npkgrel=1\narch=('x86_64')\n",
+            "pkgname=hello\npkgver=''\npkgrel=1\narch=('x86_64')\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\nepoch=abc\narch=('x86_64')\n",
+            "pkgname=(hello hello)\npkgver=1.0\npkgrel=1\narch=('x86_64')\n",
+        ] {
+            let (dir, request) = fixture(false);
+            std::fs::write(dir.join("PKGBUILD"), recipe).unwrap();
+            let error = ArchBackend::new().declare(&request).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{recipe}: {error}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn literal_package_override_keeps_arch_depends() {
+        let (dir, request) = fixture(false);
+        std::fs::write(
+            dir.join("PKGBUILD"),
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n\
+             depends=(glibc)\ndepends_x86_64=(cmake)\n\
+             package() {\n  depends=(zlib)\n}\n",
+        )
+        .unwrap();
+        let declaration = ArchBackend::new().declare(&request).unwrap();
+        let names: Vec<&str> = declaration
+            .dependencies
+            .iter()
+            .map(|dep| dep.name.as_str())
+            .collect();
+        assert!(names.contains(&"zlib"), "{names:?}");
+        assert!(names.contains(&"cmake"), "{names:?}");
+        assert!(!names.contains(&"glibc"), "{names:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn literal_array_comment_and_quoted_backslash() {
+        let (dir, request) = fixture(false);
+        std::fs::write(
+            dir.join("PKGBUILD"),
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n\
+             depends=(glibc # runtime\n cmake)\n\
+             ",
+        )
+        .unwrap();
+        let declaration = ArchBackend::new().declare(&request).unwrap();
+        let names: Vec<&str> = declaration
+            .dependencies
+            .iter()
+            .map(|dep| dep.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"glibc") && names.contains(&"cmake"),
+            "{names:?}"
+        );
+        // A double-quoted backslash stays literal in bash;
+        // the declared source name carries it and the bare
+        // filename validation refuses it, never a silently
+        // unescaped name.
+        std::fs::write(
+            dir.join("PKGBUILD"),
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n\
+             source=(\"hello\\n.txt\")\n",
+        )
+        .unwrap();
+        assert!(ArchBackend::new().declare(&request).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

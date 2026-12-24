@@ -23,12 +23,17 @@
 //! reached through a subscript, a `[[ -eq ]]` operand,
 //! `let`, an expansion offset, a declaration, `printf
 //! -v`, or `unset` subscript, or `OPTIND` before
-//! `getopts`) is arithmetic-evaluated by bash and can
-//! reassign pkgrel. Direct arithmetic text in those
-//! positions is judged; a carried value is not, because
-//! refusing every arithmetic variable read would refuse
-//! ordinary recipes. The exact stamped artifact spec is
-//! the backstop for that residual: collection fails
+//! `getopts`) or computed as command output encoding an
+//! assignment (`a[$(printf 'pkgrel\x5b0\x5d=2')]=99`,
+//! where only `printf` interprets the format escapes) is
+//! arithmetic-evaluated by bash and can reassign pkgrel.
+//! Direct arithmetic text in those positions is judged,
+//! ANSI-C escapes in it decoded to the characters bash
+//! word-expands; a carried or computed value is not,
+//! because refusing every arithmetic variable read or
+//! command substitution would refuse ordinary recipes.
+//! The exact stamped artifact spec is the backstop for
+//! that residual: collection fails
 //! rather than shipping a wrong pkgrel. Expansion
 //! pattern, trim, case-modification, and error-word
 //! literal text assigns nothing and stays modelled,
@@ -57,17 +62,28 @@
 //! text (`a[pkgrel\[0\]=2]=99`) is normalised to the
 //! bracket bash arithmetic-evaluates before judgement,
 //! in every judged position, pattern literal text
-//! excepted. An array element subscript is judged from
-//! the array literal's source text, so a backquote or
-//! whitespace inside the subscript does not fragment
-//! the element the parser surfaces. An assignment word
-//! after the `time` keyword is judged on its subscript
-//! the same way a declaration assignment word is,
-//! unless a command follows it and it is only that
-//! command's environment prefix. A valid indirect read
-//! in a pattern part, the indirect-prefix and
-//! special-name forms included,
-//! stays modelled; an indirect form bash rejects
+//! excepted. A continuation in judged arithmetic text
+//! is removed entirely, joining the surrounding text
+//! as bash joins it, inside a quoted string or
+//! substitution span included. An array element
+//! subscript is judged from the array literal's source
+//! text, so a backquote or whitespace inside the
+//! subscript does not fragment the element the parser
+//! surfaces, and an element after a continuation is
+//! judged as the element bash evaluates. Words a
+//! redirect interleaves into a command are judged as
+//! that command's words in source order, declaration
+//! and builtin arguments included. An assignment word
+//! after the `time` keyword, redirect-interleaved or
+//! with a quoted value or subscript part, is judged
+//! on its subscript the same way a declaration
+//! assignment word is, unless a command follows it and
+//! it is only that command's environment prefix; a
+//! wholly quoted or escaped assignment-shaped word
+//! there is a command name and stays modelled. A valid
+//! indirect read in a pattern part, the indirect-prefix
+//! and special-name forms included, stays modelled; an
+//! indirect form bash rejects
 //! outright there refuses.
 
 use std::collections::{HashMap, HashSet};
@@ -4245,15 +4261,25 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<&'static str
 /// escaped bracket in judged arithmetic text is
 /// normalised to the bracket bash arithmetic-evaluates
 /// before judgement in every judged position, pattern
-/// literal text excepted, an array element subscript is
-/// judged from the array literal's source text so a
-/// backquote or whitespace inside it does not fragment
-/// the element, an assignment word after the `time`
-/// keyword is judged on its subscript the same way a
-/// declaration assignment word is unless a command
-/// follows it and it is only that command's environment
-/// prefix, and a valid indirect read in a pattern
-/// part, the
+/// literal text excepted, a continuation in judged
+/// arithmetic text is removed entirely joining the
+/// surrounding text as bash joins it, an ANSI-C quoted
+/// part there is decoded to the characters bash
+/// word-expands, an array element subscript is judged
+/// from the array literal's source text so a backquote
+/// or whitespace inside it does not fragment the
+/// element and an element after a continuation is
+/// judged as the element bash evaluates, words a
+/// redirect interleaves into a command are judged as
+/// that command's words in source order, an assignment
+/// word after the `time` keyword, redirect-interleaved
+/// or with a quoted value or subscript part, is judged
+/// on its subscript the same way a declaration
+/// assignment word is unless a command follows it and
+/// it is only that command's environment prefix, a
+/// wholly quoted or escaped assignment-shaped word
+/// there is a command name and stays modelled, and a
+/// valid indirect read in a pattern part, the
 /// indirect-prefix and special-name forms included,
 /// stays modelled while an indirect form bash rejects
 /// outright there refuses; every command word
@@ -4284,11 +4310,15 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<&'static str
 /// through `$((x))`, `let x`, `[[ x -eq 2 ]]`, an
 /// expansion offset, a subscript in an assignment,
 /// declaration, `printf -v`, `unset`, or test `-v`
-/// operand, or `OPTIND` before `getopts`) can reassign
+/// operand, or `OPTIND` before `getopts`) or computed
+/// as command output encoding an assignment
+/// (`a[$(printf 'pkgrel\x5b0\x5d=2')]=99`, where only
+/// `printf` interprets the format escapes) can reassign
 /// `pkgrel` when makepkg sources the recipe, and the
-/// scan does not evaluate carried values, because
-/// refusing every arithmetic variable read would refuse
-/// ordinary recipes. Only the assignment token changes;
+/// scan does not evaluate carried or computed values,
+/// because refusing every arithmetic variable read or
+/// command substitution would refuse ordinary recipes.
+/// Only the assignment token changes;
 /// quoting is dropped and a trailing semicolon or
 /// comment stays as written. The exact stamped artifact
 /// spec is the backstop for that residual: it fails

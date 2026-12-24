@@ -864,14 +864,23 @@ def normalized_rpm_name(name, stamp=None):
 
 
 def normalized_arch_name(name, stamp=None):
-    """Arch filename with the verified pkgrel stamp dropped.
+    """Arch filename with the pkgrel slot dropped.
 
-    The compression suffix stays in the identity: arms
-    producing .pkg.tar.zst and .pkg.tar.xz differ.
+    The engine stamps pkgrel with the scheduler incarnation
+    (parity-compat: stock obs-build leaves the recipe pkgrel,
+    openSUSE/obs-build#984), so the slot carries either the
+    verified stamp or the plain recipe pkgrel and drops
+    either way; compare() pins the engine arm to the stamp,
+    so an unstamped engine still diffs. An incarnation-shaped
+    pkgrel that is not the arm's stamp compares exact. The
+    compression suffix stays in the identity: arms producing
+    .pkg.tar.zst and .pkg.tar.xz differ.
     """
     parsed = parse_arch_filename(name)
-    if parsed is None or not verified_stamp(
-            parsed["release"], stamp):
+    if parsed is None or not (
+        verified_stamp(parsed["release"], stamp)
+        or release_incarnation(parsed["release"])[0] is None
+    ):
         return name
     suffix = name[name.rfind(".pkg.tar."):] if ".pkg.tar." in name else ""
     return (
@@ -1789,19 +1798,37 @@ def buildenv_problems_and_stamp(snap, expected):
             release is None and required
             for _name, _version, release, required in rows
         )
-        # Rpm/arch names carry the release slot even when
-        # it is the plain recipe release, so their set
-        # must equal the _buildenv release outright;
-        # flatpak/deb stamps only have to agree when
-        # present (plus the missing-stamp rule above).
+        # Rpm names carry the release slot even when it is
+        # the plain recipe release, so their set must equal
+        # the _buildenv release outright. Arch pkgrel is the
+        # parity-compat divergence: the engine stamps the
+        # incarnation, stock leaves the plain recipe pkgrel
+        # (openSUSE/obs-build#984), so one plain pkgrel or
+        # the stamp is modelled and anything else -- mixed
+        # pkgrels, an incarnation that is not the arm's --
+        # is the mismatch. Flatpak/deb stamps only have to
+        # agree when present (plus the missing-stamp rule
+        # above).
         slotted = {
             release
             for name, _version, release, _required in rows
-            if binary_format(name) in ("rpm", "arch")
+            if binary_format(name) == "rpm"
         }
+        arch_pkgrels = {
+            release
+            for name, _version, release, _required in rows
+            if binary_format(name) == "arch"
+        }
+        arch_ok = len(arch_pkgrels) <= 1 and all(
+            pkgrel == values["release"]
+            or release_incarnation(pkgrel)[0] is None
+            for pkgrel in arch_pkgrels
+        )
         if (slotted and slotted != {values["release"]}) or (
-            releases and not releases <= {values["release"]}
-        ) or missing:
+            releases
+            and not releases <= {values["release"]}
+            and not arch_ok
+        ) or not arch_ok or missing:
             problems.append(
                 f"_buildenv release {values['release']!r} does "
                 f"not match binary releases {sorted(releases)!r}"
@@ -3829,9 +3856,19 @@ def normalized_format_meta(fmt, text, stamp=None):
              if line.startswith("pkgver = ")),
             None,
         )
-        if pkgver is None or not pkgver.endswith(f"-{stamp}"):
+        if pkgver is None or "-" not in pkgver:
             return "\n".join(lines)
-        version = pkgver[: -len(stamp) - 1]
+        version, _dash, pkgrel = pkgver.rpartition("-")
+        # The pkgrel slot drops when it is the verified
+        # stamp or the plain recipe pkgrel stock leaves
+        # (parity-compat divergence, obs-build#984); the
+        # meta validator already pinned pkgver to the
+        # filename, and compare() pins the engine to the
+        # stamp. An incarnation-shaped stranger compares
+        # exact.
+        if pkgrel != stamp and \
+                release_incarnation(pkgrel)[0] is not None:
+            return "\n".join(lines)
         out = []
         for line in lines:
             if line == f"pkgver = {pkgver}":
@@ -3840,9 +3877,9 @@ def normalized_format_meta(fmt, text, stamp=None):
                 "depend", "optdepend", "provides",
                 "conflict", "replaces",
             ) and line.endswith(
-                f" = {pkgname}={version}-{stamp}"
+                f" = {pkgname}={version}-{pkgrel}"
             ):
-                line = line[: -len(stamp)] + "incarnation"
+                line = line[: -len(pkgrel)] + "incarnation"
             out.append(line)
         return "\n".join(out)
     if fmt == "deb":
@@ -4530,6 +4567,24 @@ def compare(
         }
         buildenv_by_label[label] = buildenv_problems_and_stamp(
             snap, expected)
+    # Arch pkgrel parity-compat pin: stock leaves the
+    # recipe pkgrel (openSUSE/obs-build#984) and the
+    # comparison drops the slot, so the engine arm is
+    # pinned here -- every engine arch artifact carries
+    # exactly the engine arm's scheduler stamp, or the
+    # unstamped engine would hide inside the waiver.
+    if backend == "arch":
+        engine_stamp = buildenv_by_label["engine"][1]
+        for name, _version, release, _required in \
+                stamped_artifacts(engine["binaries"]):
+            if binary_format(name) == "arch" and (
+                engine_stamp is None or release != engine_stamp
+            ):
+                diffs.append(
+                    f"engine arch pkgrel is not the scheduler "
+                    f"stamp: {name!r} pkgrel {release!r} stamp "
+                    f"{engine_stamp!r}"
+                )
     # Binary identity drops the verified scheduler stamp:
     # the sequential arms rebuild at differing counter
     # and bcnt for the same recipe release. One arm

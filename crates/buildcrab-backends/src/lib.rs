@@ -112,6 +112,28 @@ pub(crate) fn validate_distro_settings(
 /// template: `<CI_CNT>`/`<B_CNT>` placeholders consume digit
 /// runs, every other character is literal. Any other
 /// placeholder form does not match.
+/// Scheduler metadata every backend accepts: package,
+/// disturl, incarnation, buildtime and vcs are recorded
+/// identity the adapter renders into `_buildenv`; the one
+/// field a plan must judge is `host_arch` -- a host arch
+/// differing from the target is a cross build no backend
+/// claims, refused by name instead of silently building
+/// native.
+pub(crate) fn validate_metadata(
+    request: &BuildRequest,
+) -> Result<(), BackendError> {
+    if let Some(host_arch) = request.metadata().host_arch()
+        && host_arch != request.arch()
+    {
+        return Err(BackendError::Unsupported(
+            "metadata host_arch differs from the target architecture; \
+             cross builds are not supported"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn release_template_matches(template: &str, release: &str) -> bool {
     let mut rest = release;
     let mut template = template;

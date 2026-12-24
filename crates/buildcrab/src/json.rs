@@ -160,6 +160,9 @@ mod tests {
             if backend["id"] == "rpm" {
                 assert_eq!(claimed.len(), 1);
                 assert_eq!(claimed[0]["distro"], "openSUSE:Factory");
+            } else if backend["id"] == "arch" {
+                assert_eq!(claimed.len(), 1);
+                assert_eq!(claimed[0]["distro"], "archlinux");
             } else {
                 assert!(claimed.is_empty(), "{}", backend["id"]);
             }

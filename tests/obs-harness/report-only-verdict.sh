@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verdict for a failed report-only obs-harness leg
-# (deb/arch/flatpak until claimed): neutralise the failure
+# (deb/flatpak until claimed; arch gates): neutralise the failure
 # only for the exact expected class of an unclaimed
 # backend -- a well-formed dual-run report naming the
 # backend's smoke tier exactly (tier_packages in
@@ -16,7 +16,7 @@
 # for it; the backend list here is the second lock, so a
 # gating leg can never be neutralised by mistake.
 #
-# Usage: report-only-verdict.sh <deb|arch|flatpak> <report>
+# Usage: report-only-verdict.sh <deb|flatpak> <report>
 # The report and the verdict land in $GITHUB_STEP_SUMMARY
 # when set; the neutral verdict also emits a ::warning::
 # naming the leg report-only until claimed.
@@ -25,11 +25,11 @@ set -uo pipefail
 backend="${1:-}"
 report="${2:-}"
 if [ "$#" -ne 2 ]; then
-    echo "usage: report-only-verdict.sh <deb|arch|flatpak> <dualrun-report.txt>" >&2
+    echo "usage: report-only-verdict.sh <deb|flatpak> <dualrun-report.txt>" >&2
     exit 2
 fi
 case "$backend" in
-    deb|arch|flatpak) ;;
+    deb|flatpak) ;;
     *)
         echo "report-only verdict: backend '$backend' is not a report-only backend; refusing to neutralise" >&2
         exit 1

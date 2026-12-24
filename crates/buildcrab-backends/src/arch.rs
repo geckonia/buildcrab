@@ -7986,8 +7986,6 @@ fn ansi_c_units(content: &str) -> Vec<Option<char>> {
     units
 }
 
-/// Remove backslash escapes from a literal word: `\eval`
-/// and `e\val` name the same command as `eval`.
 /// Inside double quotes bash keeps a backslash before
 /// ordinary characters literal; only $, `, ", \ and
 /// newline are escaped.
@@ -8012,6 +8010,8 @@ fn unescape_double_quoted(raw: &str) -> String {
     out
 }
 
+/// Remove backslash escapes from a literal word: `\eval`
+/// and `e\val` name the same command as `eval`.
 fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -8730,37 +8730,302 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
             .is_some_and(|lhs| lhs.trim_end().ends_with('+'));
         Some((name, append))
     }
+    // Expansion side effects naming a declared variable
+    // mutate it in the parent shell wherever the
+    // expansion sits: arithmetic expansion, a parameter
+    // assign-default, or an arithmetic subscript, inside
+    // an assignment with an unrelated target
+    // (`_x=$(( pkgrel++ ))`, `a[pkgrel++]=1`,
+    // `_x=${pkgrel:=2}`) or bare in a command, loop list,
+    // test, or redirect (`: ${depends:=zlib}`,
+    // `echo ${a[pkgrel++]}`). Each expansion is judged on
+    // its own span: a declared mention elsewhere in the
+    // statement, a test bracket, or quoted literal text
+    // assigns nothing.
+    fn arithmetic_mutates_declared(segment: &str) -> bool {
+        mentions_declared(segment)
+            && (segment.contains("++")
+                || segment.contains("--")
+                || segment.char_indices().any(|(at, c)| {
+                    c == '='
+                        && !segment[at..].starts_with("==")
+                        && !matches!(segment[..at].chars().last(), Some('<' | '>' | '!' | '='))
+                }))
+    }
+    fn expansion_mutates_declared(text: &str) -> bool {
+        // One `${...}` expansion: assign-default on a
+        // declared variable, subscripted or not
+        // (${pkgrel:=2}, ${pkgrel[0]:=2}); an indirect
+        // assign-default (${!_r:=zlib}) whose target the
+        // declaration cannot see; an arithmetic
+        // offset/length segment (${foo:(pkgrel++)}); or
+        // an arithmetic subscript naming a declared
+        // variable with a mutation operator
+        // (${a[pkgrel++]}). The == comparison and the
+        // :-/:?/:+ forms assign nothing.
+        // An arithmetic expansion nested in a segment
+        // (${foo:-$((pkgrel++))}) is text inside this
+        // span, not a child node; judge its own balanced
+        // span for a declared mention.
+        let mut scan = text;
+        while let Some(index) = scan.find("$") {
+            scan = &scan[index + 1..];
+            let Some(segment) = scan.strip_prefix("((").or_else(|| scan.strip_prefix('[')) else {
+                continue;
+            };
+            let mut depth = 1usize;
+            let mut end = segment.len();
+            for (at, c) in segment.char_indices() {
+                match c {
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = at;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if mentions_declared(&segment[..end]) {
+                return true;
+            }
+            scan = &segment[end..];
+        }
+        let mut rest = text;
+        while let Some(index) = rest.find("${") {
+            rest = &rest[index + 2..];
+            let indirect = rest.starts_with('!');
+            if indirect {
+                rest = &rest[1..];
+            }
+            let name_len = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let (name, mut tail) = rest.split_at(name_len);
+            if let Some(subscript) = tail.strip_prefix('[')
+                && let Some((_, after)) = split_subscript(subscript)
+            {
+                if arithmetic_mutates_declared(subscript) {
+                    return true;
+                }
+                tail = after;
+            }
+            let assign_default =
+                tail.starts_with(":=") || (tail.starts_with('=') && !tail.starts_with("=="));
+            if assign_default && (indirect || declared_var(name).is_some()) {
+                return true;
+            }
+            if let Some(segment) = tail.strip_prefix(':')
+                && !segment.starts_with(['-', '=', '?', '+'])
+                && arithmetic_mutates_declared(segment)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    fn subtree_expansion_mutates(source: &str, node: tree_sitter::Node<'_>) -> bool {
+        match node.kind() {
+            // Quoted literal text and comments expand
+            // nothing, however they read.
+            "raw_string" | "comment" => false,
+            "arithmetic_expansion" => mentions_declared(&source[node.byte_range()]),
+            // An expansion judges its own span and any
+            // expansion nested in its segments
+            // (${foo:-$((pkgrel++))}).
+            "expansion" => {
+                expansion_mutates_declared(&source[node.byte_range()]) || {
+                    let mut cursor = node.walk();
+                    node.named_children(&mut cursor)
+                        .any(|child| subtree_expansion_mutates(source, child))
+                }
+            }
+            // [[ ]] arithmetic operands evaluate bare
+            // declared tokens ([[ pkgrel++ -eq 1 ]]); a
+            // $-prefixed read or == comparison assigns
+            // nothing.
+            "test_command" => {
+                bare_arithmetic_mutates(&source[node.byte_range()]) || {
+                    let mut cursor = node.walk();
+                    node.named_children(&mut cursor)
+                        .any(|child| subtree_expansion_mutates(source, child))
+                }
+            }
+            // An assignment target or array subscript is
+            // an arithmetic context: a[pkgrel++]=1.
+            "subscript" => arithmetic_mutates_declared(&source[node.byte_range()]),
+            _ => {
+                let mut cursor = node.walk();
+                node.named_children(&mut cursor)
+                    .any(|child| subtree_expansion_mutates(source, child))
+            }
+        }
+    }
+    // A bare arithmetic form naming a declared variable
+    // with a mutation operator adjacent to the token
+    // (`pkgrel++`, `pkgrel=2`, `pkgrel+=1`): under an
+    // integer attribute (`local -i _i; _i=pkgrel++`, any
+    // quoting or array element) the RHS evaluates in the
+    // parent shell, and in a [[ ]] arithmetic operand
+    // the token evaluates bare. The attribute is not
+    // tracked, so the shape refuses wherever it assigns
+    // in a body; a $-prefixed read, a plain read, and
+    // `pkgrel+1` assign nothing.
+    fn bare_arithmetic_mutates(value: &str) -> bool {
+        let bytes = value.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if !(bytes[index].is_ascii_alphabetic() || bytes[index] == b'_') {
+                index += 1;
+                continue;
+            }
+            let start = index;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            let token = &value[start..index];
+            if declared_var(token).is_none()
+                || value[..start].ends_with('$')
+                || value[..start].ends_with("${")
+            {
+                continue;
+            }
+            let after = &value[index..];
+            let before = &value[..start];
+            if after.starts_with("++")
+                || after.starts_with("--")
+                || after.starts_with("+=")
+                || after.starts_with("-=")
+                || after.starts_with("*=")
+                || after.starts_with("/=")
+                || after.starts_with("%=")
+                || (after.starts_with('=') && !after.starts_with("=="))
+                || before.ends_with("++")
+                || before.ends_with("--")
+            {
+                return true;
+            }
+        }
+        false
+    }
     fn dynamic_mutation(source: &str, node: tree_sitter::Node<'_>) -> bool {
         // eval/source execute text the declaration cannot
         // see; unset/printf -v/mapfile/read/let and
         // arithmetic assign through forms the assignment
-        // walk does not judge.
+        // walk does not judge. The command name comes
+        // from the name field, so a prefix assignment
+        // (`FOO=1 eval ...`) never masks it, and wrapper
+        // options (`command -p`, `command --`,
+        // `builtin --`, `time -p`) are skipped to the
+        // wrapped name;
+        // `command -v/-V` only prints it.
         let text = &source[node.byte_range()];
-        let mut tokens = text.split_whitespace();
-        let mut first = unescape(
-            tokens
-                .next()
-                .unwrap_or_default()
-                .trim_matches(|c| c == '\'' || c == '"'),
-        );
-        if matches!(first.as_str(), "builtin" | "command") {
-            first = unescape(
-                tokens
-                    .next()
-                    .unwrap_or_default()
-                    .trim_matches(|c| c == '\'' || c == '"'),
-            );
+        if node.kind() == "arithmetic_expansion" {
+            return mentions_declared(text);
+        }
+        let decode = |raw: &str| unescape(raw.trim_matches(|c| c == '\'' || c == '"'));
+        let Some(name_node) = node.child_by_field_name("name") else {
+            return mentions_declared(text)
+                && (text.trim_start().starts_with("((") || text.trim_start().starts_with("let "));
+        };
+        let mut first = decode(&source[name_node.byte_range()]);
+        if first.contains('$') || first.contains('`') {
+            // A non-literal command name can name eval
+            // through a variable; beside a declared
+            // mention it is unmodelled, not judged clean.
+            return mentions_declared(text);
+        }
+        let mut arguments = Vec::new();
+        for index in 0..node.named_child_count() {
+            if node.field_name_for_named_child(index as u32) == Some("argument")
+                && let Some(child) = node.named_child(index)
+            {
+                arguments.push(decode(&source[child.byte_range()]));
+            }
+        }
+        let mut rest = arguments.as_slice();
+        loop {
+            match first.as_str() {
+                "builtin" => {
+                    if rest.first().is_some_and(|arg| arg == "--") {
+                        rest = &rest[1..];
+                    }
+                }
+                "time" => {
+                    while rest.first().is_some_and(|arg| arg == "-p" || arg == "!") {
+                        rest = &rest[1..];
+                    }
+                    // An assignment prefix after time
+                    // (`time FOO=1 eval ...`) is part of
+                    // the timed pipeline, not the command
+                    // name; one naming a declared variable
+                    // assigns in the parent shell when no
+                    // command follows, and beside a special
+                    // builtin, so it refuses outright.
+                    while let Some(arg) = rest.first() {
+                        let Some((lhs, _)) = arg.split_once('=') else {
+                            break;
+                        };
+                        let lhs = lhs.strip_suffix('+').unwrap_or(lhs);
+                        let lhs = lhs.split('[').next().unwrap_or(lhs);
+                        if lhs.is_empty()
+                            || !lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            || lhs.chars().next().is_some_and(|c| c.is_ascii_digit())
+                        {
+                            break;
+                        }
+                        if declared_var(lhs).is_some() {
+                            return true;
+                        }
+                        rest = &rest[1..];
+                    }
+                }
+                "command" => {
+                    while let Some(arg) = rest.first() {
+                        if arg == "--" {
+                            rest = &rest[1..];
+                            break;
+                        }
+                        if arg.starts_with('-') && arg.len() > 1 {
+                            if arg.contains(['v', 'V']) {
+                                return false;
+                            }
+                            rest = &rest[1..];
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                _ => break,
+            }
+            let Some((next, tail)) = rest.split_first() else {
+                return false;
+            };
+            first = next.clone();
+            rest = tail;
+            if first.contains('$') || first.contains('`') {
+                return mentions_declared(text);
+            }
         }
         let first = first.as_str();
-        if matches!(first, "eval" | "source" | ".") {
+        if matches!(first, "eval" | "source" | "." | "exec") {
             return true;
         }
-        if matches!(
+        matches!(
             first,
             "unset"
+                | "getopts"
+                | "trap"
+                | "wait"
+                | "compgen"
                 | "printf"
                 | "mapfile"
                 | "read"
+                | "readarray"
                 | "let"
                 | "declare"
                 | "local"
@@ -8768,12 +9033,6 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                 | "readonly"
                 | "typeset"
         ) && mentions_declared(text)
-        {
-            return true;
-        }
-        (node.kind() == "arithmetic_expansion"
-            || node.kind() == "command" && (text.starts_with("((") || text.starts_with("let ")))
-            && mentions_declared(text)
     }
     fn scan_body(
         source: &str,
@@ -8784,6 +9043,15 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
     ) -> Result<(), BackendError> {
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
+            // Expansion side effects mutate in the parent
+            // shell wherever they sit.
+            if subtree_expansion_mutates(source, child) {
+                return Err(BackendError::Unsupported(
+                    "PKGBUILD mutates declaration metadata \
+                     dynamically; declaration needs the static form"
+                        .into(),
+                ));
+            }
             match child.kind() {
                 "variable_assignment" => {
                     let Some((name, append)) = assignment(source, child) else {
@@ -8797,10 +9065,10 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                              declaration needs the static form"
                         )));
                     }
-                    // Arithmetic expansion in any assignment
-                    // value mutates in the parent shell.
-                    let text = &source[child.byte_range()];
-                    if text.contains("$((") && mentions_declared(text) {
+                    if child
+                        .child_by_field_name("value")
+                        .is_some_and(|value| bare_arithmetic_mutates(&source[value.byte_range()]))
+                    {
                         return Err(BackendError::Unsupported(
                             "PKGBUILD mutates declaration metadata \
                              dynamically; declaration needs the static form"
@@ -8862,11 +9130,12 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                             .into(),
                     ));
                 }
-                "for_statement" => {
+                "for_statement" | "select_statement" => {
                     let text = &source[child.byte_range()];
                     let loop_var = text
                         .trim_start()
                         .strip_prefix("for")
+                        .or_else(|| text.trim_start().strip_prefix("select"))
                         .map(|rest| {
                             rest.trim_start()
                                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -8918,6 +9187,13 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                         "PKGBUILD {name} is an indexed assignment; \
                          declaration needs the static form"
                     )));
+                }
+                if subtree_expansion_mutates(source, child) {
+                    return Err(BackendError::Unsupported(
+                        "PKGBUILD mutates declaration metadata \
+                         dynamically; declaration needs the static form"
+                            .into(),
+                    ));
                 }
                 if declared_var(&name).is_none() {
                     continue;
@@ -9705,7 +9981,8 @@ impl RecipeBackend for ArchBackend {
 
         // Stock recipe_setup_arch TOPDIR/makepkg.conf,
         // collected with the binaries and read by every
-        // makepkg step through --config ../makepkg.conf.
+        // makepkg step through --config, climbed from
+        // the recipe dir below.
         let packager = match request.distro().settings().get("packager") {
             None => "buildcrab <abuild@buildcrab>".to_owned(),
             Some(values) => match values.as_slice() {
@@ -9726,30 +10003,69 @@ impl RecipeBackend for ArchBackend {
                 }
             },
         };
-        // TOPDIR is the recipe dir's parent in the root
-        // layout (usr/src/packages under OBS, the root
-        // itself under the default layout); the config,
-        // BUILDDIR/PKGDEST and the artifact specs all
-        // derive from it, matching the --config
-        // ../makepkg.conf the steps read.
-        let topdir = recipe_dir
+        // TOPDIR derives from the root layout, never the
+        // recipe depth: the sources directory's parent
+        // (usr/src/packages under OBS, the root itself
+        // under the default layout), with BUILD from the
+        // layout build directory and ARCHPKGS beside it,
+        // where the adapter creates them. A nested recipe
+        // (sub/PKGBUILD) stages deeper under SOURCES; the
+        // config path the steps pass climbs from the
+        // recipe dir back to TOPDIR/makepkg.conf, so it
+        // is independent of that depth. Under OBS the
+        // root is the filesystem root and the config
+        // carries stock's absolute paths; under the
+        // default layout the engine prefixes the root
+        // inside the container, so BUILDDIR/PKGDEST are
+        // relative to the recipe dir makepkg runs in and
+        // resolve under that prefix, never at /BUILD.
+        let layout = request.root_layout();
+        let topdir = layout
+            .sources()
             .parent()
             .map(|parent| parent.to_path_buf())
             .unwrap_or_default();
-        let topdir_abs = format!("/{}", topdir.display())
-            .trim_end_matches('/')
-            .to_owned();
         let archpkgs = if topdir.as_os_str().is_empty() {
             "ARCHPKGS".to_owned()
         } else {
             format!("{}/ARCHPKGS", topdir.display())
         };
+        let depth = recipe_dir
+            .strip_prefix(&topdir)
+            .map(|rest| rest.components().count())
+            .unwrap_or_else(|_| recipe_dir.components().count());
+        let config_arg = format!("{}makepkg.conf", "../".repeat(depth));
+        let relative = |target: &Path| {
+            // Recipe dir and target share the layout root;
+            // climb out of the recipe dir, then descend.
+            let recipe_parts: Vec<_> = recipe_dir.components().collect();
+            let target_parts: Vec<_> = target.components().collect();
+            let common = recipe_parts
+                .iter()
+                .zip(&target_parts)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let mut out = "../".repeat(recipe_parts.len() - common);
+            for part in &target_parts[common..] {
+                out.push_str(&part.as_os_str().to_string_lossy());
+                out.push('/');
+            }
+            out.trim_end_matches('/').to_owned()
+        };
+        let (builddir, pkgdest) = if topdir.as_os_str().is_empty() {
+            (relative(layout.build()), relative(Path::new(&archpkgs)))
+        } else {
+            (
+                format!("/{}", layout.build().display()),
+                format!("/{archpkgs}"),
+            )
+        };
         config_files.push(ConfigFile {
             path: topdir.join("makepkg.conf"),
             contents: format!(
                 "source /etc/makepkg.conf\n\
-                 BUILDDIR={topdir_abs}/BUILD\n\
-                 PKGDEST={topdir_abs}/ARCHPKGS\n\
+                 BUILDDIR={builddir}\n\
+                 PKGDEST={pkgdest}\n\
                  PACKAGER=\"{packager}\"\n"
             ),
             mode: 0o644,
@@ -9778,7 +10094,7 @@ impl RecipeBackend for ArchBackend {
         let makepkg_step = |id: &str, extra: &[&str]| {
             let mut args: Vec<String> = vec![
                 "--config".into(),
-                "../makepkg.conf".into(),
+                config_arg.clone(),
                 "--skippgpcheck".into(),
             ];
             if stamp.is_some() {
@@ -9884,10 +10200,18 @@ impl RecipeBackend for ArchBackend {
                     .map_err(|error| BackendError::Unsupported(error.to_string()))?,
             ],
         };
+        // BUILD and ARCHPKGS are declared directories so
+        // the engine creates them before makepkg runs:
+        // makepkg only canonicalizes a relative BUILDDIR
+        // to an absolute path when the directory already
+        // exists, and a still-relative BUILDDIR breaks
+        // once makepkg changes directory. Under OBS the
+        // adapter creates the same two under TOPDIR.
         let plan = BuildPlan::new(declaration, context.mode())
             .with_install(install)
             .with_config_files(config_files)
             .with_staging(staging)
+            .with_directories(vec![layout.build().to_owned(), PathBuf::from(&archpkgs)])
             .with_build_steps(build_steps)
             .with_artifact_specs(specs);
         let plan = buildcrab_core::sccache::apply(plan, request)?;
@@ -10473,6 +10797,98 @@ mod tests {
         );
         assert!(plan.build_steps()[0].login_shell);
         assert_eq!(plan.artifact_specs()[0].pattern(), "ARCHPKGS/*.pkg.tar.zst");
+    }
+
+    #[test]
+    fn nested_recipe_layout_derives_from_root_layout() {
+        // A recipe under sub/ stages at SOURCES/sub (or
+        // TOPDIR/SOURCES/sub under OBS); makepkg.conf,
+        // BUILDDIR/PKGDEST and the artifact glob derive
+        // from the root layout, never the recipe depth,
+        // and --config climbs back to the config.
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+        for (layout, config_path, builddir, pkgdest, pattern, directories) in [
+            (
+                RootLayout::new(super::super::test_root()).unwrap(),
+                "makepkg.conf",
+                "BUILDDIR=../../BUILD",
+                "PKGDEST=../../ARCHPKGS",
+                "ARCHPKGS/*.pkg.tar.zst",
+                ["BUILD", "ARCHPKGS"],
+            ),
+            (
+                RootLayout::new(super::super::test_root())
+                    .unwrap()
+                    .with_sources("usr/src/packages/SOURCES")
+                    .unwrap()
+                    .with_build("usr/src/packages/BUILD")
+                    .unwrap(),
+                "usr/src/packages/makepkg.conf",
+                "BUILDDIR=/usr/src/packages/BUILD",
+                "PKGDEST=/usr/src/packages/ARCHPKGS",
+                "usr/src/packages/ARCHPKGS/*.pkg.tar.zst",
+                ["usr/src/packages/BUILD", "usr/src/packages/ARCHPKGS"],
+            ),
+        ] {
+            let (dir, _request) = fixture(true);
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::rename(dir.join("PKGBUILD"), dir.join("sub/PKGBUILD")).unwrap();
+            std::fs::rename(dir.join(".SRCINFO"), dir.join("sub/.SRCINFO")).unwrap();
+            let request = BuildRequest::new(
+                None,
+                "sub/PKGBUILD",
+                dir.clone(),
+                "x86_64",
+                DistroConfig::new("arch").unwrap(),
+                layout,
+            )
+            .unwrap();
+            let plan = ArchBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap();
+            let config = plan
+                .config_files()
+                .iter()
+                .find(|file| file.path.ends_with("makepkg.conf"))
+                .unwrap();
+            assert_eq!(config.path, PathBuf::from(config_path));
+            assert!(config.contents.contains(builddir), "{}", config.contents);
+            assert!(config.contents.contains(pkgdest), "{}", config.contents);
+            assert_eq!(
+                plan.build_steps()[0].command.args()[..2],
+                ["--config", "../../makepkg.conf"]
+            );
+            assert_eq!(plan.artifact_specs()[0].pattern(), pattern);
+            assert_eq!(
+                plan.directories(),
+                directories.map(PathBuf::from).as_slice()
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // The default layout at recipe depth one keeps
+        // BUILDDIR under the engine-prefixed root, never
+        // the filesystem root makepkg cannot create.
+        let plan = plan_with(
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n",
+            SRCINFO,
+            None,
+        )
+        .unwrap();
+        let config = plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with("makepkg.conf"))
+            .unwrap();
+        assert!(
+            config.contents.contains("BUILDDIR=../BUILD"),
+            "{}",
+            config.contents
+        );
+        assert!(
+            config.contents.contains("PKGDEST=../ARCHPKGS"),
+            "{}",
+            config.contents
+        );
     }
 
     #[test]
@@ -20481,6 +20897,15 @@ mod tests {
             "pkgname=hello\npkgver=''\npkgrel=1\narch=('x86_64')\n",
             "pkgname=hello\npkgver=1.0\npkgrel=1\nepoch=abc\narch=('x86_64')\n",
             "pkgname=(hello hello)\npkgver=1.0\npkgrel=1\narch=('x86_64')\n",
+            // Side effects in an unrelated top-level
+            // assignment mutate the declared value bash
+            // evaluates: arithmetic expansion, an
+            // arithmetic subscript, and a parameter
+            // assign-default.
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n_x=$(( pkgrel++ ))\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\na[pkgrel++]=1\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\na[pkgrel=2]=1\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n_x=${pkgrel:=2}\n",
         ] {
             let (dir, request) = fixture(false);
             std::fs::write(dir.join("PKGBUILD"), recipe).unwrap();
@@ -20573,6 +20998,47 @@ mod tests {
             "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('glibc>=1.0=2')\n",
             "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('glibc>=:')\n",
             "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('glibc>=../evil')\n",
+            // An arithmetic subscript on an unrelated
+            // array, and dynamic writes behind a command
+            // prefix assignment or wrapper options.
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { a[pkgrel++]=1; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { FOO=1 eval 'depends=(zlib)'; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { command -p eval 'depends=(zlib)'; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { command -- eval 'depends=(zlib)'; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { FOO=1 unset depends; }\n",
+            // Expansion side effects outside an assignment,
+            // the time wrapper, and getopts assign the same
+            // way in the parent shell.
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { : ${depends:=zlib}; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { echo \"${depends:=zlib}\"; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { echo ${a[pkgrel++]}; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { for x in ${depends:=zlib}; do :; done; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { time eval 'depends=(zlib)'; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { time -p eval 'depends=(zlib)'; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { getopts \"a\" depends; }\n",
+            // Wrapper assignment prefixes, assigning
+            // constructs, trap handlers, and expansion
+            // arithmetic segments assign the same way.
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { time FOO=1 eval 'depends=(zlib)'; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { time -p FOO=1 unset depends; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { time depends=zlib; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { select depends in a b; do break; done; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { sleep 0 & wait -p depends $!; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { compgen -V depends -A function; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { local -i _i; _i=pkgrel++; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { trap 'depends=(zlib)' RETURN; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { echo ${foo:(pkgrel++)}; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { _r=depends; echo ${!_r:=zlib}; }\n",
+            // Arithmetic nested in an expansion segment,
+            // [[ ]] arithmetic operands, and integer-
+            // attribute RHS forms assign the same way.
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { echo ${foo:-$((pkgrel++))}; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { echo ${foo/$((pkgrel++))/x}; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { [[ pkgrel++ -eq 1 ]]; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { local -i _i; _i='pkgrel++'; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { local -i _i; _i=pkgrel=2; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { local -i _i; _i=pkgrel+=1; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { declare -ai _a; _a=(pkgrel++); }\n",
         ] {
             let (dir, request) = fixture(false);
             std::fs::write(dir.join("PKGBUILD"), recipe).unwrap();
@@ -20597,5 +21063,40 @@ mod tests {
             "{names:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn literal_package_body_plausible_constructs_declare_clean() {
+        // Tests, counters, quoted literals, and comments
+        // that merely mention declared variables assign
+        // nothing; only the expansion's own span is judged.
+        for body in [
+            "[ \"$pkgname\" = hello ] && echo hi",
+            "[[ $pkgver == 1.* ]] && echo hi",
+            "[[ $pkgver == [0-9]* ]] && echo hi",
+            "echo \"$pkgver\" $((1 + 1))",
+            "for i in 1 2; do echo \"$pkgname $((i + 1))\"; done",
+            "echo '${depends:=zlib}'",
+            "if true; then # ${depends:=zlib}\n echo hi; fi",
+            "echo \"${depends[@]}\" \"${pkgver//./-}\"",
+            "case \"$pkgver\" in [0-9]*) echo hi;; esac",
+            "trap 'rm -rf \"$pkgdir\"' EXIT",
+            "getopts \"a\" opt",
+            "select opt in a b; do break; done",
+            "[[ $pkgname = hello ]] && echo hi",
+            "[[ $pkgrel -eq 1 ]] && echo hi",
+            "_i='pkgrel+1'; echo $_i",
+        ] {
+            let (dir, request) = fixture(false);
+            std::fs::write(
+                dir.join("PKGBUILD"),
+                format!(
+                    "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() {{ {body}; }}\n"
+                ),
+            )
+            .unwrap();
+            assert!(ArchBackend::new().declare(&request).is_ok(), "{body}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

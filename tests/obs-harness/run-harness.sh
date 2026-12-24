@@ -48,9 +48,10 @@
 # and the corpus continues; only failures before any package
 # evidence exists (engine binary, tooling) abort the run.
 #
-# rpm on Tumbleweed x86_64 is claimed on this corpus, so
-# its comparison must stay clean. No deb/arch/flatpak entry
-# is claimed, so the engine refuses those builds at init and
+# rpm on Tumbleweed x86_64 and arch on Arch Linux x86_64
+# are claimed on this corpus, so their comparisons must
+# stay clean. No deb/flatpak entry is claimed, so the
+# engine refuses those builds at init and
 # their legs report differences as prep evidence. The
 # assertions are the claim gate; they are not weakened to
 # pass on an unclaimed format.

@@ -96,23 +96,23 @@ jobs:
     # harness aggregate wait budget is 900s smoke (per-wait cap
     # 300s) with progress and deadline diagnostics, so a stuck
     # proof fails inside this budget instead of eating an hour
-    # to the job timeout. Nominal budget: unit 15 (rpm
+    # to the job timeout. Nominal budget: unit 20 (rpm
     # leg only) + setup 32 (checkouts 5+5, install rpm 5,
     # evidence tools 5, toolchain 5, buildx 5, runtime 2)
     # + harness 18 + diagnostics 2 (failure path) +
     # verdict 1 (report-only failure path) + list 1 +
     # chmod 1 + upload 5 + teardown 2. Worst leg/path is
-    # rpm failure at 76; the job limit adds a 5-minute
+    # rpm failure at 81; the job limit adds a 5-minute
     # reserve for runner overhead outside the capped
     # steps, so a slow but in-budget run cannot lose its
-    # evidence collection to job cancellation: 76 + 5 =
-    # 81. Network-bound setup steps get 5-minute caps
+    # evidence collection to job cancellation: 81 + 5 =
+    # 86. Network-bound setup steps get 5-minute caps
     # with apt retries: a slow archive mirror must not
     # fail the leg before the harness starts (proven by
     # an apt timeout on slow downloads). test-shims.sh
     # parses the caps and pins the sum per leg/path
     # under this limit.
-    timeout-minutes: 81
+    timeout-minutes: 86
     env:
       COMPOSE: docker compose
       ENGINE: docker
@@ -146,11 +146,13 @@ jobs:
         # The driver stub cases run the full arm sequence
         # per case; the suite takes over five minutes on a
         # hosted runner; the exact-identity cases added
-        # per-case provision runs past ten minutes. Once, on
-        # the gating rpm leg: the report-only legs need
+        # per-case provision runs past ten minutes, and the
+        # corpus cases past fifteen (shim tests passed at
+        # the cap twice, comparator never started). Once,
+        # on the gating rpm leg: the report-only legs need
         # not repeat it.
         if: matrix.backend == 'rpm'
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: |
           bash tests/obs-harness/test-shims.sh
           python3 tests/obs-harness/test-dualrun-compare.py

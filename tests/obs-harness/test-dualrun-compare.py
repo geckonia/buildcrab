@@ -4117,11 +4117,13 @@ def format_meta(fmt, size):
     return segment
 
 
-def write_format_snapshot(root, fmt, meta=None, payload=None, log=None):
+def write_format_snapshot(root, fmt, meta=None, payload=None, log=None,
+                          binaries=None, buildenv=None, other=None,
+                          meta_by_name=None):
     binary, meta_template, recipe, wrote = FORMAT_CASES[fmt]
-    binaries = ["_buildenv", "_statistics", binary]
+    binaries = binaries or ["_buildenv", "_statistics", binary]
     project = f"buildcrab:stage2-{fmt}"
-    buildenv = BUILDENV.replace("buildcrab:stage2", project)
+    buildenv = buildenv or BUILDENV.replace("buildcrab:stage2", project)
     if fmt == "deb":
         # A deb closure carries the Debian arch spelling.
         buildenv = buildenv.replace(
@@ -4140,6 +4142,7 @@ def write_format_snapshot(root, fmt, meta=None, payload=None, log=None):
         root,
         binaries=binaries,
         buildenv=buildenv,
+        other=other or {},
         statistics=statistics,
         log=log
         or (
@@ -4151,12 +4154,16 @@ def write_format_snapshot(root, fmt, meta=None, payload=None, log=None):
     )
     evidence = snap / fmt
     evidence.mkdir(exist_ok=True)
-    (evidence / f"{binary}.meta").write_text(
-        meta if meta is not None else format_meta(fmt, 9)
-    )
-    (evidence / f"{binary}.payload").write_text(
-        payload if payload is not None else FORMAT_PAYLOAD
-    )
+    for name in binaries:
+        if compare_mod.binary_format(name) != fmt:
+            continue
+        (evidence / f"{name}.meta").write_text(
+            (meta_by_name or {}).get(
+                name, meta if meta is not None else format_meta(fmt, 9))
+        )
+        (evidence / f"{name}.payload").write_text(
+            payload if payload is not None else FORMAT_PAYLOAD
+        )
     return snap
 
 
@@ -4345,6 +4352,133 @@ try:
         os.mkfifo(fifo / fmt / f"{binary}.payload")
         _package, diffs = compare_mod.compare(stock, fifo, backend=fmt)
         assert any(f"{fmt} payload missing" in d for d in diffs), (fmt, diffs)
+finally:
+    shutil.rmtree(tmp)
+
+# Arch pkgrel waiver snapshots: stock leaves the plain
+# recipe pkgrel, the engine stamps the scheduler release,
+# and only that slot (pkgver plus own/split-sibling pins at
+# the package version) drops. An unstamped or mixed-pkgrel
+# engine, and an external pin riding the slot, diff.
+tmp = Path(tempfile.mkdtemp())
+try:
+    def arch_snapshot(root, pkgrel, *, sibling_pkgrel=None,
+                      external_slot=None, packager=None):
+        main = f"buildcrab-hello-1.0-{pkgrel}-any.pkg.tar.zst"
+        binaries = ["_buildenv", "_statistics", main]
+        meta_by_name = {}
+        lines = [
+            "pkgname = buildcrab-hello",
+            f"pkgver = 1.0-{pkgrel}",
+            "arch = any",
+            "builddate = 9",
+            "packager = Builder 9",
+            f"depend = buildcrab-hello=1.0-{pkgrel}",
+            f"depend = buildcrab-hello-tools=1.0-{pkgrel}",
+            "depend = glibc="
+            + (f"1.0-{external_slot}" if external_slot else "2.0-1"),
+        ]
+        meta_by_name[main] = frame_arch("\n".join(lines) + "\n")
+        if sibling_pkgrel is not None:
+            sibling = (
+                f"buildcrab-hello-tools-1.0-{sibling_pkgrel}"
+                "-any.pkg.tar.zst"
+            )
+            binaries.append(sibling)
+            meta_by_name[sibling] = frame_arch(
+                "pkgname = buildcrab-hello-tools\n"
+                f"pkgver = 1.0-{sibling_pkgrel}\n"
+                "arch = any\nbuilddate = 9\npackager = Builder 9\n"
+            )
+        other = {}
+        if packager is not None:
+            binaries.append("makepkg.conf")
+            other["makepkg.conf"] = (
+                "source /etc/makepkg.conf\n"
+                "BUILDDIR=/usr/src/packages/BUILD\n"
+                "PKGDEST=/usr/src/packages/ARCHPKGS\n"
+                f'PACKAGER="{packager}"\n'
+            )
+        buildenv = BUILDENV.replace(
+            "buildcrab:stage2", "buildcrab:stage2-arch"
+        ).replace(
+            "<release>1</release>",
+            "<versrel>1.0-6</versrel><bcnt>1</bcnt>"
+            "<release>6.1</release>",
+        )
+        return write_format_snapshot(
+            root, "arch", binaries=binaries, buildenv=buildenv,
+            other=other, meta_by_name=meta_by_name,
+            log=(
+                '[    0s] started "build PKGBUILD" at now\n'
+                "[    1s] ----- building PKGBUILD (user abuild)\n"
+                f"[    5s] ==> Finished making: "
+                f"buildcrab-hello 1.0-{pkgrel} (date)\n"
+                '[    6s] finished "build PKGBUILD" at now\n'
+            ),
+        )
+
+    def arch_case(name, stock_kwargs, engine_kwargs, want_clean,
+                  want_text=None):
+        stock = arch_snapshot(tmp / f"{name}-stock", **stock_kwargs)
+        engine = arch_snapshot(tmp / f"{name}-engine", **engine_kwargs)
+        _package, diffs = compare_mod.compare(
+            stock, engine, backend="arch")
+        if want_clean:
+            assert not diffs, (name, diffs)
+        else:
+            assert diffs, (name, "want differences, got clean")
+            assert any(want_text in d for d in diffs), (name, diffs)
+
+    plain = {"pkgrel": "1", "sibling_pkgrel": "1"}
+    stamped = {"pkgrel": "6.1", "sibling_pkgrel": "6.1"}
+    # Plain stock vs stamped engine: own/sibling pins ride
+    # the slot and drop with it.
+    arch_case("arch-plain-vs-stamped", plain, stamped, True)
+    # An unstamped engine hides inside no waiver.
+    arch_case(
+        "arch-unstamped-engine", plain, plain, False,
+        "engine arch pkgrel is not the scheduler stamp")
+    # Mixed pkgrels in the engine arm diff, plain or a
+    # stranger incarnation beside the stamp.
+    arch_case(
+        "arch-mixed-plain", plain,
+        {"pkgrel": "6.1", "sibling_pkgrel": "1"}, False,
+        "does not match binary releases")
+    arch_case(
+        "arch-mixed-incarnation", plain,
+        {"pkgrel": "6.1", "sibling_pkgrel": "7.1"}, False,
+        "mixed release incarnations")
+    # An external pin at the package version is not waived:
+    # its slot differing between arms is a meta difference.
+    arch_case(
+        "arch-external-pin",
+        {**plain, "external_slot": "1"},
+        {**stamped, "external_slot": "6.1"},
+        False, "arch meta differs")
+    # makepkg.conf PACKAGER host: each arm naming its own
+    # worker host compares clean; a host/email mismatch
+    # compares verbatim and diffs.
+    arch_case(
+        "arch-makepkg-host",
+        {**plain, "packager": "worker-a <abuild@worker-a>"},
+        {**stamped, "packager": "worker-b <abuild@worker-b>"},
+        True)
+    arch_case(
+        "arch-makepkg-host-mismatch",
+        {**plain, "packager": "worker-a <abuild@worker-a>"},
+        {**stamped, "packager": "worker-b <abuild@other>"},
+        False, "artifact content differs for 'makepkg.conf'")
+    conf = (
+        "source /etc/makepkg.conf\n"
+        "BUILDDIR=/usr/src/packages/BUILD\n"
+        "PKGDEST=/usr/src/packages/ARCHPKGS\n"
+    )
+    assert compare_mod.normalized_makepkg_conf(
+        conf + 'PACKAGER="worker-a <abuild@worker-a>"\n'
+    ) == conf + 'PACKAGER="host <abuild@host>"\n'
+    mismatched = conf + 'PACKAGER="worker-a <abuild@other>"\n'
+    assert compare_mod.normalized_makepkg_conf(mismatched) == mismatched
 finally:
     shutil.rmtree(tmp)
 

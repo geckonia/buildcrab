@@ -1809,8 +1809,20 @@ enum GlobToken {
         negated: bool,
         items: Vec<GlobClassItem>,
     },
+    /// An extglob group (`@(...)`, `?(...)`, `*(...)`,
+    /// `+(...)`, `!(...)`): pathname expansion matches
+    /// one filename against the alternatives the way
+    /// the operator repeats them, so `pkgre@(l)` names
+    /// `pkgrel` and `+(-v)` names `-v` when extglob is
+    /// enabled. The scan does not track the mode, so
+    /// the group is judged as a pattern either way.
+    Extglob {
+        operator: char,
+        alternatives: Vec<Vec<GlobToken>>,
+    },
 }
 
+#[derive(Clone)]
 enum GlobClassItem {
     Char(char),
     /// A collating class spelling `[.c.]`: it matches
@@ -1992,31 +2004,41 @@ fn glob_class_close(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
-/// Whether the raw word `raw`, pathname-expanded as
-/// bash expands an unquoted word in a name position,
-/// can match `candidate`: a glob char class, `*`, or
-/// `?` in an unquoted part matches, a quoted or
-/// escaped character is literal, and can-match is
-/// the union of exact matching (`nocaseglob` off in
-/// the C locale) and case-insensitive matching
-/// (`nocaseglob` on), because the recipe can set
-/// either mode and either locale. Equivalence,
-/// collating, and POSIX class spellings are judged
-/// on the characters they match in each mode, an
-/// unrecognized POSIX class name matching nothing
-/// so its negation matches, and a multi-character
-/// or empty equivalence or collating class, a
-/// non-ASCII equivalence class, and a range with a
-/// non-ASCII or collating bound matching
-/// fail-closed under both polarities. A pattern
-/// that cannot match in either mode (`pkgre[x]`, `pkgre[!l]`,
-/// `pkgre[[.].]]`, `other[0]`) names an element or
-/// another variable and stays modelled.
-fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
+/// The pathname-pattern tokens of one raw word, with
+/// quoted and escaped characters kept literal. An
+/// extglob operator group is one token carrying its
+/// alternatives' tokens; a group nested past the
+/// bound is an any-sequence, fail-closed, rather than
+/// a literal the scan would judge as one filename.
+fn glob_tokens(raw: &str) -> Vec<GlobToken> {
+    glob_tokens_depth(raw, 0)
+}
+
+fn glob_tokens_depth(raw: &str, depth: usize) -> Vec<GlobToken> {
     let chars: Vec<char> = raw.chars().collect();
     let mut tokens: Vec<GlobToken> = Vec::new();
     let mut index = 0;
     while index < chars.len() {
+        if matches!(chars[index], '?' | '*' | '+' | '@' | '!')
+            && chars.get(index + 1) == Some(&'(')
+            && let Some(close) = extglob_close(&chars, index + 1)
+        {
+            if depth > 16 {
+                tokens.push(GlobToken::AnySequence);
+            } else {
+                let interior: String = chars[index + 2..close].iter().collect();
+                let alternatives = split_extglob_alternatives(&interior)
+                    .iter()
+                    .map(|alternative| glob_tokens_depth(alternative, depth + 1))
+                    .collect();
+                tokens.push(GlobToken::Extglob {
+                    operator: chars[index],
+                    alternatives,
+                });
+            }
+            index = close + 1;
+            continue;
+        }
         match chars[index] {
             '\'' => {
                 index += 1;
@@ -2074,12 +2096,6 @@ fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
                     Some('!' | '^') => (true, &content[1..]),
                     _ => (false, content),
                 };
-                // One class atom at `at`: a POSIX,
-                // equivalence, or collating spelling
-                // whole, or one plain character. A
-                // spelling with no closing marker is
-                // plain characters, the way bash reads
-                // `[[=l]` as the set `{[, =, l}`.
                 fn class_atom(content: &[char], at: usize) -> (GlobClassItem, usize) {
                     if content[at] == '[' && matches!(content.get(at + 1), Some(':' | '=' | '.')) {
                         let marker = content[at + 1];
@@ -2102,13 +2118,6 @@ fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
                     }
                     (GlobClassItem::Char(content[at]), at + 1)
                 }
-                // The character an atom bounds a range
-                // with, if it can, and whether the bound
-                // is a collating spelling: a plain or
-                // collating character can bound a range,
-                // an equivalence or POSIX class cannot,
-                // so the dash beside one stays a literal
-                // class character.
                 fn range_bound(item: &GlobClassItem) -> Option<(char, bool)> {
                     match item {
                         GlobClassItem::Char(ch) => Some((*ch, false)),
@@ -2147,75 +2156,646 @@ fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
             }
         }
     }
-    if !tokens.iter().any(|token| {
+    tokens
+}
+
+/// The index of the `)` closing the extglob group
+/// opening at `open`, respecting nested groups,
+/// quotes, escapes, and bracket classes, or `None`
+/// when it never closes and the operator is literal.
+fn extglob_close(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => index += 1,
+            '\'' => {
+                index += 1;
+                while index < chars.len() && chars[index] != '\'' {
+                    index += 1;
+                }
+            }
+            '"' => {
+                index += 1;
+                while index < chars.len() && chars[index] != '"' {
+                    if chars[index] == '\\' {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+            }
+            '[' => {
+                if let Some(close) = glob_class_close(chars, index) {
+                    index = close;
+                }
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Split an extglob group's interior at its top-level
+/// `|` separators, respecting nested groups, quotes,
+/// escapes, and bracket classes.
+fn split_extglob_alternatives(interior: &str) -> Vec<String> {
+    let chars: Vec<char> = interior.chars().collect();
+    let mut alternatives = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => index += 1,
+            '\'' => {
+                index += 1;
+                while index < chars.len() && chars[index] != '\'' {
+                    index += 1;
+                }
+            }
+            '"' => {
+                index += 1;
+                while index < chars.len() && chars[index] != '"' {
+                    if chars[index] == '\\' {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+            }
+            '[' => {
+                if let Some(close) = glob_class_close(&chars, index) {
+                    index = close;
+                }
+            }
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => {
+                alternatives.push(chars[start..index].iter().collect());
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    alternatives.push(chars[start..].iter().collect());
+    alternatives
+}
+
+/// Whether a token list carries an unquoted glob
+/// metacharacter: a word without one is the literal
+/// name itself, judged as a name, not as a pattern.
+fn glob_tokens_have_meta(tokens: &[GlobToken]) -> bool {
+    tokens.iter().any(|token| {
         matches!(
             token,
-            GlobToken::AnyChar | GlobToken::AnySequence | GlobToken::Class { .. }
+            GlobToken::AnyChar
+                | GlobToken::AnySequence
+                | GlobToken::Class { .. }
+                | GlobToken::Extglob { .. }
         )
-    }) {
-        // A word with no unquoted glob metacharacter is
-        // the literal name itself, judged as a name, not
-        // as a pattern.
+    })
+}
+
+/// The candidate positions one token list can reach
+/// matching from `start` in one modelled mode: every
+/// end position whose substring the whole token list
+/// matches. An extglob group repeats its alternatives
+/// the way its operator names, and a negated group
+/// matches any substring no alternative matches.
+fn glob_match_ends(
+    tokens: &[GlobToken],
+    candidate: &[char],
+    start: usize,
+    folded: bool,
+    turkish: bool,
+) -> std::collections::BTreeSet<usize> {
+    let mut reachable = vec![vec![false; candidate.len() + 1]; tokens.len() + 1];
+    reachable[0][start] = true;
+    for (at, token) in tokens.iter().enumerate() {
+        for used in start..=candidate.len() {
+            if !reachable[at][used] {
+                continue;
+            }
+            match token {
+                GlobToken::AnySequence => {
+                    for slot in reachable[at + 1].iter_mut().skip(used) {
+                        *slot = true;
+                    }
+                }
+                GlobToken::Literal(ch) => {
+                    if candidate.get(used).is_some_and(|got| {
+                        if folded {
+                            got.eq_ignore_ascii_case(ch)
+                        } else {
+                            got == ch
+                        }
+                    }) {
+                        reachable[at + 1][used + 1] = true;
+                    }
+                }
+                GlobToken::AnyChar => {
+                    if used < candidate.len() {
+                        reachable[at + 1][used + 1] = true;
+                    }
+                }
+                GlobToken::Class { negated, items } => {
+                    if let Some(got) = candidate.get(used)
+                        && (items.iter().any(GlobClassItem::unknown)
+                            || items.iter().any(|item| item.matches(*got, folded, turkish))
+                                != *negated)
+                    {
+                        reachable[at + 1][used + 1] = true;
+                    }
+                }
+                GlobToken::Extglob {
+                    operator,
+                    alternatives,
+                } => {
+                    let alternative_ends = |from: usize| -> std::collections::BTreeSet<usize> {
+                        alternatives
+                            .iter()
+                            .flat_map(|alternative| {
+                                glob_match_ends(alternative, candidate, from, folded, turkish)
+                            })
+                            .collect()
+                    };
+                    let ends: std::collections::BTreeSet<usize> = match operator {
+                        '@' => alternative_ends(used),
+                        '?' => alternative_ends(used).into_iter().chain([used]).collect(),
+                        '*' | '+' => {
+                            let mut seen = std::collections::BTreeSet::new();
+                            let mut frontier: Vec<usize> = if *operator == '*' {
+                                vec![used]
+                            } else {
+                                alternative_ends(used).into_iter().collect()
+                            };
+                            while let Some(from) = frontier.pop() {
+                                if seen.insert(from) {
+                                    frontier.extend(alternative_ends(from));
+                                }
+                            }
+                            seen
+                        }
+                        _ => {
+                            let matched = alternative_ends(used);
+                            (used..=candidate.len())
+                                .filter(|end| !matched.contains(end))
+                                .collect()
+                        }
+                    };
+                    for end in ends {
+                        reachable[at + 1][end] = true;
+                    }
+                }
+            }
+        }
+    }
+    (start..=candidate.len())
+        .filter(|end| reachable[tokens.len()][*end])
+        .collect()
+}
+
+/// Whether the raw word `raw`, pathname-expanded as
+/// bash expands an unquoted word in a name position,
+/// can match `candidate`: a glob char class, `*`, `?`,
+/// or an extglob group in an unquoted part matches, a
+/// quoted or escaped character is literal, and
+/// can-match is the union of exact matching
+/// (`nocaseglob` off in the C locale) and
+/// case-insensitive matching (`nocaseglob` on),
+/// because the recipe can set either mode and either
+/// locale. Equivalence, collating, and POSIX class
+/// spellings are judged on the characters they match
+/// in each mode, an unrecognized POSIX class name
+/// matching nothing so its negation matches, and a
+/// multi-character or empty equivalence or collating
+/// class, a non-ASCII equivalence class, and a range
+/// with a non-ASCII or collating bound matching
+/// fail-closed under both polarities. A pattern that
+/// cannot match in either mode (`pkgre[x]`,
+/// `pkgre[!l]`, `pkgre[[.].]]`, `other[0]`) names an
+/// element or another variable and stays modelled.
+fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
+    let tokens = glob_tokens(raw);
+    if !glob_tokens_have_meta(&tokens) {
         return false;
     }
     let candidate: Vec<char> = candidate.chars().collect();
-    // Can-match is the union of the exact and folded
-    // modes, each judged whole: a literal that only
-    // matches folded and a negated class that only
-    // matches exactly (`PKGRE[!L]`) match in neither
-    // mode bash can be in.
     [(false, false), (true, false), (true, true)]
         .into_iter()
         .any(|(folded, turkish)| {
-            // Dynamic programming over token and candidate
-            // positions; both are one word long.
-            let mut reachable = vec![vec![false; candidate.len() + 1]; tokens.len() + 1];
-            reachable[0][0] = true;
-            for (at, token) in tokens.iter().enumerate() {
-                for used in 0..=candidate.len() {
-                    if !reachable[at][used] {
-                        continue;
+            glob_match_ends(&tokens, &candidate, 0, folded, turkish).contains(&candidate.len())
+        })
+}
+
+/// Whether the raw pattern word `raw` can expand to
+/// more than one word: pathname expansion produces
+/// one word per matching filename, so a pattern whose
+/// language holds two filenames can shift a following
+/// word out of the position the scan judged, or
+/// supply the following word itself. A pattern
+/// matching exactly one filename in every modelled
+/// mode (`[-]1`, `[1]23`) expands to that one word; a
+/// class with two possible characters, a `*`, a `?`,
+/// an extglob repetition, and a literal letter beside
+/// a metacharacter (the other case matches under
+/// `nocaseglob`, so both files can match) can each
+/// produce a second word.
+fn glob_multi_match_capable(raw: &str) -> bool {
+    fn tokens_multi(tokens: &[GlobToken]) -> bool {
+        tokens.iter().any(|token| match token {
+            GlobToken::AnyChar | GlobToken::AnySequence => true,
+            GlobToken::Literal(ch) => ch.is_ascii_alphabetic(),
+            GlobToken::Class { negated, items } => {
+                let possible = (33u8..=126)
+                    .map(char::from)
+                    .filter(|candidate| {
+                        items.iter().any(GlobClassItem::unknown)
+                            || [(false, false), (true, false), (true, true)]
+                                .into_iter()
+                                .any(|(folded, turkish)| {
+                                    items
+                                        .iter()
+                                        .any(|item| item.matches(*candidate, folded, turkish))
+                                        != *negated
+                                })
+                    })
+                    .count();
+                possible > 1
+            }
+            GlobToken::Extglob {
+                operator,
+                alternatives,
+            } => {
+                *operator != '@'
+                    || alternatives.len() > 1
+                    || alternatives
+                        .iter()
+                        .any(|alternative| tokens_multi(alternative))
+            }
+        })
+    }
+    let tokens = glob_tokens(raw);
+    glob_tokens_have_meta(&tokens) && tokens_multi(&tokens)
+}
+
+/// One assigning word shape a glob pattern is judged
+/// against as a language, not as one candidate
+/// filename: an option cluster grammar (`-[nf]*p`), an
+/// element target whose subscript assigns
+/// (`a[pkgrel=2]`), an assignment word
+/// (`pkgrel=2`), a format word. A pattern that can
+/// match any string of the shape can expand to a word
+/// of that shape, whatever its exact spelling.
+enum GlobShape {
+    Literal(&'static str),
+    LiteralOwned(String),
+    OneOf(&'static str),
+    IdentifierStart,
+    IdentifierPart,
+    DataStart,
+    Any,
+    Seq(Vec<GlobShape>),
+    Alt(Vec<GlobShape>),
+    Star(Box<GlobShape>),
+    Plus(Box<GlobShape>),
+}
+
+struct ShapeNfa {
+    transitions: Vec<Vec<(ShapePred, usize)>>,
+    epsilon: Vec<Vec<usize>>,
+    start: usize,
+    accept: usize,
+}
+
+#[derive(Clone)]
+enum ShapePred {
+    Exact(char),
+    OneOf(&'static str),
+    IdentifierStart,
+    IdentifierPart,
+    DataStart,
+    Any,
+    Class {
+        negated: bool,
+        items: Vec<GlobClassItem>,
+    },
+}
+
+impl ShapePred {
+    fn matches(&self, candidate: char) -> bool {
+        match self {
+            Self::Exact(ch) => candidate == *ch || candidate.eq_ignore_ascii_case(ch),
+            Self::OneOf(set) => set.contains(candidate),
+            Self::IdentifierStart => candidate.is_ascii_alphabetic() || candidate == '_',
+            Self::IdentifierPart => candidate.is_ascii_alphanumeric() || candidate == '_',
+            Self::DataStart => candidate != '-' && candidate != '/',
+            Self::Any => candidate != '/',
+            Self::Class { negated, items } => {
+                items.iter().any(GlobClassItem::unknown)
+                    || [(false, false), (true, false), (true, true)]
+                        .into_iter()
+                        .any(|(folded, turkish)| {
+                            items
+                                .iter()
+                                .any(|item| item.matches(candidate, folded, turkish))
+                                != *negated
+                        })
+            }
+        }
+    }
+}
+
+impl ShapeNfa {
+    fn new() -> Self {
+        Self {
+            transitions: vec![Vec::new()],
+            epsilon: vec![Vec::new()],
+            start: 0,
+            accept: 0,
+        }
+    }
+
+    fn state(&mut self) -> usize {
+        self.transitions.push(Vec::new());
+        self.epsilon.push(Vec::new());
+        self.transitions.len() - 1
+    }
+
+    fn fragment(&mut self, shape: &GlobShape) -> (usize, usize) {
+        match shape {
+            GlobShape::Literal(text) => {
+                let start = self.state();
+                let mut at = start;
+                for ch in text.chars() {
+                    let next = self.state();
+                    self.transitions[at].push((ShapePred::Exact(ch), next));
+                    at = next;
+                }
+                (start, at)
+            }
+            GlobShape::LiteralOwned(text) => {
+                let start = self.state();
+                let mut at = start;
+                for ch in text.chars() {
+                    let next = self.state();
+                    self.transitions[at].push((ShapePred::Exact(ch), next));
+                    at = next;
+                }
+                (start, at)
+            }
+            GlobShape::OneOf(set) => self.pred_fragment(ShapePred::OneOf(set)),
+            GlobShape::IdentifierStart => self.pred_fragment(ShapePred::IdentifierStart),
+            GlobShape::IdentifierPart => self.pred_fragment(ShapePred::IdentifierPart),
+            GlobShape::DataStart => self.pred_fragment(ShapePred::DataStart),
+            GlobShape::Any => self.pred_fragment(ShapePred::Any),
+            GlobShape::Seq(parts) => {
+                let start = self.state();
+                let mut at = start;
+                for part in parts {
+                    let (part_start, part_end) = self.fragment(part);
+                    self.epsilon[at].push(part_start);
+                    at = part_end;
+                }
+                (start, at)
+            }
+            GlobShape::Alt(parts) => {
+                let start = self.state();
+                let end = self.state();
+                for part in parts {
+                    let (part_start, part_end) = self.fragment(part);
+                    self.epsilon[start].push(part_start);
+                    self.epsilon[part_end].push(end);
+                }
+                (start, end)
+            }
+            GlobShape::Star(inner) => {
+                let start = self.state();
+                let end = self.state();
+                let (inner_start, inner_end) = self.fragment(inner);
+                self.epsilon[start].push(inner_start);
+                self.epsilon[start].push(end);
+                self.epsilon[inner_end].push(inner_start);
+                self.epsilon[inner_end].push(end);
+                (start, end)
+            }
+            GlobShape::Plus(inner) => {
+                let (inner_start, inner_end) = self.fragment(inner);
+                let end = self.state();
+                self.epsilon[inner_end].push(inner_start);
+                self.epsilon[inner_end].push(end);
+                (inner_start, end)
+            }
+        }
+    }
+
+    fn pred_fragment(&mut self, pred: ShapePred) -> (usize, usize) {
+        let start = self.state();
+        let end = self.state();
+        self.transitions[start].push((pred, end));
+        (start, end)
+    }
+
+    fn glob_fragment(&mut self, tokens: &[GlobToken]) -> (usize, usize) {
+        let start = self.state();
+        let mut at = start;
+        for token in tokens {
+            let (token_start, token_end) = match token {
+                GlobToken::Literal(ch) => self.pred_fragment(ShapePred::Exact(*ch)),
+                GlobToken::AnyChar => self.pred_fragment(ShapePred::Any),
+                GlobToken::AnySequence => self.fragment(&GlobShape::Star(Box::new(GlobShape::Any))),
+                GlobToken::Class { negated, items } => self.pred_fragment(ShapePred::Class {
+                    negated: *negated,
+                    items: items.clone(),
+                }),
+                GlobToken::Extglob {
+                    operator,
+                    alternatives,
+                } => {
+                    if *operator == '!' {
+                        self.fragment(&GlobShape::Star(Box::new(GlobShape::Any)))
+                    } else {
+                        let start = self.state();
+                        let end = self.state();
+                        for alternative in alternatives {
+                            let (alt_start, alt_end) = self.glob_fragment(alternative);
+                            self.epsilon[start].push(alt_start);
+                            self.epsilon[alt_end].push(end);
+                            if matches!(operator, '*' | '+') {
+                                self.epsilon[alt_end].push(alt_start);
+                            }
+                        }
+                        if matches!(operator, '?' | '*') {
+                            self.epsilon[start].push(end);
+                        }
+                        (start, end)
                     }
-                    match token {
-                        GlobToken::AnySequence => {
-                            for slot in reachable[at + 1].iter_mut().skip(used) {
-                                *slot = true;
-                            }
-                        }
-                        GlobToken::Literal(ch) => {
-                            if candidate.get(used).is_some_and(|got| {
-                                if folded {
-                                    got.eq_ignore_ascii_case(ch)
-                                } else {
-                                    got == ch
-                                }
-                            }) {
-                                reachable[at + 1][used + 1] = true;
-                            }
-                        }
-                        GlobToken::AnyChar => {
-                            if used < candidate.len() {
-                                reachable[at + 1][used + 1] = true;
-                            }
-                        }
-                        GlobToken::Class { negated, items } => {
-                            // An unknown item matches
-                            // fail-closed under both
-                            // polarities: negation must not
-                            // invert it into match-nothing.
-                            if let Some(got) = candidate.get(used)
-                                && (items.iter().any(GlobClassItem::unknown)
-                                    || items.iter().any(|item| item.matches(*got, folded, turkish))
-                                        != *negated)
-                            {
-                                reachable[at + 1][used + 1] = true;
-                            }
+                }
+            };
+            self.epsilon[at].push(token_start);
+            at = token_end;
+        }
+        (start, at)
+    }
+
+    fn closure(&self, states: &mut std::collections::BTreeSet<usize>) {
+        let mut frontier: Vec<usize> = states.iter().copied().collect();
+        while let Some(state) = frontier.pop() {
+            for next in &self.epsilon[state] {
+                if states.insert(*next) {
+                    frontier.push(*next);
+                }
+            }
+        }
+    }
+}
+
+/// Whether the raw pattern word `raw` can match some
+/// string of `shape`: the product of the pattern NFA
+/// and the shape NFA is non-empty. A word with no
+/// glob metacharacter is one literal filename, judged
+/// as that literal elsewhere, and matches no shape
+/// here.
+fn glob_can_match_shape(raw: &str, shape: &GlobShape) -> bool {
+    let tokens = glob_tokens(raw);
+    if !glob_tokens_have_meta(&tokens) {
+        return false;
+    }
+    let mut pattern_nfa = ShapeNfa::new();
+    let (pattern_start, pattern_accept) = pattern_nfa.glob_fragment(&tokens);
+    pattern_nfa.start = pattern_start;
+    pattern_nfa.accept = pattern_accept;
+    let mut shape_nfa = ShapeNfa::new();
+    let (shape_start, shape_accept) = shape_nfa.fragment(shape);
+    shape_nfa.start = shape_start;
+    shape_nfa.accept = shape_accept;
+    let mut seen: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
+    let mut frontier = vec![(pattern_nfa.start, shape_nfa.start)];
+    while let Some((pattern_state, shape_state)) = frontier.pop() {
+        let mut pattern_states = std::collections::BTreeSet::from([pattern_state]);
+        pattern_nfa.closure(&mut pattern_states);
+        let mut shape_states = std::collections::BTreeSet::from([shape_state]);
+        shape_nfa.closure(&mut shape_states);
+        for pattern_at in &pattern_states {
+            for shape_at in &shape_states {
+                if !seen.insert((*pattern_at, *shape_at)) {
+                    continue;
+                }
+                if *pattern_at == pattern_nfa.accept && *shape_at == shape_nfa.accept {
+                    return true;
+                }
+                for (pattern_pred, pattern_next) in &pattern_nfa.transitions[*pattern_at] {
+                    for (shape_pred, shape_next) in &shape_nfa.transitions[*shape_at] {
+                        let shares_char = (33u8..=126).map(char::from).any(|candidate| {
+                            pattern_pred.matches(candidate) && shape_pred.matches(candidate)
+                        });
+                        if shares_char {
+                            frontier.push((*pattern_next, *shape_next));
                         }
                     }
                 }
             }
-            reachable[tokens.len()][candidate.len()]
-        })
+        }
+    }
+    false
+}
+
+/// The judged names as one shape alternative:
+/// `pkgrel` and the judged specials.
+fn judged_name_shape() -> GlobShape {
+    GlobShape::Alt(
+        std::iter::once("pkgrel")
+            .chain(std::iter::once(PROMPT_EVALUATED_NAME))
+            .chain(INTEGER_SPECIAL_NAMES.iter().copied())
+            .map(GlobShape::Literal)
+            .collect(),
+    )
+}
+
+/// An element target whose subscript assigns
+/// `pkgrel` (`a[pkgrel=2]`, `a[++pkgrel]`): a dynamic
+/// target or test `-v` operand of that shape assigns
+/// through the subscript bash arithmetic-evaluates,
+/// and a glob pattern that can match the shape can
+/// expand to such a target.
+fn element_assign_shape() -> GlobShape {
+    GlobShape::Seq(vec![
+        GlobShape::IdentifierStart,
+        GlobShape::Star(Box::new(GlobShape::IdentifierPart)),
+        GlobShape::Literal("["),
+        GlobShape::Star(Box::new(GlobShape::Any)),
+        GlobShape::Alt(vec![
+            GlobShape::Seq(vec![
+                GlobShape::Literal("pkgrel"),
+                GlobShape::Alt(vec![
+                    GlobShape::Literal("="),
+                    GlobShape::Literal("+="),
+                    GlobShape::Literal("-="),
+                    GlobShape::Literal("*="),
+                    GlobShape::Literal("/="),
+                    GlobShape::Literal("%="),
+                    GlobShape::Literal("++"),
+                    GlobShape::Literal("--"),
+                ]),
+            ]),
+            GlobShape::Seq(vec![
+                GlobShape::Alt(vec![GlobShape::Literal("++"), GlobShape::Literal("--")]),
+                GlobShape::Literal("pkgrel"),
+            ]),
+        ]),
+        GlobShape::Star(Box::new(GlobShape::Any)),
+        GlobShape::Literal("]"),
+    ])
+}
+
+/// An assignment word naming `pkgrel` or a judged
+/// special, or an element assignment whose subscript
+/// assigns (`pkgrel=2`, `PS4=...`, `a[pkgrel=2]=99`):
+/// a declaration name word of that shape assigns, and
+/// a glob pattern that is not itself assignment-like
+/// in the source is pathname-expanded into it.
+fn assignment_shape() -> GlobShape {
+    GlobShape::Alt(vec![
+        GlobShape::Seq(vec![
+            judged_name_shape(),
+            GlobShape::Alt(vec![GlobShape::Literal("="), GlobShape::Literal("+=")]),
+            GlobShape::Star(Box::new(GlobShape::Any)),
+        ]),
+        GlobShape::Seq(vec![
+            judged_name_shape(),
+            GlobShape::Literal("["),
+            GlobShape::Star(Box::new(GlobShape::Any)),
+            GlobShape::Literal("]"),
+            GlobShape::Alt(vec![GlobShape::Literal("="), GlobShape::Literal("+=")]),
+            GlobShape::Star(Box::new(GlobShape::Any)),
+        ]),
+        GlobShape::Seq(vec![
+            element_assign_shape(),
+            GlobShape::Alt(vec![GlobShape::Literal("="), GlobShape::Literal("+=")]),
+            GlobShape::Star(Box::new(GlobShape::Any)),
+        ]),
+    ])
+}
+
+/// A data word bash reads as a format or argument,
+/// not as an option: a lone dash or a word not
+/// starting with one.
+fn data_word_shape() -> GlobShape {
+    GlobShape::Alt(vec![
+        GlobShape::Literal("-"),
+        GlobShape::Seq(vec![
+            GlobShape::DataStart,
+            GlobShape::Star(Box::new(GlobShape::Any)),
+        ]),
+    ])
 }
 
 /// Whether the raw name word `raw`, with the literal
@@ -2229,18 +2809,281 @@ fn glob_name_word_assigns(raw: &str, prefix: &str) -> bool {
         .any(|name| glob_word_can_match(raw, &format!("{prefix}{name}")))
 }
 
-/// Whether the raw option word `raw`, pathname-expanded
-/// before the builtin parses its options, can match an
-/// assigning option form: a separate option spelling in
-/// `separate` (the target or command follows as its own
-/// word) or an attached form, an option prefix in
-/// `attached` naming `pkgrel` or a judged special
-/// (`printf [-]vpkgrel 2`, `wait [-]ppkgrel`).
-fn glob_option_word_assigns(raw: &str, separate: &[&str], attached: &[&str]) -> bool {
-    separate.iter().any(|form| glob_word_can_match(raw, form))
-        || attached
+/// The brace expansion of one raw word, in bash's
+/// order, or `None` when the word carries no brace
+/// expansion: bash brace-expands before pathname
+/// expansion and option parsing, so `{-v,pkgrel}` is
+/// the two words `-v` and `pkgrel` wherever it sits,
+/// and a judged builtin's argument list is judged on
+/// the expanded sequence. Quoted, escaped, and
+/// parameter-expansion braces do not expand, a group
+/// with no comma or sequence is literal, and nested
+/// and repeated groups expand as bash expands them.
+/// An expansion past the word bound is an error the
+/// caller refuses fail-closed, not a truncated list.
+fn brace_expand_word(raw: &str) -> Result<Option<Vec<String>>, ()> {
+    brace_expand_word_depth(raw, 0)
+}
+
+fn brace_expand_word_depth(raw: &str, depth: usize) -> Result<Option<Vec<String>>, ()> {
+    if depth > 32 {
+        return Err(());
+    }
+    let Some((open, close, alternatives)) = brace_group(raw) else {
+        return Ok(None);
+    };
+    let prefix = &raw[..open];
+    let suffix = &raw[close + 1..];
+    let mut expanded = Vec::new();
+    for alternative in alternatives {
+        let word = format!("{prefix}{alternative}{suffix}");
+        match brace_expand_word_depth(&word, depth + 1)? {
+            Some(words) => expanded.extend(words),
+            None => expanded.push(word),
+        }
+        if expanded.len() > 256 {
+            return Err(());
+        }
+    }
+    Ok(Some(expanded))
+}
+
+/// The first expandable brace group in `raw`: its
+/// opening and closing byte indices and its
+/// alternatives, or `None` when no unquoted group
+/// carries a top-level comma or a sequence. A
+/// sequence group generates its values here, bounded
+/// the same way the expansion is.
+fn brace_group(raw: &str) -> Option<(usize, usize, Vec<String>)> {
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'\'' => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'\'' {
+                    index += 1;
+                }
+                index += 1;
+            }
+            b'"' => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'"' {
+                    if bytes[index] == b'\\' {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+                index += 1;
+            }
+            b'$' if matches!(bytes.get(index + 1), Some(b'{' | b'(' | b'\'' | b'"')) => {
+                index = span_end(raw, index).unwrap_or(bytes.len());
+            }
+            b'{' => {
+                if let Some(close) = brace_close(raw, index) {
+                    let interior = &raw[index + 1..close];
+                    if let Some(alternatives) = brace_alternatives(interior) {
+                        return Some((index, close, alternatives));
+                    }
+                    if let Some(values) = brace_sequence(interior) {
+                        return Some((index, close, values));
+                    }
+                }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// The byte index of the `}` closing the brace group
+/// opening at `open`, respecting nested groups,
+/// quotes, escapes, and expansion spans.
+fn brace_close(raw: &str, open: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'\'' => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'\'' {
+                    index += 1;
+                }
+                index += 1;
+            }
+            b'"' => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'"' {
+                    if bytes[index] == b'\\' {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+                index += 1;
+            }
+            b'$' if matches!(bytes.get(index + 1), Some(b'{' | b'(' | b'\'' | b'"')) => {
+                index = span_end(raw, index).unwrap_or(bytes.len());
+            }
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Split a brace group's interior at its top-level
+/// commas, or `None` when it carries none and is not
+/// a sequence: `{x}` is a literal word.
+fn brace_alternatives(interior: &str) -> Option<Vec<String>> {
+    let bytes = interior.as_bytes();
+    let mut alternatives = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut comma = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'\'' => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'\'' {
+                    index += 1;
+                }
+                index += 1;
+            }
+            b'"' => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'"' {
+                    if bytes[index] == b'\\' {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+                index += 1;
+            }
+            b'$' if matches!(bytes.get(index + 1), Some(b'{' | b'(' | b'\'' | b'"')) => {
+                index = span_end(interior, index).unwrap_or(bytes.len());
+            }
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            b',' if depth == 0 => {
+                comma = true;
+                alternatives.push(interior[start..index].to_owned());
+                start = index + 1;
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    if !comma {
+        return None;
+    }
+    alternatives.push(interior[start..].to_owned());
+    Some(alternatives)
+}
+
+/// The values of a brace sequence group (`{1..3}`,
+/// `{a..z..2}`, `{01..03}`), or `None` when the
+/// interior is not a sequence bash expands, or the
+/// sequence is past the word bound: a sequence
+/// supplies no judged name, so an over-bound sequence
+/// staying literal in the judged sequence assigns
+/// nothing the bound names.
+fn brace_sequence(interior: &str) -> Option<Vec<String>> {
+    let parts: Vec<&str> = interior.split("..").collect();
+    let (start, end, step) = match parts.as_slice() {
+        [start, end] => (*start, *end, None),
+        [start, end, step] => (*start, *end, Some(*step)),
+        _ => return None,
+    };
+    let step: i64 = match step {
+        Some(step) => step.parse().ok().filter(|step: &i64| *step != 0)?,
+        None => 1,
+    };
+    if let (Ok(start_num), Ok(end_num)) = (start.parse::<i64>(), end.parse::<i64>()) {
+        let step = if end_num >= start_num {
+            step.abs()
+        } else {
+            -step.abs()
+        };
+        let count = ((end_num - start_num) / step).unsigned_abs() + 1;
+        if count > 256 {
+            return None;
+        }
+        let width = [start, end]
             .iter()
-            .any(|prefix| glob_name_word_assigns(raw, prefix))
+            .filter(|endpoint| {
+                endpoint.len() > 1 && endpoint.trim_start_matches('-').starts_with('0')
+            })
+            .map(|endpoint| endpoint.len())
+            .max()
+            .unwrap_or(0);
+        Some(
+            (0..count)
+                .map(|offset| {
+                    let value = start_num + offset as i64 * step;
+                    if width > 0 {
+                        format!("{value:0width$}")
+                    } else {
+                        value.to_string()
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        let start_char = single_char(start)?;
+        let end_char = single_char(end)?;
+        if !start_char.is_ascii_alphabetic() || !end_char.is_ascii_alphabetic() {
+            return None;
+        }
+        let (start_num, end_num) = (start_char as i64, end_char as i64);
+        let step = if end_num >= start_num {
+            step.abs()
+        } else {
+            -step.abs()
+        };
+        let count = ((end_num - start_num) / step).unsigned_abs() + 1;
+        if count > 256 {
+            return None;
+        }
+        Some(
+            (0..count)
+                .map(|offset| {
+                    char::from_u32((start_num + offset as i64 * step) as u32)
+                        .unwrap_or('?')
+                        .to_string()
+                })
+                .collect(),
+        )
+    }
+}
+
+fn single_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => Some(ch),
+        _ => None,
+    }
 }
 
 /// The syntax node kinds the modelled shape is built
@@ -2315,11 +3158,41 @@ const MODELLED_NODE_KINDS: &[&str] = &[
 /// (indirect expansion) or must not decode (ANSI-C and
 /// translated quoting, whose escapes can spell a name the
 /// literal text does not show).
+#[derive(Clone)]
 enum WordForm {
     Literal(String),
     Indirect,
     AnsiC,
     Translated,
+}
+
+/// One argument word of a judged builtin, after brace
+/// expansion: bash brace-expands the argument list
+/// before pathname expansion and option parsing, so
+/// the builtin checks judge the expanded sequence
+/// (`printf {-v,pkgrel} 2` is `printf -v pkgrel 2`,
+/// `read -p {prompt,pkgrel}` is a prompt and a
+/// target), while a brace argument that cannot reach
+/// an assigning form (`printf {%s,x} hi`,
+/// `read -p {prompt,x}`) stays modelled on the same
+/// sequence. The raw word is kept for the pathname
+/// judgement, which runs after brace expansion on
+/// each expanded word.
+#[derive(Clone)]
+struct ArgWord<'t> {
+    raw: String,
+    form: WordForm,
+    kind: &'static str,
+    node: Option<tree_sitter::Node<'t>>,
+}
+
+impl ArgWord<'_> {
+    fn literal(&self) -> Option<&str> {
+        match &self.form {
+            WordForm::Literal(text) => Some(text),
+            _ => None,
+        }
+    }
 }
 
 /// Context a node sits in, for assignment judgement: an
@@ -2545,44 +3418,51 @@ impl Scan<'_> {
         }
     }
 
-    /// A dynamic-assignment target (`printf -v`, `read`,
-    /// `mapfile`, `getopts`, `wait -p`): an
-    /// identifier-validated literal name, or an element of
-    /// one whose subscript assigns nothing, is modelled
-    /// unless it names `pkgrel` or a judged special. A
-    /// brace or other expansion spelling refuses as an
-    /// unmodelled word form, because bash expands it
-    /// before the builtin sees the target, and an
-    /// unquoted glob pattern that can match `pkgrel` or
-    /// a judged special name refuses the same way,
+    /// A dynamic-assignment target word (`printf -v`,
+    /// `read`, `mapfile`, `getopts`, `wait -p`), judged
+    /// on the brace-expanded sequence: an
+    /// identifier-validated literal name, or an element
+    /// of one whose subscript assigns nothing, is
+    /// modelled unless it names `pkgrel` or a judged
+    /// special. An unquoted glob pattern that can match
+    /// `pkgrel` or a judged special name refuses,
     /// because bash pathname-expands it first
     /// (`printf -v pkgre[l] 2` with a `pkgrel` file
-    /// present); a quoted or escaped bracket is an
-    /// element subscript and a pattern that cannot match
-    /// in either modelled mode (`pkgre[x]`, `pkgre[!l]`,
-    /// `pkgre[[.].]]`, `other[0]`) stays modelled. An
-    /// indirect or escape-quoted target refuses as its
-    /// class.
-    fn check_target(
+    /// present), and in a position whose element
+    /// subscript bash arithmetic-evaluates (`printf -v`,
+    /// `read`) a pattern that can match an assigning
+    /// element form (`[a-c]*` naming `a[pkgrel=2]`)
+    /// refuses the same way; a quoted or escaped
+    /// bracket is an element subscript and a pattern
+    /// that cannot match in either modelled mode
+    /// (`pkgre[x]`, `pkgre[!l]`, `pkgre[[.].]]`,
+    /// `other[0]`) stays modelled. An indirect or
+    /// escape-quoted target refuses as its class.
+    fn check_target_word(
         &self,
-        node: tree_sitter::Node<'_>,
+        word: &ArgWord<'_>,
         assigned: &'static str,
         indirect: &'static str,
         unmodelled: &'static str,
+        element_assigns: bool,
     ) -> Result<(), BackendError> {
-        let name = self.literal_name(
-            node,
-            "assigned through ANSI-C quoting in a dynamic target",
-            "assigned through translated quoting in a dynamic target",
-            indirect,
-        )?;
-        self.check_target_text(
-            &name,
-            assigned,
-            unmodelled,
-            TargetKind::Assign,
-            Some((self.text(node), "")),
-        )
+        match &word.form {
+            WordForm::Literal(name) => self.check_target_text(
+                name,
+                assigned,
+                unmodelled,
+                TargetKind::Assign,
+                Some((&word.raw, "")),
+                element_assigns,
+            ),
+            WordForm::AnsiC => {
+                Err(self.refuse("assigned through ANSI-C quoting in a dynamic target"))
+            }
+            WordForm::Translated => {
+                Err(self.refuse("assigned through translated quoting in a dynamic target"))
+            }
+            WordForm::Indirect => Err(self.refuse(indirect)),
+        }
     }
 
     /// Judge one target name text. `raw` is the raw word
@@ -2598,25 +3478,27 @@ impl Scan<'_> {
         unmodelled: &'static str,
         kind: TargetKind,
         raw: Option<(&str, &str)>,
+        element_assigns: bool,
     ) -> Result<(), BackendError> {
-        if let Some((raw, prefix)) = raw
-            && glob_name_word_assigns(raw, prefix)
-        {
-            return Err(self.refuse(unmodelled));
+        if let Some((raw, prefix)) = raw {
+            if glob_name_word_assigns(raw, prefix) {
+                return Err(self.refuse(unmodelled));
+            }
+            if element_assigns
+                && glob_can_match_shape(
+                    raw,
+                    &GlobShape::Seq(vec![
+                        GlobShape::LiteralOwned(prefix.to_owned()),
+                        element_assign_shape(),
+                    ]),
+                )
+            {
+                return Err(self.refuse(unmodelled));
+            }
         }
         let (base, subscript) = match name.split_once('[') {
             Some((base, rest)) => match split_subscript(rest) {
                 Some((index, "")) if !index.is_empty() => (base, Some(index)),
-                // A trailing bracket class naming a
-                // bracket (`pkgre[[.].]]`, `pkgre[[]`)
-                // is judged whole, the way the glob
-                // close scan reads it: the subscript
-                // split truncates at the inner `]` and
-                // would refuse a pattern that cannot
-                // match. The class interior is judged
-                // as subscript arithmetic below, so an
-                // assignment spelling inside it
-                // (`a[[x]pkgrel=2]`) still refuses.
                 _ => {
                     let chars: Vec<char> = name.chars().collect();
                     match glob_class_close(&chars, base.chars().count()) {
@@ -3622,6 +4504,100 @@ impl Scan<'_> {
     /// parser split (`declare pkgre{l,}=2` is a name node
     /// beside a concatenation). Merge each run of adjacent
     /// arguments so the word is judged whole.
+    /// The brace-expanded argument words of one node:
+    /// a literal word carrying a brace expansion is
+    /// the sequence bash expands it to, an expansion
+    /// past the word bound is an indirect word the
+    /// option and name checks refuse fail-closed, and
+    /// every other word is itself.
+    fn arg_word<'t>(&self, node: tree_sitter::Node<'t>) -> Vec<ArgWord<'t>> {
+        let raw = self.text(node).to_owned();
+        let form = self.word_form(node);
+        self.brace_expanded(raw, form, node.kind(), Some(node))
+    }
+
+    fn arg_words<'t>(&self, args: &[tree_sitter::Node<'t>]) -> Vec<ArgWord<'t>> {
+        args.iter().flat_map(|arg| self.arg_word(*arg)).collect()
+    }
+
+    /// The brace-expanded merged argument words: a
+    /// merged run is one word bash brace-expands
+    /// whole, quoted parts included.
+    fn merged_arg_words<'t>(&self, args: &[tree_sitter::Node<'t>]) -> Vec<ArgWord<'t>> {
+        self.merged_args(args)
+            .iter()
+            .flat_map(|run| {
+                let raw: String = run.iter().map(|node| self.text(*node)).collect();
+                let form = self.merged_form(run);
+                let kind = run.first().map_or("word", |node| node.kind());
+                let node = if run.len() == 1 { Some(run[0]) } else { None };
+                self.brace_expanded(raw, form, kind, node)
+            })
+            .collect()
+    }
+
+    fn brace_expanded<'t>(
+        &self,
+        raw: String,
+        form: WordForm,
+        kind: &'static str,
+        node: Option<tree_sitter::Node<'t>>,
+    ) -> Vec<ArgWord<'t>> {
+        if !matches!(form, WordForm::Literal(_)) {
+            return vec![ArgWord {
+                raw,
+                form,
+                kind,
+                node,
+            }];
+        }
+        match brace_expand_word(&raw) {
+            Ok(Some(words)) => words
+                .into_iter()
+                .filter(|word| !word.is_empty())
+                .map(classify_expanded_word)
+                .collect(),
+            Ok(None) => vec![ArgWord {
+                raw,
+                form,
+                kind,
+                node,
+            }],
+            Err(()) => vec![ArgWord {
+                raw,
+                form: WordForm::Indirect,
+                kind: "word",
+                node: None,
+            }],
+        }
+    }
+
+    /// Judge a consumed option-argument word
+    /// (`read -p <word>`, `mapfile -d <word>`, a
+    /// `getopts` optstring) for pathname expansion
+    /// shifting a judged name into the target position
+    /// after it: the argument is one word in the
+    /// source, but a pattern matching two filenames
+    /// expands to the argument and a target
+    /// (`read -p [a-z]* x` with `a` and `pkgrel`
+    /// present reads into `pkgrel`). A pattern that
+    /// cannot match a judged name, or matches exactly
+    /// one filename, is the argument it names and
+    /// stays modelled.
+    fn check_consumed_glob(
+        &self,
+        word: &ArgWord<'_>,
+        reason: &'static str,
+    ) -> Result<(), BackendError> {
+        if word.literal().is_some()
+            && glob_multi_match_capable(&word.raw)
+            && glob_name_word_assigns(&word.raw, "")
+        {
+            return Err(self.refuse(reason));
+        }
+        Ok(())
+    }
+
     fn merged_args<'t>(&self, args: &[tree_sitter::Node<'t>]) -> Vec<Vec<tree_sitter::Node<'t>>> {
         let mut merged: Vec<Vec<tree_sitter::Node<'t>>> = Vec::new();
         for arg in args {
@@ -3637,22 +4613,6 @@ impl Scan<'_> {
             }
         }
         merged
-    }
-
-    /// The literal text of one merged argument word, or
-    /// the refusal for an indirect or escape-quoted form.
-    fn merged_literal(
-        &self,
-        run: &[tree_sitter::Node<'_>],
-        ansi: &'static str,
-        translated: &'static str,
-        indirect: &'static str,
-    ) -> Result<String, BackendError> {
-        let mut literal = String::new();
-        for node in run {
-            literal.push_str(&self.literal_name(*node, ansi, translated, indirect)?);
-        }
-        Ok(literal)
     }
 
     /// The modelled form of one merged argument word. A
@@ -3678,97 +4638,92 @@ impl Scan<'_> {
         WordForm::Literal(literal)
     }
 
-    /// Whether one merged escape-quoted word could spell
-    /// the `printf -v` option, judged part by part: a
-    /// literal part contributes its text, an ANSI-C part
-    /// its decoded units (an escape that could decode to
-    /// `-` or `v` is an unknown unit), a translated or
-    /// plain quoted part its literal text, and an
-    /// expansion part an unknown unit that could supply
-    /// the spelling. Judging the raw merged source instead
-    /// would let a quote boundary hide the spelling
-    /// (`$'-'v`, `-$'v'`, `$''-v`, `$"-"v`, `$'-''v'`).
-    /// Only the first two units decide the option
-    /// spelling; a format whose first
-    /// units cannot spell `-v` (`$'%s\n'`) stays modelled.
-    fn merged_could_spell_v(&self, run: &[tree_sitter::Node<'_>]) -> bool {
-        // Flatten concatenations in source order; a `$`
-        // word directly before a string is the translated
-        // quoting marker, not a character of the word.
-        let mut parts: Vec<tree_sitter::Node<'_>> = Vec::new();
-        let mut stack: Vec<tree_sitter::Node<'_>> = run.iter().rev().copied().collect();
-        while let Some(node) = stack.pop() {
-            if matches!(node.kind(), "concatenation" | "command_name") {
-                stack.extend(self.named_children(node).into_iter().rev());
-            } else {
-                parts.push(node);
-            }
-        }
+    /// Whether one escape-quoted word could spell the
+    /// `printf -v` option, judged part by part on its
+    /// raw text: a literal part contributes its text,
+    /// an ANSI-C part its decoded units (an escape that
+    /// could decode to `-` or `v` is an unknown unit),
+    /// a translated or plain quoted part its literal
+    /// text, and an expansion part an unknown unit that
+    /// could supply the spelling. Judging the raw
+    /// source instead would let a quote boundary hide
+    /// the spelling (`$'-'v`, `-$'v'`, `$''-v`,
+    /// `$"-"v`, `$'-''v'`). Only the first two units
+    /// decide the option spelling; a format whose first
+    /// units cannot spell `-v` (`$'%s\n'`) stays
+    /// modelled.
+    fn word_could_spell_v(&self, word: &ArgWord<'_>) -> bool {
+        let raw = &word.raw;
+        let bytes = raw.as_bytes();
         let mut units: Vec<Option<char>> = Vec::new();
-        for (position, node) in parts.iter().enumerate() {
-            if units.len() >= 2 {
-                break;
-            }
-            match node.kind() {
-                "ansi_c_string" => {
-                    let text = self.text(*node);
-                    let content = text
-                        .strip_prefix("$'")
-                        .and_then(|rest| rest.strip_suffix('\''))
-                        .unwrap_or(text);
-                    units.extend(ansi_c_units(content));
-                }
-                "translated_string" | "string" => {
-                    if self
-                        .named_children(*node)
-                        .iter()
-                        .any(|child| child.kind() != "string_content")
-                    {
-                        units.push(None);
+        let mut index = 0;
+        while index < bytes.len() && units.len() < 2 {
+            match bytes[index] {
+                b'\\' => {
+                    if let Some(next) = raw[index + 1..].chars().next() {
+                        if next != '\n' {
+                            units.push(Some(next));
+                        }
+                        index += 1 + next.len_utf8();
                     } else {
-                        let text = self.text(*node);
-                        let inner = text
-                            .strip_prefix("$\"")
-                            .or_else(|| text.strip_prefix('"'))
-                            .and_then(|rest| rest.strip_suffix('"'))
-                            .unwrap_or(text);
-                        units.extend(unescape(inner).chars().map(Some));
+                        index += 1;
                     }
                 }
-                "raw_string" => {
-                    let text = self.text(*node);
-                    let inner = text
-                        .strip_prefix('\'')
-                        .and_then(|rest| rest.strip_suffix('\''))
-                        .unwrap_or(text);
-                    units.extend(inner.chars().map(Some));
+                b'\'' => {
+                    index += 1;
+                    while index < bytes.len() && bytes[index] != b'\'' && units.len() < 2 {
+                        let ch = raw[index..].chars().next().unwrap_or('?');
+                        units.push(Some(ch));
+                        index += ch.len_utf8();
+                    }
+                    while index < bytes.len() && bytes[index] != b'\'' {
+                        index += 1;
+                    }
+                    index += 1;
                 }
-                "expansion"
-                | "simple_expansion"
-                | "command_substitution"
-                | "arithmetic_expansion"
-                | "process_substitution" => units.push(None),
+                b'"' => {
+                    index += 1;
+                    while index < bytes.len() && bytes[index] != b'"' && units.len() < 2 {
+                        if bytes[index] == b'$' || bytes[index] == b'`' {
+                            units.push(None);
+                            index = span_end(raw, index).unwrap_or(bytes.len());
+                        } else if bytes[index] == b'\\'
+                            && matches!(bytes.get(index + 1), Some(b'$' | b'`' | b'"' | b'\\'))
+                        {
+                            units.push(Some(bytes[index + 1] as char));
+                            index += 2;
+                        } else {
+                            let ch = raw[index..].chars().next().unwrap_or('?');
+                            units.push(Some(ch));
+                            index += ch.len_utf8();
+                        }
+                    }
+                    while index < bytes.len() && bytes[index] != b'"' {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+                b'$' if bytes.get(index + 1) == Some(&b'\'') => {
+                    let end = span_end(raw, index).unwrap_or(bytes.len());
+                    let content = raw[index + 2..end.saturating_sub(1)].to_owned();
+                    units.extend(ansi_c_units(&content));
+                    index = end;
+                }
+                b'$' if bytes.get(index + 1) == Some(&b'"') => {
+                    index += 1;
+                }
+                b'$' | b'`' => {
+                    units.push(None);
+                    index = span_end(raw, index).unwrap_or(bytes.len());
+                }
                 _ => {
-                    let text = self.text(*node);
-                    if text == "$"
-                        && parts
-                            .get(position + 1)
-                            .is_some_and(|next| next.kind() == "string")
-                    {
-                        continue;
-                    }
-                    if text.contains('$') {
-                        units.push(None);
-                    } else {
-                        units.extend(unescape(text).chars().map(Some));
-                    }
+                    let ch = raw[index..].chars().next().unwrap_or('?');
+                    units.push(Some(ch));
+                    index += ch.len_utf8();
                 }
             }
         }
         units.truncate(2);
-        // An unknown unit can supply one or both wanted
-        // characters, so a lone unknown unit could still
-        // spell `-v` whole.
         matches!(units.first(), Some(None) | Some(Some('-')))
             && (matches!(units.get(1), Some(None) | Some(Some('v')))
                 || (units.len() == 1 && units[0].is_none()))
@@ -3776,22 +4731,25 @@ impl Scan<'_> {
 
     /// A declaration command (`declare`, `typeset`,
     /// `local`, `export`, `readonly`) in the modelled
-    /// shape: modelled attribute flags only, and every
-    /// name an identifier-validated literal, an element of
-    /// one, or an assignment to one. Naming `pkgrel`, a
-    /// nameref to `pkgrel` or to a judged special or
-    /// through an indirect or unmodelled name, a
-    /// targetless nameref (whose target was set
+    /// shape, judged on the brace-expanded argument
+    /// sequence (`declare {-i,x}` enables the integer
+    /// attribute on `x`, `declare {x,y}` declares two
+    /// names): modelled attribute flags only, and every
+    /// name an identifier-validated literal, an element
+    /// of one, or an assignment to one. Naming
+    /// `pkgrel`, a nameref to `pkgrel` or to a judged
+    /// special or through an indirect or unmodelled
+    /// name, a targetless nameref (whose target was set
     /// earlier), an integer or trace attribute (whose
     /// values arithmetic-evaluate or run a trap), a
     /// name word whose unquoted glob pattern can match
-    /// `pkgrel` or a judged special, a literal value
-    /// assigned to a judged special that assigns
-    /// `pkgrel`, or an unmodelled flag refuses.
-    /// Declarations of other names are modelled, and an
-    /// assignment-like declaration word is not
-    /// pathname-expanded (`declare pkgre[l]=2` names the
-    /// element).
+    /// `pkgrel`, a judged special, or an assignment
+    /// word naming one, a literal value assigned to a
+    /// judged special that assigns `pkgrel`, or an
+    /// unmodelled flag refuses. Declarations of other
+    /// names are modelled, and an assignment-like
+    /// declaration word is not pathname-expanded
+    /// (`declare pkgre[l]=2` names the element).
     fn check_declaration(
         &self,
         keyword: &str,
@@ -3806,10 +4764,11 @@ impl Scan<'_> {
         };
         let mut nameref = false;
         let mut options = true;
-        for run in self.merged_args(args) {
-            let first = run[0];
-            if run.len() == 1 && first.kind() == "variable_assignment" {
-                let name = first
+        for word in self.merged_arg_words(args) {
+            if word.kind == "variable_assignment"
+                && let Some(node) = word.node
+            {
+                let name = node
                     .child_by_field_name("name")
                     .map(|name| self.text(name))
                     .unwrap_or_default();
@@ -3822,7 +4781,7 @@ impl Scan<'_> {
                 if base == "pkgrel" {
                     return Err(self.refuse(assigned));
                 }
-                if nameref && let Some(value) = first.child_by_field_name("value") {
+                if nameref && let Some(value) = node.child_by_field_name("value") {
                     let target = self.literal_name(
                         value,
                         "assigned through an ANSI-C nameref",
@@ -3835,17 +4794,27 @@ impl Scan<'_> {
                         "assigned through an unmodelled word form in a nameref",
                         TargetKind::Nameref,
                         None,
+                        false,
                     )?;
                 }
                 options = false;
                 continue;
             }
-            let name = self.merged_literal(
-                &run,
-                "assigned through ANSI-C quoting in a declaration",
-                "assigned through translated quoting in a declaration",
-                "assigned through an indirect declaration",
-            )?;
+            if word.raw.contains("\\\n") || word.raw.contains("\\\r\n") {
+                return Err(self.refuse("joined by a continuation splitting a word"));
+            }
+            let name = match &word.form {
+                WordForm::Literal(text) => text.clone(),
+                WordForm::AnsiC => {
+                    return Err(self.refuse("assigned through ANSI-C quoting in a declaration"));
+                }
+                WordForm::Translated => {
+                    return Err(self.refuse("assigned through translated quoting in a declaration"));
+                }
+                WordForm::Indirect => {
+                    return Err(self.refuse("assigned through an indirect declaration"));
+                }
+            };
             if options && name == "--" {
                 options = false;
                 continue;
@@ -3866,14 +4835,6 @@ impl Scan<'_> {
                         ),
                     };
                     if !modelled {
-                        // The integer attribute
-                        // arithmetic-evaluates later values
-                        // (`declare -i x; x=pkgrel=2`) and
-                        // the trace attribute runs the DEBUG
-                        // trap; every other unmodelled flag
-                        // refuses the same way. Removing a
-                        // known attribute (`declare +i`) is
-                        // modelled.
                         let removing_known = !enabling
                             && matches!(keyword, "declare" | "typeset" | "local")
                             && matches!(flag, 'i' | 't');
@@ -3891,13 +4852,6 @@ impl Scan<'_> {
                 continue;
             }
             options = false;
-            // A name, an element, or an assignment word
-            // (`declare 'x=2'` reached as one literal). An
-            // assignment word's subscript is arithmetic
-            // text (`declare "a[pkgrel=2]=99"` assigns,
-            // where the unquoted form refuses through the
-            // subscript node), judged the same way as an
-            // assignment word after `time`.
             let base = name
                 .split(['[', '='])
                 .next()
@@ -3913,23 +4867,21 @@ impl Scan<'_> {
             }
             // A declaration name word is pathname-expanded
             // before the builtin sees it (`readonly
-            // pkgre[l]` makes `pkgrel` readonly); an
-            // assignment word carries its operator in the
-            // pattern and cannot match a bare name, and
-            // bash does not pathname-expand it.
-            let raw: String = run.iter().map(|node| self.text(*node)).collect();
-            if glob_name_word_assigns(&raw, "") {
+            // pkgre[l]` makes `pkgrel` readonly, a pattern
+            // matching an assignment word assigns through
+            // it); an assignment-like word in the source
+            // is not pathname-expanded and names its
+            // element.
+            if assignment_word_name(&word.raw).is_none()
+                && (glob_name_word_assigns(&word.raw, "")
+                    || glob_can_match_shape(&word.raw, &assignment_shape()))
+            {
                 return Err(
                     self.refuse("assigned through an unmodelled word form in a declaration")
                 );
             }
             self.judge_assignment_word_subscript(&name)?;
             if !nameref && judged_special_name(base) {
-                // A quoted declaration assignment word
-                // (`declare 'PS4=$((pkgrel=2)) '`) reaches
-                // the scan as one decoded literal; judge
-                // its value part the same way an unquoted
-                // assignment is judged.
                 let rest = &name[base.len()..];
                 let rest = match rest.strip_prefix('[') {
                     Some(subscript) => split_subscript(subscript).map_or(rest, |(_, tail)| tail),
@@ -3940,10 +4892,6 @@ impl Scan<'_> {
                 }
             }
             if nameref {
-                // `declare -n r` after `r=pkgrel` makes
-                // `r` a nameref to pkgrel, and a nameref
-                // assignment word names its target in the
-                // value the same way.
                 if let Some((_, target)) = name.split_once('=') {
                     self.check_target_text(
                         target,
@@ -3951,6 +4899,7 @@ impl Scan<'_> {
                         "assigned through an unmodelled word form in a nameref",
                         TargetKind::Nameref,
                         None,
+                        false,
                     )?;
                 } else {
                     return Err(self.refuse("assigned through a declare nameref"));
@@ -3960,21 +4909,29 @@ impl Scan<'_> {
         Ok(())
     }
 
-    /// `unset` in the modelled shape: modelled flags only
-    /// and every name an identifier-validated literal or
-    /// element. Unsetting `pkgrel`, or unsetting through
-    /// an indirect, escape-quoted, or unmodelled name,
-    /// refuses: a later default assignment would set the
-    /// value the stamp cannot see.
+    /// `unset` in the modelled shape, judged on the
+    /// brace-expanded argument sequence
+    /// (`unset {-v,pkgrel}` unsets `pkgrel`): modelled
+    /// flags only and every name an
+    /// identifier-validated literal or element.
+    /// Unsetting `pkgrel`, or unsetting through an
+    /// indirect, escape-quoted, or unmodelled name,
+    /// refuses: a later default assignment would set
+    /// the value the stamp cannot see.
     fn check_unset(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
         let mut options = true;
-        for run in self.merged_args(args) {
-            let name = self.merged_literal(
-                &run,
-                "unset through ANSI-C quoting",
-                "unset through translated quoting",
-                "unset through an indirect name",
-            )?;
+        for word in self.merged_arg_words(args) {
+            if word.raw.contains("\\\n") || word.raw.contains("\\\r\n") {
+                return Err(self.refuse("joined by a continuation splitting a word"));
+            }
+            let name = match &word.form {
+                WordForm::Literal(text) => text.clone(),
+                WordForm::AnsiC => return Err(self.refuse("unset through ANSI-C quoting")),
+                WordForm::Translated => {
+                    return Err(self.refuse("unset through translated quoting"));
+                }
+                WordForm::Indirect => return Err(self.refuse("unset through an indirect name")),
+            };
             if options && name == "--" {
                 options = false;
                 continue;
@@ -3989,13 +4946,13 @@ impl Scan<'_> {
                 continue;
             }
             options = false;
-            let raw: String = run.iter().map(|node| self.text(*node)).collect();
             self.check_target_text(
                 &name,
                 "unset before assignment",
                 "unset through an unmodelled word form",
                 TargetKind::Unset,
-                Some((&raw, "")),
+                Some((&word.raw, "")),
+                true,
             )?;
         }
         Ok(())
@@ -4242,15 +5199,32 @@ impl Scan<'_> {
             "printf" => self.check_printf(rest),
             "read" => self.check_read(rest),
             "mapfile" | "readarray" => self.check_mapfile(&name, rest),
-            "getopts" => match rest.get(1) {
-                Some(target) => self.check_target(
-                    *target,
-                    "assigned through getopts",
-                    "assigned through an indirect getopts target",
-                    "assigned through an unmodelled word form in a getopts target",
-                ),
-                None => Ok(()),
-            },
+            "getopts" => {
+                // The optstring is a consumed word: brace
+                // expansion there shifts a target into
+                // the name position (`getopts {a,pkgrel}
+                // x`), and a glob pattern there that can
+                // shift a judged name into it refuses the
+                // same way a consumed option argument
+                // does.
+                let words = self.arg_words(rest);
+                if let Some(optstring) = words.first() {
+                    self.check_consumed_glob(
+                        optstring,
+                        "assigned through an unmodelled getopts optstring",
+                    )?;
+                }
+                match words.get(1) {
+                    Some(target) => self.check_target_word(
+                        target,
+                        "assigned through getopts",
+                        "assigned through an indirect getopts target",
+                        "assigned through an unmodelled word form in a getopts target",
+                        false,
+                    ),
+                    None => Ok(()),
+                }
+            }
             "let" => {
                 for arg in rest {
                     let text = self.literal_name(
@@ -4295,114 +5269,106 @@ impl Scan<'_> {
         }
     }
 
-    /// The `test` builtin and its `[` command form in the
-    /// modelled shape. Integer comparison operands are
-    /// not arithmetic-evaluated by `test` (unlike
-    /// `[[ ... ]]`), but a `-v` operand subscript is, in
-    /// every spelling that parses as a command
-    /// (`test -v a[pkgrel=2]`, `test -v "a[pkgrel=2]"`).
-    /// An indirect or escape-quoted word in operator
-    /// position that could spell `-v` before an operand
-    /// refuses; ordinary string comparisons and reads
-    /// stay modelled.
+    /// The `test` builtin and its `[` command form in
+    /// the modelled shape, judged on the brace-expanded
+    /// argument sequence (`test {-v,a[pkgrel=2]}`
+    /// assigns through the operand subscript). Integer
+    /// comparison operands are not arithmetic-evaluated
+    /// by `test` (unlike `[[ ... ]]`), but a `-v`
+    /// operand subscript is, in every spelling that
+    /// parses as a command (`test -v a[pkgrel=2]`,
+    /// `test -v "a[pkgrel=2]"`), and a glob operand
+    /// pattern that can match an assigning element
+    /// form refuses the same way. An operator word
+    /// whose pattern can match `-v` judges its operand
+    /// the same way, and a pattern that can also match
+    /// the assigning operand itself supplies both
+    /// words from one expansion (`test [-a]*` with
+    /// `-v` and `a[pkgrel=2]` present). An indirect or
+    /// escape-quoted word in operator position that
+    /// could spell `-v` before an operand refuses;
+    /// ordinary string comparisons and reads stay
+    /// modelled.
     fn check_test(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
-        let runs = self.merged_args(args);
-        let literal = |run: &[tree_sitter::Node<'_>]| -> Option<String> {
-            match self.merged_form(run) {
-                WordForm::Literal(text) => Some(text),
-                _ => None,
+        let words = self.merged_arg_words(args);
+        let comparison = |word: Option<&ArgWord<'_>>| {
+            matches!(
+                word.and_then(ArgWord::literal),
+                Some("=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")
+            )
+        };
+        let judge_operand = |operand: &ArgWord<'_>| -> Result<(), BackendError> {
+            match &operand.form {
+                WordForm::Literal(text) => {
+                    if glob_can_match_shape(&operand.raw, &element_assign_shape()) {
+                        return Err(self.refuse("assigned through an unmodelled test option"));
+                    }
+                    if let Some((_, rest)) = text.split_once('[') {
+                        let element = split_subscript(rest).map_or(rest, |(index, _)| index);
+                        self.judge_arithmetic_text(
+                            element,
+                            "assigned by arithmetic in a test command",
+                        )?;
+                    }
+                    Ok(())
+                }
+                WordForm::AnsiC => {
+                    Err(self.refuse("assigned through ANSI-C quoting in a test -v operand"))
+                }
+                WordForm::Translated => {
+                    Err(self.refuse("assigned through translated quoting in a test -v operand"))
+                }
+                WordForm::Indirect => {
+                    Err(self.refuse("assigned through an indirect test -v operand"))
+                }
             }
         };
-        for (index, run) in runs.iter().enumerate() {
-            match literal(run) {
-                Some(text) if text == "-v" => {
-                    if let Some(operand) = runs.get(index + 1)
-                        && !matches!(
-                            literal(operand).as_deref(),
-                            Some("=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")
-                        )
+        for (index, word) in words.iter().enumerate() {
+            let operator_position =
+                index == 0 || matches!(words[index - 1].literal(), Some("!" | "-a" | "-o" | "("));
+            match word.literal() {
+                Some("-v") => {
+                    if let Some(operand) = words.get(index + 1)
+                        && !comparison(Some(operand))
                     {
-                        // The operand is one merged word;
-                        // judge its literal text or refuse
-                        // its form, as in `[[ -v ... ]]`.
-                        match literal(operand) {
-                            Some(text) => {
-                                if let Some((_, rest)) = text.split_once('[') {
-                                    let element =
-                                        split_subscript(rest).map_or(rest, |(index, _)| index);
-                                    self.judge_arithmetic_text(
-                                        element,
-                                        "assigned by arithmetic in a test command",
-                                    )?;
-                                }
-                            }
-                            None => {
-                                return Err(self.refuse(match self.merged_form(operand) {
-                                    WordForm::AnsiC => {
-                                        "assigned through ANSI-C quoting in a test -v operand"
-                                    }
-                                    WordForm::Translated => {
-                                        "assigned through translated quoting in a test -v operand"
-                                    }
-                                    _ => "assigned through an indirect test -v operand",
-                                }));
-                            }
-                        }
+                        judge_operand(operand)?;
                     }
                 }
                 Some(_) => {
-                    // The operator word is
-                    // pathname-expanded before `test`
-                    // parses it: a pattern that can
-                    // match `-v` in operator position
-                    // (`test [-]v 'a[pkgrel=2]'`) judges
-                    // its operand the same way.
-                    let operator_position = index == 0
-                        || matches!(
-                            literal(&runs[index - 1]).as_deref(),
-                            Some("!" | "-a" | "-o" | "(")
-                        );
-                    let raw: String = run.iter().map(|node| self.text(*node)).collect();
-                    if operator_position
-                        && glob_word_can_match(&raw, "-v")
-                        && let Some(operand) = runs.get(index + 1)
-                        && !matches!(
-                            literal(operand).as_deref(),
-                            Some("=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")
-                        )
-                    {
-                        match literal(operand) {
-                            Some(text) => {
-                                if let Some((_, rest)) = text.split_once('[') {
-                                    let element =
-                                        split_subscript(rest).map_or(rest, |(index, _)| index);
-                                    self.judge_arithmetic_text(
-                                        element,
-                                        "assigned by arithmetic in a test command",
-                                    )?;
+                    if operator_position && glob_word_can_match(&word.raw, "-v") {
+                        match words.get(index + 1) {
+                            None => {
+                                if glob_can_match_shape(&word.raw, &element_assign_shape()) {
+                                    return Err(
+                                        self.refuse("assigned through an unmodelled test option")
+                                    );
                                 }
                             }
-                            None => {
-                                return Err(
-                                    self.refuse("assigned through an unmodelled test option")
-                                );
+                            Some(operand)
+                                if matches!(operand.literal(), Some("-a" | "-o" | ")" | "]")) =>
+                            {
+                                if glob_can_match_shape(&word.raw, &element_assign_shape()) {
+                                    return Err(
+                                        self.refuse("assigned through an unmodelled test option")
+                                    );
+                                }
                             }
+                            Some(operand) if !comparison(Some(operand)) => match &operand.form {
+                                WordForm::Literal(_) => judge_operand(operand)?,
+                                _ => {
+                                    return Err(
+                                        self.refuse("assigned through an unmodelled test option")
+                                    );
+                                }
+                            },
+                            Some(_) => {}
                         }
                     }
                 }
                 None => {
-                    // A word the scan cannot read in
-                    // operator position (first, or after
-                    // `!`, `-a`, `-o`, or `(`) followed by
-                    // an operand could spell `-v`.
-                    let operator_position = index == 0
-                        || matches!(
-                            literal(&runs[index - 1]).as_deref(),
-                            Some("!" | "-a" | "-o" | "(")
-                        );
-                    let followed_by_operand = runs.get(index + 1).is_some_and(|next| {
+                    let followed_by_operand = words.get(index + 1).is_some_and(|next| {
                         !matches!(
-                            literal(next).as_deref(),
+                            next.literal(),
                             Some(
                                 "=" | "=="
                                     | "!="
@@ -4418,9 +5384,9 @@ impl Scan<'_> {
                             )
                         )
                     });
-                    let operand_ends = runs.get(index + 2).is_none_or(|next| {
-                        matches!(literal(next).as_deref(), Some("-a" | "-o" | ")"))
-                    });
+                    let operand_ends = words
+                        .get(index + 2)
+                        .is_none_or(|next| matches!(next.literal(), Some("-a" | "-o" | ")")));
                     if operator_position && followed_by_operand && operand_ends {
                         return Err(self.refuse("assigned through an unmodelled test option"));
                     }
@@ -4430,28 +5396,31 @@ impl Scan<'_> {
         Ok(())
     }
 
-    /// `wait` in the modelled shape: `-f` and `-n` are
-    /// modelled, a `-p` target is an identifier-validated
-    /// name other than `pkgrel`, and a jobspec argument
-    /// is data. An expansion in option position, a glob
-    /// pattern there that can match the `-p` form, or an
-    /// unmodelled option refuses.
+    /// `wait` in the modelled shape, judged on the
+    /// brace-expanded argument sequence
+    /// (`wait {-p,pkgrel}` unsets `pkgrel`): `-f` and
+    /// `-n` are modelled in any repeated cluster, a
+    /// `-p` target is an identifier-validated name
+    /// other than `pkgrel`, and a jobspec argument is
+    /// data. An expansion in option position, a glob
+    /// pattern there that can match the `-p` cluster
+    /// grammar (`-[nf]*p` separate with a target after
+    /// it or supplied by the same expansion, attached
+    /// naming a judged name), or an unmodelled option
+    /// refuses. A pattern that cannot match either
+    /// form is a jobspec and stays modelled.
     fn check_wait(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
+        let words = self.arg_words(args);
         let mut index = 0;
         let mut options = true;
-        while index < args.len() {
-            let arg = args[index];
-            let Some(text) = self.literal_arg(arg) else {
-                // A quoted expansion is one jobspec word
-                // (`wait "$pid"`); followed by a literal
-                // name it could be `-p` naming that target,
-                // and an unquoted expansion splits into
-                // options. Both refuse.
-                let followed_by_name = args
+        while index < words.len() {
+            let word = &words[index];
+            let Some(text) = word.literal().map(str::to_owned) else {
+                let followed_by_name = words
                     .get(index + 1)
-                    .and_then(|next| self.literal_arg(*next))
-                    .is_some_and(|next| is_identifier(&next));
-                if arg.kind() != "string" || followed_by_name {
+                    .and_then(ArgWord::literal)
+                    .is_some_and(is_identifier);
+                if word.kind != "string" || followed_by_name {
                     return Err(self.refuse("assigned through an unmodelled wait option"));
                 }
                 index += 1;
@@ -4471,12 +5440,13 @@ impl Scan<'_> {
                         'p' => {
                             let attached = &cluster[position + option.len_utf8()..];
                             if attached.is_empty() {
-                                if let Some(target) = args.get(index + 1) {
-                                    self.check_target(
-                                        *target,
+                                if let Some(target) = words.get(index + 1) {
+                                    self.check_target_word(
+                                        target,
                                         "assigned through wait",
                                         "assigned through an indirect wait target",
                                         "assigned through an unmodelled word form in a wait target",
+                                        false,
                                     )?;
                                 }
                                 consumed_next = true;
@@ -4486,7 +5456,8 @@ impl Scan<'_> {
                                     "assigned through wait",
                                     "assigned through an unmodelled word form in a wait target",
                                     TargetKind::Assign,
-                                    Some((self.text(arg), &text[..text.len() - attached.len()])),
+                                    Some((&word.raw, &text[..text.len() - attached.len()])),
+                                    false,
                                 )?;
                             }
                             break;
@@ -4500,24 +5471,21 @@ impl Scan<'_> {
                 continue;
             }
             if options {
-                // The jobspec word is pathname-expanded
-                // before option parsing: a pattern that
-                // can match a `-p` cluster, separate
-                // with a target after it or attached
-                // naming a judged name, assigns
-                // (`wait [-]ppkgrel`). A pattern that
-                // cannot match either form is a jobspec
-                // and stays modelled.
-                let separate: &[&str] = if index + 1 < args.len() {
-                    &["-p", "-np", "-fp", "-nfp", "-fnp"]
-                } else {
-                    &[]
-                };
-                if glob_option_word_assigns(
-                    self.text(arg),
-                    separate,
-                    &["-p", "-np", "-fp", "-nfp", "-fnp"],
-                ) {
+                let separate_shape = GlobShape::Seq(vec![
+                    GlobShape::Literal("-"),
+                    GlobShape::Star(Box::new(GlobShape::OneOf("nf"))),
+                    GlobShape::Literal("p"),
+                ]);
+                let attached_shape = GlobShape::Seq(vec![
+                    GlobShape::Literal("-"),
+                    GlobShape::Star(Box::new(GlobShape::OneOf("nf"))),
+                    GlobShape::Literal("p"),
+                    judged_name_shape(),
+                ]);
+                if glob_can_match_shape(&word.raw, &attached_shape)
+                    || (glob_can_match_shape(&word.raw, &separate_shape)
+                        && (index + 1 < words.len() || glob_name_word_assigns(&word.raw, "")))
+                {
                     return Err(self.refuse("assigned through an unmodelled wait option"));
                 }
             }
@@ -4527,18 +5495,24 @@ impl Scan<'_> {
         Ok(())
     }
 
-    /// `jobs` in the modelled shape: listing options and
-    /// jobspec arguments are modelled; `-x`, which runs a
-    /// command per job, an expansion in option position,
-    /// a glob pattern there that can match `-x`, and an
-    /// unmodelled option refuse.
+    /// `jobs` in the modelled shape, judged on the
+    /// brace-expanded argument sequence
+    /// (`jobs {-x,printf,-v,pkgrel,2}` runs the
+    /// command): listing options and jobspec arguments
+    /// are modelled; `-x` in any repeated cluster,
+    /// which runs a command per job, an expansion in
+    /// option position, a glob pattern there that can
+    /// match the `-x` cluster grammar with a command
+    /// after it or supplied by the same expansion, and
+    /// an unmodelled option refuse.
     fn check_jobs(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
+        let words = self.arg_words(args);
         let mut index = 0;
         let mut options = true;
-        while index < args.len() {
-            let arg = args[index];
-            let Some(text) = self.literal_arg(arg) else {
-                if arg.kind() != "string" || index + 1 < args.len() {
+        while index < words.len() {
+            let word = &words[index];
+            let Some(text) = word.literal().map(str::to_owned) else {
+                if word.kind != "string" || index + 1 < words.len() {
                     return Err(self.refuse("assigned through an unmodelled jobs option"));
                 }
                 index += 1;
@@ -4563,14 +5537,17 @@ impl Scan<'_> {
                 continue;
             }
             if options
-                && index + 1 < args.len()
-                && glob_option_word_assigns(self.text(arg), &["-x"], &[])
+                && glob_can_match_shape(
+                    &word.raw,
+                    &GlobShape::Seq(vec![
+                        GlobShape::Literal("-"),
+                        GlobShape::Plus(Box::new(GlobShape::Literal("x"))),
+                    ]),
+                )
+                && (index + 1 < words.len()
+                    || (glob_word_can_match(&word.raw, "declare")
+                        && glob_word_can_match(&word.raw, "pkgrel=2")))
             {
-                // The jobspec word is pathname-expanded
-                // before option parsing: a pattern that
-                // can match `-x` with a command after it
-                // runs that command (`jobs [-]x printf
-                // -v pkgrel 2`).
                 return Err(self.refuse("assigned through jobs -x"));
             }
             options = false;
@@ -4579,15 +5556,22 @@ impl Scan<'_> {
         Ok(())
     }
 
-    /// `set` in the modelled shape: enabling a modelled
-    /// mode (`-e`, `-u`, `-x`, `-o pipefail`, and the
-    /// other modes that neither assign nor change how
-    /// assignments and command words are read) and
-    /// disabling any known mode are modelled, as are
-    /// positional arguments after `--` or a first
-    /// positional word. Enabling POSIX, keyword, monitor,
-    /// noexec, privileged, trace, or any other unmodelled
-    /// mode, and an expansion in option position, refuse.
+    /// `set` in the modelled shape, judged on the
+    /// brace-expanded argument sequence
+    /// (`set {-o,posix}` enables the mode): enabling a
+    /// modelled mode (`-e`, `-u`, `-x`, `-o pipefail`,
+    /// and the other modes that neither assign nor
+    /// change how assignments and command words are
+    /// read) and disabling any known mode are
+    /// modelled, as are positional arguments after
+    /// `--` or a first positional word. Enabling
+    /// POSIX, keyword, monitor, noexec, privileged,
+    /// trace, or any other unmodelled mode, an
+    /// expansion in option position, and a glob
+    /// pattern there that can match an unmodelled
+    /// cluster or an `-o` cluster whose mode name
+    /// follows it or is supplied by the same expansion
+    /// refuse.
     fn check_set(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
         const MODELLED: &[char] = &['a', 'b', 'B', 'C', 'e', 'f', 'h', 'P', 'u', 'v', 'x'];
         const KNOWN: &[char] = &[
@@ -4637,10 +5621,11 @@ impl Scan<'_> {
             "vi",
             "xtrace",
         ];
+        let words = self.arg_words(args);
         let mut index = 0;
-        while index < args.len() {
-            let arg = args[index];
-            let Some(text) = self.literal_arg(arg) else {
+        while index < words.len() {
+            let word = &words[index];
+            let Some(text) = word.literal().map(str::to_owned) else {
                 return Err(self.refuse("assigned through an unmodelled shell mode"));
             };
             if text == "--" || text == "-" || text == "+" {
@@ -4655,15 +5640,14 @@ impl Scan<'_> {
                         if position + option.len_utf8() != cluster.len() {
                             return Err(self.refuse("assigned through an unmodelled shell mode"));
                         }
-                        // `set -o` with no name prints the modes.
-                        if let Some(next) = args.get(index + 1) {
-                            let Some(option_name) = self.literal_arg(*next) else {
+                        if let Some(next) = words.get(index + 1) {
+                            let Some(option_name) = next.literal() else {
                                 return Err(
                                     self.refuse("assigned through an unmodelled shell mode")
                                 );
                             };
-                            if !KNOWN_OPTIONS.contains(&option_name.as_str())
-                                || (enabling && !MODELLED_OPTIONS.contains(&option_name.as_str()))
+                            if !KNOWN_OPTIONS.contains(&option_name)
+                                || (enabling && !MODELLED_OPTIONS.contains(&option_name))
                             {
                                 return Err(
                                     self.refuse("assigned through an unmodelled shell mode")
@@ -4680,20 +5664,61 @@ impl Scan<'_> {
                 index += if consumed_next { 2 } else { 1 };
                 continue;
             }
-            // A first positional word ends option parsing;
-            // the rest set positional parameters.
+            // A first positional word ends option parsing,
+            // unless the word is a pattern that can
+            // expand into an option cluster first: a
+            // cluster carrying an unmodelled enabling
+            // flag, or an `-o` cluster whose unmodelled
+            // mode name follows it or matches the same
+            // pattern (`set *o posix`, `set *`).
+            let unmodelled_cluster = GlobShape::Seq(vec![
+                GlobShape::Literal("-"),
+                GlobShape::Star(Box::new(GlobShape::OneOf("abBCEefhHkmnPptTuvx"))),
+                GlobShape::OneOf("EHkmnptT"),
+                GlobShape::Star(Box::new(GlobShape::OneOf("abBCEefhHkmnPptTuvxo"))),
+            ]);
+            let o_cluster = GlobShape::Seq(vec![
+                GlobShape::Literal("-"),
+                GlobShape::Star(Box::new(GlobShape::OneOf("abBCEefhHkmnPptTuvx"))),
+                GlobShape::Literal("o"),
+            ]);
+            let unmodelled_names: Vec<&&str> = KNOWN_OPTIONS
+                .iter()
+                .filter(|name| !MODELLED_OPTIONS.contains(name))
+                .collect();
+            if glob_can_match_shape(&word.raw, &unmodelled_cluster)
+                || (glob_can_match_shape(&word.raw, &o_cluster)
+                    && (unmodelled_names
+                        .iter()
+                        .any(|name| glob_word_can_match(&word.raw, name))
+                        || words.get(index + 1).is_some_and(|next| {
+                            next.literal().is_some_and(|name| {
+                                unmodelled_names.iter().any(|known| **known == name)
+                            }) || unmodelled_names
+                                .iter()
+                                .any(|name| glob_word_can_match(&next.raw, name))
+                        })))
+            {
+                return Err(self.refuse("assigned through an unmodelled shell mode"));
+            }
             return Ok(());
         }
         Ok(())
     }
 
-    /// `shopt` in the modelled shape: enabling a modelled
-    /// glob or match mode, disabling any mode, and
-    /// printing or querying modes are modelled. Enabling
-    /// alias expansion, lastpipe, sourcepath, or any
-    /// other unmodelled mode, and an expansion in option
-    /// or name position, refuse. `-o` names are judged
-    /// as `set` modes.
+    /// `shopt` in the modelled shape, judged on the
+    /// brace-expanded argument sequence
+    /// (`shopt {-s,lastpipe}` enables the mode):
+    /// enabling a modelled glob or match mode,
+    /// disabling any mode, and printing or querying
+    /// modes are modelled. Enabling alias expansion,
+    /// lastpipe, sourcepath, or any other unmodelled
+    /// mode, an expansion in option or name position,
+    /// and a glob pattern in option position that can
+    /// match an enabling cluster whose unmodelled mode
+    /// name follows it or is supplied by the same
+    /// expansion refuse. `-o` names are judged as
+    /// `set` modes.
     fn check_shopt(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
         const MODELLED: &[&str] = &[
             "dotglob",
@@ -4704,11 +5729,67 @@ impl Scan<'_> {
             "nocasematch",
             "nullglob",
         ];
+        const UNMODELLED: &[&str] = &[
+            "autocd",
+            "cdable_vars",
+            "cdspell",
+            "checkhash",
+            "checkjobs",
+            "checkwinsize",
+            "cmdhist",
+            "complete_fullquote",
+            "direxpand",
+            "dirspell",
+            "execfail",
+            "expand_aliases",
+            "extdebug",
+            "extquote",
+            "force_fignore",
+            "globasciiranges",
+            "gnu_errfmt",
+            "histappend",
+            "histreedit",
+            "histverify",
+            "hostcomplete",
+            "huponexit",
+            "inherit_errexit",
+            "interactive_comments",
+            "lastpipe",
+            "lithist",
+            "localvar_inherit",
+            "localvar_unset",
+            "login_shell",
+            "mailwarn",
+            "no_empty_cmd_completion",
+            "progcomp",
+            "progcomp_alias",
+            "promptvars",
+            "restricted_shell",
+            "shift_verbose",
+            "sourcepath",
+            "xpg_echo",
+            "emacs",
+            "errtrace",
+            "functrace",
+            "histexpand",
+            "history",
+            "ignoreeof",
+            "interactive-comments",
+            "keyword",
+            "monitor",
+            "noexec",
+            "nolog",
+            "onecmd",
+            "posix",
+            "privileged",
+            "vi",
+        ];
+        let words = self.arg_words(args);
         let mut enabling: Option<bool> = None;
         let mut set_options = false;
         let mut options = true;
-        for arg in args {
-            let Some(text) = self.literal_arg(*arg) else {
+        for (index, word) in words.iter().enumerate() {
+            let Some(text) = word.literal().map(str::to_owned) else {
                 return Err(self.refuse("assigned through an unmodelled shell mode"));
             };
             if options && text == "--" {
@@ -4728,6 +5809,30 @@ impl Scan<'_> {
                     }
                 }
                 continue;
+            }
+            if options
+                && enabling.is_none()
+                && glob_can_match_shape(
+                    &word.raw,
+                    &GlobShape::Seq(vec![
+                        GlobShape::Literal("-"),
+                        GlobShape::Star(Box::new(GlobShape::OneOf("supqo"))),
+                        GlobShape::Literal("s"),
+                        GlobShape::Star(Box::new(GlobShape::OneOf("supqo"))),
+                    ]),
+                )
+                && (UNMODELLED
+                    .iter()
+                    .any(|name| glob_word_can_match(&word.raw, name))
+                    || words.get(index + 1).is_some_and(|next| {
+                        next.literal()
+                            .is_some_and(|name| UNMODELLED.contains(&name))
+                            || UNMODELLED
+                                .iter()
+                                .any(|name| glob_word_can_match(&next.raw, name))
+                    }))
+            {
+                return Err(self.refuse("assigned through an unmodelled shell mode"));
             }
             options = false;
             if enabling == Some(true) {
@@ -4812,44 +5917,35 @@ impl Scan<'_> {
             )
     }
 
-    /// `printf` in the modelled shape: `-v` with an
-    /// identifier-validated target other than `pkgrel`, a
-    /// literal format or an escape-quoted word, merged
-    /// with adjacent parts or not, that cannot spell
-    /// `-v`, and argument words
-    /// are modelled. `printf --` stops option parsing, so
+    /// `printf` in the modelled shape, judged on the
+    /// brace-expanded argument sequence
+    /// (`printf {-v,pkgrel} 2` assigns): `-v` with an
+    /// identifier-validated target other than `pkgrel`,
+    /// a literal format or an escape-quoted word that
+    /// cannot spell `-v`, and argument words are
+    /// modelled. `printf --` stops option parsing, so
     /// a following `-v` is the format. An unmodelled
     /// option, an expansion in option position that
     /// could split or spell `-v` before a target and a
     /// value, and a glob pattern there that can match
-    /// the `-v` form refuse.
+    /// the `-v` form with its target and format after
+    /// it or supplied by the same expansion refuse. A
+    /// pattern that cannot match either form is the
+    /// format and stays modelled.
     fn check_printf(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
-        let runs = self.merged_args(args);
+        let words = self.merged_arg_words(args);
         let mut index = 0;
-        while index < runs.len() {
-            let run = &runs[index];
-            let text = match self.merged_form(run) {
-                WordForm::Literal(text) => text,
-                // An escape-quoted format is data, but an
-                // escape-quoted word that could spell `-v`
-                // in option position, with a target and a
-                // format after it, assigns:
-                // `printf $'-v' pkgrel 2`. A format whose
-                // literal text cannot spell `-v` stays
-                // modelled.
+        while index < words.len() {
+            let word = &words[index];
+            let text = match &word.form {
+                WordForm::Literal(text) => text.clone(),
                 WordForm::AnsiC | WordForm::Translated => {
-                    if runs.len() - index >= 2 && self.merged_could_spell_v(run) {
+                    if words.len() - index >= 2 && self.word_could_spell_v(word) {
                         return Err(self.refuse("assigned through an unmodelled printf option"));
                     }
                     return Ok(());
                 }
-                // A quoted expansion format is one word;
-                // with a target and a value after it, it
-                // could spell `-v`. With fewer words it
-                // cannot assign.
-                WordForm::Indirect
-                    if run.len() == 1 && run[0].kind() == "string" && runs.len() - index <= 2 =>
-                {
+                WordForm::Indirect if word.kind == "string" && words.len() - index <= 2 => {
                     return Ok(());
                 }
                 WordForm::Indirect => {
@@ -4860,63 +5956,42 @@ impl Scan<'_> {
                 return Ok(());
             }
             if !text.starts_with('-') || text == "-" {
-                // The format word is pathname-expanded
-                // before option parsing: a pattern that
-                // can match `-v` with a target and a
-                // format after it, or an attached
-                // `-v<name>` with a format after it,
-                // assigns (`printf [-]vpkgrel 2`,
-                // `printf *vpkgrel 2`). A pattern that
-                // cannot match either form is the
-                // format and stays modelled.
-                let raw: String = run.iter().map(|node| self.text(*node)).collect();
-                let remaining = runs.len() - index;
-                let separate: &[&str] = if remaining >= 3 { &["-v"] } else { &[] };
-                let attached: &[&str] = if remaining >= 2 { &["-v"] } else { &[] };
-                if glob_option_word_assigns(&raw, separate, attached) {
+                let remaining = words.len() - index;
+                let separate = glob_word_can_match(&word.raw, "-v")
+                    && (remaining >= 3
+                        || (glob_name_word_assigns(&word.raw, "")
+                            && glob_can_match_shape(&word.raw, &data_word_shape())));
+                let attached = glob_name_word_assigns(&word.raw, "-v")
+                    && (remaining >= 2 || glob_can_match_shape(&word.raw, &data_word_shape()));
+                let attached_element = glob_can_match_shape(
+                    &word.raw,
+                    &GlobShape::Seq(vec![GlobShape::Literal("-v"), element_assign_shape()]),
+                ) && (remaining >= 2
+                    || glob_can_match_shape(&word.raw, &data_word_shape()));
+                if separate || attached || attached_element {
                     return Err(self.refuse("assigned through an unmodelled printf option"));
                 }
                 return Ok(());
             }
             if text == "-v" {
-                if let Some(target) = runs.get(index + 1) {
-                    // The target is one merged word; judge
-                    // it as a dynamic target whole.
-                    match self.merged_form(target) {
-                        WordForm::Literal(name) => {
-                            let raw: String = target.iter().map(|node| self.text(*node)).collect();
-                            self.check_target_text(
-                                &name,
-                                "assigned through printf -v",
-                                "assigned through an unmodelled word form in a printf target",
-                                TargetKind::Assign,
-                                Some((&raw, "")),
-                            )?;
-                        }
-                        WordForm::AnsiC => {
-                            return Err(
-                                self.refuse("assigned through ANSI-C quoting in a dynamic target")
-                            );
-                        }
-                        WordForm::Translated => {
-                            return Err(self.refuse(
-                                "assigned through translated quoting in a dynamic target",
-                            ));
-                        }
-                        WordForm::Indirect => {
-                            return Err(self.refuse("assigned through an indirect printf -v"));
-                        }
-                    }
+                if let Some(target) = words.get(index + 1) {
+                    self.check_target_word(
+                        target,
+                        "assigned through printf -v",
+                        "assigned through an indirect printf -v",
+                        "assigned through an unmodelled word form in a printf target",
+                        true,
+                    )?;
                 }
                 index += 2;
             } else if let Some(target) = text.strip_prefix("-v") {
-                let raw: String = run.iter().map(|node| self.text(*node)).collect();
                 self.check_target_text(
                     target.strip_prefix('=').unwrap_or(target),
                     "assigned through printf -v",
                     "assigned through an unmodelled word form in a printf target",
                     TargetKind::Assign,
-                    Some((&raw, &text[..text.len() - target.len()])),
+                    Some((&word.raw, &text[..text.len() - target.len()])),
+                    true,
                 )?;
                 index += 1;
             } else {
@@ -4926,15 +6001,22 @@ impl Scan<'_> {
         Ok(())
     }
 
-    /// `read` in the modelled shape: modelled options,
-    /// option arguments as data (`-p` prompt and the
-    /// rest), and identifier-validated targets other than
-    /// `pkgrel`, including the `-a` array name. An
-    /// unmodelled option refuses.
+    /// `read` in the modelled shape, judged on the
+    /// brace-expanded argument sequence
+    /// (`read -p {prompt,pkgrel}` reads into
+    /// `pkgrel`): modelled options, option arguments
+    /// as data (`-p` prompt and the rest), and
+    /// identifier-validated targets other than
+    /// `pkgrel`, including the `-a` array name. A glob
+    /// pattern in a consumed option-argument position
+    /// that can shift a judged name into the target
+    /// position refuses, and an unmodelled option
+    /// refuses.
     fn check_read(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
+        let words = self.arg_words(args);
         let mut index = 0;
-        while index < args.len() {
-            let Some(text) = self.literal_arg(args[index]) else {
+        while index < words.len() {
+            let Some(text) = words[index].literal().map(str::to_owned) else {
                 break;
             };
             if text == "--" {
@@ -4951,12 +6033,13 @@ impl Scan<'_> {
                     let attached = &cluster[position + option.len_utf8()..];
                     if option == 'a' {
                         if attached.is_empty() {
-                            if let Some(target) = args.get(index + 1) {
-                                self.check_target(
-                                    *target,
+                            if let Some(target) = words.get(index + 1) {
+                                self.check_target_word(
+                                    target,
                                     "assigned through read",
                                     "assigned through an indirect read target",
                                     "assigned through an unmodelled word form in a read target",
+                                    false,
                                 )?;
                             }
                             consumed_next = true;
@@ -4966,13 +6049,17 @@ impl Scan<'_> {
                                 "assigned through read",
                                 "assigned through an unmodelled word form in a read target",
                                 TargetKind::Assign,
-                                Some((
-                                    self.text(args[index]),
-                                    &text[..text.len() - attached.len()],
-                                )),
+                                Some((&words[index].raw, &text[..text.len() - attached.len()])),
+                                false,
                             )?;
                         }
                     } else if attached.is_empty() {
+                        if let Some(consumed) = words.get(index + 1) {
+                            self.check_consumed_glob(
+                                consumed,
+                                "assigned through an unmodelled read option",
+                            )?;
+                        }
                         consumed_next = true;
                     }
                     break;
@@ -4983,21 +6070,28 @@ impl Scan<'_> {
             }
             index += if consumed_next { 2 } else { 1 };
         }
-        for target in &args[index.min(args.len())..] {
-            self.check_target(
-                *target,
+        for target in &words[index.min(words.len())..] {
+            self.check_target_word(
+                target,
                 "assigned through read",
                 "assigned through an indirect read target",
                 "assigned through an unmodelled word form in a read target",
+                true,
             )?;
         }
         Ok(())
     }
 
-    /// `mapfile`/`readarray` in the modelled shape:
-    /// modelled options and an identifier-validated target
-    /// other than `pkgrel`. A `-C` callback runs a recipe
-    /// function per line and an unmodelled option refuse.
+    /// `mapfile`/`readarray` in the modelled shape,
+    /// judged on the brace-expanded argument sequence
+    /// (`mapfile -d {x,pkgrel}` reads into `pkgrel`):
+    /// modelled options and an identifier-validated
+    /// target other than `pkgrel`. A `-C` callback
+    /// runs a recipe function per line, a glob pattern
+    /// in a consumed option-argument position that can
+    /// shift a judged name into the target position or
+    /// a `-C` callback into the option position, and
+    /// an unmodelled option refuse.
     fn check_mapfile(
         &self,
         name: &str,
@@ -5016,9 +6110,10 @@ impl Scan<'_> {
                 "assigned through an unmodelled word form in a readarray target",
             )
         };
+        let words = self.arg_words(args);
         let mut index = 0;
-        while index < args.len() {
-            let Some(text) = self.literal_arg(args[index]) else {
+        while index < words.len() {
+            let Some(text) = words[index].literal().map(str::to_owned) else {
                 break;
             };
             if text == "--" {
@@ -5036,6 +6131,34 @@ impl Scan<'_> {
                 }
                 if matches!(option, 'c' | 'd' | 'n' | 'O' | 's' | 'u') {
                     if cluster[position + option.len_utf8()..].is_empty() {
+                        if let Some(consumed) = words.get(index + 1) {
+                            self.check_consumed_glob(
+                                consumed,
+                                "assigned through an unmodelled mapfile option",
+                            )?;
+                            // A pattern that can also match
+                            // `-C` shifts a callback into
+                            // the option position, with
+                            // the following word or a
+                            // further match as the
+                            // callback bash evaluates per
+                            // line.
+                            let callback_follows = words.get(index + 2).is_some_and(|next| {
+                                matches!(
+                                    next.literal(),
+                                    Some("eval" | "declare" | "printf" | "read" | "source" | ".")
+                                )
+                            });
+                            if glob_multi_match_capable(&consumed.raw)
+                                && glob_word_can_match(&consumed.raw, "-C")
+                                && (callback_follows
+                                    || ["eval", "declare", "printf", "read", "source"].iter().any(
+                                        |callback| glob_word_can_match(&consumed.raw, callback),
+                                    ))
+                            {
+                                return Err(self.refuse("assigned through a mapfile callback"));
+                            }
+                        }
                         consumed_next = true;
                     }
                     break;
@@ -5046,10 +6169,78 @@ impl Scan<'_> {
             }
             index += if consumed_next { 2 } else { 1 };
         }
-        for target in &args[index.min(args.len())..] {
-            self.check_target(*target, assigned, indirect, unmodelled)?;
+        for target in &words[index.min(words.len())..] {
+            self.check_target_word(target, assigned, indirect, unmodelled, false)?;
         }
         Ok(())
+    }
+}
+
+/// The modelled form of one brace-expanded word,
+/// judged on its raw text the way the parser's word
+/// form judges a source word: escape-quoted and
+/// translated parts are their own class, an expansion
+/// part is indirect, and a literal part is decoded
+/// with its quoting removed.
+fn classify_expanded_word<'t>(raw: String) -> ArgWord<'t> {
+    let bytes = raw.as_bytes();
+    let mut form = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'\'' => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'\'' {
+                    index += 1;
+                }
+                index += 1;
+            }
+            b'"' => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'"' {
+                    if bytes[index] == b'\\' {
+                        index += 1;
+                    } else if matches!(bytes[index], b'$' | b'`') {
+                        form = Some(WordForm::Indirect);
+                    }
+                    index += 1;
+                }
+                index += 1;
+            }
+            b'$' if bytes.get(index + 1) == Some(&b'\'') => {
+                form = Some(WordForm::AnsiC);
+                index = span_end(&raw, index).unwrap_or(bytes.len());
+            }
+            b'$' if bytes.get(index + 1) == Some(&b'"') => {
+                form = Some(WordForm::Translated);
+                index = span_end(&raw, index).unwrap_or(bytes.len());
+            }
+            b'$' | b'`' => {
+                form = Some(WordForm::Indirect);
+                index = span_end(&raw, index).unwrap_or(bytes.len());
+            }
+            b'<' | b'>' if bytes.get(index + 1) == Some(&b'(') => {
+                form = Some(WordForm::Indirect);
+                index = span_end(&raw, index).unwrap_or(bytes.len());
+            }
+            _ => index += 1,
+        }
+    }
+    let form = form.unwrap_or_else(|| match literal_word(&raw, 0) {
+        Some(text) => WordForm::Literal(text),
+        None => WordForm::Indirect,
+    });
+    let kind = if matches!(form, WordForm::Indirect) && raw.starts_with('"') {
+        "string"
+    } else {
+        "word"
+    };
+    ArgWord {
+        raw,
+        form,
+        kind,
+        node: None,
     }
 }
 
@@ -10913,6 +12104,258 @@ mod tests {
                 "test",
             ),
             (
+                "brace printf option separate",
+                format!("{base}printf {{-v,pkgrel}} 2\n"),
+                "printf",
+            ),
+            (
+                "brace printf option empty alternative",
+                format!("{base}printf {{-v,}} pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "brace printf option attached",
+                format!("{base}printf {{-vpkgrel,}} 2\n"),
+                "printf",
+            ),
+            (
+                "brace printf option attached format alternative",
+                format!("{base}printf {{-vpkgrel,x}} 2\n"),
+                "printf",
+            ),
+            (
+                "brace printf option after target",
+                format!("{base}printf -v x {{-v,pkgrel}} 2\n"),
+                "printf",
+            ),
+            (
+                "brace printf option nested",
+                format!("{base}printf {{{{-v,pkgrel}},x}} 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf option supply attached",
+                format!("{base}export LC_ALL=C\ntouch -- -vpkgrel 2\nprintf [-a-z0-9]*\n"),
+                "printf",
+            ),
+            (
+                "glob printf option supply star",
+                format!("{base}export LC_ALL=C\ntouch -- -vpkgrel x\nprintf *\n"),
+                "printf",
+            ),
+            (
+                "brace wait option separate",
+                format!("{base}sleep 0.2 &\nwait {{-p,pkgrel}}\n"),
+                "wait",
+            ),
+            (
+                "brace wait option attached",
+                format!("{base}sleep 0.2 &\nwait {{-ppkgrel,}}\n"),
+                "wait",
+            ),
+            (
+                "glob wait option repeated cluster",
+                format!("{base}sleep 0.2 &\ntouch -- -nnp\nwait [-]nnp pkgrel\n"),
+                "wait",
+            ),
+            (
+                "glob wait option repeated mixed cluster",
+                format!("{base}sleep 0.2 &\ntouch -- -nfnfp\nwait [-]nfnfp pkgrel\n"),
+                "wait",
+            ),
+            (
+                "glob wait option repeated cluster integer",
+                format!("{base}sleep 0.2 &\ntouch -- -nnpRANDOM\nwait [-]nnpRANDOM\n"),
+                "wait",
+            ),
+            (
+                "brace jobs option",
+                format!("{base}sleep 0.2 &\njobs {{-x,printf,-v,pkgrel,2}}\n"),
+                "jobs",
+            ),
+            (
+                "brace jobs dash cluster",
+                format!("{base}sleep 0.2 &\njobs -{{x,l}} printf -v pkgrel 2\n"),
+                "jobs",
+            ),
+            (
+                "glob jobs option supply",
+                format!(
+                    "{base}export LC_ALL=C\nsleep 0.2 &\ntouch -- -x declare 'pkgrel=2'\njobs *\n"
+                ),
+                "jobs",
+            ),
+            (
+                "glob jobs option repeated cluster",
+                format!("{base}sleep 0.2 &\ntouch -- -xx\njobs *xx printf -v pkgrel 2\n"),
+                "jobs",
+            ),
+            (
+                "brace test option",
+                format!("{base}test {{-v,a[pkgrel=2]}}\n"),
+                "test",
+            ),
+            (
+                "brace test option after conjunction",
+                format!("{base}test -n x -a {{-v,a[pkgrel=2]}}\n"),
+                "test",
+            ),
+            (
+                "glob test option supply",
+                format!("{base}export LC_ALL=C\ntouch -- -v 'a[pkgrel=2]'\ntest [-a]*\n"),
+                "test",
+            ),
+            (
+                "glob test option supply after conjunction",
+                format!("{base}export LC_ALL=C\ntouch -- -v 'a[pkgrel=2]'\ntest -n x -a [-a]*\n"),
+                "test",
+            ),
+            (
+                "glob test operand element",
+                format!("{base}touch 'a[pkgrel=2]'\ntest -v [a-c]*\n"),
+                "test",
+            ),
+            (
+                "brace read prompt target",
+                format!("{base}read -p {{prompt,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "brace read delimiter target",
+                format!("{base}read -d {{x,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "brace read initial target",
+                format!("{base}read -i {{x,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "brace read count target",
+                format!("{base}read -n {{1,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "brace read exact count target",
+                format!("{base}read -N {{1,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "brace read timeout target",
+                format!("{base}read -t {{1,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "brace read fd target",
+                format!("{base}read -u {{0,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "glob read prompt shift",
+                format!("{base}touch a pkgrel\nread -p [a-z]* x <<<2\n"),
+                "read",
+            ),
+            (
+                "brace read option word",
+                format!("{base}read {{-a,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "brace mapfile delimiter target",
+                format!("{base}mapfile -d {{x,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "brace mapfile quantum target",
+                format!("{base}mapfile -c {{1,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "brace mapfile count target",
+                format!("{base}mapfile -n {{1,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "brace mapfile origin target",
+                format!("{base}mapfile -O {{1,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "brace mapfile skip target",
+                format!("{base}mapfile -s {{1,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "brace mapfile fd target",
+                format!("{base}mapfile -u {{0,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "glob mapfile delimiter shift",
+                format!("{base}touch a pkgrel\nmapfile -d [a-z]* x <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "glob mapfile callback shift",
+                format!("{base}touch -- -C eval\nmapfile -d [-Ceval]* x <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "brace mapfile option word",
+                format!("{base}mapfile {{-d,x,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "brace getopts optstring target",
+                format!("{base}getopts {{a,pkgrel}} x -a\n"),
+                "getopts",
+            ),
+            (
+                "glob getopts optstring shift",
+                format!("{base}touch a pkgrel\ngetopts [a-z]* x -a\n"),
+                "getopts",
+            ),
+            (
+                "brace set posix mode",
+                format!("{base}set {{-o,posix}}\n"),
+                "shell mode",
+            ),
+            (
+                "glob set mode option",
+                format!("{base}touch -- -o\nset *o posix\n"),
+                "shell mode",
+            ),
+            (
+                "glob set mode supply",
+                format!("{base}touch -- -o posix\nset *\n"),
+                "shell mode",
+            ),
+            (
+                "brace shopt lastpipe mode",
+                format!("{base}shopt {{-s,lastpipe}}\n"),
+                "shell mode",
+            ),
+            (
+                "glob shopt mode option",
+                format!("{base}touch -- -s\nshopt *s lastpipe\n"),
+                "shell mode",
+            ),
+            (
+                "glob shopt mode supply",
+                format!("{base}touch -- -s lastpipe\nshopt *\n"),
+                "shell mode",
+            ),
+            (
+                "brace declare integer attribute",
+                format!("{base}declare {{-i,x}}\nx=pkgrel=2\n"),
+                "declaration attribute",
+            ),
+            (
+                "brace unset name",
+                format!("{base}unset {{-v,pkgrel}}\n"),
+                "unset",
+            ),
+            (
                 "glob printf prompt negated other case",
                 format!("{base}touch PS4\nprintf -v P[!s]4 '%s' '$((pkgrel=2)) '\n"),
                 "printf",
@@ -11377,6 +12820,90 @@ mod tests {
             (
                 "glob test option cannot match",
                 format!("{base}touch -- -x\ntest [-]x 'a[pkgrel=2]'\n"),
+            ),
+            (
+                "brace printf format cannot assign",
+                format!("{base}printf {{%s,x}} hi\n"),
+            ),
+            (
+                "brace printf dashdash cannot assign",
+                format!("{base}printf -- {{-v,pkgrel}} 2\n"),
+            ),
+            (
+                "brace read prompt cannot assign",
+                format!("{base}read -p {{prompt,x}} <<<2\n"),
+            ),
+            (
+                "glob read prompt cannot match",
+                format!("{base}touch a b\nread -p [a-c]* x <<<2\n"),
+            ),
+            (
+                "brace mapfile delimiter cannot assign",
+                format!("{base}mapfile -d {{x,y}} <<<2\n"),
+            ),
+            (
+                "glob mapfile delimiter cannot match",
+                format!("{base}touch a b\nmapfile -d [a-c]* x <<<2\n"),
+            ),
+            (
+                "brace getopts optstring cannot assign",
+                format!("{base}getopts {{a,b}} x -a\n"),
+            ),
+            (
+                "brace set positional cannot assign",
+                format!("{base}set {{--,x}}\n"),
+            ),
+            (
+                "glob set option cannot match",
+                format!("{base}touch -- -x\nset [-]x\n"),
+            ),
+            (
+                "brace shopt query cannot assign",
+                format!("{base}shopt {{-q,nullglob}}\n"),
+            ),
+            (
+                "brace shopt modelled mode cannot assign",
+                format!("{base}shopt {{-s,nullglob}}\n"),
+            ),
+            (
+                "glob shopt query cannot match",
+                format!("{base}touch -- -q\nshopt *q nullglob\n"),
+            ),
+            (
+                "brace declare names cannot assign",
+                format!("{base}declare {{x,y}}\n"),
+            ),
+            (
+                "brace unset names cannot assign",
+                format!("{base}unset {{x,y}}\n"),
+            ),
+            (
+                "brace wait flags cannot assign",
+                format!("{base}sleep 0.2 &\nwait {{-n,-f}}\n"),
+            ),
+            (
+                "brace wait jobspec cannot assign",
+                format!("{base}sleep 0.2 &\nwait %1 {{-p,pkgrel}}\n"),
+            ),
+            (
+                "brace jobs listing cannot assign",
+                format!("{base}jobs {{-l,-n}}\n"),
+            ),
+            (
+                "brace test read cannot assign",
+                format!("{base}test {{-n,x}}\n"),
+            ),
+            (
+                "glob printf format cannot match",
+                format!("{base}touch a b\nprintf [a-c]* x\n"),
+            ),
+            (
+                "glob wait jobspec cannot match",
+                format!("{base}touch a b\nwait [a-c]*\n"),
+            ),
+            (
+                "glob jobs jobspec cannot match",
+                format!("{base}touch a b\njobs [a-c]* printf -v pkgrel 2\n"),
             ),
             (
                 "glob negated same case cannot match",
@@ -12521,12 +14048,12 @@ mod tests {
             (
                 "brace declare",
                 format!("{base}declare pkgre{{l,}}=2\n"),
-                "declaration",
+                "declare",
             ),
             (
                 "brace export",
                 format!("{base}export pkgre{{l,}}=2\n"),
-                "declaration",
+                "export",
             ),
             ("brace let", format!("{base}let pkgre{{l,}}=2\n"), "let"),
             (
@@ -12548,7 +14075,7 @@ mod tests {
             (
                 "brace declare global in package",
                 format!("{base}package() {{\n  declare -g pkgre{{l,}}=2\n}}\n"),
-                "declaration",
+                "declare",
             ),
             ("glob read target", format!("{base}read pkgre?\n"), "read"),
             (

@@ -1,12 +1,15 @@
-//! Arch backend: `.SRCINFO` declaration via the official
-//! `alpm-srcinfo` crate, build delegated to `makepkg` in the
-//! prepared root.
+//! Arch backend: declaration from `.SRCINFO` via the official
+//! `alpm-srcinfo` crate when the recipe carries one, else
+//! from the literal PKGBUILD assignments; build delegated to
+//! `makepkg` in the prepared root.
 //!
-//! `PKGBUILD` is bash and is never evaluated here; it is
-//! parsed only to judge the release stamp below.
-//! `.SRCINFO` is Arch's static metadata form for exactly this;
-//! a recipe without one is unsupported (generate it inside a
-//! sandbox with `makepkg --printsrcinfo`, never on the host).
+//! `PKGBUILD` is bash and is never evaluated here. OBS
+//! rejects dotfile source names, so an OBS arch package
+//! carries no `.SRCINFO`: the literal declaration judges the
+//! metadata assignments with the dedicated bash parser and
+//! refuses a non-literal value, a duplicate, or an
+//! assignment outside the modelled top level and package
+//! bodies, naming the variable.
 //! The one recipe rewrite is the scheduler release stamp: a
 //! concrete `<CI_CNT>.<B_CNT>` pkgrel replaces the single
 //! literal top-level `pkgrel=` line in a staged copy makepkg
@@ -8485,14 +8488,490 @@ fn stamp_pkgrel(
     Ok(stamped)
 }
 
+/// One declared arch package, from `.SRCINFO` when the
+/// recipe carries one and from the literal PKGBUILD
+/// assignments when it does not. OBS rejects dotfile source
+/// names, so an OBS arch package never carries `.SRCINFO`;
+/// the literal form is the declaration the claimed entry
+/// proves. Only fields the declaration and plan judge are
+/// carried.
+struct DeclaredPackage {
+    name: String,
+    architecture: String,
+    epoch: Option<String>,
+    pkgver: String,
+    pkgrel: PackageRelease,
+    dependencies: Vec<String>,
+    make_dependencies: Vec<String>,
+    check_dependencies: Vec<String>,
+    sources: Vec<DeclaredSource>,
+}
+
+enum DeclaredSource {
+    File {
+        filename: Option<String>,
+        location: String,
+    },
+    Url {
+        filename: Option<String>,
+        url: String,
+    },
+}
+
+/// Metadata variables the literal declaration judges. An
+/// assignment to one of these outside the modelled places
+/// (top level, or a `package`/`package_<name>` body for the
+/// per-package set), or with a non-literal value, refuses
+/// naming the variable: the declaration would otherwise
+/// guess at what makepkg evaluates.
+const DECLARED_VARS: &[&str] = &[
+    "pkgbase",
+    "pkgname",
+    "pkgver",
+    "pkgrel",
+    "epoch",
+    "arch",
+    "depends",
+    "makedepends",
+    "checkdepends",
+    "source",
+];
+const PACKAGE_OVERRIDE_VARS: &[&str] = &["depends", "arch"];
+
+fn declared_var(name: &str) -> Option<&str> {
+    // Arch-suffixed forms (`source_x86_64`) judge as their
+    // base variable; the suffix selects the architecture.
+    let base = name.split('_').next().unwrap_or(name);
+    if DECLARED_VARS.contains(&name) {
+        Some(name)
+    } else if name.len() > base.len()
+        && ["depends", "makedepends", "checkdepends", "source"].contains(&base)
+    {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+fn literal_decl_word(source: &str, node: tree_sitter::Node<'_>) -> Option<String> {
+    let text = |n: tree_sitter::Node<'_>| &source[n.byte_range()];
+    match node.kind() {
+        "word" | "number" => {
+            let raw = text(node);
+            if raw.contains('$') || raw.contains('`') {
+                None
+            } else {
+                Some(unescape(raw))
+            }
+        }
+        "raw_string" => {
+            let raw = text(node);
+            raw.strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+                .map(str::to_owned)
+        }
+        "string" => {
+            let mut cursor = node.walk();
+            if node
+                .named_children(&mut cursor)
+                .any(|child| child.kind() != "string_content")
+            {
+                return None;
+            }
+            let raw = text(node);
+            raw.strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+                .map(unescape)
+        }
+        "concatenation" => {
+            let mut cursor = node.walk();
+            let mut out = String::new();
+            for child in node.named_children(&mut cursor) {
+                out.push_str(&literal_decl_word(source, child)?);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Literal values of one assignment: a scalar is one value,
+/// an array its literal elements. Anything else refuses.
+fn literal_values(
+    source: &str,
+    node: tree_sitter::Node<'_>,
+    name: &str,
+) -> Result<Vec<String>, BackendError> {
+    let refuse = || {
+        BackendError::Unsupported(format!(
+            "PKGBUILD {name} is not a literal assignment; \
+             declaration needs the static form (a literal \
+             PKGBUILD or a .SRCINFO beside it)"
+        ))
+    };
+    let Some(value) = node.child_by_field_name("value") else {
+        return Err(refuse());
+    };
+    if value.kind() == "array" {
+        let mut cursor = value.walk();
+        let mut values = Vec::new();
+        for child in value.named_children(&mut cursor) {
+            values.push(literal_decl_word(source, child).ok_or_else(refuse)?);
+        }
+        Ok(values)
+    } else {
+        Ok(vec![literal_decl_word(source, value).ok_or_else(refuse)?])
+    }
+}
+
+struct LiteralDeclaration {
+    base: HashMap<String, Vec<String>>,
+    overrides: HashMap<String, HashMap<String, Vec<String>>>,
+}
+
+fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError> {
+    let refuse = |reason: String| BackendError::Unsupported(reason);
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .map_err(|_| refuse("PKGBUILD has unmodelled shell syntax".into()))?;
+    let tree = parser
+        .parse(source, None)
+        .ok_or_else(|| refuse("PKGBUILD has unmodelled shell syntax".into()))?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return Err(refuse("PKGBUILD has unmodelled shell syntax".into()));
+    }
+    let mut decl = LiteralDeclaration {
+        base: HashMap::new(),
+        overrides: HashMap::new(),
+    };
+    // Walk every assignment; its place decides whether it is
+    // modelled. Top-level direct children and package
+    // function bodies are modelled; anything else assigning
+    // a judged variable refuses.
+    fn walk(
+        source: &str,
+        node: tree_sitter::Node<'_>,
+        place: &Place,
+        decl: &mut LiteralDeclaration,
+    ) -> Result<(), BackendError> {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "function_definition" => {
+                    let name = child
+                        .child_by_field_name("name")
+                        .map(|n| &source[n.byte_range()])
+                        .unwrap_or_default();
+                    let package = if name == "package" {
+                        Some(String::new())
+                    } else {
+                        name.strip_prefix("package_").map(str::to_owned)
+                    };
+                    if let Some(package) = package {
+                        if let Some(body) = child.child_by_field_name("body") {
+                            walk(source, body, &Place::Package(package), decl)?;
+                            continue;
+                        }
+                    }
+                    walk(source, child, &Place::Other, decl)?;
+                }
+                "variable_assignment" => {
+                    let name = child
+                        .child_by_field_name("name")
+                        .map(|n| &source[n.byte_range()])
+                        .unwrap_or_default();
+                    let Some(base) = declared_var(name) else {
+                        continue;
+                    };
+                    let append = source[child.byte_range()]
+                        .split('=')
+                        .next()
+                        .is_some_and(|lhs| lhs.trim_end().ends_with('+'));
+                    let values = literal_values(source, child, name)?;
+                    let target = match place {
+                        Place::Top => &mut decl.base,
+                        Place::Package(package)
+                            if PACKAGE_OVERRIDE_VARS.contains(&base) && name == base =>
+                        {
+                            decl.overrides.entry(package.clone()).or_default()
+                        }
+                        _ => {
+                            return Err(BackendError::Unsupported(format!(
+                                "PKGBUILD {name} is assigned outside the \
+                                 modelled top level; declaration needs \
+                                 the static form"
+                            )));
+                        }
+                    };
+                    match target.entry(name.to_owned()) {
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            if append {
+                                e.get_mut().extend(values);
+                            } else {
+                                return Err(BackendError::Unsupported(format!(
+                                    "PKGBUILD {name} is assigned more than \
+                                     once; declaration needs the static form"
+                                )));
+                            }
+                        }
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(values);
+                        }
+                    }
+                }
+                _ => {
+                    let inner = match place {
+                        Place::Top => Place::Other,
+                        Place::Package(_) => Place::Other,
+                        Place::Other => Place::Other,
+                    };
+                    // A compound statement directly under the
+                    // root or a package body keeps its place:
+                    // function bodies are compound statements.
+                    let inner = if child.kind() == "compound_statement" {
+                        place.clone()
+                    } else {
+                        inner
+                    };
+                    walk(source, child, &inner, decl)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    #[derive(Clone)]
+    enum Place {
+        Top,
+        Package(String),
+        Other,
+    }
+    walk(source, root, &Place::Top, &mut decl)?;
+    Ok(decl)
+}
+
+fn declared_source(value: &str) -> DeclaredSource {
+    // `name::location` renames the staged file; a location
+    // with a scheme is a URL source, anything else a file
+    // beside the recipe. VCS schemes refuse downstream at
+    // the URL validation, naming the source.
+    let (filename, location) = match value.split_once("::") {
+        Some((name, location)) if !name.is_empty() => (Some(name.to_owned()), location),
+        _ => (None, value),
+    };
+    if location.contains("://") {
+        DeclaredSource::Url {
+            filename,
+            url: location.to_owned(),
+        }
+    } else {
+        DeclaredSource::File {
+            filename,
+            location: location.to_owned(),
+        }
+    }
+}
+
+fn literal_packages(
+    decl: &LiteralDeclaration,
+    target_arch: &str,
+) -> Result<(Vec<DeclaredPackage>, String), BackendError> {
+    let refuse = |reason: String| BackendError::Unsupported(reason);
+    let scalar = |name: &str| -> Result<Option<String>, BackendError> {
+        match decl.base.get(name) {
+            None => Ok(None),
+            Some(values) if values.len() == 1 => Ok(Some(values[0].clone())),
+            Some(_) => Err(refuse(format!(
+                "PKGBUILD {name} carries more than one value; \
+                 declaration needs the static form"
+            ))),
+        }
+    };
+    let required = |name: &str| -> Result<String, BackendError> {
+        scalar(name)?.ok_or_else(|| {
+            refuse(format!(
+                "PKGBUILD carries no literal {name}; declaration \
+                 needs the static form"
+            ))
+        })
+    };
+    let names = decl.base.get("pkgname").cloned().unwrap_or_default();
+    if names.is_empty() {
+        return Err(refuse(
+            "PKGBUILD carries no literal pkgname; declaration \
+             needs the static form"
+                .into(),
+        ));
+    }
+    let pkgbase = scalar("pkgbase")?.unwrap_or_else(|| names[0].clone());
+    let pkgver = required("pkgver")?;
+    let pkgrel_text = required("pkgrel")?;
+    let pkgrel = PackageRelease::from_str(&pkgrel_text)
+        .ok()
+        .filter(|parsed| parsed.to_string() == pkgrel_text)
+        .ok_or_else(|| {
+            refuse(format!(
+                "PKGBUILD pkgrel {pkgrel_text:?} is not a canonical \
+                 package release"
+            ))
+        })?;
+    let epoch = scalar("epoch")?;
+    let arches = decl.base.get("arch").cloned().unwrap_or_default();
+    if arches.is_empty() {
+        return Err(refuse(
+            "PKGBUILD carries no literal arch; declaration needs \
+             the static form"
+                .into(),
+        ));
+    }
+    let merged = |name: &str| -> Vec<String> {
+        let mut values = decl.base.get(name).cloned().unwrap_or_default();
+        for suffix in [target_arch, "any"] {
+            if let Some(extra) = decl.base.get(&format!("{name}_{suffix}")) {
+                values.extend(extra.iter().cloned());
+            }
+        }
+        values
+    };
+    let make_dependencies = merged("makedepends");
+    let check_dependencies = merged("checkdepends");
+    let sources: Vec<DeclaredSource> = merged("source")
+        .iter()
+        .map(|value| declared_source(value))
+        .collect();
+    let mut packages = Vec::new();
+    for name in &names {
+        let overrides = decl.overrides.get(name).or_else(|| {
+            if names.len() == 1 {
+                decl.overrides.get("")
+            } else {
+                None
+            }
+        });
+        let package_arches = overrides
+            .and_then(|o| o.get("arch"))
+            .cloned()
+            .unwrap_or_else(|| arches.clone());
+        let architecture = if package_arches.iter().any(|a| a == "any") {
+            "any".to_owned()
+        } else if package_arches.iter().any(|a| a == target_arch) {
+            target_arch.to_owned()
+        } else {
+            continue;
+        };
+        let dependencies = overrides
+            .and_then(|o| o.get("depends"))
+            .cloned()
+            .unwrap_or_else(|| merged("depends"));
+        packages.push(DeclaredPackage {
+            name: name.clone(),
+            architecture,
+            epoch: epoch.clone(),
+            pkgver: pkgver.clone(),
+            pkgrel: pkgrel.clone(),
+            dependencies,
+            make_dependencies: make_dependencies.clone(),
+            check_dependencies: check_dependencies.clone(),
+            sources: sources
+                .iter()
+                .map(|source| match source {
+                    DeclaredSource::File { filename, location } => DeclaredSource::File {
+                        filename: filename.clone(),
+                        location: location.clone(),
+                    },
+                    DeclaredSource::Url { filename, url } => DeclaredSource::Url {
+                        filename: filename.clone(),
+                        url: url.clone(),
+                    },
+                })
+                .collect(),
+        });
+    }
+    if packages.is_empty() {
+        return Err(refuse(
+            "no package in PKGBUILD builds for the target architecture".into(),
+        ));
+    }
+    Ok((packages, pkgbase))
+}
+
+fn srcinfo_packages(
+    source_info: &SourceInfoV1,
+    arch: SystemArchitecture,
+) -> Result<(Vec<DeclaredPackage>, String), BackendError> {
+    let mut seen = HashSet::new();
+    for package in &source_info.packages {
+        check_unique(&mut seen, ".SRCINFO pkgname", package.name.as_ref())?;
+    }
+    let packages: Vec<DeclaredPackage> = source_info
+        .packages_for_architecture(arch)
+        .map(|package| DeclaredPackage {
+            name: package.name.to_string(),
+            architecture: package.architecture.to_string(),
+            epoch: package.version.epoch.as_ref().map(ToString::to_string),
+            pkgver: package.version.pkgver.to_string(),
+            pkgrel: package.version.pkgrel.clone(),
+            dependencies: package
+                .dependencies
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            make_dependencies: package
+                .make_dependencies
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            check_dependencies: package
+                .check_dependencies
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            sources: package
+                .sources
+                .iter()
+                .map(|merged| match &merged.source {
+                    Source::File { filename, location } => DeclaredSource::File {
+                        filename: filename
+                            .as_ref()
+                            .map(|name| name.to_string_lossy().into_owned()),
+                        location: location.to_string_lossy().into_owned(),
+                    },
+                    Source::SourceUrl {
+                        filename,
+                        source_url,
+                    } => DeclaredSource::Url {
+                        filename: filename
+                            .as_ref()
+                            .map(|name| name.to_string_lossy().into_owned()),
+                        url: if source_url.vcs_info.is_some() {
+                            // Judged downstream: a VCS source is
+                            // unsupported, never guessed.
+                            format!("vcs:{}", source_url.url)
+                        } else {
+                            source_url.url.to_string()
+                        },
+                    },
+                })
+                .collect(),
+        })
+        .collect();
+    if packages.is_empty() {
+        return Err(BackendError::Unsupported(
+            "no package in .SRCINFO builds for the target architecture".into(),
+        ));
+    }
+    Ok((packages, source_info.base.name.to_string()))
+}
+
 impl ArchBackend {
-    /// The declaration plus the merged packages it was derived
+    /// The declaration plus the packages it was derived
     /// from, so the plan stamps and names artifacts from the
-    /// same validated `.SRCINFO` parse.
+    /// same validated declaration parse.
     fn declaration(
         &self,
         request: &BuildRequest,
-    ) -> Result<(Declaration, Vec<MergedPackage>, String), BackendError> {
+    ) -> Result<(Declaration, Vec<DeclaredPackage>, String), BackendError> {
         effective_release_stamp(request)?;
         let arch = parse_arch(request)?;
         validate_recipe_name(request, "PKGBUILD")?;
@@ -8511,39 +8990,25 @@ impl ArchBackend {
             &request.recipe().with_file_name(".SRCINFO"),
             ".SRCINFO",
         )?;
-        if !path.exists() {
-            return Err(BackendError::Unsupported(
-                "PKGBUILD without .SRCINFO: declaration needs the static metadata form; \
-                 generate it in a sandbox with makepkg --printsrcinfo"
-                    .into(),
-            ));
-        }
-        let source_info = SourceInfoV1::from_file(&path)
-            .map_err(|_| BackendError::InvalidRecipe(".SRCINFO does not parse".into()))?;
-        // Split-package names are unique across all pkgname
-        // sections, not only the ones building for this arch.
-        let mut package_names = HashSet::new();
-        for package in &source_info.packages {
-            check_unique(
-                &mut package_names,
-                ".SRCINFO pkgname",
-                package.name.as_ref(),
-            )?;
-        }
-        let packages: Vec<_> = source_info.packages_for_architecture(arch).collect();
-        if packages.is_empty() {
-            return Err(BackendError::Unsupported(
-                "no package in .SRCINFO builds for the target architecture".into(),
-            ));
-        }
+        // `.SRCINFO` when present is the declaration; OBS
+        // rejects dotfile source names, so the OBS surface
+        // declares from the literal PKGBUILD assignments.
+        let (packages, pkgbase) = if path.exists() {
+            let source_info = SourceInfoV1::from_file(&path)
+                .map_err(|_| BackendError::InvalidRecipe(".SRCINFO does not parse".into()))?;
+            srcinfo_packages(&source_info, arch)?
+        } else {
+            let decl = literal_declaration(&read_recipe(request)?)?;
+            literal_packages(&decl, request.arch())?
+        };
         let mut dependencies = Vec::new();
         for package in &packages {
             for relation in package
                 .make_dependencies
                 .iter()
-                .map(|r| r.to_string())
-                .chain(package.check_dependencies.iter().map(|r| r.to_string()))
-                .chain(package.dependencies.iter().map(|r| r.to_string()))
+                .chain(package.check_dependencies.iter())
+                .chain(package.dependencies.iter())
+                .cloned()
             {
                 let name = relation
                     .split(['<', '>', '='])
@@ -8565,16 +9030,16 @@ impl ArchBackend {
                 constraint: None,
             });
         }
-        let mut inputs = vec![
-            Input {
-                name: "recipe".into(),
-                source: InputSource::File(request.recipe().to_owned()),
-            },
-            Input {
+        let mut inputs = vec![Input {
+            name: "recipe".into(),
+            source: InputSource::File(request.recipe().to_owned()),
+        }];
+        if path.exists() {
+            inputs.push(Input {
                 name: "srcinfo".into(),
                 source: InputSource::File(request.recipe().with_file_name(".SRCINFO")),
-            },
-        ];
+            });
+        }
         // Input names are unique within a declaration. Split
         // packages repeat the base sources, so the same name
         // with the same origin is one input; the same name
@@ -8592,25 +9057,22 @@ impl ArchBackend {
         // Only plain http/https/file sources are declared; VCS
         // and other schemes are unsupported, never guessed.
         for package in &packages {
-            for merged in &package.sources {
-                let (name, input_source) = match &merged.source {
-                    Source::File { filename, location } => {
+            for source in &package.sources {
+                let (name, input_source) = match source {
+                    DeclaredSource::File { filename, location } => {
                         // The origin is validated like the
                         // destination name: a renamed source
                         // (`fix.patch::..`) must not escape the
                         // recipe directory or alias its files.
-                        let Some(location_name) = location.to_str() else {
-                            return Err(BackendError::InvalidRecipe(
-                                ".SRCINFO source location is not UTF-8".into(),
-                            ));
-                        };
-                        validate_bare_filename(".SRCINFO source location", location_name)?;
-                        if location_name == ".SRCINFO"
-                            || location_name == STAMPED_RECIPE
-                            || recipe_name.as_deref() == Some(location_name)
+                        validate_bare_filename("declared source location", location)?;
+                        if location == ".SRCINFO"
+                            || location == STAMPED_RECIPE
+                            || recipe_name.as_deref() == Some(location.as_str())
                         {
                             return Err(BackendError::InvalidRecipe(
-                                ".SRCINFO source location collides with the recipe files".into(),
+                                "declared source location collides with \
+                                 the recipe files"
+                                    .into(),
                             ));
                         }
                         let name = filename.clone().unwrap_or_else(|| location.clone());
@@ -8619,45 +9081,34 @@ impl ArchBackend {
                         let parent = request.recipe().parent().unwrap_or_else(|| Path::new(""));
                         (name, InputSource::File(parent.join(location)))
                     }
-                    Source::SourceUrl {
-                        filename,
-                        source_url,
-                    } => {
-                        if source_url.vcs_info.is_some() {
+                    DeclaredSource::Url { filename, url } => {
+                        if url.starts_with("vcs:") {
                             return Err(BackendError::Unsupported(
                                 "VCS source is not declared".into(),
                             ));
                         }
-                        let url = source_url.url.as_str();
-                        validate_declared_source_url(".SRCINFO source", url, &["http", "https"])?;
+                        validate_declared_source_url("declared source", url, &["http", "https"])?;
                         let name = filename.clone().unwrap_or_else(|| {
-                            PathBuf::from(
-                                url::Url::parse(url)
-                                    .ok()
-                                    .and_then(|parsed| {
-                                        parsed
-                                            .path_segments()
-                                            .and_then(|mut segments| segments.next_back())
-                                            .map(str::to_owned)
-                                    })
-                                    .unwrap_or_default(),
-                            )
+                            url::Url::parse(url)
+                                .ok()
+                                .and_then(|parsed| {
+                                    parsed
+                                        .path_segments()
+                                        .and_then(|mut segments| segments.next_back())
+                                        .map(str::to_owned)
+                                })
+                                .unwrap_or_default()
                         });
-                        (name, InputSource::Url(url.to_owned()))
+                        (name, InputSource::Url(url.clone()))
                     }
                 };
-                let Some(name) = name.to_str() else {
-                    return Err(BackendError::InvalidRecipe(
-                        ".SRCINFO source name is not UTF-8".into(),
-                    ));
-                };
-                validate_bare_filename(".SRCINFO source name", name)?;
+                validate_bare_filename("declared source name", &name)?;
                 if name == ".SRCINFO"
                     || name == STAMPED_RECIPE
-                    || recipe_name.as_deref() == Some(name)
+                    || recipe_name.as_deref() == Some(name.as_str())
                 {
                     return Err(BackendError::InvalidRecipe(
-                        ".SRCINFO source collides with the recipe files".into(),
+                        "declared source collides with the recipe files".into(),
                     ));
                 }
                 let input = Input {
@@ -8668,7 +9119,9 @@ impl ArchBackend {
                     Some(origin) if *origin == input.source => {}
                     Some(_) => {
                         return Err(BackendError::InvalidRecipe(
-                            ".SRCINFO source is declared with different origins".into(),
+                            "declared source is declared with different \
+                             origins"
+                                .into(),
                         ));
                     }
                     None => {
@@ -8684,14 +9137,14 @@ impl ArchBackend {
             outputs: packages
                 .iter()
                 .map(|package| Output {
-                    name: package.name.to_string(),
+                    name: package.name.clone(),
                     kind: "pkg.tar.zst".into(),
                     name_is_placeholder: false,
                 })
                 .collect(),
         };
         buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
-        Ok((declaration, packages, source_info.base.name.to_string()))
+        Ok((declaration, packages, pkgbase))
     }
 }
 
@@ -8868,7 +9321,7 @@ impl RecipeBackend for ArchBackend {
                      refusing to stamp over it"
                 )));
             }
-            let declared = &packages[0].version.pkgrel;
+            let declared = &packages[0].pkgrel;
             let contents = stamp_pkgrel(&read_recipe(request)?, stamp, declared)?;
             config_files.push(ConfigFile {
                 path: recipe_dir.join(STAMPED_RECIPE),
@@ -8922,7 +9375,6 @@ impl RecipeBackend for ArchBackend {
                     .iter()
                     .map(|package| {
                         let epoch = package
-                            .version
                             .epoch
                             .as_ref()
                             .map(|epoch| format!("{epoch}:"))
@@ -8934,7 +9386,7 @@ impl RecipeBackend for ArchBackend {
                                 recipe_dir,
                                 package.name,
                                 epoch,
-                                package.version.pkgver,
+                                package.pkgver,
                                 stamp,
                                 package.architecture,
                             ),
@@ -8953,7 +9405,6 @@ impl RecipeBackend for ArchBackend {
                     }
                 }
                 let epoch = packages[0]
-                    .version
                     .epoch
                     .as_ref()
                     .map(|epoch| format!("{epoch}:"))
@@ -8961,7 +9412,7 @@ impl RecipeBackend for ArchBackend {
                 for architecture in architectures {
                     let pattern = format!(
                         "{}/{}-debug-{}{}-{}-{}.pkg.tar.zst",
-                        recipe_dir, pkgbase, epoch, packages[0].version.pkgver, stamp, architecture,
+                        recipe_dir, pkgbase, epoch, packages[0].pkgver, stamp, architecture,
                     );
                     // A declared package already carrying the
                     // debug name is collected by its required
@@ -19490,12 +19941,60 @@ mod tests {
     }
 
     #[test]
-    fn declare_without_srcinfo_is_unsupported() {
+    fn declare_without_srcinfo_reads_literal_pkgbuild() {
+        // OBS rejects dotfile source names, so the OBS
+        // surface declares from literal PKGBUILD assignments.
         let (dir, request) = fixture(false);
-        assert!(matches!(
-            ArchBackend::new().declare(&request),
-            Err(BackendError::Unsupported(_))
-        ));
+        let declaration = ArchBackend::new().declare(&request).unwrap();
+        assert_eq!(declaration.outputs.len(), 1);
+        assert_eq!(declaration.outputs[0].name, "hello");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn literal_declaration_refuses_expansion_and_conditionals() {
+        for recipe in [
+            "pkgname=hello\npkgver=$_ver\npkgrel=1\narch=('x86_64')\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n\
+             if [[ $CARCH == x86_64 ]]; then\ndepends=(glibc)\nfi\n",
+            "pkgname=hello\npkgver=1.0\npkgver=2.0\npkgrel=1\n\
+             arch=('x86_64')\n",
+        ] {
+            let (dir, request) = fixture(false);
+            std::fs::write(dir.join("PKGBUILD"), recipe).unwrap();
+            let error = ArchBackend::new().declare(&request).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{recipe}: {error}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn literal_declaration_reads_split_packages() {
+        let (dir, request) = fixture(false);
+        std::fs::write(
+            dir.join("PKGBUILD"),
+            "pkgbase=hello\npkgname=(hello hello-data)\npkgver=1.0\n\
+             pkgrel=1\narch=('any')\nsource=('hello.txt')\n\
+             package_hello() {\n  depends=(glibc)\n}\n\
+             package_hello-data() {\n  :\n}\n",
+        )
+        .unwrap();
+        let declaration = ArchBackend::new().declare(&request).unwrap();
+        let names: Vec<&str> = declaration
+            .outputs
+            .iter()
+            .map(|output| output.name.as_str())
+            .collect();
+        assert_eq!(names, ["hello", "hello-data"]);
+        assert!(
+            declaration
+                .dependencies
+                .iter()
+                .any(|dep| dep.name == "glibc")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

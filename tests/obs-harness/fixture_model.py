@@ -640,8 +640,12 @@ _CONFIG_PACKAGE_TOKEN_RE = re.compile(
     r"-?[A-Za-z0-9%][A-Za-z0-9._+,:(){}%-]*")
 _CONFIG_MACRO_TOKEN_RE = re.compile(
     r"%\{?[A-Za-z_][A-Za-z0-9_]*\}?")
+# A release value or template: a concrete release, or the
+# scheduler placeholders a project config stamps from
+# (`<CI_CNT>.<B_CNT>`, `1.<CI_CNT>`).
 _CONFIG_RELEASE_RE = re.compile(
-    r"[A-Za-z0-9][A-Za-z0-9._+~^%{}<>-]*")
+    r"(?:[A-Za-z0-9]|<CI_CNT>|<B_CNT>)"
+    r"[A-Za-z0-9._+~^%{}<>-]*")
 
 
 def _config_value_ok(name, value):

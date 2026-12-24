@@ -8712,6 +8712,7 @@ impl RecipeBackend for ArchBackend {
         &[
             "checks",
             "release",
+            "metadata",
             buildcrab_core::sccache::FIELD_STORE,
             buildcrab_core::sccache::FIELD_CREATE_ARCHIVE,
         ]
@@ -8725,6 +8726,7 @@ impl RecipeBackend for ArchBackend {
         // `release` is advertised as supported, so a stamp
         // shape the plan cannot apply refuses at init, before
         // a root is touched, not after staging.
+        super::validate_metadata(request)?;
         effective_release_stamp(request).map(|_| ())
     }
 
@@ -8799,6 +8801,7 @@ impl RecipeBackend for ArchBackend {
         // package; there is no scriptlet pass to defer to, so
         // `runscripts` is refused rather than claimed.
         validate_dependency_flags(request, &["preinstall", "noinstall"])?;
+        super::validate_metadata(request)?;
         let stamp = effective_release_stamp(request)?;
         let (declaration, packages, pkgbase) = self.declaration(request)?;
 

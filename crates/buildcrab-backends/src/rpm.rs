@@ -36,7 +36,7 @@ use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{PosixPath, StepText};
 
-use super::{release_template_matches, validate_declared_source_url};
+use super::{release_template_matches, validate_declared_source_url, validate_metadata};
 
 pub use artifacts::{
     ArtifactKind, ArtifactReport, ExpectedArtifact, FoundArtifact, RpmFileName, discover_artifacts,
@@ -1293,19 +1293,6 @@ fn apply_request_values(
 /// arch is a cross build, which no claimed entry covers.
 /// Every other stamp is consumed by the plan (macros,
 /// `.buildenv`, `@OBS_PACKAGE@` substitution).
-fn validate_metadata(request: &BuildRequest) -> Result<(), BackendError> {
-    if let Some(host_arch) = request.metadata().host_arch()
-        && host_arch != request.arch()
-    {
-        return Err(BackendError::Unsupported(
-            "metadata host_arch differs from the target architecture; \
-             cross builds are not supported"
-                .into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Stock `substitutedeps` replaces `@OBS_PACKAGE@` in the
 /// recipe with the OBS package name and dies when the token
 /// is present with no package set; `@BUILD_FLAVOR@` is

@@ -4203,6 +4203,43 @@ try:
         )
         _package, diffs = compare_mod.compare(bad_stock, bad_engine, backend=fmt)
         assert any("payload row malformed" in d for d in diffs), (fmt, diffs)
+        # Evidence terminators are evidence: a payload or
+        # meta that lost its final newline (or carries CR
+        # row endings) in both arms is truncated evidence,
+        # never the same rows without formatting. The
+        # extractor writes LF-terminated evidence only.
+        for label, payload in (
+            ("no-final", FORMAT_PAYLOAD.rstrip("\n")),
+            ("crlf", FORMAT_PAYLOAD.replace("\n", "\r\n")),
+        ):
+            term_stock = write_format_snapshot(
+                tmp / f"{fmt}-term-{label}-stock", fmt,
+                payload=payload,
+            )
+            term_engine = write_format_snapshot(
+                tmp / f"{fmt}-term-{label}-engine", fmt,
+                payload=payload,
+            )
+            _package, diffs = compare_mod.compare(
+                term_stock, term_engine, backend=fmt)
+            assert any(
+                "payload lacks a final newline" in d
+                for d in diffs
+            ), (fmt, label, diffs)
+        unterminated = format_meta(fmt, 9).rstrip("\n")
+        term_stock = write_format_snapshot(
+            tmp / f"{fmt}-meta-term-stock", fmt, meta=unterminated,
+        )
+        term_engine = write_format_snapshot(
+            tmp / f"{fmt}-meta-term-engine", fmt, meta=unterminated,
+        )
+        _package, diffs = compare_mod.compare(
+            term_stock, term_engine, backend=fmt)
+        assert any(
+            "meta lacks a final newline" in d
+            or "lack a final newline" in d
+            for d in diffs
+        ), (fmt, diffs)
         # Empty meta in both arms is malformed, never parity.
         empty_stock = write_format_snapshot(
             tmp / f"{fmt}-empty-stock", fmt, meta=""
@@ -4320,6 +4357,57 @@ try:
         implausible = [p for p in problems if "bdep" in p]
         assert bool(implausible) != hyphen_clean, (
             backend, problems)
+    # Release is required on an rpm/flatpak bdep (an rpm
+    # EVR always carries one): losing it invalidates the
+    # whole _buildenv, stamp included, however identical
+    # both arms are. A native deb/arch bdep may carry no
+    # separate revision and stays valid with its stamp.
+    for backend, want_clean in (
+        ("rpm", False), ("flatpak", False),
+        ("deb", True), ("arch", True),
+    ):
+        project = compare_mod.BACKEND_PROJECTS[backend]
+        aux = compare_mod.BACKEND_AUX_PROJECTS[backend]
+        buildenv = BUILDENV_REAL.replace(
+            "buildcrab:stage2", project)
+        if backend == "deb":
+            buildenv = buildenv.replace(
+                'arch="x86_64"', 'arch="amd64"').replace(
+                'arch="noarch"', 'arch="all"')
+        if backend == "arch":
+            buildenv = buildenv.replace(
+                'arch="noarch"', 'arch="any"')
+        expected = {
+            "package": "buildcrab-hello",
+            "project": project,
+            "repository": "standard",
+            "arch": "x86_64",
+            "backend": backend,
+            "bdep_arches": compare_mod.bdep_arches(
+                backend, "x86_64"),
+            "bdep_projects": (project,) + (
+                (aux,) if aux else ()),
+        }
+        for label, text, clean in (
+            ("intact", buildenv, True),
+            ("no-release",
+             buildenv.replace(' release="11.1"', "", 1),
+             want_clean),
+        ):
+            snap_dir = tmp / f"bdep-release-{backend}-{label}"
+            (snap_dir / "files").mkdir(parents=True)
+            (snap_dir / "files" / "_buildenv").write_text(text)
+            problems, stamp = (
+                compare_mod.buildenv_problems_and_stamp(
+                    {"dir": snap_dir,
+                     "binaries": ["_buildenv"]},
+                    expected,
+                )
+            )
+            assert bool(problems) != clean, (
+                backend, label, problems)
+            assert stamp == ("1.1" if clean else None), (
+                backend, label, problems, stamp)
     # Deb bdep arch follows the fixture arch's Debian
     # spelling: an aarch64 fixture closes over arm64/all,
     # never amd64; x86_64 closes over amd64/all.

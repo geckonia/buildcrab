@@ -253,29 +253,6 @@ fixture_package_dir() {
         printf '%s\n' "$SCRIPT_DIR"
     fi
 }
-# Every corpus file the upload loop would send must exist
-# before the project is created: a missing file detected
-# mid-upload leaves a partial fixture behind.
-for pkg in "${PACKAGES[@]}"; do
-    FILES=()
-    package_files "$FIXTURE_BACKEND" "$pkg"
-    for file in "${FILES[@]}"; do
-        if [ "$FIXTURE_BACKEND" = rpm ]; then
-            path="$(fixture_package_dir "${pkg%%:*}")/$file"
-        else
-            path="$SCRIPT_DIR/corpus/$FIXTURE_BACKEND/$pkg/$file"
-        fi
-        if [ ! -f "$path" ]; then
-            echo "corpus file missing for $FIXTURE_BACKEND/$pkg: $path" >&2
-            exit 1
-        fi
-    done
-    if [ "$FIXTURE_BACKEND" = rpm ] && [ ! -f "$(fixture_package_dir "${pkg%%:*}")/${pkg%%:*}.changes" ]; then
-        echo "corpus file missing for $FIXTURE_BACKEND/$pkg: $(fixture_package_dir "${pkg%%:*}")/${pkg%%:*}.changes" >&2
-        exit 1
-    fi
-done
-
 # Every fixture file provision uploads is required,
 # with its exact identity, before any PUT, modelled
 # whole by the shared fixture_model validator: the
@@ -306,6 +283,30 @@ require_fixture_file() {
         exit 1
     fi
 }
+# Every corpus file the upload loop would send is a
+# required fixture file before the project is created,
+# on every backend: a missing, empty, or unreadable
+# source detected mid-upload (or only by the build)
+# leaves a partial fixture behind. The non-rpm corpus
+# files carry no spec identity check below, so this
+# readable-with-content check is their preflight.
+for pkg in "${PACKAGES[@]}"; do
+    FILES=()
+    package_files "$FIXTURE_BACKEND" "$pkg"
+    for file in "${FILES[@]}"; do
+        if [ "$FIXTURE_BACKEND" = rpm ]; then
+            path="$(fixture_package_dir "${pkg%%:*}")/$file"
+        else
+            path="$SCRIPT_DIR/corpus/$FIXTURE_BACKEND/$pkg/$file"
+        fi
+        require_fixture_file "$path" "$FIXTURE_BACKEND/$pkg"
+    done
+    if [ "$FIXTURE_BACKEND" = rpm ]; then
+        require_fixture_file \
+            "$(fixture_package_dir "${pkg%%:*}")/${pkg%%:*}.changes" \
+            "$FIXTURE_BACKEND/$pkg"
+    fi
+done
 # The one baselibs fixture selector: validation and upload
 # share it, and the expected baselibs.conf line derives
 # from the checked base, so the three cannot drift apart.
@@ -866,10 +867,17 @@ fi
 # the reduced auxiliary config itself all judge here:
 # an unmatched Macros: in the source drops the rest of
 # the reduction, and the size cap alone never notices.
+# The validator's problems print with the config path:
+# a config carrying a modelled directive beside an
+# unclosed Macros section is that problem, never a
+# config with no directive. A read failure (invalid
+# UTF-8, a vanished file) is its own refusal, distinct
+# from a config the model judges and refuses.
 validate_config_file() {
     require_fixture_file "$1" "$2"
-    if ! budget_run_bounded 30 python3 /dev/fd/3 \
-        "$SCRIPT_DIR" "$1" 3<<'PYEOF'
+    local config_code=0
+    budget_run_bounded 30 python3 /dev/fd/3 \
+        "$SCRIPT_DIR" "$1" 3<<'PYEOF' || config_code=$?
 import sys
 
 sys.path.insert(0, sys.argv[1])
@@ -878,15 +886,30 @@ import fixture_model
 try:
     with open(sys.argv[2], encoding="utf-8") as handle:
         text = handle.read()
-except (OSError, UnicodeDecodeError):
-    sys.exit(1)
-if fixture_model.config_problems(text):
-    sys.exit(1)
+except (OSError, UnicodeDecodeError) as error:
+    print(f"{sys.argv[2]}: could not read config: "
+          f"{error!r}", file=sys.stderr)
+    sys.exit(2)
+problems = fixture_model.config_problems(text)
+for problem in problems:
+    print(f"{sys.argv[2]}: {problem}", file=sys.stderr)
+sys.exit(1 if problems else 0)
 PYEOF
-    then
-        echo "$2 carries no modelled directive: $1" >&2
-        exit 1
-    fi
+    case "$config_code" in
+        0) ;;
+        2)
+            echo "$2 could not be read: $1" >&2
+            exit 1
+            ;;
+        1)
+            echo "$2 is not a modelled project config: $1" >&2
+            exit 1
+            ;;
+        *)
+            echo "$2 validation failed (exit $config_code): $1" >&2
+            exit 1
+            ;;
+    esac
 }
 validate_config_file "$FIXTURE_CONF" "the project config"
 if [ "$FIXTURE_BACKEND" = flatpak ]; then
@@ -901,8 +924,10 @@ if [ "$FIXTURE_BACKEND" = flatpak ]; then
     for pkg in "${AUX_PACKAGES[@]}"; do
         runtime_spec="$SCRIPT_DIR/corpus/flatpak/runtime/$pkg.spec"
         require_fixture_file "$runtime_spec" "$pkg"
-        if ! budget_run_bounded 30 python3 /dev/fd/3 \
-            "$SCRIPT_DIR" "$pkg" "$runtime_spec" 3<<'PYEOF'
+        runtime_code=0
+        budget_run_bounded 30 python3 /dev/fd/3 \
+            "$SCRIPT_DIR" "$pkg" "$runtime_spec" \
+            3<<'PYEOF' || runtime_code=$?
 import sys
 
 sys.path.insert(0, sys.argv[1])
@@ -911,16 +936,32 @@ import fixture_model
 try:
     with open(sys.argv[3], encoding="utf-8") as handle:
         text = handle.read()
-except (OSError, UnicodeDecodeError):
-    sys.exit(1)
-if fixture_model.spec_problems(text, sys.argv[2]):
-    sys.exit(1)
+except (OSError, UnicodeDecodeError) as error:
+    print(f"{sys.argv[3]}: could not read spec: "
+          f"{error!r}", file=sys.stderr)
+    sys.exit(2)
+problems = fixture_model.spec_problems(text, sys.argv[2])
+for problem in problems:
+    print(f"{sys.argv[3]}: {problem}", file=sys.stderr)
+sys.exit(1 if problems else 0)
 PYEOF
-        then
-            echo "runtime spec does not name package $pkg" \
-                "whole-document: $runtime_spec" >&2
-            exit 1
-        fi
+        case "$runtime_code" in
+            0) ;;
+            2)
+                echo "runtime spec could not be read: $runtime_spec" >&2
+                exit 1
+                ;;
+            1)
+                echo "runtime spec does not name package $pkg" \
+                    "whole-document: $runtime_spec" >&2
+                exit 1
+                ;;
+            *)
+                echo "runtime spec validation failed" \
+                    "(exit $runtime_code): $runtime_spec" >&2
+                exit 1
+                ;;
+        esac
     done
 fi
 require_fixture_file "$SCRIPT_DIR/obs_model.py" "the harness model"
@@ -932,15 +973,18 @@ require_fixture_file "$SCRIPT_DIR/obs_model.py" "the harness model"
 # refused -- or a wrong-content model (accept-all or
 # inverse) fails only after every PUT.
 if ! budget_run_bounded 30 python3 /dev/fd/3 \
-    "$SCRIPT_DIR" "$ARCH" 3<<'PYEOF'
+    "$SCRIPT_DIR" "$ARCH" "$SCRIPT_DIR/obs_model.py" \
+    3<<'PYEOF'
 import sys
 
 sys.path.insert(0, sys.argv[1])
 import fixture_model
 import obs_model
 
-if fixture_model.model_problems(obs_model, sys.argv[2]):
-    sys.exit(1)
+problems = fixture_model.model_problems(obs_model, sys.argv[2])
+for problem in problems:
+    print(f"{sys.argv[3]}: {problem}", file=sys.stderr)
+sys.exit(1 if problems else 0)
 PYEOF
 then
     echo "harness model does not provide the modelled" \
@@ -950,9 +994,9 @@ then
 fi
 # Spec/changes/_multibuild identity is the rpm corpus
 # shape; the other backends' corpus files are
-# existence-checked whole above and content-checked
-# by their own drift gates (make-dsc, check-srcinfo)
-# and the comparator.
+# readable-with-content checked whole above and
+# content-checked by their own drift gates (make-dsc,
+# check-srcinfo) and the comparator.
 if [ "$FIXTURE_BACKEND" = rpm ]; then
     declare -A selected_flavors=()
     bases=()
@@ -984,16 +1028,26 @@ base, spec_path, changes_path = sys.argv[2:5]
 try:
     with open(spec_path, encoding="utf-8") as handle:
         spec = handle.read()
-except (OSError, UnicodeDecodeError):
-    sys.exit(2)
-if fixture_model.spec_problems(spec, base):
+except (OSError, UnicodeDecodeError) as error:
+    print(f"{spec_path}: could not read spec: "
+          f"{error!r}", file=sys.stderr)
+    sys.exit(4)
+problems = fixture_model.spec_problems(spec, base)
+if problems:
+    for problem in problems:
+        print(f"{spec_path}: {problem}", file=sys.stderr)
     sys.exit(2)
 try:
     with open(changes_path, encoding="utf-8") as handle:
         changes = handle.read()
-except (OSError, UnicodeDecodeError):
-    sys.exit(3)
-if fixture_model.changes_problems(changes):
+except (OSError, UnicodeDecodeError) as error:
+    print(f"{changes_path}: could not read changes: "
+          f"{error!r}", file=sys.stderr)
+    sys.exit(5)
+problems = fixture_model.changes_problems(changes)
+if problems:
+    for problem in problems:
+        print(f"{changes_path}: {problem}", file=sys.stderr)
     sys.exit(3)
 PYEOF
         case "$identity_code" in
@@ -1007,6 +1061,16 @@ PYEOF
             3)
                 echo "changes carries no valid changelog" \
                     "entry for $base:" \
+                    "$pkg_dir/$base.changes" >&2
+                exit 1
+                ;;
+            4)
+                echo "spec could not be read:" \
+                    "$pkg_dir/$base.spec" >&2
+                exit 1
+                ;;
+            5)
+                echo "changes could not be read:" \
                     "$pkg_dir/$base.changes" >&2
                 exit 1
                 ;;
@@ -1029,28 +1093,52 @@ PYEOF
         # Presence is not declaration: the _multibuild
         # document, modelled whole, declares exactly the
         # selected flavors -- no extra, duplicate, or
-        # unmodelled construct beside them.
-        if ! budget_run_bounded 30 python3 /dev/fd/3 \
-            "$SCRIPT_DIR" "$multibuild_file" "$flavors" 3<<'PYEOF'
+        # unmodelled construct beside them. The
+        # validator's problems print with the path, and
+        # a read failure is its own refusal.
+        multibuild_code=0
+        budget_run_bounded 30 python3 /dev/fd/3 \
+            "$SCRIPT_DIR" "$multibuild_file" "$flavors" \
+            3<<'PYEOF' || multibuild_code=$?
 import sys
 
 sys.path.insert(0, sys.argv[1])
 import fixture_model
 import obs_model
 
-with open(sys.argv[2], "rb") as handle:
-    data = handle.read()
-if fixture_model.multibuild_problems(
-        data, sys.argv[3].split(),
-        obs_model.parse_xml_document):
-    sys.exit(1)
+try:
+    with open(sys.argv[2], "rb") as handle:
+        data = handle.read()
+except OSError as error:
+    print(f"{sys.argv[2]}: could not read _multibuild: "
+          f"{error!r}", file=sys.stderr)
+    sys.exit(2)
+problems = fixture_model.multibuild_problems(
+    data, sys.argv[3].split(),
+    obs_model.parse_xml_document)
+for problem in problems:
+    print(f"{sys.argv[2]}: {problem}", file=sys.stderr)
+sys.exit(1 if problems else 0)
 PYEOF
-        then
-            echo "_multibuild does not declare exactly the" \
-                "selected flavors$flavors for $base:" \
-                "$multibuild_file" >&2
-            exit 1
-        fi
+        case "$multibuild_code" in
+            0) ;;
+            2)
+                echo "_multibuild could not be read:" \
+                    "$multibuild_file" >&2
+                exit 1
+                ;;
+            1)
+                echo "_multibuild does not declare exactly the" \
+                    "selected flavors$flavors for $base:" \
+                    "$multibuild_file" >&2
+                exit 1
+                ;;
+            *)
+                echo "_multibuild validation failed" \
+                    "(exit $multibuild_code): $multibuild_file" >&2
+                exit 1
+                ;;
+        esac
     done
 fi
 
@@ -1081,6 +1169,40 @@ dod_cookie_proves_recheck() {
     if budget_positive_int dod_cookie_before "$before" 9999999999 \
         2>/dev/null; then
         [ "$epoch" -gt "$before" ] || return 1
+    fi
+}
+
+request_dod_recheck() {
+    # $1 = project whose download-on-demand repository
+    # bs_dodup must recheck. On a fixture rerun the
+    # scheduler does not rewrite the doddata entry, and
+    # bs_dodup only rescans its directory on startup or
+    # when .changed appears, so a transient fetch
+    # failure on a retained project recovers only when
+    # a recheck is requested here. Both writes are
+    # budget-bounded and best-effort: the wait that
+    # calls this judges readiness, never the request.
+    printf '%s\n' "$1/$REPO" | budget_run_bounded 10 \
+        "$ENGINE" exec -i "$BACKEND_CONTAINER" \
+        tee "/srv/obs/dods/${1//:/-}.recheck" \
+        >/dev/null 2>&1 || true
+    budget_run_bounded 10 "$ENGINE" exec \
+        "$BACKEND_CONTAINER" touch /srv/obs/dods/.changed \
+        >/dev/null 2>&1 || true
+}
+
+request_dod_rechecks() {
+    # Every download-on-demand project this provision
+    # depends on: the main project and, where the
+    # closure spans two sources, the auxiliary project
+    # (arch extra, flatpak runtime). A recheck naming
+    # only the main project leaves a failed auxiliary
+    # download unrecovered; for flatpak the main
+    # repository is path-only and the auxiliary
+    # download is the only one there is.
+    request_dod_recheck "$PROJECT"
+    if [ -n "$AUX_PROJECT" ]; then
+        request_dod_recheck "$AUX_PROJECT"
     fi
 }
 
@@ -1317,6 +1439,15 @@ XML
         aux_deadline="$(budget_deadline "$PAYLOAD_TIMEOUT_SECONDS")"
         aux_started=$SECONDS
         while true; do
+            # The auxiliary download is this wait's
+            # dependency: request its recheck inside
+            # the bounded wait, so a transient fetch
+            # failure on a retained auxiliary project
+            # recovers here instead of polling to the
+            # deadline. The main-project recheck below
+            # is skipped for flatpak (path-only main
+            # repository) and never names this project.
+            request_dod_recheck "$AUX_PROJECT"
             aux_state="$(curl_bounded 30 -fsS "${auth[@]}" \
                 "$BASE_URL/build/$AUX_PROJECT/_result" \
                 2>/dev/null \
@@ -1506,12 +1637,7 @@ if [ -n "$main_download" ]; then
     dod_started=$SECONDS
     dod_last_report=$SECONDS
     while true; do
-        printf '%s\n' "$PROJECT/$REPO" | budget_run_bounded 10 "$ENGINE" exec -i "$BACKEND_CONTAINER" \
-            tee "/srv/obs/dods/${PROJECT//:/-}.recheck" >/dev/null 2>&1 || true
-        # bs_dodup only rescans its directory on startup or when
-        # .changed appears; on a fixture rerun the scheduler does not
-        # rewrite the doddata entry, so touch it here.
-        budget_run_bounded 10 "$ENGINE" exec "$BACKEND_CONTAINER" touch /srv/obs/dods/.changed >/dev/null 2>&1 || true
+        request_dod_rechecks
         # shellcheck disable=SC2016 # awk field, no shell expansion
         cookie_epoch="$(budget_run_bounded 10 "$ENGINE" exec "$BACKEND_CONTAINER" cat "$dod_cookie" 2>/dev/null | budget_run_bounded 10 awk '{print $1}' || true)"
         if dod_cookie_proves_recheck "$cookie_before" "$created_at" \
@@ -1618,11 +1744,10 @@ while true; do
         echo "still waiting for the buildinfo ($((SECONDS - buildinfo_started))s, $attempt polls, budget remaining $(budget_remaining)s) ..."
         # bs_dodup stamps the cookie even when the fetch errors,
         # and its next scheduled check is far out; keep requesting
-        # a recheck so one transient fetch failure recovers here
-        # instead of leaving the repository unresolvable.
-        printf '%s\n' "$PROJECT/$REPO" | budget_run_bounded 10 "$ENGINE" exec -i "$BACKEND_CONTAINER" \
-            tee "/srv/obs/dods/${PROJECT//:/-}.recheck" >/dev/null 2>&1 || true
-        budget_run_bounded 10 "$ENGINE" exec "$BACKEND_CONTAINER" touch /srv/obs/dods/.changed >/dev/null 2>&1 || true
+        # rechecks (main and auxiliary) so one transient fetch
+        # failure recovers here instead of leaving the
+        # repository unresolvable.
+        request_dod_rechecks
     fi
     budget_poll_sleep "$deadline" 10 || true
 done
@@ -1654,6 +1779,11 @@ while true; do
     if [ $((SECONDS - payload_last_report)) -ge 60 ]; then
         payload_last_report=$SECONDS
         echo "still waiting for the download-on-demand payload ($((SECONDS - payload_started))s, budget remaining $(budget_remaining)s): $blocked"
+        # A failed payload fetch is the same transient
+        # as in the buildinfo wait: keep requesting
+        # rechecks so it recovers inside this wait
+        # instead of polling to the deadline.
+        request_dod_rechecks
     fi
     budget_poll_sleep "$payload_deadline" 10 || true
 done

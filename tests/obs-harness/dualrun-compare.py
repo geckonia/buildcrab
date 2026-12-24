@@ -344,11 +344,6 @@ def selected_main_name(package, binaries):
     return variants.pop() if len(variants) == 1 else None
 
 
-# The modelled binary names: OBS bookkeeping files plus rpms
-# of the snapshot package. Anything else listed is unmodelled
-# evidence and diffs, however identical both arms are.
-NON_RPM_BINARIES = {"_buildenv", "_statistics", "rpmlint.log",
-                    "_ccache.tar"}
 # The genbuildreqs corpus fixture's additional generated
 # set: %generate_buildrequires adds a constraint on the
 # static bash and coreutils, so a succeeded arm's
@@ -1622,14 +1617,22 @@ def buildenv_problems_and_stamp(snap, expected):
                 child.attrib.get("project", ""),
                 child.attrib.get("arch", ""),
             ))
-            # Epoch and release are optional in the
-            # scheduler spelling: a deb bdep may carry
-            # neither (arch all, native version), either,
-            # or both, beside the required identity fields.
-            if not {
+            # Epoch is optional in the scheduler
+            # spelling. Release is optional only for a
+            # deb/arch bdep, whose native version may
+            # carry no separate revision; an rpm or
+            # flatpak closure is an rpm EVR and always
+            # carries its release, so a bdep without one
+            # is broken evidence, not a native spelling.
+            # An unmodelled backend fails closed the
+            # same way.
+            required_bdep = {
                 "name", "version", "arch", "hdrmd5",
                 "project", "repository",
-            } <= set(child.attrib) <= {
+            }
+            if expected.get("backend") not in ("deb", "arch"):
+                required_bdep.add("release")
+            if not required_bdep <= set(child.attrib) <= {
                 "name", "epoch", "version", "release", "arch",
                 "hdrmd5", "project", "repository",
             }:
@@ -3316,6 +3319,13 @@ def common_payload_rows(text):
     rows = []
     problems = []
     seen = set()
+    # The extractor writes LF-terminated rows only:
+    # splitlines() would silently drop a missing final
+    # newline or a CR, reporting truncated evidence
+    # equal to the whole row set.
+    if text and (not text.endswith("\n") or "\r" in text):
+        problems.append(
+            "payload lacks a final newline or carries CR")
     lines = text.splitlines()
     for line in lines:
         fields = line.split()
@@ -3578,10 +3588,17 @@ def meta_identity_problems(fmt, name, text):
         # EVIDENCE_VALIDATORS boundary); this function is
         # the deb/arch/flatpak identity check only.
         return [f"rpm meta identity is not checked here: {name!r}"]
+    # The extractor terminates every meta file with a
+    # newline (the framed primary segment itself may
+    # lack one; its length and digest carry that), so
+    # an unterminated meta is truncated evidence, not
+    # the same meta without formatting.
+    if text and not text.endswith("\n"):
+        problems.append(f"{fmt} meta lacks a final newline")
     if fmt in ("deb", "arch"):
         segment, extra, framing = framed_meta(fmt, text)
         if framing:
-            return framing
+            return problems + framing
         problems += (
             deb_evidence_problems(extra)
             if fmt == "deb"

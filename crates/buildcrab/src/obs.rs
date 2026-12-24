@@ -1045,6 +1045,19 @@ impl BuildType {
         }
     }
 
+    /// Binary format the type builds, as buildconfig
+    /// `Binarytype:` names it; types with no backend slot
+    /// have no modelled binary format.
+    fn binary_type(self) -> Option<&'static str> {
+        match self {
+            BuildType::Spec | BuildType::Flatpak => Some("rpm"),
+            BuildType::Dsc => Some("deb"),
+            BuildType::Arch => Some("arch"),
+            BuildType::Apk => Some("apk"),
+            _ => None,
+        }
+    }
+
     /// TOPDIR directories created for the type, relative to TOPDIR.
     fn topdir_dirs(self, host_arch: &str) -> Vec<String> {
         let dirs: &[&str] = match self {
@@ -1453,8 +1466,9 @@ fn copy_tree_stripped(from: &Path, to: &Path, top_level: bool) -> Result<(), Str
 /// The distro a buildconfig names, from its file stem (`id`)
 /// cross-checked against the macro identity proof. The worker
 /// spelling `.build.config` carries no identity in its name,
-/// so only the modelled Tumbleweed tuple names a distro
-/// there. The Factory stem is the claimed entry, so it
+/// so only a modelled identity proof names a distro there:
+/// the Tumbleweed macro tuple, or the Alpine apk proof
+/// below. The Factory stem is the claimed entry, so it
 /// requires the full tuple proof — no identity macros at all
 /// does not pass on the stem alone. A non-Factory stem must
 /// not carry Tumbleweed macros, and partial identity macros
@@ -1463,14 +1477,22 @@ fn copy_tree_stripped(from: &Path, to: &Path, top_level: bool) -> Result<(), Str
 /// identity macros (`sle_version`/`fedora`/`rhel`, a
 /// `distribution` naming a different distro) refuse beside
 /// any tuple or claimed stem. A plain non-Tumbleweed version
-/// macro classifies the macros as not Tumbleweed. The stem
-/// arrives as a value, not a file name, so the cross-check
-/// needs no colon-bearing file name on disk.
+/// macro classifies the macros as not Tumbleweed. Alpine
+/// identity is the buildconfig `Type: apk` or
+/// `Binarytype: apk` proof (stock alpine.conf carries the
+/// Binarytype and no Type): the worker spelling names
+/// Alpine from the proof alone, the alpine stem without
+/// the proof proves nothing, and the proof beside a stem
+/// naming another distro or beside rpm identity macros
+/// refuses. The stem arrives as a value, not a file name,
+/// so the cross-check needs no colon-bearing file name on
+/// disk.
 fn distro_from_buildconfig_identity(
     id: &str,
     file: &Path,
-    macros: &MacroSet,
+    config: &buildcrab_backends::rpm::buildconfig::BuildConfig,
 ) -> Result<DistroConfig, String> {
+    let macros = &config.macros;
     // A continued identity definition has no single-line
     // value; it is present, not absent, and proves nothing
     // either way.
@@ -1554,6 +1576,17 @@ fn distro_from_buildconfig_identity(
     if contradictory {
         return Err(disagree());
     }
+    let alpine = config.binary_type.as_deref() == Some("apk")
+        || config.recipe_type.as_deref() == Some("apk");
+    if alpine {
+        if identity_macros_present {
+            return Err(disagree());
+        }
+        return match DistroConfig::new(id).ok() {
+            Some(named) if named.id() != "alpine" => Err(disagree()),
+            _ => DistroConfig::new("alpine").map_err(|error| error.to_string()),
+        };
+    }
     let Some(named) = DistroConfig::new(id).ok() else {
         if !tumbleweed {
             return Err(format!(
@@ -1568,6 +1601,11 @@ fn distro_from_buildconfig_identity(
         if tumbleweed {
             return Ok(named);
         }
+        return Err(disagree());
+    }
+    if named.id() == "alpine" {
+        // No apk Type/Binarytype proof above: the stem
+        // alone proves nothing, as with the Factory stem.
         return Err(disagree());
     }
     if tumbleweed || distribution_tumbleweed {
@@ -1673,7 +1711,9 @@ fn resolve_distro(
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let config = parse_buildconfig_for_arch(text, arch)
             .map_err(|error| format!("buildconfig {}: {error}", file.display()))?;
-        let mut distro = distro_from_buildconfig_identity(&id, &file, &config.macros)?;
+        // Format agreement first: a Type/Binarytype naming
+        // another format refuses naming the mismatch,
+        // never masked by the identity refusal below.
         // Buildconfig `Release:` may be an rpm release
         // template (`1.<CI_CNT>`) or the worker-substituted
         // concrete form; either travels as the `release`
@@ -1681,8 +1721,9 @@ fn resolve_distro(
         // `DistroConfig::release`. The rpm plan honours a
         // template against the concrete request release and
         // refuses it without one.
-        let settings = buildconfig_settings(&config, arch)
+        let settings = buildconfig_settings(&config, arch, build_type)
             .map_err(|message| format!("buildconfig {}: {message}", file.display()))?;
+        let mut distro = distro_from_buildconfig_identity(&id, &file, &config)?;
         if build_type != BuildType::Spec && !settings.is_empty() {
             return Err(format!(
                 "buildconfig {} carries settings the {} backend does not understand; refusing",
@@ -1708,11 +1749,15 @@ fn resolve_distro(
 /// are already reflected in the resolved rpmlist and dispatch
 /// the worker hands over; carrying them would refuse every
 /// real prjconf for data no layer here re-decides. Directives
-/// that change what rpmbuild produces and are not modelled
-/// (Target, a non-spec Type, a non-rpm Binarytype) refuse.
+/// that change what the build produces and are not modelled
+/// (Target) refuse, and a Type or Binarytype naming a
+/// format other than the recipe's own refuses naming the
+/// mismatch: a buildconfig for another format is not this
+/// build's configuration.
 fn buildconfig_settings(
     config: &buildcrab_backends::rpm::buildconfig::BuildConfig,
     arch: &str,
+    build_type: BuildType,
 ) -> Result<Vec<(&'static str, Vec<String>)>, String> {
     if let Some(target) = &config.target {
         return Err(format!(
@@ -1720,14 +1765,20 @@ fn buildconfig_settings(
         ));
     }
     if let Some(recipe_type) = &config.recipe_type
-        && recipe_type != "spec"
+        && recipe_type != build_type.name()
     {
-        return Err(format!("Type: {recipe_type} is not a spec build; refusing"));
+        return Err(format!(
+            "Type: {recipe_type} is not a {} build; refusing",
+            build_type.name()
+        ));
     }
     if let Some(binary_type) = &config.binary_type
-        && binary_type != "rpm"
+        && let Some(expected) = build_type.binary_type()
+        && binary_type != expected
     {
-        return Err(format!("Binarytype: {binary_type} is not rpm; refusing"));
+        return Err(format!(
+            "Binarytype: {binary_type} is not {expected}; refusing"
+        ));
     }
     let mut settings: Vec<(&'static str, Vec<String>)> = Vec::new();
     if let Some(release) = &config.release {
@@ -7261,6 +7312,44 @@ mod tests {
     }
 
     #[test]
+    fn alpine_buildconfig_apk_refuses_only_as_unclaimed() {
+        // APKBUILD dispatch with the stock Alpine worker
+        // config: identity and format agreement pass, and
+        // the build refuses only because apk carries no
+        // claimed entry yet. The apk TOPDIR shape (APKS
+        // beside OTHER) is created for collection.
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        let recipe = sources.join("APKBUILD");
+        fs::write(&recipe, "pkgname=hello\npkgver=1\npkgrel=0\n").unwrap();
+        let dist = dir.path().join(".build.config");
+        fs::write(
+            &dist,
+            "Binarytype: apk\nRequired: build-base\nSupport: abuild>0 abuild-sudo\n",
+        )
+        .unwrap();
+        let root = dir.path().join("root");
+        let args = [
+            "--root",
+            root.to_str().unwrap(),
+            "--dist",
+            dist.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            recipe.to_str().unwrap(),
+        ];
+        assert_eq!(run_args(&args, dir.path()), 1);
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("does not claim"), "{log}");
+        assert!(!log.contains("identity"), "{log}");
+        assert!(!log.contains("Binarytype"), "{log}");
+        for dir_name in ["OTHER", "SOURCES", "APKS", "BUILD"] {
+            assert!(root.join(TOPDIR).join(dir_name).is_dir(), "{dir_name}");
+        }
+    }
+
+    #[test]
     fn clean_no_checks_apk_refuses_at_init_and_deletes_nothing() {
         // apk advertises `checks` but cannot honour
         // `checks=false` (abuild has no disable-check flag), so
@@ -9251,7 +9340,7 @@ mod tests {
         // all-arch entry.
         let settings = |text: &str| {
             let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
-            buildconfig_settings(&config, "x86_64").unwrap()
+            buildconfig_settings(&config, "x86_64", BuildType::Spec).unwrap()
         };
         let macros = |text: &str| {
             settings(text)
@@ -9392,6 +9481,80 @@ mod tests {
     }
 
     #[test]
+    fn worker_buildconfig_names_alpine_for_apk() {
+        // Stock alpine.conf carries no Type line: Binarytype
+        // apk is the Alpine identity, and the worker spelling
+        // .build.config carries none in its name. Solver
+        // directives (Required/Support/RepoURL) are reflected
+        // in the resolved closure and do not travel as
+        // settings. The alpine stem alone proves nothing,
+        // like the claimed Factory stem: without the apk
+        // Type/Binarytype proof it refuses, and the proof
+        // beside a stem naming another distro refuses.
+        let dir = tempfile::tempdir().unwrap();
+        let dist = dir.path().join(".build.config");
+        fs::write(
+            &dist,
+            "Binarytype: apk\n\
+             ExpandFlags: preinstallexpand\n\
+             VMinstall: busybox coreutils\n\
+             Preinstall: apk-tools sed grep perl bash alpine-baselayout\n\
+             Runscripts: busybox\n\
+             Required: build-base\n\
+             Support: abuild>0 abuild-sudo\n\
+             Prefer: busybox-binsh\n\
+             RepoURL: https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/x86_64/\n",
+        )
+        .unwrap();
+        let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+        let (distro, _) =
+            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap();
+        assert_eq!(distro.id(), "alpine");
+        assert!(distro.settings().is_empty(), "{distro:?}");
+        // Type apk alone is the same proof.
+        fs::write(&dist, "Type: apk\nRequired: build-base\n").unwrap();
+        let (distro, _) =
+            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap();
+        assert_eq!(distro.id(), "alpine");
+        // A Binarytype naming another format refuses for an
+        // APKBUILD recipe, naming the mismatch.
+        fs::write(&dist, "Binarytype: deb\n").unwrap();
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
+        assert!(error.contains("Binarytype: deb"), "{error}");
+        // The alpine stem without the proof refuses; the
+        // proof beside another stem refuses.
+        let named = dir.path().join("alpine.conf");
+        fs::write(&named, "Required: build-base\n").unwrap();
+        let args = parse_ok(&["--dist", named.to_str().unwrap()]);
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        let other = dir.path().join("example.conf");
+        fs::write(&other, "Binarytype: apk\n").unwrap();
+        let args = parse_ok(&["--dist", other.to_str().unwrap()]);
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        // The alpine stem with the proof accepts; the proof
+        // beside rpm identity macros refuses.
+        fs::write(&named, "Binarytype: apk\nRequired: build-base\n").unwrap();
+        let args = parse_ok(&["--dist", named.to_str().unwrap()]);
+        let (distro, _) =
+            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap();
+        assert_eq!(distro.id(), "alpine");
+        fs::write(
+            &dist,
+            "Binarytype: apk\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+        )
+        .unwrap();
+        let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+    }
+
+    #[test]
     fn distro_identity_cross_checked_against_macros() {
         // A valid file stem does not bypass the macro identity
         // proof: a Leap prjconf under a Factory name (or the
@@ -9488,8 +9651,7 @@ mod tests {
             ),
         ] {
             let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
-            let result =
-                distro_from_buildconfig_identity(stem, Path::new("dist.conf"), &config.macros);
+            let result = distro_from_buildconfig_identity(stem, Path::new("dist.conf"), &config);
             assert_eq!(result.is_ok(), ok, "{stem} {text:?}: {result:?}");
             if !ok {
                 assert!(result.unwrap_err().contains("identity"));
@@ -9519,7 +9681,7 @@ mod tests {
         // in stock, so the last one wins.
         let settings = |text: &str| {
             let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
-            buildconfig_settings(&config, "x86_64").unwrap()
+            buildconfig_settings(&config, "x86_64", BuildType::Spec).unwrap()
         };
         let optflags = |text: &str| {
             settings(text)
@@ -9752,14 +9914,40 @@ mod tests {
             "x86_64",
         )
         .unwrap();
-        assert!(buildconfig_settings(&config, "x86_64").unwrap().is_empty());
+        assert!(
+            buildconfig_settings(&config, "x86_64", BuildType::Spec)
+                .unwrap()
+                .is_empty()
+        );
         for text in [
             "Target: armv7hl-suse-linux\n",
             "Type: kiwi\n",
             "Binarytype: deb\n",
         ] {
             let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
-            assert!(buildconfig_settings(&config, "x86_64").is_err(), "{text}");
+            assert!(
+                buildconfig_settings(&config, "x86_64", BuildType::Spec).is_err(),
+                "{text}"
+            );
+        }
+        // Type/Binarytype agreement is per recipe format,
+        // not rpm-only: each modelled format accepts its
+        // own pair and refuses another format's.
+        for (text, build_type, ok) in [
+            ("Type: dsc\nBinarytype: deb\n", BuildType::Dsc, true),
+            ("Type: arch\nBinarytype: arch\n", BuildType::Arch, true),
+            ("Type: apk\nBinarytype: apk\n", BuildType::Apk, true),
+            ("Type: flatpak\nBinarytype: rpm\n", BuildType::Flatpak, true),
+            ("Binarytype: apk\n", BuildType::Spec, false),
+            ("Type: spec\n", BuildType::Apk, false),
+            ("Binarytype: deb\n", BuildType::Arch, false),
+        ] {
+            let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
+            assert_eq!(
+                buildconfig_settings(&config, "x86_64", build_type).is_ok(),
+                ok,
+                "{text} {build_type:?}"
+            );
         }
         // A backslash-continued macro stays continued through
         // transport: joining it single-line changes expansion.
@@ -9768,7 +9956,7 @@ mod tests {
             "x86_64",
         )
         .unwrap();
-        let settings = buildconfig_settings(&config, "x86_64").unwrap();
+        let settings = buildconfig_settings(&config, "x86_64", BuildType::Spec).unwrap();
         let macros = settings
             .iter()
             .find(|(key, _)| *key == "macros")
@@ -9788,7 +9976,7 @@ mod tests {
             "x86_64",
         )
         .unwrap();
-        let settings = buildconfig_settings(&config, "x86_64").unwrap();
+        let settings = buildconfig_settings(&config, "x86_64", BuildType::Spec).unwrap();
         let macros = settings
             .iter()
             .find(|(key, _)| *key == "macros")

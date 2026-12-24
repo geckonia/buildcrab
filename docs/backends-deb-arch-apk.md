@@ -315,7 +315,12 @@ generates the ephemeral signing key in the root before
 `abuild`, sets `REPODEST` to the layout other directory
 under the root and `APK` to a keys directory holding the
 public key, and declares the packages, the index, and the
-public key as required outputs. Apk remains unclaimed until
+public key as required outputs. The OBS adapter derives the
+Alpine distro identity from the buildconfig `Type: apk` or
+`Binarytype: apk` proof (stock alpine.conf carries the
+Binarytype and no Type); the alpine name alone proves
+nothing, and a Type or Binarytype naming another format
+refuses naming the mismatch. Apk remains unclaimed until
 a dual-run corpus against stock obs-build is clean.
 
 ## Official clean-room wrappers

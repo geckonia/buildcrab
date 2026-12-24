@@ -275,7 +275,8 @@ fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Optio
     // form, in every spelling rpm accepts.
     let named = |tail: &str, construct: &str| -> Option<(bool, bool)> {
         let after = tail.strip_prefix(construct)?;
-        let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':');
+        let after = after
+            .trim_start_matches(|c: char| crate::rpm::scan::is_separator_whitespace(c) || c == ':');
         let (after, expand, global) = crate::rpm::scan::skip_define_options(after);
         let name_len = after
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -285,6 +286,47 @@ fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Optio
             construct.contains("global") || expand || global,
         ))
     };
+    // A flavor definition separated by form feed, CR, or
+    // VT is malformed in rpm (separator is space/tab
+    // only): refuse rather than derive past it, even
+    // beside a well-formed definition.
+    let malformed_flavor = constructs.iter().any(|tail| {
+        [
+            "define",
+            "global",
+            "undefine",
+            "{define",
+            "{global",
+            "{undefine",
+        ]
+        .iter()
+        .any(|construct| {
+            let Some(after) = tail.strip_prefix(construct) else {
+                return false;
+            };
+            let after = after.strip_prefix(':').unwrap_or(after);
+            // The malformed separator may sit past a
+            // space/tab run or the define options.
+            let after = after.trim_start_matches(crate::rpm::scan::is_separator_whitespace);
+            let (after, _, _) = crate::rpm::scan::skip_define_options(after);
+            let after = after.trim_start_matches(crate::rpm::scan::is_separator_whitespace);
+            if !after.starts_with(|c: char| {
+                (c.is_ascii_whitespace() || c == '\u{b}')
+                    && !crate::rpm::scan::is_separator_whitespace(c)
+            }) {
+                return false;
+            }
+            let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
+            let (after, _, _) = crate::rpm::scan::skip_define_options(after);
+            let name_len = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            &after[..name_len] == "flavor"
+        })
+    });
+    if malformed_flavor {
+        return None;
+    }
     // A rescan can reach escaped text anywhere in the file,
     // so its presence keeps the raw substring scan: mentions
     // count exactly as they did before escaped pairs were
@@ -334,7 +376,9 @@ fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Optio
             let mut rest = source;
             while let Some(index) = rest.find(construct) {
                 let after = &rest[index + construct.len()..];
-                let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':');
+                let after = after.trim_start_matches(|c: char| {
+                    crate::rpm::scan::is_separator_whitespace(c) || c == ':'
+                });
                 let (after, _, _) = crate::rpm::scan::skip_define_options(after);
                 let name_len = after
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -379,7 +423,9 @@ fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Optio
             return None;
         }
         let trimmed = line.trim();
-        let mut tokens = trimmed.split_whitespace();
+        let mut tokens = trimmed
+            .split(crate::rpm::scan::is_separator_whitespace)
+            .filter(|token| !token.is_empty());
         if let (Some("%define" | "%global"), Some("flavor"), Some(value), None) =
             (tokens.next(), tokens.next(), tokens.next(), tokens.next())
         {
@@ -2084,6 +2130,44 @@ echo gcc
             let spec =
                 format!("Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n{form}");
             assert!(parse_spec(&spec).is_ok(), "{form:?}");
+        }
+    }
+
+    #[test]
+    fn flavor_separator_is_space_or_tab_only() {
+        // Form feed / CR / VT after the definition keyword
+        // or before the value is not a definition
+        // separator in rpm: no flavor is derived.
+        for sep in ["\u{c}", "\r", "\u{b}"] {
+            for form in [
+                format!(
+                    "%define{sep}flavor evil\nName: demo%{{?flavor:-%{{flavor}}}}\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n"
+                ),
+                format!(
+                    "%global{sep}flavor evil\nName: demo%{{?flavor:-%{{flavor}}}}\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n"
+                ),
+                format!(
+                    "%define flavor{sep}evil\nName: demo%{{?flavor:-%{{flavor}}}}\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n"
+                ),
+                format!(
+                    "%define flavor plain\n%define{sep}flavor evil\nName: demo%{{?flavor:-%{{flavor}}}}\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n"
+                ),
+                format!(
+                    "%define flavor plain\n%define {sep}flavor evil\nName: demo%{{?flavor:-%{{flavor}}}}\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n"
+                ),
+                format!(
+                    "%define flavor plain\n%define -e{sep}flavor evil\nName: demo%{{?flavor:-%{{flavor}}}}\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n"
+                ),
+                format!(
+                    "%define flavor plain\n%undefine {sep}flavor\nName: demo%{{?flavor:-%{{flavor}}}}\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n"
+                ),
+            ] {
+                // Refusing the spec outright is the
+                // same fail-closed outcome.
+                if let Ok(summary) = parse_spec(&form) {
+                    assert_eq!(summary.flavor, None, "separator {sep:?} form {form:?}");
+                }
+            }
         }
     }
 

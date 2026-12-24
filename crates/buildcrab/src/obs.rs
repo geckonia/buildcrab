@@ -1561,7 +1561,8 @@ fn distro_from_buildconfig_identity(
         && !distribution_tumbleweed
         && !distribution_leap;
     let distribution_arch = distribution.starts_with("Arch");
-    let other_family = plain_nonzero("sle_version")
+    let other_family = macros.is_defined("arch_linux")
+        || plain_nonzero("sle_version")
         || plain_nonzero("fedora")
         || plain_nonzero("rhel")
         || distribution_other

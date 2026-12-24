@@ -119,9 +119,7 @@ pub(crate) fn validate_distro_settings(
 /// differing from the target is a cross build no backend
 /// claims, refused by name instead of silently building
 /// native.
-pub(crate) fn validate_metadata(
-    request: &BuildRequest,
-) -> Result<(), BackendError> {
+pub(crate) fn validate_metadata(request: &BuildRequest) -> Result<(), BackendError> {
     if let Some(host_arch) = request.metadata().host_arch()
         && host_arch != request.arch()
     {

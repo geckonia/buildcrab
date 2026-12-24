@@ -62,14 +62,24 @@ herestring there (a `#` word directly against the
 operator included) stays modelled, an escaped bracket
 in judged arithmetic text normalised to the bracket
 bash arithmetic-evaluates before judgement in every
-judged position, pattern literal text excepted, an
-array element subscript judged from the array
-literal's source text so a backquote or whitespace
-inside it does not fragment the element, an assignment
-word after the `time` keyword judged on its subscript
-the same way a declaration assignment word is unless a
-command follows it and it is only that command's
-environment prefix, and a valid indirect read in a
+judged position, pattern literal text excepted, a
+continuation in judged arithmetic text removed
+entirely joining the surrounding text as bash joins
+it, an ANSI-C quoted part there decoded to the
+characters bash word-expands, an array element
+subscript judged from the array literal's source text
+so a backquote or whitespace inside it does not
+fragment the element and an element after a
+continuation judged as the element bash evaluates,
+words a redirect interleaves into a command judged as
+that command's words in source order, an assignment
+word after the `time` keyword, redirect-interleaved
+or with a quoted value or subscript part, judged on
+its subscript the same way a declaration assignment
+word is unless a command follows it and it is only
+that command's environment prefix, a wholly quoted or
+escaped assignment-shaped word there staying modelled
+as a command name, and a valid indirect read in a
 pattern part staying modelled while an indirect form
 bash rejects outright there refuses; and no
 continuation splits a word anywhere. A builtin outside the modelled
@@ -99,12 +109,15 @@ arithmetic-evaluated (`x='pkgrel=2'; ((x))`, and the
 same value reached through `$((x))`, `let x`,
 `[[ x -eq 2 ]]`, an expansion offset, a subscript in an
 assignment, declaration, `printf -v`, `unset`, or test
-`-v` operand, or `OPTIND` before `getopts`) can
-reassign `pkgrel` when makepkg sources the recipe, and
-the scan does not evaluate carried values, because
-refusing every arithmetic variable read would refuse
-ordinary recipes. The exact stamped artifact names
-below are the backstop for that residual: collection
+`-v` operand, or `OPTIND` before `getopts`) or computed
+as command output encoding an assignment
+(`a[$(printf 'pkgrel\x5b0\x5d=2')]=99`, where only
+`printf` interprets the format escapes) can reassign
+`pkgrel` when makepkg sources the recipe, and the scan
+does not evaluate carried or computed values, because
+refusing every arithmetic variable read or command
+substitution would refuse ordinary recipes. The exact
+stamped artifact names below are the backstop for that residual: collection
 fails rather than shipping a wrong pkgrel.
 A source tree already carrying the stamped name refuses
 rather than being overwritten. A stamped plan declares the

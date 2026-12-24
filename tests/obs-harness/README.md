@@ -300,8 +300,9 @@ backend restart.
 Smallest first, same instance and project config per backend,
 sequential arms (stock, then engine) at the same srcmd5.
 Package names repeat across backends; recipes live flat for
-rpm (`<package>.spec`) and under `corpus/<backend>/<package>/`
-for the rest.
+rpm (`<package>.spec`, except `buildcrab-baselibs` under
+`corpus/baselibs/` with its `baselibs.conf`) and under
+`corpus/<backend>/<package>/` for the rest.
 
 1. `buildcrab-hello` — smoke + full tiers, every backend.
 2. `buildcrab-c` — rpm full; C compile with subpackage,

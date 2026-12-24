@@ -9,8 +9,8 @@
 # preserved before bind-mounting this shim over
 # /usr/lib/build/call-flatpak-builder: recipe,
 # unshare, mounts and bundle creation stay stock in both
-# arms. Installed as $statedir/build/call-flatpak-builder
-# by worker-entry.sh, like the mknod shim.
+# arms. Bind-mounted over /usr/lib/build/call-flatpak-builder
+# by worker-entry.sh.
 set -u
 
 root=

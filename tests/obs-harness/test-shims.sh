@@ -431,6 +431,41 @@ grep -q '^ensure_container_marker /run/.containerenv$' \
     "$HARNESS_DIR/worker-entry.sh" \
     || fail_test "worker-entry does not ensure /run/.containerenv"
 
+# Worker-entry re-run guard: a second run in the same mount
+# namespace must not copy the bound shim over the preserved
+# stock call-flatpak-builder or stack another bind (the
+# shim would exec itself). The mount table decides.
+sed -n '/^call_flatpak_builder_bound() {/,/^}/p' \
+    "$HARNESS_DIR/worker-entry.sh" > "$tmp/call-flatpak-bound.sh"
+[ -s "$tmp/call-flatpak-bound.sh" ] \
+    || fail_test "worker-entry has no call_flatpak_builder_bound"
+# shellcheck disable=SC1091
+. "$tmp/call-flatpak-bound.sh"
+printf '1 2 0:1 / /usr/lib/build/call-flatpak-builder rw - ext4 /dev/root rw\n' \
+    > "$tmp/mountinfo-bound"
+call_flatpak_builder_bound /usr/lib/build/call-flatpak-builder \
+    "$tmp/mountinfo-bound" \
+    || fail_test "call_flatpak_builder_bound missed a bound target"
+printf '1 2 0:1 / /usr/lib/build rw - ext4 /dev/root rw\n' \
+    > "$tmp/mountinfo-unbound"
+if call_flatpak_builder_bound /usr/lib/build/call-flatpak-builder \
+        "$tmp/mountinfo-unbound"; then
+    fail_test "call_flatpak_builder_bound claimed an unbound target"
+fi
+grep -q 'call-flatpak-builder shim already bound' \
+    "$HARNESS_DIR/worker-entry.sh" \
+    || fail_test "worker-entry does not guard the shim install/bind"
+# The install/bind sits in the unbound branch only: an
+# inverted if/else would copy the shim over the stock
+# binary on re-run while the helper test still passed.
+bound_line=$(grep -n 'already bound; stock copy preserved' \
+    "$HARNESS_DIR/worker-entry.sh" | cut -d: -f1)
+install_line=$(grep -n 'install -D -m 0755 /usr/lib/build/call-flatpak-builder' \
+    "$HARNESS_DIR/worker-entry.sh" | cut -d: -f1)
+[ -n "$bound_line" ] && [ -n "$install_line" ] \
+    && [ "$bound_line" -lt "$install_line" ] \
+    || fail_test "worker-entry shim install is not in the unbound branch"
+
 # Worker setup final targets: the stock symlink loop must
 # not overwrite the shims. Run the extracted setup against
 # a fake stock dir carrying its own init_buildsystem/build
@@ -4017,7 +4052,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     tier_packages rpm smoke || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
     tier_packages rpm full || exit 1
-    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-c buildcrab-python buildcrab-flavor:extra buildcrab-sccache buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs" ] || exit 1
+    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-c buildcrab-python buildcrab-flavor:extra buildcrab-sccache buildcrab-baselibs buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs" ] || exit 1
     for backend in deb arch flatpak; do
         tier_packages "$backend" smoke || exit 1
         [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
@@ -4053,6 +4088,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(corpus_expected_result buildcrab-flavor:)" = unknown ] || exit 1
     [ "$(corpus_expected_result buildcrab-flavor)" = unknown ] || exit 1
     [ "$(corpus_expected_result buildcrab-sccache)" = succeeded ] || exit 1
+    [ "$(corpus_expected_result buildcrab-baselibs)" = succeeded ] || exit 1
     [ "$(corpus_expected_result buildcrab-genbuildreqs)" = succeeded ] || exit 1
     [ "$(backend_recipe deb buildcrab-hello)" = "buildcrab-hello_1.0.dsc" ] || exit 1
     [ "$(backend_recipe arch buildcrab-hello)" = "PKGBUILD" ] || exit 1
@@ -4182,6 +4218,216 @@ if python3 "$tmp/arch-drift/check-srcinfo.py" \
 fi
 grep -q "depends assignment inside build" "$tmp/drift.out" \
     || fail_test "check-srcinfo build() refusal unnamed"
+# A second assignment disguised as a scalar executes when
+# makepkg sources the file but records as one literal
+# pkgver: unquoted shell operators refuse by name, in
+# both spellings, while a quoted operator is the literal
+# value it spells and passes.
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+for disguise in '1.0;depends=(evil)' '1.0&&depends=(evil)'; do
+    sed -i "s/^pkgver=.*/pkgver=$disguise/" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    sed -i "s/pkgver = .*/pkgver = $disguise/" \
+        "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+    if python3 "$tmp/arch-drift/check-srcinfo.py" \
+        buildcrab-hello >"$tmp/drift.out" 2>&1; then
+        fail_test "check-srcinfo accepted operator disguise: $disguise"
+    fi
+    grep -q "unquoted shell operator" "$tmp/drift.out" \
+        || fail_test "check-srcinfo operator refusal unnamed: $disguise"
+    cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+        "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+done
+sed -i "s/^pkgver=.*/pkgver='1.0;evil'/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+sed -i "s/pkgver = .*/pkgver = 1.0;evil/" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo refused a quoted literal operator: $(cat "$tmp/drift.out")"
+# Array elements brace-expand and glob: the same disguise
+# class in array spelling refuses, quoted stays literal.
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+sed -i "s/^arch=.*/arch=({x86_64,any})/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+sed -i "s/arch = .*/arch = {x86_64,any}/" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted a brace-expansion disguise"
+fi
+grep -q "brace/glob expansion" "$tmp/drift.out" \
+    || fail_test "check-srcinfo brace refusal unnamed"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+sed -i "s/^arch=.*/arch=('a*')/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+sed -i "s/arch = .*/arch = a*/" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo refused a quoted literal glob: $(cat "$tmp/drift.out")"
+# A colon-tilde in a scalar assignment expands when
+# makepkg sources the file; quoted it stays literal.
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+sed -i "s/^pkgver=.*/pkgver=1:~\/foo/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+sed -i "s/pkgver = .*/pkgver = 1:~\/foo/" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted a colon-tilde disguise"
+fi
+grep -q "tilde expansion" "$tmp/drift.out" \
+    || fail_test "check-srcinfo colon-tilde refusal unnamed"
+sed -i "s/^pkgver=.*/pkgver='1:~\/foo'/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo refused a quoted literal colon-tilde: $(cat "$tmp/drift.out")"
+# Recording matches bash semantics: an unparenthesised
+# append concatenates and a scalar over an array replaces
+# only element 0, so both refuse; an array append is the
+# modelled list append.
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+printf 'arch+=x86_64\n' >> "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+sed -i 's/arch = any/arch = any\n\tarch = x86_64/' \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted a scalar append disguise"
+fi
+grep -q "unparenthesised append" "$tmp/drift.out" \
+    || fail_test "check-srcinfo scalar-append refusal unnamed"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+printf "arch+=('x86_64')\n" >> "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo refused a modelled array append: $(cat "$tmp/drift.out")"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+printf 'arch=evil\n' >> "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+sed -i "s/arch = .*/arch = evil/" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted a shape-change disguise"
+fi
+grep -q "changes shape" "$tmp/drift.out" \
+    || fail_test "check-srcinfo shape-change refusal unnamed"
+# Whitespace after = ends the assignment in bash, and CR
+# line endings record into values; both refuse instead of
+# recording the stripped reading.
+for spelling in 'pkgver= 2.0' "arch= ('x86_64')" "arch+= ('x86_64')"; do
+    cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+        "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+    printf '%s\n' "$spelling" >> "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    if python3 "$tmp/arch-drift/check-srcinfo.py" \
+        buildcrab-hello >"$tmp/drift.out" 2>&1; then
+        fail_test "check-srcinfo accepted whitespace-after-= disguise: $spelling"
+    fi
+    grep -q "whitespace after =" "$tmp/drift.out" \
+        || fail_test "check-srcinfo whitespace refusal unnamed: $spelling"
+done
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+sed -i 's/$/\r/' "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted a CRLF PKGBUILD"
+fi
+grep -q "CR line endings" "$tmp/drift.out" \
+    || fail_test "check-srcinfo CRLF refusal unnamed"
+# The same whitespace in a package() array override is a
+# bash syntax error at the parenthesis, not an override;
+# the adjacent spelling records it.
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+sed -i "s/^package() {/package() {\n  depends= ('foo')/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+printf '\tdepends = foo\n' >> "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted body whitespace-after-= disguise"
+fi
+grep -q "whitespace after =" "$tmp/drift.out" \
+    || fail_test "check-srcinfo body whitespace refusal unnamed"
+sed -i "s/depends= ('foo')/depends=('foo')/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo refused adjacent body array override: $(cat "$tmp/drift.out")"
+# The empty-array spelling is an assignment, not a
+# function definition: spaced it refuses, adjacent it
+# records and a later override stands. A compound after
+# a statement with no separator refuses; separated
+# compounds pass.
+sed -i "s/depends=('foo')/depends= ()/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted empty-array whitespace disguise"
+fi
+sed -i "s/depends= ()/depends=()\n  depends=('foo')/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo refused empty array then override: $(cat "$tmp/drift.out")"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+sed -i "s/^package() {/package() {\n  echo hi ('foo')/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted missing-separator compound"
+fi
+grep -q "missing separator" "$tmp/drift.out" \
+    || fail_test "check-srcinfo missing-separator refusal unnamed"
+sed -i "s/echo hi ('foo')/echo hi; (echo foo)/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo refused separated compound: $(cat "$tmp/drift.out")"
+# A quoted command word after a compound is the same
+# missing separator; quoted arguments still pass.
+sed -i "s/echo hi; (echo foo)/{ echo a; } \"echo\" b/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted quoted missing-separator word"
+fi
+sed -i 's/{ echo a; } "echo" b/echo "quoted arg"/' \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo refused quoted argument: $(cat "$tmp/drift.out")"
 # Empty-array assignment is an assignment, not a function
 # named depends; inline comments (single-line and inside
 # a multi-line array) are comments, not unclosed arrays;
@@ -5125,6 +5371,28 @@ if python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1; then
 fi
 grep -q "both Source and Package" "$tmp/drift.out" \
     || fail_test "make-dsc source-Package refusal unnamed"
+# A column-one comment is not a field, however many
+# colons it carries, and does not break continuation
+# context; a missing required source field refuses by
+# name instead of a bare KeyError.
+cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/control" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+sed -i '1i # note: not a field' \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1 \
+    || fail_test "make-dsc refused a column-one comment: $(cat "$tmp/drift.out")"
+cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/control" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+sed -i '/^Maintainer:/d' \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+if python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1; then
+    fail_test "make-dsc accepted a missing Maintainer"
+fi
+grep -q "debian/control source paragraph lacks required field Maintainer" \
+    "$tmp/drift.out" \
+    || fail_test "make-dsc missing-Maintainer refusal unnamed: $(cat "$tmp/drift.out")"
+grep -q "KeyError" "$tmp/drift.out" \
+    && fail_test "make-dsc missing Maintainer is a KeyError traceback"
 cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/control" \
     "$tmp/deb-drift/buildcrab-hello/src/debian/control"
 # A symlinked pair file is never followed: regeneration
@@ -5250,7 +5518,13 @@ def rewritten(stream, argv_rest=()):
         captured["path"] = path
         captured["argv"] = argv
         handle = int(argv[2])
-        captured["bytes"] = os.pread(handle, 65536, 0)
+        try:
+            captured["bytes"] = os.pread(handle, 65536, 0)
+        finally:
+            # The mocked exec returns to Python; the real
+            # one replaces the process. Close the args
+            # handle the shim handed over.
+            os.close(handle)
     os.execv = fake_execv
     sys.argv = ["bwrap", "--args", str(fd), *argv_rest]
     try:
@@ -5272,6 +5546,97 @@ argv_kept = rewritten(
     b"--ro-bind\0/\0/\0",
     ("--unshare-user-try", "--", "/bin/true"))
 assert argv_kept["argv"][3:] == [b"--", b"/bin/true"], argv_kept
+os.close(payload_fd)
+# A successful --file/--ro-bind-data rewrite with --perms
+# materialises the payload bytes at the mode, binds the
+# materialised path, and drops the --perms pair.
+for option, bind, mode in (
+    (b"--file", b"--bind", b"0640"),
+    (b"--ro-bind-data", b"--ro-bind", b"0600"),
+):
+    payload_fd = os.open(payload, os.O_RDONLY)
+    try:
+        kept = rewritten(
+            b"--perms\0" + mode + b"\0" + option + b"\0"
+            + str(payload_fd).encode() + b"\0/dest\0")
+    finally:
+        os.close(payload_fd)
+    fields = kept["bytes"].split(b"\0")
+    assert fields[0] == bind, kept["bytes"]
+    assert fields[2] == b"/dest", kept["bytes"]
+    assert b"--perms" not in fields, kept["bytes"]
+    materialised = pathlib.Path(os.fsdecode(fields[1]))
+    try:
+        assert materialised.read_bytes() == b"data"
+        assert materialised.stat().st_mode & 0o7777 == \
+            int(mode, 8), oct(materialised.stat().st_mode)
+    finally:
+        materialised.unlink()
+# Invalid descriptors refuse by name without a traceback
+# and leak no materialised file -- neither the failing
+# argument's own nor an earlier argument's when a
+# subsequent one fails.
+leak_dir = tmp / "bwrap-tmpdir"
+leak_dir.mkdir()
+def refused_stream(stream, pass_fds=()):
+    args_file = tmp / "bwrap-refused"
+    args_file.write_bytes(stream)
+    fd = os.open(args_file, os.O_RDONLY)
+    try:
+        return subprocess.run(
+            [sys.executable,
+             str(harness / "bwrap-no-userns-shim.py"),
+             "--args", str(fd)],
+            capture_output=True, text=True,
+            pass_fds=(fd, *pass_fds),
+            env={**os.environ, "TMPDIR": str(leak_dir)})
+    finally:
+        os.close(fd)
+proc = subprocess.run(
+    [sys.executable, str(harness / "bwrap-no-userns-shim.py"),
+     "--args", "999"],
+    capture_output=True, text=True)
+assert proc.returncode != 0, proc
+assert "bwrap-shim: --args descriptor cannot be read" \
+    in proc.stderr, proc.stderr
+assert "Traceback" not in proc.stderr, proc.stderr
+proc = refused_stream(b"--file\0" b"999\0/dest\0")
+assert proc.returncode != 0, proc
+assert "bwrap-shim: --file descriptor cannot be read" \
+    in proc.stderr, proc.stderr
+assert "Traceback" not in proc.stderr, proc.stderr
+assert list(leak_dir.iterdir()) == [], list(leak_dir.iterdir())
+payload_fd = os.open(payload, os.O_RDONLY)
+try:
+    proc = refused_stream(
+        b"--file\0" + str(payload_fd).encode()
+        + b"\0/a\0--file\0" b"999\0/b\0",
+        pass_fds=(payload_fd,))
+finally:
+    os.close(payload_fd)
+assert proc.returncode != 0, proc
+assert list(leak_dir.iterdir()) == [], list(leak_dir.iterdir())
+# A write failure is the same bounded refusal as a read
+# failure, never a traceback.
+real_write = os.write
+os.write = lambda fd, data: (_ for _ in ()).throw(
+    OSError(27, "File too large"))
+try:
+    shim.write_all(1, b"payload")
+except SystemExit as refusal:
+    assert "bwrap-shim: write failed" in str(refusal), refusal
+else:
+    raise AssertionError("write_all accepted a failed write")
+finally:
+    os.write = real_write
+# The octal diagnostic carries its article.
+try:
+    shim.parse_int(b"zz", "--perms mode", base=8,
+                   maximum=0o7777)
+except SystemExit as refusal:
+    assert "is not an octal integer" in str(refusal), refusal
+else:
+    raise AssertionError("parse_int accepted zz as octal")
 BWRAPEOF
 # call-flatpak-builder wrapper: missing --root refuses
 # by name; the real bwrap moves aside once and is
@@ -5373,6 +5738,26 @@ if command -v zstd >/dev/null; then
     fi
     grep -q "zstd not found" "$tmp/deb-zstd.out" \
         || fail_test "run-harness deb zstd preflight missing: $(cat "$tmp/deb-zstd.out")"
+fi
+# Flatpak provisioning validates runtime specs through
+# rpmspec, so a flatpak run without it aborts as tooling
+# before stack setup, like the zstd preflight.
+if command -v rpmspec >/dev/null; then
+    mkdir -p "$tmp/no-rpmspec-bin"
+    for tool in /usr/bin/* /bin/* \
+            "$(dirname "$(command -v python3)")"/*; do
+        [ "$(basename "$tool")" = rpmspec ] && continue
+        ln -sf "$tool" "$tmp/no-rpmspec-bin/$(basename "$tool")" 2>/dev/null || true
+    done
+    rm -f "$tmp/no-rpmspec-bin/rpmspec"
+    for backend in flatpak rpm; do
+        if PATH="$tmp/no-rpmspec-bin" bash "$HARNESS_DIR/run-harness.sh" \
+            smoke "$backend" >"$tmp/$backend-rpmspec.out" 2>&1; then
+            fail_test "run-harness $backend accepted a PATH without rpmspec"
+        fi
+        grep -q "rpmspec not found" "$tmp/$backend-rpmspec.out" \
+            || fail_test "run-harness $backend rpmspec preflight missing: $(cat "$tmp/$backend-rpmspec.out")"
+    done
 fi
 # Provisioner preflight fails closed before creating
 # anything: empty config, XML-unsafe DOD_URL, unvalidated

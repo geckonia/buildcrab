@@ -93,6 +93,12 @@ def control_fields(src):
     paragraph = {}
     last_key = None
     for line in text.splitlines() + [""]:
+        if line.startswith("#"):
+            # A column-one comment is not a field, however
+            # many colons it carries, and not a paragraph
+            # break either: continuation context survives
+            # it, as dpkg's parser keeps it.
+            continue
         if not line.strip():
             if "Source" in paragraph and "Package" in paragraph:
                 # A paragraph naming both is neither shape:
@@ -221,6 +227,17 @@ def dsc_text(package, src, tarball):
             "'3.0 (native)'"
         )
     source, binaries = control_fields(src)
+    # Every source field the .dsc carries is validated
+    # before it is indexed: a missing or empty one is a
+    # named refusal naming debian/control and the field,
+    # never a bare KeyError or an empty .dsc line.
+    for field in ("Source", "Maintainer",
+                  "Standards-Version", "Build-Depends"):
+        if not source.get(field):
+            raise ValueError(
+                f"debian/control source paragraph lacks "
+                f"required field {field}"
+            )
     if source["Source"] != package:
         raise ValueError(
             f"debian/control Source {source['Source']!r} != {package!r}"

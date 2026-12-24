@@ -82,11 +82,27 @@ echo "worker-entry: mknod shim: $statedir/build/mknod"
 # The recipe calls $BUILD_DIR/call-flatpak-builder and
 # BUILD_DIR is /usr/lib/build, not this directory, so a
 # symlink here would never be reached.
-install -D -m 0755 /usr/lib/build/call-flatpak-builder \
-    /usr/local/lib/call-flatpak-builder-stock
-mount --bind /harness/call-flatpak-builder-shim.sh \
-    /usr/lib/build/call-flatpak-builder
-echo "worker-entry: call-flatpak-builder shim bound over /usr/lib/build/call-flatpak-builder"
+# A second run in the same mount namespace must not copy
+# the already-bound shim over the preserved stock binary
+# or stack another bind: the shim would then exec itself.
+# The mount table is the evidence -- a bind already on
+# the target means the first run's install stands.
+call_flatpak_builder_bound() {
+    # $1 = target path, $2 = mountinfo to read.
+    awk -v target="$1" '$5 == target { found = 1 }
+        END { exit(found ? 0 : 1) }' "$2"
+}
+if call_flatpak_builder_bound \
+        /usr/lib/build/call-flatpak-builder \
+        /proc/self/mountinfo; then
+    echo "worker-entry: call-flatpak-builder shim already bound; stock copy preserved"
+else
+    install -D -m 0755 /usr/lib/build/call-flatpak-builder \
+        /usr/local/lib/call-flatpak-builder-stock
+    mount --bind /harness/call-flatpak-builder-shim.sh \
+        /usr/lib/build/call-flatpak-builder
+    echo "worker-entry: call-flatpak-builder shim bound over /usr/lib/build/call-flatpak-builder"
+fi
 
 chown -R obsrun:obsrun /srv/obs/run/
 exec /obs/src/backend/bs_worker --hardstatus \

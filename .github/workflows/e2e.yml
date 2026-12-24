@@ -24,15 +24,22 @@ jobs:
     # podman container, artifact metadata read back.
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    # Nominal budget: setup caps checkout 5 + toolchain 5 +
+    # user namespaces 2 + podman 5 = 17, leaving 13 of the
+    # 30 for the smoke suite itself. A stalled mirror fails
+    # its setup step instead of eating the test budget.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        timeout-minutes: 5
         with:
           toolchain: stable
       - name: user namespaces
+        timeout-minutes: 2
         # The setgroups e2e case runs a rootless user namespace;
         # the runner image restricts unprivileged user namespaces
         # through AppArmor, which denies the uid_map write.
@@ -41,10 +48,11 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - name: podman
+        timeout-minutes: 5
         run: |
           if ! command -v podman >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y podman
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::Retries=3 install -y podman
           fi
           podman --version
           podman info --format '{{.Host.Security.Rootless}}'
@@ -67,15 +75,20 @@ jobs:
     # Whole corpus: broken recipes and gap pins included.
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    # Nominal budget: same 17 of setup caps as e2e-smoke,
+    # leaving 28 of the 45 for the full corpus.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        timeout-minutes: 5
         with:
           toolchain: stable
       - name: user namespaces
+        timeout-minutes: 2
         # The setgroups e2e case runs a rootless user namespace;
         # the runner image restricts unprivileged user namespaces
         # through AppArmor, which denies the uid_map write.
@@ -84,10 +97,11 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - name: podman
+        timeout-minutes: 5
         run: |
           if ! command -v podman >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y podman
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::Retries=3 install -y podman
           fi
           podman --version
           podman info --format '{{.Host.Security.Rootless}}'

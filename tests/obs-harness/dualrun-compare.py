@@ -4357,6 +4357,26 @@ def ccache_archive_problems(snap):
     return problems
 
 
+def normalized_makepkg_conf(text):
+    """makepkg.conf with the worker host dropped.
+
+    Stock renders PACKAGER from the worker hostname, which
+    differs between the sequential arms when the worker
+    container is recreated; the modelled shape is exact
+    otherwise. A malformed file compares verbatim and
+    diffs.
+    """
+    lines = text.splitlines()
+    if len(lines) != 4 or not text.endswith("\n"):
+        return text
+    match = re.fullmatch(
+        r'PACKAGER="([^"<>\s]+) <abuild@\1>"', lines[3])
+    if match is None:
+        return text
+    lines[3] = 'PACKAGER="host <abuild@host>"'
+    return "\n".join(lines) + "\n"
+
+
 def compare(
     stock_dir,
     engine_dir,
@@ -4834,6 +4854,13 @@ def compare(
                 if identity == "rpmlint.log":
                     try:
                         contents[label] = normalized_rpmlint(
+                            read_regular_text(path)
+                        )
+                    except (OSError, ValueError):
+                        contents[label] = None
+                elif identity == "makepkg.conf":
+                    try:
+                        contents[label] = normalized_makepkg_conf(
                             read_regular_text(path)
                         )
                     except (OSError, ValueError):

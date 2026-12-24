@@ -1232,13 +1232,15 @@ stock_shape_fail() {
 }
 
 assert_stock_shape() {
-    # $1 = package, $2 = arm (stock default). The arm must
+    # $1 = package, $2 = arm (stock default), $3 = recorded
+    # engine exit code, $4 = terminal job code. The arm must
     # reproduce the corpus shape: the stock baseline the
     # comparison claims to measure, or in engine mode the
     # claimed engine itself. Failures are recorded and
     # reported at the end, not raised here: aborting on a
     # shape failure would hide the rest of the corpus.
     local pkg="$1" arm="${2:-stock}"
+    local exit_code="${3:-}" job_code="${4:-}"
     local dir="$HARNESS_DIR/dualrun/$arm/$1"
     # The modelled binary arches, derived once for the
     # stock-shape rpm check below from the arch set the
@@ -1275,6 +1277,35 @@ PYEOF
     want="$(expected_result "$pkg")"
     if [ "$TERM_RESULT" != "$want" ]; then
         stock_shape_fail "$arm $pkg reached $TERM_RESULT, expected $want"
+    fi
+    # Engine mode has no comparator, so the result/job/exit
+    # agreement the comparator judges inside each arm is
+    # judged here: a success result backed by a failed job
+    # or exit is not evidence, and a failure result backed
+    # by a clean exit is not the deliberate failure. Dual
+    # mode leaves this to the comparator, unchanged.
+    if [ "${MODE:-dual}" = engine ]; then
+        case "$TERM_RESULT" in
+            succeeded)
+                if [ "$job_code" != succeeded ] \
+                    || [ -z "$exit_code" ] \
+                    || [ "$exit_code" -ne 0 ]; then
+                    stock_shape_fail "$arm $pkg succeeded but job '$job_code' exit '$exit_code' disagree"
+                fi
+                ;;
+            failed)
+                if [ "$job_code" != failed ] \
+                    || [ -z "$exit_code" ] \
+                    || [ "$exit_code" -eq 0 ]; then
+                    stock_shape_fail "$arm $pkg failed but job '$job_code' exit '$exit_code' disagree"
+                fi
+                ;;
+            unresolvable)
+                if [ -n "$job_code" ] || [ -n "$exit_code" ]; then
+                    stock_shape_fail "$arm $pkg unresolvable but a job dispatched: job '$job_code' exit '$exit_code'"
+                fi
+                ;;
+        esac
     fi
     case "$want" in
         succeeded)
@@ -1452,7 +1483,7 @@ run_arm() {
             if ! snapshot_package "$arm" "$pkg" "${TERM_RESULT:-}" "" ""; then
                 package_fail "$arm/$pkg: snapshot failed"
             elif [ "$arm" = stock ] || [ "$MODE" = engine ]; then
-                assert_stock_shape "$pkg" "$arm"
+                assert_stock_shape "$pkg" "$arm" "" ""
             fi
             continue
         fi
@@ -1551,7 +1582,7 @@ run_arm() {
         if ! snapshot_package "$arm" "$pkg" "${TERM_RESULT:-}" "${TERM_JOB:-}" "$exit_code"; then
             package_fail "$arm/$pkg: snapshot failed"
         elif [ "$arm" = stock ] || [ "$MODE" = engine ]; then
-            assert_stock_shape "$pkg" "$arm"
+            assert_stock_shape "$pkg" "$arm" "$exit_code" "${TERM_JOB:-}"
         fi
     done
 }

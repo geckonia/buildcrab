@@ -104,12 +104,37 @@ fn validate_release_stamp(release: Option<&str>) -> Result<Option<PackageRelease
     }
 }
 
+/// Split a subscript body at its matching close bracket,
+/// nesting counted: `rest` is the text after the opening
+/// `[`, and the split is the subscript text and the tail
+/// after the matching `]`. A nested subscript
+/// (`pkgrel[b[0]]=2`) closes at the second `]`, not the
+/// first, so the operator after the whole subscript is
+/// the one judged. No matching close is `None`.
+fn split_subscript(rest: &str) -> Option<(&str, &str)> {
+    let mut depth = 1usize;
+    for (index, ch) in rest.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&rest[..index], &rest[index + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Whether `text` assigns `pkgrel` through an operator
 /// after the name, as in arithmetic and `let` forms:
 /// `pkgrel = 2`, `pkgrel+=1`, `pkgrel++`, `++pkgrel`,
-/// `pkgrel[0]=2`. Comparisons (`pkgrel == 2`) and longer
-/// names (`mypkgrel=2`) do not assign `pkgrel`. The text
-/// is judged quote-normalised: bash strips the quotes
+/// `pkgrel[0]=2`, `pkgrel[b[0]]=2`. Comparisons
+/// (`pkgrel == 2`, `pkgrel[b[0]] == 2`) and longer names
+/// (`mypkgrel=2`) do not assign `pkgrel`. The text is
+/// judged quote-normalised: bash strips the quotes
 /// before arithmetic evaluation, so a quoted name split
 /// from its operator by the closing quote
 /// (`"pkgrel"=2`, `"pkgrel"+"=2"`) assigns the same way,
@@ -136,10 +161,10 @@ fn pkgrel_assign_op(text: &str) -> bool {
                 return true;
             }
             let mut rest = text[after..].trim_start();
-            if let Some(subscript) = rest.strip_prefix('[')
-                && let Some(close) = subscript.find(']')
+            while let Some(subscript) = rest.strip_prefix('[')
+                && let Some((_, tail)) = split_subscript(subscript)
             {
-                rest = subscript[close + 1..].trim_start();
+                rest = tail.trim_start();
             }
             if rest.starts_with("++")
                 || rest.starts_with("--")
@@ -463,8 +488,8 @@ impl Scan<'_> {
         unmodelled: &'static str,
     ) -> Result<(), BackendError> {
         let (base, subscript) = match name.split_once('[') {
-            Some((base, rest)) => match rest.strip_suffix(']') {
-                Some(index) if !index.is_empty() => (base, Some(index)),
+            Some((base, rest)) => match split_subscript(rest) {
+                Some((index, "")) if !index.is_empty() => (base, Some(index)),
                 _ => return Err(self.refuse(unmodelled)),
             },
             None => (name, None),
@@ -505,9 +530,8 @@ impl Scan<'_> {
     fn check_test_v_operand(&self, node: tree_sitter::Node<'_>) -> Result<(), BackendError> {
         match self.word_form(node) {
             WordForm::Literal(text) => {
-                if let Some((_, rest)) = text.split_once('[')
-                    && let Some(index) = rest.strip_suffix(']')
-                {
+                if let Some((_, rest)) = text.split_once('[') {
+                    let index = split_subscript(rest).map_or(rest, |(index, _)| index);
                     self.judge_arithmetic_text(index, "assigned by arithmetic in a test command")?;
                 }
                 Ok(())
@@ -589,7 +613,7 @@ impl Scan<'_> {
                     for element in self.named_children(node) {
                         let text = self.text(element);
                         if let Some(rest) = text.strip_prefix('[')
-                            && let Some((index, tail)) = rest.split_once(']')
+                            && let Some((index, tail)) = split_subscript(rest)
                             && (tail.starts_with('=') || tail.starts_with("+="))
                         {
                             self.judge_arithmetic_text(
@@ -819,30 +843,11 @@ impl Scan<'_> {
         } else {
             rest.split_at(name_len)
         };
-        if let Some(subscript) = after.strip_prefix('[') {
-            // The matching close bracket, nesting counted.
-            let mut depth = 1usize;
-            let mut close = None;
-            for (index, ch) in subscript.char_indices() {
-                match ch {
-                    '[' => depth += 1,
-                    ']' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            close = Some(index);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(close) = close {
-                self.judge_arithmetic_text(
-                    &subscript[..close],
-                    "assigned by arithmetic in a subscript",
-                )?;
-                after = &subscript[close + 1..];
-            }
+        if let Some(subscript) = after.strip_prefix('[')
+            && let Some((index, tail)) = split_subscript(subscript)
+        {
+            self.judge_arithmetic_text(index, "assigned by arithmetic in a subscript")?;
+            after = tail;
         }
         // A substring offset and length (`${x:1:2}`) is
         // arithmetic text; `:-`, `:=`, `:?`, and `:+` open
@@ -1353,7 +1358,7 @@ impl Scan<'_> {
                 return Err(self.refuse(assigned));
             }
             if let Some((_, rest)) = name.split_once('[')
-                && let Some((index, tail)) = rest.split_once(']')
+                && let Some((index, tail)) = split_subscript(rest)
                 && (tail.starts_with('=') || tail.starts_with("+="))
             {
                 self.judge_arithmetic_text(index, "assigned by arithmetic in a subscript")?;
@@ -1512,7 +1517,10 @@ impl Scan<'_> {
                     if let Some(text) = self.literal_arg(args[offset])
                         && is_assignment_word(&text)
                     {
-                        if text.starts_with("pkgrel=") || text.starts_with("pkgrel+=") {
+                        if text.starts_with("pkgrel=")
+                            || text.starts_with("pkgrel+=")
+                            || text.starts_with("pkgrel[")
+                        {
                             return Err(self.refuse("assigned after the time keyword"));
                         }
                         offset += 1;
@@ -1665,9 +1673,9 @@ impl Scan<'_> {
                         // its form, as in `[[ -v ... ]]`.
                         match literal(operand) {
                             Some(text) => {
-                                if let Some((_, rest)) = text.split_once('[')
-                                    && let Some(element) = rest.strip_suffix(']')
-                                {
+                                if let Some((_, rest)) = text.split_once('[') {
+                                    let element =
+                                        split_subscript(rest).map_or(rest, |(index, _)| index);
                                     self.judge_arithmetic_text(
                                         element,
                                         "assigned by arithmetic in a test command",
@@ -1760,7 +1768,7 @@ impl Scan<'_> {
                 index += 1;
                 continue;
             }
-            if options && text.len() > 1 && text.starts_with('-') && !text.contains('=') {
+            if options && text.len() > 1 && text.starts_with('-') {
                 let cluster = &text[1..];
                 let mut consumed_next = false;
                 for (position, option) in cluster.char_indices() {
@@ -2369,8 +2377,8 @@ fn is_assignment_word(text: &str) -> bool {
     }
     let mut rest = &text[name_len..];
     if let Some(subscript) = rest.strip_prefix('[') {
-        match subscript.find(']') {
-            Some(close) => rest = &subscript[close + 1..],
+        match split_subscript(subscript) {
+            Some((_, tail)) => rest = tail,
             None => return false,
         }
     }
@@ -3941,6 +3949,16 @@ mod tests {
             ),
             ("time assignment", format!("{base}time pkgrel=2\n"), "time"),
             (
+                "time subscript assignment",
+                format!("{base}time pkgrel[0]=2\n"),
+                "time",
+            ),
+            (
+                "time nested subscript assignment",
+                format!("{base}b=(0 0)\ntime pkgrel[b[0]]=2\n"),
+                "time",
+            ),
+            (
                 "printf subscript target",
                 format!("{base}printf -v pkgrel[0] 2\n"),
                 "printf",
@@ -4721,6 +4739,219 @@ mod tests {
                 format!("{base}test $'-'v 'a[pkgrel=2]'\n"),
                 "unmodelled",
             ),
+            // A nested subscript inside the assigned
+            // element (`a[pkgrel[b[0]]=2]`) is the same
+            // arithmetic assignment in every position
+            // above, for every operator spelling: the
+            // subscript scan matches the closing bracket
+            // by nesting depth, so the operator after the
+            // inner subscript is judged, not the first
+            // closing bracket.
+            (
+                "declare nested subscript",
+                format!("{base}b=(0 0)\ndeclare 'a[pkgrel[b[0]]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare nested subscript offset",
+                format!("{base}b=(0 0)\ndeclare 'a[pkgrel[b[0]+1]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare nested subscript parenthesised",
+                format!("{base}b=(0 0)\ndeclare 'a[pkgrel[(b[0])]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare nested subscript increment",
+                format!("{base}b=(0 0)\ndeclare 'a[pkgrel[b[0]]++]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare nested subscript append",
+                format!("{base}b=(0 0)\ndeclare 'a[pkgrel[b[0]]+=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare nested subscript quote-split name",
+                format!("{base}b=(0 0)\ndeclare 'a[\"pkgrel\"[b[0]]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare deep nested subscript",
+                format!("{base}b=(0 0)\ndeclare 'a[pkgrel[b[c[0]]]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare nested subscript spaced",
+                format!("{base}b=(0 0)\ndeclare 'a[pkgrel[ b[0] ] = 2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare nested subscript bracket quote-split",
+                format!("{base}b=(0 0)\ndeclare 'a[pkgrel\"[\"b[0]\"]\"=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare nested subscript operator quote-split",
+                format!("{base}b=(0 0)\ndeclare 'a[pkgrel[b[0]]\"=\"2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare nested subscript append tail",
+                format!("{base}b=(0 0)\ndeclare 'a[pkgrel[b[0]]=2]+=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "typeset nested subscript",
+                format!("{base}b=(0 0)\ntypeset 'a[pkgrel[b[0]]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "local nested subscript",
+                format!("{base}b=(0 0)\npackage() {{\n  local 'a[pkgrel[b[0]]=2]=99'\n}}\n"),
+                "arithmetic",
+            ),
+            (
+                "export nested subscript",
+                format!("{base}b=(0 0)\nexport 'a[pkgrel[b[0]]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "readonly nested subscript",
+                format!("{base}b=(0 0)\nreadonly 'a[pkgrel[b[0]]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "let nested subscript",
+                format!("{base}b=(0 0)\nlet 'x=pkgrel[b[0]]=2'\n"),
+                "let",
+            ),
+            (
+                "let element nested subscript",
+                format!("{base}b=(0 0)\nlet 'a[pkgrel[b[0]]=2]=99'\n"),
+                "let",
+            ),
+            (
+                "let nested subscript append",
+                format!("{base}b=(0 0)\nlet 'x=pkgrel[b[0]]+=2'\n"),
+                "let",
+            ),
+            (
+                "let nested subscript postfix",
+                format!("{base}b=(0 0)\nlet 'x=pkgrel[b[0]]++'\n"),
+                "let",
+            ),
+            (
+                "let nested subscript prefix",
+                format!("{base}b=(0 0)\nlet 'x=++pkgrel[b[0]]'\n"),
+                "let",
+            ),
+            (
+                "let nested subscript chained",
+                format!("{base}b=(0 0)\nlet 'x=y=pkgrel[b[0]]=2'\n"),
+                "let",
+            ),
+            (
+                "array element nested subscript",
+                format!("{base}b=(0 0)\nc=([pkgrel[b[0]]=2]=x)\n"),
+                "arithmetic",
+            ),
+            (
+                "array element nested subscript append",
+                format!("{base}b=(0 0)\nc=([pkgrel[b[0]]=2]+=x)\n"),
+                "arithmetic",
+            ),
+            (
+                "printf target nested subscript",
+                format!("{base}b=(0 0)\nprintf -v 'a[pkgrel[b[0]]=2]' 99\n"),
+                "printf",
+            ),
+            (
+                "printf attached target nested subscript",
+                format!("{base}b=(0 0)\nprintf -v'a[pkgrel[b[0]]=2]' 99\n"),
+                "printf",
+            ),
+            (
+                "unset nested subscript",
+                format!("{base}b=(0 0)\nunset 'a[pkgrel[b[0]]=2]'\n"),
+                "unset",
+            ),
+            (
+                "test -v nested subscript",
+                format!("{base}b=(0 0)\ntest -v 'a[pkgrel[b[0]]=2]'\n"),
+                "test",
+            ),
+            (
+                "bracket -v nested subscript",
+                format!("{base}b=(0 0)\n[ -v 'a[pkgrel[b[0]]=2]' ]\n"),
+                "test",
+            ),
+            (
+                "test command -v nested subscript",
+                format!("{base}b=(0 0)\n[[ -v a[pkgrel[b[0]]=2] ]]\n"),
+                "test",
+            ),
+            (
+                "test command -v quoted nested subscript",
+                format!("{base}b=(0 0)\n[[ -v 'a[pkgrel[b[0]]=2]' ]]\n"),
+                "test",
+            ),
+            (
+                "test arithmetic nested subscript",
+                format!("{base}b=(0 0)\n[[ pkgrel[b[0]]=2 -eq 2 ]]\n"),
+                "test",
+            ),
+            (
+                "test arithmetic element nested subscript",
+                format!("{base}b=(0 0)\n[[ a[pkgrel[b[0]]=2] -eq 99 ]]\n"),
+                "test",
+            ),
+            (
+                "nameref nested subscript target",
+                format!("{base}b=(0 0)\ndeclare -n q='a[pkgrel[b[0]]=2]'\nq=99\n"),
+                "nameref",
+            ),
+            (
+                "read nested subscript",
+                format!("{base}b=(0 0)\nread 'a[pkgrel[b[0]]=2]' <<<99\n"),
+                "read",
+            ),
+            (
+                "getopts nested subscript target",
+                format!("{base}b=(0 0)\ngetopts a 'a[pkgrel[b[0]]=2]'\n"),
+                "getopts",
+            ),
+            (
+                "mapfile nested subscript target",
+                format!("{base}b=(0 0)\nmapfile 'a[pkgrel[b[0]]=2]' <<<hi\n"),
+                "mapfile",
+            ),
+            (
+                "wait nested subscript target",
+                format!("{base}b=(0 0)\nwait -p 'a[pkgrel[b[0]]=2]'\n"),
+                "wait",
+            ),
+            (
+                "wait attached nested subscript target",
+                format!("{base}b=(0 0)\nwait -p'a[pkgrel[b[0]]=2]'\n"),
+                "wait",
+            ),
+            (
+                "read array nested subscript target",
+                format!("{base}b=(0 0)\nread -a 'a[pkgrel[b[0]]=2]' <<<hi\n"),
+                "read",
+            ),
+            (
+                "arithmetic string nested subscript",
+                format!("{base}b=(0 0)\n((x=\"pkgrel[b[0]]=2\"))\n"),
+                "arithmetic",
+            ),
+            (
+                "nameref element nested subscript",
+                format!("{base}b=(0 0)\ndeclare -n 'a[pkgrel[b[0]]=2]=x'\n"),
+                "arithmetic",
+            ),
         ] {
             let error = plan_with(&pkgbuild, SRCINFO, Some("6.1")).unwrap_err();
             assert!(
@@ -4885,6 +5116,93 @@ mod tests {
             (
                 "printf dashdash -v format",
                 format!("{base}printf -- -v pkgrel\n"),
+            ),
+            // Ordinary nested subscript reads stay
+            // modelled: matching the closing bracket by
+            // depth judges the operator after the whole
+            // subscript, and a read carries none. A
+            // nested assignment text as a declaration
+            // value or a name-only element evaluates no
+            // subscript.
+            (
+                "declare nested subscript read",
+                format!("{base}b=(0 0)\ndeclare 'a[b[0]]=x'\n"),
+            ),
+            (
+                "declare nested subscript offset read",
+                format!("{base}b=(0 0)\ndeclare 'a[b[0]+1]=x'\n"),
+            ),
+            (
+                "declare quoted nested index read",
+                format!("{base}b=(0 0)\ndeclare 'a[\"b[0]\"]=x'\n"),
+            ),
+            (
+                "declare nested subscript value string",
+                format!("{base}b=(0 0)\ndeclare 'q=a[pkgrel[b[0]]=2]'\n"),
+            ),
+            (
+                "declare nested subscript name only",
+                format!("{base}b=(0 0)\ndeclare 'a[pkgrel[b[0]]=2]'\n"),
+            ),
+            (
+                "printf nested subscript read",
+                format!("{base}b=(0 0)\nprintf -v 'a[b[0]]' 99\n"),
+            ),
+            (
+                "test -v nested subscript read",
+                format!("{base}b=(0 0)\ntest -v 'a[b[0]]'\n"),
+            ),
+            (
+                "test command -v nested subscript read",
+                format!("{base}b=(0 0)\n[[ -v a[b[0]] ]]\n"),
+            ),
+            (
+                "bracket -v nested subscript read",
+                format!("{base}b=(0 0)\n[ -v 'a[b[0]]' ]\n"),
+            ),
+            (
+                "let nested subscript read",
+                format!("{base}b=(0 0)\nlet 'x=a[b[0]]'\n"),
+            ),
+            (
+                "let pkgrel nested subscript read",
+                format!("{base}b=(0 0)\nlet 'x=pkgrel[b[0]]'\n"),
+            ),
+            (
+                "let pkgrel nested subscript comparison",
+                format!("{base}b=(0 0)\nlet 'x=pkgrel[b[0]]==1'\n"),
+            ),
+            (
+                "let pkgrel nested subscript at-least",
+                format!("{base}b=(0 0)\nlet 'x=pkgrel[b[0]]>=1'\n"),
+            ),
+            (
+                "array element nested subscript read",
+                format!("{base}b=(0 0)\nc=([b[0]]=x)\n"),
+            ),
+            (
+                "unset nested subscript read",
+                format!("{base}b=(0 0)\nunset 'a[b[0]]'\n"),
+            ),
+            (
+                "read nested subscript read",
+                format!("{base}b=(0 0)\nread 'a[b[0]]' <<<99\n"),
+            ),
+            (
+                "nameref nested subscript read",
+                format!("{base}b=(0 0)\ndeclare -n q='a[b[0]]'\n"),
+            ),
+            (
+                "test arithmetic nested subscript read",
+                format!("{base}b=(0 0)\n[[ a[b[0]] -eq 10 ]]\n"),
+            ),
+            (
+                "time nested subscript assignment other",
+                format!("{base}b=(0 0)\ntime a[b[0]]=1\n"),
+            ),
+            (
+                "wait attached nested subscript read",
+                format!("{base}b=(0 0)\nwait -p'a[b[0]]'\n"),
             ),
         ] {
             let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))

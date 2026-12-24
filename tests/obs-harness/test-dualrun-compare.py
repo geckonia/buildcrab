@@ -4140,6 +4140,29 @@ try:
         )
         _package, diffs = compare_mod.compare(stock, engine, backend=fmt)
         assert not diffs, (fmt, diffs)
+        # Post-build-checks/brp judging is rpm-domain: rpm
+        # postcheck failure evidence in one arm of a non-rpm
+        # pair is not a difference, and neither section is
+        # required present (the clean pair above carries
+        # neither).
+        postcheck_stock = write_format_snapshot(
+            tmp / f"{fmt}-postcheck-stock",
+            fmt,
+            log=(
+                f'[    0s] started "build {_recipe}" at now\n'
+                f"[    1s] ----- building {_recipe} (user abuild)\n"
+                "[    2s] calling /usr/lib/rpm/brp-suse.d/"
+                "brp-25-symlink\n"
+                f"[    5s] {_wrote}\n"
+                "[    6s] ... running 00-check-install-rpms\n"
+                "[    6s] failed to install rpms, aborting build\n"
+                f'[    7s] finished "build {_recipe}" at now\n'
+            ),
+        )
+        _package, diffs = compare_mod.compare(
+            postcheck_stock, engine, backend=fmt
+        )
+        assert not diffs, (fmt, diffs)
         # Meta identity difference diffs.
         engine = write_format_snapshot(
             tmp / f"{fmt}-meta-engine",

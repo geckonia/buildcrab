@@ -3990,11 +3990,17 @@ def compare(
     diffs += [f"engine snapshot: {p}" for p in engine_problems]
     # Post-build-checks and brp verdicts in the logs are
     # judged findings, not waived log text: see
-    # postcheck_model.py and post-build-checks.md.
-    diffs += postcheck_model.diffs(
-        stock["log.txt"], stock["result"].get("result_code"),
-        engine["log.txt"], engine["result"].get("result_code"),
-    )
+    # postcheck_model.py and post-build-checks.md. Both
+    # suites are rpm-domain by definition (post-build-checks
+    # after rpmbuild, brp inside rpmbuild %install), so the
+    # judging applies to the rpm backend only: a deb, arch
+    # or flatpak log carries neither section, and its
+    # absence there is not Unknown evidence.
+    if backend == "rpm":
+        diffs += postcheck_model.diffs(
+            stock["log.txt"], stock["result"].get("result_code"),
+            engine["log.txt"], engine["result"].get("result_code"),
+        )
 
     sres, eres = stock["result"], engine["result"]
     if sres.get("package") != eres.get("package"):

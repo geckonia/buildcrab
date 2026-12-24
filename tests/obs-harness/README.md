@@ -412,11 +412,17 @@ evidence; the identity itself compares exact in result and
 `_buildenv` evidence. The failing package must fail the same way
 in both arms, and the unresolvable package must not dispatch
 in either. The stock arm also asserts the corpus baseline
-shape (SRPM/`_buildenv`/`_statistics` on success, debuginfo, debugsource, and
-devel for `buildcrab-c`, the deliberate failure in the failing
-log, debuginfo for `buildcrab-sccache`, and per backend
-the format artifact itself -- SRPM, `.deb`, `.pkg.tar.*`,
-or `.flatpak`, plus the split subpackage for deb/arch
+shape (`_buildenv`/`_statistics` and a non-empty build log
+on success on every backend, an empty binary list for the
+unresolvable package;
+on rpm also `rpmlint.log`, an SRPM, and a binary rpm;
+debuginfo, debugsource, and devel for `buildcrab-c`, the
+deliberate failure in the failing log, debuginfo for
+`buildcrab-sccache`, `_generated_buildreqs` for
+`buildcrab-genbuildreqs`, the flavor noarch rpm for
+`buildcrab-flavor:extra`, and per backend the format
+artifact itself -- `.deb`, `.pkg.tar.*`, or `.flatpak`,
+plus the split subpackage for deb/arch
 `buildcrab-extra`), so a broken
 baseline fails as a baseline, not as an engine difference. A malformed or incomplete snapshot diffs;
 missing evidence never passes.

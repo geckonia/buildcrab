@@ -4353,6 +4353,22 @@ try:
          "buildcrab-hello", "deb", True),
         ("buildcrab-hello_1.0_x86_64.buildinfo",
          "buildcrab-hello", "deb", False),
+        ("buildcrab-hello_1.0-1.tar.xz",
+         "buildcrab-hello", "deb", True),
+        ("buildcrab-hello_1.0-1.tar.gz",
+         "buildcrab-hello", "deb", True),
+        ("buildcrab-hello_1.0-1.tar.bz2",
+         "buildcrab-hello", "deb", True),
+        ("buildcrab-hello_1.0-1_amd64.changes",
+         "buildcrab-hello", "deb", True),
+        ("buildcrab-hello_1.0-1.dsc",
+         "buildcrab-hello", "rpm", False),
+        ("buildcrab-hello_1.0-1.tar.xz",
+         "buildcrab-hello", "arch", False),
+        ("buildcrab-hello_1.0-1_amd64.buildinfo",
+         "buildcrab-hello", "flatpak", False),
+        ("buildcrab-hello_1.0-1_amd64.changes",
+         "buildcrab-hello", "rpm", False),
         ("buildcrab-hello-1.0-1-any.pkg.tar.zst",
          "buildcrab-hello", "arch", True),
         ("buildcrab-hello-1.0-1-x86_64.pkg.tar.zst",
@@ -4375,6 +4391,40 @@ try:
          "buildcrab-hello", "flatpak", False),
         ("org.buildcrab.Hello-1.0-\u00b2.flatpak",
          "buildcrab-hello", "flatpak", False),
+        # _generated_buildreqs is modelled only for the rpm
+        # genbuildreqs corpus package; another package or
+        # backend listing it is unmodelled evidence.
+        ("_generated_buildreqs",
+         "buildcrab-genbuildreqs", "rpm", True),
+        ("_generated_buildreqs",
+         "buildcrab-hello", "rpm", False),
+        ("_generated_buildreqs",
+         "buildcrab-genbuildreqs", "deb", False),
+        ("_generated_buildreqs",
+         "buildcrab-genbuildreqs", "arch", False),
+        ("_generated_buildreqs",
+         "buildcrab-genbuildreqs", "flatpak", False),
+        # The other bookkeeping gates are backend-scoped
+        # the same way: rpmlint.log and _ccache.tar are
+        # rpm evidence, makepkg.conf arch evidence, and
+        # _buildenv/_statistics are modelled everywhere.
+        ("rpmlint.log", "buildcrab-hello", "rpm", True),
+        ("rpmlint.log", "buildcrab-hello", "deb", False),
+        ("rpmlint.log", "buildcrab-hello", "arch", False),
+        ("rpmlint.log",
+         "buildcrab-hello", "flatpak", False),
+        ("_ccache.tar", "buildcrab-hello", "rpm", True),
+        ("_ccache.tar", "buildcrab-hello", "deb", False),
+        ("_ccache.tar", "buildcrab-hello", "arch", False),
+        ("_ccache.tar",
+         "buildcrab-hello", "flatpak", False),
+        ("makepkg.conf", "buildcrab-hello", "arch", True),
+        ("makepkg.conf", "buildcrab-hello", "rpm", False),
+        ("makepkg.conf", "buildcrab-hello", "deb", False),
+        ("makepkg.conf",
+         "buildcrab-hello", "flatpak", False),
+        ("_buildenv", "buildcrab-hello", "deb", True),
+        ("_statistics", "buildcrab-hello", "flatpak", True),
     ):
         got = compare_mod.binary_name_ok(name, package, backend)
         assert got == want, (name, package, backend, got)

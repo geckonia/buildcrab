@@ -8786,6 +8786,24 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                     let Some((name, append)) = assignment(source, child) else {
                         continue;
                     };
+                    if name.contains('[')
+                        && declared_var(name.split('[').next().unwrap_or_default()).is_some()
+                    {
+                        return Err(BackendError::Unsupported(format!(
+                            "PKGBUILD {name} is an indexed assignment; \
+                             declaration needs the static form"
+                        )));
+                    }
+                    // Arithmetic expansion in any assignment
+                    // value mutates in the parent shell.
+                    let text = &source[child.byte_range()];
+                    if text.contains("$((") && DECLARED_VARS.iter().any(|var| text.contains(var)) {
+                        return Err(BackendError::Unsupported(
+                            "PKGBUILD mutates declaration metadata \
+                             dynamically; declaration needs the static form"
+                                .into(),
+                        ));
+                    }
                     let Some(base) = declared_var(&name) else {
                         continue;
                     };
@@ -8844,6 +8862,22 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                             .into(),
                     ));
                 }
+                "for_statement" => {
+                    let text = &source[child.byte_range()];
+                    let loop_var = text
+                        .trim_start()
+                        .strip_prefix("for ")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .unwrap_or_default();
+                    if declared_var(loop_var).is_some() {
+                        return Err(BackendError::Unsupported(
+                            "PKGBUILD mutates declaration metadata \
+                             dynamically; declaration needs the static form"
+                                .into(),
+                        ));
+                    }
+                    scan_body(source, child, package, decl, false)?;
+                }
                 _ => {
                     // Arithmetic (( var=... )) / $((var++))
                     // assigns outside the assignment walk.
@@ -8872,6 +8906,14 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                 let Some((name, append)) = assignment(source, child) else {
                     continue;
                 };
+                if name.contains('[')
+                    && declared_var(name.split('[').next().unwrap_or_default()).is_some()
+                {
+                    return Err(BackendError::Unsupported(format!(
+                        "PKGBUILD {name} is an indexed assignment; \
+                         declaration needs the static form"
+                    )));
+                }
                 if declared_var(&name).is_none() {
                     continue;
                 }
@@ -9048,10 +9090,24 @@ fn literal_packages(
                 None
             }
         });
-        let package_arches = overrides
-            .and_then(|o| o.get("arch"))
-            .cloned()
-            .unwrap_or_else(|| arches.clone());
+        let package_arches = match overrides.and_then(|o| o.get("arch")) {
+            Some(values)
+                if decl.append_overrides.contains(&(
+                    if decl.overrides.contains_key(name) {
+                        name.clone()
+                    } else {
+                        String::new()
+                    },
+                    "arch".to_owned(),
+                )) =>
+            {
+                let mut base = arches.clone();
+                base.extend(values.iter().cloned());
+                base
+            }
+            Some(values) => values.clone(),
+            None => arches.clone(),
+        };
         let architecture = if package_arches.iter().any(|a| a == "any") {
             "any".to_owned()
         } else if package_arches.iter().any(|a| a == target_arch) {
@@ -9092,7 +9148,11 @@ fn literal_packages(
             .chain(check_dependencies.iter())
         {
             let dep_name = dep.split(['<', '>', '=']).next().unwrap_or_default();
-            if alpm_types::Name::from_str(dep_name).is_err() {
+            let constraint = &dep[dep_name.len()..];
+            if alpm_types::Name::from_str(dep_name).is_err()
+                || (!constraint.is_empty()
+                    && constraint.trim_start_matches(['<', '>', '=']).is_empty())
+            {
                 return Err(refuse(format!(
                     "PKGBUILD dependency {dep:?} is not a valid \
                      package name"

@@ -10,7 +10,9 @@ One shape, mirroring rpm: narrow declaration through a
 dedicated parser where a static declaration format exists, and
 the distro's own build tool inside the engine-prepared root.
 The engine owns isolation, dependency installation, and
-artifact return. No shell recipe is parsed or evaluated.
+artifact return. No shell recipe is evaluated; the one
+parse is the Arch release stamp below, judged by a
+dedicated bash parser and never evaluated.
 
 | | Declaration | Build in prepared root | Artifacts |
 |---|---|---|---|
@@ -42,27 +44,48 @@ literal other than `pkgrel`, except the one literal
 assignment; every command word is a modelled literal
 external command, path, recipe function, or builtin in
 the modelled set, with modelled options and shell modes
-only; and no continuation splits a word anywhere. A
-builtin outside the modelled set (`eval`, a sourced
-file, `trap`, `alias`, `exec`, `coproc`, `enable`,
-`history`, `fc`, `bind`, `compgen`, `complete`, and the
-rest), an unmodelled mode or option, an indirect,
-escape-quoted, brace, glob, or other expansion word form
-in a name, command, or option position, a dynamic
-assignment to `pkgrel` (`printf -v`, `read`, `mapfile`,
-`getopts`, `wait -p`, a loop variable, a parameter or
-arithmetic assignment, an array element, a declaration,
-a nameref, a file descriptor allocation), a missing,
-repeated, indented, conditional, joined,
-function-scoped, or non-literal assignment, and
-`return`/`exit` in the header are `Unsupported` naming
-the shape, never shell evaluation. Inside the modelled
-shape, comments, quoted strings, heredoc bodies,
-argument words (`echo pkgrel=2`), brace and glob
-arguments, and a conditional block opened and closed on
-one line carry no assignments and stay modelled. The
-exact stamped artifact names below are the backstop for a
-reassignment the modelled shape does not name: collection
+only; every direct arithmetic-evaluating text position
+(an arithmetic command or expansion, `let`, a
+`[[ ... ]]` comparison operand, a test `-v` operand
+subscript in every spelling, an expansion subscript,
+offset, or length, an array or assignment subscript, a
+quoted declaration assignment subscript, and a string
+literal inside an arithmetic context) is judged on its
+literal text and refuses a direct assignment to
+`pkgrel` or an indirect expansion; and no continuation
+splits a word anywhere. A builtin outside the modelled
+set (`eval`, a sourced file, `trap`, `alias`, `exec`,
+`coproc`, `enable`, `history`, `fc`, `bind`, `compgen`,
+`complete`, and the rest), an unmodelled mode or option,
+an indirect, escape-quoted, brace, glob, or other
+expansion word form in a name, command, or option
+position, a direct dynamic assignment to `pkgrel`
+(`printf -v`, `read`, `mapfile`, `getopts`, `wait -p`, a
+loop variable, a parameter or arithmetic assignment, an
+array element, a declaration, a nameref, a file
+descriptor allocation), a missing, repeated, indented,
+conditional, joined, function-scoped, or non-literal
+assignment, and `return`/`exit` in the header are
+`Unsupported` naming the shape, never shell evaluation.
+Inside the modelled shape, comments, quoted strings,
+heredoc bodies, argument and value words (`echo
+pkgrel=2`; ANSI-C, translated, and indirect forms
+included, in the header as in a function body), brace
+and glob arguments, ordinary arithmetic and test reads,
+and a conditional block opened and closed on one line
+carry no assignments and stay modelled. Arithmetic
+value evaluation is the named residual outside that
+judgement: a value carried in a variable and
+arithmetic-evaluated (`x='pkgrel=2'; ((x))`, and the
+same value reached through `$((x))`, `let x`,
+`[[ x -eq 2 ]]`, an expansion offset, a subscript in an
+assignment, declaration, `printf -v`, `unset`, or test
+`-v` operand, or `OPTIND` before `getopts`) can
+reassign `pkgrel` when makepkg sources the recipe, and
+the scan does not evaluate carried values, because
+refusing every arithmetic variable read would refuse
+ordinary recipes. The exact stamped artifact names
+below are the backstop for that residual: collection
 fails rather than shipping a wrong pkgrel.
 A source tree already carrying the stamped name refuses
 rather than being overwritten. A stamped plan declares the

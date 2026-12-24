@@ -976,6 +976,49 @@ fi
 grep -q 'curl --connect-timeout 5 --max-time 10' \
     "$HARNESS_DIR/../../.github/workflows/obs-harness.yml" \
     || fail_test "workflow diagnostics curl is unbounded"
+# The job timeout covers every step cap on every leg and
+# path, so a slow but in-budget run cannot lose its
+# evidence steps to job cancellation. Parse the caps from
+# the workflow itself: a cap raised without the job limit
+# fails here, not in a cancelled CI leg.
+python3 - "$HARNESS_DIR/../../.github/workflows/obs-harness.yml" <<'TIMEOUTEOF' || fail_test "obs-harness job timeout does not cover every step cap"
+import re, sys
+text = open(sys.argv[1]).read()
+job = re.findall(r"^    timeout-minutes: (\d+)$", text, re.M)
+assert len(job) == 1, f"job timeout lines: {job}"
+job_timeout = int(job[0])
+steps = re.split(r"^      - ", text, flags=re.M)[1:]
+assert steps, "no steps parsed"
+totals = {(leg, path): 0 for leg in ("rpm", "report-only")
+          for path in ("success", "failure")}
+for step in steps:
+    name = re.search(r"^(?:name|uses): (.+)$", step, re.M).group(1)
+    caps = re.findall(r"^        timeout-minutes: (\d+)$", step, re.M)
+    assert len(caps) == 1, f"step {name}: timeout caps {caps}"
+    cap = int(caps[0])
+    cond_match = re.search(r"^        if: (.+)$", step, re.M)
+    cond = cond_match.group(1) if cond_match else ""
+    if "matrix.backend == 'rpm'" in cond:
+        legs = ("rpm",)
+    elif "!matrix.gating" in cond:
+        legs = ("report-only",)
+    elif "matrix" in cond:
+        raise AssertionError(
+            f"step {name}: unmodelled leg condition {cond!r}")
+    else:
+        legs = ("rpm", "report-only")
+    if "failure()" in cond or "harness.outcome == 'failure'" in cond:
+        paths = ("failure",)
+    else:
+        paths = ("success", "failure")
+    for leg in legs:
+        for path in paths:
+            totals[(leg, path)] += cap
+for (leg, path), total in sorted(totals.items()):
+    print(f"obs-harness caps: {leg} {path} {total} <= job {job_timeout}")
+    assert total <= job_timeout, \
+        f"{leg} {path} caps sum {total} over job timeout {job_timeout}"
+TIMEOUTEOF
 # Snapshot rpm queries, the final comparator, the XML
 # parsers, and local evidence reads draw from the aggregate
 # budget: no raw evidence-read command starts a line in the
@@ -5298,11 +5341,14 @@ run_verdict deb "$verdict_dir/report.txt"
 verdict_expect_fail "package step failures" \
     "package step failures: 1"
 # A failed harness whose report shows no differences is
-# not the unclaimed-engine class.
+# not the unclaimed-engine class. All sections clean, so
+# the report is well-formed and only the zero-differences
+# refusal can fire.
 write_verdict_report deb 0 0 0
+sed -i 's/: differences$/: clean/' "$verdict_dir/report.txt"
 run_verdict deb "$verdict_dir/report.txt"
 verdict_expect_fail "zero differences" \
-    "packages with differences: 0"
+    "not the expected report-only class"
 # Malformed reports fail closed: a count that disagrees
 # with the per-package verdicts, in either direction.
 write_verdict_report deb 0 0 1

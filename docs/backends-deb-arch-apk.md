@@ -160,7 +160,8 @@ shift a judged name into the following position or supply the following
 words itself (`read -p [a-z]* x`, `mapfile -d [a-z]* x`, `test [-a]*`,
 `printf *`, `jobs *`, `set *o posix`, `shopt *s lastpipe`) refuses, with
 the `wait` cluster judged against its `-[nf]*p` grammar and the `jobs`
-cluster against `-x` repeated. Supply and shift are judged by word
+cluster against its known-option grammar with `x` anywhere in the
+cluster. Supply and shift are judged by word
 shape, not by a list of assigning names: a `jobs` pattern that can
 match the `-x` cluster and a command word, a `mapfile` consumed
 pattern that can match `-C` with any identifier callback word after
@@ -174,8 +175,9 @@ the one word it expands to there: a `test` conjunction pattern
 the next word in operator position, a pattern that can supply the
 conjunction and `-v` judges the following operand
 (`test x = x [-][av] a[pkgrel=2]`), and a modelled-cluster pattern in
-`wait`, `jobs`, or `shopt` (`wait [-]n -p pkgrel`,
-`jobs [-]l -x printf -v pkgrel 2`, `shopt [-]s extglob lastpipe`) keeps
+`wait`, `jobs`, `set`, or `shopt` (`wait [-]n -p pkgrel`,
+`jobs [-]l -x printf -v pkgrel 2`, `set [+]e -o posix`,
+`shopt [-]s extglob lastpipe`) keeps
 option parsing and its state alive for the following words, so the
 sequence refuses where the expanded words assign and stays modelled where
 they assign nothing (`test x = x [-]a [-]v pkgrel`, `wait [-]n %1`).

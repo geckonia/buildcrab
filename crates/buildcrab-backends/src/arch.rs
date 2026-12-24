@@ -134,7 +134,8 @@
 //! words itself (`read -p [a-z]* x`, `mapfile -d [a-z]* x`, `test
 //! [-a]*`, `printf *`, `jobs *`, `set *o posix`, `shopt *s lastpipe`)
 //! refuses, with the `wait` cluster judged against its `-[nf]*p`
-//! grammar and the `jobs` cluster against `-x` repeated.
+//! grammar and the `jobs` cluster against its known-option
+//! grammar with `x` anywhere in the cluster.
 //! Supply and shift are judged by word shape, not by a list of
 //! assigning names: a `jobs` pattern that can match the `-x`
 //! cluster and a command word, a `mapfile` consumed pattern that
@@ -151,9 +152,10 @@
 //! next word in operator position, a pattern that can
 //! supply the conjunction and `-v` judges the following
 //! operand (`test x = x [-][av] a[pkgrel=2]`), and a
-//! modelled-cluster pattern in `wait`, `jobs`, or `shopt`
-//! (`wait [-]n -p pkgrel`, `jobs [-]l -x printf -v pkgrel
-//! 2`, `shopt [-]s extglob lastpipe`) keeps option parsing
+//! modelled-cluster pattern in `wait`, `jobs`, `set`, or
+//! `shopt` (`wait [-]n -p pkgrel`, `jobs [-]l -x printf -v
+//! pkgrel 2`, `set [+]e -o posix`, `shopt [-]s extglob
+//! lastpipe`) keeps option parsing
 //! and its state alive for the following words, so the
 //! sequence refuses where the expanded words assign and
 //! stays modelled where they assign nothing (`test x = x
@@ -7957,7 +7959,8 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// words itself (`read -p [a-z]* x`, `mapfile -d [a-z]* x`, `test
 /// [-a]*`, `printf *`, `jobs *`, `set *o posix`, `shopt *s lastpipe`)
 /// refuses, with the `wait` cluster judged against its `-[nf]*p`
-/// grammar and the `jobs` cluster against `-x` repeated.
+/// grammar and the `jobs` cluster against its known-option
+/// grammar with `x` anywhere in the cluster.
 /// Supply and shift are judged by word shape, not by a list of
 /// assigning names: a `jobs` pattern that can match the `-x`
 /// cluster and a command word, a `mapfile` consumed pattern that
@@ -7974,9 +7977,10 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// next word in operator position, a pattern that can
 /// supply the conjunction and `-v` judges the following
 /// operand (`test x = x [-][av] a[pkgrel=2]`), and a
-/// modelled-cluster pattern in `wait`, `jobs`, or `shopt`
-/// (`wait [-]n -p pkgrel`, `jobs [-]l -x printf -v pkgrel
-/// 2`, `shopt [-]s extglob lastpipe`) keeps option parsing
+/// modelled-cluster pattern in `wait`, `jobs`, `set`, or
+/// `shopt` (`wait [-]n -p pkgrel`, `jobs [-]l -x printf -v
+/// pkgrel 2`, `set [+]e -o posix`, `shopt [-]s extglob
+/// lastpipe`) keeps option parsing
 /// and its state alive for the following words, so the
 /// sequence refuses where the expanded words assign and
 /// stays modelled where they assign nothing (`test x = x
@@ -18481,6 +18485,56 @@ mod tests {
                 "getopts",
             ),
             ("let glob terminator sequence", "let [-]- pkgrel=2\n", "let"),
+            (
+                "set extglob plus sequence",
+                "set @(+e) -o posix\n",
+                "syntax",
+            ),
+            (
+                "set plus glob quoted suffix sequence",
+                "set [+]e'' -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set ansi-c merged plus glob sequence",
+                "set $''[+]e -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set fragment merged plus glob sequence",
+                "set ${z:-}[+]e -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set plus o ansi-c name sequence",
+                "set [+]o $'posix' -k\n",
+                "shell mode",
+            ),
+            (
+                "set minus o question name sequence",
+                "set [-]o ?ipefail -k\n",
+                "shell mode",
+            ),
+            (
+                "jobs extglob modelled x cluster",
+                "jobs @(-lx) printf -v pkgrel 2\n",
+                "syntax",
+            ),
+            (
+                "wait ansi-c brace sequence",
+                "wait $''{[-]n,-p,pkgrel}\n",
+                "wait",
+            ),
+            (
+                "shopt ansi-c brace sequence",
+                "shopt $''{[-]s,lastpipe}\n",
+                "shell mode",
+            ),
+            (
+                "jobs ansi-c brace sequence",
+                "jobs $''{[-]l,-x,printf,-v,pkgrel,2}\n",
+                "jobs",
+            ),
         ] {
             let pkgbuild = format!("{base}{suffix}");
             let error = plan_with(&pkgbuild, SRCINFO, Some("6.1")).unwrap_err();
@@ -18564,6 +18618,9 @@ mod tests {
             ),
             ("printf plus glob format", "printf [+]v pkgrel 2\n"),
             ("printf glob terminator format", "printf [-]- -v pkgrel 2\n"),
+            ("set plus o glob name alone", "set [+]o [a-z]*\n"),
+            ("set minus o modelled name alone", "set [-]o pipefail\n"),
+            ("wait ansi-c brace modelled", "wait $''{[-]n,%1}\n"),
         ] {
             let pkgbuild = format!("{base}{suffix}");
             let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))

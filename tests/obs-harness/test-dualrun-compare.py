@@ -4539,6 +4539,31 @@ try:
         assert any(
             "_buildenv release" in d for d in diffs
         ), (fmt, diffs)
+    # Stamped deb bookkeeping is unmodelled, never a
+    # normalized identity over a raw digest: the same
+    # wrong-stamp .dsc in both arms diffs by name.
+    for bookkeeping in (
+        "buildcrab-hello_1.0+9.9.dsc",
+        "buildcrab-hello_1.0+9.9_amd64.changes",
+        "buildcrab-hello_1.0+9.9_amd64.buildinfo",
+        "buildcrab-hello_1.0+9.9.tar.xz",
+    ):
+        assert not compare_mod.binary_name_ok(
+            bookkeeping, "buildcrab-hello", "deb"), bookkeeping
+        assert compare_mod.normalized_binary_name(
+            bookkeeping, "9.9") == bookkeeping
+    # A lib<package> sibling dependency at the stamped
+    # version is not the own-name dependency: only the
+    # boundary-anchored own name normalizes.
+    deb_meta = (
+        "Package: buildcrab-hello\nVersion: 1.0+2.2\n"
+        "Depends: libbuildcrab-hello (= 1.0+2.2), "
+        "buildcrab-hello (= 1.0+2.2)\n"
+    )
+    normalized = compare_mod.normalized_format_meta(
+        "deb", deb_meta, "2.2")
+    assert "libbuildcrab-hello (= 1.0+2.2)" in normalized, normalized
+    assert "buildcrab-hello (= 1.0+incarnation)" in normalized, normalized
     # A meta stamp the filename/_buildenv do not carry is
     # not normalized away: arch pkgver at another stamp
     # diffs as identity, deb Version likewise.

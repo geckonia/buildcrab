@@ -692,19 +692,27 @@ def binary_name_ok(name, package, backend="rpm"):
         # Debian source/build bookkeeping beside the .deb:
         # <package>_<version>.dsc, the source tarball, and
         # <package>_<version>_<arch>.buildinfo/.changes.
+        # A stamped bookkeeping name (+counter.bcnt) is
+        # unmodelled: its content carries the stamp and
+        # checksums of stamped artifacts, which no shape
+        # here judges, so it refuses by name instead of
+        # pairing by a normalized identity over a raw
+        # digest. The .deb itself is modelled stamped.
         for suffix in (".dsc", ".tar.xz", ".tar.gz",
                        ".tar.bz2"):
             if name.endswith(suffix):
                 stem = name[: -len(suffix)]
                 pkg, sep, version = stem.rpartition("_")
                 return bool(sep) and pkg == package \
-                    and deb_version_ok(version)
+                    and deb_version_ok(version) \
+                    and deb_stamp_suffix(version) is None
         for suffix in (".buildinfo", ".changes"):
             if name.endswith(suffix):
                 parts = name[: -len(suffix)].rsplit("_", 2)
                 return len(parts) == 3 \
                     and parts[0] == package \
                     and deb_version_ok(parts[1]) \
+                    and deb_stamp_suffix(parts[1]) is None \
                     and parts[2] in DEB_ARCHES | {"source"}
     if not package or "/" in name:
         return False
@@ -864,13 +872,15 @@ def deb_stamp_suffix(version):
 
 
 def normalized_deb_name(name, stamp=None):
-    """Deb/bookkeeping name with the verified stamp dropped."""
+    """Deb name with the verified stamp dropped.
+
+    Bookkeeping names never normalize: a stamped one is
+    unmodelled evidence (see binary_name_ok).
+    """
     if stamp is None or "/" in name:
         return name
     match = re.fullmatch(
-        r"([^_]+)_([^_]+?)(_[^_]+)?"
-        r"(\.deb|\.dsc|\.changes|\.buildinfo"
-        r"|\.tar\.(?:xz|gz|bz2|zst))",
+        r"([^_]+)_([^_]+?)(_[^_]+)?(\.deb)",
         name,
     )
     if match is None:
@@ -3813,11 +3823,16 @@ def normalized_format_meta(fmt, text, stamp=None):
                 "Breaks", "Replaces", "Provides",
             ):
                 for spelling in spellings:
-                    line = line.replace(
-                        f"{package} (= {spelling})",
+                    # Token boundary before the package name:
+                    # a lib<package> sibling at the stamped
+                    # version is not the own-name dependency.
+                    line = re.sub(
+                        r"(?<![A-Za-z0-9+.-])"
+                        + re.escape(f"{package} (= {spelling})"),
                         f"{package} (= "
                         f"{spelling[: -len(stamp) - 1]}"
                         f"+incarnation)",
+                        line,
                     )
             out.append(line)
         return "\n".join(out)

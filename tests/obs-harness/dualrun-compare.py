@@ -82,9 +82,13 @@ filename; a binary rpm's payload paths are absolute and a
 source rpm's are relative source names), payload rows must
 parse as exact --dump rows whose mode, digest, size, rdev,
 owner, and symlink target agree with the file type, and a
-listed binary must be non-empty and a modelled name
-(_buildenv, _statistics, rpmlint.log, _ccache.tar,
-_generated_buildreqs, or an rpm of this package). A
+listed binary must be non-empty and a modelled name for
+its backend (_buildenv and _statistics everywhere;
+rpmlint.log, _ccache.tar, and _generated_buildreqs for
+rpm only, the last only for the genbuildreqs corpus
+package; makepkg.conf for arch; deb source/build
+bookkeeping for deb; otherwise the backend's own format
+artifact naming this package). A
 multibuild flavor identity (package:flavor) names the
 source package before the colon for spec, rpm, and
 defining-evidence checks; the identity itself is exact
@@ -630,8 +634,10 @@ def parse_arch_filename(name):
 def binary_name_ok(name, package, backend="rpm"):
     """A modelled binary name for this snapshot package.
 
-    Bookkeeping files always; otherwise the backend's own
-    format artifact naming this package (or its split
+    Bookkeeping files are modelled only for their own
+    backend (and, for _generated_buildreqs, only for the
+    genbuildreqs corpus package); otherwise the backend's
+    own format artifact naming this package (or its split
     subpackage). A format artifact of another backend, or
     another package, is unmodelled evidence.
     """
@@ -4175,7 +4181,8 @@ def compare(
         )
 
     # Every listed name must be modelled evidence for this
-    # package: bookkeeping files or this package's rpms.
+    # package and backend: its bookkeeping files or its
+    # own format artifacts.
     for label, snap in (("stock", stock), ("engine", engine)):
         arm_package = snap["result"].get("package") or package
         for name in snap["binaries"]:
@@ -4539,14 +4546,16 @@ def compare(
         if code == "failed" and "failed" not in markers:
             diffs.append(f"{label} failed but log lacks failed marker")
     # Presence on the success shape, per arm: succeeded means
-    # all required evidence is listed -- the package's own
-    # binary rpm, its own source rpm, _buildenv, _statistics,
-    # and the postchecks' rpmlint.log -- and the log shows
-    # the build that produced exactly the listed rpms. An
-    # SRPM/_buildenv/_statistics/rpmlint-only list, a
-    # binary-rpm/rpmlint-only list, a subpackage-only list,
-    # an empty list, or a started/finished-only log is
-    # absence in both arms, never parity.
+    # all required evidence for the backend is listed -- on
+    # rpm the package's own binary rpm, its own source rpm,
+    # _buildenv, _statistics, and the postchecks'
+    # rpmlint.log, with the log showing the build that
+    # produced exactly the listed rpms; on deb/arch/flatpak
+    # its own format artifact, _buildenv, and _statistics,
+    # with a wrote marker per listed artifact. A
+    # bookkeeping-only list, a subpackage-only list, an
+    # empty list, or a started/finished-only log is absence
+    # in both arms, never parity.
     for label, snap, markers in (
         ("stock", stock, smarkers),
         ("engine", engine, emarkers),

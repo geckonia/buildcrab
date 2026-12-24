@@ -114,14 +114,26 @@ expansion (`printf {-v,pkgrel} 2`, `read -p {prompt,pkgrel}`, `mapfile
 -d {x,pkgrel}`, `wait {-p,pkgrel}`, `jobs {-x,printf,-v,pkgrel,2}`, and
 `test {-v,a[pkgrel=2]}` refuse; a brace argument that cannot reach an
 assigning form, `printf {%s,x} hi` or `read -p {prompt,x}`, stays
-modelled), and a glob pattern expands to one word per matching filename,
+modelled). A brace expansion past the scan's word or depth bound
+refuses fail-closed in every judged position, consumed
+option-argument, `getopts` optstring, and `test` operator and
+operand included, because the expanded sequence is literal text
+the scan cannot judge whole; only a position whose expanded
+words assign nothing, `echo` arguments or a `printf --` format,
+models it. A glob pattern expands to one word per matching filename,
 so a pattern in an option, operator, consumed option-argument, `getopts`
 optstring, or shell-mode position that can match the assigning form and
 shift a judged name into the following position or supply the following
 words itself (`read -p [a-z]* x`, `mapfile -d [a-z]* x`, `test [-a]*`,
 `printf *`, `jobs *`, `set *o posix`, `shopt *s lastpipe`) refuses, with
 the `wait` cluster judged against its `-[nf]*p` grammar and the `jobs`
-cluster against `-x` repeated, while a pattern that cannot match the
+cluster against `-x` repeated. Supply and shift are judged by word
+shape, not by a list of assigning names: a `jobs` pattern that can
+match the `-x` cluster and a command word, a `mapfile` consumed
+pattern that can match `-C` with any identifier callback word after
+it or supplied by the same expansion, and a `read` consumed or
+`printf` separate-option pattern that can match an assigning
+element form refuse the same way. A pattern that cannot match the
 assigning form or matches exactly one filename stays modelled.
 `PS4` is prompt-expanded
 for every modelled xtrace line, so a literal value assigned to it is

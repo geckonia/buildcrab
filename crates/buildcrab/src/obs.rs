@@ -1486,7 +1486,11 @@ fn copy_tree_stripped(from: &Path, to: &Path, top_level: bool) -> Result<(), Str
 /// Alpine from the proof alone, the alpine stem without
 /// the proof proves nothing, and the proof beside a stem
 /// naming another distro or beside rpm identity macros
-/// refuses. The stem arrives as a value, not a file name,
+/// refuses. Arch Linux identity is the same shape: the
+/// `Type: arch` or `Binarytype: arch` proof names
+/// `archlinux` from the worker spelling or an arch stem,
+/// the stem alone proves nothing, and the proof beside
+/// another stem or rpm identity macros refuses. The stem arrives as a value, not a file name,
 /// so the cross-check needs no colon-bearing file name on
 /// disk.
 fn distro_from_buildconfig_identity(
@@ -1707,6 +1711,17 @@ fn distro_from_buildconfig_identity(
             _ => DistroConfig::new("alpine").map_err(|error| error.to_string()),
         };
     }
+    let archlinux = config.binary_type.as_deref() == Some("arch")
+        || config.recipe_type.as_deref() == Some("arch");
+    if archlinux {
+        if identity_macros_present {
+            return Err(disagree());
+        }
+        return match DistroConfig::new(id).ok() {
+            Some(named) if !matches!(named.id(), "arch" | "archlinux") => Err(disagree()),
+            _ => DistroConfig::new("archlinux").map_err(|error| error.to_string()),
+        };
+    }
     let leap_distro = |release: Option<String>| {
         let distro = DistroConfig::new("openSUSE:Leap").map_err(|error| error.to_string())?;
         match release {
@@ -1733,6 +1748,11 @@ fn distro_from_buildconfig_identity(
         if tumbleweed {
             return Ok(named);
         }
+        return Err(disagree());
+    }
+    if matches!(named.id(), "arch" | "archlinux") {
+        // No arch Type/Binarytype proof above: the stem
+        // alone proves nothing, as with the Factory stem.
         return Err(disagree());
     }
     if named.id() == "alpine" {
@@ -1877,7 +1897,15 @@ fn resolve_distro(
         let settings = buildconfig_settings(&config, arch, build_type)
             .map_err(|message| format!("buildconfig {}: {message}", file.display()))?;
         let mut distro = distro_from_buildconfig_identity(&id, &file, &config)?;
-        if build_type != BuildType::Spec && !settings.is_empty() {
+        // Settings a non-spec backend applies: arch honours
+        // the buildconfig Release template as its pkgrel
+        // stamp opt-in. Every other setting refuses rather
+        // than travelling to a backend that drops it.
+        let applied: &[&str] = match build_type {
+            BuildType::Arch => &["release"],
+            _ => &[],
+        };
+        if build_type != BuildType::Spec && settings.iter().any(|(key, _)| !applied.contains(key)) {
             return Err(format!(
                 "buildconfig {} carries settings the {} backend does not understand; refusing",
                 file.display(),
@@ -1907,6 +1935,28 @@ fn resolve_distro(
 /// format other than the recipe's own refuses naming the
 /// mismatch: a buildconfig for another format is not this
 /// build's configuration.
+/// The macro name one rendered macro line defines or
+/// undefines (`%name value`, `%define name value`,
+/// `%global name value`, `%undefine name`), or `None` for
+/// a line shape carrying no single macro name (a verbatim
+/// directive, a continuation body, a conditional).
+fn macro_line_name(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('%')?;
+    let (head, tail) = match rest.find(|c: char| c.is_ascii_whitespace()) {
+        Some(index) => (&rest[..index], rest[index..].trim_start()),
+        None => (rest, ""),
+    };
+    let name = match head {
+        "define" | "global" | "undefine" => tail
+            .split(|c: char| c.is_ascii_whitespace() || c == '(')
+            .next()
+            .unwrap_or_default(),
+        _ => head,
+    };
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then_some(name)
+}
+
 fn buildconfig_settings(
     config: &buildcrab_backends::rpm::buildconfig::BuildConfig,
     arch: &str,
@@ -2051,6 +2101,52 @@ fn buildconfig_settings(
                     });
                 line.ends_with('\\') && !comment
             };
+        }
+        if build_type != BuildType::Spec {
+            // Scheduler project/identity macros are consumed
+            // by the identity proof and never travel: a
+            // non-spec backend has no macro environment to
+            // apply them to. Any other macro definition
+            // refuses naming it, never dropped unverified.
+            const IDENTITY_MACROS: &[&str] = &[
+                "_project",
+                "_repository",
+                "_is_this_project",
+                "_is_in_project",
+                "arch_linux",
+                "vendor",
+                "_vendor",
+                "distribution",
+                "suse_version",
+                "is_opensuse",
+                "leap_version",
+                "sle_version",
+                "fedora",
+                "rhel",
+            ];
+            for value in &values {
+                let trimmed = value.trim_start();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let name = macro_line_name(trimmed);
+                match name {
+                    Some(name) if IDENTITY_MACROS.contains(&name) => {}
+                    Some(name) => {
+                        return Err(format!(
+                            "buildconfig macro {name} is not modelled for the {} backend; refusing",
+                            build_type.name()
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "buildconfig macro line is not modelled for the {} backend; refusing",
+                            build_type.name()
+                        ));
+                    }
+                }
+            }
+            return Ok(settings);
         }
         settings.push(("macros", values));
     }
@@ -5345,6 +5441,7 @@ fn build_request(
     rpmlist: Option<Rpmlist>,
 ) -> Result<(BuildRequest, Option<tempfile::TempDir>, Vec<String>), String> {
     let backend = recipe.build_type.backend().expect("checked by caller");
+    let stamp_release = backend != "arch" || distro.settings().contains_key("release");
     // The rpm layout is the stock rpmbuild topdir under the
     // build user's home; every other backend keeps the
     // collection TOPDIR shape. OTHER stays in TOPDIR either
@@ -5449,11 +5546,32 @@ fn build_request(
     // Capability-gated flags: the engine refuses at init unless the
     // backend declares the capability, naming it. No request field
     // carries these yet, so nothing is silently dropped.
+    // bs_worker passes --changelog, --baselibs-internal, and
+    // --debug unconditionally for every recipe type; stock
+    // honours changelog stamping and baselibs generation only
+    // on the rpm path, and debuginfo on rpm/arch. On other
+    // backends the flags are scheduler-generic no-ops unless a
+    // triggering file sits beside the recipe, which refuses
+    // naming the unmodelled shape instead of dropping it.
     let mut capabilities: Vec<String> = Vec::new();
-    if args.changelog && (backend != "rpm" || changelog_text.is_some()) {
+    if args.changelog && backend == "rpm" && changelog_text.is_some() {
         capabilities.push("changelog".to_owned());
     }
-    if args.debuginfo || env.build_debug()? {
+    if args.changelog && backend != "rpm" {
+        let recipe_path = view.path.join(&recipe.relative);
+        let recipe_dir = recipe_path.parent().unwrap_or(&view.path);
+        let changes = fs::read_dir(recipe_dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".changes"))
+        });
+        if changes {
+            return Err(format!(
+                "--changelog with a .changes file beside a {backend} recipe is not modelled; refusing"
+            ));
+        }
+    }
+    if (args.debuginfo || env.build_debug()?) && matches!(backend, "rpm" | "arch") {
         capabilities.push("debuginfo".to_owned());
     }
     if let Some(baselibs) = args.baselibs {
@@ -5461,8 +5579,20 @@ fn build_request(
         // plus the capability, so the rpm backend generates
         // the modelled packages; `--baselibs` carries the
         // capability alone and refuses naming it, as no
-        // backend declares it.
-        capabilities.push(baselibs.to_owned());
+        // backend declares it. On a non-rpm recipe
+        // baselibs-internal is the scheduler-generic no-op
+        // unless a baselibs.conf sits beside the recipe.
+        if baselibs == "baselibs-internal" && backend != "rpm" {
+            let recipe_path = view.path.join(&recipe.relative);
+            let recipe_dir = recipe_path.parent().unwrap_or(&view.path);
+            if recipe_dir.join("baselibs.conf").is_file() {
+                return Err(format!(
+                    "--baselibs-internal with a baselibs.conf beside a {backend} recipe is not modelled; refusing"
+                ));
+            }
+        } else {
+            capabilities.push(baselibs.to_owned());
+        }
     }
     if args.target.is_some() {
         capabilities.push("rpm-target".to_owned());
@@ -5490,7 +5620,14 @@ fn build_request(
     } else {
         RootPreparation::Init
     });
-    if let Some(release) = &args.release {
+    // Stock stamps the arch pkgrel only when the buildconfig
+    // carries a Release template; the scheduler incarnation
+    // alone builds at the recipe pkgrel. The template travels
+    // as the distro release setting and the arch backend
+    // judges the concrete release against it.
+    if let Some(release) = &args.release
+        && stamp_release
+    {
         request = request
             .with_release(release.clone())
             .map_err(|error| error.to_string())?;
@@ -5504,7 +5641,7 @@ fn build_request(
             .and_then(|request| request.with_source_date_epoch(epoch))
             .map_err(|error| format!("{changes_name}: {error}"))?;
     }
-    if args.baselibs == Some("baselibs-internal") {
+    if args.baselibs == Some("baselibs-internal") && backend == "rpm" {
         request = request.with_baselibs_internal(true);
         // Unmodelled generation-triggering baselibs.conf
         // refuses here, before the root is adopted, laid out,
@@ -8285,9 +8422,10 @@ mod tests {
 
     #[test]
     fn changelog_for_deb_refuses_naming_the_capability() {
-        // Only the rpm backend declares the changelog capability;
-        // a deb build under --changelog refuses at init naming
-        // it, before --clean adoption deletes anything.
+        // bs_worker passes --changelog unconditionally; stock
+        // stamps only the rpm path. A .changes beside a deb
+        // recipe is the unmodelled trigger: init refuses
+        // naming it, before --clean adoption deletes anything.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -8296,6 +8434,11 @@ mod tests {
         fs::create_dir_all(&sources).unwrap();
         let recipe = sources.join("demo.dsc");
         fs::write(&recipe, "Format: 3.0 (quilt)\nSource: demo\n").unwrap();
+        fs::write(
+            sources.join("demo.changes"),
+            "demo (1) unstable; urgency=low\n",
+        )
+        .unwrap();
         let code = run_args(
             &[
                 "--clean",
@@ -8490,9 +8633,11 @@ mod tests {
 
     #[test]
     fn baselibs_internal_for_deb_refuses_naming_the_capability() {
-        // Only the rpm backend declares baselibs-internal; a
-        // deb build under it refuses at init naming it, before
-        // --clean adoption deletes anything.
+        // bs_worker passes --baselibs-internal unconditionally;
+        // stock generates only on the rpm path. A baselibs.conf
+        // beside a deb recipe is the unmodelled trigger: init
+        // refuses naming it, before --clean adoption deletes
+        // anything.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -8501,6 +8646,7 @@ mod tests {
         fs::create_dir_all(&sources).unwrap();
         let recipe = sources.join("demo.dsc");
         fs::write(&recipe, "Format: 3.0 (quilt)\nSource: demo\n").unwrap();
+        fs::write(sources.join("baselibs.conf"), "demo\n").unwrap();
         let code = run_args(
             &[
                 "--clean",
@@ -9717,6 +9863,93 @@ mod tests {
         let error =
             resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
         assert!(error.contains("identity"), "{error}");
+    }
+
+    #[test]
+    fn worker_buildconfig_names_archlinux_for_arch() {
+        // The worker spelling .build.config carries no identity
+        // in its name: the Type/Binarytype arch proof names
+        // Arch Linux, with the scheduler project macros and
+        // the arch_linux define consumed as identity, never
+        // travelling as settings. The arch/archlinux stems
+        // alone prove nothing, like the claimed Factory stem,
+        // and the proof beside another stem or rpm identity
+        // macros refuses.
+        let dir = tempfile::tempdir().unwrap();
+        let dist = dir.path().join(".build.config");
+        fs::write(
+            &dist,
+            "%define _project buildcrab:stage2-arch\n\
+             Type: arch\n\
+             BinaryType: arch\n\
+             Repotype: arch\n\
+             Release: <CI_CNT>.<B_CNT>\n\
+             Required: gcc\n\
+             %define arch_linux 1\n\
+             Macros:\n\
+             %vendor obs://build.some.where/buildcrab:stage2-arch\n\
+             %distribution buildcrab:stage2-arch\n\
+             %_repository standard\n\
+             :Macros\n",
+        )
+        .unwrap();
+        let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+        let (distro, _) =
+            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap();
+        assert_eq!(distro.id(), "archlinux");
+        assert_eq!(
+            distro.setting("release"),
+            Some(&["<CI_CNT>.<B_CNT>".to_owned()][..]),
+            "{distro:?}"
+        );
+        // Binarytype alone is the same proof.
+        fs::write(&dist, "Binarytype: arch\nRequired: gcc\n").unwrap();
+        let (distro, _) =
+            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap();
+        assert_eq!(distro.id(), "archlinux");
+        assert!(distro.settings().is_empty(), "{distro:?}");
+        // A Binarytype naming another format refuses for a
+        // PKGBUILD recipe, naming the mismatch.
+        fs::write(&dist, "Binarytype: deb\n").unwrap();
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
+        assert!(error.contains("Binarytype: deb"), "{error}");
+        // The arch stem without the proof refuses; the proof
+        // beside another stem refuses; the arch stem with the
+        // proof accepts.
+        let named = dir.path().join("arch.conf");
+        fs::write(&named, "Required: gcc\n").unwrap();
+        let args = parse_ok(&["--dist", named.to_str().unwrap()]);
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        let other = dir.path().join("example.conf");
+        fs::write(&other, "Binarytype: arch\n").unwrap();
+        let args = parse_ok(&["--dist", other.to_str().unwrap()]);
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        fs::write(&named, "Binarytype: arch\nRequired: gcc\n").unwrap();
+        let args = parse_ok(&["--dist", named.to_str().unwrap()]);
+        let (distro, _) =
+            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap();
+        assert_eq!(distro.id(), "archlinux");
+        // The proof beside rpm identity macros refuses, and an
+        // unmodelled macro definition refuses naming it instead
+        // of travelling to a backend that cannot apply it.
+        fs::write(
+            &dist,
+            "Binarytype: arch\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+        )
+        .unwrap();
+        let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        fs::write(&dist, "Binarytype: arch\n%define demo_macro 1\n").unwrap();
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
+        assert!(error.contains("demo_macro"), "{error}");
     }
 
     #[test]

@@ -248,17 +248,18 @@ use std::collections::BTreeMap;
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, ConfigFile, Declaration, Dependency, Input, InputSource,
-    Output, PlanContext, RecipeBackend, StagingEntry, StagingSource, inside_sources,
-    recipe_inside_sources, staged_dependencies, validate_dependency_flags, validate_request_fields,
+    BackendError, BuildCommand, BuildPlan, ClaimEvidence, ClaimVerdict, Claimed, ConfigFile,
+    Declaration, Dependency, Input, InputSource, Output, PlanContext, RecipeBackend, StagingEntry,
+    StagingSource, inside_sources, recipe_inside_sources, staged_dependencies,
+    validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 
 use super::{
-    check_unique, read_recipe, recipe_path, staged_recipe_dir, validate_bare_filename,
-    validate_declared_source_url, validate_distro_settings, validate_recipe_name, validate_request,
-    workdir,
+    check_unique, read_recipe, recipe_path, release_template_matches, staged_recipe_dir,
+    validate_bare_filename, validate_declared_source_url, validate_distro_settings,
+    validate_recipe_name, validate_request, workdir,
 };
 
 /// Staged name of the release-stamped recipe copy beside the
@@ -278,6 +279,51 @@ impl ArchBackend {
     pub fn new() -> Self {
         Self
     }
+}
+
+/// The effective pkgrel stamp: the request release, judged
+/// against the distro `release` setting when one travels.
+/// A buildconfig Release template (`<CI_CNT>.<B_CNT>`) is
+/// the stamp opt-in stock honours: the concrete request
+/// release must match it, never stamped as the template. A
+/// concrete setting stamps itself and must agree with a
+/// request release beside it. No setting: the request
+/// release alone stamps, the JSON-surface contract.
+fn effective_release_stamp(request: &BuildRequest) -> Result<Option<PackageRelease>, BackendError> {
+    validate_distro_settings(request, &["release"])?;
+    let Some(values) = request.distro().settings().get("release") else {
+        return validate_release_stamp(request.release());
+    };
+    let [setting] = values.as_slice() else {
+        return Err(BackendError::Unsupported(
+            "distro setting \"release\" must carry exactly one value".into(),
+        ));
+    };
+    if setting.contains('<') {
+        return match request.release() {
+            Some(release) if release_template_matches(setting, release) => {
+                validate_release_stamp(Some(release))
+            }
+            Some(_) => Err(BackendError::Unsupported(
+                "request release does not match the distro release \
+                 template; refusing"
+                    .into(),
+            )),
+            None => Err(BackendError::Unsupported(
+                "distro release is a template needing the \
+                 scheduler-substituted concrete release; refusing"
+                    .into(),
+            )),
+        };
+    }
+    if let Some(release) = request.release()
+        && setting != release
+    {
+        return Err(BackendError::Unsupported(
+            "distro release setting conflicts with the request release".into(),
+        ));
+    }
+    validate_release_stamp(Some(setting))
 }
 
 /// The target architecture in alpm terms, judged the same way
@@ -8447,7 +8493,7 @@ impl ArchBackend {
         &self,
         request: &BuildRequest,
     ) -> Result<(Declaration, Vec<MergedPackage>, String), BackendError> {
-        validate_release_stamp(request.release())?;
+        effective_release_stamp(request)?;
         let arch = parse_arch(request)?;
         validate_recipe_name(request, "PKGBUILD")?;
         recipe_inside_sources(request)?;
@@ -8679,7 +8725,7 @@ impl RecipeBackend for ArchBackend {
         // `release` is advertised as supported, so a stamp
         // shape the plan cannot apply refuses at init, before
         // a root is touched, not after staging.
-        validate_release_stamp(request.release()).map(|_| ())
+        effective_release_stamp(request).map(|_| ())
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
@@ -8688,7 +8734,44 @@ impl RecipeBackend for ArchBackend {
     }
 
     fn capabilities(&self) -> &'static [&'static str] {
-        &["arch", buildcrab_core::sccache::CAPABILITY]
+        // `debuginfo`: the debug package makepkg may write is
+        // declared as an exact optional artifact spec, so a
+        // debuginfo request is collected, never dropped.
+        &["arch", "debuginfo", buildcrab_core::sccache::CAPABILITY]
+    }
+
+    fn claimed(&self) -> &'static [Claimed] {
+        // Arch Linux x86_64, proven by the full dual-run
+        // corpus against stock obs-build. The evidence tuple
+        // is the entry tuple; a corpus difference or contract
+        // change unclaims it until re-proven.
+        static EVIDENCE: ClaimEvidence = ClaimEvidence {
+            corpus_run: "obs-harness-full-2026-12-24",
+            verdict: ClaimVerdict::Clean,
+            packages: &[
+                "buildcrab-hello",
+                "buildcrab-extra",
+                "buildcrab-failing",
+                "buildcrab-unresolvable",
+            ],
+            date: "2026-12-24",
+            contract_version: 1,
+            format: "arch",
+            distro: "archlinux",
+            release: None,
+            arches: &["x86_64"],
+            mode: ExecutionMode::EngineRoot,
+            waived_differences: &[],
+        };
+        static CLAIMED: &[Claimed] = &[Claimed {
+            format: "arch",
+            distro: "archlinux",
+            release: None,
+            arches: &["x86_64"],
+            mode: ExecutionMode::EngineRoot,
+            evidence: &EVIDENCE,
+        }];
+        CLAIMED
     }
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
@@ -8716,8 +8799,7 @@ impl RecipeBackend for ArchBackend {
         // package; there is no scriptlet pass to defer to, so
         // `runscripts` is refused rather than claimed.
         validate_dependency_flags(request, &["preinstall", "noinstall"])?;
-        validate_distro_settings(request, &[])?;
-        let stamp = validate_release_stamp(request.release())?;
+        let stamp = effective_release_stamp(request)?;
         let (declaration, packages, pkgbase) = self.declaration(request)?;
 
         // pacman installs the resolved local packages; preinstall
@@ -9288,6 +9370,59 @@ mod tests {
                 "{bad:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn release_setting_template_judged_against_stamp() {
+        // The buildconfig Release template is the stamp
+        // opt-in: a matching concrete request release stamps,
+        // a mismatch or a template alone refuses at init, a
+        // concrete setting stamps itself, and an unapplied
+        // setting key refuses naming it.
+        use buildcrab_core::contract::DistroConfig;
+        let backend = ArchBackend::new();
+        let (dir, request) = fixture(true);
+        let with_setting = |values: Vec<&str>| {
+            request.clone().with_distro(
+                DistroConfig::new("archlinux")
+                    .unwrap()
+                    .with_setting("release", values.into_iter().map(str::to_owned).collect())
+                    .unwrap(),
+            )
+        };
+        let template = with_setting(vec!["<CI_CNT>.<B_CNT>"]);
+        assert!(backend.validate_init(&template).is_err());
+        let matched = template.clone().with_release("6.1").unwrap();
+        assert!(backend.validate_init(&matched).is_ok());
+        let plan = backend
+            .plan(&PlanContext::new(&matched, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            plan.artifact_specs()
+                .iter()
+                .any(|spec| spec.pattern().contains("-6.1-")),
+            "{:?}",
+            plan.artifact_specs()
+        );
+        let mismatched = with_setting(vec!["1.<CI_CNT>"])
+            .with_release("6.1")
+            .unwrap();
+        assert!(backend.validate_init(&mismatched).is_err());
+        let concrete = with_setting(vec!["6.1"]);
+        assert!(backend.validate_init(&concrete).is_ok());
+        let conflict = concrete.with_release("6.2").unwrap();
+        assert!(backend.validate_init(&conflict).is_err());
+        let extra = with_setting(vec!["6.1", "6.2"]);
+        assert!(backend.validate_init(&extra).is_err());
+        let unapplied = request.clone().with_distro(
+            DistroConfig::new("archlinux")
+                .unwrap()
+                .with_setting("macros", vec!["%demo 1".into()])
+                .unwrap(),
+        );
+        let error = backend.validate_init(&unapplied).unwrap_err();
+        assert!(error.to_string().contains("macros"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

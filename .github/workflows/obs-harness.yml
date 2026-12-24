@@ -86,7 +86,7 @@ jobs:
           - backend: deb
             gating: false
           - backend: arch
-            gating: false
+            gating: true
           - backend: flatpak
             gating: false
     name: ${{ format('obs-harness ({0}{1})', matrix.backend, !matrix.gating && ', report-only' || '') }}

@@ -36,7 +36,7 @@ use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{PosixPath, StepText};
 
-use super::validate_declared_source_url;
+use super::{release_template_matches, validate_declared_source_url};
 
 pub use artifacts::{
     ArtifactKind, ArtifactReport, ExpectedArtifact, FoundArtifact, RpmFileName, discover_artifacts,
@@ -1369,39 +1369,6 @@ fn is_spec_section(name: &str) -> bool {
     ) || name.starts_with("trigger")
         || name.starts_with("filetrigger")
         || name.starts_with("transfiletrigger")
-}
-
-/// Whether a concrete release matches a buildconfig Release
-/// template: `<CI_CNT>`/`<B_CNT>` placeholders consume digit
-/// runs, every other character is literal. Any other
-/// placeholder form does not match.
-fn release_template_matches(template: &str, release: &str) -> bool {
-    let mut rest = release;
-    let mut template = template;
-    loop {
-        match template.find('<') {
-            None => return template == rest,
-            Some(index) => {
-                let (literal, placeholder) = template.split_at(index);
-                let Some(stripped) = rest.strip_prefix(literal) else {
-                    return false;
-                };
-                rest = stripped;
-                let Some(end) = placeholder.find('>') else {
-                    return false;
-                };
-                if !matches!(&placeholder[..=end], "<CI_CNT>" | "<B_CNT>") {
-                    return false;
-                }
-                let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-                if digits == 0 {
-                    return false;
-                }
-                rest = &rest[digits..];
-                template = &placeholder[end + 1..];
-            }
-        }
-    }
 }
 
 /// Rewrite the main `Release:` line in the spec preamble to

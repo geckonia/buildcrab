@@ -8578,6 +8578,11 @@ fn declared_var(name: &str) -> Option<&str> {
     }
 }
 
+fn mentions_declared(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|token| declared_var(token).is_some())
+}
+
 fn literal_decl_word(source: &str, node: tree_sitter::Node<'_>) -> Option<String> {
     let text = |n: tree_sitter::Node<'_>| &source[n.byte_range()];
     match node.kind() {
@@ -8762,15 +8767,13 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                 | "export"
                 | "readonly"
                 | "typeset"
-        ) && DECLARED_VARS.iter().any(|var| {
-            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .any(|token| token == *var)
-        }) {
+        ) && mentions_declared(text)
+        {
             return true;
         }
         (node.kind() == "arithmetic_expansion"
             || node.kind() == "command" && (text.starts_with("((") || text.starts_with("let ")))
-            && DECLARED_VARS.iter().any(|var| text.contains(var))
+            && mentions_declared(text)
     }
     fn scan_body(
         source: &str,
@@ -8797,7 +8800,7 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                     // Arithmetic expansion in any assignment
                     // value mutates in the parent shell.
                     let text = &source[child.byte_range()];
-                    if text.contains("$((") && DECLARED_VARS.iter().any(|var| text.contains(var)) {
+                    if text.contains("$((") && mentions_declared(text) {
                         return Err(BackendError::Unsupported(
                             "PKGBUILD mutates declaration metadata \
                              dynamically; declaration needs the static form"
@@ -8834,10 +8837,7 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                 }
                 "unset_command" => {
                     let text = &source[child.byte_range()];
-                    if DECLARED_VARS.iter().any(|var| {
-                        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                            .any(|token| token == *var)
-                    }) {
+                    if mentions_declared(text) {
                         return Err(BackendError::Unsupported(
                             "PKGBUILD mutates declaration metadata \
                              dynamically; declaration needs the static form"
@@ -8866,8 +8866,13 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                     let text = &source[child.byte_range()];
                     let loop_var = text
                         .trim_start()
-                        .strip_prefix("for ")
-                        .and_then(|rest| rest.split_whitespace().next())
+                        .strip_prefix("for")
+                        .map(|rest| {
+                            rest.trim_start()
+                                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                .next()
+                                .unwrap_or_default()
+                        })
                         .unwrap_or_default();
                     if declared_var(loop_var).is_some() {
                         return Err(BackendError::Unsupported(
@@ -8884,7 +8889,7 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                     let text = &source[child.byte_range()];
                     if (child.kind() == "compound_statement" && text.trim_start().starts_with("((")
                         || child.kind() == "arithmetic_expansion")
-                        && DECLARED_VARS.iter().any(|var| text.contains(var))
+                        && mentions_declared(text)
                     {
                         return Err(BackendError::Unsupported(
                             "PKGBUILD mutates declaration metadata \
@@ -9149,10 +9154,13 @@ fn literal_packages(
         {
             let dep_name = dep.split(['<', '>', '=']).next().unwrap_or_default();
             let constraint = &dep[dep_name.len()..];
-            if alpm_types::Name::from_str(dep_name).is_err()
-                || (!constraint.is_empty()
-                    && constraint.trim_start_matches(['<', '>', '=']).is_empty())
-            {
+            let operator_ok = constraint.is_empty()
+                || [">=", "<=", ">", "<", "="].iter().any(|op| {
+                    constraint
+                        .strip_prefix(op)
+                        .is_some_and(|v| !v.is_empty() && !v.starts_with(['<', '>', '=']))
+                });
+            if alpm_types::Name::from_str(dep_name).is_err() || !operator_ok {
                 return Err(refuse(format!(
                     "PKGBUILD dependency {dep:?} is not a valid \
                      package name"
@@ -20559,6 +20567,16 @@ mod tests {
             "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { builtin eval 'depends=(cmake)'; }\n",
             "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('../evil')\n",
             "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=([0]=cmake)\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=(glibc)\npackage() { unset depends_x86_64; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { unset source_x86_64; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { printf -v depends_x86_64 zlib; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { read depends_x86_64 <<< zlib; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { mapfile -t depends_x86_64 <<< zlib; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { for depends; do :; done; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { for\tdepends in cmake; do :; done; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('glibc=>1.0')\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('glibc==1.0')\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('glibc<=>1.0')\n",
         ] {
             let (dir, request) = fixture(false);
             std::fs::write(dir.join("PKGBUILD"), recipe).unwrap();

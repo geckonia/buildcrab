@@ -143,7 +143,21 @@
 //! `printf` separate-option pattern that can match an assigning
 //! element form refuse the same way.
 //! A pattern that cannot match the assigning form or matches
-//! exactly one filename stays modelled. `PS4` is
+//! exactly one filename stays modelled, and a pattern
+//! matching exactly one filename in a sequence position is
+//! judged as the one word it expands to there: a `test`
+//! conjunction pattern (`test x = x [-]a [-]v
+//! a[pkgrel=2]`, the operator in any spelling) puts the
+//! next word in operator position, a pattern that can
+//! supply the conjunction and `-v` judges the following
+//! operand (`test x = x [-][av] a[pkgrel=2]`), and a
+//! modelled-cluster pattern in `wait`, `jobs`, or `shopt`
+//! (`wait [-]n -p pkgrel`, `jobs [-]l -x printf -v pkgrel
+//! 2`, `shopt [-]s extglob lastpipe`) keeps option parsing
+//! and its state alive for the following words, so the
+//! sequence refuses where the expanded words assign and
+//! stays modelled where they assign nothing (`test x = x
+//! [-]a [-]v pkgrel`, `wait [-]n %1`). `PS4` is
 //! prompt-expanded for every modelled xtrace line, so a literal value assigned to it is judged as prompt-
 //! expansion text and an expansion there assigning `pkgrel` refuses;
 //! `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`, `TIMEFORMAT`,
@@ -5488,27 +5502,49 @@ impl Scan<'_> {
                 || (units.len() == 1 && units[0].is_none()))
     }
 
-    /// Whether one escape-quoted word could spell a
-    /// `test` conjunction or negation (`!`, `-a`, `-o`,
-    /// `(`), judged on its decoded units the same way
-    /// the `printf -v` spelling is: an unknown unit
-    /// could supply the character it stands for, so
-    /// `test x = x $'\\x2d'a $''-v a[pkgrel=2]` judges
-    /// the `-v` word in operator position.
-    fn word_could_spell_conjunction(&self, word: &ArgWord<'_>) -> bool {
+    /// Whether one deterministic word can spell one of
+    /// `targets` in a `test` sequence position, in every
+    /// spelling bash word-expands before `test` parses
+    /// its expression: the literal, quoted, or escaped
+    /// text, a glob pattern that can match the target
+    /// (`[-]a`, `-[a]`, `?a`, `[!x]a`, an ANSI-C,
+    /// translated, or literal fragment part merged into
+    /// the pattern included), a literal default fragment
+    /// decoded to the target, and an ANSI-C or translated
+    /// word judged on its decoded units the same way the
+    /// `printf -v` spelling is, an unknown unit supplying
+    /// the character it stands for (`$'\\x2d'a`). A
+    /// carried or computed word spells nothing here and
+    /// stays under the residual.
+    fn word_can_spell(&self, word: &ArgWord<'_>, targets: &[&str]) -> bool {
+        if word.literal().is_some_and(|text| targets.contains(&text)) {
+            return true;
+        }
         // A literal default fragment merged into the
-        // word decodes to the conjunction it spells
+        // word decodes to the target it spells
         // (`test x = x ${z:-}-a $''-v a[pkgrel=2]`).
         if literal_fragment_word(&word.raw)
             && let Some(text) = literal_word(&word.raw, 0)
+            && targets.contains(&text.as_str())
         {
-            return matches!(text.as_str(), "!" | "-a" | "-o" | "(");
+            return true;
+        }
+        if (matches!(
+            word.form,
+            WordForm::Literal(_) | WordForm::AnsiC | WordForm::Translated
+        ) || literal_fragment_word(&word.raw))
+            && targets
+                .iter()
+                .any(|target| glob_word_can_match(&word.raw, target))
+        {
+            return true;
         }
         if !matches!(word.form, WordForm::AnsiC | WordForm::Translated) {
             return false;
         }
-        let units = self.word_units(word, 3);
-        ["!", "-a", "-o", "("].iter().any(|target| {
+        let limit = targets.iter().map(|target| target.len()).max().unwrap_or(0) + 1;
+        let units = self.word_units(word, limit);
+        targets.iter().any(|target| {
             units.len() == target.len()
                 && units
                     .iter()
@@ -6159,18 +6195,32 @@ impl Scan<'_> {
     /// fragment value carrying unquoted IFS whitespace
     /// or a glob metacharacter supplies the operator,
     /// conjunction, and operand the same way
-    /// (`test ${z:- -v a[pkgrel=2]}`). An indirect or
-    /// escape-quoted word in operator position that
-    /// could spell `-v` before an operand refuses;
-    /// ordinary string comparisons and reads stay
-    /// modelled.
+    /// (`test ${z:- -v a[pkgrel=2]}`). The sequence is
+    /// judged on deterministic spellings throughout: a
+    /// conjunction, negation, or open paren predecessor
+    /// in any spelling (`test x = x [-]a [-]v
+    /// a[pkgrel=2]`, `test x = x [-]a $'-v'
+    /// a[pkgrel=2]`) puts the next word in operator
+    /// position, a multi-match pattern that can supply
+    /// the conjunction and `-v` itself judges the
+    /// following operand (`test x = x [-][av]
+    /// a[pkgrel=2]`), and a conjunction, close paren, or
+    /// comparison following an escape-quoted operator's
+    /// operand is recognised in any spelling (`test
+    /// $'-v' a[pkgrel=2] [-]a x = x`, `test $'-v'
+    /// a[pkgrel=2] [=] x`). An indirect or escape-quoted
+    /// word in operator position that could spell `-v`
+    /// before an operand refuses; ordinary string
+    /// comparisons and reads stay modelled.
     fn check_test(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
         let words = self.merged_arg_words(args);
         let comparison = |word: Option<&ArgWord<'_>>| {
-            matches!(
-                word.and_then(ArgWord::literal),
-                Some("=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")
-            )
+            word.is_some_and(|word| {
+                self.word_can_spell(
+                    word,
+                    &["=", "==", "!=", "-eq", "-ne", "-lt", "-le", "-gt", "-ge"],
+                )
+            })
         };
         let judge_operand = |operand: &ArgWord<'_>| -> Result<(), BackendError> {
             match &operand.form {
@@ -6210,9 +6260,50 @@ impl Scan<'_> {
             if literal_fragment_value_assigns(&word.raw, FragmentValuePosition::Test) {
                 return Err(self.refuse("assigned through an unmodelled test option"));
             }
-            let operator_position = index == 0
-                || matches!(words[index - 1].literal(), Some("!" | "-a" | "-o" | "("))
-                || self.word_could_spell_conjunction(&words[index - 1]);
+            let operator_position =
+                index == 0 || self.word_can_spell(&words[index - 1], &["!", "-a", "-o", "("]);
+            // A multi-match pattern supplies sequence
+            // words itself: past a complete operand it
+            // supplies the conjunction (`test x = y [!x]*`
+            // with `-a`, `-v`, and `a[pkgrel=2]` present),
+            // in operator position the operator and
+            // operand, and a pattern that can match both
+            // the conjunction and `-v` (`test x = x
+            // [-][av] a[pkgrel=2]` with `-a` and `-v`
+            // present) judges the following operand. An
+            // escape-quoted or literal default part merged
+            // into the pattern (`test $''[-a]*`, `test
+            // ${z:-}[-a]*`) decodes before pathname
+            // expansion, so the pattern supplies the
+            // sequence the same way a literal pattern does.
+            if (matches!(
+                word.form,
+                WordForm::Literal(_) | WordForm::AnsiC | WordForm::Translated
+            ) || literal_fragment_word(&word.raw))
+                && glob_multi_match_capable(&word.raw)
+                && glob_word_can_match(&word.raw, "-v")
+            {
+                let conjunction = ["!", "-a", "-o", "("]
+                    .iter()
+                    .any(|target| glob_word_can_match(&word.raw, target));
+                if glob_can_match_shape(&word.raw, &element_assign_shape())
+                    && (operator_position || conjunction)
+                {
+                    return Err(self.refuse("assigned through an unmodelled test option"));
+                }
+                if conjunction
+                    && let Some(operand) = words.get(index + 1)
+                    && !comparison(Some(operand))
+                    && !self.word_can_spell(operand, &["-a", "-o", ")", "]"])
+                {
+                    match &operand.form {
+                        WordForm::Literal(_) => judge_operand(operand)?,
+                        _ => {
+                            return Err(self.refuse("assigned through an unmodelled test option"));
+                        }
+                    }
+                }
+            }
             match word.literal() {
                 Some("-v") => {
                     if let Some(operand) = words.get(index + 1)
@@ -6222,25 +6313,6 @@ impl Scan<'_> {
                     }
                 }
                 Some(_) => {
-                    // A pattern past a complete operand
-                    // supplies the conjunction itself:
-                    // `test x = y [!x]*` with `-a`, `-v`,
-                    // and `a[pkgrel=2]` present assigns
-                    // through the supplied operand, so a
-                    // multi-match pattern that can match
-                    // a conjunction, `-v`, and an
-                    // assigning element form refuses in
-                    // any position, not only operator
-                    // position.
-                    if glob_multi_match_capable(&word.raw)
-                        && glob_word_can_match(&word.raw, "-v")
-                        && glob_can_match_shape(&word.raw, &element_assign_shape())
-                        && (operator_position
-                            || glob_word_can_match(&word.raw, "-a")
-                            || glob_word_can_match(&word.raw, "-o"))
-                    {
-                        return Err(self.refuse("assigned through an unmodelled test option"));
-                    }
                     if operator_position && glob_word_can_match(&word.raw, "-v") {
                         match words.get(index + 1) {
                             None => {
@@ -6251,7 +6323,7 @@ impl Scan<'_> {
                                 }
                             }
                             Some(operand)
-                                if matches!(operand.literal(), Some("-a" | "-o" | ")" | "]")) =>
+                                if self.word_can_spell(operand, &["-a", "-o", ")", "]"]) =>
                             {
                                 if glob_can_match_shape(&word.raw, &element_assign_shape()) {
                                     return Err(
@@ -6272,41 +6344,8 @@ impl Scan<'_> {
                     }
                 }
                 None => {
-                    // An escape-quoted or literal default
-                    // part merged into a pattern (`test
-                    // $''[-a]*`, `test ${z:-}[-a]*`)
-                    // decodes before pathname expansion,
-                    // so the pattern supplies the
-                    // conjunction, operator, and operand
-                    // the same way a literal pattern does.
-                    if (matches!(word.form, WordForm::AnsiC | WordForm::Translated)
-                        || literal_fragment_word(&word.raw))
-                        && glob_multi_match_capable(&word.raw)
-                        && glob_word_can_match(&word.raw, "-v")
-                        && glob_can_match_shape(&word.raw, &element_assign_shape())
-                        && (operator_position
-                            || glob_word_can_match(&word.raw, "-a")
-                            || glob_word_can_match(&word.raw, "-o"))
-                    {
-                        return Err(self.refuse("assigned through an unmodelled test option"));
-                    }
                     let followed_by_operand = words.get(index + 1).is_some_and(|next| {
-                        !matches!(
-                            next.literal(),
-                            Some(
-                                "=" | "=="
-                                    | "!="
-                                    | "-eq"
-                                    | "-ne"
-                                    | "-lt"
-                                    | "-le"
-                                    | "-gt"
-                                    | "-ge"
-                                    | "-a"
-                                    | "-o"
-                                    | ")"
-                            )
-                        )
+                        !comparison(Some(next)) && !self.word_can_spell(next, &["-a", "-o", ")"])
                     });
                     // Bash evaluates the `-v` operand
                     // subscript when the expression ends
@@ -6321,8 +6360,8 @@ impl Scan<'_> {
                     // and stays modelled, as do ordinary
                     // string comparisons.
                     let following = words.get(index + 2);
-                    let operand_ends = following
-                        .is_none_or(|next| matches!(next.literal(), Some("-a" | "-o" | ")")));
+                    let operand_ends =
+                        following.is_none_or(|next| self.word_can_spell(next, &["-a", "-o", ")"]));
                     let comparison_follows = following
                         .is_some_and(|next| comparison(Some(next)) || next.literal().is_none());
                     if operator_position
@@ -6348,7 +6387,11 @@ impl Scan<'_> {
     /// grammar (`-[nf]*p` separate with a target after
     /// it or supplied by the same expansion, attached
     /// naming a judged name), or an unmodelled option
-    /// refuses. A pattern that cannot match either
+    /// refuses. A pattern that can match a modelled
+    /// cluster keeps option parsing alive for the
+    /// following words (`wait [-]n [-]p pkgrel`, `wait
+    /// [-]n -p pkgrel`), the same way a literal modelled
+    /// cluster does. A pattern that cannot match either
     /// form is a jobspec and stays modelled.
     fn check_wait(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
         let words = self.arg_words(args);
@@ -6429,6 +6472,14 @@ impl Scan<'_> {
                 {
                     return Err(self.refuse("assigned through an unmodelled wait option"));
                 }
+                let modelled_shape = GlobShape::Seq(vec![
+                    GlobShape::Literal("-"),
+                    GlobShape::Plus(Box::new(GlobShape::OneOf("nf"))),
+                ]);
+                if glob_can_match_shape(&word.raw, &modelled_shape) {
+                    index += 1;
+                    continue;
+                }
             }
             options = false;
             index += 1;
@@ -6448,8 +6499,13 @@ impl Scan<'_> {
     /// same expansion (any identifier-start or dot
     /// word, whatever command it spells), and an
     /// unmodelled option refuse. A pattern that can
-    /// match only the cluster itself (`jobs [-]x`)
-    /// supplies no command and stays modelled.
+    /// match a modelled cluster keeps option parsing
+    /// alive for the following words (`jobs [-]l [-]x
+    /// printf -v pkgrel 2`, `jobs [-]l -x printf -v
+    /// pkgrel 2`), the same way a literal modelled
+    /// cluster does. A pattern that can match only the
+    /// cluster itself (`jobs [-]x`) supplies no command
+    /// and stays modelled.
     fn check_jobs(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
         let words = self.arg_words(args);
         let mut index = 0;
@@ -6493,6 +6549,18 @@ impl Scan<'_> {
                     || glob_can_match_shape(&word.raw, &command_word_shape()))
             {
                 return Err(self.refuse("assigned through jobs -x"));
+            }
+            if options
+                && glob_can_match_shape(
+                    &word.raw,
+                    &GlobShape::Seq(vec![
+                        GlobShape::Literal("-"),
+                        GlobShape::Plus(Box::new(GlobShape::OneOf("lnprs"))),
+                    ]),
+                )
+            {
+                index += 1;
+                continue;
             }
             options = false;
             index += 1;
@@ -6661,8 +6729,15 @@ impl Scan<'_> {
     /// and a glob pattern in option position that can
     /// match an enabling cluster whose unmodelled mode
     /// name follows it or is supplied by the same
-    /// expansion refuse. `-o` names are judged as
-    /// `set` modes.
+    /// expansion refuse. A pattern that can match an
+    /// option cluster carries that cluster's state into
+    /// the following words the same way a literal
+    /// cluster does (`shopt [-]q [-]s lastpipe`, `shopt
+    /// [-]s extglob lastpipe`, `shopt [-][qs] extglob
+    /// lastpipe`, `shopt [-]o -s posix`), so option
+    /// parsing stays alive and an enabling or `-o`
+    /// pattern judges the names after it. `-o` names
+    /// are judged as `set` modes.
     fn check_shopt(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
         const MODELLED: &[&str] = &[
             "dotglob",
@@ -6731,6 +6806,14 @@ impl Scan<'_> {
         let words = self.arg_words(args);
         let mut enabling: Option<bool> = None;
         let mut set_options = false;
+        // A pattern that can match an enabling cluster
+        // and an `-o` cluster as alternatives (`shopt *q
+        // nullglob` matching `-q`, `-sq`, or `-oq`) does
+        // not settle which namespace the names after it
+        // are judged in, so a name modelled in either
+        // namespace stays modelled; a definite `-o`
+        // cluster settles it.
+        let mut set_options_ambiguous = false;
         let mut options = true;
         for (index, word) in words.iter().enumerate() {
             let Some(text) = word.literal().map(str::to_owned) else {
@@ -6746,7 +6829,10 @@ impl Scan<'_> {
                         's' => enabling = Some(true),
                         'u' => enabling = Some(false),
                         'p' | 'q' => {}
-                        'o' => set_options = true,
+                        'o' => {
+                            set_options = true;
+                            set_options_ambiguous = false;
+                        }
                         _ => {
                             return Err(self.refuse("assigned through an unmodelled shell mode"));
                         }
@@ -6754,48 +6840,75 @@ impl Scan<'_> {
                 }
                 continue;
             }
-            if options
-                && enabling.is_none()
-                && glob_can_match_shape(
+            if options {
+                let cluster_with = |letter: &'static str| {
+                    GlobShape::Seq(vec![
+                        GlobShape::Literal("-"),
+                        GlobShape::Star(Box::new(GlobShape::OneOf("supqo"))),
+                        GlobShape::Literal(letter),
+                        GlobShape::Star(Box::new(GlobShape::OneOf("supqo"))),
+                    ])
+                };
+                let can_enable = glob_can_match_shape(&word.raw, &cluster_with("s"));
+                let can_set = glob_can_match_shape(&word.raw, &cluster_with("o"));
+                let can_option = glob_can_match_shape(
                     &word.raw,
                     &GlobShape::Seq(vec![
                         GlobShape::Literal("-"),
-                        GlobShape::Star(Box::new(GlobShape::OneOf("supqo"))),
-                        GlobShape::Literal("s"),
-                        GlobShape::Star(Box::new(GlobShape::OneOf("supqo"))),
+                        GlobShape::Plus(Box::new(GlobShape::OneOf("supqo"))),
                     ]),
-                )
-                && (UNMODELLED
-                    .iter()
-                    .any(|name| glob_word_can_match(&word.raw, name))
-                    || words.get(index + 1).is_some_and(|next| {
-                        next.literal()
-                            .is_some_and(|name| UNMODELLED.contains(&name))
-                            || UNMODELLED
-                                .iter()
-                                .any(|name| glob_word_can_match(&next.raw, name))
-                    }))
-            {
-                return Err(self.refuse("assigned through an unmodelled shell mode"));
+                );
+                if can_enable
+                    && enabling.is_none()
+                    && (UNMODELLED
+                        .iter()
+                        .any(|name| glob_word_can_match(&word.raw, name))
+                        || words.get(index + 1).is_some_and(|next| {
+                            next.literal()
+                                .is_some_and(|name| UNMODELLED.contains(&name))
+                                || UNMODELLED
+                                    .iter()
+                                    .any(|name| glob_word_can_match(&next.raw, name))
+                        }))
+                {
+                    return Err(self.refuse("assigned through an unmodelled shell mode"));
+                }
+                if can_option {
+                    if can_enable && enabling.is_none() {
+                        enabling = Some(true);
+                    }
+                    if can_set {
+                        if can_enable && !set_options {
+                            set_options_ambiguous = true;
+                        } else {
+                            set_options = true;
+                            set_options_ambiguous = false;
+                        }
+                    }
+                    continue;
+                }
             }
             options = false;
             if enabling == Some(true) {
+                let set_modelled = matches!(
+                    text.as_str(),
+                    "allexport"
+                        | "braceexpand"
+                        | "errexit"
+                        | "hashall"
+                        | "noclobber"
+                        | "noglob"
+                        | "notify"
+                        | "nounset"
+                        | "physical"
+                        | "pipefail"
+                        | "verbose"
+                        | "xtrace"
+                );
                 let modelled = if set_options {
-                    matches!(
-                        text.as_str(),
-                        "allexport"
-                            | "braceexpand"
-                            | "errexit"
-                            | "hashall"
-                            | "noclobber"
-                            | "noglob"
-                            | "notify"
-                            | "nounset"
-                            | "physical"
-                            | "pipefail"
-                            | "verbose"
-                            | "xtrace"
-                    )
+                    set_modelled
+                } else if set_options_ambiguous {
+                    set_modelled || MODELLED.contains(&text.as_str())
                 } else {
                     MODELLED.contains(&text.as_str())
                 };
@@ -7744,7 +7857,21 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// `printf` separate-option pattern that can match an assigning
 /// element form refuse the same way.
 /// A pattern that cannot match the assigning form or matches
-/// exactly one filename stays modelled. `PS4` is
+/// exactly one filename stays modelled, and a pattern
+/// matching exactly one filename in a sequence position is
+/// judged as the one word it expands to there: a `test`
+/// conjunction pattern (`test x = x [-]a [-]v
+/// a[pkgrel=2]`, the operator in any spelling) puts the
+/// next word in operator position, a pattern that can
+/// supply the conjunction and `-v` judges the following
+/// operand (`test x = x [-][av] a[pkgrel=2]`), and a
+/// modelled-cluster pattern in `wait`, `jobs`, or `shopt`
+/// (`wait [-]n -p pkgrel`, `jobs [-]l -x printf -v pkgrel
+/// 2`, `shopt [-]s extglob lastpipe`) keeps option parsing
+/// and its state alive for the following words, so the
+/// sequence refuses where the expanded words assign and
+/// stays modelled where they assign nothing (`test x = x
+/// [-]a [-]v pkgrel`, `wait [-]n %1`). `PS4` is
 /// prompt-expanded for every modelled xtrace line, so a literal value assigned to it is judged as prompt-
 /// expansion text and an expansion there assigning `pkgrel` refuses;
 /// `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`, `TIMEFORMAT`,
@@ -17726,6 +17853,294 @@ mod tests {
                 "IFS=,\nread -p ${z:-prompt,}$(printf x) y <<<2\n",
             ),
             ("residual carried test", "test x = x $x\n"),
+        ] {
+            let pkgbuild = format!("{base}{suffix}");
+            let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(
+                plan.config_files()[0].contents.contains("pkgrel=6.1"),
+                "{name}: {}",
+                plan.config_files()[0].contents
+            );
+        }
+    }
+
+    #[test]
+    fn release_stamp_refuses_glob_conjunction_sequence() {
+        // A glob pattern word pathname-expands before the
+        // builtin parses its sequence, so a pattern that
+        // can match a `test` conjunction puts the next
+        // word in operator position in every operator
+        // spelling, a pattern that can supply the
+        // conjunction and `-v` judges the following
+        // operand, and a conjunction or comparison
+        // following an escape-quoted operator's operand
+        // is recognised in any spelling. The same
+        // sequence judgement keeps option parsing alive
+        // after a modelled-cluster pattern in `wait`,
+        // `jobs`, and `shopt`, and carries an enabling
+        // or `-o` `shopt` pattern's state into the names
+        // after it. Modelled reads, a quoted or escaped
+        // pattern spelling, `echo` and `printf --`
+        // sequences, and carried values stay modelled.
+        let base = "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\na=(10 20 30)\n";
+        for (name, suffix, shape) in [
+            (
+                "fragment first operand glob conjunction",
+                "IFS=,; test ${z:-x,} [-]a [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "glob conjunction glob operator",
+                "test x = x [-]a [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "glob or conjunction",
+                "test x = x [-]o [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "glob conjunction ansi-c operator",
+                "test x = x [-]a $'-v' a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "glob conjunction translated operator",
+                "test x = x [-]a $\"-v\" a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "glob conjunction fragment operator",
+                "test x = x [-]a ${z:--v} a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "glob conjunction no comparison",
+                "test x [-]a [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "class conjunction class operator",
+                "test x = x [-][a] [-][v] a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "suffix class conjunction operator",
+                "test x = x -[a] -[v] a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "glob conjunction star operator",
+                "test x = x [-]a [-]* a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "star conjunction glob operator",
+                "test x = x [-]* [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "command glob conjunction",
+                "command test x = x [-]a [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "builtin glob conjunction",
+                "builtin test x = x [-]a [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "negated glob conjunction",
+                "! test x = x [-]a [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "paren glob conjunction",
+                "test \\( x = x [-]a [-]v a[pkgrel=2] \\)\n",
+                "test",
+            ),
+            (
+                "function glob conjunction",
+                "package() { test x = x [-]a [-]v a[pkgrel=2]; }\n",
+                "test",
+            ),
+            (
+                "if glob conjunction",
+                "if test x = x [-]a [-]v a[pkgrel=2]; then true; fi\n",
+                "test",
+            ),
+            (
+                "redirect glob conjunction",
+                "test x = x [-]a >/dev/null [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "quoted operand glob conjunction",
+                "test x = x [-]a [-]v 'a[pkgrel=2]'\n",
+                "test",
+            ),
+            (
+                "append operand glob conjunction",
+                "test x = x [-]a [-]v a[pkgrel+=2]\n",
+                "test",
+            ),
+            (
+                "question conjunction",
+                "test x = x ?a [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "negated class conjunction",
+                "test x = x [!x]a [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "ansi-c merged glob conjunction",
+                "test x = x $''[-]a [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "fragment merged glob conjunction",
+                "test x = x ${z:-}[-]a [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "ansi-c dash class conjunction",
+                "test x = x $'-'[a] [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "glob quoted suffix conjunction",
+                "test x = x [-]'a' [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "bang glob predecessor",
+                "test [!a] [-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "ansi-c merged glob operator",
+                "test x = x [-]a $''[-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "fragment merged glob operator",
+                "test x = x [-]a ${z:-}[-]v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "supply conjunction operator pattern",
+                "test x = x [-][av] a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "following glob conjunction",
+                "test $'-v' a[pkgrel=2] [-]a x = x\n",
+                "test",
+            ),
+            (
+                "following glob comparison",
+                "test $'-v' a[pkgrel=2] [=] x\n",
+                "test",
+            ),
+            (
+                "following question comparison",
+                "test $'-v' a[pkgrel=2] ? x\n",
+                "test",
+            ),
+            ("wait glob sequence", "wait [-]n [-]p pkgrel\n", "wait"),
+            (
+                "wait glob modelled literal",
+                "wait [-]n -p pkgrel\n",
+                "wait",
+            ),
+            ("wait question modelled", "wait ?n [-]p pkgrel\n", "wait"),
+            ("wait multi modelled", "wait [-][nf] [-]p pkgrel\n", "wait"),
+            (
+                "jobs glob sequence",
+                "jobs [-]l [-]x printf -v pkgrel 2\n",
+                "jobs",
+            ),
+            (
+                "jobs glob modelled literal",
+                "jobs [-]l -x printf -v pkgrel 2\n",
+                "jobs",
+            ),
+            (
+                "jobs multi modelled",
+                "jobs [-][lr] [-]x printf -v pkgrel 2\n",
+                "jobs",
+            ),
+            (
+                "shopt glob sequence",
+                "shopt [-]q [-]s lastpipe\n",
+                "shell mode",
+            ),
+            (
+                "shopt glob modelled literal",
+                "shopt [-]q -s lastpipe\n",
+                "shell mode",
+            ),
+            (
+                "shopt glob enabling names",
+                "shopt [-]s extglob lastpipe\n",
+                "shell mode",
+            ),
+            (
+                "shopt multi enabling names",
+                "shopt [-][qs] extglob lastpipe\n",
+                "shell mode",
+            ),
+            (
+                "shopt glob set sequence",
+                "shopt [-]o -s posix\n",
+                "shell mode",
+            ),
+            (
+                "shopt glob enabling set sequence",
+                "shopt [-]s [-]o posix\n",
+                "shell mode",
+            ),
+        ] {
+            let pkgbuild = format!("{base}{suffix}");
+            let error = plan_with(&pkgbuild, SRCINFO, Some("6.1")).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{name}: {error}"
+            );
+            assert!(error.to_string().contains("pkgrel"), "{name}: {error}");
+            assert!(error.to_string().contains(shape), "{name}: {error}");
+        }
+        for (name, suffix) in [
+            ("glob conjunction read", "test x = x [-]a [-]v pkgrel\n"),
+            ("glob conjunction file", "test x = x [-]a [-]f file\n"),
+            ("supply pattern read", "test x = x [-][av] pkgrel\n"),
+            (
+                "quoted glob conjunction",
+                "test x = x '[-]a' [-]v a[pkgrel=2]\n",
+            ),
+            (
+                "escaped glob conjunction",
+                "test x = x \\[-]a [-]v a[pkgrel=2]\n",
+            ),
+            ("echo sequence", "echo [-]a [-]v a[pkgrel=2]\n"),
+            (
+                "printf dashdash sequence",
+                "printf -- [-]a [-]v a[pkgrel=2]\n",
+            ),
+            ("wait modelled pattern", "wait [-]n %1\n"),
+            ("jobs modelled pattern", "jobs [-]l %1\n"),
+            ("shopt query pattern", "shopt [-]q nullglob\n"),
+            ("shopt enabling modelled", "shopt [-]s extglob\n"),
+            ("shopt set query", "shopt [-]o posix\n"),
+            (
+                "residual carried conjunction",
+                "test x = x $x [-]v a[pkgrel=2]\n",
+            ),
+            ("residual brace carried", "echo {prompt,pkgrel}$x\n"),
+            ("residual glob carried", "echo $x[a-z]*\n"),
         ] {
             let pkgbuild = format!("{base}{suffix}");
             let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))

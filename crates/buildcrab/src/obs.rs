@@ -120,6 +120,21 @@ const SUPPORTED_ENV: &[&str] = &[
     "BUILD_RPM_BUILD_STAGE",
 ];
 
+/// Which processes a lifecycle scan classifies. Production
+/// scans every process on the host; tests restrict the scan
+/// to their own subtree, so an unrelated host process (a
+/// root-owned runner starting inside the marker window)
+/// cannot refuse a test's marked root. The classification
+/// itself is identical either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ScanScope {
+    #[default]
+    All,
+    // Constructed only by tests; production always scans All.
+    #[allow(dead_code)]
+    Subtree(u32),
+}
+
 /// Environment the adapter reads, injected for tests.
 #[derive(Debug, Default)]
 pub struct Env {
@@ -128,6 +143,7 @@ pub struct Env {
     /// refuses naming the variable instead of guessing its value.
     invalid: Vec<String>,
     cwd: PathBuf,
+    scan_scope: ScanScope,
 }
 
 impl Env {
@@ -148,6 +164,7 @@ impl Env {
             vars,
             invalid,
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+            scan_scope: ScanScope::All,
         }
     }
 
@@ -3139,7 +3156,7 @@ fn wipe(args: &ObsArgs, env: &Env) -> i32 {
     // processes cannot be verified (non-Linux, hidepid,
     // unreadable processes), wipe refuses instead of assuming
     // none are running.
-    let scan = match scan_processes(&root, "wipe") {
+    let scan = match scan_processes(&root, "wipe", env.scan_scope) {
         Ok(scan) => scan,
         Err(message) => return lifecycle_refusal(message),
     };
@@ -3238,7 +3255,7 @@ fn kill(args: &ObsArgs, env: &Env) -> i32 {
         // Tied-process verification is Linux /proc only; refuse
         // naming the platform rather than exit 0 having
         // signalled nothing.
-        match scan_processes(&root, "kill") {
+        match scan_processes(&root, "kill", env.scan_scope) {
             Err(message) => lifecycle_refusal(message),
             Ok(_) => {
                 lifecycle_refusal("--kill is not supported on this platform; refusing".to_owned())
@@ -3255,7 +3272,7 @@ fn kill(args: &ObsArgs, env: &Env) -> i32 {
         // respawn lands just after the empty scan.
         let mut settled = false;
         loop {
-            let scan = match scan_processes(&root, "kill") {
+            let scan = match scan_processes(&root, "kill", env.scan_scope) {
                 Ok(scan) => scan,
                 Err(message) => return lifecycle_refusal(message),
             };
@@ -3393,7 +3410,7 @@ struct ProcessScan {
 /// instead of reporting an empty scan the caller would read
 /// as "nothing running".
 #[cfg(target_os = "linux")]
-fn scan_processes(root: &Path, verb: &str) -> Result<ProcessScan, String> {
+fn scan_processes(root: &Path, verb: &str, scope: ScanScope) -> Result<ProcessScan, String> {
     let marker = fs::symlink_metadata(root.join(ENGINE_MARKER)).map_err(|error| {
         format!(
             "refusing to {verb} {}: cannot stat the engine marker to verify \
@@ -3457,22 +3474,15 @@ fn scan_processes(root: &Path, verb: &str) -> Result<ProcessScan, String> {
         fs::metadata(format!("/proc/{pid}"))
             .is_ok_and(|metadata| identities.contains(&metadata.uid()))
     };
-    let entries = fs::read_dir("/proc").map_err(|error| {
+    let dir_entries = fs::read_dir("/proc").map_err(|error| {
         format!(
             "refusing to {verb} {}: cannot read /proc to verify build \
              processes tied to the marked root: {error}",
             root.display()
         )
     })?;
-    struct ProcInfo {
-        id: ProcId,
-        ppid: u32,
-        tie: ProcessTie,
-        unverifiable: bool,
-    }
-    let mut processes: Vec<ProcInfo> = Vec::new();
-    let mut stat_unverifiable = 0usize;
-    for entry in entries {
+    let mut entries: Vec<ScanEntry> = Vec::new();
+    for entry in dir_entries {
         let entry = entry.map_err(|error| {
             format!(
                 "refusing to {verb} {}: cannot enumerate /proc to verify build \
@@ -3496,16 +3506,18 @@ fn scan_processes(root: &Path, verb: &str) -> Result<ProcessScan, String> {
                 // proven untied, when it runs as a build
                 // identity. Other users' unreadable processes
                 // are not this root's build.
-                if identity_of(pid) && !caller.contains(&pid) {
-                    stat_unverifiable += 1;
-                }
+                entries.push(ScanEntry::StatUnverifiable {
+                    pid,
+                    build_identity: identity_of(pid),
+                });
                 continue;
             }
         };
         let Some(parsed) = parse_proc_stat(&stat) else {
-            if identity_of(pid) && !caller.contains(&pid) {
-                stat_unverifiable += 1;
-            }
+            entries.push(ScanEntry::StatUnverifiable {
+                pid,
+                build_identity: identity_of(pid),
+            });
             continue;
         };
         // Zombies and dead processes hold nothing.
@@ -3517,7 +3529,7 @@ fn scan_processes(root: &Path, verb: &str) -> Result<ProcessScan, String> {
             && !parsed.kernel
             && started_since_marker(parsed.start_ticks, boot_time, marker_modified)
             && (parsed.ppid <= 1 || identity_of(pid));
-        processes.push(ProcInfo {
+        entries.push(ScanEntry::Process(ProcSnapshot {
             id: ProcId {
                 pid,
                 start_ticks: parsed.start_ticks,
@@ -3525,8 +3537,106 @@ fn scan_processes(root: &Path, verb: &str) -> Result<ProcessScan, String> {
             ppid: parsed.ppid,
             tie,
             unverifiable,
-        });
+        }));
     }
+    Ok(classify_processes(
+        &scope_entries(entries, &caller, scope),
+        &caller,
+    ))
+}
+
+/// One process as the scan saw it: identity, parent, link
+/// tie, and whether its unreadable links make it
+/// unverifiable (build identity or orphan, started since
+/// the marker, not a kernel thread).
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct ProcSnapshot {
+    id: ProcId,
+    ppid: u32,
+    tie: ProcessTie,
+    unverifiable: bool,
+}
+
+/// One enumerated process: a readable snapshot, or a process
+/// whose stat could not be read or parsed at all.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+enum ScanEntry {
+    Process(ProcSnapshot),
+    StatUnverifiable { pid: u32, build_identity: bool },
+}
+
+/// Restrict a snapshot to the scan scope. `All` is the
+/// production host scan, unchanged. A subtree scope keeps
+/// the caller chain plus the subtree root's descendants;
+/// stat-unverifiable entries carry no parent, so they cannot
+/// be proven inside the subtree and are dropped there (in
+/// production they count, fail-closed).
+#[cfg(target_os = "linux")]
+fn scope_entries(
+    entries: Vec<ScanEntry>,
+    caller: &std::collections::BTreeSet<u32>,
+    scope: ScanScope,
+) -> Vec<ScanEntry> {
+    let ScanScope::Subtree(root_pid) = scope else {
+        return entries;
+    };
+    // Descendant closure grows from the subtree root only:
+    // the caller chain reaches pid 1, and seeding from it
+    // would keep every orphan on the host.
+    let mut kept: std::collections::BTreeSet<u32> = [root_pid].into_iter().collect();
+    loop {
+        let mut grew = false;
+        for entry in &entries {
+            if let ScanEntry::Process(proc) = entry
+                && !kept.contains(&proc.id.pid)
+                && kept.contains(&proc.ppid)
+            {
+                kept.insert(proc.id.pid);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    kept.extend(caller.iter().copied());
+    entries
+        .into_iter()
+        .filter(|entry| match entry {
+            ScanEntry::Process(proc) => kept.contains(&proc.id.pid),
+            ScanEntry::StatUnverifiable { .. } => false,
+        })
+        .collect()
+}
+
+/// Classify a process snapshot against the caller chain:
+/// tied descendant closure, unverifiable descendant closure,
+/// caller-tied separately. Pure over the snapshot, so the
+/// fail-closed rules are pinned without a host `/proc`.
+#[cfg(target_os = "linux")]
+fn classify_processes(
+    entries: &[ScanEntry],
+    caller: &std::collections::BTreeSet<u32>,
+) -> ProcessScan {
+    let processes: Vec<&ProcSnapshot> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ScanEntry::Process(proc) => Some(proc),
+            ScanEntry::StatUnverifiable { .. } => None,
+        })
+        .collect();
+    let stat_unverifiable = entries
+        .iter()
+        .filter(|entry| match entry {
+            ScanEntry::StatUnverifiable {
+                pid,
+                build_identity,
+            } => *build_identity && !caller.contains(pid),
+            ScanEntry::Process(_) => false,
+        })
+        .count();
     // Descendant closure over the ppid graph: children of a
     // tied process are the build even when their own links
     // point elsewhere or cannot be read. The caller chain is
@@ -3599,11 +3709,11 @@ fn scan_processes(root: &Path, verb: &str) -> Result<ProcessScan, String> {
     }
     scan.tied.sort_unstable();
     scan.caller_tied.sort_unstable();
-    Ok(scan)
+    scan
 }
 
 #[cfg(not(target_os = "linux"))]
-fn scan_processes(root: &Path, verb: &str) -> Result<ProcessScan, String> {
+fn scan_processes(root: &Path, verb: &str, _scope: ScanScope) -> Result<ProcessScan, String> {
     Err(format!(
         "--{verb} is not supported on {}: cannot verify build processes \
          tied to {} (tied-process verification is Linux /proc only); \
@@ -6226,6 +6336,7 @@ mod tests {
             vars: BTreeMap::new(),
             invalid: Vec::new(),
             cwd: cwd.to_owned(),
+            scan_scope: ScanScope::Subtree(std::process::id()),
         }
     }
 
@@ -8342,6 +8453,80 @@ mod tests {
             .unwrap(),
             Some(PathBuf::from("/root/sub"))
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_classification_fails_closed_on_unverifiable() {
+        // Fabricated snapshot, no host /proc: an unreadable
+        // build-identity process (root) started since the
+        // marker is unverifiable and blocks the verbs; an
+        // unreadable other-user process does not; descendants
+        // inherit both tied and unverifiable; the caller chain
+        // is never tied or unverifiable.
+        let proc = |pid: u32, ppid: u32, tie: ProcessTie, unverifiable: bool| {
+            ScanEntry::Process(ProcSnapshot {
+                id: ProcId {
+                    pid,
+                    start_ticks: 1,
+                },
+                ppid,
+                tie,
+                unverifiable,
+            })
+        };
+        let caller: std::collections::BTreeSet<u32> = [100, 90].into_iter().collect();
+        let entries = vec![
+            // Caller chain: tied ancestor reported separately,
+            // unreadable caller never unverifiable.
+            proc(100, 90, ProcessTie::Unreadable, true),
+            proc(90, 1, ProcessTie::Tied, false),
+            // Tied process and its untied descendant.
+            proc(200, 90, ProcessTie::Tied, false),
+            proc(201, 200, ProcessTie::Untied, false),
+            // Unreadable root-identity process since the
+            // marker, plus its unreadable descendant.
+            proc(300, 1, ProcessTie::Unreadable, true),
+            proc(301, 300, ProcessTie::Unreadable, false),
+            // Unreadable other-user process: not this build.
+            proc(400, 1, ProcessTie::Unreadable, false),
+            // Stat-unreadable: build identity counts, other
+            // user and caller do not.
+            ScanEntry::StatUnverifiable {
+                pid: 500,
+                build_identity: true,
+            },
+            ScanEntry::StatUnverifiable {
+                pid: 501,
+                build_identity: false,
+            },
+            ScanEntry::StatUnverifiable {
+                pid: 100,
+                build_identity: true,
+            },
+        ];
+        // Production scope passes every entry through: the
+        // host root process counts, fail-closed.
+        let all = scope_entries(entries.clone(), &caller, ScanScope::All);
+        let scan = classify_processes(&all, &caller);
+        let tied: Vec<u32> = scan.tied.iter().map(|proc| proc.pid).collect();
+        assert_eq!(tied, [200, 201]);
+        let caller_tied: Vec<u32> = scan.caller_tied.iter().map(|proc| proc.pid).collect();
+        assert_eq!(caller_tied, [90]);
+        // 300 + 301 + stat-unverifiable 500.
+        assert_eq!(scan.unverifiable, 3);
+
+        // Subtree scope keeps caller chain + descendants and
+        // drops host processes and stat-unverifiable entries;
+        // the same snapshot then classifies clean of the
+        // host root process.
+        let scoped = scope_entries(entries, &caller, ScanScope::Subtree(100));
+        let scan = classify_processes(&scoped, &caller);
+        assert_eq!(scan.unverifiable, 0);
+        assert!(scan.tied.is_empty());
+        // The caller chain is retained under subtree scope.
+        let caller_tied: Vec<u32> = scan.caller_tied.iter().map(|proc| proc.pid).collect();
+        assert_eq!(caller_tied, [90]);
     }
 
     #[cfg(target_os = "linux")]

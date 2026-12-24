@@ -80,7 +80,15 @@
 //! {prompt,pkgrel}`, `mapfile -d {x,pkgrel}`, `wait {-p,pkgrel}`, `jobs
 //! {-x,printf,-v,pkgrel,2}`, and `test {-v,a[pkgrel=2]}` refuse; a
 //! brace argument that cannot reach an assigning form, `printf {%s,x}
-//! hi` or `read -p {prompt,x}`, stays modelled).
+//! hi` or `read -p {prompt,x}`, stays modelled). An ANSI-C or
+//! translated part merged into a brace or glob word is literal
+//! deterministic text, not a carried value, so the merged word
+//! is judged on its brace and pathname expansion the same way
+//! (`read -p $''{prompt,pkgrel}`, `printf $''{-v,pkgrel} 2`,
+//! `test $''{-v,a[pkgrel=2]}`, `read -p $''[a-z]* x`, and
+//! `printf $''[-]v pkgrel 2` refuse; `echo $''{pkgrel=2,x}` and
+//! a `printf -- $''{-v,pkgrel} 2` format assign nothing and stay
+//! modelled).
 //! A brace expansion past the scan's word or depth bound refuses
 //! fail-closed in every judged position, consumed option-argument,
 //! `getopts` optstring, and `test` operator and operand included,
@@ -2071,6 +2079,48 @@ fn glob_tokens_depth(raw: &str, depth: usize) -> Vec<GlobToken> {
                 });
             }
             index = close + 1;
+            continue;
+        }
+        // An ANSI-C part merged into a pattern decodes
+        // to literal characters before pathname
+        // expansion (`$''[a-z]*` is the pattern
+        // `[a-z]*`, `$'[-]v'` is the literal word
+        // `[-]v`); an escape that could decode to an
+        // arbitrary character is an any-character token,
+        // fail-closed. A translated part contributes its
+        // literal text the same way, the empty part
+        // nothing.
+        if chars[index] == '$' && chars.get(index + 1) == Some(&'\'') {
+            let mut end = index + 2;
+            while end < chars.len() && chars[end] != '\'' {
+                end += if chars[end] == '\\' { 2 } else { 1 };
+            }
+            let content: String = chars[index + 2..end.min(chars.len())].iter().collect();
+            for unit in ansi_c_units(&content) {
+                tokens.push(match unit {
+                    Some(ch) => GlobToken::Literal(ch),
+                    None => GlobToken::AnyChar,
+                });
+            }
+            index = end + 1;
+            continue;
+        }
+        if chars[index] == '$' && chars.get(index + 1) == Some(&'"') {
+            index += 2;
+            while index < chars.len() && chars[index] != '"' {
+                if chars[index] == '\\'
+                    && matches!(chars.get(index + 1), Some('$' | '`' | '"' | '\\'))
+                {
+                    tokens.push(GlobToken::Literal(chars[index + 1]));
+                    index += 2;
+                } else if chars[index] == '\\' && chars.get(index + 1) == Some(&'\n') {
+                    index += 2;
+                } else {
+                    tokens.push(GlobToken::Literal(chars[index]));
+                    index += 1;
+                }
+            }
+            index += 1;
             continue;
         }
         match chars[index] {
@@ -4623,7 +4673,18 @@ impl Scan<'_> {
         kind: &'static str,
         node: Option<tree_sitter::Node<'t>>,
     ) -> Vec<ArgWord<'t>> {
-        if !matches!(form, WordForm::Literal(_)) {
+        // An ANSI-C or translated part merged into a brace
+        // word is literal deterministic text, not a carried
+        // value: bash brace-expands the rest of the merged
+        // word after that part decodes (`read -p
+        // $''{prompt,pkgrel}` is a prompt and a target), so
+        // the merged word is judged on its expansion the
+        // same way a literal word is, overflow included. An
+        // indirect part stays the carried residual.
+        if !matches!(
+            form,
+            WordForm::Literal(_) | WordForm::AnsiC | WordForm::Translated
+        ) {
             return vec![ArgWord {
                 raw,
                 form,
@@ -4679,8 +4740,15 @@ impl Scan<'_> {
         if matches!(word.form, WordForm::BraceOverflow) {
             return Err(self.refuse(reason));
         }
-        if word.literal().is_some()
-            && glob_multi_match_capable(&word.raw)
+        // An escape-quoted part merged into a pattern
+        // (`read -p $''[a-z]*`) decodes to literal text
+        // before pathname expansion, so the pattern is
+        // judged the same way a literal pattern is; an
+        // indirect part stays the carried residual.
+        if matches!(
+            word.form,
+            WordForm::Literal(_) | WordForm::AnsiC | WordForm::Translated
+        ) && glob_multi_match_capable(&word.raw)
             && (glob_name_word_assigns(&word.raw, "")
                 || (element_assigns && glob_can_match_shape(&word.raw, &element_assign_shape())))
         {
@@ -4744,11 +4812,41 @@ impl Scan<'_> {
     /// units cannot spell `-v` (`$'%s\n'`) stays
     /// modelled.
     fn word_could_spell_v(&self, word: &ArgWord<'_>) -> bool {
+        let units = self.word_units(word, 2);
+        matches!(units.first(), Some(None) | Some(Some('-')))
+            && (matches!(units.get(1), Some(None) | Some(Some('v')))
+                || (units.len() == 1 && units[0].is_none()))
+    }
+
+    /// Whether one escape-quoted word could spell a
+    /// `test` conjunction or negation (`!`, `-a`, `-o`,
+    /// `(`), judged on its decoded units the same way
+    /// the `printf -v` spelling is: an unknown unit
+    /// could supply the character it stands for, so
+    /// `test x = x $'\\x2d'a $''-v a[pkgrel=2]` judges
+    /// the `-v` word in operator position.
+    fn word_could_spell_conjunction(&self, word: &ArgWord<'_>) -> bool {
+        if !matches!(word.form, WordForm::AnsiC | WordForm::Translated) {
+            return false;
+        }
+        let units = self.word_units(word, 3);
+        ["!", "-a", "-o", "("].iter().any(|target| {
+            units.len() == target.len()
+                && units
+                    .iter()
+                    .zip(target.chars())
+                    .all(|(unit, ch)| unit.is_none_or(|unit| unit == ch))
+        })
+    }
+
+    /// The first `limit` decoded units of one word,
+    /// part by part on its raw text.
+    fn word_units(&self, word: &ArgWord<'_>, limit: usize) -> Vec<Option<char>> {
         let raw = &word.raw;
         let bytes = raw.as_bytes();
         let mut units: Vec<Option<char>> = Vec::new();
         let mut index = 0;
-        while index < bytes.len() && units.len() < 2 {
+        while index < bytes.len() && units.len() < limit {
             match bytes[index] {
                 b'\\' => {
                     if let Some(next) = raw[index + 1..].chars().next() {
@@ -4762,7 +4860,7 @@ impl Scan<'_> {
                 }
                 b'\'' => {
                     index += 1;
-                    while index < bytes.len() && bytes[index] != b'\'' && units.len() < 2 {
+                    while index < bytes.len() && bytes[index] != b'\'' && units.len() < limit {
                         let ch = raw[index..].chars().next().unwrap_or('?');
                         units.push(Some(ch));
                         index += ch.len_utf8();
@@ -4774,7 +4872,7 @@ impl Scan<'_> {
                 }
                 b'"' => {
                     index += 1;
-                    while index < bytes.len() && bytes[index] != b'"' && units.len() < 2 {
+                    while index < bytes.len() && bytes[index] != b'"' && units.len() < limit {
                         if bytes[index] == b'$' || bytes[index] == b'`' {
                             units.push(None);
                             index = span_end(raw, index).unwrap_or(bytes.len());
@@ -4814,10 +4912,8 @@ impl Scan<'_> {
                 }
             }
         }
-        units.truncate(2);
-        matches!(units.first(), Some(None) | Some(Some('-')))
-            && (matches!(units.get(1), Some(None) | Some(Some('v')))
-                || (units.len() == 1 && units[0].is_none()))
+        units.truncate(limit);
+        units
     }
 
     /// A declaration command (`declare`, `typeset`,
@@ -5299,8 +5395,11 @@ impl Scan<'_> {
                 // x`), and a glob pattern there that can
                 // shift a judged name into it refuses the
                 // same way a consumed option argument
-                // does.
-                let words = self.arg_words(rest);
+                // does. Adjacent argument nodes are one
+                // merged word (`getopts $""{a,pkgrel} x`
+                // parses as a translated part beside a
+                // brace part), judged whole.
+                let words = self.merged_arg_words(rest);
                 if let Some(optstring) = words.first() {
                     self.check_consumed_glob(
                         optstring,
@@ -5426,8 +5525,9 @@ impl Scan<'_> {
             if matches!(word.form, WordForm::BraceOverflow) {
                 return Err(self.refuse("assigned through an unmodelled test option"));
             }
-            let operator_position =
-                index == 0 || matches!(words[index - 1].literal(), Some("!" | "-a" | "-o" | "("));
+            let operator_position = index == 0
+                || matches!(words[index - 1].literal(), Some("!" | "-a" | "-o" | "("))
+                || self.word_could_spell_conjunction(&words[index - 1]);
             match word.literal() {
                 Some("-v") => {
                     if let Some(operand) = words.get(index + 1)
@@ -5487,6 +5587,22 @@ impl Scan<'_> {
                     }
                 }
                 None => {
+                    // An escape-quoted part merged into a
+                    // pattern (`test $''[-a]*`) decodes
+                    // before pathname expansion, so the
+                    // pattern supplies the conjunction,
+                    // operator, and operand the same way
+                    // a literal pattern does.
+                    if matches!(word.form, WordForm::AnsiC | WordForm::Translated)
+                        && glob_multi_match_capable(&word.raw)
+                        && glob_word_can_match(&word.raw, "-v")
+                        && glob_can_match_shape(&word.raw, &element_assign_shape())
+                        && (operator_position
+                            || glob_word_can_match(&word.raw, "-a")
+                            || glob_word_can_match(&word.raw, "-o"))
+                    {
+                        return Err(self.refuse("assigned through an unmodelled test option"));
+                    }
                     let followed_by_operand = words.get(index + 1).is_some_and(|next| {
                         !matches!(
                             next.literal(),
@@ -6067,6 +6183,28 @@ impl Scan<'_> {
                     if words.len() - index >= 2 && self.word_could_spell_v(word) {
                         return Err(self.refuse("assigned through an unmodelled printf option"));
                     }
+                    // An escape-quoted part merged into a
+                    // pattern (`printf $''[-]v pkgrel 2`)
+                    // decodes before pathname expansion,
+                    // so the pattern is judged against
+                    // the `-v` forms the same way a
+                    // literal pattern is.
+                    let remaining = words.len() - index;
+                    let separate = glob_word_can_match(&word.raw, "-v")
+                        && (remaining >= 3
+                            || ((glob_name_word_assigns(&word.raw, "")
+                                || glob_can_match_shape(&word.raw, &element_assign_shape()))
+                                && glob_can_match_shape(&word.raw, &data_word_shape())));
+                    let attached = glob_name_word_assigns(&word.raw, "-v")
+                        && (remaining >= 2 || glob_can_match_shape(&word.raw, &data_word_shape()));
+                    let attached_element = glob_can_match_shape(
+                        &word.raw,
+                        &GlobShape::Seq(vec![GlobShape::Literal("-v"), element_assign_shape()]),
+                    ) && (remaining >= 2
+                        || glob_can_match_shape(&word.raw, &data_word_shape()));
+                    if separate || attached || attached_element {
+                        return Err(self.refuse("assigned through an unmodelled printf option"));
+                    }
                     return Ok(());
                 }
                 WordForm::Indirect if word.kind == "string" && words.len() - index <= 2 => {
@@ -6329,56 +6467,114 @@ impl Scan<'_> {
 /// form judges a source word: escape-quoted and
 /// translated parts are their own class, an expansion
 /// part is indirect, and a literal part is decoded
-/// with its quoting removed.
+/// with its quoting removed. An ANSI-C part whose
+/// escapes all decode to known characters, and an
+/// empty translated part, merged into the expanded
+/// word decode to the literal text bash word-expands
+/// (`$''pkgrel` from `$''{prompt,pkgrel}` is the
+/// target `pkgrel`, `$''-a` the conjunction), so the
+/// expanded sequence is judged whole; an escape that
+/// could decode to an arbitrary character, a
+/// non-empty translated part, and an expansion part
+/// keep their own class.
 fn classify_expanded_word<'t>(raw: String) -> ArgWord<'t> {
     let bytes = raw.as_bytes();
     let mut form = None;
+    let mut decoded = String::new();
+    let mut decodable = true;
+    let mut escape_quoted = false;
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
-            b'\\' => index += 2,
+            b'\\' => match raw[index + 1..].chars().next() {
+                Some('\n') => index += 2,
+                Some(ch) => {
+                    decoded.push(ch);
+                    index += 1 + ch.len_utf8();
+                }
+                None => {
+                    decoded.push('\\');
+                    index += 1;
+                }
+            },
             b'\'' => {
                 index += 1;
                 while index < bytes.len() && bytes[index] != b'\'' {
-                    index += 1;
+                    let ch = raw[index..].chars().next().unwrap_or('?');
+                    decoded.push(ch);
+                    index += ch.len_utf8();
                 }
                 index += 1;
             }
             b'"' => {
                 index += 1;
                 while index < bytes.len() && bytes[index] != b'"' {
-                    if bytes[index] == b'\\' {
-                        index += 1;
-                    } else if matches!(bytes[index], b'$' | b'`') {
-                        form = Some(WordForm::Indirect);
+                    if bytes[index] == b'\\'
+                        && matches!(bytes.get(index + 1), Some(b'$' | b'`' | b'"' | b'\\'))
+                    {
+                        decoded.push(bytes[index + 1] as char);
+                        index += 2;
+                    } else if bytes[index] == b'\\' && bytes.get(index + 1) == Some(&b'\n') {
+                        index += 2;
+                    } else {
+                        if matches!(bytes[index], b'$' | b'`') {
+                            form = Some(WordForm::Indirect);
+                            decodable = false;
+                        }
+                        let ch = raw[index..].chars().next().unwrap_or('?');
+                        decoded.push(ch);
+                        index += ch.len_utf8();
                     }
-                    index += 1;
                 }
                 index += 1;
             }
             b'$' if bytes.get(index + 1) == Some(&b'\'') => {
                 form = Some(WordForm::AnsiC);
-                index = span_end(&raw, index).unwrap_or(bytes.len());
+                escape_quoted = true;
+                let end = span_end(&raw, index).unwrap_or(bytes.len());
+                let content = &raw[index + 2..end.saturating_sub(1)];
+                for unit in ansi_c_units(content) {
+                    match unit {
+                        Some(ch) => decoded.push(ch),
+                        None => decodable = false,
+                    }
+                }
+                index = end;
             }
             b'$' if bytes.get(index + 1) == Some(&b'"') => {
                 form = Some(WordForm::Translated);
-                index = span_end(&raw, index).unwrap_or(bytes.len());
+                escape_quoted = true;
+                let end = span_end(&raw, index).unwrap_or(bytes.len());
+                if end > index + 3 {
+                    decodable = false;
+                }
+                index = end;
             }
             b'$' | b'`' => {
                 form = Some(WordForm::Indirect);
+                decodable = false;
                 index = span_end(&raw, index).unwrap_or(bytes.len());
             }
             b'<' | b'>' if bytes.get(index + 1) == Some(&b'(') => {
                 form = Some(WordForm::Indirect);
+                decodable = false;
                 index = span_end(&raw, index).unwrap_or(bytes.len());
             }
-            _ => index += 1,
+            _ => {
+                let ch = raw[index..].chars().next().unwrap_or('?');
+                decoded.push(ch);
+                index += ch.len_utf8();
+            }
         }
     }
-    let form = form.unwrap_or_else(|| match literal_word(&raw, 0) {
-        Some(text) => WordForm::Literal(text),
-        None => WordForm::Indirect,
-    });
+    let form = if escape_quoted && decodable {
+        WordForm::Literal(decoded)
+    } else {
+        form.unwrap_or_else(|| match literal_word(&raw, 0) {
+            Some(text) => WordForm::Literal(text),
+            None => WordForm::Indirect,
+        })
+    };
     let kind = if matches!(form, WordForm::Indirect) && raw.starts_with('"') {
         "string"
     } else {
@@ -6753,7 +6949,15 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// {prompt,pkgrel}`, `mapfile -d {x,pkgrel}`, `wait {-p,pkgrel}`, `jobs
 /// {-x,printf,-v,pkgrel,2}`, and `test {-v,a[pkgrel=2]}` refuse; a
 /// brace argument that cannot reach an assigning form, `printf {%s,x}
-/// hi` or `read -p {prompt,x}`, stays modelled).
+/// hi` or `read -p {prompt,x}`, stays modelled). An ANSI-C or
+/// translated part merged into a brace or glob word is literal
+/// deterministic text, not a carried value, so the merged word
+/// is judged on its brace and pathname expansion the same way
+/// (`read -p $''{prompt,pkgrel}`, `printf $''{-v,pkgrel} 2`,
+/// `test $''{-v,a[pkgrel=2]}`, `read -p $''[a-z]* x`, and
+/// `printf $''[-]v pkgrel 2` refuse; `echo $''{pkgrel=2,x}` and
+/// a `printf -- $''{-v,pkgrel} 2` format assign nothing and stay
+/// modelled).
 /// A brace expansion past the scan's word or depth bound refuses
 /// fail-closed in every judged position, consumed option-argument,
 /// `getopts` optstring, and `test` operator and operand included,
@@ -12946,7 +13150,7 @@ mod tests {
             (
                 "ansi-c brace declare name",
                 format!("{base}declare $''{{x,pkgrel=2}}\n"),
-                "declaration",
+                "declare",
             ),
             (
                 "ansi-c brace unset name",
@@ -13114,6 +13318,116 @@ mod tests {
             (
                 "ansi-c brace depth test option",
                 format!("{base}test $''{}\n", deep("{-v,a[pkgrel=2]}")),
+                "test",
+            ),
+            (
+                "translated brace declare name",
+                format!("{base}declare $\"\"{{x,pkgrel=2}}\n"),
+                "declare",
+            ),
+            (
+                "translated brace unset name",
+                format!("{base}unset $\"\"{{-v,pkgrel}}\n"),
+                "unset",
+            ),
+            (
+                "translated brace wait option",
+                format!("{base}sleep 0.2 &\nwait $\"\"{{-p,pkgrel}}\n"),
+                "wait",
+            ),
+            (
+                "translated brace jobs option",
+                format!("{base}sleep 0.2 &\njobs $\"\"{{-x,let,pkgrel=2}}\n"),
+                "jobs",
+            ),
+            (
+                "translated brace set mode",
+                format!("{base}set $\"\"{{-o,posix}}\n"),
+                "shell mode",
+            ),
+            (
+                "translated brace shopt mode",
+                format!("{base}shopt $\"\"{{-s,lastpipe}}\n"),
+                "shell mode",
+            ),
+            (
+                "translated brace let expression",
+                format!("{base}let $\"\"{{x,pkgrel=2}}\n"),
+                "let",
+            ),
+            (
+                "translated brace read array target",
+                format!("{base}read -a $\"\"{{x,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "translated brace mapfile target",
+                format!("{base}mapfile $\"\"{{x,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "ansi-c glob declare name",
+                format!("{base}declare $''[a-z]*\n"),
+                "declaration",
+            ),
+            (
+                "ansi-c glob unset name",
+                format!("{base}unset $''[a-z]*\n"),
+                "unset",
+            ),
+            (
+                "ansi-c glob wait option",
+                format!("{base}sleep 0.2 &\nwait $''[-]p pkgrel\n"),
+                "wait",
+            ),
+            (
+                "ansi-c glob jobs option",
+                format!("{base}sleep 0.2 &\njobs $''[-]x printf -v pkgrel 2\n"),
+                "jobs",
+            ),
+            (
+                "ansi-c glob set mode",
+                format!("{base}set $''[-]o posix\n"),
+                "shell mode",
+            ),
+            (
+                "ansi-c glob shopt mode",
+                format!("{base}shopt $''[-]s lastpipe\n"),
+                "shell mode",
+            ),
+            (
+                "ansi-c glob let expression",
+                format!("{base}let $''[a-z]*\n"),
+                "let",
+            ),
+            (
+                "ansi-c brace command prefix",
+                format!("{base}command $''{{printf,-v}} pkgrel 2\n"),
+                "command word",
+            ),
+            (
+                "ansi-c brace builtin prefix",
+                format!("{base}builtin $''{{printf,-v}} pkgrel 2\n"),
+                "command word",
+            ),
+            (
+                "ansi-c brace time prefix",
+                format!("{base}time $''{{printf,-v,pkgrel,2}}\n"),
+                "command word",
+            ),
+            (
+                "ansi-c brace mapfile second consumed word",
+                format!("{base}mapfile -d x -d $''{{y,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "ansi-c glob printf option suffix",
+                format!("{base}touch -- -v\nprintf [-]v$'' pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "ansi-c glob test option suffix",
+                format!("{base}export LC_ALL=C\ntouch -- -v 'a[pkgrel=2]'\ntest [-a]*$''\n"),
                 "test",
             ),
             (
@@ -13838,7 +14152,7 @@ mod tests {
             ),
             (
                 "ansi-c glob test option cannot match",
-                format!("{base}touch -- -x\ntest $''[-]x 'a[pkgrel=2]'\n"),
+                format!("{base}touch -- -x\ntest $''[-]x\n"),
             ),
             (
                 "ansi-c quoted glob printf format cannot assign",

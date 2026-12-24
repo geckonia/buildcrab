@@ -59,11 +59,20 @@ refuses in every subscript position, a comment, heredoc,
 or case construct inside a command substitution in
 judged arithmetic or pattern text refusing while a
 herestring there (a `#` word directly against the
-operator included) stays modelled, and a valid indirect
-read in a pattern part staying modelled while an
-indirect form bash rejects outright there refuses; and
-no continuation
-splits a word anywhere. A builtin outside the modelled
+operator included) stays modelled, an escaped bracket
+in judged arithmetic text normalised to the bracket
+bash arithmetic-evaluates before judgement in every
+judged position, pattern literal text excepted, an
+array element subscript judged from the array
+literal's source text so a backquote or whitespace
+inside it does not fragment the element, an assignment
+word after the `time` keyword judged on its subscript
+the same way a declaration assignment word is unless a
+command follows it and it is only that command's
+environment prefix, and a valid indirect read in a
+pattern part staying modelled while an indirect form
+bash rejects outright there refuses; and no
+continuation splits a word anywhere. A builtin outside the modelled
 set (`eval`, a sourced file, `trap`, `alias`, `exec`,
 `coproc`, `enable`, `history`, `fc`, `bind`, `compgen`,
 `complete`, and the rest), an unmodelled mode or option,

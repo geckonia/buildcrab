@@ -82,7 +82,37 @@ escaped assignment-shaped word there staying modelled
 as a command name, and a valid indirect read in a
 pattern part staying modelled while an indirect form
 bash rejects outright there refuses; and no
-continuation splits a word anywhere. A builtin outside the modelled
+continuation splits a word anywhere.
+A glob spelling inside a subscript is not expanded there and assigns
+nothing, but an unquoted glob pattern in a name position is pathname-
+expanded before the builtin sees it: a dynamic target, unset name, or
+declaration name word whose pattern can match `pkgrel` or a judged
+special name (`printf -v pkgre[l] 2` with a `pkgrel` file present,
+attached-option and char-class spellings included, case-insensitively
+because `nocaseglob` is modelled) refuses, while a quoted or escaped
+bracket names the element, a pattern that cannot match (`pkgre[x]`,
+`other[0]`) stays modelled, and an assignment-like declaration or
+nameref value word is not pathname-expanded. `PS4` is prompt-expanded
+for every modelled xtrace line, so a literal value assigned to it is
+judged as prompt-expansion text and an expansion there assigning
+`pkgrel` refuses; `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`,
+`TIMEFORMAT`, `BASH_ENV`, `ENV`, and a `read -p` prompt assign nothing
+in a non-interactive recipe and stay modelled. `RANDOM`, `SRANDOM`,
+`HISTCMD`, and `OPTIND` carry an implicit integer attribute, so a
+literal value assigned to one is judged as arithmetic text and an
+assignment spelling there refuses, ordinary seeding (`RANDOM=1`,
+`OPTIND=1`) staying modelled; the other special names (`SECONDS`,
+`LINENO`, `COLUMNS`, `LINES`, `HISTSIZE`, `HISTFILESIZE`, `MAILCHECK`,
+`TMOUT`, `OPTERR`, `SHLVL`, the `COMP_*`, array, and readonly specials)
+assign nothing through that path. A dynamic target, nameref target, loop
+variable, or fd allocation naming `PS4` or an integer special refuses
+outright, because its value source is not a literal assignment word the
+scan judges. The scan does not track whether xtrace is later enabled, a
+promptvars or noglob mode, an `unset`, a `declare +i`, or a local shadow
+of a judged special, so a direct literal assignment spelling there
+refuses in those shapes too; a carried or computed value assigned to a
+judged special stays under the named residual.
+ A builtin outside the modelled
 set (`eval`, a sourced file, `trap`, `alias`, `exec`,
 `coproc`, `enable`, `history`, `fc`, `bind`, `compgen`,
 `complete`, and the rest), an unmodelled mode or option,

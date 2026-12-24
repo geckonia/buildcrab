@@ -3797,7 +3797,7 @@ def meta_identity_problems(fmt, name, text):
     return problems
 
 
-def normalized_format_meta(fmt, text, stamp=None):
+def normalized_format_meta(fmt, text, stamp=None, own_names=None):
     """Meta text minus build-specific lines and stamp.
 
     The deb/arch framing header reduces to its mode: its
@@ -3879,7 +3879,10 @@ def normalized_format_meta(fmt, text, stamp=None):
                     + r"-(\d+(?:\.\d+)?)(: .*)?",
                     line,
                 )
-            ) is not None and match.group(4) == pkgrel:
+            ) is not None and match.group(4) == pkgrel and (
+                match.group(2) == pkgname
+                or match.group(2) in (own_names or ())
+            ):
                 # Pins at the package version carry the
                 # pkgrel slot (own-name, split sibling, or
                 # an external pin coinciding with it); a
@@ -4841,12 +4844,18 @@ def compare(
                             )
                     same = parsed["stock"] == parsed["engine"]
                 else:
+                    own_names = {
+                        parsed["name"]
+                        for snap in (stock, engine)
+                        for name in snap["binaries"]
+                        if (parsed := parse_arch_filename(name))
+                    }
                     same = normalized_format_meta(
                         fmt, texts["stock"],
-                        buildenv_by_label["stock"][1],
+                        buildenv_by_label["stock"][1], own_names,
                     ) == normalized_format_meta(
                         fmt, texts["engine"],
-                        buildenv_by_label["engine"][1],
+                        buildenv_by_label["engine"][1], own_names,
                     )
                 if not same:
                     diffs.append(f"{fmt} {kind} differs for {identity!r}")

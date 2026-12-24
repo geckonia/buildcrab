@@ -3874,14 +3874,17 @@ def normalized_format_meta(fmt, text, stamp=None):
             elif (
                 match := re.fullmatch(
                     r"(depend|optdepend|provides|conflict|replaces)"
-                    r" = ([^=<> ]+)(>=|<=|=)"
+                    r" = ([^=<> ]+)(>=|<=|>|<|=)"
                     + re.escape(version)
                     + r"-(\d+(?:\.\d+)?)(: .*)?",
                     line,
                 )
             ) is not None and (
                 match.group(4) == pkgrel
-                or release_incarnation(match.group(4))[0] is None
+                or (
+                    pkgrel == stamp
+                    and release_incarnation(match.group(4))[0] is None
+                )
             ):
                 # Pins at the package version carry the
                 # pkgrel slot (own-name, split sibling, or

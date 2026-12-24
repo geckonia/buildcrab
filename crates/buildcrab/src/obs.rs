@@ -1653,7 +1653,8 @@ fn distro_from_buildconfig_identity(
         Some("1600" | "1610") => Some("16"),
         _ => None,
     };
-    let leap = macros.get("is_opensuse") == Some("1")
+    let leap = !macros.is_defined("arch_linux")
+        && macros.get("is_opensuse") == Some("1")
         && macros.get("_vendor") == Some("suse")
         && leap_major.is_some()
         && leap_release.as_deref().is_none_or(|release| {

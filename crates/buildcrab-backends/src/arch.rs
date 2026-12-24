@@ -1195,17 +1195,40 @@ fn command_text_unlexable(text: &str, start: usize, end: usize) -> bool {
 /// is judged as the assignment it is. Encoding only
 /// a command interprets (a `printf` format escape) is
 /// computed command output, the residual named in
-/// `stamp_pkgrel`, and is not decoded here.
-/// Expansion pattern literal text is masked before
-/// this runs, so a pattern bracket spelling there
-/// stays masked. Quotes inside a substitution span
-/// stay, because they delimit that span's own text
-/// (`$(echo ") [" >&2; echo 0)`) and removing them
-/// would break the span matching the subscript scan
-/// relies on; only the escaped brackets inside the
-/// span normalise. Nesting past the bound is copied
-/// verbatim; the nested-expansion judgement refuses
-/// that depth on its own.
+/// `stamp_pkgrel`, and is not decoded here. A literal
+/// default, alternate, or assign-default word is
+/// normalised to the literal value it can carry into
+/// the arithmetic (`${z:-pkg}rel[0]=2` is judged as
+/// `pkgrel[0]=2`, a quoted, ANSI-C, translated,
+/// escaped, continuation-joined, or nested literal
+/// fragment in the word included), because that
+/// fragment is neither a carried variable value nor
+/// computed command output: a word carrying a carried
+/// or computed part (`${z:-$w}rel`, `${z:-$(echo
+/// pkg)}rel`) is not literal and stays under the
+/// residual, as do the carried fragments an offset,
+/// pattern, trim, case-modification, or error word
+/// produces. Judging the literal word over-refuses
+/// only where the variable in fact carries another
+/// value and the concatenated spelling assigns; a
+/// literal read (`${z:-0}`, `${z:-pkg}rel`) carries
+/// no operator and stays modelled. An escaped name or
+/// operator character is normalised to the character
+/// it escapes (`p\kgrel[0]=2` in an array element or
+/// a declaration word, where bash word expansion
+/// removes the escape before arithmetic evaluation),
+/// and an escaped dollar is judged as the expansion
+/// it spells into the arithmetic. Expansion pattern
+/// literal text is masked before this runs, so a
+/// pattern bracket spelling there stays masked.
+/// Quotes inside a substitution span stay, because
+/// they delimit that span's own text (`$(echo ") ["
+/// >&2; echo 0)`) and removing them would break the
+/// span matching the subscript scan relies on; only
+/// the escaped brackets inside the span normalise.
+/// Nesting past the bound is copied verbatim; the
+/// nested-expansion judgement refuses that depth on
+/// its own.
 fn normalise_arithmetic_text(text: &str) -> String {
     normalise_arithmetic_text_inner(text, 0, true)
 }
@@ -1223,7 +1246,31 @@ fn normalise_arithmetic_text_inner(text: &str, depth: usize, strip_quotes: bool)
                 index += 2;
             } else if bytes[index + 1] == b'\r' && bytes.get(index + 2) == Some(&b'\n') {
                 index += 3;
-            } else if matches!(bytes[index + 1], b'[' | b']') {
+            } else if bytes[index + 1] == b'$' {
+                // An escaped dollar spells the expansion
+                // after it into the arithmetic
+                // (`\${z:-pkg}rel[0]=2` in an array
+                // element): judge that expansion, not
+                // the escape.
+                index += 1;
+            } else if bytes[index + 1].is_ascii_alphanumeric()
+                || matches!(
+                    bytes[index + 1],
+                    b'_' | b'['
+                        | b']'
+                        | b'='
+                        | b'+'
+                        | b'-'
+                        | b'*'
+                        | b'/'
+                        | b'%'
+                        | b'<'
+                        | b'>'
+                        | b'&'
+                        | b'|'
+                        | b'^'
+                )
+            {
                 normalised.push(bytes[index + 1] as char);
                 index += 2;
             } else {
@@ -1243,6 +1290,13 @@ fn normalise_arithmetic_text_inner(text: &str, depth: usize, strip_quotes: bool)
             normalised.push_str(&text[index..]);
             break;
         };
+        if kind == SpanKind::Brace
+            && let Some(literal) = literal_expansion_value(text, index, span_end, depth)
+        {
+            normalised.push_str(&normalise_arithmetic_text_inner(&literal, depth + 1, true));
+            index = span_end;
+            continue;
+        }
         let quote = matches!(
             kind,
             SpanKind::SingleQuote | SpanKind::DoubleQuote | SpanKind::AnsiCQuote
@@ -1251,7 +1305,13 @@ fn normalise_arithmetic_text_inner(text: &str, depth: usize, strip_quotes: bool)
             normalised.push_str(&text[index..index + opener]);
         }
         if kind == SpanKind::AnsiCQuote {
-            normalised.push_str(&decode_ansi_c(&text[index + opener..span_end - 1]));
+            // The decoded characters are arithmetic
+            // text themselves: a default fragment the
+            // escapes spell (`$'${z:-pkg}rel[0]=2'` in
+            // an array element) is judged as the
+            // assignment it expands to.
+            let decoded = decode_ansi_c(&text[index + opener..span_end - 1]);
+            normalised.push_str(&normalise_arithmetic_text_inner(&decoded, depth + 1, true));
         } else {
             normalised.push_str(&normalise_arithmetic_text_inner(
                 &text[index + opener..span_end - 1],
@@ -1265,6 +1325,98 @@ fn normalise_arithmetic_text_inner(text: &str, depth: usize, strip_quotes: bool)
         index = span_end;
     }
     normalised
+}
+
+/// The literal value a default, alternate, or
+/// assign-default expansion spanning `start..end` can
+/// carry into judged arithmetic text, when its word is
+/// literal: plain text, quoted, ANSI-C, translated,
+/// escaped, and continuation-joined fragments, and a
+/// nested literal default word, decoded to the
+/// characters bash word-expands. A word carrying a
+/// variable value, a command or arithmetic
+/// substitution, an indirect or length form, or any
+/// other expansion operator is not literal and is
+/// `None`: that fragment is the carried or computed
+/// residual named in `stamp_pkgrel`, not judged here.
+/// The subscript of a literal word is judged by the
+/// nested-expansion scan on the original text, so
+/// normalising the word away cannot hide it.
+fn literal_expansion_value(text: &str, start: usize, end: usize, depth: usize) -> Option<String> {
+    let parts = parse_parameter_expansion(text, start, end)?;
+    if parts.indirect
+        || parts.length
+        || parts.name.0 == parts.name.1
+        || !matches!(
+            parts.operator,
+            ExpansionOperator::Word | ExpansionOperator::Assign
+        )
+    {
+        return None;
+    }
+    let (part_start, part_end) = parts.part?;
+    literal_word(&text[part_start..part_end], depth + 1)
+}
+
+/// The literal characters of one expansion word, or
+/// `None` when any part of it is carried or computed.
+fn literal_word(text: &str, depth: usize) -> Option<String> {
+    if depth > 256 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut literal = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            match bytes.get(index + 1) {
+                None => {
+                    literal.push('\\');
+                    index += 1;
+                }
+                Some(b'\n') => index += 2,
+                Some(b'\r') if bytes.get(index + 2) == Some(&b'\n') => index += 3,
+                Some(_) => {
+                    let ch_len = text[index + 1..].chars().next().map_or(1, char::len_utf8);
+                    literal.push_str(&text[index + 1..index + 1 + ch_len]);
+                    index += 1 + ch_len;
+                }
+            }
+            continue;
+        }
+        if bytes[index] == b'$' && span_opener(text, index, false).is_none() {
+            // A simple or special expansion carries a
+            // variable value: the named residual.
+            return None;
+        }
+        let Some((kind, opener)) = span_opener(text, index, false) else {
+            let ch_len = text[index..].chars().next().map_or(1, char::len_utf8);
+            literal.push_str(&text[index..index + ch_len]);
+            index += ch_len;
+            continue;
+        };
+        let span_end = span_end(text, index)?;
+        match kind {
+            SpanKind::SingleQuote => {
+                literal.push_str(&text[index + opener..span_end - 1]);
+            }
+            SpanKind::DoubleQuote => {
+                literal.push_str(&literal_word(
+                    &text[index + opener..span_end - 1],
+                    depth + 1,
+                )?);
+            }
+            SpanKind::AnsiCQuote => {
+                literal.push_str(&decode_ansi_c(&text[index + opener..span_end - 1]));
+            }
+            SpanKind::Brace => {
+                literal.push_str(&literal_expansion_value(text, index, span_end, depth)?);
+            }
+            SpanKind::Paren | SpanKind::Bracket | SpanKind::Backquote => return None,
+        }
+        index = span_end;
+    }
+    Some(literal)
 }
 
 /// The characters an ANSI-C quoted part word-expands
@@ -1385,6 +1537,9 @@ fn pkgrel_assign_op_inner(text: &str, depth: usize) -> bool {
 fn pkgrel_assign_op_flat(text: &str) -> bool {
     let masked = mask_expansion_patterns(text);
     let normalised = normalise_arithmetic_text(&masked);
+    if brace_expansion_spelling(&normalised) {
+        return true;
+    }
     let text = normalised.as_str();
     let bytes = text.as_bytes();
     let name_char = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
@@ -1441,6 +1596,38 @@ fn pkgrel_assign_op_flat(text: &str) -> bool {
             }
         }
         start = after;
+    }
+    false
+}
+
+/// Whether normalised judged arithmetic text carries a
+/// brace-expansion spelling (`{pkg,}rel[0]=2`,
+/// `{1..2}`): a word position bash brace-expands
+/// before the arithmetic (`printf -v
+/// a[{pkg,}rel[0]=2]`, a declaration or unset target)
+/// assigns through the expanded word, while an
+/// arithmetic position rejects the spelling outright,
+/// and the scan does not split those positions, so the
+/// spelling refuses in judged text. A parameter
+/// expansion brace is not a brace expansion: the
+/// carried case-modification fragment (`${w,,}rel`)
+/// stays under the residual, and pattern literal text
+/// is masked before this runs.
+fn brace_expansion_spelling(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'{'
+            && (index == 0 || bytes[index - 1] != b'$')
+            && let Some(close) = text[index + 1..].find(['{', '}'])
+            && bytes[index + 1 + close] == b'}'
+        {
+            let interior = &text[index + 1..index + 1 + close];
+            if interior.contains(',') || interior.contains("..") {
+                return true;
+            }
+        }
+        index += 1;
     }
     false
 }
@@ -2519,10 +2706,9 @@ impl Scan<'_> {
                     .map(|child| self.text(child))
                     .unwrap_or_default();
                 matches!(operator, "++" | "--")
-                    && self
-                        .named_children(node)
-                        .first()
-                        .is_some_and(|operand| names_pkgrel(self.text(*operand)))
+                    && self.named_children(node).first().is_some_and(|operand| {
+                        names_pkgrel(self.text(*operand)) || pkgrel_assign_op(self.text(*operand))
+                    })
             }
         };
         if assigns {
@@ -8373,6 +8559,345 @@ mod tests {
             );
             assert!(error.to_string().contains("pkgrel"), "{name}: {error}");
             assert!(error.to_string().contains(shape), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn release_stamp_refuses_default_fragment_concatenation() {
+        // Copy-and-mutate over the fragment-concatenation
+        // class in judged arithmetic text: a literal
+        // default, alternate, or assign-default word
+        // concatenated with the rest of the name or the
+        // operator (`${z:-pkg}rel[0]=2`) assigns `pkgrel`
+        // when makepkg sources the recipe, in every
+        // judged position, and the literal fragment is
+        // neither a carried value nor computed output, so
+        // it is outside the named residual. Quoted,
+        // ANSI-C, translated, escaped, and nested literal
+        // fragments in the word, an escaped name fragment
+        // in a word-expansion position, and a default
+        // fragment spelled inside a quoted, ANSI-C, or
+        // command-substitution part of the judged text
+        // are the same class. A literal read and the
+        // carried or computed fragments stay modelled
+        // under the stated bound.
+        let base = "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\na=(10 20 30)\n";
+        for (name, pkgbuild, shape) in [
+            (
+                "array default fragment",
+                format!("{base}b=([${{z:-pkg}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array default no-colon fragment",
+                format!("{base}b=([${{z-pkg}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array assign-default fragment",
+                format!("{base}b=([${{z:=pkg}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array assign-default no-colon fragment",
+                format!("{base}b=([${{z=pkg}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array whole-name default",
+                format!("{base}b=([${{z:-pkgrel}}[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array whole-subscript default",
+                format!("{base}b=([${{z:-pkgrel[0]}}=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array quoted default fragment",
+                format!("{base}b=([${{z:-'pkg'}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array double-quoted default fragment",
+                format!("{base}b=([${{z:-\"pkg\"}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array ansi-c default fragment",
+                format!("{base}b=([${{z:-$'pkg'}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array ansi-c hex default fragment",
+                format!("{base}b=([${{z:-$'\\x70kg'}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array quoted fragment in default word",
+                format!("{base}b=([${{z:-'p'kg}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array ansi-c fragment in default word",
+                format!("{base}b=([${{z:-p$'k'g}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array alternate fragment",
+                format!("{base}z=1\nb=([${{z:+pkg}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array alternate no-colon fragment",
+                format!("{base}z=1\nb=([${{z+pkg}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "assignment subscript default fragment",
+                format!("{base}a[${{z:-pkg}}rel[0]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "declare array default fragment",
+                format!("{base}declare b=([${{z:-pkg}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "append array default fragment",
+                format!("{base}b=(1)\nb+=([${{z:-pkg}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "local array default fragment",
+                format!("{base}package() {{\n  local b=([${{z:-pkg}}rel[0]=2]=99)\n}}\n"),
+                "arithmetic",
+            ),
+            (
+                "declare merged default fragment",
+                format!("{base}declare a[${{z:-pkg}}rel[0]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "expansion subscript default fragment",
+                format!("{base}echo ${{a[${{z:-pkg}}rel[0]=2]}}\n"),
+                "arithmetic",
+            ),
+            (
+                "test -v single-quoted default fragment",
+                format!("{base}test -v 'a[${{z:-pkg}}rel[0]=2]'\n"),
+                "test",
+            ),
+            (
+                "test comparison default fragment",
+                format!("{base}[[ ${{z:-pkg}}rel=2 -eq 2 ]]\n"),
+                "test",
+            ),
+            (
+                "time assignment default fragment",
+                format!("{base}time a[${{z:-pkg}}rel[0]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time redirect assignment default fragment",
+                format!("{base}time >/dev/null a[${{z:-pkg}}rel[0]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "pattern nested default fragment",
+                format!("{base}y=x\necho ${{y/${{a[${{z:-pkg}}rel[0]=2]}}/w}}\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic string default fragment",
+                format!("{base}((q=\"${{z:-pkg}}rel[0]=2\"))\n"),
+                "arithmetic",
+            ),
+            (
+                "redirect destination default fragment",
+                format!("{base}true >${{a[${{z:-pkg}}rel[0]=2]}}\n"),
+                "arithmetic",
+            ),
+            (
+                "function redirect default fragment",
+                format!("{base}package() {{ true; }} >${{a[${{z:-pkg}}rel[0]=2]}}\n"),
+                "arithmetic",
+            ),
+            (
+                "array element after continuation default fragment",
+                format!("{base}b=(x \\\n[${{z:-pkg}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "prefix default fragment",
+                format!("{base}b=([pkg${{z:-rel}}[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "operator default fragment",
+                format!("{base}b=([pkgrel${{z:-=2}}]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "multiple default fragments",
+                format!("{base}b=([${{z:-p}}${{w:-kg}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "nested default fragment",
+                format!("{base}b=([${{z:-${{w:-pkg}}}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped default fragment",
+                format!("{base}b=([${{z:-p\\kg}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "translated default fragment",
+                format!("{base}a[${{z:-$\"pkg\"}}rel[0]=2]=99\n"),
+                "syntax",
+            ),
+            (
+                "ansi-c containing default fragment",
+                format!("{base}b=([$'${{z:-pkg}}rel[0]=2']=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "single-quoted containing default fragment",
+                format!("{base}b=(['${{z:-pkg}}rel[0]=2']=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "command substitution echo default fragment",
+                format!("{base}b=([$(echo ${{z:-pkg}}rel[0]=2)]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped dollar default fragment",
+                format!("{base}b=([\\${{z:-pkg}}rel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped name fragment in array",
+                format!("{base}b=([p\\kgrel[0]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped name fragment in declare merged",
+                format!("{base}declare a[p\\kgrel[0]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped operator fragment in array",
+                format!("{base}b=([pkgrel[0]\\=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "printf -v single-quoted default fragment",
+                format!("{base}printf -v 'a[${{z:-pkg}}rel[0]=2]' x\n"),
+                "printf",
+            ),
+            (
+                "unset single-quoted default fragment",
+                format!("{base}unset 'a[${{z:-pkg}}rel[0]=2]'\n"),
+                "unset",
+            ),
+            (
+                "let double-quoted default fragment",
+                format!("{base}let \"${{z:-pkg}}rel[0]=2\"\n"),
+                "let",
+            ),
+            (
+                "read default fragment target",
+                format!("{base}read -r ${{z:-pkg}}rel <<<2\n"),
+                "read",
+            ),
+            (
+                "brace printf -v target",
+                format!("{base}printf -v a[{{pkg,}}rel[0]=2] x\n"),
+                "printf",
+            ),
+            (
+                "escaped printf -v target",
+                format!("{base}printf -v a[p\\kgrel[0]=2] x\n"),
+                "printf",
+            ),
+        ] {
+            let error = plan_with(&pkgbuild, SRCINFO, Some("6.1")).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{name}: {error}"
+            );
+            assert!(error.to_string().contains("pkgrel"), "{name}: {error}");
+            assert!(error.to_string().contains(shape), "{name}: {error}");
+        }
+        for (name, pkgbuild) in [
+            (
+                "default numeric read",
+                format!("{base}b=([${{z:-0}}]=99)\n"),
+            ),
+            (
+                "default fragment read",
+                format!("{base}b=([${{z:-pkg}}rel]=99)\n"),
+            ),
+            (
+                "default fragment argument",
+                format!("{base}echo ${{z:-pkg}}rel\n"),
+            ),
+            (
+                "default numeric comparison read",
+                format!("{base}[[ ${{z:-0}} -eq 0 ]]\n"),
+            ),
+            (
+                "carried offset fragment",
+                format!("{base}w=pkgx\nb=([${{w:0:3}}rel[0]=2]=99)\n"),
+            ),
+            (
+                "carried case-modification fragment",
+                format!("{base}w=PKG\nb=([${{w,,}}rel[0]=2]=99)\n"),
+            ),
+            (
+                "carried pattern fragment",
+                format!("{base}w=pxg\nb=([${{w/x/k}}rel[0]=2]=99)\n"),
+            ),
+            (
+                "carried replacement fragment",
+                format!("{base}y=x\nb=([${{y/x/pkg}}rel[0]=2]=99)\n"),
+            ),
+            (
+                "carried trim fragment",
+                format!("{base}w=xpkg\nb=([${{w#x}}rel[0]=2]=99)\n"),
+            ),
+            (
+                "carried error-word fragment",
+                format!("{base}z=pkg\nb=([${{z:?x}}rel[0]=2]=99)\n"),
+            ),
+            (
+                "computed command fragment",
+                format!("{base}b=([$(echo p)kgrel[0]=2]=99)\n"),
+            ),
+            (
+                "carried default word",
+                format!("{base}w=pkg\nb=([${{z:-$w}}rel[0]=2]=99)\n"),
+            ),
+            (
+                "computed default word",
+                format!("{base}b=([${{z:-$(echo pkg)}}rel[0]=2]=99)\n"),
+            ),
+            (
+                "pattern literal default fragment",
+                format!("{base}y=x\nb=([${{y/${{z:-pkg}}rel[0]=2/w}}]=99)\n"),
+            ),
+        ] {
+            let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(
+                plan.artifact_specs()
+                    .iter()
+                    .any(|spec| spec.pattern().contains("6.1")),
+                "{name}"
+            );
         }
     }
 

@@ -258,6 +258,7 @@ use buildcrab_core::backend::{
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
+use buildcrab_core::runner::{PosixPath, StepText};
 
 use super::{
     check_unique, read_recipe, recipe_path, release_template_matches, staged_recipe_dir,
@@ -9253,7 +9254,7 @@ impl RecipeBackend for ArchBackend {
         }
         if context.mode() == ExecutionMode::DeclarationLess {
             return Err(BackendError::Unsupported(
-                "arch declaration is static (.SRCINFO); declaration-less mode is not supported"
+                "arch declaration is static (literal PKGBUILD or .SRCINFO); declaration-less mode is not supported"
                     .into(),
             ));
         }
@@ -9266,27 +9267,88 @@ impl RecipeBackend for ArchBackend {
         let stamp = effective_release_stamp(request)?;
         let (declaration, packages, pkgbase) = self.declaration(request)?;
 
-        // pacman installs the resolved local packages; preinstall
-        // dependencies go first.
+        // Install mirrors stock init_buildsystem: the
+        // preinstall set is tar-extracted into the empty root
+        // on the host (no pacman exists there yet; the
+        // package metadata members are not payload), then
+        // one chroot pacman transaction installs every
+        // resolved package, preinstall included, so install
+        // scripts and hooks fire once in dependency order.
+        // `runscripts` selects nothing: pacman runs every
+        // package's install script in the transaction, and
+        // the flag stays refused rather than claimed.
         let staged = staged_dependencies(request)?;
+        let root_path = |path: &Path| {
+            buildcrab_core::backend::posix_path(path).and_then(|path| {
+                PosixPath::new(format!("/{path}"))
+                    .map(StepText::root_path)
+                    .map_err(|error| BackendError::Unsupported(error.to_string()))
+            })
+        };
         let mut install_steps = Vec::new();
-        for (id, preinstall) in [("preinstall", true), ("install", false)] {
-            let files: Vec<String> = staged
-                .iter()
-                .filter(|(_, dependency, _)| {
-                    dependency.is_preinstall() == preinstall && !dependency.is_noinstall()
-                })
-                .map(|(_, _, path)| buildcrab_core::backend::posix_path(path))
-                .collect::<Result<_, _>>()?;
-            if !files.is_empty() {
-                let mut args = vec!["-U".into(), "--noconfirm".into()];
-                args.extend(files);
-                install_steps.push(Step::install(
-                    id,
-                    InstallPhase::Bulk,
-                    BuildCommand::new("pacman", args)?,
-                ));
+        for (name, dependency, path) in &staged {
+            if dependency.is_noinstall()
+                || !(dependency.is_preinstall() || dependency.is_vminstall())
+            {
+                continue;
             }
+            let args = vec![
+                StepText::literal("--zstd"),
+                StepText::literal("-xf"),
+                root_path(path)?,
+                StepText::literal("-C"),
+                StepText::root_path(PosixPath::new("/").unwrap()),
+                StepText::literal("--exclude=.PKGINFO"),
+                StepText::literal("--exclude=.MTREE"),
+                StepText::literal("--exclude=.BUILDINFO"),
+                StepText::literal("--exclude=.INSTALL"),
+            ];
+            install_steps.push(Step::install(
+                format!("preinstall-{name}"),
+                InstallPhase::Bulk,
+                BuildCommand::new_typed("tar", args)?,
+            ));
+        }
+        let files: Vec<StepText> = staged
+            .iter()
+            .filter(|(_, dependency, _)| !dependency.is_noinstall())
+            .map(|(_, _, path)| root_path(path))
+            .collect::<Result<_, _>>()?;
+        if !files.is_empty() {
+            // Stock comments CheckSpace/DownloadUser out of
+            // the root pacman.conf before installing: the
+            // rootless worker cannot satisfy either.
+            install_steps.push(Step::install(
+                "pacman-conf",
+                InstallPhase::Bulk,
+                BuildCommand::new_typed(
+                    "sed",
+                    vec![
+                        StepText::literal("-i"),
+                        StepText::literal("-e"),
+                        StepText::literal("s/^CheckSpace/#CheckSpace/"),
+                        StepText::literal("-e"),
+                        StepText::literal("s/^DownloadUser/#DownloadUser/"),
+                        StepText::root_path(PosixPath::new("/etc/pacman.conf").unwrap()),
+                    ],
+                )?,
+            ));
+            let mut args = vec![
+                StepText::root_path(PosixPath::new("/").unwrap()),
+                StepText::literal("pacman"),
+                StepText::literal("-U"),
+                StepText::literal("--overwrite"),
+                StepText::literal("*"),
+                StepText::literal("-d"),
+                StepText::literal("-d"),
+                StepText::literal("--noconfirm"),
+            ];
+            args.extend(files);
+            install_steps.push(Step::install(
+                "install",
+                InstallPhase::Bulk,
+                BuildCommand::new_typed("chroot", args)?,
+            ));
         }
         let install = InstallPlan::new(install_steps)
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
@@ -9326,6 +9388,16 @@ impl RecipeBackend for ArchBackend {
             config_files.push(ConfigFile {
                 path: recipe_dir.join(STAMPED_RECIPE),
                 contents,
+                mode: 0o644,
+            });
+        }
+
+        // Stock pkg_initdb_arch seeds empty sync databases
+        // so pacman does not refuse the fresh root.
+        for repo in ["core", "extra", "community"] {
+            config_files.push(ConfigFile {
+                path: PathBuf::from(format!("var/lib/pacman/sync/{repo}.db")),
+                contents: String::new(),
                 mode: 0o644,
             });
         }
@@ -9565,14 +9637,30 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.install().steps();
-        assert_eq!(steps.len(), 2);
-        for (step, file) in steps
+        // Preinstall tar extraction on the host, the
+        // pacman.conf repair, then one chroot pacman
+        // transaction over every package.
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].command.program(), "tar");
+        assert_eq!(steps[1].command.program(), "sed");
+        assert_eq!(steps[2].command.program(), "chroot");
+        let rendered: Vec<String> = steps
             .iter()
-            .zip(["deps/0-glibc.pkg.tar.zst", "deps/1-cmake.pkg.tar.zst"])
-        {
-            assert_eq!(step.command.program(), "pacman");
-            assert_eq!(step.command.args(), ["-U", "--noconfirm", file]);
-            // `deps/...` only resolves from the root.
+            .flat_map(|step| step.command.args().iter().map(ToString::to_string))
+            .collect();
+        assert!(
+            rendered
+                .iter()
+                .any(|arg| arg.contains("deps/0-glibc.pkg.tar.zst")),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|arg| arg.contains("deps/1-cmake.pkg.tar.zst")),
+            "{rendered:?}"
+        );
+        for step in steps {
             assert_eq!(step.workdir, None);
             assert_eq!(step.effective_workdir().as_str(), "/");
         }
@@ -9920,7 +10008,7 @@ mod tests {
             "{:?}",
             effective.args()
         );
-        assert_eq!(plan.config_files().len(), 1);
+        assert_eq!(plan.config_files().len(), 4);
         assert_eq!(
             plan.config_files()[0].path,
             PathBuf::from("SOURCES/PKGBUILD.buildcrab-stamped")
@@ -9995,7 +10083,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(plan.config_files().is_empty());
+        assert_eq!(plan.config_files().len(), 3);
         assert!(
             !plan.build_steps()[0]
                 .command

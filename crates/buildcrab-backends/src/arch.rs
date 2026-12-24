@@ -67,10 +67,11 @@
 //! exact in both) refuses, while a quoted or escaped bracket
 //! names the element, a pattern that cannot match in either
 //! mode (`pkgre[x]`, `pkgre[!l]`, `pkgre[[.].]]`, `other[0]`)
-//! stays modelled,
-//! and an assignment-like declaration or nameref value word is not
-//! pathname-expanded. `PS4` is prompt-expanded for every modelled
-//! xtrace line, so a literal value assigned to it is judged as prompt-
+//! stays modelled, a declaration name word the parser
+//! cannot parse (`declare pkgre[[.].]]`) refusing under the
+//! parse bound, and an assignment-like declaration or nameref
+//! value word is not pathname-expanded. `PS4` is
+//! prompt-expanded for every modelled xtrace line, so a literal value assigned to it is judged as prompt-
 //! expansion text and an expansion there assigning `pkgrel` refuses;
 //! `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`, `TIMEFORMAT`,
 //! `BASH_ENV`, `ENV`, and a `read -p` prompt assign nothing in a non-
@@ -5233,10 +5234,11 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// exact in both) refuses, while a quoted or escaped bracket
 /// names the element, a pattern that cannot match in either
 /// mode (`pkgre[x]`, `pkgre[!l]`, `pkgre[[.].]]`, `other[0]`)
-/// stays modelled,
-/// and an assignment-like declaration or nameref value word is not
-/// pathname-expanded. `PS4` is prompt-expanded for every modelled
-/// xtrace line, so a literal value assigned to it is judged as prompt-
+/// stays modelled, a declaration name word the parser
+/// cannot parse (`declare pkgre[[.].]]`) refusing under the
+/// parse bound, and an assignment-like declaration or nameref
+/// value word is not pathname-expanded. `PS4` is
+/// prompt-expanded for every modelled xtrace line, so a literal value assigned to it is judged as prompt-
 /// expansion text and an expansion there assigning `pkgrel` refuses;
 /// `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`, `TIMEFORMAT`,
 /// `BASH_ENV`, `ENV`, and a `read -p` prompt assign nothing in a non-

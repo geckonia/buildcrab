@@ -460,6 +460,7 @@ grep -q 'call-flatpak-builder shim already bound' \
 # binary on re-run while the helper test still passed.
 bound_line=$(grep -n 'already bound; stock copy preserved' \
     "$HARNESS_DIR/worker-entry.sh" | cut -d: -f1)
+# shellcheck disable=SC2016 # literal worker-entry line
 install_line=$(grep -n 'install -D -m 0755 "$2" "$3"' \
     "$HARNESS_DIR/worker-entry.sh" | cut -d: -f1)
 [ -n "$bound_line" ] && [ -n "$install_line" ] \
@@ -479,7 +480,9 @@ sed -n '/^install_call_flatpak_builder_shim() {/,/^}/p' \
 . "$tmp/call-flatpak-install.sh"
 flatpak_calls="$tmp/call-flatpak-calls"
 : > "$flatpak_calls"
+# shellcheck disable=SC2329 # invoked by the extracted shim installer
 install() { echo "install $*" >> "$flatpak_calls"; }
+# shellcheck disable=SC2329 # invoked by the extracted shim installer
 mount() { echo "mount $*" >> "$flatpak_calls"; }
 for backend in rpm deb arch; do
     install_call_flatpak_builder_shim "$backend" \
@@ -499,6 +502,7 @@ grep -q "^install -D -m 0755 /usr/lib/build/call-flatpak-builder $tmp/stock-copy
 grep -q "^mount --bind $tmp/shim /usr/lib/build/call-flatpak-builder$" \
     "$flatpak_calls" \
     || fail_test "worker-entry flatpak leg did not bind shim"
+# shellcheck disable=SC2329 # invoked by the extracted shim installer
 install() { return 1; }
 if install_call_flatpak_builder_shim flatpak \
         "$tmp/missing-call-flatpak-builder" "$tmp/stock-copy" \
@@ -513,6 +517,7 @@ fi
 grep -q "unknown backend bogus" "$tmp/flatpak.out" \
     || fail_test "worker-entry unknown-backend refusal unnamed"
 unset -f install mount
+# shellcheck disable=SC2016 # literal compose interpolation
 grep -q 'FIXTURE_BACKEND: ${FIXTURE_BACKEND:-rpm}' \
     "$HARNESS_DIR/docker-compose.worker.yml" \
     || fail_test "worker compose does not pass FIXTURE_BACKEND"

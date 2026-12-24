@@ -114,6 +114,13 @@ expansion (`printf {-v,pkgrel} 2`, `read -p {prompt,pkgrel}`, `mapfile
 -d {x,pkgrel}`, `wait {-p,pkgrel}`, `jobs {-x,printf,-v,pkgrel,2}`, and
 `test {-v,a[pkgrel=2]}` refuse; a brace argument that cannot reach an
 assigning form, `printf {%s,x} hi` or `read -p {prompt,x}`, stays
+modelled). An ANSI-C or translated part merged into a brace or glob
+word is literal deterministic text, not a carried value, so the
+merged word is judged on its brace and pathname expansion the same
+way (`read -p $''{prompt,pkgrel}`, `printf $''{-v,pkgrel} 2`,
+`test $''{-v,a[pkgrel=2]}`, `read -p $''[a-z]* x`, and
+`printf $''[-]v pkgrel 2` refuse; `echo $''{pkgrel=2,x}` and a
+`printf -- $''{-v,pkgrel} 2` format assign nothing and stay
 modelled). A brace expansion past the scan's word or depth bound
 refuses fail-closed in every judged position, consumed
 option-argument, `getopts` optstring, and `test` operator and

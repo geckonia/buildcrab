@@ -8722,6 +8722,14 @@ impl RecipeBackend for ArchBackend {
         &["preinstall", "noinstall"]
     }
 
+    fn distro_setting_keys(&self) -> &'static [&'static str] {
+        // Only the setting the plan applies: the project
+        // config Release template the pkgrel stamp is judged
+        // against. Solver-side directives are caller data
+        // already reflected in the resolved dependency set.
+        &["release"]
+    }
+
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
         // `release` is advertised as supported, so a stamp
         // shape the plan cannot apply refuses at init, before

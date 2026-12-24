@@ -12734,6 +12734,389 @@ mod tests {
                 "wait",
             ),
             (
+                "ansi-c brace read prompt target",
+                format!("{base}read -p $''{{prompt,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "ansi-c brace read prompt suffix",
+                format!("{base}read -p {{prompt,pkgrel}}$'' <<<2\n"),
+                "read",
+            ),
+            (
+                "ansi-c brace read prompt inside alternative",
+                format!("{base}read -p {{prompt,$''pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "ansi-c brace read second consumed word",
+                format!("{base}read -p x -p $''{{prompt,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "ansi-c brace read option word",
+                format!("{base}read $''{{-pprompt,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "ansi-c brace read delimiter target",
+                format!("{base}read -d $''{{x,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "ansi-c brace read initial target",
+                format!("{base}read -i $''{{x,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "ansi-c brace read count target",
+                format!("{base}read -n $''{{1,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "ansi-c brace read timeout target",
+                format!("{base}read -t $''{{1,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "ansi-c brace read fd target",
+                format!("{base}read -u $''{{0,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "ansi-c brace read array target",
+                format!("{base}read -a $''{{x,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "ansi-c brace read target",
+                format!("{base}read $''{{x,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "ansi-c brace mapfile delimiter target",
+                format!("{base}mapfile -d $''{{x,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "ansi-c brace mapfile delimiter suffix",
+                format!("{base}mapfile -d {{x,pkgrel}}$'' <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "ansi-c brace mapfile delimiter inside alternative",
+                format!("{base}mapfile -d {{x,$''pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "ansi-c brace mapfile quantum target",
+                format!("{base}mapfile -c $''{{1,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "ansi-c brace mapfile count target",
+                format!("{base}mapfile -n $''{{1,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "ansi-c brace mapfile origin target",
+                format!("{base}mapfile -O $''{{1,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "ansi-c brace mapfile skip target",
+                format!("{base}mapfile -s $''{{1,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "ansi-c brace mapfile fd target",
+                format!("{base}mapfile -u $''{{0,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "ansi-c brace mapfile target",
+                format!("{base}mapfile $''{{x,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "ansi-c brace mapfile callback shift",
+                format!("{base}mapfile -c 1 -d $''{{!,-C}} typeset <<<pkgrel=2\n"),
+                "mapfile",
+            ),
+            (
+                "ansi-c brace getopts optstring target",
+                format!("{base}getopts $''{{a,pkgrel}} x -a\n"),
+                "getopts",
+            ),
+            (
+                "ansi-c brace getopts optstring suffix",
+                format!("{base}getopts {{a,pkgrel}}$'' x -a\n"),
+                "getopts",
+            ),
+            (
+                "ansi-c brace getopts optstring inside alternative",
+                format!("{base}getopts {{a,$''pkgrel}} x -a\n"),
+                "getopts",
+            ),
+            (
+                "ansi-c brace printf option separate",
+                format!("{base}printf $''{{-v,pkgrel}} 2\n"),
+                "printf",
+            ),
+            (
+                "ansi-c brace printf option suffix",
+                format!("{base}printf {{-v,pkgrel}}$'' 2\n"),
+                "printf",
+            ),
+            (
+                "ansi-c brace printf option inside alternative",
+                format!("{base}printf {{-v,$''pkgrel}} 2\n"),
+                "printf",
+            ),
+            (
+                "ansi-c brace printf option attached",
+                format!("{base}printf $''{{-vpkgrel,x}} 2\n"),
+                "printf",
+            ),
+            (
+                "ansi-c brace printf option after target",
+                format!("{base}printf -v x $''{{-v,pkgrel}} 2\n"),
+                "printf",
+            ),
+            (
+                "ansi-c brace printf option unknown escape",
+                format!("{base}printf {{$'\\x2d'v,pkgrel}} 2\n"),
+                "printf",
+            ),
+            (
+                "ansi-c brace test option",
+                format!("{base}test $''{{-v,a[pkgrel=2]}}\n"),
+                "test",
+            ),
+            (
+                "ansi-c brace test option suffix",
+                format!("{base}test {{-v,a[pkgrel=2]}}$''\n"),
+                "test",
+            ),
+            (
+                "ansi-c brace test operand inside alternative",
+                format!("{base}test {{-v,$''a[pkgrel=2]}}\n"),
+                "test",
+            ),
+            (
+                "ansi-c brace test conjunction operand",
+                format!("{base}test x = x $''{{-a,-v,a[pkgrel=2]}}\n"),
+                "test",
+            ),
+            (
+                "ansi-c brace test negated operand",
+                format!("{base}test $''{{!,-v,a[pkgrel=2]}}\n"),
+                "test",
+            ),
+            (
+                "ansi-c test unknown escape conjunction",
+                format!("{base}test x = x $'\\x2d'a $''-v a[pkgrel=2]\n"),
+                "test",
+            ),
+            (
+                "translated brace read prompt target",
+                format!("{base}read -p $\"\"{{prompt,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "translated brace mapfile delimiter target",
+                format!("{base}mapfile -d $\"\"{{x,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "translated brace getopts optstring target",
+                format!("{base}getopts $\"\"{{a,pkgrel}} x -a\n"),
+                "getopts",
+            ),
+            (
+                "translated brace printf option separate",
+                format!("{base}printf $\"\"{{-v,pkgrel}} 2\n"),
+                "printf",
+            ),
+            (
+                "translated brace test option",
+                format!("{base}test $\"\"{{-v,a[pkgrel=2]}}\n"),
+                "test",
+            ),
+            (
+                "ansi-c brace declare name",
+                format!("{base}declare $''{{x,pkgrel=2}}\n"),
+                "declaration",
+            ),
+            (
+                "ansi-c brace unset name",
+                format!("{base}unset $''{{-v,pkgrel}}\n"),
+                "unset",
+            ),
+            (
+                "ansi-c brace wait option",
+                format!("{base}sleep 0.2 &\nwait $''{{-p,pkgrel}}\n"),
+                "wait",
+            ),
+            (
+                "ansi-c brace jobs option",
+                format!("{base}sleep 0.2 &\njobs $''{{-x,let,pkgrel=2}}\n"),
+                "jobs",
+            ),
+            (
+                "ansi-c brace set mode",
+                format!("{base}set $''{{-o,posix}}\n"),
+                "shell mode",
+            ),
+            (
+                "ansi-c brace shopt mode",
+                format!("{base}shopt $''{{-s,lastpipe}}\n"),
+                "shell mode",
+            ),
+            (
+                "ansi-c brace let expression",
+                format!("{base}let $''{{x,pkgrel=2}}\n"),
+                "let",
+            ),
+            (
+                "ansi-c glob read prompt shift",
+                format!("{base}touch a pkgrel\nread -p $''[a-z]* x <<<2\n"),
+                "read",
+            ),
+            (
+                "ansi-c glob read prompt suffix shift",
+                format!("{base}touch a pkgrel\nread -p [a-z]*$'' x <<<2\n"),
+                "read",
+            ),
+            (
+                "ansi-c glob read prompt element shift",
+                format!(
+                    "{base}export LC_ALL=C\ntouch -- '!' 'a[pkgrel=2]'\nread -p $''[!x]* <<<99\n"
+                ),
+                "read",
+            ),
+            (
+                "ansi-c glob mapfile delimiter shift",
+                format!("{base}touch a pkgrel\nmapfile -d $''[a-z]* x <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "ansi-c glob getopts optstring shift",
+                format!("{base}touch a pkgrel\ngetopts $''[a-z]* x -a\n"),
+                "getopts",
+            ),
+            (
+                "ansi-c glob printf option separate",
+                format!("{base}touch -- -v\nprintf $''[-]v pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "ansi-c glob printf option attached",
+                format!("{base}touch -- -vpkgrel\nprintf $''[-]vpkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "ansi-c glob printf option supply attached",
+                format!("{base}export LC_ALL=C\ntouch -- -vpkgrel 2\nprintf $''[-a-z0-9]*\n"),
+                "printf",
+            ),
+            (
+                "ansi-c glob test option supply",
+                format!("{base}export LC_ALL=C\ntouch -- -v 'a[pkgrel=2]'\ntest $''[-a]*\n"),
+                "test",
+            ),
+            (
+                "ansi-c glob test conjunction supply",
+                format!(
+                    "{base}export LC_ALL=C\ntouch -- -a -v 'a[pkgrel=2]'\ntest x = x $''[-a]*\n"
+                ),
+                "test",
+            ),
+            (
+                "translated glob read prompt shift",
+                format!("{base}touch a pkgrel\nread -p $\"\"[a-z]* x <<<2\n"),
+                "read",
+            ),
+            (
+                "translated glob printf option separate",
+                format!("{base}touch -- -v\nprintf $\"\"[-]v pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "translated glob test option supply",
+                format!("{base}export LC_ALL=C\ntouch -- -v 'a[pkgrel=2]'\ntest $\"\"[-a]*\n"),
+                "test",
+            ),
+            (
+                "ansi-c glob mapfile callback shift",
+                format!(
+                    "{base}export LC_ALL=C\nmkdir sub\ncd sub\ntouch -- '!' -C\nmapfile -c 1 -d $''[!a-zA-Z]* typeset <<<pkgrel=2\n"
+                ),
+                "mapfile",
+            ),
+            (
+                "ansi-c glob printf option supply separate element",
+                format!(
+                    "{base}export LC_ALL=C\ntouch -- -v 'a[pkgrel=2]' zzz\nprintf $''[-avz0-9\\[\\]=]*\n"
+                ),
+                "printf",
+            ),
+            (
+                "ansi-c brace cap read prompt target",
+                format!("{base}read -p $''{} <<<2\n", cap("prompt,pkgrel")),
+                "read",
+            ),
+            (
+                "ansi-c brace cap mapfile delimiter target",
+                format!("{base}mapfile -d $''{} <<<2\n", cap("x,pkgrel")),
+                "mapfile",
+            ),
+            (
+                "ansi-c brace cap getopts optstring target",
+                format!("{base}getopts $''{} x -a\n", cap("a,pkgrel")),
+                "getopts",
+            ),
+            (
+                "ansi-c brace cap printf option",
+                format!("{base}printf $''{} 2\n", cap("-v,pkgrel")),
+                "printf",
+            ),
+            (
+                "ansi-c brace cap test option",
+                format!("{base}test $''{}\n", cap("-v,a[pkgrel=2]")),
+                "test",
+            ),
+            (
+                "ansi-c brace cap test conjunction operand",
+                format!("{base}test x = x $''{}\n", cap("-a,-v,a[pkgrel=2]")),
+                "test",
+            ),
+            (
+                "ansi-c brace depth read prompt target",
+                format!("{base}read -p $''{} <<<2\n", deep("{prompt,pkgrel}")),
+                "read",
+            ),
+            (
+                "ansi-c brace depth mapfile delimiter target",
+                format!("{base}mapfile -d $''{} <<<2\n", deep("{x,pkgrel}")),
+                "mapfile",
+            ),
+            (
+                "ansi-c brace depth getopts optstring target",
+                format!("{base}getopts $''{} x -a\n", deep("{a,pkgrel}")),
+                "getopts",
+            ),
+            (
+                "ansi-c brace depth printf option",
+                format!("{base}printf $''{} 2\n", deep("{-v,pkgrel}")),
+                "printf",
+            ),
+            (
+                "ansi-c brace depth test option",
+                format!("{base}test $''{}\n", deep("{-v,a[pkgrel=2]}")),
+                "test",
+            ),
+            (
                 "glob jobs option supply let",
                 format!(
                     "{base}export LC_ALL=C\nmkdir sub\ncd sub\nsleep 0.2 &\ntouch -- -x let 'pkgrel=2'\njobs [!d=]*\n"
@@ -13380,6 +13763,102 @@ mod tests {
             (
                 "brace depth echo cannot assign",
                 format!("{base}echo {}\n", deep("{pkgrel=2}")),
+            ),
+            (
+                "ansi-c brace echo cannot assign",
+                format!("{base}echo $''{{pkgrel=2,x}}\n"),
+            ),
+            (
+                "ansi-c brace printf dashdash cannot assign",
+                format!("{base}printf -- $''{{-v,pkgrel}} 2\n"),
+            ),
+            (
+                "ansi-c brace printf argument cannot assign",
+                format!("{base}printf '%s\\n' $''{{-v,pkgrel}}\n"),
+            ),
+            (
+                "ansi-c brace read prompt cannot assign",
+                format!("{base}read -p $''{{prompt,x}} <<<2\n"),
+            ),
+            (
+                "ansi-c brace mapfile delimiter cannot assign",
+                format!("{base}mapfile -d $''{{x,y}} <<<2\n"),
+            ),
+            (
+                "ansi-c brace getopts optstring cannot assign",
+                format!("{base}getopts $''{{a,b}} x -a\n"),
+            ),
+            (
+                "ansi-c brace getopts target extra cannot assign",
+                format!("{base}getopts a $''{{x,pkgrel}} -a\n"),
+            ),
+            (
+                "ansi-c brace printf format cannot assign",
+                format!("{base}printf $''{{%s,x}} hi\n"),
+            ),
+            (
+                "ansi-c brace test read cannot assign",
+                format!("{base}test $''{{-n,x}}\n"),
+            ),
+            (
+                "ansi-c brace declare names cannot assign",
+                format!("{base}declare $''{{x,y}}\n"),
+            ),
+            (
+                "ansi-c brace unset names cannot assign",
+                format!("{base}unset $''{{x,y}}\n"),
+            ),
+            (
+                "ansi-c brace wait flags cannot assign",
+                format!("{base}sleep 0.2 &\nwait $''{{-n,-f}}\n"),
+            ),
+            (
+                "ansi-c brace jobs listing cannot assign",
+                format!("{base}jobs $''{{-l,-n}}\n"),
+            ),
+            (
+                "ansi-c brace set positional cannot assign",
+                format!("{base}set $''{{--,x}}\n"),
+            ),
+            (
+                "ansi-c brace shopt query cannot assign",
+                format!("{base}shopt $''{{-q,nullglob}}\n"),
+            ),
+            (
+                "ansi-c glob read prompt cannot match",
+                format!("{base}touch aa ab\nread -p $''[a-c][a-c] x <<<2\n"),
+            ),
+            (
+                "ansi-c glob mapfile delimiter cannot match",
+                format!("{base}touch a b\nmapfile -d $''[a-c]* x <<<2\n"),
+            ),
+            (
+                "ansi-c glob printf option cannot match",
+                format!("{base}touch -- -xpkgrel\nprintf $''[-]xpkgrel 2\n"),
+            ),
+            (
+                "ansi-c glob test option cannot match",
+                format!("{base}touch -- -x\ntest $''[-]x 'a[pkgrel=2]'\n"),
+            ),
+            (
+                "ansi-c quoted glob printf format cannot assign",
+                format!("{base}printf $'[-]v' pkgrel 2\n"),
+            ),
+            (
+                "ansi-c brace cap echo cannot assign",
+                format!("{base}echo $''{}\n", cap("pkgrel=2")),
+            ),
+            (
+                "ansi-c brace depth echo cannot assign",
+                format!("{base}echo $''{}\n", deep("{pkgrel=2}")),
+            ),
+            (
+                "ansi-c brace cap printf dashdash cannot assign",
+                format!("{base}printf -- $''{} 2\n", cap("-v,pkgrel")),
+            ),
+            (
+                "ansi-c brace depth printf dashdash cannot assign",
+                format!("{base}printf -- $''{} 2\n", deep("{-v,pkgrel}")),
             ),
             (
                 "glob jobs option supply cannot match command",

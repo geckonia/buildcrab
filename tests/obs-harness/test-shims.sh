@@ -1082,7 +1082,7 @@ assert len(job) == 1, f"job timeout lines: {job}"
 job_timeout = int(job[0])
 steps = re.split(r"^      - ", text, flags=re.M)[1:]
 assert steps, "no steps parsed"
-totals = {(leg, path): 0 for leg in ("rpm", "report-only")
+totals = {(leg, path): 0 for leg in ("rpm", "claimed")
           for path in ("success", "failure")}
 for step in steps:
     name = re.search(r"^(?:name|uses): (.+)$", step, re.M).group(1)
@@ -1094,12 +1094,13 @@ for step in steps:
     if "matrix.backend == 'rpm'" in cond:
         legs = ("rpm",)
     elif "!matrix.gating" in cond:
-        legs = ("report-only",)
+        raise AssertionError(
+            f"step {name}: report-only leg condition {cond!r}")
     elif "matrix" in cond:
         raise AssertionError(
             f"step {name}: unmodelled leg condition {cond!r}")
     else:
-        legs = ("rpm", "report-only")
+        legs = ("rpm", "claimed")
     if "failure()" in cond or "harness.outcome == 'failure'" in cond:
         paths = ("failure",)
     else:
@@ -4299,6 +4300,9 @@ install_rpm = workflow.split("- name: Install rpm", 1)[1]
 assert "if: matrix.backend == 'rpm'" in \
     install_rpm.split("- name:", 1)[0]
 assert 'flatpak) pkgs="flatpak ostree rpm"' in workflow
+assert "run-harness.sh smoke ${{ matrix.backend }} engine" in workflow
+assert "report-only" not in workflow
+assert "continue-on-error" not in workflow
 assert "backend_project" in workflow
 assert "backend_aux_project" in workflow
 assert "for proj in buildcrab:stage2" not in workflow
@@ -5977,12 +5981,18 @@ if bash "$HARNESS_DIR/run-harness.sh" smoke apk >"$tmp/apk-driver.out" 2>&1; the
 fi
 grep -q "no harness dimension" "$tmp/apk-driver.out" \
     || fail_test "run-harness apk refusal does not name the missing dimension"
-if bash "$HARNESS_DIR/run-harness.sh" smoke deb extra \
+if bash "$HARNESS_DIR/run-harness.sh" smoke deb bogus \
     >"$tmp/extra-arg.out" 2>&1; then
-    fail_test "run-harness accepted a third argument"
+    fail_test "run-harness accepted a bogus mode"
 fi
 grep -q "usage: run-harness.sh" "$tmp/extra-arg.out" \
-    || fail_test "run-harness third-argument refusal lacks usage"
+    || fail_test "run-harness bogus-mode refusal lacks usage"
+if bash "$HARNESS_DIR/run-harness.sh" smoke deb engine extra \
+    >"$tmp/extra-arg.out" 2>&1; then
+    fail_test "run-harness accepted a fourth argument"
+fi
+grep -q "usage: run-harness.sh" "$tmp/extra-arg.out" \
+    || fail_test "run-harness fourth-argument refusal lacks usage"
 if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
     FIXTURE_BACKEND=apk bash "$HARNESS_DIR/provision-fixture.sh" \
     >"$tmp/apk-provision.out" 2>&1; then

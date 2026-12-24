@@ -6,6 +6,15 @@
 #   bash run-harness.sh full         # rpm whole corpus
 #   bash run-harness.sh smoke deb    # deb/arch/flatpak smoke
 #   bash run-harness.sh full arch    # local promotion tier
+#   bash run-harness.sh smoke rpm engine
+#                                    # CI gate: engine arm only
+#
+# The mode defaults to dual: the local proof, and the only
+# mode that claims an entry. Engine mode runs the buildcrab
+# arm alone and gates it on the corpus shape (expected
+# result and binaries per package); CI uses it for claimed
+# entries, whose parity the local dual-run already proved,
+# so CI does not re-run the stock arm on every change.
 #
 # The backend argument defaults to rpm. Apk has no harness
 # dimension yet (dual-run corpus is #60) and is refused by
@@ -14,9 +23,10 @@
 # <package>/ as before, so run one backend at a time and
 # read its report before the next overwrites it.
 #
-# Smoke is the CI tier (every PR/push): three tiny packages
-# covering the success, failure, and no-dispatch shapes, proving
-# harness wiring and comparison in minutes. Full is the local
+# Smoke is the CI tier (every PR/push, engine mode): three
+# tiny packages covering the success, failure, and
+# no-dispatch shapes, proving harness wiring and the claimed
+# engine in minutes. Full is the local
 # promotion-evidence tier: run on demand or nightly on a local
 # box (parallel cargo build, warm download-on-demand and
 # container caches), never in CI. Neither tier is opt-in: a
@@ -88,12 +98,20 @@
 # overrides it with a prebuilt binary to copy instead.
 set -euo pipefail
 
-if [ "$#" -gt 2 ]; then
-    echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak]" >&2
+if [ "$#" -gt 3 ]; then
+    echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak] [dual|engine]" >&2
     exit 1
 fi
 TIER="${1:-smoke}"
 BACKEND="${2:-rpm}"
+MODE="${3:-dual}"
+case "$MODE" in
+    dual|engine) ;;
+    *)
+        echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak] [dual|engine]" >&2
+        exit 1
+        ;;
+esac
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKAGES=()
 # shellcheck disable=SC1091 # corpus.sh beside this script
@@ -109,12 +127,12 @@ case "$(backend_status "$BACKEND")" in
         exit 1
         ;;
     *)
-        echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak]" >&2
+        echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak] [dual|engine]" >&2
         exit 1
         ;;
 esac
 if ! tier_packages "$BACKEND" "$TIER"; then
-    echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak]" >&2
+    echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak] [dual|engine]" >&2
     exit 1
 fi
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
@@ -1214,12 +1232,14 @@ stock_shape_fail() {
 }
 
 assert_stock_shape() {
-    # $1 = package. The baseline must be the corpus shape the
-    # comparison claims to measure. Failures are recorded and
-    # reported with the comparison at the end, not raised here:
-    # aborting on a baseline shape would hide the engine arm's
-    # evidence for the whole corpus.
-    local pkg="$1" dir="$HARNESS_DIR/dualrun/stock/$1"
+    # $1 = package, $2 = arm (stock default). The arm must
+    # reproduce the corpus shape: the stock baseline the
+    # comparison claims to measure, or in engine mode the
+    # claimed engine itself. Failures are recorded and
+    # reported at the end, not raised here: aborting on a
+    # shape failure would hide the rest of the corpus.
+    local pkg="$1" arm="${2:-stock}"
+    local dir="$HARNESS_DIR/dualrun/$arm/$1"
     # The modelled binary arches, derived once for the
     # stock-shape rpm check below from the arch set the
     # shared fixture validator accepts as exactly the
@@ -1247,31 +1267,31 @@ print("|".join(sorted(arches)))
 PYEOF
         )" || arch_alt=""
         if [ -z "$arch_alt" ]; then
-            stock_shape_fail "stock $pkg modelled arches unavailable"
+            stock_shape_fail "$arm $pkg modelled arches unavailable"
             arch_alt='no-modelled-arch'
         fi
     fi
     local want count count_rc
     want="$(expected_result "$pkg")"
     if [ "$TERM_RESULT" != "$want" ]; then
-        stock_shape_fail "stock $pkg reached $TERM_RESULT, expected $want"
+        stock_shape_fail "$arm $pkg reached $TERM_RESULT, expected $want"
     fi
     case "$want" in
         succeeded)
             budget_run_bounded 30 grep -qx '_buildenv' \
                 "$dir/binaries.txt" \
-                || stock_shape_fail "stock $pkg binaries lack _buildenv"
+                || stock_shape_fail "$arm $pkg binaries lack _buildenv"
             budget_run_bounded 30 grep -qx '_statistics' \
                 "$dir/binaries.txt" \
-                || stock_shape_fail "stock $pkg binaries lack _statistics"
+                || stock_shape_fail "$arm $pkg binaries lack _statistics"
             case "$BACKEND" in
                 rpm)
                     budget_run_bounded 30 grep -qx 'rpmlint.log' \
                         "$dir/binaries.txt" \
-                        || stock_shape_fail "stock $pkg binaries lack rpmlint.log"
+                        || stock_shape_fail "$arm $pkg binaries lack rpmlint.log"
                     budget_run_bounded 30 grep -q '\.src\.rpm$' \
                         "$dir/binaries.txt" \
-                        || stock_shape_fail "stock $pkg binaries lack an SRPM"
+                        || stock_shape_fail "$arm $pkg binaries lack an SRPM"
                     # A succeeded baseline that produced no
                     # binary rpm (only bookkeeping and the
                     # SRPM) is not the success shape the
@@ -1280,38 +1300,38 @@ PYEOF
                     budget_run_bounded 30 grep -qE \
                         "\.($arch_alt)\.rpm$" \
                         "$dir/binaries.txt" \
-                        || stock_shape_fail "stock $pkg binaries lack a binary rpm"
+                        || stock_shape_fail "$arm $pkg binaries lack a binary rpm"
                     ;;
                 deb)
                     budget_run_bounded 30 grep -q '\.deb$' \
                         "$dir/binaries.txt" \
-                        || stock_shape_fail "stock $pkg binaries lack a .deb"
+                        || stock_shape_fail "$arm $pkg binaries lack a .deb"
                     ;;
                 arch)
                     budget_run_bounded 30 grep -q '\.pkg\.tar\.' \
                         "$dir/binaries.txt" \
-                        || stock_shape_fail "stock $pkg binaries lack a .pkg.tar"
+                        || stock_shape_fail "$arm $pkg binaries lack a .pkg.tar"
                     ;;
                 flatpak)
                     budget_run_bounded 30 grep -q '\.flatpak$' \
                         "$dir/binaries.txt" \
-                        || stock_shape_fail "stock $pkg binaries lack a .flatpak bundle"
+                        || stock_shape_fail "$arm $pkg binaries lack a .flatpak bundle"
                     ;;
             esac
             [ -s "$dir/log.txt" ] \
-                || stock_shape_fail "stock $pkg empty build log"
+                || stock_shape_fail "$arm $pkg empty build log"
             ;;
         failed)
             budget_run_bounded 30 grep -q \
                 'buildcrab harness deliberate failure' "$dir/log.txt" \
-                || stock_shape_fail "stock $pkg log lacks the deliberate failure"
+                || stock_shape_fail "$arm $pkg log lacks the deliberate failure"
             ;;
         unresolvable)
             [ ! -s "$dir/binaries.txt" ] \
-                || stock_shape_fail "stock $pkg unresolvable but binaries exist"
+                || stock_shape_fail "$arm $pkg unresolvable but binaries exist"
             ;;
         *)
-            stock_shape_fail "stock $pkg is not a corpus package"
+            stock_shape_fail "$arm $pkg is not a corpus package"
             ;;
     esac
     if [ "$pkg" = buildcrab-genbuildreqs ]; then
@@ -1320,7 +1340,7 @@ PYEOF
         # not an engine difference when the engine publishes it.
         budget_run_bounded 30 grep -qx '_generated_buildreqs' \
             "$dir/binaries.txt" \
-            || stock_shape_fail "stock $pkg binaries lack _generated_buildreqs"
+            || stock_shape_fail "$arm $pkg binaries lack _generated_buildreqs"
     fi
     if [ "$pkg" = buildcrab-extra ] && [ "$BACKEND" != flatpak ]; then
         # The richer full-tier package splits in deb/arch: two
@@ -1341,13 +1361,13 @@ PYEOF
             || count_rc=$?
         case "$count" in
             ''|*[!0-9]*)
-                stock_shape_fail "stock $pkg split count failed (rc $count_rc, count '$count')"
+                stock_shape_fail "$arm $pkg split count failed (rc $count_rc, count '$count')"
                 ;;
             *)
                 if [ "$count_rc" -gt 1 ]; then
-                    stock_shape_fail "stock $pkg split count failed (rc $count_rc, count '$count')"
+                    stock_shape_fail "$arm $pkg split count failed (rc $count_rc, count '$count')"
                 elif [ "$count" -lt 2 ]; then
-                    stock_shape_fail "stock $pkg binaries lack the split subpackage"
+                    stock_shape_fail "$arm $pkg binaries lack the split subpackage"
                 fi
                 ;;
         esac
@@ -1355,13 +1375,13 @@ PYEOF
     if [ "$pkg" = buildcrab-c ]; then
         budget_run_bounded 30 grep -qE -- "-debuginfo-.*\.($arch_alt)\.rpm$" \
             "$dir/binaries.txt" \
-            || stock_shape_fail "stock $pkg binaries lack debuginfo"
+            || stock_shape_fail "$arm $pkg binaries lack debuginfo"
         budget_run_bounded 30 grep -qE -- "-debugsource-.*\.($arch_alt)\.rpm$" \
             "$dir/binaries.txt" \
-            || stock_shape_fail "stock $pkg binaries lack debugsource"
+            || stock_shape_fail "$arm $pkg binaries lack debugsource"
         budget_run_bounded 30 grep -qE -- "-devel-.*\.($arch_alt)\.rpm$" \
             "$dir/binaries.txt" \
-            || stock_shape_fail "stock $pkg binaries lack the devel subpackage"
+            || stock_shape_fail "$arm $pkg binaries lack the devel subpackage"
     fi
     if [ "$pkg" = buildcrab-sccache ]; then
         # OBS keeps the created _ccache.tar internal: it is
@@ -1370,7 +1390,7 @@ PYEOF
         # (the spec fails without it) plus debuginfo here.
         budget_run_bounded 30 grep -qE -- "-debuginfo-.*\.($arch_alt)\.rpm$" \
             "$dir/binaries.txt" \
-            || stock_shape_fail "stock $pkg binaries lack debuginfo"
+            || stock_shape_fail "$arm $pkg binaries lack debuginfo"
     fi
     if [ "$pkg" = buildcrab-flavor:extra ]; then
         # The flavor spec declares BuildArch: noarch and
@@ -1382,7 +1402,7 @@ PYEOF
         budget_run_bounded 30 grep -q \
             '^buildcrab-flavor-extra-.*\.noarch\.rpm$' \
             "$dir/binaries.txt" \
-            || stock_shape_fail "stock $pkg binaries lack the flavor noarch rpm"
+            || stock_shape_fail "$arm $pkg binaries lack the flavor noarch rpm"
     fi
 }
 
@@ -1431,8 +1451,8 @@ run_arm() {
             fi
             if ! snapshot_package "$arm" "$pkg" "${TERM_RESULT:-}" "" ""; then
                 package_fail "$arm/$pkg: snapshot failed"
-            elif [ "$arm" = stock ]; then
-                assert_stock_shape "$pkg"
+            elif [ "$arm" = stock ] || [ "$MODE" = engine ]; then
+                assert_stock_shape "$pkg" "$arm"
             fi
             continue
         fi
@@ -1530,8 +1550,8 @@ run_arm() {
         fi
         if ! snapshot_package "$arm" "$pkg" "${TERM_RESULT:-}" "${TERM_JOB:-}" "$exit_code"; then
             package_fail "$arm/$pkg: snapshot failed"
-        elif [ "$arm" = stock ]; then
-            assert_stock_shape "$pkg"
+        elif [ "$arm" = stock ] || [ "$MODE" = engine ]; then
+            assert_stock_shape "$pkg" "$arm"
         fi
     done
 }
@@ -1623,6 +1643,27 @@ esac
 rm -rf "$HARNESS_DIR/dualrun"
 mkdir -p "$HARNESS_DIR/captures" "$HARNESS_DIR/dualrun"
 build_engine_binary
+
+if [ "$MODE" = engine ]; then
+    run_arm engine /harness/buildcrab
+    REPORT="$HARNESS_DIR/dualrun/dualrun-report.txt"
+    {
+        echo "engine-only report: $BACKEND $TIER tier"
+        echo "packages: ${PACKAGES[*]}"
+        echo "engine info: dualrun/buildcrab-info.json"
+        echo "corpus shape failures: $STOCK_SHAPE_FAILURES"
+        echo "package step failures: $PACKAGE_FAILURES"
+    } > "$REPORT"
+    echo "engine-only report: $REPORT"
+    if [ "$STOCK_SHAPE_FAILURES" -ne 0 ] \
+        || [ "$PACKAGE_FAILURES" -ne 0 ]; then
+        echo "run-harness: engine-only corpus shape failures: $STOCK_SHAPE_FAILURES, package step failures: $PACKAGE_FAILURES" >&2
+        diagnostics
+        exit 1
+    fi
+    echo "run-harness: $BACKEND $TIER tier passed (engine-only, corpus shape clean)"
+    exit 0
+fi
 
 run_arm stock /usr/lib/build/build
 run_arm engine /harness/buildcrab

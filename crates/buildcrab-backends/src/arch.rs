@@ -9309,10 +9309,16 @@ impl RecipeBackend for ArchBackend {
                 BuildCommand::new_typed("tar", args)?,
             ));
         }
+        // Inside the chroot the staged packages sit at their
+        // root-relative paths literally; a root_path segment
+        // would resolve to the host prefix pacman cannot see.
         let files: Vec<StepText> = staged
             .iter()
             .filter(|(_, dependency, _)| !dependency.is_noinstall())
-            .map(|(_, _, path)| root_path(path))
+            .map(|(_, _, path)| {
+                buildcrab_core::backend::posix_path(path)
+                    .map(|path| StepText::literal(format!("/{path}")))
+            })
             .collect::<Result<_, _>>()?;
         if !files.is_empty() {
             // Stock comments CheckSpace/DownloadUser out of

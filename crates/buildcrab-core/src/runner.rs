@@ -1158,17 +1158,35 @@ fn prepare_root_inner(root: &RootSpec) -> Result<PrepReport, PrepError> {
     let plan = RootLayoutPlan::new(root).map_err(PrepError::Plan)?;
     let host_root = &root.host_root;
     match std::fs::symlink_metadata(host_root) {
-        Ok(metadata) if metadata.is_dir() || metadata.file_type().is_symlink() => {}
+        // Symlink-to-directory is the intended root
+        // container; symlink-to-file must refuse before
+        // sanitize chmods through the link. A resolution
+        // failure propagates as itself; only a dangling
+        // or non-directory target is NotDirectory.
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            match crate::paths::symlink_target_is_dir(host_root) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(PrepError::NotDirectory {
+                        path: host_root.clone(),
+                    });
+                }
+                Err(error) => return Err(PrepError::io(host_root, &error)),
+            }
+        }
         Ok(_) => {
             return Err(PrepError::NotDirectory {
                 path: host_root.clone(),
             });
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(host_root).map_err(|e| PrepError::io(host_root, &e))?;
+            crate::paths::create_dir_all_leaf_pinned(host_root)
+                .map_err(|e| PrepError::io(host_root, &e))?;
         }
         Err(error) => return Err(PrepError::io(host_root, &error)),
     }
+    crate::paths::sanitize_dir_mode(host_root).map_err(|e| PrepError::io(host_root, &e))?;
 
     let mut report = PrepReport {
         created_dirs: 0,
@@ -1190,6 +1208,17 @@ fn prepare_root_inner(root: &RootSpec) -> Result<PrepReport, PrepError> {
     Ok(report)
 }
 
+/// Prepare one planned directory. Invariant, by
+/// construction in [`RootLayoutPlan::new`]: every ancestor
+/// of a planned directory is itself planned earlier in the
+/// list (fixed directories name their parents explicitly,
+/// custom directories go through `push_dir_with_parents`),
+/// so each intermediate component already took its planned
+/// mode as its own planned directory (tmp stays 0o1777 even
+/// when a home nests under it) and needs no mode handling
+/// here. There is no unplanned intermediate to fall back
+/// for; `plan_includes_every_ancestor_before_its_descendants`
+/// pins the invariant.
 fn prepare_dir(host_root: &Path, dir: &DirSpec, report: &mut PrepReport) -> Result<(), PrepError> {
     let mut current = host_root.to_path_buf();
     let components: Vec<&str> = dir.relative.split('/').collect();
@@ -1204,17 +1233,20 @@ fn prepare_dir(host_root: &Path, dir: &DirSpec, report: &mut PrepReport) -> Resu
             Ok(metadata) if metadata.is_dir() => {
                 if last {
                     report.existing_dirs += 1;
-                    set_mode(&current, dir.mode)?;
+                    crate::paths::set_dir_mode(&current, dir.mode)
+                        .map_err(|e| PrepError::io(&current, &e))?;
                 }
             }
             Ok(_) => {
                 return Err(PrepError::NotDirectory { path: current });
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&current).map_err(|e| PrepError::io(&current, &e))?;
+                crate::paths::create_dir_capped(&current)
+                    .map_err(|e| PrepError::io(&current, &e))?;
                 if last {
                     report.created_dirs += 1;
-                    set_mode(&current, dir.mode)?;
+                    crate::paths::set_dir_mode(&current, dir.mode)
+                        .map_err(|e| PrepError::io(&current, &e))?;
                 }
             }
             Err(error) => return Err(PrepError::io(&current, &error)),
@@ -1295,17 +1327,14 @@ fn write_engine_file(host_root: &Path, file: &FileSpec) -> Result<bool, PrepErro
 
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> Result<(), PrepError> {
-    use std::os::unix::fs::PermissionsExt;
-    let current = std::fs::metadata(path)
-        .map_err(|e| PrepError::io(path, &e))?
-        .permissions()
-        .mode()
-        & 0o7777;
-    if current == mode {
-        return Ok(());
-    }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .map_err(|e| PrepError::io(path, &e))
+    // Through a no-follow handle, never by pathname after
+    // the symlink/hardlink checks: a swapped name refuses
+    // instead of chmodding its target. An unreadable
+    // owner file normalizes through its path handle on
+    // Linux; on other Unix systems the mode change
+    // refuses as unsupported and preparation fails
+    // closed with the file untouched.
+    crate::paths::set_file_mode_no_follow(path, mode).map_err(|e| PrepError::io(path, &e))
 }
 
 #[cfg(not(unix))]
@@ -4481,6 +4510,61 @@ mod tests {
     }
 
     #[test]
+    fn plan_includes_every_ancestor_before_its_descendants() {
+        // prepare_dir sets modes on planned directories only:
+        // every intermediate component of a planned directory
+        // is itself planned, earlier in the list, so no
+        // unplanned-intermediate fallback exists to reach.
+        let layouts = [
+            RootLayout::modern(),
+            RootLayout::legacy(),
+            RootLayout {
+                merged_usr: true,
+                runtime_dir: Some(PosixPath::new("/run/user/1000").unwrap()),
+                shm_dir: PosixPath::new("/run/shm").unwrap(),
+            },
+            RootLayout {
+                merged_usr: false,
+                runtime_dir: None,
+                shm_dir: PosixPath::new("/dev/shm").unwrap(),
+            },
+        ];
+        for layout in layouts {
+            for home in ["/home/abuild", "/tmp/abuild", "/var/lib/build/home"] {
+                let root = RootSpec::new(
+                    PathBuf::from("/srv/root"),
+                    "buildhost",
+                    BuildUser::new(
+                        "abuild",
+                        1000,
+                        1000,
+                        PosixPath::new(home).unwrap(),
+                        PosixPath::new("/bin/sh").unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+                .with_layout(layout.clone());
+                let plan = RootLayoutPlan::new(&root).unwrap();
+                for (index, dir) in plan.dirs.iter().enumerate() {
+                    let parts: Vec<&str> = dir.relative.split('/').collect();
+                    for end in 1..parts.len() {
+                        let ancestor = parts[..end].join("/");
+                        assert!(
+                            plan.dirs[..index]
+                                .iter()
+                                .any(|planned| planned.relative == ancestor),
+                            "{ancestor} of {} not planned earlier in {:?}",
+                            dir.relative,
+                            plan.dirs
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn legacy_layout_is_representable_in_the_plan() {
         let root = root_spec("/srv/root").with_layout(RootLayout::legacy());
         let plan = RootPrepPlan::new(&root).unwrap();
@@ -4627,6 +4711,12 @@ mod tests {
     #[test]
     fn prepare_root_creates_layout_and_accounts_idempotently() {
         let temp = TempRoot::new("prep");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(&temp.0).unwrap();
+            std::fs::set_permissions(&temp.0, std::fs::Permissions::from_mode(0o2777)).unwrap();
+        }
         let root = RootSpec::new(
             temp.0.clone(),
             "buildhost",
@@ -4636,6 +4726,12 @@ mod tests {
         .with_layout(RootLayout::legacy());
         let metrics = Metrics::new();
         let report = prepare_root(&root, &metrics).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&temp.0).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o755, "reused root sanitizes");
+        }
         assert_eq!(report.user, AccountOutcome::Created);
         assert_eq!(report.group, AccountOutcome::Created);
         assert!(report.created_dirs > 0);
@@ -4666,6 +4762,33 @@ mod tests {
 
         let report = prepare_root(&root, &metrics).unwrap();
         assert_eq!(report.user, AccountOutcome::Existing);
+        // A home nested under tmp must not sanitize the
+        // planned tmp mode away.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp_root = TempRoot::new("tmp-home");
+            let tmp_home = RootSpec::new(
+                tmp_root.0.clone(),
+                "buildhost",
+                BuildUser::new(
+                    "abuild",
+                    1000,
+                    1000,
+                    PosixPath::new("/tmp/abuild").unwrap(),
+                    PosixPath::new("/bin/sh").unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            prepare_root(&tmp_home, &Metrics::new()).unwrap();
+            let mode = std::fs::metadata(tmp_root.0.join("tmp"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, 0o1777);
+        }
         assert_eq!(report.group, AccountOutcome::Existing);
         assert_eq!(report.created_dirs, 0);
         assert_eq!(report.written_files, 0);
@@ -5285,7 +5408,13 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
+    // Unreadable owner files normalize through the
+    // Linux path handle, so preparation reads and
+    // rewrites them. Other Unix systems have no
+    // metadata-only handle: preparation fails closed
+    // unsupported with the files untouched, modelled
+    // by the companion test below.
+    #[cfg(all(unix, target_os = "linux"))]
     #[test]
     fn prepare_root_reads_unreadable_engine_and_account_files() {
         use std::os::unix::fs::PermissionsExt;
@@ -5348,6 +5477,48 @@ mod tests {
                 .mode()
                 & 0o7777;
             assert_eq!(mode, 0o000, "{file}");
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn prepare_root_unreadable_files_fail_closed_unsupported() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempRoot::new("unreadable-unsupported");
+        std::fs::create_dir_all(temp.0.join("etc")).unwrap();
+        for (file, contents) in [
+            ("etc/passwd", "root:x:0:0:root:/root:/bin/sh\n"),
+            ("etc/group", "root:x:0:\n"),
+            ("etc/hostname", "old\n"),
+            ("etc/hosts", "old\n"),
+        ] {
+            std::fs::write(temp.0.join(file), contents).unwrap();
+            std::fs::set_permissions(temp.0.join(file), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+        }
+        let root = RootSpec::new(
+            temp.0.clone(),
+            "buildhost",
+            BuildUser::abuild(1000, 1000).unwrap(),
+        )
+        .unwrap();
+        // A privileged process reads mode-000 files
+        // normally; only the unprivileged contract is
+        // pinned here.
+        match prepare_root(&root, &Metrics::new()) {
+            Ok(_) => {}
+            Err(PrepError::Io { kind, .. }) => {
+                assert_eq!(kind, std::io::ErrorKind::Unsupported);
+                for file in ["etc/passwd", "etc/group", "etc/hostname", "etc/hosts"] {
+                    let mode = std::fs::metadata(temp.0.join(file))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o7777;
+                    assert_eq!(mode, 0o000, "{file} untouched");
+                }
+            }
+            Err(other) => panic!("unexpected prepare_root error: {other:?}"),
         }
     }
 

@@ -113,6 +113,7 @@ const DEV_NODES: [&str; 6] = ["null", "zero", "full", "random", "urandom", "tty"
 #[cfg(unix)]
 fn ensure_dir_no_symlink(root: &std::path::Path, rel: &std::path::Path) -> Result<PathBuf, String> {
     let mut current = root.to_owned();
+    let mut prefix = PathBuf::new();
     for component in rel.components() {
         let std::path::Component::Normal(name) = component else {
             return Err(format!(
@@ -121,14 +122,15 @@ fn ensure_dir_no_symlink(root: &std::path::Path, rel: &std::path::Path) -> Resul
             ));
         };
         current.push(name);
-        match std::fs::symlink_metadata(&current) {
+        prefix.push(name);
+        let created = match std::fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(format!(
                     "build ownership hand-over refuses symlinked path {}",
                     current.display()
                 ));
             }
-            Ok(metadata) if metadata.is_dir() => {}
+            Ok(metadata) if metadata.is_dir() => false,
             Ok(_) => {
                 return Err(format!(
                     "build ownership hand-over refuses non-directory {}",
@@ -136,12 +138,13 @@ fn ensure_dir_no_symlink(root: &std::path::Path, rel: &std::path::Path) -> Resul
                 ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&current).map_err(|error| {
+                buildcrab_core::create_dir_capped(&current).map_err(|error| {
                     format!(
                         "build ownership hand-over cannot create {}: {error}",
                         current.display()
                     )
                 })?;
+                true
             }
             Err(error) => {
                 return Err(format!(
@@ -149,7 +152,15 @@ fn ensure_dir_no_symlink(root: &std::path::Path, rel: &std::path::Path) -> Resul
                     current.display()
                 ));
             }
-        }
+        };
+        buildcrab_core::ensure_root_component_mode(&prefix, &current, created, None).map_err(
+            |error| {
+                format!(
+                    "build ownership hand-over cannot set mode on {}: {error}",
+                    current.display()
+                )
+            },
+        )?;
     }
     Ok(current)
 }
@@ -211,12 +222,11 @@ fn prepare_dev_and_proc(root: &std::path::Path) -> Result<(), String> {
     let dev = ensure_dir_no_symlink(root, std::path::Path::new("dev"))?;
     let proc = ensure_dir_no_symlink(root, std::path::Path::new("proc"))?;
     for dir in [&dev, &proc] {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).map_err(|error| {
-            format!(
-                "build ownership hand-over cannot chmod {}: {error}",
-                dir.display()
-            )
-        })?;
+        // ensure_dir_no_symlink already applied the mode
+        // policy (created pins, existing restrictive mode
+        // preserved stripped of unsafe bits); a second
+        // unconditional pin would widen a reused private
+        // dev and override the planned proc mode.
         // Root-owned, so the build user cannot replace entries
         // between steps; a non-root engine cannot chroot steps
         // anyway and the helper refuses there.
@@ -240,7 +250,6 @@ fn prepare_dev_and_proc(root: &std::path::Path) -> Result<(), String> {
         let path = dev.join(name);
         // Mode changes happen on the opened descriptor for
         // plain placeholders, never by path after a check.
-        let mut chmodded = false;
         match std::fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let file = std::fs::OpenOptions::new()
@@ -260,7 +269,6 @@ fn prepare_dev_and_proc(root: &std::path::Path) -> Result<(), String> {
                             path.display()
                         )
                     })?;
-                chmodded = true;
             }
             Err(error) => {
                 return Err(format!(
@@ -335,7 +343,6 @@ fn prepare_dev_and_proc(root: &std::path::Path) -> Result<(), String> {
                             path.display()
                         )
                     })?;
-                chmodded = true;
             }
             Ok(_) => {
                 return Err(format!(
@@ -347,18 +354,10 @@ fn prepare_dev_and_proc(root: &std::path::Path) -> Result<(), String> {
         // The bind mount carries the host node's mode; the
         // target mode only matters if the bind is refused, in
         // which case the step does not run. Plain placeholders
-        // were chmodded on their descriptor above; only a
-        // real device node reaches the path chmod.
-        if !chmodded {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).map_err(
-                |error| {
-                    format!(
-                        "build ownership hand-over cannot chmod {}: {error}",
-                        path.display()
-                    )
-                },
-            )?;
-        }
+        // were chmodded on their descriptor above. A real
+        // device node is never opened or chmodded here:
+        // opening it invokes the driver even non-blocking,
+        // and the bind supplies the mode.
     }
     for (name, target) in [
         ("fd", "../proc/self/fd"),
@@ -2143,6 +2142,31 @@ mod tests {
                 error.message.contains("not absolute"),
                 "{root:?}: {}",
                 error.message
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hand_over_preserves_existing_dev_and_proc_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (name, mode) in [("dev", 0o700), ("proc", 0o555)] {
+            std::fs::create_dir(root.join(name)).unwrap();
+            std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+        prepare_dev_and_proc(root).unwrap();
+        for (name, mode) in [("dev", 0o700), ("proc", 0o555)] {
+            assert_eq!(
+                std::fs::metadata(root.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                mode,
+                "{name} must not be widened by hand-over"
             );
         }
     }

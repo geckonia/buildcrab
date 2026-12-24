@@ -1273,7 +1273,13 @@ struct SourceView {
 }
 
 fn source_view(sources: &Path) -> Result<SourceView, String> {
-    scan_source_tree(sources)?;
+    // The copy decision rests on the entries and service-name
+    // stripping only: the source root is a container whose
+    // mode staging never propagates (stage_source_tree walks
+    // the entries and creates its own destination
+    // directories), so a private 0o700 root with normalized
+    // entries needs no temporary copy.
+    let needs_normalize = scan_source_tree(sources)?;
     let entries: Vec<_> = fs::read_dir(sources)
         .map_err(|error| format!("cannot read source tree {}: {error}", sources.display()))?
         .collect::<Result<_, _>>()
@@ -1281,7 +1287,7 @@ fn source_view(sources: &Path) -> Result<SourceView, String> {
     let needs_strip = entries
         .iter()
         .any(|entry| strip_service_prefix_os(&entry.file_name()) != entry.file_name());
-    if !needs_strip {
+    if !needs_strip && !needs_normalize {
         return Ok(SourceView {
             path: sources.to_owned(),
             _temp: None,
@@ -1291,6 +1297,8 @@ fn source_view(sources: &Path) -> Result<SourceView, String> {
         .prefix("buildcrab-sources-")
         .tempdir()
         .map_err(|error| format!("cannot create source view: {error}"))?;
+    buildcrab_core::make_dir_private(temp.path())
+        .map_err(|error| format!("cannot set mode on {}: {error}", temp.path().display()))?;
     copy_tree_stripped(sources, temp.path(), true)?;
     Ok(SourceView {
         path: temp.path().to_owned(),
@@ -1298,8 +1306,12 @@ fn source_view(sources: &Path) -> Result<SourceView, String> {
     })
 }
 
-/// Refuse symlinks and non-regular entries anywhere in the tree.
-fn scan_source_tree(dir: &Path) -> Result<(), String> {
+/// Refuse symlinks and non-regular entries anywhere in the
+/// tree. Reports whether any mode differs from the normalized
+/// source mode, so the view copies instead of exposing the
+/// caller's modes.
+fn scan_source_tree(dir: &Path) -> Result<bool, String> {
+    let mut needs_normalize = false;
     for entry in
         fs::read_dir(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))?
     {
@@ -1313,15 +1325,67 @@ fn scan_source_tree(dir: &Path) -> Result<(), String> {
                 entry.path().display()
             ));
         } else if file_type.is_dir() {
-            scan_source_tree(&entry.path())?;
-        } else if !file_type.is_file() {
+            needs_normalize |= mode_needs_normalize(&entry.path(), true)?;
+            needs_normalize |= scan_source_tree(&entry.path())?;
+        } else if file_type.is_file() {
+            needs_normalize |= mode_needs_normalize(&entry.path(), false)?;
+        } else {
             return Err(format!(
                 "source tree entry {} is not a regular file or directory",
                 entry.path().display()
             ));
         }
     }
-    Ok(())
+    Ok(needs_normalize)
+}
+
+fn mode_needs_normalize(path: &Path, is_dir: bool) -> Result<bool, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)
+            .map_err(|error| format!("cannot stat {}: {error}", path.display()))?
+            .permissions()
+            .mode()
+            & 0o7777;
+        Ok(mode != normalized_source_mode(mode, is_dir))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, is_dir);
+        Ok(false)
+    }
+}
+
+/// The one normalized source mode calculation, shared by
+/// the scan fast path and the copy path so they cannot
+/// disagree: directories and executable files 0o755,
+/// other files 0o644. Special bits never survive.
+#[cfg(unix)]
+fn normalized_source_mode(mode: u32, is_dir: bool) -> u32 {
+    if is_dir || mode & 0o111 != 0 {
+        0o755
+    } else {
+        0o644
+    }
+}
+
+/// Normalized mode for one staged source file.
+fn normalized_source_file_mode(source: &Path) -> Result<u32, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let source_mode = fs::metadata(source)
+            .map_err(|error| format!("cannot stat {}: {error}", source.display()))?
+            .permissions()
+            .mode();
+        Ok(normalized_source_mode(source_mode, false))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = source;
+        Ok(0o644)
+    }
 }
 
 /// Copy the tree, stripping `_service:` prefixes at the top level
@@ -1354,11 +1418,12 @@ fn copy_tree_stripped(from: &Path, to: &Path, top_level: bool) -> Result<(), Str
                 entry.path().display()
             ));
         } else if file_type.is_dir() {
-            fs::create_dir_all(&target)
-                .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
+            buildcrab_core::ensure_staged_dir(&target)
+                .map_err(|error| format!("cannot ensure {}: {error}", target.display()))?;
             copy_tree_stripped(&entry.path(), &target, false)?;
         } else if file_type.is_file() {
-            fs::copy(entry.path(), &target)
+            let mode = normalized_source_file_mode(&entry.path())?;
+            buildcrab_core::copy_file_masked(&entry.path(), &target, mode)
                 .map_err(|error| format!("cannot stage {}: {error}", entry.path().display()))?;
         } else {
             return Err(format!(
@@ -2298,6 +2363,9 @@ fn write_plain_file_relative(base: &Path, rel: &Path, bytes: &[u8]) -> Result<()
             Ok(stat) if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_dir() => {
                 return Err(format!("{} is a directory", path.display()));
             }
+            Ok(stat) if !rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file() => {
+                return Err(format!("{} is not a plain file", path.display()));
+            }
             Ok(_) | Err(rustix::io::Errno::NOENT) => {}
             Err(error) => {
                 return Err(format!("cannot stat {}: {error}", path.display()));
@@ -2320,12 +2388,17 @@ fn write_plain_file_relative(base: &Path, rel: &Path, bytes: &[u8]) -> Result<()
             &dir,
             temp_name.as_str(),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o644),
+            Mode::from_raw_mode(0o600),
         )
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
         let mut temp = fs::File::from(fd);
+        // Private while writing; the published mode is
+        // set on the descriptor before the rename.
         let written = temp
             .write_all(bytes)
+            .and_then(|()| {
+                rustix::fs::fchmod(&temp, Mode::from_raw_mode(0o644)).map_err(std::io::Error::from)
+            })
             .and_then(|()| temp.sync_all())
             .map_err(|error| format!("cannot write {}: {error}", path.display()));
         drop(temp);
@@ -2375,6 +2448,33 @@ fn copy_plain_file_relative(
     {
         use rustix::fs::{AtFlags, Mode, OFlags};
         use std::io::Read;
+        // A pre-existing special-bit destination must not
+        // survive a refusal below (missing source, size or
+        // digest mismatch); a plain older destination stands.
+        let dest_parent = dest_rel.parent().unwrap_or_else(|| Path::new(""));
+        let dest_name = dest_rel.file_name().ok_or_else(|| {
+            format!(
+                "destination {} is not a plain relative path",
+                dest_rel.display()
+            )
+        })?;
+        let dest_dir = open_dir_relative(base, dest_parent)?;
+        if let Some(dest_dir) = &dest_dir {
+            match rustix::fs::statat(dest_dir, dest_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat)
+                    if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file()
+                        && stat.st_mode & 0o7000 != 0 =>
+                {
+                    rustix::fs::unlinkat(dest_dir, dest_name, AtFlags::empty()).map_err(
+                        |error| format!("cannot replace {}: {error}", dest_rel.display()),
+                    )?;
+                }
+                Ok(_) | Err(rustix::io::Errno::NOENT) => {}
+                Err(error) => {
+                    return Err(format!("cannot stat {}: {error}", dest_rel.display()));
+                }
+            }
+        }
         let src_parent = src_rel.parent().unwrap_or_else(|| Path::new(""));
         let src_name = src_rel.file_name().ok_or_else(|| {
             format!(
@@ -2427,20 +2527,19 @@ fn copy_plain_file_relative(
                 metadata.len()
             ));
         }
-        let dest_parent = dest_rel.parent().unwrap_or_else(|| Path::new(""));
-        let dest_name = dest_rel.file_name().ok_or_else(|| {
-            format!(
-                "destination {} is not a plain relative path",
-                dest_rel.display()
-            )
-        })?;
-        let Some(dest_dir) = open_dir_relative(base, dest_parent)? else {
+        let Some(dest_dir) = dest_dir else {
             return Err(format!(
                 "cannot stage artifact {} to {}: destination directory is absent",
                 src_rel.display(),
                 dest_rel.display()
             ));
         };
+        // The collection destination is build-user-owned
+        // staging, not a caller file: a symlink or other
+        // non-regular name there is replaced as a name by
+        // the rename publish in the pinned directory, and
+        // its target is never written through. Only a
+        // directory refuses.
         match rustix::fs::statat(&dest_dir, dest_name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_dir() => {
                 return Err(format!("{} is a directory", dest_rel.display()));
@@ -2464,7 +2563,7 @@ fn copy_plain_file_relative(
             &dest_dir,
             temp_name.as_str(),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o644),
+            Mode::from_raw_mode(0o600),
         )
         .map_err(|error| {
             format!(
@@ -2503,7 +2602,7 @@ fn copy_plain_file_relative(
             }
             use std::os::unix::fs::PermissionsExt;
             temp.set_permissions(fs::Permissions::from_mode(
-                metadata.permissions().mode() & 0o7777,
+                metadata.permissions().mode() & 0o777,
             ))
             .and_then(|()| temp.sync_all())
             .map_err(|error| {
@@ -2622,7 +2721,10 @@ fn copy_plain_file_relative(
                 )
             })?;
             drop(temp_file);
-            remove_file_no_follow(&dest)?;
+            // `fs::rename` replaces an existing regular
+            // file on Windows as on Unix: never remove
+            // the destination first, so a failed publish
+            // leaves the old file standing.
             fs::rename(&temp, &dest).map_err(|error| {
                 format!(
                     "cannot stage artifact {} to {}: {error}",
@@ -2689,19 +2791,27 @@ fn read_build_meta(root: &Path) -> Result<Option<Vec<u8>>, String> {
 /// canonicalized, so existing ancestors are already resolved.
 fn ensure_root_dir(root: &Path) -> Result<(), String> {
     match fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
-            "refusing to use symlinked build root {}",
-            root.display()
-        )),
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(format!("build root {} is not a directory", root.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir_all(root)
-            .map_err(|error| format!("cannot create build root {}: {error}", root.display())),
-        Err(error) => Err(format!(
-            "cannot stat build root {}: {error}",
-            root.display()
-        )),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to use symlinked build root {}",
+                root.display()
+            ));
+        }
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(format!("build root {} is not a directory", root.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            buildcrab_core::create_dir_all_leaf_pinned(root)
+                .map_err(|error| format!("cannot create build root {}: {error}", root.display()))?
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot stat build root {}: {error}",
+                root.display()
+            ));
+        }
     }
+    buildcrab_core::sanitize_dir_mode(root)
+        .map_err(|error| format!("cannot set mode on build root {}: {error}", root.display()))
 }
 
 /// Ensure `root/rel` exists as a directory, refusing any symlinked
@@ -2709,6 +2819,7 @@ fn ensure_root_dir(root: &Path) -> Result<(), String> {
 fn ensure_dir_no_symlink(root: &Path, rel: &Path) -> Result<PathBuf, String> {
     ensure_root_dir(root)?;
     let mut current = root.to_owned();
+    let mut prefix = PathBuf::new();
     for component in rel.components() {
         let Component::Normal(name) = component else {
             return Err(format!(
@@ -2717,14 +2828,15 @@ fn ensure_dir_no_symlink(root: &Path, rel: &Path) -> Result<PathBuf, String> {
             ));
         };
         current.push(name);
-        match fs::symlink_metadata(&current) {
+        prefix.push(name);
+        let created = match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(format!(
                     "refusing to write through symlinked path {}",
                     current.display()
                 ));
             }
-            Ok(metadata) if metadata.is_dir() => {}
+            Ok(metadata) if metadata.is_dir() => false,
             Ok(_) => {
                 return Err(format!(
                     "{} exists and is not a directory",
@@ -2732,13 +2844,22 @@ fn ensure_dir_no_symlink(root: &Path, rel: &Path) -> Result<PathBuf, String> {
                 ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&current)
+                buildcrab_core::create_dir_capped(&current)
                     .map_err(|error| format!("cannot create {}: {error}", current.display()))?;
+                true
             }
             Err(error) => {
                 return Err(format!("cannot stat {}: {error}", current.display()));
             }
-        }
+        };
+        // Created components pin 0o755; existing components
+        // (a restrictive usr/src) keep their mode, stripped
+        // of unsafe bits, never widened. `tmp` takes the
+        // runner's planned 0o1777; with no shm
+        // configuration here, no other component keeps an
+        // existing 0o1777.
+        buildcrab_core::ensure_root_component_mode(&prefix, &current, created, None)
+            .map_err(|error| format!("cannot set mode on {}: {error}", current.display()))?;
     }
     Ok(current)
 }
@@ -2767,20 +2888,24 @@ fn ensure_dir_recorded(
 /// and without truncating a hardlinked target through to another
 /// name for the same inode: the atomic rename replaces the name.
 fn write_file_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    atomic_write_no_symlink(path, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o644))
-            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    }
-    Ok(())
+    // Mode 0o644 lands on the temp handle before the
+    // rename publishes it: no pathname chmod after the
+    // persist for a swapped name to redirect.
+    atomic_write_no_symlink_mode(path, bytes, Some(0o644))
 }
 
 /// Write a file atomically (temporary file in the same directory,
 /// renamed over the target), refusing a symlinked target instead
 /// of writing through it.
 fn atomic_write_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_write_no_symlink_mode(path, bytes, None)
+}
+
+fn atomic_write_no_symlink_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(format!(
@@ -2791,7 +2916,17 @@ fn atomic_write_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
         Ok(metadata) if metadata.is_dir() => {
             return Err(format!("{} is a directory", path.display()));
         }
-        _ => {}
+        // Rename publish must not destroy a FIFO or other
+        // non-regular destination, and a stat failure is
+        // not absence.
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(format!("{} is not a plain file", path.display()));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!("cannot stat {}: {error}", path.display()));
+        }
     }
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -2800,7 +2935,20 @@ fn atomic_write_no_symlink(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut temp = tempfile::NamedTempFile::new_in(parent)
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     temp.write_all(bytes)
-        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    // Mode before sync: the sync covers the final
+    // metadata as well as the bytes.
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    temp.as_file()
+        .sync_all()
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     temp.persist(path)
         .map_err(|error| format!("cannot write {}: {}", path.display(), error.error))?;
@@ -3921,14 +4069,21 @@ struct StagedInputs {
 }
 
 fn stage_file(from: &Path, to: &Path) -> Result<(), String> {
-    if let Some(parent) = to.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    if let Some(parent) = to.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        // Created staging parents pin 0o755; a pre-existing
+        // restrictive parent is never widened.
+        buildcrab_core::ensure_staged_dir(parent)
+            .map_err(|error| format!("cannot ensure {}: {error}", parent.display()))?;
     }
-    if to.exists() {
-        // An existing target is the same input only when it
-        // is the same file; a different file at the staged
-        // name refuses instead of silently substituting.
+    if fs::symlink_metadata(to).is_ok() {
+        // An existing target is the same input only when
+        // it is the same plain file without special
+        // bits; a different file at the staged name
+        // refuses instead of silently substituting, and
+        // a symlink name refuses instead of standing as
+        // a link. The one same-inode exception is a
+        // plain special-bit target: staging copy-replaces
+        // it stripped below.
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -3938,10 +4093,19 @@ fn stage_file(from: &Path, to: &Path) -> Result<(), String> {
                 }
                 _ => false,
             };
-            if same {
+            let plain_target = fs::symlink_metadata(to)
+                .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink());
+            if same && plain_target && !buildcrab_core::has_special_bits(to) {
                 return Ok(());
             }
+            if !(same && plain_target) {
+                return Err(format!(
+                    "staged input {} already exists with different content; refusing",
+                    to.display()
+                ));
+            }
         }
+        #[cfg(not(unix))]
         return Err(format!(
             "staged input {} already exists with different content; refusing",
             to.display()
@@ -3951,14 +4115,33 @@ fn stage_file(from: &Path, to: &Path) -> Result<(), String> {
     // trees are large, read-only inputs, and linking preserves
     // file identity for unchanged and sccache-archive checks.
     // A cross-filesystem staging directory falls back to copy.
-    if fs::hard_link(from, to).is_err() {
-        fs::copy(from, to).map_err(|error| format!("cannot stage {}: {error}", from.display()))?;
+    // A hard link shares the source inode, so special bits
+    // would survive staging; those inputs copy and strip.
+    // A symlink input copies its referent: hardlinking
+    // links the symlink itself on Linux, and a relative
+    // link would dangle in the staging tree.
+    let plain_source = fs::symlink_metadata(from)
+        .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink());
+    // The linked candidate is validated no-follow before
+    // it publishes at the staged name, so a source
+    // swapped to a symlink or special-bit file after the
+    // type check copies instead of staging the link.
+    let linked = plain_source
+        && !buildcrab_core::has_special_bits(from)
+        && buildcrab_core::hard_link_no_replace(from, to)
+            .map_err(|error| format!("cannot stage {}: {error}", from.display()))?;
+    if !linked {
+        let mode = buildcrab_core::masked_file_mode(from)
+            .map_err(|error| format!("cannot stat {}: {error}", from.display()))?;
+        buildcrab_core::copy_file_masked(from, to, mode)
+            .map_err(|error| format!("cannot stage {}: {error}", from.display()))?;
     }
     Ok(())
 }
 
 fn stage_tree(from: &Path, to: &Path) -> Result<(), String> {
-    fs::create_dir_all(to).map_err(|error| format!("cannot create {}: {error}", to.display()))?;
+    buildcrab_core::ensure_staged_dir(to)
+        .map_err(|error| format!("cannot ensure {}: {error}", to.display()))?;
     for entry in
         fs::read_dir(from).map_err(|error| format!("cannot read {}: {error}", from.display()))?
     {
@@ -4103,6 +4286,8 @@ fn stage_worker_inputs(
         .prefix("buildcrab-worker-inputs-")
         .tempdir()
         .map_err(|error| format!("cannot create worker input staging directory: {error}"))?;
+    buildcrab_core::make_dir_private(temp.path())
+        .map_err(|error| format!("cannot set mode on {}: {error}", temp.path().display()))?;
     match physical_path(temp.path()) {
         Ok(path) if path.starts_with(root) => {
             return Err("temporary directory is inside the build root; refusing".to_owned());
@@ -5192,6 +5377,8 @@ fn merge_oldpackages(
         .prefix("buildcrab-oldpackages-")
         .tempdir()
         .map_err(|error| format!("cannot create merged oldpackages directory: {error}"))?;
+    buildcrab_core::make_dir_private(temp.path())
+        .map_err(|error| format!("cannot set mode on {}: {error}", temp.path().display()))?;
     for dir in dirs {
         copy_tree(dir, temp.path(), exclude_archive)?;
     }
@@ -5216,20 +5403,15 @@ fn copy_tree(from: &Path, to: &Path, exclude_archive: bool) -> Result<(), String
             .file_type()
             .map_err(|error| format!("cannot stat {}: {error}", entry.path().display()))?;
         if file_type.is_dir() && !file_type.is_symlink() {
-            match fs::symlink_metadata(&target) {
-                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-                Ok(_) => {
-                    return Err(format!(
-                        "oldpackages entry {} collides with {}; refusing",
-                        entry.path().display(),
-                        target.display()
-                    ));
-                }
-                Err(_) => {
-                    fs::create_dir_all(&target)
-                        .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
-                }
-            }
+            // Merged into an existing directory keeps its
+            // restrictive mode; only created ones pin 0o755.
+            buildcrab_core::ensure_staged_dir(&target).map_err(|error| {
+                format!(
+                    "oldpackages entry {} collides with {}: {error}",
+                    entry.path().display(),
+                    target.display()
+                )
+            })?;
             copy_tree(&entry.path(), &target, false)?;
         } else if file_type.is_file() && !file_type.is_symlink() {
             if target.exists() {
@@ -5239,7 +5421,9 @@ fn copy_tree(from: &Path, to: &Path, exclude_archive: bool) -> Result<(), String
                     target.display()
                 ));
             }
-            fs::copy(entry.path(), &target)
+            let mode = buildcrab_core::masked_file_mode(&entry.path())
+                .map_err(|error| format!("cannot stat {}: {error}", entry.path().display()))?;
+            buildcrab_core::copy_file_masked(&entry.path(), &target, mode)
                 .map_err(|error| format!("cannot copy {}: {error}", entry.path().display()))?;
         } else {
             return Err(format!(
@@ -5459,9 +5643,14 @@ fn write_layout(
                     .map_err(|error| format!("cannot replace {}: {error}", target.display()))?;
             }
             Ok(_) => remove_file_no_follow(&target)?,
-            Err(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("cannot stat {}: {error}", target.display()));
+            }
         }
-        fs::create_dir_all(&target)
+        // The helper pins directories it creates and leaves
+        // a race-created one intact; no extra pin here.
+        buildcrab_core::create_dir_all_pinned_created(&target)
             .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
         copy_tree(&context.oldpackages[index], &target, false)?;
         let _ = dir;
@@ -5927,7 +6116,10 @@ fn write_log(
             // else. The root exists; the log file itself is
             // symlink-checked by the atomic write.
         } else {
-            fs::create_dir_all(parent).map_err(|error| {
+            // Caller-owned log directory outside the
+            // managed root: honor the caller's umask,
+            // never pin staging 0o755.
+            buildcrab_core::create_dir_all_caller(parent).map_err(|error| {
                 format!("cannot create log directory {}: {error}", parent.display())
             })?;
         }
@@ -7473,6 +7665,16 @@ mod tests {
         assert!(error.contains(rpm_path), "{error}");
         assert!(error.contains("missing"), "{error}");
         assert_eq!(fs::read(&dest).unwrap(), b"older");
+        // A special-bit older destination does not survive
+        // the refusal.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o4755)).unwrap();
+            let error = stage_rpm_artifacts(&root, &verdict, &mut chown).unwrap_err();
+            assert!(error.contains("missing"), "{error}");
+            assert!(!dest.exists());
+        }
     }
 
     #[cfg(unix)]
@@ -8418,6 +8620,172 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn staging_normalizes_and_strips_special_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(sources.join("sub")).unwrap();
+        fs::write(sources.join("plain.txt"), "x").unwrap();
+        fs::write(sources.join("tool.sh"), "x").unwrap();
+        fs::set_permissions(
+            sources.join("plain.txt"),
+            fs::Permissions::from_mode(0o7777),
+        )
+        .unwrap();
+        fs::set_permissions(sources.join("tool.sh"), fs::Permissions::from_mode(0o4755)).unwrap();
+        fs::set_permissions(sources.join("sub"), fs::Permissions::from_mode(0o2777)).unwrap();
+        let view = source_view(&sources).unwrap();
+        // The enclosing temp container stays private whatever
+        // the umask: normalized entries inside it are not
+        // exposed through a shared temp parent.
+        assert_eq!(mode_of(&view.path), 0o700);
+        assert_eq!(mode_of(&view.path.join("plain.txt")), 0o755);
+        assert_eq!(mode_of(&view.path.join("tool.sh")), 0o755);
+        assert_eq!(mode_of(&view.path.join("sub")), 0o755);
+        fs::write(sources.join("data.txt"), "x").unwrap();
+        fs::set_permissions(sources.join("data.txt"), fs::Permissions::from_mode(0o2600)).unwrap();
+        fs::set_permissions(&sources, fs::Permissions::from_mode(0o700)).unwrap();
+        let view = source_view(&sources).unwrap();
+        assert_eq!(mode_of(&view.path), 0o700);
+        assert_eq!(mode_of(&view.path.join("data.txt")), 0o644);
+        // A private source root with fully normalized entries
+        // needs no copy: the container mode is never
+        // propagated, staging walks the entries only.
+        let normalized = dir.path().join("normalized");
+        fs::create_dir_all(normalized.join("sub")).unwrap();
+        fs::write(normalized.join("data.txt"), "x").unwrap();
+        fs::write(normalized.join("sub/inner.txt"), "x").unwrap();
+        fs::set_permissions(
+            normalized.join("data.txt"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        fs::set_permissions(
+            normalized.join("sub/inner.txt"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        fs::set_permissions(normalized.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&normalized, fs::Permissions::from_mode(0o700)).unwrap();
+        let view = source_view(&normalized).unwrap();
+        assert_eq!(view.path, normalized);
+        assert_eq!(mode_of(&normalized), 0o700);
+        // Worker-input staging strips instead of linking a
+        // special-bit input; plain rwx bits survive.
+        let staged = dir.path().join("pkgs/tool");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o2775)).unwrap();
+        stage_file(&sources.join("tool.sh"), &staged).unwrap();
+        assert_eq!(mode_of(&dir.path().join("pkgs")), 0o755);
+        assert_eq!(mode_of(&staged), 0o755);
+        assert_eq!(mode_of(&sources.join("tool.sh")), 0o4755);
+        // A pre-existing restrictive staging parent is never
+        // widened by staging into it.
+        let private_parent = dir.path().join("private-pkgs");
+        fs::create_dir(&private_parent).unwrap();
+        fs::set_permissions(&private_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        stage_file(&sources.join("tool.sh"), &private_parent.join("tool")).unwrap();
+        assert_eq!(mode_of(&private_parent), 0o700);
+        // A symlink input copies its referent instead of
+        // hardlinking the symlink itself (a relative link
+        // would dangle in the staging tree).
+        fs::write(dir.path().join("real-tool"), "x").unwrap();
+        let link_input = dir.path().join("link-tool");
+        std::os::unix::fs::symlink("real-tool", &link_input).unwrap();
+        let link_staged = dir.path().join("pkgs/link-tool");
+        stage_file(&link_input, &link_staged).unwrap();
+        let staged_meta = fs::symlink_metadata(&link_staged).unwrap();
+        assert!(staged_meta.is_file() && !staged_meta.file_type().is_symlink());
+        // A dependency link resolving to a non-regular
+        // referent refuses promptly instead of blocking
+        // on open; symlink-to-regular above still stages.
+        let fifo = dir.path().join("fifo-input");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let fifo_link = dir.path().join("link-fifo");
+        std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+        assert!(stage_file(&fifo_link, &dir.path().join("pkgs/fifo-tool")).is_err());
+        assert!(!dir.path().join("pkgs/fifo-tool").exists());
+        // An existing staged name already linking to a
+        // special-bit source is not the same input for
+        // staging purposes: it copy-replaces stripped
+        // instead of keeping the special bits.
+        let special_staged = dir.path().join("pkgs/special-tool");
+        fs::hard_link(sources.join("tool.sh"), &special_staged).unwrap();
+        stage_file(&sources.join("tool.sh"), &special_staged).unwrap();
+        assert_eq!(mode_of(&special_staged), 0o755);
+        assert_eq!(mode_of(&sources.join("tool.sh")), 0o4755);
+        // A staged name that is a symlink to the source
+        // refuses instead of standing as a link.
+        let symlink_staged = dir.path().join("pkgs/symlink-tool");
+        std::os::unix::fs::symlink(sources.join("tool.sh"), &symlink_staged).unwrap();
+        assert!(stage_file(&sources.join("tool.sh"), &symlink_staged).is_err());
+        assert!(
+            fs::symlink_metadata(&symlink_staged)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // Atomic write never destroys a FIFO destination.
+        let fifo_dest = dir.path().join("fifo-dest");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo_dest)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(atomic_write_no_symlink(&fifo_dest, b"x").is_err());
+        assert!(!fs::symlink_metadata(&fifo_dest).unwrap().is_file());
+        // Oldpackages merge strips too, inside a private
+        // temp container.
+        let merged = dir.path().join("merged");
+        fs::create_dir_all(merged.join("sub")).unwrap();
+        fs::set_permissions(merged.join("sub"), fs::Permissions::from_mode(0o700)).unwrap();
+        copy_tree(&sources, &merged, false).unwrap();
+        assert_eq!(mode_of(&merged.join("sub")), 0o700);
+        assert_eq!(mode_of(&merged.join("tool.sh")), 0o755);
+        assert_eq!(mode_of(&merged.join("data.txt")), 0o600);
+        let (merged_temp, _guard) =
+            merge_oldpackages(std::slice::from_ref(&sources), false).unwrap();
+        assert_eq!(mode_of(&merged_temp), 0o700);
+        assert_eq!(mode_of(&merged_temp.join("data.txt")), 0o600);
+        // Ensured layout dirs pin 0o755 under a setgid root.
+        let layout = dir.path().join("layout");
+        fs::create_dir_all(&layout).unwrap();
+        fs::set_permissions(&layout, fs::Permissions::from_mode(0o2775)).unwrap();
+        let ensured = ensure_dir_no_symlink(&layout, Path::new("usr/src")).unwrap();
+        assert_eq!(mode_of(&layout.join("usr")), 0o755);
+        assert_eq!(mode_of(&ensured), 0o755);
+        // Existing restrictive components stay restrictive:
+        // only newly created directories pin 0o755, existing
+        // ones keep their mode with unsafe bits stripped.
+        fs::set_permissions(layout.join("usr"), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(&ensured, fs::Permissions::from_mode(0o750)).unwrap();
+        let packages = ensure_dir_no_symlink(&layout, Path::new("usr/src/packages")).unwrap();
+        assert_eq!(mode_of(&layout.join("usr")), 0o750);
+        assert_eq!(mode_of(&ensured), 0o750);
+        assert_eq!(mode_of(&packages), 0o755);
+        fs::set_permissions(&ensured, fs::Permissions::from_mode(0o2770)).unwrap();
+        ensure_dir_no_symlink(&layout, Path::new("usr/src/packages")).unwrap();
+        assert_eq!(mode_of(&ensured), 0o750);
+        // The root container itself sanitizes: reused special
+        // modes strip, restrictive modes survive.
+        fs::set_permissions(&layout, fs::Permissions::from_mode(0o7777)).unwrap();
+        ensure_root_dir(&layout).unwrap();
+        assert_eq!(mode_of(&layout), 0o755);
+        fs::set_permissions(&layout, fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_root_dir(&layout).unwrap();
+        assert_eq!(mode_of(&layout), 0o700);
+    }
+
     #[test]
     fn oldpackages_sccache_archive_single_plain_file_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -8950,6 +9318,17 @@ mod tests {
         let staged = stage_worker_inputs(&root, &recipe, &args, &env(dir.path()), None).unwrap();
         assert_eq!(staged.oldpackages.len(), 2);
         assert!(!staged.oldpackages[1].starts_with(&root));
+        // The worker-input temp container is private: staged
+        // copies are not exposed through a shared temp parent.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let temp = staged.temp.as_ref().unwrap().path();
+            assert_eq!(
+                fs::metadata(temp).unwrap().permissions().mode() & 0o7777,
+                0o700
+            );
+        }
         assert_eq!(
             fs::read_to_string(staged.oldpackages[1].join("demo.rpm")).unwrap(),
             "rpm"

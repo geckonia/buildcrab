@@ -10,12 +10,15 @@
 # baselibs, and genbuildreqs).
 # Apk has no harness dimension yet (#60) and is refused by
 # name. The deb/arch/flatpak repository and config shapes
-# follow the OBS user guide and are not yet proven against a
-# live instance; a wrong shape fails as a stock baseline
-# failure, never as a silent pass. Shape follows geectl's
-# tests/local_build_e2e/provision-fixture.sh; the difference is
-# that here the scheduler dispatches to a real worker instead of
-# the package being built locally.
+# follow the OBS user guide. On the smoke tier the stock
+# arm builds clean and the engine arm refuses the
+# unclaimed backend at init; the full-tier corpus on
+# those backends is local promotion evidence only. A wrong
+# shape fails as a stock baseline failure, never as a
+# silent pass. Shape follows
+# geectl's tests/local_build_e2e/provision-fixture.sh; the
+# difference is that here the scheduler dispatches to a real
+# worker instead of the package being built locally.
 #
 # Usage:
 #   GEECTL_LIVE_URL=http://127.0.0.1:3000 \

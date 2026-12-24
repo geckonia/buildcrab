@@ -9,10 +9,20 @@
 # then buildcrab engine arm, compared -- harness wiring and
 # comparison proof in minutes. The rpm leg gates; the
 # deb/arch/flatpak legs are report-only prep until their
-# backend is claimed (continue-on-error, artifacts still
-# uploaded), because an unclaimed engine refuses at init
-# and those legs diff by design. Claiming a backend flips
-# its leg to gating in the same change. Apk has no harness
+# backend is claimed, because an unclaimed engine refuses
+# at init and those legs diff by design. Report-only is
+# presentation, not a weaker assertion: the harness step
+# is continue-on-error and a verdict step
+# (tests/obs-harness/report-only-verdict.sh) neutralises
+# its failure only for the exact expected class -- a
+# well-formed report, stock baseline clean, no package
+# step failures, differences present. Any other harness
+# failure, and any setup or toolchain failure, fails the
+# leg; artifacts upload either way. The check name
+# carries the report-only suffix from the matrix gating
+# flag, so claiming a backend flips gating to true in
+# the same change and restores the plain name and hard
+# failure together. Apk has no harness
 # dimension yet (#60) and no matrix leg. The full corpus
 # dual-run is local promotion evidence, run on demand or
 # nightly on a local box with warm caches
@@ -79,8 +89,7 @@ jobs:
             gating: false
           - backend: flatpak
             gating: false
-    name: obs-harness (${{ matrix.backend }})
-    continue-on-error: ${{ !matrix.gating }}
+    name: ${{ format('obs-harness ({0}{1})', matrix.backend, !matrix.gating && ', report-only' || '') }}
     runs-on: ubuntu-latest
     # Quick smoke budget: provision, download-on-demand fetch,
     # engine build, and three tiny dual-run packages. The
@@ -129,9 +138,8 @@ jobs:
         # per case; the suite takes over five minutes on a
         # hosted runner; the exact-identity cases added
         # per-case provision runs past ten minutes. Once, on
-        # the gating rpm leg: the report-only legs must not
-        # mask a unit failure behind continue-on-error, nor
-        # repeat it.
+        # the gating rpm leg: the report-only legs need
+        # not repeat it.
         if: matrix.backend == 'rpm'
         timeout-minutes: 15
         run: |
@@ -188,6 +196,13 @@ jobs:
       - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
         timeout-minutes: 2
       - name: Run OBS harness
+        id: harness
+        # Report-only legs only: the verdict step below
+        # decides whether this failure is the expected
+        # unclaimed-engine class. Setup and toolchain
+        # steps carry no continue-on-error, so their
+        # failures fail every leg.
+        continue-on-error: ${{ !matrix.gating }}
         timeout-minutes: 18
         env:
           GEECTL_DIR: ${{ github.workspace }}/geectl
@@ -211,7 +226,7 @@ jobs:
       # hung daemon or frontend must not eat the job timeout
       # after the harness already failed inside its budget.
       - name: Collect harness diagnostics
-        if: failure() || cancelled()
+        if: failure() || cancelled() || steps.harness.outcome == 'failure'
         timeout-minutes: 2
         run: |
           timeout 10 docker ps -a || true
@@ -225,6 +240,17 @@ jobs:
           done
           echo "--- bs_dodup ---"
           timeout 30 docker exec buildcrab-stage2-backend-1 sh -c 'ls -la /srv/obs/dods/.failed/ 2>&1; cat /srv/obs/dods/.failed/* 2>/dev/null; tail -60 /srv/obs/log/bs_dodup.log 2>&1; df -h /srv/obs 2>&1' || true
+      # A failed report-only harness step is neutral only
+      # for the exact expected class; the verdict script
+      # fails the job closed on anything else and writes
+      # the report to the step summary either way.
+      - name: Report-only verdict
+        if: ${{ !cancelled() && !matrix.gating && steps.harness.outcome == 'failure' }}
+        timeout-minutes: 1
+        run: |
+          bash tests/obs-harness/report-only-verdict.sh \
+            ${{ matrix.backend }} \
+            tests/obs-harness/dualrun/dualrun-report.txt
       - name: List captures and snapshots
         if: always()
         timeout-minutes: 1

@@ -65,13 +65,19 @@ aggregates. The aux project names are single-sourced in
 `corpus/<backend>.conf` (`Type: dsc`/`arch`/`flatpak`;
 flatpak's is only the type/support lines, the Tumbleweed
 closure inherited through the repository path). These
-shapes are not yet proven against a live instance: the
-report-only CI legs currently fail at arm stand-up, where
-the download-on-demand payload wait never completes for
-the in-tree repo shapes, so no package evidence is
-attempted. A wrong shape fails as a stock baseline
-failure with the evidence in the report, never as a
-silent pass; no live proof is claimed here. Promotion per
+smoke-tier shapes are live-proven in CI: on each
+report-only leg the stock arm builds clean, the engine
+arm refuses the dispatched packages at init (arch and
+flatpak carry no modelled distro identity; deb refuses
+the buildconfig `Order:` line), the comparison diffs
+exactly the two dispatched packages, and the
+unresolvable package compares clean. That is prep
+evidence for the repository shapes and the harness
+wiring, not a backend claim: no deb/arch/flatpak entry
+is claimed, and the full-tier corpus on those backends
+is not live-proven. A wrong shape fails as a stock
+baseline failure with the evidence in the report, never
+as a silent pass. Promotion per
 backend is the same gate as rpm: the full-tier dual-run
 clean on a local box, then the claimed entry added in the
 same change that reads the report. No claimed entry is
@@ -88,10 +94,23 @@ main, and manual dispatch: three tiny packages
 no-dispatch shapes) per backend dual-run, stock arm then
 engine arm, compared. The rpm leg gates; deb/arch/flatpak
 legs are report-only prep until claimed (their engine arm
-refuses at init, so they diff by design; artifacts carry
-the report), and claiming a backend flips its leg to
-gating in the same change. That proves harness wiring and
-comparison in minutes; CI never runs the full corpus.
+refuses at init, so they diff by design), and claiming a
+backend flips its leg to gating in the same change.
+Report-only is presentation, not a weaker assertion: the
+check name carries a `report-only` suffix derived from
+the matrix gating flag, the harness step is
+continue-on-error, and `report-only-verdict.sh` then
+neutralises its failure only for the exact expected
+class -- a well-formed report, stock baseline clean, no
+package step failures, differences present and consistent
+with the per-package verdicts -- writing the report to
+the step summary with a warning naming the leg
+report-only until claimed. A missing or malformed report,
+stock or package-step failures, a failed harness with no
+differences, and any setup or toolchain failure fail the
+leg. Artifacts carry the report either way. That proves
+harness wiring and comparison in minutes; CI never runs
+the full corpus.
 
 The full corpus dual-run is local promotion evidence: run it
 on demand or nightly on a local box, where the cargo build is

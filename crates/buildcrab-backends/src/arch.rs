@@ -1153,7 +1153,11 @@ fn command_text_unlexable(text: &str, start: usize, end: usize) -> bool {
 /// (`"pkgrel\[0\]=2"`), and inside a substitution
 /// span whose output or decoded value carries into the
 /// arithmetic (`$(echo pkgrel\[0\]=2)`,
-/// `$'pkgrel\[0\]=2'` in an array subscript).
+/// `$'pkgrel\[0\]=2'` in an array subscript). A
+/// continuation between the subscript and its operator
+/// (`[pkgrel[0] \\\n = 2]`) is whitespace bash removes
+/// before arithmetic evaluation and normalises the
+/// same way.
 /// Expansion pattern literal text is masked before
 /// this runs, so a pattern bracket spelling there
 /// stays masked. Quotes inside a substitution span
@@ -1177,7 +1181,13 @@ fn normalise_arithmetic_text_inner(text: &str, depth: usize, strip_quotes: bool)
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'\\' && index + 1 < bytes.len() {
-            if matches!(bytes[index + 1], b'[' | b']') {
+            if bytes[index + 1] == b'\n' {
+                normalised.push(' ');
+                index += 2;
+            } else if bytes[index + 1] == b'\r' && bytes.get(index + 2) == Some(&b'\n') {
+                normalised.push(' ');
+                index += 3;
+            } else if matches!(bytes[index + 1], b'[' | b']') {
                 normalised.push(bytes[index + 1] as char);
                 index += 2;
             } else {
@@ -5558,6 +5568,21 @@ mod tests {
             (
                 "array double-quoted escaped element",
                 format!("{base}a=([\"pkgrel\\[0\\]=2\"]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array continuation in element subscript",
+                format!("{base}a=([pkgrel[0] \\\n = 2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "assignment continuation before operator",
+                format!("{base}a[pkgrel[0] \\\n = 2]=99\n"),
+                "command",
+            ),
+            (
+                "arithmetic continuation before operator",
+                format!("{base}((pkgrel \\\n = 2))\n"),
                 "arithmetic",
             ),
             (

@@ -116,7 +116,18 @@ as command output encoding an assignment
 `pkgrel` when makepkg sources the recipe, and the scan
 does not evaluate carried or computed values, because
 refusing every arithmetic variable read or command
-substitution would refuse ordinary recipes. The exact
+substitution would refuse ordinary recipes. A literal
+default, alternate, or assign-default word in judged
+arithmetic text is not that residual: it is judged as
+the literal value it can carry concatenated with the
+surrounding text (`${z:-pkg}rel[0]=2`), quoted,
+ANSI-C, translated, escaped, and nested literal
+fragments included, while a word carrying a carried
+or computed part and the fragment an offset, pattern,
+trim, case-modification, or error word produces from
+a carried value stay under the residual. An escaped
+name or operator fragment and a brace-expansion
+spelling in judged text refuse the same way. The exact
 stamped artifact names below are the backstop for that residual: collection
 fails rather than shipping a wrong pkgrel.
 A source tree already carrying the stamped name refuses

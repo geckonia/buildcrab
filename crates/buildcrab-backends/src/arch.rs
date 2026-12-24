@@ -53,8 +53,20 @@
 //! `#` directly against a herestring operator in judged
 //! text is scanned as the herestring word's text and
 //! stays modelled; a spaced `#` there is a comment and
-//! refuses. A valid indirect read in a pattern part,
-//! the indirect-prefix and special-name forms included,
+//! refuses. An escaped bracket in judged arithmetic
+//! text (`a[pkgrel\[0\]=2]=99`) is normalised to the
+//! bracket bash arithmetic-evaluates before judgement,
+//! in every judged position, pattern literal text
+//! excepted. An array element subscript is judged from
+//! the array literal's source text, so a backquote or
+//! whitespace inside the subscript does not fragment
+//! the element the parser surfaces. An assignment word
+//! after the `time` keyword is judged on its subscript
+//! the same way a declaration assignment word is,
+//! unless a command follows it and it is only that
+//! command's environment prefix. A valid indirect read
+//! in a pattern part, the indirect-prefix and
+//! special-name forms included,
 //! stays modelled; an indirect form bash rejects
 //! outright there refuses.
 
@@ -1129,23 +1141,50 @@ fn command_text_unlexable(text: &str, start: usize, end: usize) -> bool {
     false
 }
 
-/// `text` with structural quote characters removed: the
-/// quotes of a quoted string in the arithmetic text
-/// itself (`"pkgrel"=2`, `pkg"rel"=2`,
+/// `text` with structural quote characters removed and
+/// escaped brackets normalised: the quotes of a quoted
+/// string in the arithmetic text itself
+/// (`"pkgrel"=2`, `pkg"rel"=2`,
 /// `pkgrel"["b[0]"]"=2`), which bash strips before
-/// arithmetic evaluation. Quotes inside a substitution
-/// span stay, because they delimit that span's own text
-/// (`$(echo ")[" >&2; echo 0)`), and removing them would
-/// break the span matching the subscript scan relies on.
+/// arithmetic evaluation, and a backslash-escaped
+/// bracket (`pkgrel\[0\]=2`), which bash
+/// arithmetic-evaluates as the bracket it escapes, in
+/// the text itself, inside a quoted string there
+/// (`"pkgrel\[0\]=2"`), and inside a substitution
+/// span whose output or decoded value carries into the
+/// arithmetic (`$(echo pkgrel\[0\]=2)`,
+/// `$'pkgrel\[0\]=2'` in an array subscript).
+/// Expansion pattern literal text is masked before
+/// this runs, so a pattern bracket spelling there
+/// stays masked. Quotes inside a substitution span
+/// stay, because they delimit that span's own text
+/// (`$(echo ") [" >&2; echo 0)`) and removing them
+/// would break the span matching the subscript scan
+/// relies on; only the escaped brackets inside the
+/// span normalise. Nesting past the bound is copied
+/// verbatim; the nested-expansion judgement refuses
+/// that depth on its own.
 fn normalise_arithmetic_text(text: &str) -> String {
+    normalise_arithmetic_text_inner(text, 0, true)
+}
+
+fn normalise_arithmetic_text_inner(text: &str, depth: usize, strip_quotes: bool) -> String {
+    if depth > 256 {
+        return text.to_owned();
+    }
     let bytes = text.as_bytes();
     let mut normalised = String::with_capacity(text.len());
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'\\' && index + 1 < bytes.len() {
-            let ch_len = text[index + 1..].chars().next().map_or(1, char::len_utf8);
-            normalised.push_str(&text[index..index + 1 + ch_len]);
-            index += 1 + ch_len;
+            if matches!(bytes[index + 1], b'[' | b']') {
+                normalised.push(bytes[index + 1] as char);
+                index += 2;
+            } else {
+                let ch_len = text[index + 1..].chars().next().map_or(1, char::len_utf8);
+                normalised.push_str(&text[index..index + 1 + ch_len]);
+                index += 1 + ch_len;
+            }
             continue;
         }
         let Some((kind, opener)) = span_opener(text, index, false) else {
@@ -1158,13 +1197,20 @@ fn normalise_arithmetic_text(text: &str) -> String {
             normalised.push_str(&text[index..]);
             break;
         };
-        if matches!(
+        let quote = matches!(
             kind,
             SpanKind::SingleQuote | SpanKind::DoubleQuote | SpanKind::AnsiCQuote
-        ) {
-            normalised.push_str(&text[index + opener..span_end - 1]);
-        } else {
-            normalised.push_str(&text[index..span_end]);
+        );
+        if !(quote && strip_quotes) {
+            normalised.push_str(&text[index..index + opener]);
+        }
+        normalised.push_str(&normalise_arithmetic_text_inner(
+            &text[index + opener..span_end - 1],
+            depth + 1,
+            false,
+        ));
+        if !(quote && strip_quotes) {
+            normalised.push_str(&text[span_end - 1..span_end]);
         }
         index = span_end;
     }
@@ -1179,10 +1225,10 @@ fn normalise_arithmetic_text(text: &str) -> String {
 /// (`pkgrel == 2`, `pkgrel[b[0]] == 2`) and longer names
 /// (`mypkgrel=2`, `x"pkgrel"=2`) do not assign `pkgrel`.
 /// Expansion pattern literal text is masked first, and
-/// the rest is judged quote-normalised, while a quoted
-/// read (`"pkgrel"`, `"0"`) carries no operator and
-/// stays modelled. A quote beside the name or the
-/// operator inside a substitution span
+/// the rest is judged quote- and escape-normalised,
+/// while a quoted read (`"pkgrel"`, `"0"`) carries no
+/// operator and stays modelled. A quote beside the
+/// name or the operator inside a substitution span
 /// (`${y:-"pkgrel"=2}`) is skipped the same way. A
 /// nested expansion assigning through its evaluated
 /// parts and a comment, heredoc, or case construct
@@ -1225,15 +1271,15 @@ fn pkgrel_assign_op_flat(text: &str) -> bool {
         }
         let after_ok = after_name >= bytes.len() || !name_char(bytes[after_name]);
         if before_ok && after_ok {
-            let before = text[..index].trim_end_matches([' ', '\t', '"', '\'']);
+            let before = text[..index].trim_end_matches([' ', '\t', '\n', '\r', '"', '\'']);
             if before.ends_with("++") || before.ends_with("--") {
                 return true;
             }
-            let mut rest = text[after..].trim_start_matches([' ', '\t', '"', '\'']);
+            let mut rest = text[after..].trim_start_matches([' ', '\t', '\n', '\r', '"', '\'']);
             while let Some(subscript) = rest.strip_prefix('[')
                 && let Some((_, tail)) = split_subscript(subscript)
             {
-                rest = tail.trim_start_matches([' ', '\t', '"', '\'']);
+                rest = tail.trim_start_matches([' ', '\t', '\n', '\r', '"', '\'']);
             }
             // The operator may itself be quote-split
             // (`"+"=2` inside a substitution span).
@@ -1601,6 +1647,113 @@ impl Scan<'_> {
         Ok(())
     }
 
+    /// Judge the subscript of one assignment word
+    /// (`a[pkgrel=2]=99`, `a[pkgrel[0]=2]+=99`): the
+    /// subscript is arithmetic text bash evaluates when
+    /// the assignment runs, whether the word reaches
+    /// the scan as a quoted declaration word or after
+    /// the `time` keyword. A name-only element word
+    /// (`a[pkgrel=2]`) evaluates no subscript. A word
+    /// whose subscript cannot be split exactly because
+    /// a command substitution inside it carries a
+    /// comment, heredoc, or case construct refuses
+    /// instead of skipping the judgement: the split is
+    /// what tells an assignment word from a name-only
+    /// element.
+    fn judge_assignment_word_subscript(&self, name: &str) -> Result<(), BackendError> {
+        if let Some((_, rest)) = name.split_once('[') {
+            match split_subscript(rest) {
+                Some((index, tail)) if tail.starts_with('=') || tail.starts_with("+=") => {
+                    self.judge_arithmetic_text(index, "assigned by arithmetic in a subscript")?;
+                }
+                Some((_, "")) => {}
+                _ if unlexable_command_substitution(name) => {
+                    return Err(self.refuse("assigned by arithmetic in a subscript"));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Judge every element subscript of one array
+    /// literal from its source text. The parser's named
+    /// children fragment an element whose subscript
+    /// carries a backquote or whitespace
+    /// (`a=([pkgrel[`echo 0`]=2]=99)`,
+    /// `a=([pkgrel[0] = 2]=99)`), so no fragment is the
+    /// element bash evaluates. The source scan judges
+    /// an element subscript whole, split at its matching
+    /// close bracket with spans skipped, wherever an
+    /// element starts: at the opening parenthesis or
+    /// after whitespace or a comment. A bracket inside
+    /// a value word, a quoted string, or a substitution
+    /// span is that value's text and assigns nothing,
+    /// and an element with no assignment tail
+    /// (`a=([pkgrel=2])`) is a glob value, not a
+    /// subscript assignment.
+    fn check_array(&self, node: tree_sitter::Node<'_>) -> Result<(), BackendError> {
+        let text = self.text(node);
+        let bytes = text.as_bytes();
+        let mut index = 0;
+        let mut boundary = true;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+                boundary = true;
+                index += 1;
+                continue;
+            }
+            if byte == b'#' && boundary {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+                continue;
+            }
+            if byte == b'(' && index == 0 {
+                boundary = true;
+                index += 1;
+                continue;
+            }
+            if byte == b'[' && boundary {
+                match split_subscript(&text[index + 1..]) {
+                    Some((element, tail)) => {
+                        if tail.starts_with('=') || tail.starts_with("+=") {
+                            self.judge_arithmetic_text(
+                                element,
+                                "assigned by arithmetic in a subscript",
+                            )?;
+                        }
+                        index += 1 + element.len() + 1;
+                    }
+                    None if unlexable_command_substitution(text) => {
+                        return Err(self.refuse("assigned by arithmetic in a subscript"));
+                    }
+                    None => index += 1,
+                }
+                boundary = false;
+                continue;
+            }
+            if byte == b'\\' {
+                index += 2;
+                boundary = false;
+                continue;
+            }
+            if span_opener(text, index, false).is_some() {
+                match span_end(text, index) {
+                    Some(end) => index = end,
+                    None => index += 1,
+                }
+                boundary = false;
+                continue;
+            }
+            let ch_len = text[index..].chars().next().map_or(1, char::len_utf8);
+            index += ch_len;
+            boundary = false;
+        }
+        Ok(())
+    }
+
     /// A test `-v` operand is a name position: a literal
     /// name or element whose subscript assigns nothing is
     /// a modelled read, including `pkgrel` itself; an
@@ -1755,38 +1908,7 @@ impl Scan<'_> {
                         }
                     }
                 }
-                "array" => {
-                    // An element subscript is arithmetic:
-                    // `other=([pkgrel++]=x)` assigns. An
-                    // element whose subscript cannot be
-                    // split exactly because a command
-                    // substitution inside it carries a
-                    // comment, heredoc, or case construct
-                    // refuses instead of skipping the
-                    // judgement.
-                    for element in self.named_children(node) {
-                        let text = self.text(element);
-                        if let Some(rest) = text.strip_prefix('[') {
-                            match split_subscript(rest) {
-                                Some((index, tail))
-                                    if tail.starts_with('=') || tail.starts_with("+=") =>
-                                {
-                                    self.judge_arithmetic_text(
-                                        index,
-                                        "assigned by arithmetic in a subscript",
-                                    )?;
-                                }
-                                Some((_, "")) => {}
-                                _ if unlexable_command_substitution(text) => {
-                                    return Err(
-                                        self.refuse("assigned by arithmetic in a subscript")
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
+                "array" => self.check_array(node)?,
                 "unary_expression" if ctx.arithmetic => {
                     // A prefix increment or decrement
                     // (`((++pkgrel))`, `((x=++"pkgrel"))`)
@@ -2107,6 +2229,7 @@ impl Scan<'_> {
                 .chars()
                 .filter(|ch| !matches!(ch, '"' | '\''))
                 .collect();
+            let normalised = normalised.replace("\\[", "[").replace("\\]", "]");
             let normalised = normalised.trim();
             normalised == "pkgrel" || normalised.starts_with("pkgrel[")
         };
@@ -2563,14 +2686,8 @@ impl Scan<'_> {
             // assignment word's subscript is arithmetic
             // text (`declare "a[pkgrel=2]=99"` assigns,
             // where the unquoted form refuses through the
-            // subscript node); a name-only element word
-            // evaluates no subscript. A word whose
-            // subscript cannot be split exactly because a
-            // command substitution inside it carries a
-            // comment, heredoc, or case construct refuses
-            // instead of skipping the judgement: the split
-            // is what tells an assignment word from a
-            // name-only element.
+            // subscript node), judged the same way as an
+            // assignment word after `time`.
             let base = name
                 .split(['[', '='])
                 .next()
@@ -2584,18 +2701,7 @@ impl Scan<'_> {
             if base == "pkgrel" {
                 return Err(self.refuse(assigned));
             }
-            if let Some((_, rest)) = name.split_once('[') {
-                match split_subscript(rest) {
-                    Some((index, tail)) if tail.starts_with('=') || tail.starts_with("+=") => {
-                        self.judge_arithmetic_text(index, "assigned by arithmetic in a subscript")?;
-                    }
-                    Some((_, "")) => {}
-                    _ if unlexable_command_substitution(&name) => {
-                        return Err(self.refuse("assigned by arithmetic in a subscript"));
-                    }
-                    _ => {}
-                }
-            }
+            self.judge_assignment_word_subscript(&name)?;
             if nameref {
                 // `declare -n r` after `r=pkgrel` makes
                 // `r` a nameref to pkgrel, and a nameref
@@ -2745,21 +2851,66 @@ impl Scan<'_> {
                     }
                     // `time pkgrel=2` is an assignment
                     // statement under the time keyword, not
-                    // a command; `time FOO=1 true` is an
-                    // environment prefix for the command.
-                    if let Some(text) = self.literal_arg(args[offset])
-                        && is_assignment_word(&text)
-                    {
-                        if text.starts_with("pkgrel=")
-                            || text.starts_with("pkgrel+=")
-                            || text.starts_with("pkgrel[")
-                        {
+                    // a command, and the parser surfaces no
+                    // subscript node for its argument word,
+                    // so each assignment word is judged on
+                    // its source text the same way a
+                    // declaration assignment word is:
+                    // `time a[pkgrel[0]=2]=99` assigns.
+                    // `time FOO=1 true` is an environment
+                    // prefix for the command and assigns
+                    // nothing in the shell, subscript
+                    // included. A quoted or escape-quoted
+                    // assignment-shaped word is a command
+                    // name, not an assignment, and is
+                    // judged as one below.
+                    // An assignment word with a subscript
+                    // surfaces as a concatenation of plain
+                    // word fragments; a quoted or
+                    // escape-quoted fragment makes it a
+                    // command name instead.
+                    let unquoted_assignment = |node: tree_sitter::Node<'_>| {
+                        fn plain(scan: &Scan<'_>, node: tree_sitter::Node<'_>) -> bool {
+                            match node.kind() {
+                                "word" | "number" => true,
+                                "concatenation" => scan
+                                    .named_children(node)
+                                    .iter()
+                                    .all(|child| plain(scan, *child)),
+                                _ => false,
+                            }
+                        }
+                        plain(self, node) && is_assignment_word(self.text(node))
+                    };
+                    let mut assignments: Vec<&str> = Vec::new();
+                    while offset < args.len() && unquoted_assignment(args[offset]) {
+                        assignments.push(self.text(args[offset]));
+                        offset += 1;
+                    }
+                    if !assignments.is_empty() {
+                        if assignments.iter().any(|text| {
+                            text.starts_with("pkgrel=")
+                                || text.starts_with("pkgrel+=")
+                                || text.starts_with("pkgrel[")
+                        }) {
                             return Err(self.refuse("assigned after the time keyword"));
                         }
-                        offset += 1;
                         if offset >= args.len() {
+                            for text in assignments {
+                                self.judge_assignment_word_subscript(text)?;
+                            }
                             return Ok(());
                         }
+                    } else if self
+                        .literal_arg(args[offset])
+                        .is_some_and(|text| is_assignment_word(&text))
+                    {
+                        // A quoted or escape-quoted
+                        // assignment-shaped word after
+                        // `time` is a command name bash
+                        // tries to execute; it assigns
+                        // nothing in the shell.
+                        return Ok(());
                     }
                     name = self.command_name(args[offset])?;
                     offset += 1;
@@ -3790,8 +3941,19 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<&'static str
 /// subscript is judged in every subscript position, a
 /// `#` directly against a herestring operator in judged
 /// text is scanned as the herestring word's text while
-/// a spaced `#` there is a comment and refuses, and a
-/// valid indirect read in a pattern part, the
+/// a spaced `#` there is a comment and refuses, an
+/// escaped bracket in judged arithmetic text is
+/// normalised to the bracket bash arithmetic-evaluates
+/// before judgement in every judged position, pattern
+/// literal text excepted, an array element subscript is
+/// judged from the array literal's source text so a
+/// backquote or whitespace inside it does not fragment
+/// the element, an assignment word after the `time`
+/// keyword is judged on its subscript the same way a
+/// declaration assignment word is unless a command
+/// follows it and it is only that command's environment
+/// prefix, and a valid indirect read in a pattern
+/// part, the
 /// indirect-prefix and special-name forms included,
 /// stays modelled while an indirect form bash rejects
 /// outright there refuses; every command word
@@ -5214,6 +5376,191 @@ mod tests {
                 "time",
             ),
             (
+                "time other nested subscript assignment",
+                format!("{base}a=(10 20 30)\ntime a[pkgrel[0]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time other subscript assignment",
+                format!("{base}a=(10 20 30)\ntime a[pkgrel=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time -p other subscript assignment",
+                format!("{base}a=(10 20 30)\ntime -p a[pkgrel[0]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time other subscript append",
+                format!("{base}a=(10 20 30)\ntime a[pkgrel[0]=2]+=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time negated other subscript assignment",
+                format!("{base}a=(10 20 30)\n! time a[pkgrel[0]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time function other subscript assignment",
+                format!("{base}a=(10 20 30)\npackage() {{\n  time a[pkgrel[0]=2]=99\n}}\n"),
+                "arithmetic",
+            ),
+            (
+                "time time other subscript assignment",
+                format!("{base}a=(10 20 30)\ntime time a[pkgrel=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time -- other subscript assignment",
+                format!("{base}a=(10 20 30)\ntime -- a[pkgrel=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time bang other subscript assignment",
+                format!("{base}a=(10 20 30)\ntime ! a[pkgrel=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time escaped subscript assignment",
+                format!("{base}a=(10 20 30)\ntime a[pkgrel\\[0\\]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time second assignment subscript",
+                format!("{base}a=(10 20 30)\ntime x=1 a[pkgrel=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time first assignment subscript",
+                format!("{base}a=(10 20 30)\ntime a[pkgrel=2]=99 x=1\n"),
+                "arithmetic",
+            ),
+            (
+                "time redirect subscript assignment",
+                format!("{base}a=(10 20 30)\ntime a[pkgrel=2]=99 >/dev/null\n"),
+                "arithmetic",
+            ),
+            (
+                "while time subscript assignment",
+                format!("{base}a=(10 20 30)\nwhile time a[pkgrel=2]=99; do break; done\n"),
+                "arithmetic",
+            ),
+            (
+                "array backquote element subscript",
+                format!("{base}a=([pkgrel[`echo 0`]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array spaced element subscript",
+                format!("{base}a=([pkgrel[0] = 2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array append backquote element",
+                format!("{base}a=(10 20 30)\na+=([pkgrel[`echo 0`]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array declare backquote element",
+                format!("{base}declare a=([pkgrel[`echo 0`]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array local backquote element",
+                format!("{base}package() {{\n  local a=([pkgrel[`echo 0`]=2]=99)\n}}\n"),
+                "arithmetic",
+            ),
+            (
+                "array tab spaced element",
+                format!("{base}a=([pkgrel[0]\t=\t2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array newline spaced element",
+                format!("{base}a=([pkgrel[0]\n=\n2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array spaced element value",
+                format!("{base}a=([pkgrel[0]= 2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array spaced element brackets",
+                format!("{base}a=([ pkgrel[0]=2 ]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array backquote spaced element",
+                format!("{base}a=([pkgrel[`echo 0`] = 2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array second backquote element",
+                format!("{base}a=(1 [pkgrel[`echo 0`]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array plain then spaced element",
+                format!("{base}a=(1 2 [pkgrel[0] = 2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array append backquote element assignment",
+                format!("{base}a=([pkgrel[`echo 0`]=2]+=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array increment backquote element",
+                format!("{base}a=([pkgrel[`echo 0`]++]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array increment spaced element",
+                format!("{base}a=([ pkgrel++ ]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array typeset backquote element",
+                format!("{base}typeset a=([pkgrel[`echo 0`]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array export backquote element",
+                format!("{base}export a=([pkgrel[`echo 0`]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array readonly backquote element",
+                format!("{base}readonly a=([pkgrel[`echo 0`]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array declare spaced element",
+                format!("{base}declare a=([pkgrel[0] = 2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array escaped element subscript",
+                format!("{base}a=([pkgrel\\[0\\]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array ansi-c escaped element",
+                format!("{base}a=([$'pkgrel\\[0\\]=2']=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array single-quoted escaped element",
+                format!("{base}a=(['pkgrel\\[0\\]=2']=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array double-quoted escaped element",
+                format!("{base}a=([\"pkgrel\\[0\\]=2\"]=99)\n"),
+                "arithmetic",
+            ),
+            (
                 "printf subscript target",
                 format!("{base}printf -v pkgrel[0] 2\n"),
                 "printf",
@@ -5642,6 +5989,136 @@ mod tests {
             (
                 "declare single-quoted subscript",
                 format!("{base}declare 'a[pkgrel=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket assignment subscript",
+                format!("{base}a[pkgrel\\[0\\]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket append subscript",
+                format!("{base}a[pkgrel\\[0\\]=2]+=99\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket declare subscript",
+                format!("{base}declare a[pkgrel\\[0\\]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket declare quoted subscript",
+                format!("{base}declare 'a[pkgrel\\[0\\]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket local subscript",
+                format!("{base}package() {{\n  local a[pkgrel\\[0\\]=2]=99\n}}\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket pattern subscript",
+                format!("{base}y=x\necho ${{y/${{a[pkgrel\\[0\\]=2]}}/w}}\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket trim subscript",
+                format!("{base}y=x\necho ${{y#${{a[pkgrel\\[0\\]=2]}}}}\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket array element",
+                format!("{base}a=([pkgrel\\[0\\]=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket read target",
+                format!("{base}read 'a[pkgrel\\[0\\]=2]' </dev/null\n"),
+                "read",
+            ),
+            (
+                "escaped bracket printf target",
+                format!("{base}printf -v 'a[pkgrel\\[0\\]=2]' 99\n"),
+                "printf",
+            ),
+            (
+                "escaped bracket unset target",
+                format!("{base}unset 'a[pkgrel\\[0\\]=2]'\n"),
+                "unset",
+            ),
+            (
+                "escaped bracket expansion subscript",
+                format!("{base}echo ${{a[pkgrel\\[0\\]=2]}}\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket arithmetic command",
+                format!("{base}((a[pkgrel\\[0\\]=2]=99))\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket arithmetic expansion",
+                format!("{base}echo $((a[pkgrel\\[0\\]=2]=99))\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket old arithmetic",
+                format!("{base}echo $[a[pkgrel\\[0\\]=2]=99]\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket let",
+                format!("{base}let 'a[pkgrel\\[0\\]=2]=99'\n"),
+                "let",
+            ),
+            (
+                "escaped bracket test -v subscript",
+                format!("{base}test -v 'a[pkgrel\\[0\\]=2]'\n"),
+                "test",
+            ),
+            (
+                "escaped bracket expansion offset",
+                format!("{base}echo ${{x:(pkgrel\\[0\\]=2):1}}\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket expansion length",
+                format!("{base}echo ${{#a[pkgrel\\[0\\]=2]}}\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket arithmetic string literal",
+                format!("{base}((x=\"pkgrel\\[0\\]=2\"))\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket c-style string literal",
+                format!("{base}for ((i=\"pkgrel\\[0\\]=2\"; i<3; i++)); do :; done\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket command substitution output",
+                format!("{base}a[$(echo pkgrel\\[0\\]=2)]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket backquote output",
+                format!("{base}a[`echo pkgrel\\[0\\]=2`]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket case pattern subscript",
+                format!("{base}case x in ${{a[pkgrel\\[0\\]=2]}}) ;; esac\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket test pattern subscript",
+                format!("{base}[[ x == ${{a[pkgrel\\[0\\]=2]}} ]]\n"),
+                "arithmetic",
+            ),
+            (
+                "escaped bracket arithmetic ternary",
+                format!("{base}((x = 1 ? a[pkgrel\\[0\\]=2] : 0))\n"),
                 "arithmetic",
             ),
             (
@@ -7420,6 +7897,102 @@ mod tests {
             (
                 "time nested subscript assignment other",
                 format!("{base}b=(0 0)\ntime a[b[0]]=1\n"),
+            ),
+            (
+                "time environment prefix subscript",
+                format!("{base}time a[pkgrel[0]=2]=99 true\n"),
+            ),
+            (
+                "time other subscript read",
+                format!("{base}b=(0 0)\ntime a[b[0]]=99\n"),
+            ),
+            (
+                "time multiple assignment reads",
+                format!("{base}b=(0 0)\ntime x=1 a[b[0]]=99\n"),
+            ),
+            (
+                "time multiple environment prefix",
+                format!("{base}time x=1 y=2 true\n"),
+            ),
+            (
+                "time quoted assignment word command",
+                format!("{base}time 'a[pkgrel=2]=99'\n"),
+            ),
+            (
+                "time merged quoted assignment word command",
+                format!("{base}time a'[pkgrel=2]=99'\n"),
+            ),
+            (
+                "array backquote element read",
+                format!("{base}b=(0 0)\na=([b[`echo 0`]]=99)\n"),
+            ),
+            (
+                "array spaced element read",
+                format!("{base}b=(0 0)\na=([b[0] + 1]=99)\n"),
+            ),
+            (
+                "array string element assignment text",
+                format!("{base}a=('[pkgrel=2]=99')\n"),
+            ),
+            (
+                "array double-quoted element assignment text",
+                format!("{base}a=(\"[pkgrel=2]=99\")\n"),
+            ),
+            (
+                "array value string assignment text",
+                format!("{base}a=([0]='[pkgrel=2]=99')\n"),
+            ),
+            (
+                "array comment assignment text",
+                format!("{base}a=( # [pkgrel=2]=99\n [0]=99)\n"),
+            ),
+            (
+                "array element without assignment tail",
+                format!("{base}a=([pkgrel=2])\n"),
+            ),
+            (
+                "array spaced element tail",
+                format!("{base}a=([pkgrel=2] =99)\n"),
+            ),
+            (
+                "array glob value assignment text",
+                format!("{base}a=(x[pkgrel=2]=99)\n"),
+            ),
+            (
+                "escaped bracket plain subscript read",
+                format!("{base}a[b\\[0\\]]=99\n"),
+            ),
+            (
+                "escaped bracket pattern literal",
+                format!("{base}y=x\necho ${{y/pkgrel\\[0\\]=2/z}}\n"),
+            ),
+            (
+                "escaped bracket pattern literal in subscript",
+                format!("{base}y=x\na[${{y/pkgrel\\[0\\]=2/z}}]=99\n"),
+            ),
+            (
+                "escaped bracket echo argument",
+                format!("{base}echo a[pkgrel\\[0\\]=2]=99\n"),
+            ),
+            (
+                "escaped bracket arithmetic string read",
+                format!("{base}((x=\"pkgrel\\[0\\]\"))\n"),
+            ),
+            (
+                "escaped bracket declare element read",
+                format!("{base}declare 'a[b\\[0\\]]=99'\n"),
+            ),
+            (
+                "escaped bracket test -v read",
+                format!("{base}test -v 'a[b\\[0\\]]'\n"),
+            ),
+            (
+                "escaped bracket array element read",
+                format!("{base}a=([b\\[0\\]]=99)\n"),
+            ),
+            (
+                "escaped bracket time element read",
+                format!("{base}time a[b\\[0\\]]=99\n"),
             ),
             (
                 "wait attached nested subscript read",

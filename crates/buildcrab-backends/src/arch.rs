@@ -46,8 +46,38 @@
 //! spelling in judged text refuse the same way: a word
 //! position expands them before the arithmetic, an
 //! arithmetic position rejects them, and the scan does
-//! not split those positions. A glob spelling inside a
-//! subscript is not expanded there and assigns nothing.
+//! not split those positions.
+//! A glob spelling inside a subscript is not expanded there and assigns
+//! nothing, but an unquoted glob pattern in a name position is
+//! pathname-expanded before the builtin sees it: a dynamic target,
+//! unset name, or declaration name word whose pattern can match
+//! `pkgrel` or a judged special name (`printf -v pkgre[l] 2` with a
+//! `pkgrel` file present, attached-option and char-class spellings
+//! included, case-insensitively because `nocaseglob` is modelled)
+//! refuses, while a quoted or escaped bracket names the element, a
+//! pattern that cannot match (`pkgre[x]`, `other[0]`) stays modelled,
+//! and an assignment-like declaration or nameref value word is not
+//! pathname-expanded. `PS4` is prompt-expanded for every modelled
+//! xtrace line, so a literal value assigned to it is judged as prompt-
+//! expansion text and an expansion there assigning `pkgrel` refuses;
+//! `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`, `TIMEFORMAT`,
+//! `BASH_ENV`, `ENV`, and a `read -p` prompt assign nothing in a non-
+//! interactive recipe and stay modelled. `RANDOM`, `SRANDOM`,
+//! `HISTCMD`, and `OPTIND` carry an implicit integer attribute, so a
+//! literal value assigned to one is judged as arithmetic text and an
+//! assignment spelling there refuses, ordinary seeding (`RANDOM=1`,
+//! `OPTIND=1`) staying modelled; the other special names (`SECONDS`,
+//! `LINENO`, `COLUMNS`, `LINES`, `HISTSIZE`, `HISTFILESIZE`,
+//! `MAILCHECK`, `TMOUT`, `OPTERR`, `SHLVL`, the `COMP_*`, array, and
+//! readonly specials) assign nothing through that path. A dynamic
+//! target, nameref target, loop variable, or fd allocation naming `PS4`
+//! or an integer special refuses outright, because its value source is
+//! not a literal assignment word the scan judges. The scan does not
+//! track whether xtrace is later enabled, a promptvars or noglob mode,
+//! an `unset`, a `declare +i`, or a local shadow of a judged special,
+//! so a direct literal assignment spelling there refuses in those
+//! shapes too; a carried or computed value assigned to a judged special
+//! stays under the named residual.
 //! The exact stamped artifact spec is the backstop for
 //! that residual: collection fails
 //! rather than shipping a wrong pkgrel. Expansion
@@ -1681,6 +1711,345 @@ fn is_command_word(name: &str) -> bool {
             }))
 }
 
+/// The one prompt name bash prompt-expands in a
+/// non-interactive recipe: `PS4`, expanded for every
+/// xtrace line when `set -x` is modelled. The other
+/// prompt and evaluated-string names assign nothing
+/// there: `PS0`, `PS1`, and `PS2` are interactive
+/// prompts, `PS3` is the `select` prompt and is not
+/// expansion-evaluated, `PROMPT_COMMAND` runs only
+/// interactively, `TIMEFORMAT` is a format string with
+/// no expansion, `BASH_ENV` and `ENV` name a child
+/// shell's startup file and evaluate nothing in the
+/// sourcing shell, and a `read -p` prompt is not
+/// expanded. The evaluated-string builtins (`trap`,
+/// `eval`, a sourced file, a `mapfile` callback,
+/// `compgen`, `complete`, `bind`, `history`, `fc`,
+/// `alias`, `coproc`, `enable`, `jobs -x`) and the
+/// integer and trace declaration attributes refuse in
+/// their own checks.
+const PROMPT_EVALUATED_NAME: &str = "PS4";
+
+/// The special names carrying an implicit integer
+/// attribute: a string assigned to one is
+/// arithmetic-evaluated, so `RANDOM='pkgrel=2'`
+/// assigns `pkgrel` the same way an explicit
+/// `declare -i` value would. The other special names
+/// assign nothing through that path: `SECONDS`,
+/// `LINENO`, `EPOCHSECONDS`, and `EPOCHREALTIME` are
+/// dynamic values an assignment does not evaluate,
+/// `COLUMNS`, `LINES`, `HISTSIZE`, `HISTFILESIZE`,
+/// `MAILCHECK`, `TMOUT`, `OPTERR`, `SHLVL`, and the
+/// `COMP_*` completion names hold the assigned string
+/// unevaluated, the array and readonly specials
+/// (`FUNCNAME`, `BASH_SOURCE`, `PIPESTATUS`,
+/// `DIRSTACK`, `GROUPS`, `PPID`, `UID`, `EUID`,
+/// `SHELLOPTS`, `BASHOPTS`, `BASH_VERSINFO`) assign
+/// nothing, and the remaining names are ordinary
+/// string variables.
+const INTEGER_SPECIAL_NAMES: &[&str] = &["RANDOM", "SRANDOM", "HISTCMD", "OPTIND"];
+
+/// Whether `name` is a judged special: the
+/// prompt-evaluated name or an integer-special name.
+/// A literal assignment to one is judged on its value
+/// text; a dynamic target, nameref target, loop
+/// variable, or fd allocation naming one refuses,
+/// because that value source is not a literal
+/// assignment word the scan judges.
+fn judged_special_name(name: &str) -> bool {
+    name == PROMPT_EVALUATED_NAME || INTEGER_SPECIAL_NAMES.contains(&name)
+}
+
+/// Whether a literal `PS4` value prompt-expands to an
+/// assignment to `pkgrel`: an arithmetic expansion, a
+/// subscript, offset, or assign-default expansion
+/// naming `pkgrel`, judged on the expansion's
+/// evaluated parts the same way a pattern part is.
+/// Prompt text itself (`pkgrel=2`, `+ $LINENO`), a
+/// pattern literal, an indirect read, and a command or
+/// backquote substitution (a subshell) assign nothing.
+/// Single quotes do not quote in a prompt string, so
+/// they are removed before judging; a carried value
+/// (`PS4=$x`, `${x@P}` of a carried `x`) is the named
+/// residual, not judged here.
+fn prompt_value_assigns(value: &str) -> bool {
+    let unquoted: String = value.chars().filter(|ch| *ch != '\'').collect();
+    nested_expansion_assigns(&unquoted, 0, unquoted.len(), 0, TextRole::Pattern)
+}
+
+/// One token of an unquoted pathname pattern in a name
+/// position, with quoted and escaped characters kept
+/// literal: bash pathname-expands the word before the
+/// builtin sees the target, so `pkgre[l]` names the
+/// `pkgrel` file in the build directory, while
+/// `'pkgre[l]'` and `pkgre\[l\]` name the element.
+enum GlobToken {
+    Literal(char),
+    AnyChar,
+    AnySequence,
+    Class {
+        negated: bool,
+        items: Vec<GlobClassItem>,
+    },
+}
+
+enum GlobClassItem {
+    Char(char),
+    Range(char, char),
+    Posix(String),
+    /// An equivalence or collating class the scan does
+    /// not evaluate: it can match, fail-closed.
+    Unknown,
+}
+
+impl GlobClassItem {
+    fn matches(&self, candidate: char) -> bool {
+        // Character and range items match
+        // case-insensitively, because `nocaseglob` is a
+        // modelled mode; a POSIX class matches exactly
+        // (`[[:upper:]]` does not match `l` even under
+        // `nocaseglob`).
+        let folded = [
+            candidate,
+            candidate.to_ascii_lowercase(),
+            candidate.to_ascii_uppercase(),
+        ];
+        match self {
+            Self::Char(ch) => {
+                folded.contains(&ch.to_ascii_lowercase())
+                    || folded.contains(&ch.to_ascii_uppercase())
+            }
+            Self::Range(low, high) => folded.iter().any(|ch| {
+                (low.to_ascii_lowercase()..=high.to_ascii_lowercase())
+                    .contains(&ch.to_ascii_lowercase())
+                    || (low.to_ascii_uppercase()..=high.to_ascii_uppercase())
+                        .contains(&ch.to_ascii_uppercase())
+            }),
+            Self::Posix(class) => match class.as_str() {
+                "alpha" => candidate.is_ascii_alphabetic(),
+                "alnum" => candidate.is_ascii_alphanumeric(),
+                "digit" => candidate.is_ascii_digit(),
+                "upper" => candidate.is_ascii_uppercase(),
+                "lower" => candidate.is_ascii_lowercase(),
+                "space" | "blank" => candidate.is_ascii_whitespace(),
+                "punct" => candidate.is_ascii_punctuation(),
+                "cntrl" => candidate.is_ascii_control(),
+                "print" => candidate.is_ascii_graphic() || candidate == ' ',
+                "graph" => candidate.is_ascii_graphic(),
+                "xdigit" => candidate.is_ascii_hexdigit(),
+                _ => true,
+            },
+            Self::Unknown => true,
+        }
+    }
+}
+
+/// Whether the raw word `raw`, pathname-expanded as
+/// bash expands an unquoted word in a name position,
+/// can match `candidate`: a glob char class, `*`, or
+/// `?` in an unquoted part matches, a quoted or
+/// escaped character is literal, and matching is
+/// case-insensitive for literal and class characters
+/// because `nocaseglob` is modelled. A pattern that
+/// cannot match (`pkgre[x]`, `other[0]`) names an
+/// element or another variable and stays modelled.
+fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut tokens: Vec<GlobToken> = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '\'' => {
+                index += 1;
+                while index < chars.len() && chars[index] != '\'' {
+                    tokens.push(GlobToken::Literal(chars[index]));
+                    index += 1;
+                }
+                index += 1;
+            }
+            '"' => {
+                index += 1;
+                while index < chars.len() && chars[index] != '"' {
+                    if chars[index] == '\\'
+                        && matches!(chars.get(index + 1), Some('$' | '`' | '"' | '\\'))
+                    {
+                        tokens.push(GlobToken::Literal(chars[index + 1]));
+                        index += 2;
+                    } else if chars[index] == '\\' && chars.get(index + 1) == Some(&'\n') {
+                        index += 2;
+                    } else {
+                        tokens.push(GlobToken::Literal(chars[index]));
+                        index += 1;
+                    }
+                }
+                index += 1;
+            }
+            '\\' => {
+                if let Some(next) = chars.get(index + 1) {
+                    if *next != '\n' {
+                        tokens.push(GlobToken::Literal(*next));
+                    }
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            '*' => {
+                if !matches!(tokens.last(), Some(GlobToken::AnySequence)) {
+                    tokens.push(GlobToken::AnySequence);
+                }
+                index += 1;
+            }
+            '?' => {
+                tokens.push(GlobToken::AnyChar);
+                index += 1;
+            }
+            '[' => {
+                // A bracket expression closes at the
+                // first `]` that is not the first
+                // character after an optional negation,
+                // skipping a POSIX class spelling whole.
+                let mut end = index + 1;
+                if matches!(chars.get(end), Some('!' | '^')) {
+                    end += 1;
+                }
+                if chars.get(end) == Some(&']') {
+                    end += 1;
+                }
+                let mut close = None;
+                while end < chars.len() {
+                    if chars[end] == '[' && chars.get(end + 1) == Some(&':') {
+                        let mut class_end = end + 2;
+                        while class_end + 1 < chars.len()
+                            && !(chars[class_end] == ':' && chars[class_end + 1] == ']')
+                        {
+                            class_end += 1;
+                        }
+                        if class_end + 1 < chars.len() {
+                            end = class_end + 2;
+                            continue;
+                        }
+                    }
+                    if chars[end] == ']' {
+                        close = Some(end);
+                        break;
+                    }
+                    end += 1;
+                }
+                let Some(close) = close else {
+                    tokens.push(GlobToken::Literal('['));
+                    index += 1;
+                    continue;
+                };
+                let content = &chars[index + 1..close];
+                let (negated, content) = match content.first() {
+                    Some('!' | '^') => (true, &content[1..]),
+                    _ => (false, content),
+                };
+                let mut items = Vec::new();
+                let mut at = 0;
+                while at < content.len() {
+                    if content[at] == '[' && matches!(content.get(at + 1), Some(':' | '=' | '.')) {
+                        let marker = content[at + 1];
+                        let mut class_end = at + 2;
+                        while class_end + 1 < content.len()
+                            && !(content[class_end] == marker && content[class_end + 1] == ']')
+                        {
+                            class_end += 1;
+                        }
+                        if class_end + 1 < content.len() {
+                            if marker == ':' {
+                                items.push(GlobClassItem::Posix(
+                                    content[at + 2..class_end].iter().collect(),
+                                ));
+                            } else {
+                                items.push(GlobClassItem::Unknown);
+                            }
+                            at = class_end + 2;
+                            continue;
+                        }
+                    }
+                    if at + 2 < content.len() && content[at + 1] == '-' {
+                        items.push(GlobClassItem::Range(content[at], content[at + 2]));
+                        at += 3;
+                    } else {
+                        items.push(GlobClassItem::Char(content[at]));
+                        at += 1;
+                    }
+                }
+                tokens.push(GlobToken::Class { negated, items });
+                index = close + 1;
+            }
+            ch => {
+                tokens.push(GlobToken::Literal(ch));
+                index += 1;
+            }
+        }
+    }
+    if !tokens.iter().any(|token| {
+        matches!(
+            token,
+            GlobToken::AnyChar | GlobToken::AnySequence | GlobToken::Class { .. }
+        )
+    }) {
+        // A word with no unquoted glob metacharacter is
+        // the literal name itself, judged as a name, not
+        // as a pattern.
+        return false;
+    }
+    let candidate: Vec<char> = candidate.chars().collect();
+    // Dynamic programming over token and candidate
+    // positions; both are one word long.
+    let mut reachable = vec![vec![false; candidate.len() + 1]; tokens.len() + 1];
+    reachable[0][0] = true;
+    for (at, token) in tokens.iter().enumerate() {
+        for used in 0..=candidate.len() {
+            if !reachable[at][used] {
+                continue;
+            }
+            match token {
+                GlobToken::AnySequence => {
+                    for slot in reachable[at + 1].iter_mut().skip(used) {
+                        *slot = true;
+                    }
+                }
+                GlobToken::Literal(ch) => {
+                    if candidate
+                        .get(used)
+                        .is_some_and(|got| got.eq_ignore_ascii_case(ch))
+                    {
+                        reachable[at + 1][used + 1] = true;
+                    }
+                }
+                GlobToken::AnyChar => {
+                    if used < candidate.len() {
+                        reachable[at + 1][used + 1] = true;
+                    }
+                }
+                GlobToken::Class { negated, items } => {
+                    if let Some(got) = candidate.get(used)
+                        && items.iter().any(|item| item.matches(*got)) != *negated
+                    {
+                        reachable[at + 1][used + 1] = true;
+                    }
+                }
+            }
+        }
+    }
+    reachable[tokens.len()][candidate.len()]
+}
+
+/// Whether the raw name word `raw`, with the literal
+/// option prefix `prefix` an attached target carries
+/// (`-v` in `-vpkgre[l]`), pathname-expands to
+/// `pkgrel` or to a judged special name.
+fn glob_name_word_assigns(raw: &str, prefix: &str) -> bool {
+    std::iter::once("pkgrel")
+        .chain(std::iter::once(PROMPT_EVALUATED_NAME))
+        .chain(INTEGER_SPECIAL_NAMES.iter().copied())
+        .any(|name| glob_word_can_match(raw, &format!("{prefix}{name}")))
+}
+
 /// The syntax node kinds the modelled shape is built
 /// from. A node kind outside this list refuses: the scan
 /// judges every construct it stamps, and a construct it
@@ -1780,6 +2149,16 @@ struct Ctx {
 /// argument position are its nodes, not a line scan — and
 /// this walk judges only the modelled shape over that
 /// tree. Nothing is evaluated.
+/// The role a target name plays: a dynamic assignment
+/// target and a nameref target naming a judged special
+/// refuse, an unset name does not.
+#[derive(Clone, Copy, PartialEq)]
+enum TargetKind {
+    Assign,
+    Unset,
+    Nameref,
+}
+
 struct Scan<'a> {
     source: &'a str,
     /// Byte offset of the first function definition; the
@@ -1920,15 +2299,76 @@ impl Scan<'_> {
         }
     }
 
+    /// Judge a literal assignment to a judged special
+    /// name on its value text: a `PS4` value as
+    /// prompt-expansion text, an integer-special value
+    /// as arithmetic text. The value word's literal
+    /// characters are judged when it has them, quoted,
+    /// ANSI-C, translated, escaped, and literal
+    /// default-fragment forms included; a carried or
+    /// computed value (`PS4=$x`, `RANDOM=$x`, an encoded
+    /// command output) is the named residual and stays
+    /// modelled, while a direct assignment spelling in
+    /// the value source (`RANDOM=$(echo pkgrel=2)`)
+    /// refuses the same way it does in judged
+    /// arithmetic text. The scan does not track whether
+    /// xtrace is later enabled, a promptvars or noglob
+    /// mode, an `unset`, a `declare +i`, or a local
+    /// shadow of the special, so a direct literal
+    /// assignment spelling refuses in those shapes too.
+    fn judge_special_assignment(&self, name: &str, value_source: &str) -> Result<(), BackendError> {
+        if !judged_special_name(name) {
+            return Ok(());
+        }
+        let assigns = match literal_word(value_source, 0) {
+            Some(value) => self.special_value_assigns(name, &value),
+            None => pkgrel_assign_op(value_source),
+        };
+        if assigns {
+            return Err(self.refuse(&format!(
+                "assigned through a literal value assigned to {name}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Judge an already-decoded literal value assigned
+    /// to a judged special name, from a quoted
+    /// declaration assignment word.
+    fn judge_special_literal(&self, name: &str, value: &str) -> Result<(), BackendError> {
+        if judged_special_name(name) && self.special_value_assigns(name, value) {
+            return Err(self.refuse(&format!(
+                "assigned through a literal value assigned to {name}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn special_value_assigns(&self, name: &str, value: &str) -> bool {
+        if name == PROMPT_EVALUATED_NAME {
+            prompt_value_assigns(value)
+        } else {
+            pkgrel_assign_op(value)
+        }
+    }
+
     /// A dynamic-assignment target (`printf -v`, `read`,
     /// `mapfile`, `getopts`, `wait -p`): an
     /// identifier-validated literal name, or an element of
     /// one whose subscript assigns nothing, is modelled
-    /// unless it names `pkgrel`. A brace, glob, or other
-    /// expansion spelling refuses as an unmodelled word
-    /// form, because bash expands it before the builtin
-    /// sees the target; an indirect or escape-quoted
-    /// target refuses as its class.
+    /// unless it names `pkgrel` or a judged special. A
+    /// brace or other expansion spelling refuses as an
+    /// unmodelled word form, because bash expands it
+    /// before the builtin sees the target, and an
+    /// unquoted glob pattern that can match `pkgrel` or
+    /// a judged special name refuses the same way,
+    /// because bash pathname-expands it first
+    /// (`printf -v pkgre[l] 2` with a `pkgrel` file
+    /// present); a quoted or escaped bracket is an
+    /// element subscript and a pattern that cannot match
+    /// (`pkgre[x]`, `other[0]`) stays modelled. An
+    /// indirect or escape-quoted target refuses as its
+    /// class.
     fn check_target(
         &self,
         node: tree_sitter::Node<'_>,
@@ -1942,15 +2382,34 @@ impl Scan<'_> {
             "assigned through translated quoting in a dynamic target",
             indirect,
         )?;
-        self.check_target_text(&name, assigned, unmodelled)
+        self.check_target_text(
+            &name,
+            assigned,
+            unmodelled,
+            TargetKind::Assign,
+            Some((self.text(node), "")),
+        )
     }
 
+    /// Judge one target name text. `raw` is the raw word
+    /// and its literal option prefix when bash
+    /// pathname-expands the word before the builtin sees
+    /// it (a dynamic target, an unset name); an
+    /// assignment-like declaration or nameref value word
+    /// is not pathname-expanded and carries no raw word.
     fn check_target_text(
         &self,
         name: &str,
         assigned: &'static str,
         unmodelled: &'static str,
+        kind: TargetKind,
+        raw: Option<(&str, &str)>,
     ) -> Result<(), BackendError> {
+        if let Some((raw, prefix)) = raw
+            && glob_name_word_assigns(raw, prefix)
+        {
+            return Err(self.refuse(unmodelled));
+        }
         let (base, subscript) = match name.split_once('[') {
             Some((base, rest)) => match split_subscript(rest) {
                 Some((index, "")) if !index.is_empty() => (base, Some(index)),
@@ -1963,6 +2422,9 @@ impl Scan<'_> {
         }
         if base == "pkgrel" {
             return Err(self.refuse(assigned));
+        }
+        if kind != TargetKind::Unset && judged_special_name(base) {
+            return Err(self.refuse(&format!("assigned through a target naming {base}")));
         }
         if let Some(index) = subscript {
             self.judge_arithmetic_text(index, assigned)?;
@@ -2016,6 +2478,32 @@ impl Scan<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Judge an assignment word naming a judged special
+    /// (`time PS4='$((pkgrel=2)) '`, a declaration
+    /// assignment word) on its value text, split at the
+    /// operator after the name and any subscript.
+    fn judge_assignment_word_special(&self, text: &str) -> Result<(), BackendError> {
+        let Some(name) = assignment_word_name(text) else {
+            return Ok(());
+        };
+        if !judged_special_name(name) {
+            return Ok(());
+        }
+        let rest = &text[name.len()..];
+        let rest = match rest.strip_prefix('[') {
+            Some(subscript) => match split_subscript(subscript) {
+                Some((_, tail)) => tail,
+                None => return Ok(()),
+            },
+            None => rest,
+        };
+        let value = rest
+            .strip_prefix("+=")
+            .or_else(|| rest.strip_prefix('='))
+            .unwrap_or(rest);
+        self.judge_special_assignment(name, value)
     }
 
     /// Judge every element subscript of one array
@@ -2487,6 +2975,12 @@ impl Scan<'_> {
                                 "assigned through an unmodelled word form in a loop variable",
                             ));
                         }
+                        if judged_special_name(self.text(variable)) {
+                            return Err(self.refuse(&format!(
+                                "assigned through a loop variable naming {}",
+                                self.text(variable)
+                            )));
+                        }
                         if self.text(variable) == "pkgrel" {
                             let keyword = self
                                 .children(node)
@@ -2568,7 +3062,9 @@ impl Scan<'_> {
 
     /// A parameter expansion assigning `pkgrel`
     /// (`${pkgrel:=2}`, `${pkgrel[0]:=2}`) or assigning
-    /// through an indirect name (`${!r:=2}`) refuses. The
+    /// through an indirect name (`${!r:=2}`) refuses,
+    /// and an assign-default expansion naming a judged
+    /// special is judged on its literal word. The
     /// subscript and the substring offset and length are
     /// arithmetic-evaluating text positions and are judged
     /// the same way; offset spellings the parser cannot
@@ -2655,6 +3151,13 @@ impl Scan<'_> {
         }
         if assigns && name == "pkgrel" {
             return Err(self.refuse("assigned by a parameter expansion"));
+        }
+        if assigns
+            && judged_special_name(name)
+            && let Some(parts) = parse_parameter_expansion(text, 0, text.len())
+            && let Some((part_start, part_end)) = parts.part
+        {
+            self.judge_special_assignment(name, &text[part_start..part_end])?;
         }
         if let Some(parts) = parse_parameter_expansion(text, 0, text.len())
             && matches!(
@@ -2745,8 +3248,9 @@ impl Scan<'_> {
     /// is modelled, a prefix to a special builtin refuses
     /// in `check_command`, and every other `pkgrel`
     /// assignment refuses naming its context. Assignments
-    /// to other names are modelled; their values are
-    /// still walked.
+    /// to other names are modelled, a literal value
+    /// assigned to a judged special judged on its text;
+    /// their values are still walked.
     fn check_assignment(
         &mut self,
         node: tree_sitter::Node<'_>,
@@ -2766,6 +3270,18 @@ impl Scan<'_> {
         };
         if !is_identifier(base_name) {
             return Err(self.refuse("assigned through an unmodelled word form in an assignment"));
+        }
+        if judged_special_name(base_name)
+            && let Some(value) = node.child_by_field_name("value")
+        {
+            // A literal assignment to `PS4` or an
+            // integer special is judged on its value
+            // text in every position, an assignment
+            // prefix included: a prefix to a recipe
+            // function sets the prompt the function
+            // traces with, and the scan does not split
+            // prefix positions.
+            self.judge_special_assignment(base_name, self.text(value))?;
         }
         let is_pkgrel = self.text(name_node) == "pkgrel"
             || (name_node.kind() == "subscript"
@@ -3049,12 +3565,19 @@ impl Scan<'_> {
     /// shape: modelled attribute flags only, and every
     /// name an identifier-validated literal, an element of
     /// one, or an assignment to one. Naming `pkgrel`, a
-    /// nameref to `pkgrel` or through an indirect or
-    /// unmodelled name, a targetless nameref (whose target
-    /// was set earlier), an integer or trace attribute
-    /// (whose values arithmetic-evaluate or run a trap),
-    /// or an unmodelled flag refuses. Declarations of
-    /// other names are modelled.
+    /// nameref to `pkgrel` or to a judged special or
+    /// through an indirect or unmodelled name, a
+    /// targetless nameref (whose target was set
+    /// earlier), an integer or trace attribute (whose
+    /// values arithmetic-evaluate or run a trap), a
+    /// name word whose unquoted glob pattern can match
+    /// `pkgrel` or a judged special, a literal value
+    /// assigned to a judged special that assigns
+    /// `pkgrel`, or an unmodelled flag refuses.
+    /// Declarations of other names are modelled, and an
+    /// assignment-like declaration word is not
+    /// pathname-expanded (`declare pkgre[l]=2` names the
+    /// element).
     fn check_declaration(
         &self,
         keyword: &str,
@@ -3096,6 +3619,8 @@ impl Scan<'_> {
                         &target,
                         "assigned through a declare nameref",
                         "assigned through an unmodelled word form in a nameref",
+                        TargetKind::Nameref,
+                        None,
                     )?;
                 }
                 options = false;
@@ -3172,7 +3697,34 @@ impl Scan<'_> {
             if base == "pkgrel" {
                 return Err(self.refuse(assigned));
             }
+            // A declaration name word is pathname-expanded
+            // before the builtin sees it (`readonly
+            // pkgre[l]` makes `pkgrel` readonly); an
+            // assignment word carries its operator in the
+            // pattern and cannot match a bare name, and
+            // bash does not pathname-expand it.
+            let raw: String = run.iter().map(|node| self.text(*node)).collect();
+            if glob_name_word_assigns(&raw, "") {
+                return Err(
+                    self.refuse("assigned through an unmodelled word form in a declaration")
+                );
+            }
             self.judge_assignment_word_subscript(&name)?;
+            if !nameref && judged_special_name(base) {
+                // A quoted declaration assignment word
+                // (`declare 'PS4=$((pkgrel=2)) '`) reaches
+                // the scan as one decoded literal; judge
+                // its value part the same way an unquoted
+                // assignment is judged.
+                let rest = &name[base.len()..];
+                let rest = match rest.strip_prefix('[') {
+                    Some(subscript) => split_subscript(subscript).map_or(rest, |(_, tail)| tail),
+                    None => rest,
+                };
+                if let Some(value) = rest.strip_prefix("+=").or_else(|| rest.strip_prefix('=')) {
+                    self.judge_special_literal(base, value)?;
+                }
+            }
             if nameref {
                 // `declare -n r` after `r=pkgrel` makes
                 // `r` a nameref to pkgrel, and a nameref
@@ -3183,6 +3735,8 @@ impl Scan<'_> {
                         target,
                         "assigned through a declare nameref",
                         "assigned through an unmodelled word form in a nameref",
+                        TargetKind::Nameref,
+                        None,
                     )?;
                 } else {
                     return Err(self.refuse("assigned through a declare nameref"));
@@ -3221,10 +3775,13 @@ impl Scan<'_> {
                 continue;
             }
             options = false;
+            let raw: String = run.iter().map(|node| self.text(*node)).collect();
             self.check_target_text(
                 &name,
                 "unset before assignment",
                 "unset through an unmodelled word form",
+                TargetKind::Unset,
+                Some((&raw, "")),
             )?;
         }
         Ok(())
@@ -3395,6 +3952,9 @@ impl Scan<'_> {
                             .any(|text| assignment_word_name(text) == Some("pkgrel"))
                         {
                             return Err(self.refuse("assigned after the time keyword"));
+                        }
+                        for text in &assignments {
+                            self.judge_assignment_word_special(text)?;
                         }
                         if offset >= args.len() {
                             for text in assignments {
@@ -3671,6 +4231,8 @@ impl Scan<'_> {
                                     attached,
                                     "assigned through wait",
                                     "assigned through an unmodelled word form in a wait target",
+                                    TargetKind::Assign,
+                                    Some((self.text(arg), &text[..text.len() - attached.len()])),
                                 )?;
                             }
                             break;
@@ -4014,10 +4576,13 @@ impl Scan<'_> {
                     // it as a dynamic target whole.
                     match self.merged_form(target) {
                         WordForm::Literal(name) => {
+                            let raw: String = target.iter().map(|node| self.text(*node)).collect();
                             self.check_target_text(
                                 &name,
                                 "assigned through printf -v",
                                 "assigned through an unmodelled word form in a printf target",
+                                TargetKind::Assign,
+                                Some((&raw, "")),
                             )?;
                         }
                         WordForm::AnsiC => {
@@ -4037,10 +4602,13 @@ impl Scan<'_> {
                 }
                 index += 2;
             } else if let Some(target) = text.strip_prefix("-v") {
+                let raw: String = run.iter().map(|node| self.text(*node)).collect();
                 self.check_target_text(
                     target.strip_prefix('=').unwrap_or(target),
                     "assigned through printf -v",
                     "assigned through an unmodelled word form in a printf target",
+                    TargetKind::Assign,
+                    Some((&raw, &text[..text.len() - target.len()])),
                 )?;
                 index += 1;
             } else {
@@ -4089,6 +4657,11 @@ impl Scan<'_> {
                                 attached,
                                 "assigned through read",
                                 "assigned through an unmodelled word form in a read target",
+                                TargetKind::Assign,
+                                Some((
+                                    self.text(args[index]),
+                                    &text[..text.len() - attached.len()],
+                                )),
                             )?;
                         }
                     } else if attached.is_empty() {
@@ -4384,14 +4957,15 @@ fn continuation_split(source: &str, ranges: &[(usize, usize)]) -> Option<&'stati
 }
 
 /// Refuse a file descriptor allocation naming `pkgrel`
-/// (`true {pkgrel}>file` assigns the allocated descriptor
-/// number). The parser reads the allocation as a brace
-/// argument beside the redirect, so the shape is judged
-/// on the source: a whole `{name}` word immediately
-/// before a redirection operator. An allocation to
-/// another identifier and a brace argument word
-/// (`echo {a,b}`) are modelled.
-fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<&'static str> {
+/// or a judged special (`true {pkgrel}>file` assigns
+/// the allocated descriptor number). The parser reads
+/// the allocation as a brace argument beside the
+/// redirect, so the shape is judged on the source: a
+/// whole `{name}` word immediately before a
+/// redirection operator. An allocation to another
+/// identifier and a brace argument word (`echo {a,b}`)
+/// are modelled.
+fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
     let bytes = source.as_bytes();
     for index in 0..bytes.len() {
         if bytes[index] != b'{' || in_ranges(ranges, index) {
@@ -4411,7 +4985,12 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<&'static str
         let name = &source[index + 1..index + close];
         let redirect = matches!(bytes.get(index + close + 1), Some(b'<') | Some(b'>'));
         if redirect && is_identifier(name) && name == "pkgrel" {
-            return Some("assigned through a file descriptor allocation");
+            return Some("assigned through a file descriptor allocation".to_owned());
+        }
+        if redirect && is_identifier(name) && judged_special_name(name) {
+            return Some(format!(
+                "assigned through a file descriptor allocation naming {name}"
+            ));
         }
     }
     None
@@ -4493,7 +5072,39 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<&'static str
 /// valid indirect read in a pattern part, the
 /// indirect-prefix and special-name forms included,
 /// stays modelled while an indirect form bash rejects
-/// outright there refuses; every command word
+/// outright there refuses.
+/// A glob spelling inside a subscript is not expanded there and assigns
+/// nothing, but an unquoted glob pattern in a name position is
+/// pathname-expanded before the builtin sees it: a dynamic target,
+/// unset name, or declaration name word whose pattern can match
+/// `pkgrel` or a judged special name (`printf -v pkgre[l] 2` with a
+/// `pkgrel` file present, attached-option and char-class spellings
+/// included, case-insensitively because `nocaseglob` is modelled)
+/// refuses, while a quoted or escaped bracket names the element, a
+/// pattern that cannot match (`pkgre[x]`, `other[0]`) stays modelled,
+/// and an assignment-like declaration or nameref value word is not
+/// pathname-expanded. `PS4` is prompt-expanded for every modelled
+/// xtrace line, so a literal value assigned to it is judged as prompt-
+/// expansion text and an expansion there assigning `pkgrel` refuses;
+/// `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`, `TIMEFORMAT`,
+/// `BASH_ENV`, `ENV`, and a `read -p` prompt assign nothing in a non-
+/// interactive recipe and stay modelled. `RANDOM`, `SRANDOM`,
+/// `HISTCMD`, and `OPTIND` carry an implicit integer attribute, so a
+/// literal value assigned to one is judged as arithmetic text and an
+/// assignment spelling there refuses, ordinary seeding (`RANDOM=1`,
+/// `OPTIND=1`) staying modelled; the other special names (`SECONDS`,
+/// `LINENO`, `COLUMNS`, `LINES`, `HISTSIZE`, `HISTFILESIZE`,
+/// `MAILCHECK`, `TMOUT`, `OPTERR`, `SHLVL`, the `COMP_*`, array, and
+/// readonly specials) assign nothing through that path. A dynamic
+/// target, nameref target, loop variable, or fd allocation naming `PS4`
+/// or an integer special refuses outright, because its value source is
+/// not a literal assignment word the scan judges. The scan does not
+/// track whether xtrace is later enabled, a promptvars or noglob mode,
+/// an `unset`, a `declare +i`, or a local shadow of a judged special,
+/// so a direct literal assignment spelling there refuses in those
+/// shapes too; a carried or computed value assigned to a judged special
+/// stays under the named residual.
+/// Every command word
 /// is a modelled literal external command, path, recipe
 /// function, or builtin in the modelled set, with
 /// modelled options and shell modes only; and no
@@ -4559,7 +5170,7 @@ fn stamp_pkgrel(
         return Err(refuse(reason));
     }
     if let Some(reason) = fd_allocation(source, &ranges) {
-        return Err(refuse(reason));
+        return Err(refuse(&reason));
     }
     let mut scan = Scan {
         source,
@@ -8913,6 +9524,608 @@ mod tests {
             (
                 "pattern literal default fragment",
                 format!("{base}y=x\nb=([${{y/${{z:-pkg}}rel[0]=2/w}}]=99)\n"),
+            ),
+        ] {
+            let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(
+                plan.artifact_specs()
+                    .iter()
+                    .any(|spec| spec.pattern().contains("6.1")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_stamp_refuses_glob_prompt_and_integer_special_assignments() {
+        // Copy-and-mutate over three sibling classes. An
+        // unquoted glob char-class target word is
+        // pathname-expanded before the builtin sees it, so
+        // `printf -v pkgre[l] 2` with a `pkgrel` file in
+        // the build directory assigns `pkgrel`, in every
+        // dynamic-target, unset, and declaration-name
+        // position, for every class spelling that can
+        // match `pkgrel` or a judged special name. `PS4`
+        // is prompt-expanded for every xtrace line, so a
+        // literal expansion in its value assigns the same
+        // way a trap or eval string would. `RANDOM`,
+        // `SRANDOM`, `HISTCMD`, and `OPTIND` carry an
+        // implicit integer attribute, so a literal string
+        // assigned to them is arithmetic-evaluated. A
+        // dynamic target, nameref target, loop variable,
+        // or fd allocation naming a judged special
+        // refuses outright, because its value source is
+        // not a literal assignment word the scan judges.
+        let base = "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\na=(10 20 30)\n";
+        for (name, pkgbuild, shape) in [
+            (
+                "glob printf target",
+                format!("{base}touch pkgrel\nprintf -v pkgre[l] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf class set",
+                format!("{base}printf -v pkgre[lm] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf class negation",
+                format!("{base}printf -v pkgre[!x] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf class caret",
+                format!("{base}printf -v pkgre[^x] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf class range",
+                format!("{base}printf -v pkgre[a-z] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf class posix",
+                format!("{base}printf -v pkgre[[:alpha:]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf class escaped",
+                format!("{base}printf -v pkgre[\\\\l] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf class bracket first",
+                format!("{base}printf -v pkgre[]l] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf class trailing dash",
+                format!("{base}printf -v pkgre[l-] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf class leading dash",
+                format!("{base}printf -v pkgre[-l] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf nocase",
+                format!("{base}shopt -s nocaseglob\nprintf -v PKGRE[L] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf attached",
+                format!("{base}printf -vpkgre[l] 2\n"),
+                "printf",
+            ),
+            (
+                "glob read target",
+                format!("{base}read -r pkgre[l] <<<2\n"),
+                "read",
+            ),
+            (
+                "glob read array target",
+                format!("{base}read -a pkgre[l] <<<2\n"),
+                "read",
+            ),
+            (
+                "glob read attached array target",
+                format!("{base}read -apkgre[l] <<<2\n"),
+                "read",
+            ),
+            (
+                "glob mapfile target",
+                format!("{base}mapfile -t pkgre[l] <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "glob readarray target",
+                format!("{base}readarray -t pkgre[l] <<<2\n"),
+                "readarray",
+            ),
+            (
+                "glob getopts target",
+                format!("{base}getopts a pkgre[l] -a\n"),
+                "getopts",
+            ),
+            (
+                "glob wait target",
+                format!("{base}wait -p pkgre[l]\n"),
+                "wait",
+            ),
+            (
+                "glob wait attached target",
+                format!("{base}wait -ppkgre[l]\n"),
+                "wait",
+            ),
+            (
+                "glob unset name",
+                format!("{base}unset pkgre[l]\n"),
+                "unset",
+            ),
+            (
+                "glob declare name",
+                format!("{base}declare pkgre[l]\n"),
+                "refusing",
+            ),
+            (
+                "glob readonly name",
+                format!("{base}readonly pkgre[l]\n"),
+                "refusing",
+            ),
+            (
+                "glob export name",
+                format!("{base}export pkgre[l]\n"),
+                "refusing",
+            ),
+            (
+                "glob typeset name",
+                format!("{base}typeset pkgre[l]\n"),
+                "refusing",
+            ),
+            (
+                "glob local name",
+                format!("{base}package() {{\n  local pkgre[l]\n}}\n"),
+                "refusing",
+            ),
+            (
+                "glob printf prompt name",
+                format!("{base}printf -v PS[4] '%s' '$((pkgrel=2)) '\n"),
+                "printf",
+            ),
+            (
+                "glob printf integer name",
+                format!("{base}printf -v RANDO[M] '%s' 'pkgrel=2'\n"),
+                "printf",
+            ),
+            (
+                "glob declare prompt name",
+                format!("{base}declare PS[4]\n"),
+                "refusing",
+            ),
+            (
+                "glob declare redirect name",
+                format!("{base}declare >/dev/null pkgre[l]\n"),
+                "declaration",
+            ),
+            (
+                "glob extglob target",
+                format!("{base}shopt -s extglob\nprintf -v pkgre@(l) 2\n"),
+                "refusing",
+            ),
+            (
+                "glob printf optind name",
+                format!("{base}printf -v OPTIN[D] '%s' 'pkgrel=2'\n"),
+                "printf",
+            ),
+            (
+                "glob unset prompt name",
+                format!("{base}unset PS[4]\n"),
+                "unset",
+            ),
+            (
+                "prompt array value",
+                format!("{base}PS4=('$((pkgrel=2)) ')\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt prefix external",
+                format!("{base}PS4='$((pkgrel=2)) ' true\n"),
+                "PS4",
+            ),
+            (
+                "prompt element printf target",
+                format!("{base}printf -v 'PS4[0]' '%s' '$((pkgrel=2)) '\n"),
+                "PS4",
+            ),
+            (
+                "integer array value",
+                format!("{base}RANDOM=('pkgrel=2')\n"),
+                "RANDOM",
+            ),
+            (
+                "integer prefix external",
+                format!("{base}RANDOM='pkgrel=2' true\n"),
+                "RANDOM",
+            ),
+            (
+                "integer assign-default",
+                format!("{base}: ${{RANDOM:=pkgrel=2}}\n"),
+                "RANDOM",
+            ),
+            (
+                "integer local in package",
+                format!("{base}package() {{\n  local RANDOM='pkgrel=2'\n}}\n"),
+                "RANDOM",
+            ),
+            (
+                "prompt assignment",
+                format!("{base}PS4='$((pkgrel=2)) '\nset -x\n:\nset +x\n"),
+                "PS4",
+            ),
+            (
+                "prompt subscript",
+                format!("{base}PS4='${{a[pkgrel=2]}} '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt default fragment",
+                format!("{base}PS4='${{a[${{z:-pkg}}rel[0]=2]}} '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt assign-default expansion",
+                format!("{base}PS4='${{pkgrel:=2}} '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt old arithmetic",
+                format!("{base}PS4='$[pkgrel=2] '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt quoted subscript name",
+                format!("{base}PS4='${{a[\"pkgrel\"=2]}} '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt single-quoted expansion",
+                format!("{base}PS4=\"'$((pkgrel=2))' \"\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt append",
+                format!("{base}PS4='+ '\nPS4+='$((pkgrel=2)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt element",
+                format!("{base}PS4[0]='$((pkgrel=2)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt declare",
+                format!("{base}declare PS4='$((pkgrel=2)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt typeset",
+                format!("{base}typeset PS4='$((pkgrel=2)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt export",
+                format!("{base}export PS4='$((pkgrel=2)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt readonly",
+                format!("{base}readonly PS4='$((pkgrel=2)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt quoted declaration",
+                format!("{base}declare 'PS4=$((pkgrel=2)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt local in package",
+                format!("{base}package() {{\n  local PS4='$((pkgrel=2)) '\n  set -x\n  :\n}}\n"),
+                "PS4",
+            ),
+            (
+                "prompt printf target",
+                format!("{base}printf -v PS4 '%s' '$((pkgrel=2)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt read target",
+                format!("{base}read -r PS4 <<<'$((pkgrel=2)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt mapfile target",
+                format!("{base}mapfile -t PS4 <<<'$((pkgrel=2)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt getopts target",
+                format!("{base}getopts a PS4 -a\n"),
+                "PS4",
+            ),
+            ("prompt wait target", format!("{base}wait -p PS4\n"), "PS4"),
+            (
+                "prompt for variable",
+                format!("{base}for PS4 in '$((pkgrel=2)) '; do set -x; :; done\n"),
+                "PS4",
+            ),
+            (
+                "prompt nameref target",
+                format!("{base}declare -n r=PS4\nr='$((pkgrel=2)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt assign-default",
+                format!("{base}unset PS4\n: ${{PS4:='$((pkgrel=2)) '}}\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt value fragment",
+                format!("{base}PS4=${{z:-'$((pkgrel=2)) '}}\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt command output literal",
+                format!("{base}PS4=$(echo '$((pkgrel=2)) ')\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt prefix to function",
+                format!("{base}package() {{\n  set -x\n  :\n}}\nPS4='$((pkgrel=2)) ' package\n"),
+                "PS4",
+            ),
+            (
+                "prompt time assignment",
+                format!("{base}time PS4='$((pkgrel=2)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt fd allocation",
+                format!("{base}true {{PS4}}>/dev/null\n"),
+                "PS4",
+            ),
+            (
+                "integer RANDOM",
+                format!("{base}RANDOM='pkgrel=2'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer SRANDOM",
+                format!("{base}SRANDOM='pkgrel=2'\n"),
+                "SRANDOM",
+            ),
+            (
+                "integer HISTCMD",
+                format!("{base}HISTCMD='pkgrel=2'\n"),
+                "HISTCMD",
+            ),
+            (
+                "integer OPTIND",
+                format!("{base}OPTIND='pkgrel=2'\n"),
+                "OPTIND",
+            ),
+            (
+                "integer append",
+                format!("{base}RANDOM+='pkgrel=2'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer unquoted",
+                format!("{base}RANDOM=pkgrel=2\n"),
+                "RANDOM",
+            ),
+            (
+                "integer subscript text",
+                format!("{base}RANDOM='a[pkgrel=2]'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer declare",
+                format!("{base}declare RANDOM='pkgrel=2'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer export",
+                format!("{base}export RANDOM='pkgrel=2'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer readonly",
+                format!("{base}readonly RANDOM='pkgrel=2'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer typeset",
+                format!("{base}typeset RANDOM='pkgrel=2'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer quoted declaration",
+                format!("{base}declare 'RANDOM=pkgrel=2'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer printf target",
+                format!("{base}printf -v RANDOM '%s' 'pkgrel=2'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer read target",
+                format!("{base}read -r RANDOM <<<'pkgrel=2'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer for variable",
+                format!("{base}for RANDOM in 'pkgrel=2'; do :; done\n"),
+                "RANDOM",
+            ),
+            (
+                "integer mapfile target",
+                format!("{base}mapfile -t RANDOM <<<'pkgrel=2'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer getopts target",
+                format!("{base}getopts a RANDOM -a\n"),
+                "RANDOM",
+            ),
+            (
+                "integer wait target",
+                format!("{base}wait -p RANDOM\n"),
+                "RANDOM",
+            ),
+            (
+                "integer nameref target",
+                format!("{base}declare -n r=RANDOM\nr='pkgrel=2'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer element",
+                format!("{base}RANDOM[0]='pkgrel=2'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer value fragment",
+                format!("{base}RANDOM=${{z:-pkg}}rel=2\n"),
+                "RANDOM",
+            ),
+            (
+                "integer ansi-c encoded",
+                format!("{base}RANDOM=$'pkgrel\\x3d2'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer command output literal",
+                format!("{base}RANDOM=$(echo pkgrel=2)\n"),
+                "RANDOM",
+            ),
+            (
+                "integer time assignment",
+                format!("{base}time RANDOM='pkgrel=2'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer fd allocation",
+                format!("{base}true {{RANDOM}}>/dev/null\n"),
+                "RANDOM",
+            ),
+        ] {
+            let error = plan_with(&pkgbuild, SRCINFO, Some("6.1")).unwrap_err();
+            assert!(
+                error.to_string().contains(shape),
+                "{name}: {error} does not name {shape}"
+            );
+        }
+        for (name, pkgbuild) in [
+            (
+                "quoted glob target",
+                format!("{base}printf -v 'pkgre[l]' 2\n"),
+            ),
+            (
+                "escaped glob target",
+                format!("{base}printf -v pkgre\\[l\\] 2\n"),
+            ),
+            (
+                "partially quoted glob target",
+                format!("{base}printf -v pkgre'[l]' 2\n"),
+            ),
+            (
+                "double-quoted glob target",
+                format!("{base}printf -v \"pkgre[l]\" 2\n"),
+            ),
+            (
+                "glob target cannot match",
+                format!("{base}printf -v pkgre[x] 2\n"),
+            ),
+            ("element target", format!("{base}printf -v other[0] 2\n")),
+            (
+                "declaration assignment glob spelling",
+                format!("{base}declare pkgre[l]=2\n"),
+            ),
+            (
+                "nameref element target",
+                format!("{base}declare -n r=pkgre[l]\nr=2\n"),
+            ),
+            (
+                "prompt plain",
+                format!("{base}PS4='+ '\nset -x\n:\nset +x\n"),
+            ),
+            ("xtrace alone", format!("{base}set -x\n:\nset +x\n")),
+            (
+                "prompt literal text",
+                format!("{base}PS4='pkgrel=2 '\nset -x\n:\n"),
+            ),
+            (
+                "prompt line read",
+                format!("{base}PS4='+ $LINENO '\nset -x\n:\n"),
+            ),
+            (
+                "prompt command substitution",
+                format!("{base}PS4='$(pkgrel=2) '\nset -x\n:\n"),
+            ),
+            (
+                "prompt carried value",
+                format!("{base}x='$((pkgrel=2)) '\nPS4=$x\nset -x\n:\n"),
+            ),
+            (
+                "prompt pattern literal",
+                format!("{base}PS4='${{x/pkgrel=2/z}} '\nset -x\n:\n"),
+            ),
+            (
+                "prompt indirect read",
+                format!("{base}r=pkgrel\nPS4='${{!r}} '\nset -x\n:\n"),
+            ),
+            (
+                "interactive prompts",
+                format!(
+                    "{base}PS0='$((pkgrel=2)) '\nPS1='$((pkgrel=2)) '\nPS2='$((pkgrel=2)) '\nPS3='$((pkgrel=2)) '\nPROMPT_COMMAND='pkgrel=2'\n"
+                ),
+            ),
+            (
+                "time format",
+                format!("{base}TIMEFORMAT='$((pkgrel=2))'\ntime :\n"),
+            ),
+            (
+                "startup file names",
+                format!("{base}BASH_ENV='pkgrel=2'\nENV='pkgrel=2'\n"),
+            ),
+            (
+                "read prompt",
+                format!("{base}read -p '$((pkgrel=2)) ' x <<<hi\n"),
+            ),
+            (
+                "integer seed",
+                format!("{base}RANDOM=1\nSRANDOM=1\nHISTCMD=1\nOPTIND=1\n"),
+            ),
+            (
+                "other specials",
+                format!(
+                    "{base}SECONDS='pkgrel=2'\nLINENO='pkgrel=2'\nCOLUMNS='pkgrel=2'\nLINES='pkgrel=2'\nHISTSIZE='pkgrel=2'\nHISTFILESIZE='pkgrel=2'\nMAILCHECK='pkgrel=2'\nTMOUT='pkgrel=2'\nOPTERR='pkgrel=2'\nSHLVL='pkgrel=2'\nCOMP_CWORD='pkgrel=2'\n"
+                ),
+            ),
+            (
+                "integer carried value",
+                format!("{base}x='pkgrel=2'\nRANDOM=$x\n"),
+            ),
+            (
+                "integer encoded command output",
+                format!("{base}RANDOM=$(printf 'pkgrel\\x3d2')\n"),
+            ),
+            ("unset judged specials", format!("{base}unset PS4 RANDOM\n")),
+            (
+                "declare judged specials",
+                format!("{base}declare PS4 RANDOM\nexport RANDOM\n"),
             ),
         ] {
             let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))

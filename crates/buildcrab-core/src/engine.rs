@@ -578,15 +578,54 @@ impl RunState {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            fs::create_dir_all(parent).map_err(|error| {
+            // The log parent is caller-owned, outside the
+            // managed layout: created components honor the
+            // caller's umask, never pin staging 0o755.
+            crate::paths::create_dir_all_caller(parent).map_err(|error| {
                 format!("cannot create log directory {}: {error}", parent.display())
             })?;
         }
-        break_hardlink(path)
-            .map_err(|error| format!("cannot replace log {}: {error}", path.display()))?;
         let mut content = self.log.join("\n");
         content.push('\n');
-        fs::write(path, content)
+        // Publish masked like every other staged file: the
+        // rename replaces this name only, so a multiply-
+        // linked log's other name keeps its bytes and a
+        // failed write leaves the log standing. A
+        // pre-existing log at 0o4755/0o666 must not keep
+        // that mode, and a restrictive log (the OBS private
+        // temp file at 0o600) must not be widened. Existing
+        // mode masked to at most 0o644, read from the
+        // still-existing log; a new log keeps the private
+        // creation mode 0o600.
+        // Only absence takes the new-log default: an
+        // existing symlink, FIFO, or other non-regular
+        // destination refuses instead of being destroyed
+        // by the rename publish, and any other stat
+        // failure propagates.
+        let mode = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    metadata.permissions().mode() & 0o777 & 0o644
+                }
+                #[cfg(not(unix))]
+                {
+                    0o600
+                }
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "cannot write log {}: not a plain file",
+                    path.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0o600,
+            Err(error) => {
+                return Err(format!("cannot stat log {}: {error}", path.display()));
+            }
+        };
+        crate::paths::write_file_masked(path, content.as_bytes(), mode)
             .map_err(|error| format!("cannot write log {}: {error}", path.display()))?;
         Ok(Some(path.to_owned()))
     }
@@ -733,27 +772,6 @@ fn sanitize_stage_message(message: &str) -> String {
     } else {
         format!("{first} (+{remaining} more lines)")
     }
-}
-
-/// Unlink an existing multiply-linked file before truncating it,
-/// so writing a staged, config, log, or artifact file never
-/// truncates another name for the same inode (a source file, a
-/// dependency) through a hardlink.
-fn break_hardlink(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(metadata) = fs::symlink_metadata(path)
-            && metadata.is_file()
-            && !metadata.file_type().is_symlink()
-            && metadata.nlink() > 1
-        {
-            fs::remove_file(path)?;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
 }
 
 fn incomplete(manifest: ArtifactManifest) -> ArtifactManifest {
@@ -1752,6 +1770,12 @@ fn prepare_root(
                     root.display()
                 )));
             }
+            crate::paths::sanitize_dir_mode(root).map_err(|error| {
+                Failure::engine(format!(
+                    "cannot set mode on build root {}: {error}",
+                    root.display()
+                ))
+            })?;
             state.log("reusing prepared root and layout");
             // Reuse is the no-init shape: the cache and
             // profile already in the root stand (stock
@@ -1914,9 +1938,54 @@ fn ensure_root(request: &BuildRequest) -> Result<PathBuf, Failure> {
             }
         }
     }
-    fs::create_dir_all(root).map_err(|error| {
+    // Symlink-to-directory is the root container;
+    // symlink-to-file (or plain file) refuses before
+    // sanitize could chmod through the link.
+    match crate::paths::named_symlink_metadata(root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            // A resolution failure propagates as itself;
+            // only a dangling or non-directory target is
+            // the not-a-directory verdict.
+            match crate::paths::symlink_target_is_dir(root) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(Failure::invalid(format!(
+                        "build root {} is not a directory",
+                        root.display()
+                    )));
+                }
+                Err(error) => {
+                    return Err(Failure::engine(format!(
+                        "cannot stat build root {}: {error}",
+                        root.display()
+                    )));
+                }
+            }
+        }
+        Ok(_) => {
+            return Err(Failure::invalid(format!(
+                "build root {} is not a directory",
+                root.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(Failure::engine(format!(
+                "cannot stat build root {}: {error}",
+                root.display()
+            )));
+        }
+    }
+    crate::paths::create_dir_all_leaf_pinned(root).map_err(|error| {
         Failure::engine(format!(
             "cannot create build root {}: {error}",
+            root.display()
+        ))
+    })?;
+    crate::paths::sanitize_dir_mode(root).map_err(|error| {
+        Failure::engine(format!(
+            "cannot set mode on build root {}: {error}",
             root.display()
         ))
     })?;
@@ -1930,6 +1999,7 @@ fn ensure_root(request: &BuildRequest) -> Result<PathBuf, Failure> {
 
 fn ensure_dir(root: &Path, relative: &Path) -> Result<PathBuf, Failure> {
     let mut current = root.to_owned();
+    let mut prefix = PathBuf::new();
     for component in relative.components() {
         let Component::Normal(part) = component else {
             return Err(Failure::unsupported(format!(
@@ -1937,8 +2007,9 @@ fn ensure_dir(root: &Path, relative: &Path) -> Result<PathBuf, Failure> {
             )));
         };
         current.push(part);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        prefix.push(part);
+        let created = match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => false,
             Ok(_) => {
                 return Err(Failure::engine(format!(
                     "root directory {} is not a plain directory",
@@ -1946,12 +2017,13 @@ fn ensure_dir(root: &Path, relative: &Path) -> Result<PathBuf, Failure> {
                 )));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&current).map_err(|error| {
+                crate::paths::create_dir_capped(&current).map_err(|error| {
                     Failure::engine(format!(
                         "cannot create root directory {}: {error}",
                         current.display()
                     ))
                 })?;
+                true
             }
             Err(error) => {
                 return Err(Failure::engine(format!(
@@ -1959,7 +2031,21 @@ fn ensure_dir(root: &Path, relative: &Path) -> Result<PathBuf, Failure> {
                     current.display()
                 )));
             }
-        }
+        };
+        // Created components pin 0o755; existing ancestors
+        // keep a restrictive mode, stripped of unsafe bits.
+        // `tmp` takes the runner's planned 0o1777. The
+        // engine carries no shm configuration, so no
+        // other component is the planned shared directory
+        // here and an existing 0o1777 sanitizes.
+        crate::paths::ensure_root_component_mode(&prefix, &current, created, None).map_err(
+            |error| {
+                Failure::engine(format!(
+                    "cannot set mode on root directory {}: {error}",
+                    current.display()
+                ))
+            },
+        )?;
     }
     Ok(current)
 }
@@ -2039,7 +2125,6 @@ fn copy_file(
     destination: &Path,
     mode: StagingMode,
 ) -> Result<(), Failure> {
-    validate_caller_file("staged file", source)?;
     if let Some(parent) = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -2048,13 +2133,7 @@ fn copy_file(
     }
     let target = root.join(destination);
     match fs::symlink_metadata(&target) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            if mode == StagingMode::Link {
-                fs::remove_file(&target).map_err(|error| {
-                    Failure::engine(format!("cannot replace {}: {error}", target.display()))
-                })?;
-            }
-        }
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
         Ok(_) => {
             return Err(Failure::engine(format!(
                 "staging destination {} is not a plain file",
@@ -2069,50 +2148,71 @@ fn copy_file(
             )));
         }
     }
-    if mode == StagingMode::Link && fs::hard_link(source, &target).is_ok() {
-        return Ok(());
-    }
-    break_hardlink(&target).map_err(|error| {
+    // After the symlink-checked ensure and plain-file check,
+    // before any source stat: a failed copy must not leave a
+    // pre-existing special-bit file at the staged name, and
+    // the removal never traverses a symlinked parent.
+    crate::paths::remove_special_bit_file(&target).map_err(|error| {
         Failure::engine(format!("cannot replace {}: {error}", target.display()))
     })?;
-    fs::copy(source, &target).map_err(|error| {
+    validate_caller_file("staged file", source)?;
+    // A hard link shares the source inode, so special bits
+    // would survive into the root; those sources copy and
+    // normalize instead. Every publish below replaces the
+    // destination name by rename only on success: a
+    // rejected or unreadable source, and a failed link
+    // falling back to a failed copy, leave a pre-existing
+    // ordinary staged file standing. Only the special-bit
+    // cleanup above runs early.
+    // A symlink source copies its referent even in Link
+    // mode: hardlinking links the symlink itself on
+    // Linux, and a relative link would dangle in the
+    // staging tree. Only a plain regular source links.
+    let plain_source = fs::symlink_metadata(source)
+        .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink());
+    if mode == StagingMode::Link && plain_source && !crate::paths::has_special_bits(source) {
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(Failure::engine(format!(
+                    "staging destination {} is not a plain file",
+                    target.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Failure::engine(format!(
+                    "cannot stat staging destination {}: {error}",
+                    target.display()
+                )));
+            }
+        }
+        match crate::paths::hard_link_publish(source, &target) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                return Err(Failure::engine(format!(
+                    "cannot replace {}: {error}",
+                    target.display()
+                )));
+            }
+        }
+    }
+    // The published mode derives from the input and the
+    // staging policy alone (strip special bits, keep plain
+    // rwx in every mode; a hard link shares the input mode
+    // the same way), never from a stale destination a
+    // reused root kept: fresh and reused roots publish the
+    // same mode for the same input.
+    let bits = crate::paths::masked_file_mode(source)
+        .map_err(|error| Failure::engine(format!("cannot stat {}: {error}", source.display())))?;
+    crate::paths::copy_file_masked(source, &target, bits).map_err(|error| {
         Failure::engine(format!(
             "cannot stage {} to {}: {error}",
             source.display(),
             target.display()
         ))
     })?;
-    preserve_mode(source, &target, mode)
-}
-
-fn preserve_mode(source: &Path, target: &Path, mode: StagingMode) -> Result<(), Failure> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let source_mode = fs::metadata(source)
-            .map_err(|error| Failure::engine(format!("cannot stat {}: {error}", source.display())))?
-            .permissions()
-            .mode();
-        let bits = match mode {
-            StagingMode::CopyAsIs => source_mode & 0o777,
-            StagingMode::Copy | StagingMode::Link => {
-                let target_mode = fs::metadata(target)
-                    .map_err(|error| {
-                        Failure::engine(format!("cannot stat {}: {error}", target.display()))
-                    })?
-                    .permissions()
-                    .mode();
-                (target_mode & !0o111) | (source_mode & 0o111)
-            }
-        };
-        fs::set_permissions(target, fs::Permissions::from_mode(bits)).map_err(|error| {
-            Failure::engine(format!("cannot set mode on {}: {error}", target.display()))
-        })?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (source, target, mode);
-    }
     Ok(())
 }
 
@@ -2141,22 +2241,18 @@ fn write_config_file(root: &Path, file: &crate::backend::ConfigFile) -> Result<(
             )));
         }
     }
-    break_hardlink(&target).map_err(|error| {
-        Failure::engine(format!("cannot replace {}: {error}", target.display()))
-    })?;
-    fs::write(&target, &file.contents).map_err(|error| {
-        Failure::engine(format!(
-            "cannot write config file {}: {error}",
-            target.display()
-        ))
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&target, fs::Permissions::from_mode(file.mode)).map_err(|error| {
-            Failure::engine(format!("cannot set mode on {}: {error}", target.display()))
-        })?;
-    }
+    // Rename publish replaces this name only on success: a
+    // multiply-linked destination's other name keeps its
+    // bytes and a failed write leaves the destination
+    // standing.
+    crate::paths::write_file_masked(&target, file.contents.as_bytes(), file.mode).map_err(
+        |error| {
+            Failure::engine(format!(
+                "cannot write config file {}: {error}",
+                target.display()
+            ))
+        },
+    )?;
     Ok(())
 }
 
@@ -2270,7 +2366,21 @@ fn copy_artifacts(
     artifact_dir: &Path,
     manifest: &ArtifactManifest,
 ) -> Result<(), Failure> {
-    fs::create_dir_all(artifact_dir).map_err(|error| {
+    // The artifact directory is a caller-side publication
+    // directory outside the build root. An existing one is
+    // left exactly intact: chmodding a shared 0o2775
+    // directory would destroy the caller's sharing setup
+    // and can fail with EPERM for a non-owner writer. Only
+    // a directory created here takes the container policy;
+    // published files take the masked artifact mode either
+    // way.
+    // No existed-stat plus sanitize: the stat cannot tell
+    // who created the directory, and a shared directory
+    // race-created after it would be chmodded. The helper
+    // pins only a leaf it creates, leaves an existing or
+    // race-created leaf exactly intact, and creates any
+    // missing caller-owned ancestors with the caller umask.
+    crate::paths::create_dir_all_leaf_pinned(artifact_dir).map_err(|error| {
         Failure::engine(format!(
             "cannot create artifact directory {}: {error}",
             artifact_dir.display()
@@ -2308,10 +2418,20 @@ fn copy_artifacts(
                 )));
             }
         }
-        break_hardlink(&target).map_err(|error| {
+        crate::paths::remove_special_bit_file(&target).map_err(|error| {
             Failure::engine(format!("cannot replace {}: {error}", target.display()))
         })?;
-        fs::copy(&source, &target).map_err(|error| {
+        // Source validation before publish, and the masked
+        // copy renames over the destination only on success:
+        // a missing, non-regular, or unreadable source
+        // leaves a pre-existing ordinary destination
+        // standing. Only the special-bit cleanup above runs
+        // early.
+        validate_caller_file("artifact", &source)?;
+        let bits = crate::paths::masked_file_mode(&source).map_err(|error| {
+            Failure::engine(format!("cannot stat {}: {error}", source.display()))
+        })?;
+        crate::paths::copy_file_masked(&source, &target, bits).map_err(|error| {
             Failure::engine(format!(
                 "cannot copy artifact {} to {}: {error}",
                 source.display(),
@@ -4052,8 +4172,96 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn mutants_write_log_creates_parents_and_breaks_hardlink() {
+    fn reuse_prepare_keeps_planned_tmp_shared_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = make_fixture();
+        let root = fixture.dir.path().join("reuse-root");
+        fs::create_dir_all(root.join("tmp")).unwrap();
+        fs::set_permissions(root.join("tmp"), fs::Permissions::from_mode(0o1777)).unwrap();
+        let request = BuildRequest::new(
+            None,
+            "pkg.fake",
+            fixture.request.sources(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            RootLayout::new(&root)
+                .unwrap()
+                .with_home("tmp/abuild")
+                .unwrap(),
+        )
+        .unwrap()
+        .with_root_preparation(RootPreparation::Reuse);
+        let plan = mutants_plan(Vec::new(), Vec::new(), Vec::new());
+        let mut state = RunState::new();
+        prepare_root(&request, ExecutionMode::EngineRoot, &plan, &mut state).unwrap();
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode_of(&root.join("tmp")), 0o1777);
+        assert_eq!(mode_of(&root.join("tmp/abuild")), 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_keeps_var_tmp_private_and_sanitizes_unconfigured_shm() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        // Home `var/tmp/abuild`: the runner plans `var/tmp`
+        // as an ordinary parent, so a private existing
+        // `var/tmp` stays private instead of being forced
+        // to the shared 0o1777.
+        let fixture = make_fixture();
+        let root = fixture.dir.path().join("var-tmp-root");
+        fs::create_dir_all(root.join("var/tmp")).unwrap();
+        fs::set_permissions(root.join("var/tmp"), fs::Permissions::from_mode(0o700)).unwrap();
+        let request = BuildRequest::new(
+            None,
+            "pkg.fake",
+            fixture.request.sources(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            RootLayout::new(&root)
+                .unwrap()
+                .with_home("var/tmp/abuild")
+                .unwrap(),
+        )
+        .unwrap()
+        .with_root_preparation(RootPreparation::Reuse);
+        let plan = mutants_plan(Vec::new(), Vec::new(), Vec::new());
+        let mut state = RunState::new();
+        prepare_root(&request, ExecutionMode::EngineRoot, &plan, &mut state).unwrap();
+        assert_eq!(mode_of(&root.join("var/tmp")), 0o700);
+        assert_eq!(mode_of(&root.join("var/tmp/abuild")), 0o755);
+        // The engine carries no shm configuration, so a
+        // `run/myshm` at 0o1777 is not the actual planned
+        // shared directory here: traversal sanitizes it
+        // instead of leaving it world-writable.
+        let fixture = make_fixture();
+        let root = fixture.dir.path().join("myshm-root");
+        fs::create_dir_all(root.join("run/myshm")).unwrap();
+        fs::set_permissions(root.join("run/myshm"), fs::Permissions::from_mode(0o1777)).unwrap();
+        let request = BuildRequest::new(
+            None,
+            "pkg.fake",
+            fixture.request.sources(),
+            "x86_64",
+            DistroConfig::new("example").unwrap(),
+            RootLayout::new(&root)
+                .unwrap()
+                .with_home("run/myshm/abuild")
+                .unwrap(),
+        )
+        .unwrap()
+        .with_root_preparation(RootPreparation::Reuse);
+        let plan = mutants_plan(Vec::new(), Vec::new(), Vec::new());
+        let mut state = RunState::new();
+        prepare_root(&request, ExecutionMode::EngineRoot, &plan, &mut state).unwrap();
+        assert_eq!(mode_of(&root.join("run/myshm")), 0o755);
+        assert_eq!(mode_of(&root.join("run/myshm/abuild")), 0o755);
+    }
+
+    #[test]
+    fn mutants_write_log_creates_parents_and_replaces_hardlinked_name() {
         let fixture = make_fixture();
         let mut state = RunState::new();
         state.log("first line");
@@ -4074,8 +4282,8 @@ mod tests {
         let content = fs::read_to_string(&log_path).unwrap();
         assert!(content.contains("first line"), "{content}");
         assert!(content.ends_with('\n'), "{content:?}");
-        // A hardlinked log target is unlinked before writing, so
-        // the other name keeps the old content.
+        // A hardlinked log target is replaced by rename
+        // publish, so the other name keeps the old content.
         #[cfg(unix)]
         {
             let other = fixture.dir.path().join("other.log");
@@ -4088,6 +4296,73 @@ mod tests {
                     .contains("second line")
             );
             assert!(!fs::read_to_string(&other).unwrap().contains("second line"));
+            // A pre-existing special-bit log does not keep its
+            // special bits through the rewrite.
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&log_path, fs::Permissions::from_mode(0o4755)).unwrap();
+            state.write_log(&request).unwrap();
+            let mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode & 0o7000, 0, "{mode:o}");
+            // A restrictive existing log is never widened:
+            // the OBS private temp file stays 0o600, and a
+            // group-readable log keeps exactly that.
+            for before in [0o600, 0o640] {
+                fs::set_permissions(&log_path, fs::Permissions::from_mode(before)).unwrap();
+                state.write_log(&request).unwrap();
+                let mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o7777;
+                assert_eq!(mode, before, "{before:o}");
+            }
+            // A multiply-linked existing log keeps its mode:
+            // the rename publish replaces this name only, the
+            // other name keeps the old content, and the mode
+            // derives from the still-existing log.
+            fs::set_permissions(&log_path, fs::Permissions::from_mode(0o640)).unwrap();
+            let other_multi = fixture.dir.path().join("other-multi.log");
+            fs::hard_link(&log_path, &other_multi).unwrap();
+            state.log("third line");
+            state.write_log(&request).unwrap();
+            let mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o640);
+            assert!(
+                fs::read_to_string(&log_path)
+                    .unwrap()
+                    .contains("third line")
+            );
+            assert!(
+                !fs::read_to_string(&other_multi)
+                    .unwrap()
+                    .contains("third line")
+            );
+            // A symlink or FIFO log destination refuses and
+            // survives: rename publish must not destroy the
+            // caller's link or pipe.
+            let link_log = fixture.dir.path().join("link.log");
+            std::os::unix::fs::symlink(&log_path, &link_log).unwrap();
+            let link_request = fixture.request.clone().with_log_path(&link_log).unwrap();
+            assert!(state.write_log(&link_request).is_err());
+            assert!(
+                fs::symlink_metadata(&link_log)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            let fifo_log = fixture.dir.path().join("fifo.log");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo_log)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let fifo_request = fixture.request.clone().with_log_path(&fifo_log).unwrap();
+            assert!(state.write_log(&fifo_request).is_err());
+            assert!(!fs::symlink_metadata(&fifo_log).unwrap().is_file());
+            // A new log keeps private creation permissions.
+            let fresh_log = fixture.dir.path().join("fresh.log");
+            let fresh_request = fixture.request.clone().with_log_path(&fresh_log).unwrap();
+            state.write_log(&fresh_request).unwrap();
+            let mode = fs::metadata(&fresh_log).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o600);
         }
     }
 
@@ -4210,34 +4485,6 @@ mod tests {
                 .any(|counter| counter.name() == "stage.init"),
             "{verdict:?}"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn mutants_break_hardlink_only_unlinks_multiply_linked_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let original = dir.path().join("original");
-        fs::write(&original, "content").unwrap();
-        // Single link: untouched.
-        break_hardlink(&original).unwrap();
-        assert_eq!(fs::read_to_string(&original).unwrap(), "content");
-        // Multiply linked: this name is unlinked, the other stays.
-        let alias = dir.path().join("alias");
-        fs::hard_link(&original, &alias).unwrap();
-        break_hardlink(&alias).unwrap();
-        assert!(!alias.exists());
-        assert_eq!(fs::read_to_string(&original).unwrap(), "content");
-        // Missing path and symlink targets are left alone.
-        break_hardlink(&dir.path().join("missing")).unwrap();
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&original, &link).unwrap();
-        break_hardlink(&link).unwrap();
-        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
-        // A directory is left alone.
-        let subdir = dir.path().join("subdir");
-        fs::create_dir(&subdir).unwrap();
-        break_hardlink(&subdir).unwrap();
-        assert!(subdir.is_dir());
     }
 
     #[test]
@@ -5082,6 +5329,27 @@ mod tests {
             fs::metadata(root.join("existing.txt")).unwrap().ino(),
             fs::metadata(&source).unwrap().ino()
         );
+        // A materialized source that is a symlink to a
+        // regular file copies its referent in Link mode:
+        // hardlinking would link the symlink itself and a
+        // relative link would dangle in the staging tree.
+        let real = dir.path().join("real.txt");
+        fs::write(&real, "referent").unwrap();
+        let link_source = dir.path().join("link-source.txt");
+        std::os::unix::fs::symlink("real.txt", &link_source).unwrap();
+        copy_file(
+            &link_source,
+            &root,
+            Path::new("from-link.txt"),
+            StagingMode::Link,
+        )
+        .unwrap();
+        let staged_meta = fs::symlink_metadata(root.join("from-link.txt")).unwrap();
+        assert!(staged_meta.is_file() && !staged_meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read_to_string(root.join("from-link.txt")).unwrap(),
+            "referent"
+        );
         // Copy mode never hardlinks.
         copy_file(&source, &root, Path::new("copied.txt"), StagingMode::Copy).unwrap();
         assert_ne!(
@@ -5097,36 +5365,310 @@ mod tests {
                 "{mode:?} {error:?}"
             );
         }
+        // A rejected source (missing or not a regular file)
+        // leaves a pre-existing ordinary staged file standing
+        // in every mode: replacement waits for validation.
+        // A pre-existing special-bit file still clears early.
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [StagingMode::Copy, StagingMode::CopyAsIs, StagingMode::Link] {
+            for rejected in [dir.path().join("missing"), dir.path().to_owned()] {
+                fs::write(root.join("staged.txt"), "old").unwrap();
+                assert!(
+                    copy_file(&rejected, &root, Path::new("staged.txt"), mode).is_err(),
+                    "{mode:?} {rejected:?}"
+                );
+                assert_eq!(
+                    fs::read_to_string(root.join("staged.txt")).unwrap(),
+                    "old",
+                    "{mode:?} {rejected:?}"
+                );
+            }
+            fs::write(root.join("staged.txt"), "old").unwrap();
+            fs::set_permissions(root.join("staged.txt"), fs::Permissions::from_mode(0o4755))
+                .unwrap();
+            assert!(
+                copy_file(
+                    &dir.path().join("missing"),
+                    &root,
+                    Path::new("staged.txt"),
+                    mode,
+                )
+                .is_err(),
+                "{mode:?}"
+            );
+            assert!(!root.join("staged.txt").exists(), "{mode:?}");
+        }
+        // An unreadable regular source passes validation
+        // (stat plus regular-file check) and fails opening in
+        // the masked copy: a multiply-linked ordinary
+        // destination stands under both names.
+        let unreadable = dir.path().join("unreadable.txt");
+        fs::write(&unreadable, "new").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged process reads mode-000 files, so the
+        // copy-error half is permission-dependent; the Link
+        // half below needs no read access and always runs.
+        for mode in [StagingMode::Copy, StagingMode::CopyAsIs]
+            .into_iter()
+            .filter(|_| !running_as_root(dir.path()))
+        {
+            fs::write(root.join("staged.txt"), "old").unwrap();
+            let alias = root.join("alias.txt");
+            let _ = fs::remove_file(&alias);
+            fs::hard_link(root.join("staged.txt"), &alias).unwrap();
+            assert!(
+                copy_file(&unreadable, &root, Path::new("staged.txt"), mode).is_err(),
+                "{mode:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("staged.txt")).unwrap(),
+                "old",
+                "{mode:?}"
+            );
+            assert_eq!(fs::read_to_string(&alias).unwrap(), "old", "{mode:?}");
+            assert_eq!(
+                fs::metadata(root.join("staged.txt")).unwrap().ino(),
+                fs::metadata(&alias).unwrap().ino(),
+                "{mode:?}"
+            );
+        }
+        // Link mode needs no read access: the hard link
+        // publishes over the multiply-linked destination and
+        // the other name keeps the old content.
+        fs::write(root.join("staged.txt"), "old").unwrap();
+        let alias = root.join("alias.txt");
+        let _ = fs::remove_file(&alias);
+        fs::hard_link(root.join("staged.txt"), &alias).unwrap();
+        copy_file(
+            &unreadable,
+            &root,
+            Path::new("staged.txt"),
+            StagingMode::Link,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(root.join("staged.txt")).unwrap().ino(),
+            fs::metadata(&unreadable).unwrap().ino()
+        );
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "old");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
-    fn mutants_preserve_mode_exact_bits() {
+    fn mutants_copy_file_link_unreadable_cross_device_keeps_destination() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        // Link mode with a failing hard link (cross-device
+        // source) falls back to the masked copy; an unreadable
+        // source then fails opening and the single-link
+        // ordinary destination stands.
+        let shm = Path::new("/dev/shm");
+        if !running_as_root(dir.path())
+            && shm.is_dir()
+            && fs::metadata(shm).unwrap().dev() != fs::metadata(&root).unwrap().dev()
+        {
+            let cross = shm.join(format!("buildcrab-71-unreadable-{}", std::process::id()));
+            let _ = fs::remove_file(&cross);
+            fs::write(&cross, "new").unwrap();
+            fs::set_permissions(&cross, fs::Permissions::from_mode(0o000)).unwrap();
+            fs::write(root.join("staged.txt"), "old").unwrap();
+            let result = copy_file(&cross, &root, Path::new("staged.txt"), StagingMode::Link);
+            let standing = fs::read_to_string(root.join("staged.txt")).ok();
+            fs::set_permissions(&cross, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::remove_file(&cross).unwrap();
+            assert!(result.is_err(), "{result:?}");
+            assert_eq!(standing.as_deref(), Some("old"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutants_copy_file_mode_from_input_not_stale_destination() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
-        let target = dir.path().join("target");
-        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        for (source_mode, target_mode, staging, expected) in [
-            (0o751, 0o640, StagingMode::CopyAsIs, 0o751),
-            (0o644, 0o777, StagingMode::CopyAsIs, 0o644),
-            (0o700, 0o666, StagingMode::Copy, 0o766),
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        // The published mode derives from the input and the
+        // staging policy (strip special bits, keep plain rwx),
+        // never from a stale destination: a fresh root and a
+        // reused root publish the same mode.
+        for (index, (source_mode, stale_mode, staging, expected)) in [
+            (0o644, 0o666, StagingMode::Copy, 0o644),
+            (0o700, 0o666, StagingMode::Copy, 0o700),
             (0o751, 0o640, StagingMode::Copy, 0o751),
-            (0o644, 0o777, StagingMode::Copy, 0o666),
-            (0o751, 0o640, StagingMode::Link, 0o751),
-            (0o644, 0o777, StagingMode::Link, 0o666),
-        ] {
+            (0o644, 0o777, StagingMode::CopyAsIs, 0o644),
+            (0o751, 0o640, StagingMode::CopyAsIs, 0o751),
+            (0o644, 0o666, StagingMode::Link, 0o644),
+            (0o4755, 0o666, StagingMode::Link, 0o755),
+            (0o4755, 0o666, StagingMode::Copy, 0o755),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = dir.path().join(format!("source-{index}"));
             fs::write(&source, "x").unwrap();
-            fs::write(&target, "y").unwrap();
             fs::set_permissions(&source, fs::Permissions::from_mode(source_mode)).unwrap();
-            fs::set_permissions(&target, fs::Permissions::from_mode(target_mode)).unwrap();
-            preserve_mode(&source, &target, staging).unwrap();
-            assert_eq!(
-                mode_of(&target),
-                expected,
-                "source {source_mode:o} target {target_mode:o} {staging:?}"
-            );
+            for reused in [false, true] {
+                let root = dir.path().join(format!("root-{index}-{reused}"));
+                fs::create_dir_all(&root).unwrap();
+                if reused {
+                    // A stale destination's bits must not
+                    // leak into the published mode.
+                    fs::write(root.join("staged.txt"), "old").unwrap();
+                    fs::set_permissions(
+                        root.join("staged.txt"),
+                        fs::Permissions::from_mode(stale_mode),
+                    )
+                    .unwrap();
+                }
+                copy_file(&source, &root, Path::new("staged.txt"), staging).unwrap();
+                assert_eq!(
+                    mode_of(&root.join("staged.txt")),
+                    expected,
+                    "source {source_mode:o} stale {stale_mode:o} {staging:?} reused={reused}"
+                );
+            }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_strips_special_bits() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        for (name, staging) in [
+            ("copy.txt", StagingMode::Copy),
+            ("asis.txt", StagingMode::CopyAsIs),
+            ("link.txt", StagingMode::Link),
+        ] {
+            let source = dir.path().join(name);
+            fs::write(&source, "x").unwrap();
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o7777)).unwrap();
+            copy_file(&source, &root, Path::new(name), staging).unwrap();
+            assert_eq!(mode_of(&root.join(name)) & 0o7000, 0, "{staging:?}");
+            // Link staging of a special-bit source copies, so
+            // the source mode is untouched.
+            assert_ne!(
+                fs::metadata(root.join(name)).unwrap().ino(),
+                fs::metadata(&source).unwrap().ino(),
+                "{staging:?}"
+            );
+            assert_eq!(mode_of(&source), 0o7777);
+        }
+        // Ensured dirs pin 0o755 even under a setgid parent
+        // and when pre-existing with special bits.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o2775)).unwrap();
+        let created = ensure_dir(&root, Path::new("a/b")).unwrap();
+        assert_eq!(mode_of(&root.join("a")), 0o755);
+        assert_eq!(mode_of(&created), 0o755);
+        fs::set_permissions(&created, fs::Permissions::from_mode(0o7777)).unwrap();
+        ensure_dir(&root, Path::new("a/b")).unwrap();
+        assert_eq!(mode_of(&created), 0o755);
+        // An existing restrictive ancestor is never widened:
+        // only directories the engine creates pin 0o755, and
+        // an existing directory keeps its restrictive mode
+        // with unsafe bits stripped.
+        let private = root.join("private");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        let child = ensure_dir(&root, Path::new("private/child")).unwrap();
+        assert_eq!(mode_of(&private), 0o700);
+        assert_eq!(mode_of(&child), 0o755);
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o750)).unwrap();
+        ensure_dir(&root, Path::new("private/child")).unwrap();
+        assert_eq!(mode_of(&child), 0o750);
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o2770)).unwrap();
+        ensure_dir(&root, Path::new("private/child")).unwrap();
+        assert_eq!(mode_of(&private), 0o750);
+        // A pre-existing shared artifact directory is the
+        // caller's: it stays exactly as it was (setgid group
+        // write included) and only the published artifact
+        // takes the masked mode.
+        fs::create_dir_all(root.join("OTHER")).unwrap();
+        fs::write(root.join("OTHER/pkg.fake"), b"artifact").unwrap();
+        fs::set_permissions(
+            root.join("OTHER/pkg.fake"),
+            fs::Permissions::from_mode(0o4755),
+        )
+        .unwrap();
+        let artifact_dir = dir.path().join("artifacts");
+        fs::create_dir_all(&artifact_dir).unwrap();
+        fs::set_permissions(&artifact_dir, fs::Permissions::from_mode(0o2775)).unwrap();
+        let manifest = mutants_manifest(&[("OTHER/pkg.fake", b"artifact")]);
+        copy_artifacts(&root, &artifact_dir, &manifest).unwrap();
+        assert_eq!(mode_of(&artifact_dir), 0o2775);
+        assert_eq!(mode_of(&artifact_dir.join("pkg.fake")), 0o755);
+        // An empty manifest still validates the destination:
+        // a symlink to a file (or dangling) is not a
+        // directory and must not report success.
+        let empty = mutants_manifest(&[]);
+        let file_link = dir.path().join("artifact-file-link");
+        std::os::unix::fs::symlink(root.join("OTHER/pkg.fake"), &file_link).unwrap();
+        assert!(copy_artifacts(&root, &file_link, &empty).is_err());
+        let dangling = dir.path().join("artifact-dangling");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &dangling).unwrap();
+        assert!(copy_artifacts(&root, &dangling, &empty).is_err());
+        // A newly created artifact directory takes the
+        // container policy: setgid inheritance and group
+        // write from a shared parent strip to 0o755.
+        let shared = dir.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o2775)).unwrap();
+        let fresh_artifacts = shared.join("artifacts");
+        copy_artifacts(&root, &fresh_artifacts, &manifest).unwrap();
+        assert_eq!(mode_of(&fresh_artifacts), 0o755);
+        assert_eq!(mode_of(&fresh_artifacts.join("pkg.fake")), 0o755);
+        // A failed copy over a pre-existing special-bit
+        // target leaves no special-bit file at the name,
+        // even when the source stat fails first.
+        let stale = root.join("stale.txt");
+        fs::write(&stale, "old").unwrap();
+        fs::set_permissions(&stale, fs::Permissions::from_mode(0o4755)).unwrap();
+        assert!(
+            copy_file(
+                &dir.path().join("missing"),
+                &root,
+                Path::new("stale.txt"),
+                StagingMode::Copy,
+            )
+            .is_err()
+        );
+        assert!(!stale.exists());
+        fs::write(artifact_dir.join("pkg.fake"), b"old").unwrap();
+        fs::set_permissions(
+            artifact_dir.join("pkg.fake"),
+            fs::Permissions::from_mode(0o4755),
+        )
+        .unwrap();
+        fs::remove_file(root.join("OTHER/pkg.fake")).unwrap();
+        assert!(copy_artifacts(&root, &artifact_dir, &manifest).is_err());
+        assert!(!artifact_dir.join("pkg.fake").exists());
+        // A symlinked parent refuses without deleting the
+        // special-bit file it points at outside the root.
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("file.txt"), "keep").unwrap();
+        fs::set_permissions(outside.join("file.txt"), fs::Permissions::from_mode(0o4755)).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linkdir")).unwrap();
+        assert!(
+            copy_file(
+                &dir.path().join("copy.txt"),
+                &root,
+                Path::new("linkdir/file.txt"),
+                StagingMode::Copy,
+            )
+            .is_err()
+        );
+        assert_eq!(mode_of(&outside.join("file.txt")), 0o4755);
+        let mut config = mutants_config("special.conf");
+        config.mode = 0o4755;
+        write_config_file(&root, &config).unwrap();
+        assert_eq!(mode_of(&root.join("special.conf")), 0o755);
     }
 
     #[test]
@@ -5189,6 +5731,45 @@ mod tests {
                 & 0o777,
             0o640
         );
+        // A multiply-linked config destination is replaced by
+        // rename publish: the other name keeps the old bytes.
+        fs::write(root.join("multi.conf"), "old").unwrap();
+        fs::hard_link(root.join("multi.conf"), root.join("multi-alias.conf")).unwrap();
+        write_config_file(&root, &mutants_config("multi.conf")).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("multi.conf")).unwrap(),
+            "key=value\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("multi-alias.conf")).unwrap(),
+            "old"
+        );
+        // A failed publish (read-only parent) leaves the
+        // ordinary destination standing. A privileged
+        // process publishes inside a 0o555 directory, so
+        // this half is permission-dependent.
+        if !running_as_root(dir.path()) {
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+            let mut updated = mutants_config("multi.conf");
+            updated.contents = "key=other\n".into();
+            let result = write_config_file(&root, &updated);
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(result.is_err(), "{result:?}");
+            assert_eq!(
+                fs::read_to_string(root.join("multi.conf")).unwrap(),
+                "key=value\n"
+            );
+        }
+    }
+
+    /// Permission-dependent assertions (mode-000 unreadable,
+    /// 0o555 unwritable) do not hold for a privileged test
+    /// process, which bypasses mode checks; guard them like
+    /// mutants_stat_permission_errors_are_not_missing_files.
+    #[cfg(unix)]
+    fn running_as_root(path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).unwrap().uid() == 0
     }
 
     fn mutants_manifest(entries: &[(&str, &[u8])]) -> crate::contract::ArtifactManifest {
@@ -5437,7 +6018,8 @@ mod tests {
         let error = copy_artifacts(&root, &artifact_dir, &manifest).unwrap_err();
         assert!(error.diagnostic.contains("not a plain file"), "{error:?}");
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
-        // A hardlinked destination is unlinked before copying.
+        // A hardlinked destination is replaced by rename
+        // publish; the other name keeps its bytes.
         fs::remove_file(artifact_dir.join("pkg.fake")).unwrap();
         fs::hard_link(&target, artifact_dir.join("pkg.fake")).unwrap();
         copy_artifacts(&root, &artifact_dir, &manifest).unwrap();
@@ -5446,6 +6028,61 @@ mod tests {
             b"artifact"
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        // A missing or non-regular artifact source leaves a
+        // pre-existing multiply-linked destination standing.
+        for rejected_dir in [false, true] {
+            fs::remove_file(artifact_dir.join("pkg.fake")).unwrap();
+            fs::hard_link(&target, artifact_dir.join("pkg.fake")).unwrap();
+            fs::remove_file(root.join("OTHER/pkg.fake")).unwrap();
+            if rejected_dir {
+                fs::create_dir(root.join("OTHER/pkg.fake")).unwrap();
+            }
+            let error = copy_artifacts(&root, &artifact_dir, &manifest).unwrap_err();
+            // Validation runs before the mode stat: a missing
+            // source is InvalidRequest/does-not-exist, a
+            // directory source not-a-regular-file, never an
+            // Engine cannot-stat from masked_file_mode.
+            if rejected_dir {
+                assert!(error.diagnostic.contains("not a regular file"), "{error:?}");
+            } else {
+                assert!(error.diagnostic.contains("does not exist"), "{error:?}");
+            }
+            assert_eq!(
+                fs::read_to_string(artifact_dir.join("pkg.fake")).unwrap(),
+                "keep"
+            );
+            if rejected_dir {
+                fs::remove_dir(root.join("OTHER/pkg.fake")).unwrap();
+            }
+            fs::write(root.join("OTHER/pkg.fake"), b"artifact").unwrap();
+        }
+        // An unreadable regular artifact source passes
+        // validation and fails opening in the masked copy: a
+        // multiply-linked ordinary destination stands. A
+        // privileged process reads mode-000 files, so this
+        // half is permission-dependent.
+        if !running_as_root(dir.path()) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::remove_file(artifact_dir.join("pkg.fake")).unwrap();
+            fs::hard_link(&target, artifact_dir.join("pkg.fake")).unwrap();
+            fs::set_permissions(
+                root.join("OTHER/pkg.fake"),
+                fs::Permissions::from_mode(0o000),
+            )
+            .unwrap();
+            let result = copy_artifacts(&root, &artifact_dir, &manifest);
+            fs::set_permissions(
+                root.join("OTHER/pkg.fake"),
+                fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            assert!(result.is_err(), "{result:?}");
+            assert_eq!(
+                fs::read_to_string(artifact_dir.join("pkg.fake")).unwrap(),
+                "keep"
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        }
     }
 
     #[test]

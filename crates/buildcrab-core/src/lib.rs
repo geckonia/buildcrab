@@ -16,4 +16,10 @@ pub mod runner;
 pub mod sccache;
 
 pub use contract::Stage;
-pub use paths::{named_symlink_metadata, physical_path};
+pub use paths::{
+    copy_file_masked, create_dir_all_caller, create_dir_all_leaf_pinned,
+    create_dir_all_pinned_created, create_dir_capped, ensure_root_component_mode,
+    ensure_staged_dir, hard_link_no_replace, has_special_bits, make_dir_private, masked_file_mode,
+    named_symlink_metadata, physical_path, pin_dir_mode, sanitize_dir_mode,
+    set_file_mode_no_follow,
+};

@@ -104,81 +104,417 @@ fn validate_release_stamp(release: Option<&str>) -> Result<Option<PackageRelease
     }
 }
 
+/// A lexical span inside judged arithmetic text: a
+/// parameter, command, arithmetic, or process
+/// substitution, an old-style arithmetic expansion, or a
+/// quoted string. Brackets, braces, and parentheses
+/// inside a span are that span's own text (a pattern, a
+/// command, a string), not the nesting of the text
+/// around it, so every counting or splitting scan over
+/// arithmetic text skips spans whole.
+#[derive(Clone, Copy, PartialEq)]
+enum SpanKind {
+    Brace,
+    Paren,
+    Bracket,
+    SingleQuote,
+    DoubleQuote,
+    Backquote,
+    AnsiCQuote,
+}
+
+/// The span opening at byte `index`, with its opener
+/// length, when one opens there. Inside a double-quoted
+/// span only the substitutions and the backquote form
+/// open a nested span; a single quote or a process
+/// substitution spelling there is literal text.
+fn span_opener(text: &str, index: usize, in_double_quote: bool) -> Option<(SpanKind, usize)> {
+    let bytes = text.as_bytes();
+    match bytes.get(index) {
+        Some(b'\'') if !in_double_quote => Some((SpanKind::SingleQuote, 1)),
+        Some(b'"') if !in_double_quote => Some((SpanKind::DoubleQuote, 1)),
+        Some(b'`') => Some((SpanKind::Backquote, 1)),
+        Some(b'$') => match bytes.get(index + 1) {
+            Some(b'{') => Some((SpanKind::Brace, 2)),
+            Some(b'(') => Some((SpanKind::Paren, 2)),
+            Some(b'[') => Some((SpanKind::Bracket, 2)),
+            Some(b'\'') if !in_double_quote => Some((SpanKind::AnsiCQuote, 2)),
+            Some(b'"') if !in_double_quote => Some((SpanKind::DoubleQuote, 2)),
+            _ => None,
+        },
+        Some(b'<' | b'>') if !in_double_quote && bytes.get(index + 1) == Some(&b'(') => {
+            Some((SpanKind::Paren, 2))
+        }
+        _ => None,
+    }
+}
+
+/// The byte index just past the span opening at `start`,
+/// or `None` when it does not close. Nested spans and
+/// quotes are matched with an explicit stack, so nesting
+/// depth is bounded by the text, not the call stack. A
+/// plain `{` inside a parameter expansion does not nest
+/// (the first unmatched `}` closes it, as in bash), a
+/// plain `(` or `[` nests inside a parenthesis or
+/// old-style arithmetic span, and an escaped character
+/// is never a delimiter.
+fn span_end(text: &str, start: usize) -> Option<usize> {
+    let (kind, opener) = span_opener(text, start, false)?;
+    let bytes = text.as_bytes();
+    let mut stack = vec![kind];
+    let mut index = start + opener;
+    while index < bytes.len() {
+        let kind = *stack.last()?;
+        let byte = bytes[index];
+        match kind {
+            SpanKind::SingleQuote => {
+                index += 1;
+                if byte == b'\'' {
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Some(index);
+                    }
+                }
+            }
+            SpanKind::AnsiCQuote => {
+                if byte == b'\\' {
+                    index += 2;
+                } else {
+                    index += 1;
+                    if byte == b'\'' {
+                        stack.pop();
+                        if stack.is_empty() {
+                            return Some(index);
+                        }
+                    }
+                }
+            }
+            SpanKind::Backquote => {
+                if byte == b'\\' && matches!(bytes.get(index + 1), Some(b'$' | b'`' | b'\\')) {
+                    index += 2;
+                } else {
+                    index += 1;
+                    if byte == b'`' {
+                        stack.pop();
+                        if stack.is_empty() {
+                            return Some(index);
+                        }
+                    }
+                }
+            }
+            SpanKind::DoubleQuote => {
+                if byte == b'\\' {
+                    index += 2;
+                } else if byte == b'"' {
+                    index += 1;
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Some(index);
+                    }
+                } else if let Some((nested, opener)) = span_opener(text, index, true) {
+                    stack.push(nested);
+                    index += opener;
+                } else {
+                    index += 1;
+                }
+            }
+            SpanKind::Brace | SpanKind::Paren | SpanKind::Bracket => {
+                if byte == b'\\' {
+                    index += 2;
+                } else if let Some((nested, opener)) = span_opener(text, index, false) {
+                    stack.push(nested);
+                    index += opener;
+                } else if matches!(
+                    (kind, byte),
+                    (SpanKind::Brace, b'}') | (SpanKind::Paren, b')') | (SpanKind::Bracket, b']')
+                ) {
+                    index += 1;
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Some(index);
+                    }
+                } else if matches!(
+                    (kind, byte),
+                    (SpanKind::Paren, b'(') | (SpanKind::Bracket, b'[')
+                ) {
+                    stack.push(kind);
+                    index += 1;
+                } else {
+                    index += 1;
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Split a subscript body at its matching close bracket,
 /// nesting counted: `rest` is the text after the opening
 /// `[`, and the split is the subscript text and the tail
 /// after the matching `]`. A nested subscript
 /// (`pkgrel[b[0]]=2`) closes at the second `]`, not the
 /// first, so the operator after the whole subscript is
-/// the one judged. No matching close is `None`.
+/// the one judged. A bracket inside a span
+/// (`pkgrel[${y/]/z}]=2`, `pkgrel[$(echo ])]=2`) is
+/// pattern or command text and does not count. No
+/// matching close is `None`.
 fn split_subscript(rest: &str) -> Option<(&str, &str)> {
+    let bytes = rest.as_bytes();
     let mut depth = 1usize;
-    for (index, ch) in rest.char_indices() {
-        match ch {
-            '[' => depth += 1,
-            ']' => {
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'[' => {
+                depth += 1;
+                index += 1;
+            }
+            b']' => {
                 depth -= 1;
                 if depth == 0 {
                     return Some((&rest[..index], &rest[index + 1..]));
                 }
+                index += 1;
             }
-            _ => {}
+            _ => {
+                if span_opener(rest, index, false).is_some() {
+                    index = span_end(rest, index)?;
+                } else {
+                    index += 1;
+                }
+            }
         }
     }
     None
 }
 
+/// `text` with the pattern, trim, case-modification, and
+/// error-word parts of every parameter expansion masked
+/// to spaces, byte for byte. That text only ever matches
+/// or reports; it is never arithmetic-evaluated, so an
+/// assignment spelling inside it (`${y/pkgrel=2/z}`,
+/// `${y#pkgrel=2}`) assigns nothing. The subscript, the
+/// offset and length, and the default, assign, alternate,
+/// and replacement words carry a value into the
+/// arithmetic and stay judged, as does command
+/// substitution text, whose output does the same.
+fn mask_expansion_patterns(text: &str) -> String {
+    let mut masked = text.as_bytes().to_vec();
+    mask_patterns_in(text, 0, text.len(), &mut masked, 0);
+    String::from_utf8(masked).unwrap_or_else(|_| text.to_owned())
+}
+
+fn mask_patterns_in(text: &str, start: usize, end: usize, masked: &mut [u8], depth: usize) {
+    if depth > 256 {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut index = start;
+    while index < end {
+        if bytes[index] == b'\\' {
+            index += 2;
+            continue;
+        }
+        let Some((kind, opener)) = span_opener(text, index, false) else {
+            index += 1;
+            continue;
+        };
+        let Some(span_end) = span_end(text, index).filter(|span_end| *span_end <= end) else {
+            return;
+        };
+        if kind == SpanKind::Brace {
+            mask_parameter_expansion(text, index, span_end, masked, depth);
+        } else if !matches!(kind, SpanKind::SingleQuote | SpanKind::AnsiCQuote) {
+            mask_patterns_in(text, index + opener, span_end - 1, masked, depth + 1);
+        }
+        index = span_end;
+    }
+}
+
+/// Mask the pattern part of the parameter expansion
+/// spanning `start..end` and recurse into the parts
+/// that carry a value. The name and subscript parsing
+/// mirrors `check_expansion`.
+fn mask_parameter_expansion(text: &str, start: usize, end: usize, masked: &mut [u8], depth: usize) {
+    let bytes = text.as_bytes();
+    let inner_end = end - 1;
+    let mut pos = start + 2;
+    if bytes.get(pos) == Some(&b'!') {
+        pos += 1;
+    }
+    if bytes.get(pos) == Some(&b'#')
+        && bytes
+            .get(pos + 1)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'*'))
+    {
+        pos += 1;
+    }
+    let name_start = pos;
+    while pos < inner_end && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+        pos += 1;
+    }
+    if pos == name_start && pos < inner_end {
+        pos += 1;
+    }
+    if bytes.get(pos) == Some(&b'[')
+        && let Some((index, tail)) = split_subscript(&text[pos + 1..inner_end])
+    {
+        mask_patterns_in(text, pos + 1, pos + 1 + index.len(), masked, depth + 1);
+        pos = inner_end - tail.len();
+    }
+    let rest = &text[pos..inner_end];
+    let mask_from = |masked: &mut [u8], from: usize| {
+        masked[from..inner_end].fill(b' ');
+    };
+    if let Some(pattern) = rest.strip_prefix("//").or_else(|| rest.strip_prefix('/')) {
+        let pattern_start = inner_end - pattern.len();
+        // The first unescaped slash outside a nested span
+        // or quote ends the pattern; the replacement word
+        // after it carries a value and stays judged.
+        let mut index = pattern_start;
+        while index < inner_end {
+            if bytes[index] == b'\\' {
+                index += 2;
+            } else if bytes[index] == b'/' {
+                break;
+            } else if span_opener(text, index, false).is_some() {
+                let Some(nested_end) =
+                    span_end(text, index).filter(|nested_end| *nested_end <= inner_end)
+                else {
+                    return;
+                };
+                index = nested_end;
+            } else {
+                index += 1;
+            }
+        }
+        masked[pattern_start..index].fill(b' ');
+        if index < inner_end {
+            mask_patterns_in(text, index + 1, inner_end, masked, depth + 1);
+        }
+    } else if rest.starts_with("##")
+        || rest.starts_with("%%")
+        || rest.starts_with("^^")
+        || rest.starts_with(",,")
+        || rest.starts_with(":?")
+    {
+        mask_from(masked, pos + 2);
+    } else if rest.starts_with(['#', '%', '^', ',', '?', '@']) {
+        mask_from(masked, pos + 1);
+    } else {
+        mask_patterns_in(text, pos, inner_end, masked, depth + 1);
+    }
+}
+
+/// `text` with structural quote characters removed: the
+/// quotes of a quoted string in the arithmetic text
+/// itself (`"pkgrel"=2`, `pkg"rel"=2`,
+/// `pkgrel"["b[0]"]"=2`), which bash strips before
+/// arithmetic evaluation. Quotes inside a substitution
+/// span stay, because they delimit that span's own text
+/// (`$(echo ")[" >&2; echo 0)`), and removing them would
+/// break the span matching the subscript scan relies on.
+fn normalise_arithmetic_text(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut normalised = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && index + 1 < bytes.len() {
+            let ch_len = text[index + 1..].chars().next().map_or(1, char::len_utf8);
+            normalised.push_str(&text[index..index + 1 + ch_len]);
+            index += 1 + ch_len;
+            continue;
+        }
+        let Some((kind, opener)) = span_opener(text, index, false) else {
+            let ch_len = text[index..].chars().next().map_or(1, char::len_utf8);
+            normalised.push_str(&text[index..index + ch_len]);
+            index += ch_len;
+            continue;
+        };
+        let Some(span_end) = span_end(text, index) else {
+            normalised.push_str(&text[index..]);
+            break;
+        };
+        if matches!(
+            kind,
+            SpanKind::SingleQuote | SpanKind::DoubleQuote | SpanKind::AnsiCQuote
+        ) {
+            normalised.push_str(&text[index + opener..span_end - 1]);
+        } else {
+            normalised.push_str(&text[index..span_end]);
+        }
+        index = span_end;
+    }
+    normalised
+}
+
 /// Whether `text` assigns `pkgrel` through an operator
 /// after the name, as in arithmetic and `let` forms:
 /// `pkgrel = 2`, `pkgrel+=1`, `pkgrel++`, `++pkgrel`,
-/// `pkgrel[0]=2`, `pkgrel[b[0]]=2`. Comparisons
+/// `pkgrel[0]=2`, `pkgrel[b[0]]=2`,
+/// `pkgrel[${y/]/z}]=2`. Comparisons
 /// (`pkgrel == 2`, `pkgrel[b[0]] == 2`) and longer names
-/// (`mypkgrel=2`) do not assign `pkgrel`. The text is
-/// judged quote-normalised: bash strips the quotes
-/// before arithmetic evaluation, so a quoted name split
-/// from its operator by the closing quote
-/// (`"pkgrel"=2`, `"pkgrel"+"=2"`) assigns the same way,
-/// while a quoted read (`"pkgrel"`, `"0"`) carries no
-/// operator and stays modelled.
+/// (`mypkgrel=2`, `x"pkgrel"=2`) do not assign `pkgrel`.
+/// Expansion pattern text is masked first, and the rest
+/// is judged quote-normalised, while a quoted read
+/// (`"pkgrel"`, `"0"`) carries no operator and stays
+/// modelled. A quote beside the name or the operator
+/// inside a substitution span (`${y:-"pkgrel"=2}`) is
+/// skipped the same way.
 fn pkgrel_assign_op(text: &str) -> bool {
-    let normalised: String = text
-        .chars()
-        .filter(|ch| !matches!(ch, '"' | '\''))
-        .collect();
+    let masked = mask_expansion_patterns(text);
+    let normalised = normalise_arithmetic_text(&masked);
     let text = normalised.as_str();
     let bytes = text.as_bytes();
+    let name_char = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     let mut start = 0;
     while let Some(found) = text[start..].find("pkgrel") {
         let index = start + found;
-        let before_ok =
-            index == 0 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
+        // A quote adjoining the name continues it when a
+        // name character sits on the quote's other side
+        // (`x"pkgrel"`, `pkgrel"x"`).
+        let mut before = index;
+        while before > 0 && matches!(bytes[before - 1], b'"' | b'\'') {
+            before -= 1;
+        }
+        let before_ok = before == 0 || !name_char(bytes[before - 1]);
         let after = index + "pkgrel".len();
-        let after_ok =
-            after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+        let mut after_name = after;
+        while after_name < bytes.len() && matches!(bytes[after_name], b'"' | b'\'') {
+            after_name += 1;
+        }
+        let after_ok = after_name >= bytes.len() || !name_char(bytes[after_name]);
         if before_ok && after_ok {
-            let before = text[..index].trim_end();
+            let before = text[..index].trim_end_matches([' ', '\t', '"', '\'']);
             if before.ends_with("++") || before.ends_with("--") {
                 return true;
             }
-            let mut rest = text[after..].trim_start();
+            let mut rest = text[after..].trim_start_matches([' ', '\t', '"', '\'']);
             while let Some(subscript) = rest.strip_prefix('[')
                 && let Some((_, tail)) = split_subscript(subscript)
             {
-                rest = tail.trim_start();
+                rest = tail.trim_start_matches([' ', '\t', '"', '\'']);
             }
-            if rest.starts_with("++")
-                || rest.starts_with("--")
-                || rest.starts_with("+=")
-                || rest.starts_with("-=")
-                || rest.starts_with("*=")
-                || rest.starts_with("/=")
-                || rest.starts_with("%=")
-                || rest.starts_with("<<=")
-                || rest.starts_with(">>=")
-                || rest.starts_with("&=")
-                || rest.starts_with("|=")
-                || rest.starts_with("^=")
-                || (rest.starts_with('=') && !rest.starts_with("=="))
+            // The operator may itself be quote-split
+            // (`"+"=2` inside a substitution span).
+            let operator: String = rest
+                .chars()
+                .filter(|ch| !matches!(ch, '"' | '\''))
+                .take(3)
+                .collect();
+            if operator.starts_with("++")
+                || operator.starts_with("--")
+                || operator.starts_with("+=")
+                || operator.starts_with("-=")
+                || operator.starts_with("*=")
+                || operator.starts_with("/=")
+                || operator.starts_with("%=")
+                || operator.starts_with("<<=")
+                || operator.starts_with(">>=")
+                || operator.starts_with("&=")
+                || operator.starts_with("|=")
+                || operator.starts_with("^=")
+                || (operator.starts_with('=') && !operator.starts_with("=="))
             {
                 return true;
             }
@@ -516,7 +852,7 @@ impl Scan<'_> {
     /// position is the value-evaluation residual named in
     /// `stamp_pkgrel` and stays modelled.
     fn judge_arithmetic_text(&self, text: &str, reason: &'static str) -> Result<(), BackendError> {
-        if pkgrel_assign_op(text) || text.contains("${!") {
+        if pkgrel_assign_op(text) || mask_expansion_patterns(text).contains("${!") {
             return Err(self.refuse(reason));
         }
         Ok(())
@@ -679,14 +1015,30 @@ impl Scan<'_> {
                                                 "assigned through translated quoting in a test command",
                                             ));
                                         }
-                                        WordForm::Indirect
-                                            if self.text(operand).contains("${!") =>
-                                        {
-                                            return Err(self.refuse(
-                                                "assigned through an indirect operand in a test command",
-                                            ));
+                                        // An expansion operand
+                                        // is judged on its
+                                        // source text: a direct
+                                        // assignment spelling
+                                        // inside it
+                                        // (`pkgrel[${y/[/z}]=2`)
+                                        // or an indirect
+                                        // expansion refuses,
+                                        // while a carried value
+                                        // (`$v`) is the named
+                                        // residual.
+                                        WordForm::Indirect => {
+                                            if mask_expansion_patterns(self.text(operand))
+                                                .contains("${!")
+                                            {
+                                                return Err(self.refuse(
+                                                    "assigned through an indirect operand in a test command",
+                                                ));
+                                            }
+                                            self.judge_arithmetic_text(
+                                                self.text(operand),
+                                                "assigned by arithmetic in a test command",
+                                            )?;
                                         }
-                                        WordForm::Indirect => {}
                                     }
                                 }
                             }
@@ -4952,6 +5304,298 @@ mod tests {
                 format!("{base}b=(0 0)\ndeclare -n 'a[pkgrel[b[0]]=2]=x'\n"),
                 "arithmetic",
             ),
+            // An expansion pattern or trim bracket is
+            // pattern text, not subscript nesting: the
+            // operator after the whole subscript is the
+            // one judged, in both bracket directions and
+            // every position that extracts a subscript.
+            // A bracket inside a command substitution or
+            // a quoted pattern brace is the same class.
+            (
+                "declare expansion pattern close subscript",
+                format!("{base}y=x\ndeclare 'a[pkgrel[${{y/]/z}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare expansion pattern open subscript",
+                format!("{base}y=x\ndeclare 'a[pkgrel[${{y/[/z}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "typeset expansion pattern close subscript",
+                format!("{base}y=x\ntypeset 'a[pkgrel[${{y/]/z}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "local expansion pattern open subscript",
+                format!("{base}y=x\npackage() {{\n  local 'a[pkgrel[${{y/[/z}}]=2]=99'\n}}\n"),
+                "arithmetic",
+            ),
+            (
+                "declare expansion trim close subscript",
+                format!("{base}y=x\ndeclare 'a[pkgrel[${{y#]}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare expansion trim open subscript",
+                format!("{base}y=x\ndeclare 'a[pkgrel[${{y%[}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare expansion replace-all pattern subscript",
+                format!("{base}y=x\ndeclare 'a[pkgrel[${{y//]/}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare expansion extglob pattern subscript",
+                format!("{base}y=x\ndeclare 'a[pkgrel[${{y/+(])/z}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare deep expansion pattern subscript",
+                format!("{base}y=x\nb=(0 0)\ndeclare 'a[pkgrel[b[${{y/]/z}}]]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare nested expansion subscript pattern",
+                format!("{base}y=x\nb=(0 0)\ndeclare 'a[pkgrel[${{b[0]/]/z}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare quoted pattern brace subscript",
+                format!("{base}y='}}]'\ndeclare 'a[pkgrel[${{y/\"}}]\"/z}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare command substitution close subscript",
+                format!("{base}declare 'a[pkgrel[$(echo ] >&2; echo 0)]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare command substitution open subscript",
+                format!("{base}declare 'a[pkgrel[$(echo [ >&2; echo 0)]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare backquote close subscript",
+                format!("{base}declare 'a[pkgrel[`echo ] >&2; echo 0`]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare arithmetic expansion pattern subscript",
+                format!("{base}y=x\ndeclare 'a[pkgrel[$(( ${{y/]/z}} ))]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "let expansion pattern close subscript",
+                format!("{base}y=x\nlet 'x=pkgrel[${{y/]/z}}]=2'\n"),
+                "let",
+            ),
+            (
+                "let expansion pattern open subscript",
+                format!("{base}y=x\nlet 'x=pkgrel[${{y/[/z}}]=2'\n"),
+                "let",
+            ),
+            (
+                "test -v expansion pattern close subscript",
+                format!("{base}y=x\ntest -v 'a[pkgrel[${{y/]/z}}]=2]'\n"),
+                "test",
+            ),
+            (
+                "test -v expansion pattern open subscript",
+                format!("{base}y=x\ntest -v 'a[pkgrel[${{y/[/z}}]=2]'\n"),
+                "test",
+            ),
+            (
+                "test command -v expansion pattern close subscript",
+                format!("{base}y=x\n[[ -v 'a[pkgrel[${{y/]/z}}]=2]' ]]\n"),
+                "test",
+            ),
+            (
+                "test command -v expansion pattern open subscript",
+                format!("{base}y=x\n[[ -v 'a[pkgrel[${{y/[/z}}]=2]' ]]\n"),
+                "test",
+            ),
+            (
+                "array element expansion pattern open subscript",
+                format!("{base}y=x\nc=([pkgrel[${{y/[/z}}]=2]=x)\n"),
+                "arithmetic",
+            ),
+            (
+                "array element expansion pattern close subscript",
+                format!("{base}y=x\nc=([pkgrel[${{y/]/z}}]=2]=x)\n"),
+                "syntax",
+            ),
+            (
+                "expansion subscript pattern open",
+                format!("{base}y=x\nz=${{a[pkgrel[${{y/[/z}}]=2]}}\n"),
+                "arithmetic",
+            ),
+            (
+                "expansion subscript pattern close",
+                format!("{base}y=x\nz=${{a[pkgrel[${{y/]/z}}]=2]}}\n"),
+                "syntax",
+            ),
+            (
+                "test arithmetic expansion pattern close subscript",
+                format!("{base}y=x\n[[ pkgrel[${{y/]/z}}]=2 -eq 2 ]]\n"),
+                "syntax",
+            ),
+            (
+                "test arithmetic expansion pattern open subscript",
+                format!("{base}y=x\n[[ pkgrel[${{y/[/z}}]=2 -eq 2 ]]\n"),
+                "test",
+            ),
+            (
+                "test arithmetic element expansion pattern open subscript",
+                format!("{base}y=x\n[[ a[pkgrel[${{y/[/z}}]=2] -eq 99 ]]\n"),
+                "test",
+            ),
+            (
+                "printf target expansion pattern close subscript",
+                format!("{base}y=x\nprintf -v 'a[pkgrel[${{y/]/z}}]=2]' 99\n"),
+                "printf",
+            ),
+            (
+                "printf target expansion pattern open subscript",
+                format!("{base}y=x\nprintf -v 'a[pkgrel[${{y/[/z}}]=2]' 99\n"),
+                "printf",
+            ),
+            (
+                "unset expansion pattern close subscript",
+                format!("{base}y=x\nunset 'a[pkgrel[${{y/]/z}}]=2]'\n"),
+                "unset",
+            ),
+            (
+                "nameref expansion pattern close subscript",
+                format!("{base}y=x\ndeclare -n q='a[pkgrel[${{y/]/z}}]=2]'\nq=99\n"),
+                "nameref",
+            ),
+            (
+                "read expansion pattern close subscript",
+                format!("{base}y=x\nread 'a[pkgrel[${{y/]/z}}]=2]' <<<99\n"),
+                "read",
+            ),
+            (
+                "getopts expansion pattern close subscript",
+                format!("{base}y=x\ngetopts a 'a[pkgrel[${{y/]/z}}]=2]'\n"),
+                "getopts",
+            ),
+            (
+                "mapfile expansion pattern close subscript",
+                format!("{base}y=x\nmapfile 'a[pkgrel[${{y/]/z}}]=2]' <<<hi\n"),
+                "mapfile",
+            ),
+            (
+                "wait expansion pattern close subscript",
+                format!("{base}y=x\nwait -p 'a[pkgrel[${{y/]/z}}]=2]'\n"),
+                "wait",
+            ),
+            (
+                "time expansion pattern subscript",
+                format!("{base}y=x\ntime pkgrel[${{y/]/z}}]=2\n"),
+                "syntax",
+            ),
+            (
+                "arithmetic string expansion pattern subscript",
+                format!("{base}y=x\n((x=\"pkgrel[${{y/]/z}}]=2\"))\n"),
+                "syntax",
+            ),
+            (
+                "declare expansion default indirect subscript",
+                format!("{base}r=y\ny=0\ndeclare 'a[${{z:-${{!r}}}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare expansion replace-all open pattern subscript",
+                format!("{base}y=x\ndeclare 'a[pkgrel[${{y//[/z}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare expansion long trim close subscript",
+                format!("{base}y=x\ndeclare 'a[pkgrel[${{y##]}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare expansion long trim open subscript",
+                format!("{base}y=x\ndeclare 'a[pkgrel[${{y%%[}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare expansion pattern increment subscript",
+                format!("{base}y=x\ndeclare 'a[pkgrel[${{y/]/z}}]++]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare expansion pattern prefix subscript",
+                format!("{base}y=x\ndeclare 'a[++pkgrel[${{y/]/z}}]]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare quote-split name pattern subscript",
+                format!("{base}y=x\ndeclare 'a[pkg\"rel\"[${{y/]/z}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare command substitution quoted bracket subscript",
+                format!("{base}declare 'a[pkgrel[$(echo \") [\" >&2; echo 0)]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare expansion pattern command brace subscript",
+                format!("{base}y=x\ndeclare 'a[pkgrel[${{y/$(echo }})/z}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare expansion replacement assignment subscript",
+                format!("{base}y=x\ndeclare 'a[${{y/x/pkgrel=2}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare expansion default assignment subscript",
+                format!("{base}declare 'a[${{y:-pkgrel=2}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare command substitution assignment subscript",
+                format!("{base}declare 'a[$(echo pkgrel=2)]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare old arithmetic assignment subscript",
+                format!("{base}declare 'a[$[pkgrel=2]]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare arithmetic expansion pattern assignment subscript",
+                format!("{base}y=x\ndeclare 'a[$((pkgrel[${{y/[/z}}]=2))]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic command expansion pattern subscript",
+                format!("{base}y=x\n((pkgrel[${{y/[/z}}]=2))\n"),
+                "arithmetic",
+            ),
+            (
+                "test command -v unquoted expansion pattern subscript",
+                format!("{base}y=x\n[[ -v a[pkgrel[${{y/[/z}}]=2] ]]\n"),
+                "test",
+            ),
+            (
+                "export expansion pattern subscript",
+                format!("{base}y=x\nexport 'a[pkgrel[${{y/]/z}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "readonly expansion pattern subscript",
+                format!("{base}y=x\nreadonly 'a[pkgrel[${{y/]/z}}]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "test arithmetic expansion default operand",
+                format!("{base}[[ ${{y:-pkgrel=2}} -eq 2 ]]\n"),
+                "test",
+            ),
         ] {
             let error = plan_with(&pkgbuild, SRCINFO, Some("6.1")).unwrap_err();
             assert!(
@@ -5203,6 +5847,126 @@ mod tests {
             (
                 "wait attached nested subscript read",
                 format!("{base}b=(0 0)\nwait -p'a[b[0]]'\n"),
+            ),
+            // Ordinary expansion pattern reads stay
+            // modelled: a pattern or trim bracket, and
+            // pattern text naming an assignment, assign
+            // nothing in the same positions.
+            (
+                "declare expansion pattern close read",
+                format!("{base}y=x\ndeclare 'a[${{y/]/z}}]=x'\n"),
+            ),
+            (
+                "declare expansion pattern open read",
+                format!("{base}y=x\ndeclare 'a[${{y/[/z}}]=x'\n"),
+            ),
+            (
+                "declare nested expansion pattern read",
+                format!("{base}y=x\nb=(0 0)\ndeclare 'a[b[${{y/]/z}}]]=x'\n"),
+            ),
+            (
+                "declare expansion pattern assignment text read",
+                format!("{base}y=x\ndeclare 'a[${{y/pkgrel=2/z}}]=99'\n"),
+            ),
+            (
+                "declare expansion trim assignment text read",
+                format!("{base}y=x\ndeclare 'a[${{y#pkgrel=2}}]=99'\n"),
+            ),
+            (
+                "declare expansion pattern value string",
+                format!("{base}y=x\ndeclare 'q=a[pkgrel[${{y/]/z}}]=2]'\n"),
+            ),
+            (
+                "declare expansion pattern name only",
+                format!("{base}y=x\ndeclare 'a[pkgrel[${{y/]/z}}]=2]'\n"),
+            ),
+            (
+                "declare command substitution bracket read",
+                format!("{base}declare 'a[$(echo ] >&2; echo 0)]=99'\n"),
+            ),
+            (
+                "let expansion pattern read",
+                format!("{base}y=x\nlet 'x=pkgrel[${{y/]/z}}]'\n"),
+            ),
+            (
+                "test -v expansion pattern read",
+                format!("{base}y=x\ntest -v 'a[${{y/]/z}}]'\n"),
+            ),
+            (
+                "test command -v expansion pattern read",
+                format!("{base}y=x\n[[ -v 'a[${{y/[/z}}]' ]]\n"),
+            ),
+            (
+                "expansion subscript pattern read",
+                format!("{base}y=x\nz=${{a[${{y/[/z}}]}}\n"),
+            ),
+            (
+                "printf expansion pattern target read",
+                format!("{base}y=x\nprintf -v 'a[${{y/]/z}}]' 99\n"),
+            ),
+            (
+                "unset expansion pattern target read",
+                format!("{base}y=x\nunset 'a[${{y/]/z}}]'\n"),
+            ),
+            (
+                "read expansion pattern target read",
+                format!("{base}y=x\nread 'a[${{y/]/z}}]' <<<99\n"),
+            ),
+            (
+                "nameref expansion pattern target read",
+                format!("{base}y=x\ndeclare -n q='a[${{y/]/z}}]'\n"),
+            ),
+            (
+                "wait expansion pattern target read",
+                format!("{base}y=x\nwait -p 'a[${{y/]/z}}]'\n"),
+            ),
+            (
+                "declare expansion pattern indirect read",
+                format!("{base}y=x\nr=z\nz=]\ndeclare 'a[${{y/${{!r}}/z}}]=99'\n"),
+            ),
+            (
+                "nameref expansion pattern equals target read",
+                format!("{base}y=x\ndeclare -n q='a[${{y/]=/z}}]'\n"),
+            ),
+            (
+                "declare expansion extglob pattern read",
+                format!("{base}y=x\ndeclare 'a[${{y/+(])/z}}]=99'\n"),
+            ),
+            (
+                "declare quote-split longer name read",
+                format!("{base}declare 'a[x\"pkgrel\"=2]=99'\n"),
+            ),
+            (
+                "printf expansion pattern open target read",
+                format!("{base}y=x\nprintf -v 'a[${{y/[/z}}]' 99\n"),
+            ),
+            (
+                "unset expansion pattern open target read",
+                format!("{base}y=x\nunset 'a[${{y/[/z}}]'\n"),
+            ),
+            (
+                "let expansion pattern open read",
+                format!("{base}y=x\nlet 'x=a[${{y/[/z}}]'\n"),
+            ),
+            (
+                "array element expansion pattern open read",
+                format!("{base}y=x\nc=([${{y/[/z}}]=x)\n"),
+            ),
+            (
+                "test arithmetic carried expansion read",
+                format!("{base}v='pkgrel=2'\n[[ $v -eq 2 ]]\n"),
+            ),
+            (
+                "test arithmetic expansion pattern operand read",
+                format!("{base}y=x\n[[ ${{y/pkgrel=2/z}} -eq 2 ]]\n"),
+            ),
+            (
+                "declare nested default in pattern read",
+                format!("{base}y=x\ndeclare 'a[${{y/${{z:-pkgrel=2}}/w}}]=99'\n"),
+            ),
+            (
+                "declare escaped multibyte subscript",
+                format!("{base}declare 'a[\\é]=99'\n"),
             ),
         ] {
             let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))

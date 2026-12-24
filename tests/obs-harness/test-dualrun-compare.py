@@ -2741,6 +2741,21 @@ try:
         tsv.write_text(tsv.read_text() + f"{BINARIES[0]}\t1\t1766000050\n")
     _package, diffs = compare_mod.compare(stock, engine)
     assert any("duplicate row" in d for d in diffs), diffs
+    # CRLF binary listings in both arms: splitlines strips
+    # the CR, so without the terminator check the listing
+    # judges as the LF list the driver writes.
+    for index, listing in enumerate(("binaries.txt", "binaries.tsv")):
+        stock = write_snapshot(tmp / f"crlf-stock{index}")
+        engine = write_snapshot(tmp / f"crlf-engine{index}")
+        for snap in (stock, engine):
+            listing_path = snap / listing
+            listing_path.write_bytes(
+                listing_path.read_bytes().replace(b"\n", b"\r\n"))
+        _package, diffs = compare_mod.compare(stock, engine)
+        assert any(
+            f"{listing} lacks a final newline or carries CR" in d
+            for d in diffs
+        ), (listing, diffs)
 finally:
     shutil.rmtree(tmp)
 
@@ -3676,6 +3691,19 @@ for name, overrides, text in (
     ("rpmlint-garbage",
      {"rpmlint": "garbage\n"},
      "rpmlint.log lacks"),
+    # CRLF evidence in both arms diffs at every validator:
+    # splitlines strips the CR and normalization would
+    # erase CRLF-vs-LF, so the terminator check is the
+    # only thing between CRLF and parity.
+    ("rpmlint-crlf",
+     {"rpmlint": RPMLINT.replace("\n", "\r\n")},
+     "rpmlint.log lacks a final newline or carries CR"),
+    ("rpm-meta-crlf",
+     {"meta": META.replace("\n", "\r\n")},
+     "meta lacks a final newline or carries CR"),
+    ("rpm-payload-crlf",
+     {"payload": PAYLOAD.replace("\n", "\r\n")},
+     "payload lacks a final newline or carries CR"),
     ("log-wrote-other",
      {"log": LOG.replace(
          "buildcrab-hello-1.0-1.noarch.rpm", "other-1.0-1.noarch.rpm")},
@@ -4240,6 +4268,52 @@ try:
             or "lack a final newline" in d
             for d in diffs
         ), (fmt, diffs)
+        # CRLF meta in both arms diffs the same way: for
+        # deb/arch the primary segment itself is CRLF and
+        # correctly framed over those bytes, so framing
+        # and identity parse and only the terminator check
+        # refuses it; flatpak meta is CRLF whole.
+        crlf_segment = meta_template.format(size=9).replace(
+            "\n", "\r\n")
+        crlf_meta = (
+            frame_deb(crlf_segment) if fmt == "deb" else
+            frame_arch(crlf_segment) if fmt == "arch" else
+            crlf_segment
+        )
+        term_stock = write_format_snapshot(
+            tmp / f"{fmt}-meta-crlf-stock", fmt, meta=crlf_meta,
+        )
+        term_engine = write_format_snapshot(
+            tmp / f"{fmt}-meta-crlf-engine", fmt, meta=crlf_meta,
+        )
+        _package, diffs = compare_mod.compare(
+            term_stock, term_engine, backend=fmt)
+        assert any(
+            f"{fmt} meta lacks a final newline or carries CR" in d
+            for d in diffs
+        ), (fmt, diffs)
+        if fmt == "deb":
+            # CRLF in the framed evidence lines after an LF
+            # segment is the same class at the framing
+            # boundary, not sorted Ar-Member evidence.
+            crlf_extra = format_meta(fmt, 9).replace(
+                "Ar-Member: control.tar.xz 0644\n",
+                "Ar-Member: control.tar.xz 0644\r\n",
+            )
+            term_stock = write_format_snapshot(
+                tmp / f"{fmt}-extra-crlf-stock", fmt,
+                meta=crlf_extra,
+            )
+            term_engine = write_format_snapshot(
+                tmp / f"{fmt}-extra-crlf-engine", fmt,
+                meta=crlf_extra,
+            )
+            _package, diffs = compare_mod.compare(
+                term_stock, term_engine, backend=fmt)
+            assert any(
+                "meta identity framing evidence lacks" in d
+                for d in diffs
+            ), (fmt, diffs)
         # Empty meta in both arms is malformed, never parity.
         empty_stock = write_format_snapshot(
             tmp / f"{fmt}-empty-stock", fmt, meta=""

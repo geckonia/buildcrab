@@ -503,6 +503,25 @@ def printable_line(text):
     return all(ord(char) >= 0x20 and ord(char) != 0x7F for char in text)
 
 
+def terminator_problem(text, label, allow_empty=False):
+    """Problem phrase if text is not LF-terminated evidence.
+
+    Every line-shaped evidence file the driver or extractor
+    writes is LF-terminated lines (or, where allow_empty,
+    an empty file). splitlines() silently strips a CR and
+    a missing final newline alike, so without this check
+    CRLF or truncated evidence judges as the LF whole and
+    normalization erases the difference. One shared check
+    at every evidence validator, so a sibling kind cannot
+    reintroduce the gap.
+    """
+    if (not text and not allow_empty) or (
+        text and (not text.endswith("\n") or "\r" in text)
+    ):
+        return f"{label} lacks a final newline or carries CR"
+    return None
+
+
 def parse_rpm_filename(name):
     """{name, version, release, arch, src} or None.
 
@@ -1182,10 +1201,13 @@ def load_snapshot(path):
             problems.append(f"unreadable {name}: {error!r}")
             snap[name] = ""
     # The driver writes exactly one name per line, newline
-    # terminated, or an empty file: blank lines and a missing
-    # final newline are malformed evidence, not formatting.
-    if snap["binaries.txt"] and not snap["binaries.txt"].endswith("\n"):
-        problems.append("binaries.txt lacks a final newline")
+    # terminated, or an empty file: blank lines, CR, and a
+    # missing final newline are malformed evidence, not
+    # formatting.
+    problem = terminator_problem(
+        snap["binaries.txt"], "binaries.txt", allow_empty=True)
+    if problem:
+        problems.append(problem)
     if any(not line for line in snap["binaries.txt"].splitlines()):
         problems.append("binaries.txt carries a blank line")
     snap["binaries"] = [line for line in snap["binaries.txt"].splitlines() if line]
@@ -1199,8 +1221,10 @@ def load_snapshot(path):
     except (OSError, ValueError) as error:
         problems.append(f"unreadable binaries.tsv: {error!r}")
         tsv = ""
-    if tsv and not tsv.endswith("\n"):
-        problems.append("binaries.tsv lacks a final newline")
+    problem = terminator_problem(
+        tsv, "binaries.tsv", allow_empty=True)
+    if problem:
+        problems.append(problem)
     for line in tsv.splitlines():
         if not line:
             problems.append("binaries.tsv carries a blank line")
@@ -1866,8 +1890,9 @@ def rpmlint_problems(text):
     """
     lines = text.splitlines()
     problems = []
-    if not text.endswith("\n") or not lines:
-        problems.append("rpmlint.log lacks a final newline")
+    problem = terminator_problem(text, "rpmlint.log")
+    if problem:
+        problems.append(problem)
     if not all(printable_line(line) for line in lines):
         problems.append("rpmlint.log carries control characters")
     if not lines or not re.fullmatch(
@@ -2465,8 +2490,9 @@ def meta_problems(text, filename, package, main_name=None):
     if parsed_file is None:
         return [f"rpm filename does not parse: {filename!r}"]
     problems = []
-    if not text.endswith("\n") or "\r" in text:
-        problems.append("meta lacks a final newline or carries CR")
+    problem = terminator_problem(text, "meta")
+    if problem:
+        problems.append(problem)
     lines = text.splitlines()
     pos = 0
     values = {}
@@ -2921,8 +2947,9 @@ def payload_problems_and_rows(text, filename, package):
         return [f"rpm filename does not parse: {filename!r}"], []
     problems = []
     rows = []
-    if text and not text.endswith("\n"):
-        problems.append("payload lacks a final newline")
+    problem = terminator_problem(text, "payload", allow_empty=True)
+    if problem:
+        problems.append(problem)
     seen = set()
     previous_path = None
     regular_rows = 0
@@ -3319,13 +3346,12 @@ def common_payload_rows(text):
     rows = []
     problems = []
     seen = set()
-    # The extractor writes LF-terminated rows only:
-    # splitlines() would silently drop a missing final
-    # newline or a CR, reporting truncated evidence
-    # equal to the whole row set.
-    if text and (not text.endswith("\n") or "\r" in text):
-        problems.append(
-            "payload lacks a final newline or carries CR")
+    # The extractor writes LF-terminated rows only; the
+    # shared terminator check refuses CR or a missing
+    # final newline splitlines() would silently drop.
+    problem = terminator_problem(text, "payload", allow_empty=True)
+    if problem:
+        problems.append(problem)
     lines = text.splitlines()
     for line in lines:
         fields = line.split()
@@ -3449,11 +3475,11 @@ def framed_meta(fmt, text):
         return "", [], [
             f"{fmt} meta identity framing is not UTF-8 text"
         ]
-    if extra and not extra.endswith("\n"):
-        return "", [], [
-            f"{fmt} meta identity framing evidence lines "
-            "lack a final newline"
-        ]
+    problem = terminator_problem(
+        extra, f"{fmt} meta identity framing evidence",
+        allow_empty=True)
+    if problem:
+        return "", [], [problem]
     return segment, extra.splitlines(), []
 
 
@@ -3589,12 +3615,15 @@ def meta_identity_problems(fmt, name, text):
         # the deb/arch/flatpak identity check only.
         return [f"rpm meta identity is not checked here: {name!r}"]
     # The extractor terminates every meta file with a
-    # newline (the framed primary segment itself may
-    # lack one; its length and digest carry that), so
-    # an unterminated meta is truncated evidence, not
-    # the same meta without formatting.
-    if text and not text.endswith("\n"):
-        problems.append(f"{fmt} meta lacks a final newline")
+    # newline and writes LF only (the framed primary
+    # segment itself may lack the final newline; its
+    # length and digest carry that), so an unterminated
+    # or CR-carrying meta is truncated or re-terminated
+    # evidence, not the same meta without formatting.
+    problem = terminator_problem(
+        text, f"{fmt} meta", allow_empty=True)
+    if problem:
+        problems.append(problem)
     if fmt in ("deb", "arch"):
         segment, extra, framing = framed_meta(fmt, text)
         if framing:
@@ -5029,8 +5058,9 @@ def compare(
                     # separators or a missing final newline
                     # are shaped garbage, never the set.
                     if (
-                        not generated.endswith("\n")
-                        or "\r" in generated
+                        terminator_problem(
+                            generated, "_generated_buildreqs")
+                        is not None
                         or not all(
                             printable_line(line)
                             for line in generated.split("\n")

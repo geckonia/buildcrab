@@ -769,6 +769,33 @@ def _validate_tar_member_prefix(name, data, info):
                 f"{name!r} tar member {info.name!r} pax "
                 f"{keyword} does not match its folded value"
             )
+    # tarfile normalizes a doubled separator out of the
+    # member name it reports (//usr/x and usr/x// both
+    # arrive as usr/x), so the empty component the
+    # payload path model refuses is judged on the raw
+    # spelling: the pax path or GNU longname when either
+    # carries the name, else the member header's own
+    # name/prefix fields.
+    if pax_records is not None and "path" in pax_records:
+        raw_name = pax_records["path"]
+    elif longname is not None:
+        raw_name = longname
+    else:
+        block = data[member_end:member_end + 512]
+        raw_name = block[0:100].split(b"\0", 1)[0].decode(
+            "utf-8", "surrogateescape"
+        )
+        if block[257:262] == b"ustar":
+            prefix = block[345:500].split(b"\0", 1)[0].decode(
+                "utf-8", "surrogateescape"
+            )
+            if prefix:
+                raw_name = prefix + "/" + raw_name
+    if "//" in raw_name:
+        raise ExtractError(
+            f"{name!r} tar member {raw_name!r} path is "
+            "not normalized"
+        )
 
 
 def _validate_tar_gap(name, gap):
@@ -885,7 +912,12 @@ def _validate_tar_coverage(name, data, members):
                 f"{name!r} tar member {info.name!r} mode "
                 f"out of range: {info.mode!r}"
             )
-        if info.devmajor < 0 or info.devminor < 0:
+        # The comparator bounds device components to
+        # uint32; extraction enforces the same bound so
+        # an out-of-range device refuses here instead of
+        # emitting a row no comparator accepts.
+        if not (0 <= info.devmajor <= 2**32 - 1) \
+                or not (0 <= info.devminor <= 2**32 - 1):
             raise ExtractError(
                 f"{name!r} tar member {info.name!r} device "
                 f"numbers out of range: "
@@ -970,6 +1002,17 @@ def normalize_payload_path(name, context):
             f"{context} path carries control or non-UTF-8 "
             f"characters: {name!r}"
         )
+    # A doubled separator is an empty component wherever
+    # it stands -- leading, trailing, or after the tar ./
+    # prefix -- and strip("/") would silently erase the
+    # leading/trailing spellings. Refuse before any
+    # stripping; the supported root (/, ./, .) and
+    # directory (usr/x/) spellings carry no doubled
+    # separator and survive.
+    if "//" in name:
+        raise ExtractError(
+            f"{context} path is not normalized: {name!r}"
+        )
     stripped = name.strip("/")
     if not stripped:
         return "/"
@@ -1050,7 +1093,8 @@ def payload_rows(members, context):
                             info.linkname)
             )
         elif entry_type in ("c", "b"):
-            if info.devmajor < 0 or info.devminor < 0:
+            if not (0 <= info.devmajor <= 2**32 - 1) \
+                    or not (0 <= info.devminor <= 2**32 - 1):
                 raise ExtractError(
                     f"{context} device {path!r} has invalid rdev "
                     f"{info.devmajor!r},{info.devminor!r}"
@@ -1193,11 +1237,21 @@ def extract_deb(path):
             data[offset + 60:offset + 60 + size],
         )
         order.append(name)
+        if size % 2:
+            # Odd-sized members carry one newline pad
+            # byte; a missing pad is truncation and any
+            # other byte is corruption the next header
+            # offset would silently step over.
+            if offset + 60 + size >= len(data):
+                raise ExtractError(
+                    f"{path.name!r} ar member {name!r} truncated"
+                )
+            if data[offset + 60 + size] != 0x0A:
+                raise ExtractError(
+                    f"{path.name!r} ar member {name!r} pad "
+                    "byte is not a newline"
+                )
         offset += 60 + size + (size % 2)
-        if offset > len(data):
-            raise ExtractError(
-                f"{path.name!r} ar member {name!r} truncated"
-            )
     # Exactly the .deb member set: debian-binary first with
     # the 2.0 format version, one control tar, one data tar.
     # Extra members (signatures, _gpgorigin, a second control
@@ -1206,13 +1260,15 @@ def extract_deb(path):
     # comparing clean.
     control_names = [n for n in order if n.startswith("control.tar")]
     data_names = [n for n in order if n.startswith("data.tar")]
-    expected = {"debian-binary", *control_names, *data_names}
+    # Duplicate names already refused above, so exactly
+    # three entries with debian-binary first, one control
+    # tar, and one data tar is the whole member set; no
+    # separate set equality adds an invariant.
     if (
         len(order) != 3
         or order[0] != "debian-binary"
         or len(control_names) != 1
         or len(data_names) != 1
-        or set(order) != expected
     ):
         raise ExtractError(
             f"{path.name!r} ar members are not exactly "

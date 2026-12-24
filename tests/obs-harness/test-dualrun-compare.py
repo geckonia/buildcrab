@@ -4718,16 +4718,36 @@ try:
     )
     _package, diffs = compare_mod.compare(stock, engine, backend="deb")
     assert any("deb meta differs" in d for d in diffs), diffs
-    # Oversized evidence diffs instead of reading whole.
+    # Oversized evidence diffs instead of reading whole:
+    # only the deb meta evidence crosses the cap (every
+    # other file stays below it), so the assertion tests
+    # the format-evidence diagnostic, not the snapshot
+    # scaffolding files reporting exceeds first.
     stock = write_format_snapshot(tmp / "big-stock", "deb")
     engine = write_format_snapshot(tmp / "big-engine", "deb")
+    big_meta = (stock / "deb"
+                / "buildcrab-hello_1.0_all.deb.meta")
+    other_max = max(
+        path.stat().st_size
+        for root in (stock, engine)
+        for path in root.rglob("*")
+        if path.is_file() and path != big_meta
+    )
+    with big_meta.open("a") as handle:
+        handle.write("x" * (other_max + 100))
     saved_cap = compare_mod.MAX_EVIDENCE_BYTES
-    compare_mod.MAX_EVIDENCE_BYTES = 10
+    compare_mod.MAX_EVIDENCE_BYTES = other_max
     try:
         _package, diffs = compare_mod.compare(stock, engine, backend="deb")
     finally:
         compare_mod.MAX_EVIDENCE_BYTES = saved_cap
-    assert any("exceeds" in d for d in diffs), diffs
+    assert any(
+        "stock deb meta missing for "
+        "'buildcrab-hello_1.0_all.deb'" in d for d in diffs
+    ), diffs
+    assert not any(
+        "unreadable" in d for d in diffs
+    ), diffs
 finally:
     shutil.rmtree(tmp)
 

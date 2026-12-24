@@ -1594,6 +1594,8 @@ case "$BACKEND" in
     rpm)
         command -v rpm >/dev/null \
             || fail "rpm not found; snapshot metadata queries need it"
+        command -v rpmspec >/dev/null \
+            || fail "rpmspec not found; fixture spec validation needs it"
         ;;
     deb|arch)
         # Deb evidence shells to zstd for .tar.zst control/data
@@ -1605,6 +1607,12 @@ case "$BACKEND" in
             || fail "zstd not found; zstd-compressed $BACKEND evidence extraction needs it"
         ;;
     flatpak)
+        # Flatpak provisioning validates the runtime specs
+        # through fixture_model.spec_problems, which shells
+        # to rpmspec: a missing prerequisite is caught
+        # before stack setup, not mid-provision.
+        command -v rpmspec >/dev/null \
+            || fail "rpmspec not found; flatpak runtime spec validation needs it"
         command -v flatpak >/dev/null \
             || fail "flatpak not found; bundle evidence extraction needs it"
         command -v ostree >/dev/null \

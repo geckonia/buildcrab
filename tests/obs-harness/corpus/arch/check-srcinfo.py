@@ -351,13 +351,76 @@ def assignment_values(key, raw, where):
     lines the caller joined. A `$` expansion cannot be
     checked without executing bash, so it refuses by name.
     """
+    if raw[:1] in (" ", "\t"):
+        # Whitespace after = ends the assignment in bash:
+        # pkgver= 2.0 runs 2.0 as a command with pkgver=
+        # as a temporary assignment, and arch= ('x86_64')
+        # is a syntax error -- neither records the value
+        # a stripped read would store.
+        raise ValueError(
+            f"PKGBUILD {where} {key} carries whitespace "
+            f"after = the drift check cannot model: {raw!r}"
+        )
     raw = raw.strip()
+    # An unquoted shell operator outside the modelled
+    # assignment grammar executes when makepkg sources
+    # the file: pkgver=1.0;depends=(evil) is two
+    # assignments to bash but one literal scalar to a
+    # plain shlex read, so the drift gate would bless a
+    # depends it never recorded. Scrubbing blanks quoted
+    # spans and escaped pairs, so a quoted or escaped
+    # operator stays the literal value it is; anything
+    # left is an operator (;, &&, |, redirect, background)
+    # the model refuses by name. Parentheses are the
+    # array grammar only: a scalar carrying one, or an
+    # array with nested/trailing parentheses, is a
+    # subshell or a second assignment in disguise.
+    scrubbed = scrub(raw)
+    if any(char in scrubbed for char in ";&|<>"):
+        raise ValueError(
+            f"PKGBUILD {where} {key} carries an unquoted "
+            f"shell operator the drift check cannot model: "
+            f"{raw!r}"
+        )
     if raw.startswith("("):
-        if not raw.endswith(")"):
+        if not raw.endswith(")") or "(" in scrubbed[1:] \
+                or ")" in scrubbed[:-1]:
             raise ValueError(
                 f"PKGBUILD {where} {key} array is not closed: {raw!r}"
             )
+        # Array elements brace-expand and glob in bash:
+        # arch=({x86_64,any}) is two values to makepkg
+        # but one literal to a plain shlex read, the same
+        # disguise class as the operator above. Scalar
+        # assignments expand neither, so this refusal is
+        # array-only; quoted/escaped spellings scrub away
+        # and stay literal.
+        if any(char in scrubbed for char in "{}*?["):
+            raise ValueError(
+                f"PKGBUILD {where} {key} carries an unquoted "
+                f"brace/glob expansion the drift check "
+                f"cannot model: {raw!r}"
+            )
         values = shlex.split(raw[1:-1], comments=False)
+    elif "(" in scrubbed or ")" in scrubbed:
+        raise ValueError(
+            f"PKGBUILD {where} {key} carries an unquoted "
+            f"shell operator the drift check cannot model: "
+            f"{raw!r}"
+        )
+    elif ":~" in scrubbed:
+        # Bash tilde-expands after a colon in a scalar
+        # assignment too (pkgver=1:~/foo records
+        # 1:$HOME/foo when makepkg sources the file), not
+        # only at the value start the check below refuses.
+        # Array elements do not colon-tilde-expand, so
+        # this is scalar-only; quoted/escaped spellings
+        # scrub away and stay literal.
+        raise ValueError(
+            f"PKGBUILD {where} {key} carries an unquoted "
+            f"tilde expansion the drift check cannot "
+            f"model: {raw!r}"
+        )
     else:
         values = shlex.split(raw, comments=False)
         if len(values) != 1:
@@ -1071,8 +1134,23 @@ def _digit_redirection(text):
 
 
 def _tokenize(text):
-    tokens = []
     index = 0
+    # Adjacency is semantics for an assignment array:
+    # depends=('foo') assigns, depends= ('foo') is a
+    # syntax error at the parenthesis. The '(' token
+    # carries whether it directly followed the previous
+    # token (no space, comment, continuation, newline).
+    prev_end = [0]
+
+    class _Tokens(list):
+        def append(self, token):
+            if token.kind == "OP" and token.raw == "(":
+                token = token._replace(
+                    extra=(index == prev_end[0]))
+            prev_end[0] = index + len(token.raw)
+            super().append(token)
+
+    tokens = _Tokens()
     while index < len(text):
         char = text[index]
         if char in " \t\r":
@@ -2040,6 +2118,12 @@ class _Body:
 
     def consume_array(self):
         """Array elements after an assignment word's '('."""
+        if self.peek().extra is False:
+            # Whitespace (or a comment/continuation)
+            # between = and ( is a bash syntax error, not
+            # an array assignment; recording the override
+            # would bless a file makepkg cannot source.
+            raise _Refuse("whitespace after = assignment")
         self.expect_op("(", "dynamic command")
         elements = []
         while True:
@@ -2258,6 +2342,23 @@ class _Body:
                 if info is not None:
                     info["compound"] = True
             following = self.peek()
+            if (
+                following.kind == "OP"
+                and following.raw in ("(", "((", "{", "[[")
+            ) or (
+                following.kind == "WORD"
+                and not (
+                    following.plain
+                    and following.literal in stop
+                )
+            ):
+                # A compound or word directly after a
+                # statement with no separator is a bash
+                # syntax error (echo hi ('foo'), { :; }
+                # echo); a simple command would have
+                # consumed a following word as an argument,
+                # so one standing here follows a compound.
+                raise _Refuse("missing separator")
             if following.kind == "NL":
                 after = "nl"
             elif following.kind == "EOF":
@@ -2423,7 +2524,14 @@ class _Body:
                 following.kind == "OP" and following.raw == "("
                 and self.peek(2).kind == "OP"
                 and self.peek(2).raw == ")"
+                and re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_-]*", word or ""
+                )
             ):
+                # A name carrying '=' is an empty-array
+                # assignment (depends=()), never a function
+                # definition; it reaches simple() and the
+                # adjacency refusal there.
                 return self.function_definition(keyword=False)
         return self.simple()
 
@@ -3648,7 +3756,17 @@ def pkgbuild_fields(text):
     the earlier body whole, as sourcing does. Anything
     unreadable refuses by name.
     """
+    if "\r" in text:
+        # Bash records the CR into values (pkgver=$'1.0\r')
+        # and chokes on it in function bodies; a
+        # splitlines/strip read erases it and blesses a
+        # CRLF file against the LF .SRCINFO.
+        raise ValueError(
+            "PKGBUILD carries CR line endings the drift "
+            "check cannot model"
+        )
     fields = {}
+    shapes = {}
     overrides = {}
     lines = text.splitlines()
     # Every function name defined anywhere in the file:
@@ -3795,14 +3913,43 @@ def pkgbuild_fields(text):
                     "modelled by the drift check"
                 )
             values = assignment_values(key, raw, "top-level")
+            # Recording must match bash semantics, not the
+            # spelling: an unparenthesised append
+            # concatenates (arch+=x86_64 appends to element
+            # 0, pkgver+=2 concatenates the scalar), and a
+            # scalar assignment over an array replaces only
+            # element 0 -- neither records as the list
+            # append/override a plain read would store.
+            # Both shapes refuse fail-closed; array
+            # append and same-shape reassignment stay
+            # modelled.
+            shape = (
+                "array" if raw.strip().startswith("(")
+                else "scalar"
+            )
             if append:
                 if key not in fields:
                     raise ValueError(
                         f"PKGBUILD top-level {key} appends to an "
                         "unset field"
                     )
+                if shape != "array" or shapes[key] != "array":
+                    raise ValueError(
+                        f"PKGBUILD top-level {key} "
+                        "unparenthesised append concatenates "
+                        "in bash and is not modelled by the "
+                        "drift check"
+                    )
                 fields[key] = fields[key] + values
             else:
+                if key in shapes and shapes[key] != shape:
+                    raise ValueError(
+                        f"PKGBUILD top-level {key} changes "
+                        f"shape ({shapes[key]} to {shape}); "
+                        "bash keeps the other elements and "
+                        "the drift check does not model it"
+                    )
+                shapes[key] = shape
                 # Reassignment overrides, before or after a
                 # function: sourcing order is the semantics.
                 fields[key] = values
@@ -3868,6 +4015,11 @@ def srcinfo_fields(text):
     its tab-indented fields are that package's overrides,
     compared against the PKGBUILD package function.
     """
+    if "\r" in text:
+        raise ValueError(
+            ".SRCINFO carries CR line endings makepkg "
+            "does not emit"
+        )
     base = {}
     packages = []
     per_package = {}
@@ -3924,10 +4076,10 @@ def check(package):
             return False
     try:
         pkgbuild, overrides = pkgbuild_fields(
-            (directory / "PKGBUILD").read_text()
+            (directory / "PKGBUILD").read_text(newline="")
         )
         base, packages, per_package = srcinfo_fields(
-            (directory / ".SRCINFO").read_text()
+            (directory / ".SRCINFO").read_text(newline="")
         )
     except (OSError, ValueError) as error:
         print(f"check-srcinfo: {package}: {error}", file=sys.stderr)

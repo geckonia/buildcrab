@@ -53,9 +53,11 @@ CTRL = b"Package: buildcrab-hello\nVersion: 1.0\nArchitecture: all\n"
 PKGINFO = b"pkgname = buildcrab-hello\npkgver = 1.0-1\narch = any\n"
 
 
-def tar_bytes(members, mode="w:xz"):
+def tar_bytes(members, mode="w:xz",
+              fmt=tarfile.PAX_FORMAT):
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode=mode) as tar:
+    with tarfile.open(fileobj=buf, mode=mode,
+                          format=fmt) as tar:
         for name, data, typ, link, dev, member_mode in members:
             info = tarfile.TarInfo(name)
             info.mode = (
@@ -312,6 +314,46 @@ try:
             "not normalized")
     refuses("v.deb", deb(data=[member("./usr/./x", b"x")]),
             "not normalized")
+    # Doubled separators refuse wherever they stand --
+    # leading, trailing, after the tar ./ prefix -- while
+    # the root and directory spellings still extract.
+    # Raw headers: tarfile's writer normalizes these
+    # spellings away before extraction could judge them.
+    for doubled in ("//usr/x", "usr/x//", ".//usr/x"):
+        refuses("v.deb", ar([
+            ("debian-binary", b"2.0\n"),
+            ("control.tar.xz", tar_bytes(
+                [member("./control", CTRL)])),
+            ("data.tar", raw_member(doubled, b"x")
+             + b"\0" * 1024),
+        ]), "not normalized")
+    meta, rows = extract_bytes("root.deb", deb(data=[
+        member("./", b"", tarfile.DIRTYPE),
+        member("./usr/x/", b"", tarfile.DIRTYPE),
+    ]))
+    assert any(row.startswith("/ d ") for row in rows), rows
+    assert any(row.startswith("/usr/x d ") for row in rows), rows
+    # Device components bound to uint32 at extraction, the
+    # comparator's bound, for both components.
+    # GNU format carries the out-of-range component in
+    # base-256; pax format cannot spell it at all.
+    for dev in ((4294967296, 0), (0, 4294967296)):
+        refuses("v.deb", ar([
+            ("debian-binary", b"2.0\n"),
+            ("control.tar.xz", tar_bytes(
+                [member("./control", CTRL)])),
+            ("data.tar.xz", tar_bytes(
+                [member("./dev/demo", b"", tarfile.CHRTYPE,
+                        "", dev)],
+                fmt=tarfile.GNU_FORMAT)),
+        ]), "device numbers out of range")
+    # An odd-sized ar member's pad byte is a newline or
+    # the archive refuses; a missing pad is truncation.
+    odd = ar([("debian-binary", b"2.0\nx")])
+    corrupt = bytearray(odd)
+    corrupt[8 + 60 + 5] = ord("x")
+    refuses("v.deb", bytes(corrupt), "pad byte is not a newline")
+    refuses("v.deb", odd[:-1], "truncated")
 
     # Payload rows encode type, rdev, and link kind; paths
     # with spaces percent-encode instead of splitting.
@@ -1248,13 +1290,22 @@ try:
     # One deadline for the whole extraction: a second tool
     # call draws from the same bound, so slow tools in
     # sequence cannot each take a fresh timeout.
+    # Controlled clock: the first tool is instant and the
+    # clock advance stands in for its duration, so a loaded
+    # runner cannot exhaust the budget before the second
+    # call. The second tool then has one second of the
+    # shared deadline left, not a fresh TIMEOUT_SECONDS.
     extract_mod.TIMEOUT_SECONDS = 30
-    extract_mod._EXTRACTION_DEADLINE = time.monotonic() + 0.6
+    clock = [1000.0]
+    real_time = extract_mod.time
+    extract_mod.time = type(
+        "FakeClock", (), {"monotonic": staticmethod(
+            lambda: clock[0])})()
+    extract_mod._EXTRACTION_DEADLINE = clock[0] + 600
     try:
+        extract_mod.run_tool(["/bin/true"])
+        clock[0] += 599
         started = time.monotonic()
-        extract_mod.run_tool(
-            [sys.executable, "-c", "import time; time.sleep(0.4)"]
-        )
         try:
             extract_mod.run_tool(
                 [sys.executable, "-c", "import time; time.sleep(3)"]
@@ -1266,9 +1317,10 @@ try:
                 "second tool got a fresh timeout past the "
                 "extraction deadline"
             )
-        assert time.monotonic() - started < 2, \
+        assert time.monotonic() - started < 2.5, \
             time.monotonic() - started
     finally:
+        extract_mod.time = real_time
         extract_mod._EXTRACTION_DEADLINE = None
         extract_mod.TIMEOUT_SECONDS = real_timeout
     # The extraction deadline is restored on every exit:

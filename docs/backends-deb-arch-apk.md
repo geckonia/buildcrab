@@ -167,7 +167,18 @@ pattern that can match `-C` with any identifier callback word after
 it or supplied by the same expansion, and a `read` consumed or
 `printf` separate-option pattern that can match an assigning
 element form refuse the same way. A pattern that cannot match the
-assigning form or matches exactly one filename stays modelled.
+assigning form or matches exactly one filename stays modelled, and a
+pattern matching exactly one filename in a sequence position is judged as
+the one word it expands to there: a `test` conjunction pattern
+(`test x = x [-]a [-]v a[pkgrel=2]`, the operator in any spelling) puts
+the next word in operator position, a pattern that can supply the
+conjunction and `-v` judges the following operand
+(`test x = x [-][av] a[pkgrel=2]`), and a modelled-cluster pattern in
+`wait`, `jobs`, or `shopt` (`wait [-]n -p pkgrel`,
+`jobs [-]l -x printf -v pkgrel 2`, `shopt [-]s extglob lastpipe`) keeps
+option parsing and its state alive for the following words, so the
+sequence refuses where the expanded words assign and stays modelled where
+they assign nothing (`test x = x [-]a [-]v pkgrel`, `wait [-]n %1`).
 `PS4` is prompt-expanded
 for every modelled xtrace line, so a literal value assigned to it is
 judged as prompt-expansion text and an expansion there assigning

@@ -70,12 +70,27 @@
 //! stays modelled, a declaration name word the parser
 //! cannot parse (`declare pkgre[[.].]]`) refusing under the
 //! parse bound, and an assignment-like declaration or nameref
-//! value word is not pathname-expanded. An option word in
-//! `printf`, `wait`, `jobs`, or `test` whose pattern can
-//! match the assigning option form (`printf [-]vpkgrel 2`,
-//! `wait [-]ppkgrel`, `jobs [-]x`, `test [-]v`) refuses
-//! the same way, because bash pathname-expands it before
-//! the builtin parses its options. `PS4` is
+//! value word is not pathname-expanded. An option word in `printf`, `wait`, `jobs`, or `test` whose pattern
+//! can match the assigning option form (`printf [-]vpkgrel 2`, `wait
+//! [-]ppkgrel`, `jobs [-]x`, `test [-]v`) refuses the same way, because
+//! bash pathname-expands it before the builtin parses its options. Bash
+//! brace-expands a judged builtin's argument list before pathname
+//! expansion and option parsing, so the argument sequence is judged
+//! after brace expansion (`printf {-v,pkgrel} 2`, `read -p
+//! {prompt,pkgrel}`, `mapfile -d {x,pkgrel}`, `wait {-p,pkgrel}`, `jobs
+//! {-x,printf,-v,pkgrel,2}`, and `test {-v,a[pkgrel=2]}` refuse; a
+//! brace argument that cannot reach an assigning form, `printf {%s,x}
+//! hi` or `read -p {prompt,x}`, stays modelled), and a glob pattern
+//! expands to one word per matching filename, so a pattern in an
+//! option, operator, consumed option-argument, `getopts` optstring, or
+//! shell-mode position that can match the assigning form and shift a
+//! judged name into the following position or supply the following
+//! words itself (`read -p [a-z]* x`, `mapfile -d [a-z]* x`, `test
+//! [-a]*`, `printf *`, `jobs *`, `set *o posix`, `shopt *s lastpipe`)
+//! refuses, with the `wait` cluster judged against its `-[nf]*p`
+//! grammar and the `jobs` cluster against `-x` repeated, while a
+//! pattern that cannot match the assigning form or matches exactly one
+//! filename stays modelled. `PS4` is
 //! prompt-expanded for every modelled xtrace line, so a literal value assigned to it is judged as prompt-
 //! expansion text and an expansion there assigning `pkgrel` refuses;
 //! `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`, `TIMEFORMAT`,
@@ -6595,12 +6610,27 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// stays modelled, a declaration name word the parser
 /// cannot parse (`declare pkgre[[.].]]`) refusing under the
 /// parse bound, and an assignment-like declaration or nameref
-/// value word is not pathname-expanded. An option word in
-/// `printf`, `wait`, `jobs`, or `test` whose pattern can
-/// match the assigning option form (`printf [-]vpkgrel 2`,
-/// `wait [-]ppkgrel`, `jobs [-]x`, `test [-]v`) refuses
-/// the same way, because bash pathname-expands it before
-/// the builtin parses its options. `PS4` is
+/// value word is not pathname-expanded. An option word in `printf`, `wait`, `jobs`, or `test` whose pattern
+/// can match the assigning option form (`printf [-]vpkgrel 2`, `wait
+/// [-]ppkgrel`, `jobs [-]x`, `test [-]v`) refuses the same way, because
+/// bash pathname-expands it before the builtin parses its options. Bash
+/// brace-expands a judged builtin's argument list before pathname
+/// expansion and option parsing, so the argument sequence is judged
+/// after brace expansion (`printf {-v,pkgrel} 2`, `read -p
+/// {prompt,pkgrel}`, `mapfile -d {x,pkgrel}`, `wait {-p,pkgrel}`, `jobs
+/// {-x,printf,-v,pkgrel,2}`, and `test {-v,a[pkgrel=2]}` refuse; a
+/// brace argument that cannot reach an assigning form, `printf {%s,x}
+/// hi` or `read -p {prompt,x}`, stays modelled), and a glob pattern
+/// expands to one word per matching filename, so a pattern in an
+/// option, operator, consumed option-argument, `getopts` optstring, or
+/// shell-mode position that can match the assigning form and shift a
+/// judged name into the following position or supply the following
+/// words itself (`read -p [a-z]* x`, `mapfile -d [a-z]* x`, `test
+/// [-a]*`, `printf *`, `jobs *`, `set *o posix`, `shopt *s lastpipe`)
+/// refuses, with the `wait` cluster judged against its `-[nf]*p`
+/// grammar and the `jobs` cluster against `-x` repeated, while a
+/// pattern that cannot match the assigning form or matches exactly one
+/// filename stays modelled. `PS4` is
 /// prompt-expanded for every modelled xtrace line, so a literal value assigned to it is judged as prompt-
 /// expansion text and an expansion there assigning `pkgrel` refuses;
 /// `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`, `TIMEFORMAT`,
@@ -6630,7 +6660,7 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// assignment prefixes) are unwrapped to the command
 /// that actually runs before judging it. A builtin
 /// outside the modelled set, an unmodelled mode or
-/// option, an indirect, escape-quoted, brace, glob, or
+/// option, an indirect, escape-quoted, glob, or
 /// other expansion word form in a name, command, or
 /// option position, a direct dynamic assignment to
 /// `pkgrel`, or `return`/`exit` in the header refuses
@@ -12136,6 +12166,11 @@ mod tests {
             (
                 "glob printf option supply attached",
                 format!("{base}export LC_ALL=C\ntouch -- -vpkgrel 2\nprintf [-a-z0-9]*\n"),
+                "printf",
+            ),
+            (
+                "glob printf option attached element",
+                format!("{base}touch -- '-va[pkgrel=2]'\nprintf [-]va[[]pkgrel=2[]] 2\n"),
                 "printf",
             ),
             (

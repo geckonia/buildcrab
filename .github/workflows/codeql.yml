@@ -27,7 +27,9 @@ jobs:
   changes:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Full-history checkout is network-bound; 5 minutes is a
+    # slow-mirror flake away from failing the scan gate.
+    timeout-minutes: 10
     outputs:
       code: ${{ steps.filter.outputs.code }}
     steps:

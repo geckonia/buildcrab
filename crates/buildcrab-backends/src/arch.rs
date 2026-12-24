@@ -1983,12 +1983,14 @@ impl GlobClassItem {
 
 /// The index of the `]` closing the bracket
 /// expression opening at `start`, or `None` when it
-/// never closes: the first `]` that is not the
-/// first character after an optional negation,
-/// skipping a POSIX, equivalence, or collating
-/// class spelling whole, whose inner `]` does not
-/// close the bracket (`[[.].]]` is one class
-/// matching `]`).
+/// never closes: the first unescaped `]` that is
+/// not the first character after an optional
+/// negation, skipping a POSIX, equivalence, or
+/// collating class spelling whole, whose inner `]`
+/// does not close the bracket (`[[.].]]` is one
+/// class matching `]`), and an escaped character
+/// whole (`[-avz0-9\[\]=]*` is one class matching
+/// `-`, `a`, `v`, `z`, a digit, `[`, `]`, or `=`).
 fn glob_class_close(chars: &[char], start: usize) -> Option<usize> {
     let mut end = start + 1;
     if matches!(chars.get(end), Some('!' | '^')) {
@@ -1998,6 +2000,10 @@ fn glob_class_close(chars: &[char], start: usize) -> Option<usize> {
         end += 1;
     }
     while end < chars.len() {
+        if chars[end] == '\\' && end + 1 < chars.len() {
+            end += 2;
+            continue;
+        }
         if chars[end] == '[' && matches!(chars.get(end + 1), Some(':' | '=' | '.')) {
             let marker = chars[end + 1];
             let mut class_end = end + 2;
@@ -2112,6 +2118,9 @@ fn glob_tokens_depth(raw: &str, depth: usize) -> Vec<GlobToken> {
                     _ => (false, content),
                 };
                 fn class_atom(content: &[char], at: usize) -> (GlobClassItem, usize) {
+                    if content[at] == '\\' && at + 1 < content.len() {
+                        return (GlobClassItem::Char(content[at + 1]), at + 2);
+                    }
                     if content[at] == '[' && matches!(content.get(at + 1), Some(':' | '=' | '.')) {
                         let marker = content[at + 1];
                         let mut class_end = at + 2;
@@ -2800,6 +2809,40 @@ fn assignment_shape() -> GlobShape {
     ])
 }
 
+/// A command word shape: an identifier-start word
+/// (`let`, `typeset`, `pkgrel=2`) or a dot word
+/// (`.`/`./script`). A pattern that can match this
+/// shape can supply a command bash runs, whatever
+/// builtin or function name it spells, so supply
+/// judgements use the shape, not a name list.
+fn command_word_shape() -> GlobShape {
+    GlobShape::Alt(vec![
+        GlobShape::Seq(vec![
+            GlobShape::IdentifierStart,
+            GlobShape::Star(Box::new(GlobShape::Any)),
+        ]),
+        GlobShape::Seq(vec![
+            GlobShape::Literal("."),
+            GlobShape::Star(Box::new(GlobShape::Any)),
+        ]),
+    ])
+}
+
+/// An identifier word shape, or the dot builtin: a
+/// `mapfile` callback name bash evaluates per line
+/// with the index and line as arguments, so any
+/// identifier there can assign through those
+/// arguments, not only a listed builtin name.
+fn callback_word_shape() -> GlobShape {
+    GlobShape::Alt(vec![
+        GlobShape::Seq(vec![
+            GlobShape::IdentifierStart,
+            GlobShape::Star(Box::new(GlobShape::IdentifierPart)),
+        ]),
+        GlobShape::Literal("."),
+    ])
+}
+
 /// A data word bash reads as a format or argument,
 /// not as an option: a lone dash or a word not
 /// starting with one.
@@ -3172,13 +3215,20 @@ const MODELLED_NODE_KINDS: &[&str] = &[
 /// scan can judge, or a form whose value it cannot see
 /// (indirect expansion) or must not decode (ANSI-C and
 /// translated quoting, whose escapes can spell a name the
-/// literal text does not show).
+/// literal text does not show). A brace expansion past
+/// the word or depth bound is its own form, never an
+/// indirect carried value: the expanded sequence is
+/// literal text the scan cannot judge whole, so every
+/// judged position refuses it fail-closed, and only a
+/// position whose expanded words assign nothing (`echo`
+/// arguments, a `printf --` format) models it.
 #[derive(Clone)]
 enum WordForm {
     Literal(String),
     Indirect,
     AnsiC,
     Translated,
+    BraceOverflow,
 }
 
 /// One argument word of a judged builtin, after brace
@@ -3376,7 +3426,7 @@ impl Scan<'_> {
             WordForm::Literal(name) => Ok(name),
             WordForm::AnsiC => Err(self.refuse(ansi)),
             WordForm::Translated => Err(self.refuse(translated)),
-            WordForm::Indirect => Err(self.refuse(indirect)),
+            WordForm::Indirect | WordForm::BraceOverflow => Err(self.refuse(indirect)),
         }
     }
 
@@ -3476,7 +3526,7 @@ impl Scan<'_> {
             WordForm::Translated => {
                 Err(self.refuse("assigned through translated quoting in a dynamic target"))
             }
-            WordForm::Indirect => Err(self.refuse(indirect)),
+            WordForm::Indirect | WordForm::BraceOverflow => Err(self.refuse(indirect)),
         }
     }
 
@@ -3730,7 +3780,9 @@ impl Scan<'_> {
             WordForm::Translated => {
                 Err(self.refuse("assigned through translated quoting in a test -v operand"))
             }
-            WordForm::Indirect => Err(self.refuse("assigned through an indirect test -v operand")),
+            WordForm::Indirect | WordForm::BraceOverflow => {
+                Err(self.refuse("assigned through an indirect test -v operand"))
+            }
         }
     }
 
@@ -4022,7 +4074,7 @@ impl Scan<'_> {
                                         // while a carried value
                                         // (`$v`) is the named
                                         // residual.
-                                        WordForm::Indirect => {
+                                        WordForm::Indirect | WordForm::BraceOverflow => {
                                             let operand_text = self.text(operand);
                                             if nested_expansion_assign_kind(
                                                 operand_text,
@@ -4580,7 +4632,7 @@ impl Scan<'_> {
             }],
             Err(()) => vec![ArgWord {
                 raw,
-                form: WordForm::Indirect,
+                form: WordForm::BraceOverflow,
                 kind: "word",
                 node: None,
             }],
@@ -4589,24 +4641,35 @@ impl Scan<'_> {
 
     /// Judge a consumed option-argument word
     /// (`read -p <word>`, `mapfile -d <word>`, a
-    /// `getopts` optstring) for pathname expansion
-    /// shifting a judged name into the target position
-    /// after it: the argument is one word in the
-    /// source, but a pattern matching two filenames
-    /// expands to the argument and a target
-    /// (`read -p [a-z]* x` with `a` and `pkgrel`
-    /// present reads into `pkgrel`). A pattern that
-    /// cannot match a judged name, or matches exactly
-    /// one filename, is the argument it names and
-    /// stays modelled.
+    /// `getopts` optstring) for expansion shifting a
+    /// judged name into the target position after it:
+    /// the argument is one word in the source, but a
+    /// pattern matching two filenames expands to the
+    /// argument and a target (`read -p [a-z]* x` with
+    /// `a` and `pkgrel` present reads into `pkgrel`),
+    /// and a brace expansion past the bound expands
+    /// to the argument and targets the scan cannot
+    /// judge whole. Where the target's element
+    /// subscript is arithmetic-evaluated (`read`), a
+    /// pattern that can match an assigning element
+    /// form shifts that form into the target the
+    /// same way. A pattern that cannot match a
+    /// judged name or assigning element form, or
+    /// matches exactly one filename, is the argument
+    /// it names and stays modelled.
     fn check_consumed_glob(
         &self,
         word: &ArgWord<'_>,
         reason: &'static str,
+        element_assigns: bool,
     ) -> Result<(), BackendError> {
+        if matches!(word.form, WordForm::BraceOverflow) {
+            return Err(self.refuse(reason));
+        }
         if word.literal().is_some()
             && glob_multi_match_capable(&word.raw)
-            && glob_name_word_assigns(&word.raw, "")
+            && (glob_name_word_assigns(&word.raw, "")
+                || (element_assigns && glob_can_match_shape(&word.raw, &element_assign_shape())))
         {
             return Err(self.refuse(reason));
         }
@@ -4826,7 +4889,7 @@ impl Scan<'_> {
                 WordForm::Translated => {
                     return Err(self.refuse("assigned through translated quoting in a declaration"));
                 }
-                WordForm::Indirect => {
+                WordForm::Indirect | WordForm::BraceOverflow => {
                     return Err(self.refuse("assigned through an indirect declaration"));
                 }
             };
@@ -4945,7 +5008,9 @@ impl Scan<'_> {
                 WordForm::Translated => {
                     return Err(self.refuse("unset through translated quoting"));
                 }
-                WordForm::Indirect => return Err(self.refuse("unset through an indirect name")),
+                WordForm::Indirect | WordForm::BraceOverflow => {
+                    return Err(self.refuse("unset through an indirect name"));
+                }
             };
             if options && name == "--" {
                 options = false;
@@ -5227,6 +5292,7 @@ impl Scan<'_> {
                     self.check_consumed_glob(
                         optstring,
                         "assigned through an unmodelled getopts optstring",
+                        false,
                     )?;
                 }
                 match words.get(1) {
@@ -5333,12 +5399,20 @@ impl Scan<'_> {
                 WordForm::Translated => {
                     Err(self.refuse("assigned through translated quoting in a test -v operand"))
                 }
-                WordForm::Indirect => {
+                WordForm::Indirect | WordForm::BraceOverflow => {
                     Err(self.refuse("assigned through an indirect test -v operand"))
                 }
             }
         };
         for (index, word) in words.iter().enumerate() {
+            // A brace expansion past the bound anywhere
+            // in the expression expands to a sequence
+            // that can carry `-a -v a[pkgrel=2]` past
+            // the word the scan judged, so it refuses
+            // in operator and operand position alike.
+            if matches!(word.form, WordForm::BraceOverflow) {
+                return Err(self.refuse("assigned through an unmodelled test option"));
+            }
             let operator_position =
                 index == 0 || matches!(words[index - 1].literal(), Some("!" | "-a" | "-o" | "("));
             match word.literal() {
@@ -5518,8 +5592,12 @@ impl Scan<'_> {
     /// which runs a command per job, an expansion in
     /// option position, a glob pattern there that can
     /// match the `-x` cluster grammar with a command
-    /// after it or supplied by the same expansion, and
-    /// an unmodelled option refuse.
+    /// after it or a command word supplied by the
+    /// same expansion (any identifier-start or dot
+    /// word, whatever command it spells), and an
+    /// unmodelled option refuse. A pattern that can
+    /// match only the cluster itself (`jobs [-]x`)
+    /// supplies no command and stays modelled.
     fn check_jobs(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
         let words = self.arg_words(args);
         let mut index = 0;
@@ -5560,8 +5638,7 @@ impl Scan<'_> {
                     ]),
                 )
                 && (index + 1 < words.len()
-                    || (glob_word_can_match(&word.raw, "declare")
-                        && glob_word_can_match(&word.raw, "pkgrel=2")))
+                    || glob_can_match_shape(&word.raw, &command_word_shape()))
             {
                 return Err(self.refuse("assigned through jobs -x"));
             }
@@ -5963,7 +6040,12 @@ impl Scan<'_> {
                 WordForm::Indirect if word.kind == "string" && words.len() - index <= 2 => {
                     return Ok(());
                 }
-                WordForm::Indirect => {
+                // A brace expansion past the bound in
+                // option position expands to a sequence
+                // that can start `-v pkgrel`; after
+                // `--` or a format word it is data and
+                // never reaches this judgement.
+                WordForm::Indirect | WordForm::BraceOverflow => {
                     return Err(self.refuse("assigned through an unmodelled printf option"));
                 }
             };
@@ -5974,7 +6056,8 @@ impl Scan<'_> {
                 let remaining = words.len() - index;
                 let separate = glob_word_can_match(&word.raw, "-v")
                     && (remaining >= 3
-                        || (glob_name_word_assigns(&word.raw, "")
+                        || ((glob_name_word_assigns(&word.raw, "")
+                            || glob_can_match_shape(&word.raw, &element_assign_shape()))
                             && glob_can_match_shape(&word.raw, &data_word_shape())));
                 let attached = glob_name_word_assigns(&word.raw, "-v")
                     && (remaining >= 2 || glob_can_match_shape(&word.raw, &data_word_shape()));
@@ -6073,6 +6156,7 @@ impl Scan<'_> {
                             self.check_consumed_glob(
                                 consumed,
                                 "assigned through an unmodelled read option",
+                                true,
                             )?;
                         }
                         consumed_next = true;
@@ -6105,8 +6189,12 @@ impl Scan<'_> {
     /// runs a recipe function per line, a glob pattern
     /// in a consumed option-argument position that can
     /// shift a judged name into the target position or
-    /// a `-C` callback into the option position, and
-    /// an unmodelled option refuse.
+    /// a `-C` callback into the option position with
+    /// any identifier callback word after it or
+    /// supplied by the same expansion (the callback
+    /// is evaluated with the index and line as
+    /// arguments, so any identifier there can assign
+    /// through them), and an unmodelled option refuse.
     fn check_mapfile(
         &self,
         name: &str,
@@ -6150,6 +6238,7 @@ impl Scan<'_> {
                             self.check_consumed_glob(
                                 consumed,
                                 "assigned through an unmodelled mapfile option",
+                                false,
                             )?;
                             // A pattern that can also match
                             // `-C` shifts a callback into
@@ -6157,19 +6246,31 @@ impl Scan<'_> {
                             // the following word or a
                             // further match as the
                             // callback bash evaluates per
-                            // line.
-                            let callback_follows = words.get(index + 2).is_some_and(|next| {
-                                matches!(
-                                    next.literal(),
-                                    Some("eval" | "declare" | "printf" | "read" | "source" | ".")
-                                )
-                            });
+                            // line with the index and line
+                            // as arguments: any identifier
+                            // callback can assign through
+                            // those arguments, so the
+                            // callback is judged by its
+                            // identifier shape, not by a
+                            // list of builtin names.
+                            let callback_follows =
+                                words
+                                    .get(index + 2)
+                                    .is_some_and(|next| match next.literal() {
+                                        Some(text) => {
+                                            is_identifier(text)
+                                                || text == "."
+                                                || glob_can_match_shape(
+                                                    &next.raw,
+                                                    &callback_word_shape(),
+                                                )
+                                        }
+                                        None => true,
+                                    });
                             if glob_multi_match_capable(&consumed.raw)
                                 && glob_word_can_match(&consumed.raw, "-C")
                                 && (callback_follows
-                                    || ["eval", "declare", "printf", "read", "source"].iter().any(
-                                        |callback| glob_word_can_match(&consumed.raw, callback),
-                                    ))
+                                    || glob_can_match_shape(&consumed.raw, &callback_word_shape()))
                             {
                                 return Err(self.refuse("assigned through a mapfile callback"));
                             }
@@ -11105,6 +11206,28 @@ mod tests {
         // refuses outright, because its value source is
         // not a literal assignment word the scan judges.
         let base = "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\na=(10 20 30)\n";
+        // A brace word past the expansion bound (302
+        // alternatives, or nesting 40 deep) in a judged
+        // position: the expanded sequence assigns
+        // `pkgrel`, so the overflow refuses fail-closed
+        // in every judged position, while `echo` and a
+        // `printf --` format overflow assign nothing.
+        let cap = |first: &str| {
+            format!(
+                "{{{first},{}}}",
+                (0..300)
+                    .map(|index| format!("x{index}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        let deep = |inner: &str| {
+            let mut word = inner.to_owned();
+            for _ in 0..40 {
+                word = format!("{{{word},x}}");
+            }
+            word
+        };
         for (name, pkgbuild, shape) in [
             (
                 "glob printf target",
@@ -12391,6 +12514,270 @@ mod tests {
                 "unset",
             ),
             (
+                "brace cap read prompt target",
+                format!("{base}read -p {} <<<2\n", cap("prompt,pkgrel")),
+                "read",
+            ),
+            (
+                "brace cap read delimiter target",
+                format!("{base}read -d {} <<<2\n", cap("x,pkgrel")),
+                "read",
+            ),
+            (
+                "brace cap read initial target",
+                format!("{base}read -i {} <<<2\n", cap("x,pkgrel")),
+                "read",
+            ),
+            (
+                "brace cap read count target",
+                format!("{base}read -n {} <<<2\n", cap("1,pkgrel")),
+                "read",
+            ),
+            (
+                "brace cap read exact count target",
+                format!("{base}read -N {} <<<2\n", cap("1,pkgrel")),
+                "read",
+            ),
+            (
+                "brace cap read timeout target",
+                format!("{base}read -t {} <<<2\n", cap("1,pkgrel")),
+                "read",
+            ),
+            (
+                "brace cap read fd target",
+                format!("{base}read -u {} <<<2\n", cap("0,pkgrel")),
+                "read",
+            ),
+            (
+                "brace cap read array target",
+                format!("{base}read -a {} <<<2\n", cap("pkgrel")),
+                "read",
+            ),
+            (
+                "brace cap read target",
+                format!("{base}read {} <<<2\n", cap("pkgrel")),
+                "read",
+            ),
+            (
+                "brace cap mapfile delimiter target",
+                format!("{base}mapfile -d {} <<<2\n", cap("x,pkgrel")),
+                "mapfile",
+            ),
+            (
+                "brace cap mapfile quantum target",
+                format!("{base}mapfile -c {} <<<2\n", cap("1,pkgrel")),
+                "mapfile",
+            ),
+            (
+                "brace cap mapfile count target",
+                format!("{base}mapfile -n {} <<<2\n", cap("1,pkgrel")),
+                "mapfile",
+            ),
+            (
+                "brace cap mapfile origin target",
+                format!("{base}mapfile -O {} <<<2\n", cap("1,pkgrel")),
+                "mapfile",
+            ),
+            (
+                "brace cap mapfile skip target",
+                format!("{base}mapfile -s {} <<<2\n", cap("1,pkgrel")),
+                "mapfile",
+            ),
+            (
+                "brace cap mapfile fd target",
+                format!("{base}mapfile -u {} <<<2\n", cap("0,pkgrel")),
+                "mapfile",
+            ),
+            (
+                "brace cap mapfile target",
+                format!("{base}mapfile {} <<<2\n", cap("pkgrel")),
+                "mapfile",
+            ),
+            (
+                "brace cap getopts optstring target",
+                format!("{base}getopts {} x -a\n", cap("a,pkgrel")),
+                "getopts",
+            ),
+            (
+                "brace cap getopts target",
+                format!("{base}getopts a {} -a\n", cap("pkgrel")),
+                "getopts",
+            ),
+            (
+                "brace cap test option",
+                format!("{base}test {}\n", cap("-v,a[pkgrel=2]")),
+                "test",
+            ),
+            (
+                "brace cap test conjunction operand",
+                format!("{base}test x = {}\n", cap("-a,-v,a[pkgrel=2]")),
+                "test",
+            ),
+            (
+                "brace cap printf option",
+                format!("{base}printf {} 2\n", cap("-v,pkgrel")),
+                "printf",
+            ),
+            (
+                "brace cap printf target",
+                format!("{base}printf -v {} 2\n", cap("pkgrel")),
+                "printf",
+            ),
+            (
+                "brace cap wait option",
+                format!("{base}sleep 0.2 &\nwait {}\n", cap("-p,pkgrel")),
+                "wait",
+            ),
+            (
+                "brace cap jobs option",
+                format!("{base}sleep 0.2 &\njobs {}\n", cap("-x,let,pkgrel=2")),
+                "jobs",
+            ),
+            (
+                "brace cap declare name",
+                format!("{base}declare {}\n", cap("pkgrel=2")),
+                "declaration",
+            ),
+            (
+                "brace cap unset name",
+                format!("{base}unset {}\n", cap("-v,pkgrel")),
+                "unset",
+            ),
+            (
+                "brace cap set mode",
+                format!("{base}set {}\n", cap("-o,posix")),
+                "shell mode",
+            ),
+            (
+                "brace cap shopt mode",
+                format!("{base}shopt {}\n", cap("-s,lastpipe")),
+                "shell mode",
+            ),
+            (
+                "brace depth read prompt target",
+                format!("{base}read -p {} <<<2\n", deep("{prompt,pkgrel}")),
+                "read",
+            ),
+            (
+                "brace depth mapfile delimiter target",
+                format!("{base}mapfile -d {} <<<2\n", deep("{x,pkgrel}")),
+                "mapfile",
+            ),
+            (
+                "brace depth getopts optstring target",
+                format!("{base}getopts {} x -a\n", deep("{a,pkgrel}")),
+                "getopts",
+            ),
+            (
+                "brace depth test option",
+                format!("{base}test {}\n", deep("{-v,a[pkgrel=2]}")),
+                "test",
+            ),
+            (
+                "brace depth printf option",
+                format!("{base}printf {} 2\n", deep("{-v,pkgrel}")),
+                "printf",
+            ),
+            (
+                "brace depth wait option",
+                format!("{base}sleep 0.2 &\nwait {}\n", deep("{-p,pkgrel}")),
+                "wait",
+            ),
+            (
+                "glob jobs option supply let",
+                format!(
+                    "{base}export LC_ALL=C\nmkdir sub\ncd sub\nsleep 0.2 &\ntouch -- -x let 'pkgrel=2'\njobs [!d=]*\n"
+                ),
+                "jobs",
+            ),
+            (
+                "glob jobs option supply mapfile",
+                format!(
+                    "{base}export LC_ALL=C\nmkdir sub\ncd sub\nsleep 0.2 &\ntouch -- -x mapfile pkgrel\njobs [!d]* <<<2\n"
+                ),
+                "jobs",
+            ),
+            (
+                "glob jobs option supply eval",
+                format!(
+                    "{base}export LC_ALL=C\nmkdir sub\ncd sub\nsleep 0.2 &\ntouch -- -x eval 'pkgrel=2'\njobs [!d]*\n"
+                ),
+                "jobs",
+            ),
+            (
+                "glob jobs option supply typeset",
+                format!(
+                    "{base}export LC_ALL=C\nmkdir sub\ncd sub\nsleep 0.2 &\ntouch -- -x typeset 'pkgrel=2'\njobs [!d]*\n"
+                ),
+                "jobs",
+            ),
+            (
+                "glob mapfile callback shift typeset",
+                format!(
+                    "{base}export LC_ALL=C\nmkdir sub\ncd sub\ntouch -- '!' -C\nmapfile -c 1 -d [!a-zA-Z]* typeset <<<pkgrel=2\n"
+                ),
+                "mapfile",
+            ),
+            (
+                "glob mapfile callback shift export",
+                format!(
+                    "{base}export LC_ALL=C\nmkdir sub\ncd sub\ntouch -- '!' -C\nmapfile -c 1 -d [!a-zA-Z]* export <<<pkgrel=2\n"
+                ),
+                "mapfile",
+            ),
+            (
+                "glob mapfile callback shift readonly",
+                format!(
+                    "{base}export LC_ALL=C\nmkdir sub\ncd sub\ntouch -- '!' -C\nmapfile -c 1 -d [!a-zA-Z]* readonly <<<pkgrel=2\n"
+                ),
+                "mapfile",
+            ),
+            (
+                "glob mapfile callback shift let",
+                format!(
+                    "{base}export LC_ALL=C\nmkdir sub\ncd sub\ntouch -- '!' -C\nmapfile -c 1 -d [!a-zA-Z]* let <<<pkgrel=2\n"
+                ),
+                "mapfile",
+            ),
+            (
+                "glob mapfile callback shift declare",
+                format!(
+                    "{base}export LC_ALL=C\nmkdir sub\ncd sub\ntouch -- '!' -C\nmapfile -c 1 -d [!a-zA-Z]* declare <<<pkgrel=2\n"
+                ),
+                "mapfile",
+            ),
+            (
+                "glob mapfile callback shift pattern callback",
+                format!(
+                    "{base}export LC_ALL=C\nmkdir sub\ncd sub\ntouch -- '!' -C typeset\nmapfile -c 1 -d [!a-zA-Z]* [a-z]* <<<pkgrel=2\n"
+                ),
+                "mapfile",
+            ),
+            (
+                "glob mapfile callback supply",
+                format!(
+                    "{base}export LC_ALL=C\nmkdir sub\ncd sub\ntouch -- '!' -C typeset\nmapfile -c 1 -d [!deprs]* <<<pkgrel=2\n"
+                ),
+                "mapfile",
+            ),
+            (
+                "glob read prompt element shift",
+                format!("{base}export LC_ALL=C\ntouch -- '!' 'a[pkgrel=2]'\nread -p [!x]* <<<99\n"),
+                "read",
+            ),
+            (
+                "glob read prompt element class shift",
+                format!("{base}touch 'a[pkgrel=2]' 'b[pkgrel=2]'\nread -p [a-c]* x <<<99\n"),
+                "read",
+            ),
+            (
+                "glob printf option supply separate element",
+                format!(
+                    "{base}export LC_ALL=C\ntouch -- -v 'a[pkgrel=2]' zzz\nprintf [-avz0-9\\[\\]=]*\n"
+                ),
+                "printf",
+            ),
+            (
                 "glob printf prompt negated other case",
                 format!("{base}touch PS4\nprintf -v P[!s]4 '%s' '$((pkgrel=2)) '\n"),
                 "printf",
@@ -12870,7 +13257,7 @@ mod tests {
             ),
             (
                 "glob read prompt cannot match",
-                format!("{base}touch a b\nread -p [a-c]* x <<<2\n"),
+                format!("{base}touch aa ab\nread -p [a-c][a-c] x <<<2\n"),
             ),
             (
                 "brace mapfile delimiter cannot assign",
@@ -12927,6 +13314,32 @@ mod tests {
             (
                 "brace test read cannot assign",
                 format!("{base}test {{-n,x}}\n"),
+            ),
+            (
+                "brace cap echo cannot assign",
+                format!("{base}echo {}\n", cap("pkgrel=2")),
+            ),
+            (
+                "brace cap printf dashdash cannot assign",
+                format!("{base}printf -- {} 2\n", cap("-v,pkgrel")),
+            ),
+            (
+                "brace cap printf argument cannot assign",
+                format!("{base}printf '%s\\n' {}\n", cap("-v,pkgrel")),
+            ),
+            (
+                "brace depth echo cannot assign",
+                format!("{base}echo {}\n", deep("{pkgrel=2}")),
+            ),
+            (
+                "glob jobs option supply cannot match command",
+                format!("{base}touch -- -x\njobs [-x] printf -v pkgrel 2\n"),
+            ),
+            (
+                "glob mapfile callback shift cannot match callback",
+                format!(
+                    "{base}export LC_ALL=C\ntouch -- '!' -C\nmapfile -c 1 -d [!a-zA-Z_.I]* -t <<<x\n"
+                ),
             ),
             (
                 "glob printf format cannot match",

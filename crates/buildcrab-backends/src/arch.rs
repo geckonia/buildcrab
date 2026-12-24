@@ -108,8 +108,19 @@ fn validate_release_stamp(release: Option<&str>) -> Result<Option<PackageRelease
 /// after the name, as in arithmetic and `let` forms:
 /// `pkgrel = 2`, `pkgrel+=1`, `pkgrel++`, `++pkgrel`,
 /// `pkgrel[0]=2`. Comparisons (`pkgrel == 2`) and longer
-/// names (`mypkgrel=2`) do not assign `pkgrel`.
+/// names (`mypkgrel=2`) do not assign `pkgrel`. The text
+/// is judged quote-normalised: bash strips the quotes
+/// before arithmetic evaluation, so a quoted name split
+/// from its operator by the closing quote
+/// (`"pkgrel"=2`, `"pkgrel"+"=2"`) assigns the same way,
+/// while a quoted read (`"pkgrel"`, `"0"`) carries no
+/// operator and stays modelled.
 fn pkgrel_assign_op(text: &str) -> bool {
+    let normalised: String = text
+        .chars()
+        .filter(|ch| !matches!(ch, '"' | '\''))
+        .collect();
+    let text = normalised.as_str();
     let bytes = text.as_bytes();
     let mut start = 0;
     while let Some(found) = text[start..].find("pkgrel") {
@@ -461,10 +472,11 @@ impl Scan<'_> {
         if !is_identifier(base) {
             return Err(self.refuse(unmodelled));
         }
-        if base == "pkgrel"
-            || subscript.is_some_and(|index| pkgrel_assign_op(index) || index.contains("${!"))
-        {
+        if base == "pkgrel" {
             return Err(self.refuse(assigned));
+        }
+        if let Some(index) = subscript {
+            self.judge_arithmetic_text(index, assigned)?;
         }
         Ok(())
     }
@@ -586,6 +598,13 @@ impl Scan<'_> {
                             )?;
                         }
                     }
+                }
+                "unary_expression" if ctx.arithmetic => {
+                    // A prefix increment or decrement
+                    // (`((++pkgrel))`, `((x=++"pkgrel"))`)
+                    // parses as a unary expression, not a
+                    // prefix expression.
+                    self.check_arithmetic(node)?;
                 }
                 "unary_expression" => {
                     // A test `-v` operand subscript is
@@ -847,8 +866,24 @@ impl Scan<'_> {
 
     /// An arithmetic assignment to `pkgrel` in an
     /// arithmetic context (`((pkgrel=2))`, `$((pkgrel++))`,
-    /// `$[pkgrel=2]`, a C-style for loop) refuses.
+    /// `$[pkgrel=2]`, a C-style for loop) refuses. The
+    /// assigned operand is judged quote-normalised, as in
+    /// `pkgrel_assign_op`: `(("pkgrel"=2))` and
+    /// `((x=++"pkgrel"))` assign the same way. A chained
+    /// assignment (`((x=pkgrel=2))`) parses left-nested,
+    /// so an assignment operator judges its whole text
+    /// quote-normalised; a bare read on the right
+    /// (`((x=pkgrel))`) carries no operator after the
+    /// name and stays modelled.
     fn check_arithmetic(&self, node: tree_sitter::Node<'_>) -> Result<(), BackendError> {
+        let names_pkgrel = |text: &str| {
+            let normalised: String = text
+                .chars()
+                .filter(|ch| !matches!(ch, '"' | '\''))
+                .collect();
+            let normalised = normalised.trim();
+            normalised == "pkgrel" || normalised.starts_with("pkgrel[")
+        };
         let assigns = match node.kind() {
             "binary_expression" => {
                 let operator = node
@@ -862,12 +897,19 @@ impl Scan<'_> {
                 matches!(
                     operator,
                     "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" | "&=" | "|=" | "^="
-                ) && (left == "pkgrel" || left.starts_with("pkgrel["))
+                ) && (names_pkgrel(left) || pkgrel_assign_op(self.text(node)))
             }
-            _ => self.named_children(node).first().is_some_and(|operand| {
-                let text = self.text(*operand);
-                text == "pkgrel" || text.starts_with("pkgrel[")
-            }),
+            _ => {
+                let operator = node
+                    .child_by_field_name("operator")
+                    .map(|child| self.text(child))
+                    .unwrap_or_default();
+                matches!(operator, "++" | "--")
+                    && self
+                        .named_children(node)
+                        .first()
+                        .is_some_and(|operand| names_pkgrel(self.text(*operand)))
+            }
         };
         if assigns {
             return Err(self.refuse("assigned by an arithmetic command"));
@@ -1084,6 +1126,102 @@ impl Scan<'_> {
             }
         }
         WordForm::Literal(literal)
+    }
+
+    /// Whether one merged escape-quoted word could spell
+    /// the `printf -v` option, judged part by part: a
+    /// literal part contributes its text, an ANSI-C part
+    /// its decoded units (an escape that could decode to
+    /// `-` or `v` is an unknown unit), a translated or
+    /// plain quoted part its literal text, and an
+    /// expansion part an unknown unit that could supply
+    /// the spelling. Judging the raw merged source instead
+    /// would let a quote boundary hide the spelling
+    /// (`$'-'v`, `-$'v'`, `$''-v`, `$"-"v`, `$'-''v'`).
+    /// Only the first two units decide the option
+    /// spelling; a format whose first
+    /// units cannot spell `-v` (`$'%s\n'`) stays modelled.
+    fn merged_could_spell_v(&self, run: &[tree_sitter::Node<'_>]) -> bool {
+        // Flatten concatenations in source order; a `$`
+        // word directly before a string is the translated
+        // quoting marker, not a character of the word.
+        let mut parts: Vec<tree_sitter::Node<'_>> = Vec::new();
+        let mut stack: Vec<tree_sitter::Node<'_>> = run.iter().rev().copied().collect();
+        while let Some(node) = stack.pop() {
+            if matches!(node.kind(), "concatenation" | "command_name") {
+                stack.extend(self.named_children(node).into_iter().rev());
+            } else {
+                parts.push(node);
+            }
+        }
+        let mut units: Vec<Option<char>> = Vec::new();
+        for (position, node) in parts.iter().enumerate() {
+            if units.len() >= 2 {
+                break;
+            }
+            match node.kind() {
+                "ansi_c_string" => {
+                    let text = self.text(*node);
+                    let content = text
+                        .strip_prefix("$'")
+                        .and_then(|rest| rest.strip_suffix('\''))
+                        .unwrap_or(text);
+                    units.extend(ansi_c_units(content));
+                }
+                "translated_string" | "string" => {
+                    if self
+                        .named_children(*node)
+                        .iter()
+                        .any(|child| child.kind() != "string_content")
+                    {
+                        units.push(None);
+                    } else {
+                        let text = self.text(*node);
+                        let inner = text
+                            .strip_prefix("$\"")
+                            .or_else(|| text.strip_prefix('"'))
+                            .and_then(|rest| rest.strip_suffix('"'))
+                            .unwrap_or(text);
+                        units.extend(unescape(inner).chars().map(Some));
+                    }
+                }
+                "raw_string" => {
+                    let text = self.text(*node);
+                    let inner = text
+                        .strip_prefix('\'')
+                        .and_then(|rest| rest.strip_suffix('\''))
+                        .unwrap_or(text);
+                    units.extend(inner.chars().map(Some));
+                }
+                "expansion"
+                | "simple_expansion"
+                | "command_substitution"
+                | "arithmetic_expansion"
+                | "process_substitution" => units.push(None),
+                _ => {
+                    let text = self.text(*node);
+                    if text == "$"
+                        && parts
+                            .get(position + 1)
+                            .is_some_and(|next| next.kind() == "string")
+                    {
+                        continue;
+                    }
+                    if text.contains('$') {
+                        units.push(None);
+                    } else {
+                        units.extend(unescape(text).chars().map(Some));
+                    }
+                }
+            }
+        }
+        units.truncate(2);
+        // An unknown unit can supply one or both wanted
+        // characters, so a lone unknown unit could still
+        // spell `-v` whole.
+        matches!(units.first(), Some(None) | Some(Some('-')))
+            && (matches!(units.get(1), Some(None) | Some(Some('v')))
+                || (units.len() == 1 && units[0].is_none()))
     }
 
     /// A declaration command (`declare`, `typeset`,
@@ -1938,8 +2076,9 @@ impl Scan<'_> {
 
     /// `printf` in the modelled shape: `-v` with an
     /// identifier-validated target other than `pkgrel`, a
-    /// literal format or an escape-quoted format whose
-    /// literal text cannot spell `-v`, and argument words
+    /// literal format or an escape-quoted word, merged
+    /// with adjacent parts or not, that cannot spell
+    /// `-v`, and argument words
     /// are modelled. `printf --` stops option parsing, so
     /// a following `-v` is the format. An unmodelled
     /// option, and an expansion in option position that
@@ -1960,8 +2099,7 @@ impl Scan<'_> {
                 // literal text cannot spell `-v` stays
                 // modelled.
                 WordForm::AnsiC | WordForm::Translated => {
-                    let text: String = run.iter().map(|node| self.text(*node)).collect();
-                    if runs.len() - index >= 2 && escape_quoted_could_spell_v(&text) {
+                    if runs.len() - index >= 2 && self.merged_could_spell_v(run) {
                         return Err(self.refuse("assigned through an unmodelled printf option"));
                     }
                     return Ok(());
@@ -2146,31 +2284,17 @@ impl Scan<'_> {
     }
 }
 
-/// Whether an ANSI-C or translated word's literal text
-/// could spell the `printf -v` option: the content starts
-/// with `-v`, or an escape in the first two characters
-/// could decode to `-` or `v` (a hex, unicode, or octal
-/// escape; the named escapes decode to control characters
-/// and cannot). A translated word is judged on its
-/// literal text, the same bound as a translated format
-/// word elsewhere in the modelled shape.
-fn escape_quoted_could_spell_v(text: &str) -> bool {
-    let content = text
-        .strip_prefix("$'")
-        .and_then(|rest| rest.strip_suffix('\''))
-        .or_else(|| {
-            text.strip_prefix("$\"")
-                .and_then(|rest| rest.strip_suffix('"'))
-        })
-        .unwrap_or(text);
-    // The first two decoded characters, each as whether it
-    // could be the wanted character.
+/// The decoded units of ANSI-C quoted content: each
+/// character as itself, an escape that could decode to
+/// an arbitrary character (a hex, unicode, or octal
+/// escape) as an unknown unit, and a named escape as a
+/// control character, which cannot spell `-` or `v`.
+fn ansi_c_units(content: &str) -> Vec<Option<char>> {
     let mut units = Vec::new();
     let mut chars = content.chars();
-    while units.len() < 2 {
-        match chars.next() {
-            None => break,
-            Some('\\') => match chars.next() {
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
                 Some(kind @ ('x' | 'u' | 'U')) => {
                     // Consume the escape's hex digits so
                     // the next unit is the next character.
@@ -2203,11 +2327,10 @@ fn escape_quoted_could_spell_v(text: &str) -> bool {
                 Some(_) => units.push(Some('\0')),
                 None => break,
             },
-            Some(c) => units.push(Some(c)),
+            c => units.push(Some(c)),
         }
     }
-    matches!(units.first(), Some(None) | Some(Some('-')))
-        && matches!(units.get(1), Some(None) | Some(Some('v')))
+    units
 }
 
 /// Remove backslash escapes from a literal word: `\eval`
@@ -4388,6 +4511,216 @@ mod tests {
                 format!("{base}printf $\"-v\" pkgrel 2\n"),
                 "printf",
             ),
+            // A quoted `pkgrel` name split from its operator
+            // by the closing quote is the same arithmetic
+            // assignment in every arithmetic-evaluating
+            // position, for every operator spelling.
+            (
+                "assignment subscript quote-split name",
+                format!("{base}a[\"pkgrel\"=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assignment subscript quote-split increment",
+                format!("{base}a[\"pkgrel\"++]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assignment subscript quote-split append",
+                format!("{base}a[\"pkgrel\"+=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assignment subscript quote-split spaced",
+                format!("{base}a[\"pkgrel\" = 2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assignment subscript quote-split string plus",
+                format!("{base}a[\"pkgrel\"+\"=2\"]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assignment subscript quote-split prefix",
+                format!("{base}a[++\"pkgrel\"]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "expansion subscript quote-split name",
+                format!("{base}echo ${{a[\"pkgrel\"=2]}}\n"),
+                "arithmetic",
+            ),
+            (
+                "array element quote-split name",
+                format!("{base}b=([\"pkgrel\"=2]=x)\n"),
+                "arithmetic",
+            ),
+            (
+                "declare subscript quote-split name",
+                format!("{base}declare 'a[\"pkgrel\"=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "printf target quote-split name",
+                format!("{base}printf -v 'a[\"pkgrel\"=2]' 99\n"),
+                "printf",
+            ),
+            (
+                "unset subscript quote-split name",
+                format!("{base}unset 'a[\"pkgrel\"=2]'\n"),
+                "unset",
+            ),
+            (
+                "test -v subscript quote-split name",
+                format!("{base}test -v 'a[\"pkgrel\"=2]'\n"),
+                "test",
+            ),
+            (
+                "test -v subscript quote-split increment",
+                format!("{base}test -v 'a[\"pkgrel\"++]'\n"),
+                "test",
+            ),
+            (
+                "nameref subscript quote-split name",
+                format!("{base}declare -n q='a[\"pkgrel\"=2]'\n"),
+                "nameref",
+            ),
+            (
+                "read subscript quote-split name",
+                format!("{base}read 'a[\"pkgrel\"=2]'\n"),
+                "read",
+            ),
+            (
+                "let subscript quote-split name",
+                format!("{base}let 'a[\"pkgrel\"=2]=99'\n"),
+                "let",
+            ),
+            (
+                "arithmetic quote-split assignment",
+                format!("{base}((x=\"pkgrel\"=2))\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic bare quote-split assignment",
+                format!("{base}((\"pkgrel\"=2))\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic expansion quote-split assignment",
+                format!("{base}echo $((x=\"pkgrel\"=2))\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic quote-split postfix",
+                format!("{base}((x=\"pkgrel\"++))\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic quote-split prefix",
+                format!("{base}((x=++\"pkgrel\"))\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic chained assignment",
+                format!("{base}((x=pkgrel=2))\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic chained append",
+                format!("{base}((x=pkgrel+=2))\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic prefix increment",
+                format!("{base}((++pkgrel))\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic quote-split prefix decrement",
+                format!("{base}((x=--\"pkgrel\"))\n"),
+                "arithmetic",
+            ),
+            // An escape-quoted word merged with adjacent
+            // literal or escape parts to spell `-v` is the
+            // same `printf -v` option, including an
+            // attached target and an indirect part that
+            // could supply the spelling. The sibling
+            // merged-option positions refuse the same way.
+            (
+                "printf merged ansi-c dash option",
+                format!("{base}printf $'-'v pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "printf merged ansi-c v option",
+                format!("{base}printf -$'v' pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "printf merged empty ansi-c option",
+                format!("{base}printf $''-v pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "printf merged translated dash option",
+                format!("{base}printf $\"-\"v pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "printf merged ansi-c raw option",
+                format!("{base}printf $'-''v' pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "printf merged ansi-c subscript target",
+                format!("{base}printf $'-'v 'a[pkgrel=2]' 99\n"),
+                "printf",
+            ),
+            (
+                "printf merged ansi-c attached target",
+                format!("{base}printf $'-v'pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "printf merged ansi-c indirect option",
+                format!("{base}x=v\nprintf $'-'$x pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "printf merged empty ansi-c indirect option",
+                format!("{base}x=-v\nprintf $''$x pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "read merged ansi-c option",
+                format!("{base}read $'-'a pkgrel\n"),
+                "ANSI-C",
+            ),
+            (
+                "wait merged ansi-c option",
+                format!("{base}wait $'-'p pkgrel\n"),
+                "unmodelled",
+            ),
+            (
+                "command merged ansi-c prefix",
+                format!("{base}command $'-'p printf -v pkgrel 2\n"),
+                "ANSI-C",
+            ),
+            (
+                "declare merged ansi-c option",
+                format!("{base}declare $'-'n r=pkgrel\n"),
+                "ANSI-C",
+            ),
+            (
+                "unset merged ansi-c option",
+                format!("{base}unset $'-'v pkgrel\n"),
+                "ANSI-C",
+            ),
+            (
+                "test merged ansi-c option",
+                format!("{base}test $'-'v 'a[pkgrel=2]'\n"),
+                "unmodelled",
+            ),
         ] {
             let error = plan_with(&pkgbuild, SRCINFO, Some("6.1")).unwrap_err();
             assert!(
@@ -4516,6 +4849,42 @@ mod tests {
             (
                 "arithmetic value residual",
                 format!("{base}v='pkgrel=2'\n((v))\n"),
+            ),
+            (
+                "assignment subscript quoted index read",
+                format!("{base}a[\"0\"]=99\n"),
+            ),
+            (
+                "test -v quoted element read",
+                format!("{base}[[ -v a[\"0\"] ]]\n"),
+            ),
+            (
+                "test -v quoted pkgrel subscript read",
+                format!("{base}test -v 'a[\"pkgrel\"]'\n"),
+            ),
+            (
+                "arithmetic quoted pkgrel comparison",
+                format!("{base}((x=\"pkgrel\"==1))\n"),
+            ),
+            (
+                "arithmetic pkgrel read assignment",
+                format!("{base}((x=pkgrel))\n"),
+            ),
+            (
+                "arithmetic pkgrel negation read",
+                format!("{base}((x=-pkgrel))\n"),
+            ),
+            (
+                "printf ansi-c -v no target",
+                format!("{base}printf $'-v'\n"),
+            ),
+            (
+                "printf merged ansi-c -v no target",
+                format!("{base}printf $'-'v\n"),
+            ),
+            (
+                "printf dashdash -v format",
+                format!("{base}printf -- -v pkgrel\n"),
             ),
         ] {
             let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))

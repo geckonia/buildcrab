@@ -53,7 +53,11 @@
 //! unset name, or declaration name word whose pattern can match
 //! `pkgrel` or a judged special name (`printf -v pkgre[l] 2` with a
 //! `pkgrel` file present, attached-option and char-class spellings
-//! included, case-insensitively because `nocaseglob` is modelled)
+//! included — equivalence, collating, and POSIX classes among
+//! them, an unrecognized POSIX class name matching nothing so
+//! its negation matches, and a multi-character or empty
+//! equivalence or collating class refusing fail-closed —
+//! case-insensitively because `nocaseglob` is modelled)
 //! refuses, while a quoted or escaped bracket names the element, a
 //! pattern that cannot match (`pkgre[x]`, `other[0]`) stays modelled,
 //! and an assignment-like declaration or nameref value word is not
@@ -1795,10 +1799,21 @@ enum GlobToken {
 
 enum GlobClassItem {
     Char(char),
+    /// A collating class spelling `[.c.]`: it matches
+    /// `c`, and it can bound a range the way a plain
+    /// character can (`[[.a.]-z]`, `[a-[.z.]]`).
+    Collating(char),
+    /// An equivalence class spelling `[=c=]`: it
+    /// matches `c` and, in a locale, its equivalents,
+    /// none of which is a different character of a
+    /// judged name, and it cannot bound a range:
+    /// `[[=a=]-z]` is a literal word in bash.
+    Equivalence(char),
     Range(char, char),
     Posix(String),
-    /// An equivalence or collating class the scan does
-    /// not evaluate: it can match, fail-closed.
+    /// A multi-character or empty equivalence or
+    /// collating class the scan does not evaluate: it
+    /// can match, fail-closed under both polarities.
     Unknown,
 }
 
@@ -1815,7 +1830,7 @@ impl GlobClassItem {
             candidate.to_ascii_uppercase(),
         ];
         match self {
-            Self::Char(ch) => {
+            Self::Char(ch) | Self::Collating(ch) | Self::Equivalence(ch) => {
                 folded.contains(&ch.to_ascii_lowercase())
                     || folded.contains(&ch.to_ascii_uppercase())
             }
@@ -1837,7 +1852,12 @@ impl GlobClassItem {
                 "print" => candidate.is_ascii_graphic() || candidate == ' ',
                 "graph" => candidate.is_ascii_graphic(),
                 "xdigit" => candidate.is_ascii_hexdigit(),
-                _ => true,
+                "word" => candidate.is_ascii_alphanumeric() || candidate == '_',
+                "ascii" => candidate.is_ascii(),
+                // Bash recognizes only the class names
+                // above; an unrecognized name is an
+                // empty class, so its negation matches.
+                _ => false,
             },
             Self::Unknown => true,
         }
@@ -1850,7 +1870,13 @@ impl GlobClassItem {
 /// `?` in an unquoted part matches, a quoted or
 /// escaped character is literal, and matching is
 /// case-insensitive for literal and class characters
-/// because `nocaseglob` is modelled. A pattern that
+/// because `nocaseglob` is modelled. Equivalence,
+/// collating, and POSIX class spellings are judged
+/// on the characters they match, an unrecognized
+/// POSIX class name matching nothing so its negation
+/// matches, and a multi-character or empty
+/// equivalence or collating class matching
+/// fail-closed under both polarities. A pattern that
 /// cannot match (`pkgre[x]`, `other[0]`) names an
 /// element or another variable and stays modelled.
 fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
@@ -1908,7 +1934,9 @@ fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
                 // A bracket expression closes at the
                 // first `]` that is not the first
                 // character after an optional negation,
-                // skipping a POSIX class spelling whole.
+                // skipping a POSIX, equivalence, or
+                // collating class spelling whole: its
+                // inner `]` does not close the bracket.
                 let mut end = index + 1;
                 if matches!(chars.get(end), Some('!' | '^')) {
                     end += 1;
@@ -1918,10 +1946,11 @@ fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
                 }
                 let mut close = None;
                 while end < chars.len() {
-                    if chars[end] == '[' && chars.get(end + 1) == Some(&':') {
+                    if chars[end] == '[' && matches!(chars.get(end + 1), Some(':' | '=' | '.')) {
+                        let marker = chars[end + 1];
                         let mut class_end = end + 2;
                         while class_end + 1 < chars.len()
-                            && !(chars[class_end] == ':' && chars[class_end + 1] == ']')
+                            && !(chars[class_end] == marker && chars[class_end + 1] == ']')
                         {
                             class_end += 1;
                         }
@@ -1946,9 +1975,13 @@ fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
                     Some('!' | '^') => (true, &content[1..]),
                     _ => (false, content),
                 };
-                let mut items = Vec::new();
-                let mut at = 0;
-                while at < content.len() {
+                // One class atom at `at`: a POSIX,
+                // equivalence, or collating spelling
+                // whole, or one plain character. A
+                // spelling with no closing marker is
+                // plain characters, the way bash reads
+                // `[[=l]` as the set `{[, =, l}`.
+                fn class_atom(content: &[char], at: usize) -> (GlobClassItem, usize) {
                     if content[at] == '[' && matches!(content.get(at + 1), Some(':' | '=' | '.')) {
                         let marker = content[at + 1];
                         let mut class_end = at + 2;
@@ -1958,24 +1991,46 @@ fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
                             class_end += 1;
                         }
                         if class_end + 1 < content.len() {
-                            if marker == ':' {
-                                items.push(GlobClassItem::Posix(
-                                    content[at + 2..class_end].iter().collect(),
-                                ));
-                            } else {
-                                items.push(GlobClassItem::Unknown);
-                            }
-                            at = class_end + 2;
+                            let name = &content[at + 2..class_end];
+                            let item = match (marker, name) {
+                                (':', _) => GlobClassItem::Posix(name.iter().collect()),
+                                ('.', [ch]) => GlobClassItem::Collating(*ch),
+                                ('=', [ch]) => GlobClassItem::Equivalence(*ch),
+                                _ => GlobClassItem::Unknown,
+                            };
+                            return (item, class_end + 2);
+                        }
+                    }
+                    (GlobClassItem::Char(content[at]), at + 1)
+                }
+                // The character an atom bounds a range
+                // with, if it can: a plain or collating
+                // character can, an equivalence or POSIX
+                // class cannot, so the dash beside one
+                // stays a literal class character.
+                fn range_bound(item: &GlobClassItem) -> Option<char> {
+                    match item {
+                        GlobClassItem::Char(ch) | GlobClassItem::Collating(ch) => Some(*ch),
+                        _ => None,
+                    }
+                }
+                let mut items = Vec::new();
+                let mut at = 0;
+                while at < content.len() {
+                    let (item, next) = class_atom(content, at);
+                    if let Some(low) = range_bound(&item)
+                        && content.get(next) == Some(&'-')
+                        && next + 1 < content.len()
+                    {
+                        let (high_item, after) = class_atom(content, next + 1);
+                        if let Some(high) = range_bound(&high_item) {
+                            items.push(GlobClassItem::Range(low, high));
+                            at = after;
                             continue;
                         }
                     }
-                    if at + 2 < content.len() && content[at + 1] == '-' {
-                        items.push(GlobClassItem::Range(content[at], content[at + 2]));
-                        at += 3;
-                    } else {
-                        items.push(GlobClassItem::Char(content[at]));
-                        at += 1;
-                    }
+                    items.push(item);
+                    at = next;
                 }
                 tokens.push(GlobToken::Class { negated, items });
                 index = close + 1;
@@ -2027,8 +2082,15 @@ fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
                     }
                 }
                 GlobToken::Class { negated, items } => {
+                    // An unknown item matches
+                    // fail-closed under both polarities:
+                    // negation must not invert it into
+                    // match-nothing.
                     if let Some(got) = candidate.get(used)
-                        && items.iter().any(|item| item.matches(*got)) != *negated
+                        && (items
+                            .iter()
+                            .any(|item| matches!(item, GlobClassItem::Unknown))
+                            || items.iter().any(|item| item.matches(*got)) != *negated)
                     {
                         reachable[at + 1][used + 1] = true;
                     }
@@ -5079,7 +5141,11 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// unset name, or declaration name word whose pattern can match
 /// `pkgrel` or a judged special name (`printf -v pkgre[l] 2` with a
 /// `pkgrel` file present, attached-option and char-class spellings
-/// included, case-insensitively because `nocaseglob` is modelled)
+/// included — equivalence, collating, and POSIX classes among
+/// them, an unrecognized POSIX class name matching nothing so
+/// its negation matches, and a multi-character or empty
+/// equivalence or collating class refusing fail-closed —
+/// case-insensitively because `nocaseglob` is modelled)
 /// refuses, while a quoted or escaped bracket names the element, a
 /// pattern that cannot match (`pkgre[x]`, `other[0]`) stays modelled,
 /// and an assignment-like declaration or nameref value word is not
@@ -9780,6 +9846,276 @@ mod tests {
                 "unset",
             ),
             (
+                "glob printf equivalence class",
+                format!("{base}touch pkgrel\nprintf -v pkgre[[=l=]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf collating class",
+                format!("{base}printf -v pkgre[[.l.]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf unknown posix negation",
+                format!("{base}printf -v pkgre[![:foo:]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob read equivalence class",
+                format!("{base}read -r pkgre[[=l=]] <<<2\n"),
+                "read",
+            ),
+            (
+                "glob read array collating class",
+                format!("{base}read -a pkgre[[.l.]] <<<2\n"),
+                "read",
+            ),
+            (
+                "glob read attached equivalence class",
+                format!("{base}read -apkgre[[=l=]] <<<2\n"),
+                "read",
+            ),
+            (
+                "glob mapfile equivalence class",
+                format!("{base}mapfile -t pkgre[[=l=]] <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "glob readarray collating class",
+                format!("{base}readarray -t pkgre[[.l.]] <<<2\n"),
+                "readarray",
+            ),
+            (
+                "glob getopts equivalence class",
+                format!("{base}getopts a pkgre[[=l=]] -a\n"),
+                "getopts",
+            ),
+            (
+                "glob unset equivalence class",
+                format!("{base}unset pkgre[[=l=]]\n"),
+                "unset",
+            ),
+            (
+                "glob unset collating class",
+                format!("{base}unset pkgre[[.l.]]\n"),
+                "unset",
+            ),
+            (
+                "glob unset unknown posix negation",
+                format!("{base}unset pkgre[![:foo:]]\n"),
+                "unset",
+            ),
+            (
+                "glob printf attached equivalence class",
+                format!("{base}printf -vpkgre[[=l=]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf attached collating class",
+                format!("{base}printf -vpkgre[[.l.]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf negated equivalence class",
+                format!("{base}printf -v pkgre[![=x=]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf negated collating class",
+                format!("{base}printf -v pkgre[![.x.]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf equivalence extra after",
+                format!("{base}printf -v pkgre[[=l=]m] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf equivalence extra before",
+                format!("{base}printf -v pkgre[m[=l=]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf collating range low",
+                format!("{base}printf -v pkgre[[.a.]-z] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf collating range high",
+                format!("{base}printf -v pkgre[a-[.z.]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf collating range both",
+                format!("{base}printf -v pkgre[[.a.]-[.z.]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf nocase equivalence class",
+                format!("{base}shopt -s nocaseglob\nprintf -v PKGRE[[=L=]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf nocase collating class",
+                format!("{base}shopt -s nocaseglob\nprintf -v PKGRE[[.L.]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf prompt equivalence name",
+                format!("{base}printf -v PS[[=4=]] '%s' '$((pkgrel=2)) '\n"),
+                "printf",
+            ),
+            (
+                "glob printf integer equivalence name",
+                format!("{base}printf -v RANDO[[=M=]] '%s' 'pkgrel=2'\n"),
+                "printf",
+            ),
+            (
+                "glob printf prompt unknown posix negation",
+                format!("{base}printf -v PS[![:foo:]] '%s' '$((pkgrel=2)) '\n"),
+                "printf",
+            ),
+            (
+                "glob printf prompt collating name",
+                format!("{base}printf -v PS[[.4.]] '%s' '$((pkgrel=2)) '\n"),
+                "printf",
+            ),
+            (
+                "glob printf word class",
+                format!("{base}printf -v pkgre[[:word:]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf ascii class",
+                format!("{base}printf -v pkgre[[:ascii:]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf unknown posix negation extra",
+                format!("{base}printf -v pkgre[![:foo:]x] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf unknown posix uppercase negation",
+                format!("{base}printf -v pkgre[![:ALPHA:]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf multi equivalence negation",
+                format!("{base}printf -v pkgre[![=ll=]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf multi collating negation",
+                format!("{base}printf -v pkgre[![.ll.]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf multi equivalence class",
+                format!("{base}printf -v pkgre[[=ll=]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf empty equivalence class",
+                format!("{base}printf -v pkgre[[==]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf empty collating class",
+                format!("{base}printf -v pkgre[[..]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf posix equivalence mixed",
+                format!("{base}printf -v pkgre[[:alpha:][=x=]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf equivalence posix mixed",
+                format!("{base}printf -v pkgre[[=x=][:alpha:]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf negated digit equivalence",
+                format!("{base}printf -v pkgre[![:digit:][=x=]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf bracket first equivalence",
+                format!("{base}printf -v pkgre[][=l=]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf negated bracket first equivalence",
+                format!("{base}printf -v pkgre[!][=x=]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf dash first equivalence",
+                format!("{base}printf -v pkgre[-[=l=]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf dash last equivalence",
+                format!("{base}printf -v pkgre[[=l=]-] 2\n"),
+                "printf",
+            ),
+            (
+                "glob declare equivalence name",
+                format!("{base}declare pkgre[[=l=]]\n"),
+                "refusing",
+            ),
+            (
+                "glob wait equivalence target",
+                format!("{base}wait -p pkgre[[=l=]]\n"),
+                "wait",
+            ),
+            (
+                "glob extglob equivalence target",
+                format!("{base}shopt -s extglob\nprintf -v pkgre@([[=l=]]) 2\n"),
+                "refusing",
+            ),
+            (
+                "glob brace equivalence target",
+                format!("{base}printf -v pkgre{{[[=l=]],x}} 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf quoted inside equivalence",
+                format!("{base}printf -v pkgre[[='l'=]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob wait attached equivalence target",
+                format!("{base}wait -ppkgre[[=l=]]\n"),
+                "wait",
+            ),
+            (
+                "glob unset option equivalence name",
+                format!("{base}unset -v pkgre[[=l=]]\n"),
+                "unset",
+            ),
+            (
+                "glob getopts unknown posix negation",
+                format!("{base}getopts a pkgre[![:foo:]] -a\n"),
+                "getopts",
+            ),
+            (
+                "glob mapfile collating class",
+                format!("{base}mapfile -t pkgre[[.l.]] <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "glob printf caret unknown posix negation",
+                format!("{base}printf -v pkgre[^[:foo:]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob readonly equivalence name",
+                format!("{base}readonly pkgre[[=l=]]\n"),
+                "refusing",
+            ),
+            (
                 "glob declare redirect prompt name",
                 format!("{base}declare >/dev/null PS[4]\n"),
                 "declaration",
@@ -10149,6 +10485,86 @@ mod tests {
                 format!("{base}printf -v pkgre[x] 2\n"),
             ),
             ("element target", format!("{base}printf -v other[0] 2\n")),
+            (
+                "glob equivalence target cannot match",
+                format!("{base}printf -v pkgre[[=x=]] 2\n"),
+            ),
+            (
+                "glob collating target cannot match",
+                format!("{base}printf -v pkgre[[.x.]] 2\n"),
+            ),
+            (
+                "glob negated equivalence target cannot match",
+                format!("{base}printf -v pkgre[![=l=]] 2\n"),
+            ),
+            (
+                "glob negated collating target cannot match",
+                format!("{base}printf -v pkgre[![.l.]] 2\n"),
+            ),
+            (
+                "glob unknown posix target cannot match",
+                format!("{base}printf -v pkgre[[:foo:]] 2\n"),
+            ),
+            (
+                "glob unknown posix extra target cannot match",
+                format!("{base}printf -v pkgre[[:foo:]x] 2\n"),
+            ),
+            (
+                "glob negated word target cannot match",
+                format!("{base}printf -v pkgre[![:word:]] 2\n"),
+            ),
+            (
+                "glob negated ascii target cannot match",
+                format!("{base}printf -v pkgre[![:ascii:]] 2\n"),
+            ),
+            (
+                "glob negated alpha equivalence cannot match",
+                format!("{base}printf -v pkgre[![:alpha:][=x=]] 2\n"),
+            ),
+            (
+                "quoted equivalence glob target",
+                format!("{base}printf -v 'pkgre[[=l=]]' 2\n"),
+            ),
+            (
+                "escaped equivalence glob target",
+                format!("{base}printf -v pkgre\\[\\[=l=\\]\\] 2\n"),
+            ),
+            (
+                "glob equivalence range low cannot match",
+                format!("{base}printf -v pkgre[[=a=]-z] 2\n"),
+            ),
+            (
+                "glob collating range reversed cannot match",
+                format!("{base}printf -v pkgre[[.z.]-a] 2\n"),
+            ),
+            (
+                "glob negated collating range cannot match",
+                format!("{base}printf -v pkgre[!a-[.z.]] 2\n"),
+            ),
+            (
+                "glob malformed equivalence cannot match",
+                format!("{base}printf -v pkgre[[=l]] 2\n"),
+            ),
+            (
+                "glob malformed equivalence negation cannot match",
+                format!("{base}printf -v pkgre[![=l]] 2\n"),
+            ),
+            (
+                "glob unknown posix negation cannot match",
+                format!("{base}printf -v pkgre[![:foo:]l] 2\n"),
+            ),
+            (
+                "glob nocase equivalence cannot match",
+                format!("{base}shopt -s nocaseglob\nprintf -v PKGRE[[=X=]] 2\n"),
+            ),
+            (
+                "partially quoted equivalence glob target",
+                format!("{base}printf -v pkgre'[[=l=]]' 2\n"),
+            ),
+            (
+                "nameref equivalence element target",
+                format!("{base}declare -n r=pkgre[[=l=]]\nr=2\n"),
+            ),
             (
                 "declaration assignment glob spelling",
                 format!("{base}declare pkgre[l]=2\n"),

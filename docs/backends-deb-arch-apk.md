@@ -88,8 +88,12 @@ nothing, but an unquoted glob pattern in a name position is pathname-
 expanded before the builtin sees it: a dynamic target, unset name, or
 declaration name word whose pattern can match `pkgrel` or a judged
 special name (`printf -v pkgre[l] 2` with a `pkgrel` file present,
-attached-option and char-class spellings included, case-insensitively
-because `nocaseglob` is modelled) refuses, while a quoted or escaped
+attached-option and char-class spellings included — equivalence,
+collating, and POSIX classes among them, an unrecognized POSIX
+class name matching nothing so its negation matches, and a
+multi-character or empty equivalence or collating class refusing
+fail-closed — case-insensitively because `nocaseglob` is modelled)
+refuses, while a quoted or escaped
 bracket names the element, a pattern that cannot match (`pkgre[x]`,
 `other[0]`) stays modelled, and an assignment-like declaration or
 nameref value word is not pathname-expanded. `PS4` is prompt-expanded

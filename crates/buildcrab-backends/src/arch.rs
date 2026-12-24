@@ -245,7 +245,7 @@ use std::path::{Path, PathBuf};
 
 use std::str::FromStr;
 
-use alpm_srcinfo::{MergedPackage, SourceInfoV1};
+use alpm_srcinfo::SourceInfoV1;
 use alpm_types::{PackageRelease, Source, SystemArchitecture};
 use std::collections::BTreeMap;
 
@@ -8670,11 +8670,11 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                     } else {
                         name.strip_prefix("package_").map(str::to_owned)
                     };
-                    if let Some(package) = package {
-                        if let Some(body) = child.child_by_field_name("body") {
-                            walk(source, body, &Place::Package(package), decl)?;
-                            continue;
-                        }
+                    if let Some(package) = package
+                        && let Some(body) = child.child_by_field_name("body")
+                    {
+                        walk(source, body, &Place::Package(package), decl)?;
+                        continue;
                     }
                     walk(source, child, &Place::Other, decl)?;
                 }
@@ -9228,9 +9228,9 @@ impl RecipeBackend for ArchBackend {
             arches: &["x86_64"],
             mode: ExecutionMode::EngineRoot,
             waived_differences: &[
-                "pkgrel scheduler stamp: engine stamps the incarnation, stock leaves the recipe pkgrel (openSUSE/obs-build#984 parity-compat); engine stamp pinned to its _buildenv release",
-                "scheduler release incarnation (counter and bcnt) in binary names and modelled meta fields",
-                "_statistics values and download subtree, shape compared and domain-checked per arm",
+                "pkgrel scheduler stamp pinned on the engine arm; stock leaves the recipe pkgrel (parity-compat)",
+                "scheduler release incarnation in binary names and modelled meta fields",
+                "_statistics values and download subtree, shape compared per arm",
                 "_buildenv content beyond presence and per-arm identity checks",
                 "build log text beyond canonical stage markers",
                 "makepkg.conf PACKAGER worker hostname",

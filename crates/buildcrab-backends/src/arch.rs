@@ -43,8 +43,20 @@
 //! as do a herestring and a shift inside an arithmetic
 //! expansion or command in such a substitution, while a
 //! shift spelled at shell level there refuses
-//! heredoc-shaped. An indirect read in a pattern part,
-//! the indirect-prefix forms included, stays modelled.
+//! heredoc-shaped. A subscript is judged on its full
+//! source text split at the matching close bracket, not
+//! the parser's index node, which truncates a nested
+//! subscript assignment at the nested close bracket, so
+//! a herestring-bearing command substitution in a
+//! subscript is judged on the assignment operator after
+//! the nested subscript in every subscript position. A
+//! `#` directly against a herestring operator in judged
+//! text is scanned as the herestring word's text and
+//! stays modelled; a spaced `#` there is a comment and
+//! refuses. A valid indirect read in a pattern part,
+//! the indirect-prefix and special-name forms included,
+//! stays modelled; an indirect form bash rejects
+//! outright there refuses.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -353,6 +365,9 @@ enum ExpansionOperator {
 /// range, as ranges into the same text.
 struct ExpansionParts {
     indirect: bool,
+    /// A `#` length marker after the indirect marker or
+    /// before the name (`${!#pre*}`, `${#name}`).
+    length: bool,
     name: (usize, usize),
     subscript: Option<(usize, usize)>,
     operator: ExpansionOperator,
@@ -375,6 +390,10 @@ fn parse_parameter_expansion(text: &str, start: usize, end: usize) -> Option<Exp
     if indirect {
         pos += 1;
     }
+    let length = bytes.get(pos) == Some(&b'#')
+        && bytes
+            .get(pos + 1)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'*'));
     if bytes.get(pos) == Some(&b'#')
         && bytes
             .get(pos + 1)
@@ -466,6 +485,7 @@ fn parse_parameter_expansion(text: &str, start: usize, end: usize) -> Option<Exp
     }
     Some(ExpansionParts {
         indirect,
+        length,
         name,
         subscript,
         operator,
@@ -752,6 +772,26 @@ fn nested_expansion_assign_kind(
                 {
                     return AssignKind::Direct;
                 }
+                // An indirect form bash rejects outright
+                // (`${!#pre*}`, `${!pre@*}`: a length marker
+                // on an indirect expansion, or a
+                // transformation operator whose part is not
+                // one letter) is not a modelled read in a
+                // pattern part, where the parser surfaces
+                // no node for it. The valid indirect and
+                // indirect-prefix reads (`${!r}`, `${!*}`,
+                // `${!@}`, `${!pre*}`, `${!pre@}`,
+                // `${!r@Q}`) stay modelled there.
+                if parts.indirect
+                    && (parts.length
+                        || (parts.operator == ExpansionOperator::At
+                            && !parts.part.is_some_and(|(part_start, part_end)| {
+                                part_end - part_start == 1
+                                    && bytes[part_start].is_ascii_alphabetic()
+                            })))
+                {
+                    return AssignKind::Direct;
+                }
                 if parts.indirect && role == TextRole::Arithmetic {
                     return AssignKind::Indirect;
                 }
@@ -905,7 +945,10 @@ fn unlexable_command_substitution(text: &str) -> bool {
 /// a digit- or punctuation-starting delimiter, so the
 /// delimiter spelling is not judged. A herestring
 /// (`<<<`) is one operator and carries no body, whatever
-/// word follows it. A shift spelled at shell level
+/// word follows it; a `#` directly against the operator
+/// (`<<<#x`) is scanned as that word's text, not a
+/// comment, while a spaced `#` after it is a comment and
+/// refuses. A shift spelled at shell level
 /// outside a skipped arithmetic span or command (an
 /// assignment subscript, a C-style `for` header, a test
 /// subscript) is heredoc-shaped to this scan and refuses
@@ -991,8 +1034,61 @@ fn command_text_unlexable(text: &str, start: usize, end: usize) -> bool {
                 // A herestring: one operator, no body. The
                 // word after it is scanned as ordinary
                 // shell text, so a heredoc redirect beside
-                // it (`<<<x<<EOF`) still refuses.
+                // it (`<<<x<<EOF`) still refuses. A `#`
+                // directly against the operator is that
+                // word's text (`<<<#x`), not a comment:
+                // bash reads it as a comment and the
+                // substitution then assigns nothing, so
+                // modelling the word cannot hide an
+                // assignment, as long as the word run ends
+                // at whitespace or a shell operator. A run
+                // ending at a span delimiter (`<<<#x)`,
+                // `<<<#]`) could hide that delimiter in
+                // the comment bash reads, so it refuses
+                // the same way a comment does.
                 index += 3;
+                if bytes.get(index) == Some(&b'#') {
+                    index += 1;
+                    let word_start = index;
+                    while index < end
+                        && !matches!(
+                            bytes[index],
+                            b' ' | b'\t'
+                                | b'\n'
+                                | b'\r'
+                                | b';'
+                                | b'&'
+                                | b'|'
+                                | b'<'
+                                | b'>'
+                                | b'('
+                                | b')'
+                                | b'['
+                                | b']'
+                                | b'{'
+                                | b'}'
+                                | b'\''
+                                | b'"'
+                                | b'`'
+                                | b'$'
+                                | b'\\'
+                        )
+                    {
+                        index += 1;
+                    }
+                    if index == word_start
+                        || (index < end
+                            && !matches!(
+                                bytes[index],
+                                b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'<' | b'>'
+                            ))
+                    {
+                        return true;
+                    }
+                    command_position = false;
+                    previous = Some(b'x');
+                    continue;
+                }
                 command_position = false;
                 previous = Some(b'<');
                 continue;
@@ -1624,11 +1720,39 @@ impl Scan<'_> {
                     }
                 }
                 "subscript" => {
-                    if let Some(index) = node.child_by_field_name("index") {
-                        self.judge_arithmetic_text(
-                            self.text(index),
-                            "assigned by arithmetic in a subscript",
-                        )?;
+                    // The parser's index node truncates a
+                    // nested subscript assignment at the
+                    // nested close bracket
+                    // (`a[pkgrel[$(echo 0)]=2]=99` surfaces
+                    // the index `pkgrel[$(echo 0)` and reads
+                    // `=2]=99` as the assignment value), so
+                    // the operator after the nested
+                    // subscript is never in the judged text.
+                    // Judge the full subscript text bash
+                    // arithmetic-evaluates instead, split
+                    // from the source at the matching close
+                    // bracket, spans skipped whole: that is
+                    // the same text the quoted declaration,
+                    // array element, and expansion forms are
+                    // judged on, so every subscript position
+                    // shares the one judgement. A subscript
+                    // the split cannot match exactly refuses
+                    // instead of judging the truncated index.
+                    let open = node.start_byte()
+                        + self
+                            .text(node)
+                            .find('[')
+                            .ok_or_else(|| self.refuse("assigned by arithmetic in a subscript"))?;
+                    match split_subscript(&self.source[open + 1..]) {
+                        Some((index, _)) => {
+                            self.judge_arithmetic_text(
+                                index,
+                                "assigned by arithmetic in a subscript",
+                            )?;
+                        }
+                        None => {
+                            return Err(self.refuse("assigned by arithmetic in a subscript"));
+                        }
                     }
                 }
                 "array" => {
@@ -3644,8 +3768,8 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<&'static str
 /// command or expansion, `let`, a `[[ ... ]]` comparison
 /// operand, a test `-v` operand subscript in every
 /// spelling, an expansion subscript, offset, or length,
-/// an array or assignment subscript, a quoted
-/// declaration assignment subscript, and a string
+/// an array or assignment subscript, a declaration
+/// assignment subscript, and a string
 /// literal inside an arithmetic context) is judged on
 /// its literal text and refuses a direct assignment to
 /// `pkgrel`, including through a nested expansion's
@@ -3659,9 +3783,18 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<&'static str
 /// heredoc carries; a herestring and a shift inside an
 /// arithmetic expansion or command in such a
 /// substitution stay modelled, a shift spelled at shell
-/// level there refuses heredoc-shaped, and an indirect
-/// read in a pattern part, the indirect-prefix forms
-/// included, stays modelled; every command word
+/// level there refuses heredoc-shaped, a subscript is
+/// judged on its full source text split at the matching
+/// close bracket rather than the parser's truncated
+/// index node, so the assignment operator after a nested
+/// subscript is judged in every subscript position, a
+/// `#` directly against a herestring operator in judged
+/// text is scanned as the herestring word's text while
+/// a spaced `#` there is a comment and refuses, and a
+/// valid indirect read in a pattern part, the
+/// indirect-prefix and special-name forms included,
+/// stays modelled while an indirect form bash rejects
+/// outright there refuses; every command word
 /// is a modelled literal external command, path, recipe
 /// function, or builtin in the modelled set, with
 /// modelled options and shell modes only; and no
@@ -6911,6 +7044,83 @@ mod tests {
                 format!("{base}declare 'a[$(cat <<<x<<123 >&2\n]\n123\necho 0)]=99'\n"),
                 "arithmetic",
             ),
+            // A nested subscript assignment in a plain,
+            // append, or unquoted declaration assignment
+            // assigns `pkgrel` when makepkg sources the
+            // recipe, whatever spelling the nested index
+            // carries: the full subscript text is judged,
+            // not the parser's truncated index node, so a
+            // herestring-bearing command substitution there
+            // is judged on the operator after the nested
+            // subscript the same way the quoted form is.
+            (
+                "assign herestring nested subscript",
+                format!("{base}a[pkgrel[$(cat <<<x >&2; echo 0)]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assign command substitution nested subscript",
+                format!("{base}a[pkgrel[$(echo 0)]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assign expansion nested subscript",
+                format!("{base}y=0\na[pkgrel[${{y}}]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assign arithmetic expansion nested subscript",
+                format!("{base}a[pkgrel[$((0))]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assign literal nested subscript",
+                format!("{base}a[pkgrel[0]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "append herestring nested subscript",
+                format!("{base}a[pkgrel[$(cat <<<x >&2; echo 0)]=2]+=99\n"),
+                "arithmetic",
+            ),
+            (
+                "declare unquoted herestring nested subscript",
+                format!("{base}declare a[pkgrel[$(cat <<<x >&2; echo 0)]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "typeset unquoted herestring nested subscript",
+                format!("{base}typeset a[pkgrel[$(cat <<<x >&2; echo 0)]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "local unquoted herestring nested subscript",
+                format!(
+                    "{base}package() {{\n  local a[pkgrel[$(cat <<<x >&2; echo 0)]=2]=99\n}}\n"
+                ),
+                "arithmetic",
+            ),
+            (
+                "pattern herestring nested subscript",
+                format!("{base}y=x\na[pkgrel[${{y/$(cat <<<x >&2; echo z)/w}}]=2]=99\n"),
+                "arithmetic",
+            ),
+            // An indirect form bash rejects outright is not
+            // a modelled pattern read: the parser surfaces
+            // no node for it inside a pattern part, so the
+            // nested judgement refuses it there. The valid
+            // indirect-prefix and special-name reads stay
+            // modelled below.
+            (
+                "echo pattern indirect transformation star",
+                format!("{base}pre_a=1\necho ${{x/${{!pre@*}}/w}}\n"),
+                "pattern",
+            ),
+            (
+                "echo pattern indirect length prefix",
+                format!("{base}pre_a=1\necho ${{x/${{!#pre*}}/w}}\n"),
+                "pattern",
+            ),
             // A shift spelled at shell level inside such a
             // command substitution, outside a skipped
             // arithmetic span or command, is heredoc-shaped
@@ -7369,6 +7579,14 @@ mod tests {
                 format!("{base}pre_a=1\necho ${{x/${{!pre@}}/w}}\n"),
             ),
             (
+                "echo pattern indirect star read",
+                format!("{base}echo ${{x/${{!*}}/w}}\n"),
+            ),
+            (
+                "echo pattern indirect at read",
+                format!("{base}echo ${{x/${{!@}}/w}}\n"),
+            ),
+            (
                 "echo trim indirect prefix read",
                 format!("{base}pre_a=1\necho ${{x#${{!pre*}}}}\n"),
             ),
@@ -7445,7 +7663,9 @@ mod tests {
             ),
             // A hash inside a word, a length expansion, a
             // `case` argument, a herestring whatever word
-            // follows it, and an arithmetic shift inside an
+            // follows it (a `#` word directly against the
+            // operator included), and an arithmetic shift
+            // inside an
             // arithmetic expansion or command inside a
             // command substitution in judged arithmetic text
             // are not the comment, case, or heredoc
@@ -7474,6 +7694,14 @@ mod tests {
             (
                 "declare command substitution herestring word read",
                 format!("{base}declare 'a[$(cat <<<x >&2; echo 0)]=99'\n"),
+            ),
+            (
+                "declare command substitution herestring hash word read",
+                format!("{base}declare 'a[$(cat <<<#x >&2; echo 0)]=99'\n"),
+            ),
+            (
+                "assign command substitution herestring read",
+                format!("{base}a[$(cat <<<x >&2; echo 0)]=99\n"),
             ),
             (
                 "declare command substitution herestring spaced word read",

@@ -8646,6 +8646,9 @@ fn literal_values(
             if child.kind() == "comment" {
                 continue;
             }
+            if child.kind() == "subscript" {
+                return Err(refuse());
+            }
             values.push(literal_decl_word(source, child).ok_or_else(refuse)?);
         }
         Ok(values)
@@ -8657,6 +8660,9 @@ fn literal_values(
 struct LiteralDeclaration {
     base: HashMap<String, Vec<String>>,
     overrides: HashMap<String, HashMap<String, Vec<String>>>,
+    /// (package, var) overrides that only appended, so
+    /// they extend the base value instead of replacing it.
+    append_overrides: std::collections::HashSet<(String, String)>,
 }
 
 fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError> {
@@ -8675,6 +8681,7 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
     let mut decl = LiteralDeclaration {
         base: HashMap::new(),
         overrides: HashMap::new(),
+        append_overrides: std::collections::HashSet::new(),
     };
     // The modelled shape: top-level literal assignments and
     // function definitions only. Any other top-level
@@ -8724,7 +8731,22 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
         // arithmetic assign through forms the assignment
         // walk does not judge.
         let text = &source[node.byte_range()];
-        let first = text.split_whitespace().next().unwrap_or_default();
+        let mut tokens = text.split_whitespace();
+        let mut first = unescape(
+            tokens
+                .next()
+                .unwrap_or_default()
+                .trim_matches(|c| c == '\'' || c == '"'),
+        );
+        if matches!(first.as_str(), "builtin" | "command") {
+            first = unescape(
+                tokens
+                    .next()
+                    .unwrap_or_default()
+                    .trim_matches(|c| c == '\'' || c == '"'),
+            );
+        }
+        let first = first.as_str();
         if matches!(first, "eval" | "source" | ".") {
             return true;
         }
@@ -8772,6 +8794,14 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                             if direct && PACKAGE_OVERRIDE_VARS.contains(&base) && name == base =>
                         {
                             let values = literal_values(source, child, &name)?;
+                            let fresh = !decl
+                                .overrides
+                                .get(package)
+                                .is_some_and(|o| o.contains_key(&name));
+                            if append && fresh {
+                                decl.append_overrides
+                                    .insert((package.to_owned(), name.clone()));
+                            }
                             let target = decl.overrides.entry(package.to_owned()).or_default();
                             record(target, &name, append, values)?;
                         }
@@ -8782,6 +8812,19 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                                  the static form"
                             )));
                         }
+                    }
+                }
+                "unset_command" => {
+                    let text = &source[child.byte_range()];
+                    if DECLARED_VARS.iter().any(|var| {
+                        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .any(|token| token == *var)
+                    }) {
+                        return Err(BackendError::Unsupported(
+                            "PKGBUILD mutates declaration metadata \
+                             dynamically; declaration needs the static form"
+                                .into(),
+                        ));
                     }
                 }
                 "command" | "declaration_command" => {
@@ -8801,7 +8844,22 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
                             .into(),
                     ));
                 }
-                _ => scan_body(source, child, package, decl, false)?,
+                _ => {
+                    // Arithmetic (( var=... )) / $((var++))
+                    // assigns outside the assignment walk.
+                    let text = &source[child.byte_range()];
+                    if (child.kind() == "compound_statement" && text.trim_start().starts_with("((")
+                        || child.kind() == "arithmetic_expansion")
+                        && DECLARED_VARS.iter().any(|var| text.contains(var))
+                    {
+                        return Err(BackendError::Unsupported(
+                            "PKGBUILD mutates declaration metadata \
+                             dynamically; declaration needs the static form"
+                                .into(),
+                        ));
+                    }
+                    scan_body(source, child, package, decl, false)?;
+                }
             }
         }
         Ok(())
@@ -8944,9 +9002,9 @@ fn literal_packages(
             ))
         })?;
     if pkgver.is_empty()
-        || pkgver
+        || !pkgver
             .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '-' | '/' | ':'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '_' | '~'))
     {
         return Err(refuse(format!(
             "PKGBUILD pkgver {pkgver:?} is not a valid package version"
@@ -9005,13 +9063,40 @@ fn literal_packages(
         // depends; the arch-specific depends still apply,
         // matching the .SRCINFO declaration of the same
         // recipe.
-        let mut dependencies = overrides
-            .and_then(|o| o.get("depends"))
-            .cloned()
-            .unwrap_or_else(|| decl.base.get("depends").cloned().unwrap_or_default());
+        let override_key = if decl.overrides.contains_key(name) {
+            name.as_str()
+        } else {
+            ""
+        };
+        let mut dependencies = match overrides.and_then(|o| o.get("depends")) {
+            Some(values)
+                if decl
+                    .append_overrides
+                    .contains(&(override_key.to_owned(), "depends".to_owned())) =>
+            {
+                let mut base = decl.base.get("depends").cloned().unwrap_or_default();
+                base.extend(values.iter().cloned());
+                base
+            }
+            Some(values) => values.clone(),
+            None => decl.base.get("depends").cloned().unwrap_or_default(),
+        };
         for suffix in [target_arch, "any"] {
             if let Some(extra) = decl.base.get(&format!("depends_{suffix}")) {
                 dependencies.extend(extra.iter().cloned());
+            }
+        }
+        for dep in dependencies
+            .iter()
+            .chain(make_dependencies.iter())
+            .chain(check_dependencies.iter())
+        {
+            let dep_name = dep.split(['<', '>', '=']).next().unwrap_or_default();
+            if alpm_types::Name::from_str(dep_name).is_err() {
+                return Err(refuse(format!(
+                    "PKGBUILD dependency {dep:?} is not a valid \
+                     package name"
+                )));
             }
         }
         packages.push(DeclaredPackage {
@@ -9322,7 +9407,7 @@ impl RecipeBackend for ArchBackend {
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
-        &["preinstall", "noinstall"]
+        &["preinstall", "vminstall", "noinstall"]
     }
 
     fn distro_setting_keys(&self) -> &'static [&'static str] {
@@ -9422,7 +9507,7 @@ impl RecipeBackend for ArchBackend {
         // pacman runs install scripts for every installed
         // package; there is no scriptlet pass to defer to, so
         // `runscripts` is refused rather than claimed.
-        validate_dependency_flags(request, &["preinstall", "noinstall"])?;
+        validate_dependency_flags(request, &["preinstall", "vminstall", "noinstall"])?;
         super::validate_metadata(request)?;
         let stamp = effective_release_stamp(request)?;
         let (declaration, packages, pkgbase) = self.declaration(request)?;
@@ -20401,6 +20486,42 @@ mod tests {
         )
         .unwrap();
         assert!(ArchBackend::new().declare(&request).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn literal_package_body_mutation_and_append_override() {
+        for recipe in [
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=(glibc)\npackage() { unset depends; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { (( pkgrel++ )); }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { echo $((pkgrel++)); }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { \\eval 'depends=(cmake)'; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\npackage() { builtin eval 'depends=(cmake)'; }\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=('../evil')\n",
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\ndepends=([0]=cmake)\n",
+        ] {
+            let (dir, request) = fixture(false);
+            std::fs::write(dir.join("PKGBUILD"), recipe).unwrap();
+            assert!(ArchBackend::new().declare(&request).is_err(), "{recipe}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let (dir, request) = fixture(false);
+        std::fs::write(
+            dir.join("PKGBUILD"),
+            "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n\
+             depends=(glibc)\npackage() { depends+=(cmake); }\n",
+        )
+        .unwrap();
+        let declaration = ArchBackend::new().declare(&request).unwrap();
+        let names: Vec<&str> = declaration
+            .dependencies
+            .iter()
+            .map(|dep| dep.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"glibc") && names.contains(&"cmake"),
+            "{names:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -3871,19 +3871,29 @@ def normalized_format_meta(fmt, text, stamp=None):
         for line in lines:
             if line == f"pkgver = {pkgver}":
                 line = f"pkgver = {version}-incarnation"
-            elif line.split(" = ", 1)[0] in (
-                "depend", "optdepend", "provides",
-                "conflict", "replaces",
-            ) and re.fullmatch(
-                r"(depend|optdepend|provides|conflict|replaces)"
-                r" = [^=<> ]+=" + re.escape(version) + "-"
-                + re.escape(pkgrel),
-                line,
+            elif (
+                match := re.fullmatch(
+                    r"(depend|optdepend|provides|conflict|replaces)"
+                    r" = ([^=<> ]+)(>=|<=|=)"
+                    + re.escape(version)
+                    + r"-(\d+(?:\.\d+)?)(: .*)?",
+                    line,
+                )
+            ) is not None and (
+                match.group(4) == pkgrel
+                or release_incarnation(match.group(4))[0] is None
             ):
-                # Own-name and split-sibling pins at
-                # =$pkgver-$pkgrel carry the same pkgrel
-                # slot; it drops with pkgver's.
-                line = line[: -len(pkgrel)] + "incarnation"
+                # Pins at the package version carry the
+                # pkgrel slot (own-name, split sibling, or
+                # an external pin coinciding with it); a
+                # plain or verified-stamp slot drops with
+                # pkgver's, on either arm, so identical
+                # external pins stay identical.
+                line = (
+                    line[: match.start(4)]
+                    + "incarnation"
+                    + (match.group(5) or "")
+                )
             out.append(line)
         return "\n".join(out)
     if fmt == "deb":

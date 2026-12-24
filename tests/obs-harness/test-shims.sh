@@ -5178,6 +5178,188 @@ grep -q "corpus file missing" "$tmp/prov.out" \
 if grep -q "Creating fixture project" "$tmp/prov.out"; then
     fail_test "provision-fixture created the project before corpus check"
 fi
+# Report-only verdict: only the exact expected class of an
+# unclaimed backend (well-formed report, stock baseline
+# clean, no package step failures, differences present and
+# consistent with the per-package verdicts) neutralises a
+# failed report-only harness step; every other shape fails
+# closed.
+verdict_dir="$tmp/verdict"
+mkdir -p "$verdict_dir"
+write_verdict_report() {
+    # $1 backend, $2 stock, $3 package, $4 differences
+    cat > "$verdict_dir/report.txt" <<EOF
+dual-run report: $1 smoke tier
+packages: buildcrab-hello buildcrab-failing buildcrab-unresolvable
+engine info: dualrun/buildcrab-info.json
+--- buildcrab-hello
+dualrun: buildcrab-hello: differences
+--- buildcrab-failing
+dualrun: buildcrab-failing: differences
+--- buildcrab-unresolvable
+dualrun: buildcrab-unresolvable: clean
+stock baseline shape failures: $2
+package step failures: $3
+packages with differences: $4
+EOF
+}
+run_verdict() {
+    # $1 backend, $2 report path; sets verdict_code, output
+    # in verdict.out, step summary in summary.md.
+    : > "$verdict_dir/summary.md"
+    set +e
+    GITHUB_STEP_SUMMARY="$verdict_dir/summary.md" \
+        bash "$HARNESS_DIR/report-only-verdict.sh" "$1" "$2" \
+        > "$verdict_dir/verdict.out" 2>&1
+    verdict_code=$?
+    set -e
+}
+verdict_expect_fail() {
+    # $1 label, $2 needle in the refusal
+    [ "$verdict_code" -ne 0 ] \
+        || fail_test "report-only verdict accepted $1"
+    grep -q "$2" "$verdict_dir/verdict.out" \
+        || fail_test "report-only verdict $1 refusal unnamed: $(cat "$verdict_dir/verdict.out")"
+}
+for verdict_backend in deb arch flatpak; do
+    write_verdict_report "$verdict_backend" 0 0 2
+    run_verdict "$verdict_backend" "$verdict_dir/report.txt"
+    [ "$verdict_code" -eq 0 ] \
+        || fail_test "report-only verdict refused the expected $verdict_backend class: $(cat "$verdict_dir/verdict.out")"
+    grep -q "::warning::obs-harness ($verdict_backend, report-only)" \
+        "$verdict_dir/verdict.out" \
+        || fail_test "report-only verdict $verdict_backend warning missing"
+    grep -q "until $verdict_backend is claimed" \
+        "$verdict_dir/verdict.out" \
+        || fail_test "report-only verdict $verdict_backend warning does not name the claim gate"
+    grep -q "dual-run report: $verdict_backend smoke tier" \
+        "$verdict_dir/summary.md" \
+        || fail_test "report-only verdict $verdict_backend summary lacks the report"
+    grep -qx "packages with differences: 2" \
+        "$verdict_dir/summary.md" \
+        || fail_test "report-only verdict $verdict_backend summary lacks the counts"
+done
+# No step summary in the environment (local run) still
+# neutralises the expected class.
+write_verdict_report deb 0 0 2
+set +e
+env -u GITHUB_STEP_SUMMARY \
+    bash "$HARNESS_DIR/report-only-verdict.sh" deb \
+    "$verdict_dir/report.txt" > "$verdict_dir/verdict.out" 2>&1
+verdict_code=$?
+set -e
+[ "$verdict_code" -eq 0 ] \
+    || fail_test "report-only verdict without a step summary refused the expected class"
+# An unwritable step summary fails closed: the neutral
+# presentation must not silently lose the report.
+set +e
+GITHUB_STEP_SUMMARY="$verdict_dir" \
+    bash "$HARNESS_DIR/report-only-verdict.sh" deb \
+    "$verdict_dir/report.txt" > "$verdict_dir/verdict.out" 2>&1
+verdict_code=$?
+set -e
+verdict_expect_fail "an unwritable step summary" \
+    "cannot write step summary"
+# A gating or unknown backend never neutralises, whatever
+# the report says.
+write_verdict_report rpm 0 0 2
+run_verdict rpm "$verdict_dir/report.txt"
+verdict_expect_fail "the gating rpm backend" \
+    "not a report-only backend"
+write_verdict_report apk 0 0 2
+run_verdict apk "$verdict_dir/report.txt"
+verdict_expect_fail "the apk backend" \
+    "not a report-only backend"
+set +e
+bash "$HARNESS_DIR/report-only-verdict.sh" deb \
+    > "$verdict_dir/verdict.out" 2>&1
+verdict_code=$?
+set -e
+verdict_expect_fail "a missing report argument" "usage:"
+# Missing, non-regular, and empty reports fail closed.
+run_verdict deb "$verdict_dir/absent.txt"
+verdict_expect_fail "a missing report" "report not found"
+run_verdict deb "$verdict_dir"
+verdict_expect_fail "a directory report" "not a regular file"
+: > "$verdict_dir/report.txt"
+run_verdict deb "$verdict_dir/report.txt"
+verdict_expect_fail "an empty report" "malformed"
+# Stock or package-step failures are never the expected
+# class, and the report still lands in the step summary.
+write_verdict_report deb 1 0 2
+run_verdict deb "$verdict_dir/report.txt"
+verdict_expect_fail "stock baseline failures" \
+    "stock baseline shape failures: 1"
+grep -qx "stock baseline shape failures: 1" \
+    "$verdict_dir/summary.md" \
+    || fail_test "report-only verdict failure summary lacks the report"
+write_verdict_report deb 0 1 2
+run_verdict deb "$verdict_dir/report.txt"
+verdict_expect_fail "package step failures" \
+    "package step failures: 1"
+# A failed harness whose report shows no differences is
+# not the unclaimed-engine class.
+write_verdict_report deb 0 0 0
+run_verdict deb "$verdict_dir/report.txt"
+verdict_expect_fail "zero differences" \
+    "packages with differences: 0"
+# Malformed reports fail closed: a count that disagrees
+# with the per-package verdicts, in either direction.
+write_verdict_report deb 0 0 1
+run_verdict deb "$verdict_dir/report.txt"
+verdict_expect_fail "an understated difference count" "malformed"
+write_verdict_report deb 0 0 3
+run_verdict deb "$verdict_dir/report.txt"
+verdict_expect_fail "an overstated difference count" "malformed"
+# Header naming another backend, a missing count line, a
+# duplicate count line, non-canonical counts, and content
+# after the counts are all malformed.
+write_verdict_report arch 0 0 2
+run_verdict deb "$verdict_dir/report.txt"
+verdict_expect_fail "a report for another backend" "malformed"
+write_verdict_report deb 0 0 2
+grep -v "^package step failures:" "$verdict_dir/report.txt" \
+    > "$verdict_dir/truncated.txt"
+run_verdict deb "$verdict_dir/truncated.txt"
+verdict_expect_fail "a missing count line" "malformed"
+write_verdict_report deb 0 0 2
+echo "packages with differences: 2" >> "$verdict_dir/report.txt"
+run_verdict deb "$verdict_dir/report.txt"
+verdict_expect_fail "a duplicate count line" "malformed"
+for verdict_count in two -1 02 "2 packages" 9999999; do
+    write_verdict_report deb 0 0 "$verdict_count"
+    run_verdict deb "$verdict_dir/report.txt"
+    verdict_expect_fail "difference count '$verdict_count'" \
+        "malformed"
+done
+write_verdict_report deb 0 0 2
+echo "trailing evidence" >> "$verdict_dir/report.txt"
+run_verdict deb "$verdict_dir/report.txt"
+verdict_expect_fail "content after the counts" "malformed"
+# A package section missing, an extra section, a section
+# with no comparator verdict, and a section claiming both
+# clean and differences are malformed.
+write_verdict_report deb 0 0 2
+grep -v "^--- buildcrab-failing$" "$verdict_dir/report.txt" \
+    > "$verdict_dir/truncated.txt"
+run_verdict deb "$verdict_dir/truncated.txt"
+verdict_expect_fail "a missing package section" "malformed"
+write_verdict_report deb 0 0 2
+sed -i "s/^stock baseline/--- buildcrab-extra\ndualrun: buildcrab-extra: clean\nstock baseline/" \
+    "$verdict_dir/report.txt"
+run_verdict deb "$verdict_dir/report.txt"
+verdict_expect_fail "an extra package section" "malformed"
+write_verdict_report deb 0 0 2
+grep -v "^dualrun: buildcrab-hello:" "$verdict_dir/report.txt" \
+    > "$verdict_dir/truncated.txt"
+run_verdict deb "$verdict_dir/truncated.txt"
+verdict_expect_fail "a section without a verdict" "malformed"
+write_verdict_report deb 0 0 2
+sed -i "s/^dualrun: buildcrab-unresolvable: clean$/dualrun: buildcrab-unresolvable: clean\ndualrun: buildcrab-unresolvable: differences/" \
+    "$verdict_dir/report.txt"
+run_verdict deb "$verdict_dir/report.txt"
+verdict_expect_fail "a clean and differing section" "malformed"
+
 # The evidence extractor fails closed on fabricated
 # binaries: container-member validation, payload type
 # encoding, and the named-error/no-partial-pair contract.

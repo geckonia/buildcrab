@@ -300,6 +300,21 @@ than `1`, and the tag in `debian/control` refuse naming the
 field; an untagged `.dsc` and the control form accept the
 counter and build at their recipe version.
 
+After a successful deb build, lintian runs over the
+`.changes` file beside the source when the root carries
+it, as stock does; a lintian failure fails the build, and
+post-build checks off skips it. A root without lintian
+notes the skip in the log. The stamped form lints its
+exact `.changes` name; the other forms require exactly
+one `.changes` beside the source. Stock source siblings
+that change the build without appearing in the recipe — a
+`baselibs-deb.conf` forcing baselibs beside either form, a
+control-form `build.origtar` exported as the upstream
+tarball, and a `build.script` replacing the build command
+beside a `.dsc` (refused in the control form too, where
+stock misses it after moving the source tree) — refuse
+naming the file instead of being silently ignored.
+
 Apk uses declaration-less mode, the obs-build shape: the
 caller resolves the dependency closure (the OBS scheduler
 parses `APKBUILD` server-side), the engine prepares the root

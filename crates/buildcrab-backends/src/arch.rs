@@ -29,7 +29,16 @@
 //! refusing every arithmetic variable read would refuse
 //! ordinary recipes. The exact stamped artifact spec is
 //! the backstop for that residual: collection fails
-//! rather than shipping a wrong pkgrel.
+//! rather than shipping a wrong pkgrel. Expansion
+//! pattern, trim, case-modification, and error-word
+//! literal text assigns nothing and stays modelled,
+//! while a nested expansion there is evaluated to build
+//! the pattern and is judged on its evaluated parts. A
+//! comment, heredoc, or case construct inside a command
+//! substitution in judged arithmetic text or in one of
+//! those pattern parts is outside the span lexer's bound
+//! and refuses; the same constructs in a plain command
+//! substitution are the parser's nodes and stay modelled.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -288,58 +297,71 @@ fn split_subscript(rest: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// `text` with the pattern, trim, case-modification, and
-/// error-word parts of every parameter expansion masked
-/// to spaces, byte for byte. That text only ever matches
-/// or reports; it is never arithmetic-evaluated, so an
-/// assignment spelling inside it (`${y/pkgrel=2/z}`,
-/// `${y#pkgrel=2}`) assigns nothing. The subscript, the
-/// offset and length, and the default, assign, alternate,
-/// and replacement words carry a value into the
-/// arithmetic and stay judged, as does command
-/// substitution text, whose output does the same.
-fn mask_expansion_patterns(text: &str) -> String {
-    let mut masked = text.as_bytes().to_vec();
-    mask_patterns_in(text, 0, text.len(), &mut masked, 0);
-    String::from_utf8(masked).unwrap_or_else(|_| text.to_owned())
+/// The role a part of an expansion plays when bash
+/// evaluates it. An arithmetic part's literal text is
+/// arithmetic-evaluated, directly or as the value string
+/// an expansion carries into judged arithmetic text. A
+/// pattern part (pattern,
+/// trim, case-modification, or error word) only matches
+/// or reports: its literal text assigns nothing, while a
+/// nested expansion inside it is still evaluated to build
+/// the pattern. Judgement follows the role uniformly at
+/// every nesting level, so a nested subscript, offset, or
+/// arithmetic expansion inside a pattern is judged the
+/// same way as one in a default or replacement word.
+#[derive(Clone, Copy, PartialEq)]
+enum TextRole {
+    Arithmetic,
+    Pattern,
 }
 
-fn mask_patterns_in(text: &str, start: usize, end: usize, masked: &mut [u8], depth: usize) {
-    if depth > 256 {
-        return;
-    }
-    let bytes = text.as_bytes();
-    let mut index = start;
-    while index < end {
-        if bytes[index] == b'\\' {
-            index += 2;
-            continue;
-        }
-        let Some((kind, opener)) = span_opener(text, index, false) else {
-            index += 1;
-            continue;
-        };
-        let Some(span_end) = span_end(text, index).filter(|span_end| *span_end <= end) else {
-            return;
-        };
-        if kind == SpanKind::Brace {
-            mask_parameter_expansion(text, index, span_end, masked, depth);
-        } else if !matches!(kind, SpanKind::SingleQuote | SpanKind::AnsiCQuote) {
-            mask_patterns_in(text, index + opener, span_end - 1, masked, depth + 1);
-        }
-        index = span_end;
-    }
+/// The operator part of a parameter expansion, by the
+/// role its word plays.
+#[derive(Clone, Copy, PartialEq)]
+enum ExpansionOperator {
+    None,
+    /// `/` or `//`: a pattern and an optional replacement.
+    Pattern,
+    /// `#`, `##`, `%`, or `%%`: a trim pattern.
+    Trim,
+    /// `^`, `^^`, `,`, or `,,`: a case-modification pattern.
+    CaseMod,
+    /// `?` or `:?`: an error word.
+    Error,
+    /// `-`, `:-`, `+`, or `:+`: a default or alternate word.
+    Word,
+    /// `=` or `:=`: an assign-default word.
+    Assign,
+    /// `:`: a substring offset and length.
+    Offset,
+    /// `@`: a transformation operator letter.
+    At,
 }
 
-/// Mask the pattern part of the parameter expansion
-/// spanning `start..end` and recurse into the parts
-/// that carry a value. The name and subscript parsing
-/// mirrors `check_expansion`.
-fn mask_parameter_expansion(text: &str, start: usize, end: usize, masked: &mut [u8], depth: usize) {
+/// The parts of the parameter expansion spanning a byte
+/// range, as ranges into the same text.
+struct ExpansionParts {
+    indirect: bool,
+    name: (usize, usize),
+    subscript: Option<(usize, usize)>,
+    operator: ExpansionOperator,
+    operator_range: (usize, usize),
+    part: Option<(usize, usize)>,
+    replacement: Option<(usize, usize)>,
+}
+
+/// Parse the parameter expansion spanning `start..end`
+/// (`${...}`) into its name, subscript, operator, and
+/// word parts. The name and subscript parsing mirrors
+/// `check_expansion`. A subscript or pattern the span
+/// lexer cannot match is `None`; callers fail closed on
+/// it rather than guessing where the part ends.
+fn parse_parameter_expansion(text: &str, start: usize, end: usize) -> Option<ExpansionParts> {
     let bytes = text.as_bytes();
     let inner_end = end - 1;
     let mut pos = start + 2;
-    if bytes.get(pos) == Some(&b'!') {
+    let indirect = bytes.get(pos) == Some(&b'!');
+    if indirect {
         pos += 1;
     }
     if bytes.get(pos) == Some(&b'#')
@@ -354,56 +376,635 @@ fn mask_parameter_expansion(text: &str, start: usize, end: usize, masked: &mut [
         pos += 1;
     }
     if pos == name_start && pos < inner_end {
-        pos += 1;
+        pos += text[pos..inner_end]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
     }
-    if bytes.get(pos) == Some(&b'[')
-        && let Some((index, tail)) = split_subscript(&text[pos + 1..inner_end])
-    {
-        mask_patterns_in(text, pos + 1, pos + 1 + index.len(), masked, depth + 1);
+    let name = (name_start, pos);
+    let mut subscript = None;
+    if bytes.get(pos) == Some(&b'[') {
+        let (index, tail) = split_subscript(&text[pos + 1..inner_end])?;
+        subscript = Some((pos + 1, pos + 1 + index.len()));
         pos = inner_end - tail.len();
     }
     let rest = &text[pos..inner_end];
-    let mask_from = |masked: &mut [u8], from: usize| {
-        masked[from..inner_end].fill(b' ');
+    let (operator, operator_len) = if rest.starts_with("//") {
+        (ExpansionOperator::Pattern, 2)
+    } else if rest.starts_with('/') {
+        (ExpansionOperator::Pattern, 1)
+    } else if rest.starts_with("##") || rest.starts_with("%%") {
+        (ExpansionOperator::Trim, 2)
+    } else if rest.starts_with("^^") || rest.starts_with(",,") {
+        (ExpansionOperator::CaseMod, 2)
+    } else if rest.starts_with(":?") {
+        (ExpansionOperator::Error, 2)
+    } else if rest.starts_with(":-") || rest.starts_with(":+") {
+        (ExpansionOperator::Word, 2)
+    } else if rest.starts_with(":=") {
+        (ExpansionOperator::Assign, 2)
+    } else if rest.starts_with(['#', '%']) {
+        (ExpansionOperator::Trim, 1)
+    } else if rest.starts_with(['^', ',']) {
+        (ExpansionOperator::CaseMod, 1)
+    } else if rest.starts_with('?') {
+        (ExpansionOperator::Error, 1)
+    } else if rest.starts_with(['-', '+']) {
+        (ExpansionOperator::Word, 1)
+    } else if rest.starts_with('=') {
+        (ExpansionOperator::Assign, 1)
+    } else if rest.starts_with(':') {
+        (ExpansionOperator::Offset, 1)
+    } else if rest.starts_with('@') {
+        (ExpansionOperator::At, 1)
+    } else if rest.is_empty() {
+        (ExpansionOperator::None, 0)
+    } else {
+        return None;
     };
-    if let Some(pattern) = rest.strip_prefix("//").or_else(|| rest.strip_prefix('/')) {
-        let pattern_start = inner_end - pattern.len();
+    let part_start = pos + operator_len;
+    let mut part = None;
+    let mut replacement = None;
+    if operator == ExpansionOperator::Pattern {
         // The first unescaped slash outside a nested span
         // or quote ends the pattern; the replacement word
-        // after it carries a value and stays judged.
-        let mut index = pattern_start;
+        // after it carries a value.
+        let mut index = part_start;
         while index < inner_end {
             if bytes[index] == b'\\' {
                 index += 2;
             } else if bytes[index] == b'/' {
                 break;
             } else if span_opener(text, index, false).is_some() {
-                let Some(nested_end) =
-                    span_end(text, index).filter(|nested_end| *nested_end <= inner_end)
-                else {
-                    return;
-                };
-                index = nested_end;
+                index = span_end(text, index).filter(|nested_end| *nested_end <= inner_end)?;
             } else {
                 index += 1;
             }
         }
-        masked[pattern_start..index].fill(b' ');
+        part = Some((part_start, index));
         if index < inner_end {
-            mask_patterns_in(text, index + 1, inner_end, masked, depth + 1);
+            replacement = Some((index + 1, inner_end));
         }
-    } else if rest.starts_with("##")
-        || rest.starts_with("%%")
-        || rest.starts_with("^^")
-        || rest.starts_with(",,")
-        || rest.starts_with(":?")
-    {
-        mask_from(masked, pos + 2);
-    } else if rest.starts_with(['#', '%', '^', ',', '?', '@']) {
-        mask_from(masked, pos + 1);
-    } else {
-        mask_patterns_in(text, pos, inner_end, masked, depth + 1);
+    } else if operator != ExpansionOperator::None {
+        part = Some((part_start, inner_end));
     }
+    Some(ExpansionParts {
+        indirect,
+        name,
+        subscript,
+        operator,
+        operator_range: (pos, part_start),
+        part,
+        replacement,
+    })
+}
+
+/// Whether the parenthesis span at `index` is an
+/// arithmetic expansion (`$((...))`) rather than a
+/// command or process substitution. Bash reads `$((` as
+/// arithmetic first, so the interior is arithmetic text.
+fn is_arithmetic_paren(text: &str, index: usize) -> bool {
+    text[index..].starts_with("$((")
+}
+
+/// `text` with pattern literal text masked to spaces,
+/// byte for byte: the pattern, trim, case-modification,
+/// and error-word parts of every parameter expansion,
+/// at every nesting level. That literal text only ever
+/// matches or reports, so an assignment spelling inside
+/// it (`${y/pkgrel=2/z}`, `${y#pkgrel=2}`) assigns
+/// nothing. A nested expansion inside a pattern is
+/// evaluated to build the pattern, so its evaluated
+/// parts (a subscript, an offset, an arithmetic
+/// expansion, a nested pattern recursively) stay judged,
+/// while its own value literal (`${y/${q:-pkgrel=2}/w}`)
+/// is pattern text and masks the same way. The
+/// subscript, the offset and length, and the default,
+/// assign, alternate, and replacement words carry a
+/// value into the arithmetic and stay judged, as does
+/// command substitution text, whose output does the
+/// same.
+fn mask_expansion_patterns(text: &str) -> String {
+    let mut masked = text.as_bytes().to_vec();
+    mask_patterns_in(text, 0, text.len(), &mut masked, 0, TextRole::Arithmetic);
+    String::from_utf8(masked).unwrap_or_else(|_| text.to_owned())
+}
+
+fn mask_patterns_in(
+    text: &str,
+    start: usize,
+    end: usize,
+    masked: &mut [u8],
+    depth: usize,
+    role: TextRole,
+) {
+    if depth > 256 {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut index = start;
+    while index < end {
+        if bytes[index] == b'\\' {
+            let char_len = text[index + 1..end]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8);
+            if role == TextRole::Pattern {
+                masked[index..(index + 1 + char_len).min(end)].fill(b' ');
+            }
+            index += 1 + char_len.max(1);
+            continue;
+        }
+        let Some((kind, opener)) = span_opener(text, index, false) else {
+            let char_len = text[index..end].chars().next().map_or(1, char::len_utf8);
+            if role == TextRole::Pattern {
+                masked[index..index + char_len].fill(b' ');
+            }
+            index += char_len;
+            continue;
+        };
+        let Some(span_end) = span_end(text, index).filter(|span_end| *span_end <= end) else {
+            return;
+        };
+        match kind {
+            SpanKind::Brace => {
+                mask_parameter_expansion(text, index, span_end, masked, depth, role);
+            }
+            SpanKind::SingleQuote | SpanKind::AnsiCQuote => {
+                if role == TextRole::Pattern {
+                    masked[index..span_end].fill(b' ');
+                }
+            }
+            SpanKind::DoubleQuote => {
+                if role == TextRole::Pattern {
+                    masked[index..index + opener].fill(b' ');
+                    masked[span_end - 1..span_end].fill(b' ');
+                }
+                mask_patterns_in(text, index + opener, span_end - 1, masked, depth + 1, role);
+            }
+            SpanKind::Backquote => {
+                if role == TextRole::Pattern {
+                    masked[index..span_end].fill(b' ');
+                } else {
+                    mask_patterns_in(
+                        text,
+                        index + opener,
+                        span_end - 1,
+                        masked,
+                        depth + 1,
+                        TextRole::Arithmetic,
+                    );
+                }
+            }
+            SpanKind::Paren => {
+                if is_arithmetic_paren(text, index) {
+                    mask_patterns_in(
+                        text,
+                        index + opener,
+                        span_end - 1,
+                        masked,
+                        depth + 1,
+                        TextRole::Arithmetic,
+                    );
+                } else if role == TextRole::Pattern {
+                    // A command or process substitution
+                    // inside a pattern runs in a subshell;
+                    // its output is pattern text.
+                    masked[index..span_end].fill(b' ');
+                } else {
+                    mask_patterns_in(
+                        text,
+                        index + opener,
+                        span_end - 1,
+                        masked,
+                        depth + 1,
+                        TextRole::Arithmetic,
+                    );
+                }
+            }
+            SpanKind::Bracket => {
+                mask_patterns_in(
+                    text,
+                    index + opener,
+                    span_end - 1,
+                    masked,
+                    depth + 1,
+                    TextRole::Arithmetic,
+                );
+            }
+        }
+        index = span_end;
+    }
+}
+
+/// Mask the pattern literal parts of the parameter
+/// expansion spanning `start..end`, recursing into every
+/// part by its role. In a pattern role the expansion's
+/// own name, operator, and delimiters are pattern text
+/// too; only its evaluated parts stay visible.
+fn mask_parameter_expansion(
+    text: &str,
+    start: usize,
+    end: usize,
+    masked: &mut [u8],
+    depth: usize,
+    role: TextRole,
+) {
+    let Some(parts) = parse_parameter_expansion(text, start, end) else {
+        if role == TextRole::Pattern {
+            masked[start..end].fill(b' ');
+        }
+        return;
+    };
+    if role == TextRole::Pattern {
+        masked[start..parts.name.1].fill(b' ');
+        masked[parts.operator_range.0..parts.operator_range.1].fill(b' ');
+        masked[end - 1..end].fill(b' ');
+    }
+    if let Some((index_start, index_end)) = parts.subscript {
+        if role == TextRole::Pattern {
+            masked[index_start - 1..index_start].fill(b' ');
+            masked[index_end..index_end + 1].fill(b' ');
+        }
+        mask_patterns_in(
+            text,
+            index_start,
+            index_end,
+            masked,
+            depth + 1,
+            TextRole::Arithmetic,
+        );
+    }
+    if let Some((part_start, part_end)) = parts.part {
+        let part_role = match parts.operator {
+            ExpansionOperator::Pattern
+            | ExpansionOperator::Trim
+            | ExpansionOperator::CaseMod
+            | ExpansionOperator::Error => TextRole::Pattern,
+            ExpansionOperator::Word | ExpansionOperator::Assign => role,
+            ExpansionOperator::Offset => TextRole::Arithmetic,
+            ExpansionOperator::At => {
+                if role == TextRole::Pattern {
+                    masked[part_start..part_end].fill(b' ');
+                }
+                TextRole::Pattern
+            }
+            ExpansionOperator::None => role,
+        };
+        if parts.operator != ExpansionOperator::At {
+            mask_patterns_in(text, part_start, part_end, masked, depth + 1, part_role);
+        }
+    }
+    if let Some((replacement_start, replacement_end)) = parts.replacement {
+        mask_patterns_in(
+            text,
+            replacement_start,
+            replacement_end,
+            masked,
+            depth + 1,
+            role,
+        );
+    }
+}
+
+/// Whether a nested expansion in `text[start..end]`
+/// directly assigns `pkgrel` when bash evaluates it: an
+/// assign-default expansion naming `pkgrel` or an
+/// indirect name, a subscript, offset, or arithmetic
+/// expansion whose arithmetic text assigns, or an
+/// indirect expansion whose value carries into judged
+/// arithmetic text. The scan follows evaluation nesting
+/// by role, so a nested expansion inside a pattern,
+/// trim, case-modification, or error word is judged on
+/// its evaluated parts while its value literal and an
+/// indirect read there stay modelled. A command or
+/// process substitution runs in a subshell and is not
+/// descended into; the parser's own walk judges the
+/// constructs it surfaces there. An expansion the span
+/// lexer cannot match fails closed.
+fn nested_expansion_assigns(
+    text: &str,
+    start: usize,
+    end: usize,
+    depth: usize,
+    role: TextRole,
+) -> bool {
+    nested_expansion_assign_kind(text, start, end, depth, role) != AssignKind::None
+}
+
+/// How a nested expansion assigns: directly, or through
+/// an indirect expansion whose value the arithmetic
+/// evaluates and the scan cannot see.
+#[derive(Clone, Copy, PartialEq)]
+enum AssignKind {
+    None,
+    Direct,
+    Indirect,
+}
+
+fn nested_expansion_assign_kind(
+    text: &str,
+    start: usize,
+    end: usize,
+    depth: usize,
+    role: TextRole,
+) -> AssignKind {
+    if depth > 256 {
+        return AssignKind::Direct;
+    }
+    let bytes = text.as_bytes();
+    let mut index = start;
+    while index < end {
+        if bytes[index] == b'\\' {
+            index += 2;
+            continue;
+        }
+        let Some((kind, opener)) = span_opener(text, index, false) else {
+            index += 1;
+            continue;
+        };
+        let Some(span_end) = span_end(text, index).filter(|span_end| *span_end <= end) else {
+            return AssignKind::Direct;
+        };
+        let assigns = match kind {
+            SpanKind::Brace => {
+                let Some(parts) = parse_parameter_expansion(text, index, span_end) else {
+                    return AssignKind::Direct;
+                };
+                if parts.operator == ExpansionOperator::Assign
+                    && (parts.indirect || &text[parts.name.0..parts.name.1] == "pkgrel")
+                {
+                    return AssignKind::Direct;
+                }
+                if parts.indirect && role == TextRole::Arithmetic {
+                    return AssignKind::Indirect;
+                }
+                if let Some((index_start, index_end)) = parts.subscript
+                    && pkgrel_assign_op_inner(&text[index_start..index_end], depth + 1)
+                {
+                    return AssignKind::Direct;
+                }
+                if let Some((part_start, part_end)) = parts.part {
+                    let part_assigns = match parts.operator {
+                        ExpansionOperator::Pattern
+                        | ExpansionOperator::Trim
+                        | ExpansionOperator::CaseMod
+                        | ExpansionOperator::Error => nested_expansion_assign_kind(
+                            text,
+                            part_start,
+                            part_end,
+                            depth + 1,
+                            TextRole::Pattern,
+                        ),
+                        ExpansionOperator::Word | ExpansionOperator::Assign => {
+                            nested_expansion_assign_kind(
+                                text,
+                                part_start,
+                                part_end,
+                                depth + 1,
+                                role,
+                            )
+                        }
+                        ExpansionOperator::Offset => {
+                            if pkgrel_assign_op_inner(&text[part_start..part_end], depth + 1) {
+                                AssignKind::Direct
+                            } else {
+                                AssignKind::None
+                            }
+                        }
+                        ExpansionOperator::At | ExpansionOperator::None => AssignKind::None,
+                    };
+                    if part_assigns != AssignKind::None {
+                        return part_assigns;
+                    }
+                }
+                parts.replacement.map_or(
+                    AssignKind::None,
+                    |(replacement_start, replacement_end)| {
+                        nested_expansion_assign_kind(
+                            text,
+                            replacement_start,
+                            replacement_end,
+                            depth + 1,
+                            role,
+                        )
+                    },
+                )
+            }
+            SpanKind::Paren if is_arithmetic_paren(text, index) => {
+                if pkgrel_assign_op_inner(&text[index + opener..span_end - 1], depth + 1) {
+                    AssignKind::Direct
+                } else {
+                    AssignKind::None
+                }
+            }
+            SpanKind::Bracket => {
+                if pkgrel_assign_op_inner(&text[index + opener..span_end - 1], depth + 1) {
+                    AssignKind::Direct
+                } else {
+                    AssignKind::None
+                }
+            }
+            SpanKind::DoubleQuote => {
+                nested_expansion_assign_kind(text, index + opener, span_end - 1, depth + 1, role)
+            }
+            SpanKind::SingleQuote
+            | SpanKind::AnsiCQuote
+            | SpanKind::Backquote
+            | SpanKind::Paren => AssignKind::None,
+        };
+        if assigns != AssignKind::None {
+            return assigns;
+        }
+        index = span_end;
+    }
+    AssignKind::None
+}
+
+/// Whether `text` carries a comment, heredoc, or case
+/// construct inside a command or process substitution
+/// (backquote form included). The span lexer matches
+/// parentheses and brackets by nesting alone, so a `)`
+/// or `]` in a comment, a heredoc body, or a case
+/// pattern is not the span's own nesting and the span
+/// cannot be matched exactly. Judged arithmetic text
+/// and expansion pattern text refuse that shape instead
+/// of guessing where the span ends; the same constructs
+/// in a plain command substitution are the parser's
+/// nodes and stay modelled, as do ordinary command
+/// substitution bracket reads (`$(echo ] >&2; echo 0)`).
+fn unlexable_command_substitution(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 2;
+            continue;
+        }
+        let Some((kind, opener)) = span_opener(text, index, false) else {
+            index += 1;
+            continue;
+        };
+        match kind {
+            SpanKind::SingleQuote | SpanKind::AnsiCQuote => {
+                let Some(span_end) = span_end(text, index) else {
+                    return false;
+                };
+                index = span_end;
+            }
+            SpanKind::Backquote => {
+                let interior_end = span_end(text, index).map_or(bytes.len(), |end| end - 1);
+                if command_text_unlexable(text, index + opener, interior_end) {
+                    return true;
+                }
+                index += opener;
+            }
+            SpanKind::Paren if !is_arithmetic_paren(text, index) => {
+                let interior_end = span_end(text, index).map_or(bytes.len(), |end| end - 1);
+                if command_text_unlexable(text, index + opener, interior_end) {
+                    return true;
+                }
+                index += opener;
+            }
+            _ => index += opener,
+        }
+    }
+    false
+}
+
+/// Whether the shell text of one command substitution
+/// carries a comment, heredoc, or case construct at
+/// shell level. Nested spans and quotes are skipped
+/// whole: a `#` inside a parameter expansion is pattern
+/// text, and a nested command substitution is judged by
+/// its own interior. An arithmetic command is skipped
+/// the same way, so a shift or a variable named `case`
+/// there is not a heredoc or a case construct.
+fn command_text_unlexable(text: &str, start: usize, end: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = start;
+    let mut command_position = true;
+    let mut previous: Option<u8> = None;
+    while index < end {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            index += 2;
+            command_position = false;
+            previous = Some(b'x');
+            continue;
+        }
+        if let Some((_, opener)) = span_opener(text, index, false) {
+            match span_end(text, index).filter(|span_end| *span_end <= end) {
+                Some(span_end) => index = span_end,
+                None => index += opener,
+            }
+            command_position = false;
+            previous = Some(b'x');
+            continue;
+        }
+        if byte == b'(' && bytes.get(index + 1) == Some(&b'(') && command_position {
+            // An arithmetic command: skip to its matching
+            // close, counting plain parentheses and
+            // skipping nested spans whole.
+            let mut depth = 0usize;
+            while index < end {
+                if span_opener(text, index, false).is_some()
+                    && let Some(span_end) =
+                        span_end(text, index).filter(|span_end| *span_end <= end)
+                {
+                    index = span_end;
+                    continue;
+                }
+                match bytes[index] {
+                    b'\\' => index += 1,
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            index += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+            command_position = false;
+            previous = Some(b')');
+            continue;
+        }
+        if byte == b'#'
+            && previous.is_none_or(|previous| {
+                matches!(
+                    previous,
+                    b' ' | b'\t'
+                        | b'\n'
+                        | b'\r'
+                        | b';'
+                        | b'&'
+                        | b'|'
+                        | b'('
+                        | b')'
+                        | b'{'
+                        | b'}'
+                        | b'<'
+                        | b'>'
+                )
+            })
+        {
+            return true;
+        }
+        if byte == b'<'
+            && bytes.get(index + 1) == Some(&b'<')
+            && !matches!(bytes.get(index + 2), Some(b'<' | b'='))
+        {
+            // A heredoc operator: `<<` or `<<-` before a
+            // delimiter word, quoted or not. A herestring
+            // (`<<<`) and an arithmetic shift-assign
+            // (`<<=`) carry no body.
+            let mut delimiter = index + 2;
+            if bytes.get(delimiter) == Some(&b'-') {
+                delimiter += 1;
+            }
+            while matches!(bytes.get(delimiter), Some(b' ' | b'\t')) {
+                delimiter += 1;
+            }
+            if bytes.get(delimiter).is_some_and(|byte| {
+                byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'\'' | b'"' | b'\\')
+            }) {
+                return true;
+            }
+        }
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            let word_start = index;
+            while index < end && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
+                index += 1;
+            }
+            let word = &text[word_start..index];
+            if command_position
+                && word == "case"
+                && bytes
+                    .get(index)
+                    .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                return true;
+            }
+            command_position = matches!(
+                word,
+                "if" | "while" | "until" | "then" | "do" | "else" | "elif" | "time" | "coproc"
+            );
+            previous = Some(b'x');
+            continue;
+        }
+        command_position = match byte {
+            b';' | b'&' | b'|' | b'\n' | b'(' | b'{' | b'!' => true,
+            b' ' | b'\t' | b'\r' => command_position,
+            _ => false,
+        };
+        previous = Some(byte);
+        index += 1;
+    }
+    false
 }
 
 /// `text` with structural quote characters removed: the
@@ -455,13 +1056,30 @@ fn normalise_arithmetic_text(text: &str) -> String {
 /// `pkgrel[${y/]/z}]=2`. Comparisons
 /// (`pkgrel == 2`, `pkgrel[b[0]] == 2`) and longer names
 /// (`mypkgrel=2`, `x"pkgrel"=2`) do not assign `pkgrel`.
-/// Expansion pattern text is masked first, and the rest
-/// is judged quote-normalised, while a quoted read
-/// (`"pkgrel"`, `"0"`) carries no operator and stays
-/// modelled. A quote beside the name or the operator
-/// inside a substitution span (`${y:-"pkgrel"=2}`) is
-/// skipped the same way.
+/// Expansion pattern literal text is masked first, and
+/// the rest is judged quote-normalised, while a quoted
+/// read (`"pkgrel"`, `"0"`) carries no operator and
+/// stays modelled. A quote beside the name or the
+/// operator inside a substitution span
+/// (`${y:-"pkgrel"=2}`) is skipped the same way. A
+/// nested expansion assigning through its evaluated
+/// parts and a comment, heredoc, or case construct
+/// inside a command substitution the span lexer cannot
+/// match refuse the same way, so every judged arithmetic
+/// text position shares the one judgement.
 fn pkgrel_assign_op(text: &str) -> bool {
+    pkgrel_assign_op_inner(text, 0)
+}
+
+fn pkgrel_assign_op_inner(text: &str, depth: usize) -> bool {
+    if depth > 256 || unlexable_command_substitution(text) {
+        return true;
+    }
+    pkgrel_assign_op_flat(text)
+        || nested_expansion_assigns(text, 0, text.len(), depth, TextRole::Arithmetic)
+}
+
+fn pkgrel_assign_op_flat(text: &str) -> bool {
     let masked = mask_expansion_patterns(text);
     let normalised = normalise_arithmetic_text(&masked);
     let text = normalised.as_str();
@@ -846,13 +1464,16 @@ impl Scan<'_> {
     /// text bash arithmetic-evaluates there (an expansion
     /// offset or length, a subscript, a test `-v` operand
     /// subscript, a string literal inside an arithmetic
-    /// context) refuses when it directly assigns `pkgrel`
-    /// or carries an indirect expansion, whose value the
-    /// scan cannot see. A bare variable read in the same
-    /// position is the value-evaluation residual named in
-    /// `stamp_pkgrel` and stays modelled.
+    /// context) refuses when it directly assigns `pkgrel`,
+    /// including through a nested expansion's evaluated
+    /// parts inside a pattern, or carries an indirect
+    /// expansion whose value the arithmetic evaluates. An
+    /// indirect read inside a pattern builds the pattern
+    /// and stays modelled, as does a bare variable read in
+    /// the same position, the value-evaluation residual
+    /// named in `stamp_pkgrel`.
     fn judge_arithmetic_text(&self, text: &str, reason: &'static str) -> Result<(), BackendError> {
-        if pkgrel_assign_op(text) || mask_expansion_patterns(text).contains("${!") {
+        if pkgrel_assign_op(text) {
             return Err(self.refuse(reason));
         }
         Ok(())
@@ -935,6 +1556,47 @@ impl Scan<'_> {
                     )?;
                 }
                 "expansion" => self.check_expansion(node, ctx)?,
+                "arithmetic_expansion" => {
+                    // The interior is judged arithmetic
+                    // text as a whole, not only where an
+                    // assignment node surfaces: a command
+                    // substitution output there is
+                    // arithmetic-evaluated the same way.
+                    self.judge_arithmetic_text(
+                        self.text(node),
+                        "assigned by arithmetic in an arithmetic expansion",
+                    )?;
+                }
+                "compound_statement" => {
+                    let opener = self
+                        .children(node)
+                        .first()
+                        .map(|first| self.text(*first))
+                        .unwrap_or_default();
+                    if opener == "((" {
+                        self.judge_arithmetic_text(
+                            self.text(node),
+                            "assigned by arithmetic in an arithmetic command",
+                        )?;
+                    }
+                }
+                "regex" => {
+                    // A `[[ ... =~ ... ]]` regex is opaque
+                    // text to the parser: a nested expansion
+                    // inside it is evaluated to build the
+                    // regex and is judged on its evaluated
+                    // parts, while the regex literal assigns
+                    // nothing.
+                    let text = self.text(node);
+                    if unlexable_command_substitution(text) {
+                        return Err(self.refuse(
+                            "assigned through an unmodelled command substitution in an expansion pattern",
+                        ));
+                    }
+                    if nested_expansion_assigns(text, 0, text.len(), 0, TextRole::Pattern) {
+                        return Err(self.refuse("assigned by arithmetic in a test command"));
+                    }
+                }
                 "subscript" => {
                     if let Some(index) = node.child_by_field_name("index") {
                         self.judge_arithmetic_text(
@@ -945,17 +1607,33 @@ impl Scan<'_> {
                 }
                 "array" => {
                     // An element subscript is arithmetic:
-                    // `other=([pkgrel++]=x)` assigns.
+                    // `other=([pkgrel++]=x)` assigns. An
+                    // element whose subscript cannot be
+                    // split exactly because a command
+                    // substitution inside it carries a
+                    // comment, heredoc, or case construct
+                    // refuses instead of skipping the
+                    // judgement.
                     for element in self.named_children(node) {
                         let text = self.text(element);
-                        if let Some(rest) = text.strip_prefix('[')
-                            && let Some((index, tail)) = split_subscript(rest)
-                            && (tail.starts_with('=') || tail.starts_with("+="))
-                        {
-                            self.judge_arithmetic_text(
-                                index,
-                                "assigned by arithmetic in a subscript",
-                            )?;
+                        if let Some(rest) = text.strip_prefix('[') {
+                            match split_subscript(rest) {
+                                Some((index, tail))
+                                    if tail.starts_with('=') || tail.starts_with("+=") =>
+                                {
+                                    self.judge_arithmetic_text(
+                                        index,
+                                        "assigned by arithmetic in a subscript",
+                                    )?;
+                                }
+                                Some((_, "")) => {}
+                                _ if unlexable_command_substitution(text) => {
+                                    return Err(
+                                        self.refuse("assigned by arithmetic in a subscript")
+                                    );
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -1022,20 +1700,28 @@ impl Scan<'_> {
                                         // inside it
                                         // (`pkgrel[${y/[/z}]=2`)
                                         // or an indirect
-                                        // expansion refuses,
+                                        // expansion carrying a
+                                        // value into the
+                                        // arithmetic refuses,
                                         // while a carried value
                                         // (`$v`) is the named
                                         // residual.
                                         WordForm::Indirect => {
-                                            if mask_expansion_patterns(self.text(operand))
-                                                .contains("${!")
+                                            let operand_text = self.text(operand);
+                                            if nested_expansion_assign_kind(
+                                                operand_text,
+                                                0,
+                                                operand_text.len(),
+                                                0,
+                                                TextRole::Arithmetic,
+                                            ) == AssignKind::Indirect
                                             {
                                                 return Err(self.refuse(
                                                     "assigned through an indirect operand in a test command",
                                                 ));
                                             }
                                             self.judge_arithmetic_text(
-                                                self.text(operand),
+                                                operand_text,
                                                 "assigned by arithmetic in a test command",
                                             )?;
                                         }
@@ -1149,11 +1835,19 @@ impl Scan<'_> {
     /// arithmetic-evaluating text positions and are judged
     /// the same way; offset spellings the parser cannot
     /// parse (`${x:pkgrel=2:1}`) refuse as unmodelled
-    /// syntax before this check. A default, assign, error,
-    /// or alternate word and a pattern are not arithmetic
-    /// and stay modelled, as do indirect and ordinary
-    /// reads in the header and in a function body. An
-    /// indirect expansion inside an arithmetic context
+    /// syntax before this check. A default, assign, or
+    /// alternate word is not arithmetic and stays
+    /// modelled, as do indirect and ordinary reads in the
+    /// header and in a function body. The pattern, trim,
+    /// case-modification, and error-word parts are not
+    /// surfaced as nodes by the parser, so a nested
+    /// expansion there is judged on its evaluated parts
+    /// the same way: only the pattern literal assigns
+    /// nothing. A comment, heredoc, or case construct
+    /// inside a command substitution in one of those
+    /// parts is outside the span lexer's bound and
+    /// refuses instead of guessing where the span ends.
+    /// An indirect expansion inside an arithmetic context
     /// refuses: its value is arithmetic text the scan
     /// cannot see.
     fn check_expansion(&self, node: tree_sitter::Node<'_>, ctx: Ctx) -> Result<(), BackendError> {
@@ -1195,11 +1889,17 @@ impl Scan<'_> {
         } else {
             rest.split_at(name_len)
         };
-        if let Some(subscript) = after.strip_prefix('[')
-            && let Some((index, tail)) = split_subscript(subscript)
-        {
-            self.judge_arithmetic_text(index, "assigned by arithmetic in a subscript")?;
-            after = tail;
+        if let Some(subscript) = after.strip_prefix('[') {
+            match split_subscript(subscript) {
+                Some((index, tail)) => {
+                    self.judge_arithmetic_text(index, "assigned by arithmetic in a subscript")?;
+                    after = tail;
+                }
+                None if unlexable_command_substitution(text) => {
+                    return Err(self.refuse("assigned by arithmetic in a subscript"));
+                }
+                None => {}
+            }
         }
         // A substring offset and length (`${x:1:2}`) is
         // arithmetic text; `:-`, `:=`, `:?`, and `:+` open
@@ -1217,6 +1917,25 @@ impl Scan<'_> {
         }
         if assigns && name == "pkgrel" {
             return Err(self.refuse("assigned by a parameter expansion"));
+        }
+        if let Some(parts) = parse_parameter_expansion(text, 0, text.len())
+            && matches!(
+                parts.operator,
+                ExpansionOperator::Pattern
+                    | ExpansionOperator::Trim
+                    | ExpansionOperator::CaseMod
+                    | ExpansionOperator::Error
+            )
+            && let Some((part_start, part_end)) = parts.part
+        {
+            if unlexable_command_substitution(&text[part_start..part_end]) {
+                return Err(self.refuse(
+                    "assigned through an unmodelled command substitution in an expansion pattern",
+                ));
+            }
+            if nested_expansion_assigns(text, part_start, part_end, 0, TextRole::Pattern) {
+                return Err(self.refuse("assigned by arithmetic in an expansion pattern"));
+            }
         }
         Ok(())
     }
@@ -1695,7 +2414,13 @@ impl Scan<'_> {
             // text (`declare "a[pkgrel=2]=99"` assigns,
             // where the unquoted form refuses through the
             // subscript node); a name-only element word
-            // evaluates no subscript.
+            // evaluates no subscript. A word whose
+            // subscript cannot be split exactly because a
+            // command substitution inside it carries a
+            // comment, heredoc, or case construct refuses
+            // instead of skipping the judgement: the split
+            // is what tells an assignment word from a
+            // name-only element.
             let base = name
                 .split(['[', '='])
                 .next()
@@ -1709,11 +2434,17 @@ impl Scan<'_> {
             if base == "pkgrel" {
                 return Err(self.refuse(assigned));
             }
-            if let Some((_, rest)) = name.split_once('[')
-                && let Some((index, tail)) = split_subscript(rest)
-                && (tail.starts_with('=') || tail.starts_with("+="))
-            {
-                self.judge_arithmetic_text(index, "assigned by arithmetic in a subscript")?;
+            if let Some((_, rest)) = name.split_once('[') {
+                match split_subscript(rest) {
+                    Some((index, tail)) if tail.starts_with('=') || tail.starts_with("+=") => {
+                        self.judge_arithmetic_text(index, "assigned by arithmetic in a subscript")?;
+                    }
+                    Some((_, "")) => {}
+                    _ if unlexable_command_substitution(&name) => {
+                        return Err(self.refuse("assigned by arithmetic in a subscript"));
+                    }
+                    _ => {}
+                }
             }
             if nameref {
                 // `declare -n r` after `r=pkgrel` makes
@@ -2891,7 +3622,14 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<&'static str
 /// declaration assignment subscript, and a string
 /// literal inside an arithmetic context) is judged on
 /// its literal text and refuses a direct assignment to
-/// `pkgrel` or an indirect expansion; every command word
+/// `pkgrel`, including through a nested expansion's
+/// evaluated parts inside a pattern, trim,
+/// case-modification, or error word, or an indirect
+/// expansion carrying a value into the arithmetic; a
+/// comment, heredoc, or case construct inside a command
+/// substitution in judged arithmetic text or in one of
+/// those pattern parts refuses as outside the span
+/// lexer's bound; every command word
 /// is a modelled literal external command, path, recipe
 /// function, or builtin in the modelled set, with
 /// modelled options and shell modes only; and no
@@ -5596,6 +6334,454 @@ mod tests {
                 format!("{base}[[ ${{y:-pkgrel=2}} -eq 2 ]]\n"),
                 "test",
             ),
+            // A nested expansion inside pattern, trim, or
+            // case-modification text is evaluated to build
+            // the pattern: only the pattern literal assigns
+            // nothing, and a direct assignment in a nested
+            // subscript, offset, or arithmetic expansion
+            // there assigns in every position, judged
+            // arithmetic text and plain word alike.
+            (
+                "declare pattern nested subscript",
+                format!("{base}declare 'a[${{x/${{a[pkgrel=2]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare replace-all pattern nested subscript",
+                format!("{base}declare 'a[${{x//${{a[pkgrel=2]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare anchored pattern nested subscript",
+                format!("{base}declare 'a[${{x/#${{a[pkgrel=2]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare anchored end pattern nested subscript",
+                format!("{base}declare 'a[${{x/%${{a[pkgrel=2]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare trim nested subscript",
+                format!("{base}declare 'a[${{x#${{a[pkgrel=2]}}}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare long trim nested subscript",
+                format!("{base}declare 'a[${{x##${{a[pkgrel=2]}}}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare end trim nested subscript",
+                format!("{base}declare 'a[${{x%${{a[pkgrel=2]}}}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare long end trim nested subscript",
+                format!("{base}declare 'a[${{x%%${{a[pkgrel=2]}}}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare case-mod nested arithmetic",
+                format!("{base}declare 'a[${{x^$((pkgrel=2))}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare case-mod all nested subscript",
+                format!("{base}declare 'a[${{x^^${{a[pkgrel=2]}}}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare lower case-mod nested subscript",
+                format!("{base}declare 'a[${{x,${{a[pkgrel=2]}}}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare lower case-mod all nested arithmetic",
+                format!("{base}declare 'a[${{x,,$((pkgrel=2))}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern nested arithmetic",
+                format!("{base}declare 'a[${{x/$((pkgrel=2))/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern nested old arithmetic",
+                format!("{base}declare 'a[${{x/$[pkgrel=2]/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern nested offset",
+                format!("{base}z=xyz\ndeclare 'a[${{x/${{z:pkgrel=2:1}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern nested length subscript",
+                format!("{base}declare 'a[${{x/${{#a[pkgrel=2]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern nested indirect subscript",
+                format!("{base}r=a\ndeclare 'a[${{x/${{!r[pkgrel=2]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern extglob nested subscript",
+                format!("{base}declare 'a[${{x/+(${{a[pkgrel=2]}})/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern bracket nested subscript",
+                format!("{base}declare 'a[${{x/[${{a[pkgrel=2]}}]/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern quoted nested subscript",
+                format!("{base}declare 'a[${{x/\"${{a[pkgrel=2]}}\"/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern nested assign expansion",
+                format!("{base}declare 'a[${{x/${{pkgrel:=2}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern nested indirect assign expansion",
+                format!("{base}r=pkgrel\ndeclare 'a[${{x/${{!r:=2}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare replacement nested pattern subscript",
+                format!("{base}z=x\ndeclare 'a[${{x/x/${{z/${{a[pkgrel=2]}}/w}}}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare default nested pattern subscript",
+                format!("{base}declare 'a[${{q:-${{x/${{a[pkgrel=2]}}/w}}}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare alternate nested pattern subscript",
+                format!("{base}q=1\ndeclare 'a[${{q:+${{x/${{a[pkgrel=2]}}/w}}}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare error nested pattern subscript",
+                format!("{base}declare 'a[${{q:?${{x/${{a[pkgrel=2]}}/w}}}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "let pattern nested subscript",
+                format!("{base}let 'z=a[${{x/${{a[pkgrel=2]}}/w}}]'\n"),
+                "let",
+            ),
+            (
+                "test -v pattern nested subscript",
+                format!("{base}test -v 'a[${{x/${{a[pkgrel=2]}}/w}}]'\n"),
+                "test",
+            ),
+            (
+                "test command -v pattern nested subscript",
+                format!("{base}[[ -v 'a[${{x/${{a[pkgrel=2]}}/w}}]' ]]\n"),
+                "test",
+            ),
+            (
+                "printf pattern nested subscript",
+                format!("{base}printf -v 'a[${{x/${{a[pkgrel=2]}}/w}}]' 99\n"),
+                "printf",
+            ),
+            (
+                "array element pattern nested subscript",
+                format!("{base}c=([${{x/${{a[pkgrel=2]}}/w}}]=x)\n"),
+                "arithmetic",
+            ),
+            (
+                "expansion subscript pattern nested subscript",
+                format!("{base}z=${{a[${{x/${{a[pkgrel=2]}}/w}}]}}\n"),
+                "arithmetic",
+            ),
+            (
+                "test arithmetic pattern nested subscript",
+                format!("{base}[[ a[${{x/${{a[pkgrel=2]}}/w}}] -eq 99 ]]\n"),
+                "test",
+            ),
+            (
+                "unquoted declare pattern nested subscript",
+                format!("{base}declare a[${{x/${{a[pkgrel=2]}}/w}}]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "echo pattern nested subscript",
+                format!("{base}echo ${{x/${{a[pkgrel=2]}}/w}}\n"),
+                "arithmetic",
+            ),
+            (
+                "echo trim nested subscript",
+                format!("{base}echo ${{x#${{a[pkgrel=2]}}}}\n"),
+                "arithmetic",
+            ),
+            (
+                "echo case-mod nested arithmetic",
+                format!("{base}echo ${{x^$((pkgrel=2))}}\n"),
+                "arithmetic",
+            ),
+            (
+                "assignment pattern nested subscript",
+                format!("{base}z=${{x/${{a[pkgrel=2]}}/w}}\n"),
+                "arithmetic",
+            ),
+            (
+                "array value pattern nested subscript",
+                format!("{base}c=(${{x/${{a[pkgrel=2]}}/w}})\n"),
+                "arithmetic",
+            ),
+            (
+                "test equality pattern nested subscript",
+                format!("{base}[[ ${{x/${{a[pkgrel=2]}}/w}} == x ]]\n"),
+                "arithmetic",
+            ),
+            (
+                "double-quoted pattern nested subscript",
+                format!("{base}echo \"${{x/${{a[pkgrel=2]}}/w}}\"\n"),
+                "arithmetic",
+            ),
+            (
+                "case subject pattern nested subscript",
+                format!("{base}case ${{x/${{a[pkgrel=2]}}/w}} in x) echo hi;; esac\n"),
+                "arithmetic",
+            ),
+            (
+                "regex pattern nested subscript",
+                format!("{base}[[ x =~ ${{x/${{a[pkgrel=2]}}/w}} ]]\n"),
+                "arithmetic",
+            ),
+            (
+                "offset pattern nested subscript",
+                format!("{base}echo ${{x:${{x/${{a[pkgrel=2]}}/w}}:1}}\n"),
+                "arithmetic",
+            ),
+            (
+                "alternate nested subscript",
+                format!("{base}q=1\necho ${{q:+${{a[pkgrel=2]}}}}\n"),
+                "arithmetic",
+            ),
+            (
+                "error nested pattern subscript",
+                format!("{base}echo ${{q:?${{x/${{a[pkgrel=2]}}/w}}}}\n"),
+                "arithmetic",
+            ),
+            // A comment, heredoc, or case construct inside a
+            // command substitution in judged arithmetic text
+            // is outside the span lexer's bound: a parenthesis
+            // or bracket there is not the span's own nesting,
+            // so the subscript extraction cannot be matched
+            // exactly and the shape refuses instead of
+            // guessing. The same constructs in a plain
+            // command substitution are the parser's nodes and
+            // stay modelled below.
+            (
+                "declare comment command substitution subscript",
+                format!("{base}declare 'a[pkgrel[$(echo 0 #)\necho [ >&2)]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "array comment command substitution subscript",
+                format!("{base}c=([pkgrel[$(echo 0 #)\necho [ >&2)]=2]=x)\n"),
+                "arithmetic",
+            ),
+            (
+                "array case command substitution subscript",
+                format!("{base}c=([pkgrel[$(case x in x) echo ] >&2;; esac; echo 0)]=2]=x)\n"),
+                "arithmetic",
+            ),
+            (
+                "declare comment command substitution read",
+                format!("{base}declare 'a[$(echo 0 # comment ] )\n)]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "array case command substitution read",
+                format!("{base}c=([$(case x in x) echo 0;; *) echo 1;; esac)]=x)\n"),
+                "arithmetic",
+            ),
+            (
+                "array heredoc command substitution read",
+                format!("{base}c=([$(cat <<EOF\n0\nEOF\n)]=x)\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern case command substitution",
+                format!("{base}declare 'a[${{x/$(case x in x) echo x;; esac)/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "echo pattern case command substitution",
+                format!("{base}echo ${{x/$(case x in x) echo x;; esac)/w}}\n"),
+                "syntax",
+            ),
+            (
+                "echo trim comment command substitution",
+                format!("{base}echo ${{x#$(echo x # hi\n)}}\n"),
+                "pattern",
+            ),
+            (
+                "case pattern word nested subscript",
+                format!("{base}case x in ${{x/${{a[pkgrel=2]}}/w}}) echo hi;; esac\n"),
+                "arithmetic",
+            ),
+            (
+                "extglob argument pattern nested subscript",
+                format!("{base}echo +(${{x/${{a[pkgrel=2]}}/w}})\n"),
+                "syntax",
+            ),
+            (
+                "brace argument pattern nested subscript",
+                format!("{base}echo {{a,${{x/${{a[pkgrel=2]}}/w}}}}\n"),
+                "arithmetic",
+            ),
+            (
+                "test extglob pattern nested subscript",
+                format!("{base}[[ x == +(${{x/${{a[pkgrel=2]}}/w}}) ]]\n"),
+                "arithmetic",
+            ),
+            (
+                "for list pattern nested subscript",
+                format!("{base}for i in ${{x/${{a[pkgrel=2]}}/w}}; do echo $i; done\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic command pattern nested subscript",
+                format!("{base}((z=${{x/${{a[pkgrel=2]}}/w}}))\n"),
+                "arithmetic",
+            ),
+            (
+                "typeset pattern nested subscript",
+                format!("{base}typeset 'a[${{x/${{a[pkgrel=2]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "local pattern nested subscript",
+                format!("{base}package() {{\n  local 'a[${{x/${{a[pkgrel=2]}}/w}}]=99'\n}}\n"),
+                "arithmetic",
+            ),
+            (
+                "export pattern nested subscript",
+                format!("{base}export 'a[${{x/${{a[pkgrel=2]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "readonly pattern nested subscript",
+                format!("{base}readonly 'a[${{x/${{a[pkgrel=2]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "unset pattern nested subscript",
+                format!("{base}unset 'a[${{x/${{a[pkgrel=2]}}/w}}]'\n"),
+                "unset",
+            ),
+            (
+                "read pattern nested subscript",
+                format!("{base}read 'a[${{x/${{a[pkgrel=2]}}/w}}]' <<<99\n"),
+                "read",
+            ),
+            (
+                "wait pattern nested subscript",
+                format!("{base}wait -p 'a[${{x/${{a[pkgrel=2]}}/w}}]'\n"),
+                "wait",
+            ),
+            (
+                "nameref pattern nested subscript",
+                format!("{base}declare -n q='a[${{x/${{a[pkgrel=2]}}/w}}]'\n"),
+                "nameref",
+            ),
+            (
+                "declare pattern nested increment",
+                format!("{base}declare 'a[${{x/${{a[pkgrel++]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern nested prefix increment",
+                format!("{base}declare 'a[${{x/${{a[++pkgrel]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern nested compound assign",
+                format!("{base}declare 'a[${{x/${{a[pkgrel+=1]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern nested chained assign",
+                format!("{base}declare 'a[${{x/${{a[z=pkgrel=2]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern nested element assign",
+                format!("{base}declare 'a[${{x/${{a[pkgrel[0]=2]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare pattern nested quote-split assign",
+                format!("{base}declare 'a[${{x/${{a[pkg\"rel\"=2]}}/w}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "let comment command substitution subscript",
+                format!("{base}let 'z=a[pkgrel[$(echo 0 #)\necho [ >&2)]=2]'\n"),
+                "let",
+            ),
+            (
+                "test -v comment command substitution subscript",
+                format!("{base}test -v 'a[pkgrel[$(echo 0 #)\necho [ >&2)]=2]'\n"),
+                "test",
+            ),
+            (
+                "printf case command substitution subscript",
+                format!(
+                    "{base}printf -v 'a[pkgrel[$(case x in x) echo ] >&2;; esac; echo 0)]=2]' 99\n"
+                ),
+                "printf",
+            ),
+            (
+                "expansion subscript comment command substitution",
+                format!("{base}z=${{a[pkgrel[$(echo 0 #)\necho [ >&2)]=2]}}\n"),
+                "arithmetic",
+            ),
+            (
+                "test arithmetic comment command substitution operand",
+                format!("{base}[[ a[pkgrel[$(echo 0 #)\necho [ >&2)]=2] -eq 99 ]]\n"),
+                "test",
+            ),
+            (
+                "declare backquote comment subscript",
+                format!("{base}declare 'a[pkgrel[`echo 0 #)\necho [ >&2`]=2]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare heredoc tab-strip command substitution read",
+                format!("{base}declare 'a[$(cat <<-EOF\n\t0\n\tEOF\n)]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare heredoc quoted command substitution read",
+                format!("{base}declare 'a[$(cat <<'EOF'\n0\nEOF\n)]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic expansion comment command substitution",
+                format!("{base}echo $(( $(echo 1 # hi\n) + 1 ))\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic expansion command substitution output",
+                format!("{base}echo $(( $(echo pkgrel=2) ))\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic command command substitution output",
+                format!("{base}(( $(echo pkgrel=2) ))\n"),
+                "arithmetic",
+            ),
         ] {
             let error = plan_with(&pkgbuild, SRCINFO, Some("6.1")).unwrap_err();
             assert!(
@@ -5967,6 +7153,116 @@ mod tests {
             (
                 "declare escaped multibyte subscript",
                 format!("{base}declare 'a[\\é]=99'\n"),
+            ),
+            // Pattern, trim, and case-modification literal
+            // text and a nested default or indirect read in
+            // it assign nothing in a plain word either, and
+            // a command substitution inside a pattern runs
+            // in a subshell whose assignments do not persist.
+            (
+                "echo pattern assignment text read",
+                format!("{base}echo ${{x/pkgrel=2/w}}\n"),
+            ),
+            (
+                "echo trim assignment text read",
+                format!("{base}echo ${{x#pkgrel=2}}\n"),
+            ),
+            (
+                "echo case-mod assignment text read",
+                format!("{base}echo ${{x^pkgrel=2}}\n"),
+            ),
+            (
+                "echo nested default in pattern read",
+                format!("{base}echo ${{x/${{q:-pkgrel=2}}/w}}\n"),
+            ),
+            (
+                "echo pattern indirect read",
+                format!("{base}r=z\nz=q\necho ${{x/${{!r}}/w}}\n"),
+            ),
+            (
+                "echo pattern command substitution text read",
+                format!("{base}echo ${{x/$(echo pkgrel=2)/w}}\n"),
+            ),
+            (
+                "echo expansion operator read",
+                format!("{base}echo ${{x@Q}}\n"),
+            ),
+            // A comment, case construct, or heredoc inside a
+            // plain command substitution, and inside a
+            // replacement or default word the parser
+            // surfaces, is modelled: only judged arithmetic
+            // text and expansion pattern text carry the span
+            // lexer's bound.
+            (
+                "echo comment command substitution read",
+                format!("{base}echo $(echo hi # comment\n)\n"),
+            ),
+            (
+                "echo case command substitution read",
+                format!("{base}echo $(case x in x) echo hi;; *) echo bye;; esac)\n"),
+            ),
+            (
+                "echo heredoc command substitution read",
+                format!("{base}echo $(cat <<EOF\nhi\nEOF\n)\n"),
+            ),
+            (
+                "echo replacement case command substitution read",
+                format!("{base}echo ${{x/x/$(case x in x) echo w;; esac)}}\n"),
+            ),
+            (
+                "echo default case command substitution read",
+                format!("{base}echo ${{q:-$(case x in x) echo w;; esac)}}\n"),
+            ),
+            (
+                "echo pattern simple expansion read",
+                format!("{base}echo ${{x/$pkgrel=2/w}}\n"),
+            ),
+            (
+                "echo pattern single-quoted nested read",
+                format!("{base}echo ${{x/'${{a[pkgrel=2]}}'/w}}\n"),
+            ),
+            ("regex literal read", format!("{base}[[ x =~ pkgrel=2 ]]\n")),
+            (
+                "regex indirect read",
+                format!("{base}r=z\nz=x\n[[ x =~ ${{!r}} ]]\n"),
+            ),
+            // A hash inside a word, a length expansion, a
+            // `case` argument, a herestring, and an
+            // arithmetic shift inside a command substitution
+            // in judged arithmetic text are not the comment,
+            // case, or heredoc constructs outside the span
+            // lexer's bound.
+            (
+                "declare command substitution hash word read",
+                format!("{base}declare 'a[$(echo a#b >&2; echo 0)]=99'\n"),
+            ),
+            (
+                "declare command substitution length read",
+                format!("{base}declare 'a[$(echo ${{#a[@]}} >&2; echo 0)]=99'\n"),
+            ),
+            (
+                "declare command substitution case argument read",
+                format!("{base}declare 'a[$(echo case >&2; echo 0)]=99'\n"),
+            ),
+            (
+                "declare command substitution herestring read",
+                format!("{base}declare 'a[$(cat <<<0)]=99'\n"),
+            ),
+            (
+                "declare command substitution shift read",
+                format!("{base}declare 'a[$(echo $((1<<2)) >&2; echo 0)]=99'\n"),
+            ),
+            (
+                "declare command substitution arithmetic command read",
+                format!("{base}declare 'a[$( ((z=1<<2)); echo 0 )]=99'\n"),
+            ),
+            (
+                "arithmetic expansion command substitution read",
+                format!("{base}echo $(( $(echo 1) + pkgrel ))\n"),
+            ),
+            (
+                "arithmetic command command substitution read",
+                format!("{base}((z=$(echo 1) + pkgrel))\n"),
             ),
         ] {
             let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))

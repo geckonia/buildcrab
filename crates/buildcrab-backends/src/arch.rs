@@ -9408,30 +9408,46 @@ impl RecipeBackend for ArchBackend {
             });
         }
 
-        // Dependencies are installed by the engine from the
-        // declaration, so no --syncdeps/sudo; integrity checks
-        // stay on; --holdver keeps artifact names predictable
-        // from .SRCINFO. Signing is detached, after the build.
-        // The step declares a login shell once, as stock's
+        // Stock recipe_build_arch shape: prepare sources
+        // (`-so`), build (`-ef`), then the source package
+        // (`-ef --allsource`), all under the TOPDIR
+        // makepkg.conf the adapter writes (BUILDDIR/PKGDEST/
+        // PACKAGER) with PGP source verification skipped as
+        // stock skips it. Dependencies are installed by the
+        // engine from the declaration, so no --syncdeps/sudo.
+        // The steps declare a login shell once, as stock's
         // `su -` entry does; stock then sources /etc/profile
         // a second time explicitly, which is not replicated.
-        let mut args = vec!["--noconfirm".into(), "--log".into(), "--holdver".into()];
-        if stamp.is_some() {
-            args.push("-p".into());
-            args.push(STAMPED_RECIPE.into());
-        }
-        if request.checks() == Some(false) {
-            args.push("--nocheck".into());
-        }
-        let mut build_step = Step::build("makepkg", BuildCommand::new("makepkg", args)?)
-            .with_workdir(workdir(&recipe_dir)?)
-            .with_login_shell(true);
-        if let Some(jobs) = request.jobs() {
-            build_step = build_step.with_env(BTreeMap::from([(
-                "MAKEFLAGS".into(),
-                format!("-j{jobs}").into(),
-            )]));
-        }
+        let makepkg_step = |id: &str, extra: &[&str]| {
+            let mut args: Vec<String> = vec![
+                "--config".into(),
+                "../makepkg.conf".into(),
+                "--skippgpcheck".into(),
+            ];
+            if stamp.is_some() {
+                args.push("-p".into());
+                args.push(STAMPED_RECIPE.into());
+            }
+            args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+            if request.checks() == Some(false) && id != "prepare" {
+                args.push("--nocheck".into());
+            }
+            let mut env = BTreeMap::from([("LANG".into(), "C.UTF-8".into())]);
+            if let Some(jobs) = request.jobs() {
+                env.insert("MAKEFLAGS".into(), format!("-j{jobs}").into());
+            }
+            Ok::<_, BackendError>(
+                Step::build(id, BuildCommand::new("makepkg", args)?)
+                    .with_workdir(workdir(&recipe_dir)?)
+                    .with_login_shell(true)
+                    .with_env(env),
+            )
+        };
+        let build_steps = vec![
+            makepkg_step("prepare", &["-so"])?,
+            makepkg_step("makepkg", &["-ef"])?,
+            makepkg_step("allsource", &["-ef", "--allsource"])?,
+        ];
         // A stamped build declares the exact artifact names
         // makepkg produces for the declared packages, stamped
         // pkgrel included:
@@ -9448,7 +9464,7 @@ impl RecipeBackend for ArchBackend {
         // collects the debug package with the rest.
         let specs = match &stamp {
             Some(stamp) => {
-                let recipe_dir = buildcrab_core::backend::posix_path(&recipe_dir)?;
+                let recipe_dir = "usr/src/packages/ARCHPKGS".to_owned();
                 let mut specs = packages
                     .iter()
                     .map(|package| {
@@ -9509,10 +9525,7 @@ impl RecipeBackend for ArchBackend {
             None => vec![
                 ArtifactSpec::new(
                     "pkg.tar.zst",
-                    format!(
-                        "{}/*.pkg.tar.zst",
-                        buildcrab_core::backend::posix_path(&recipe_dir)?
-                    ),
+                    "usr/src/packages/ARCHPKGS/*.pkg.tar.zst".to_owned(),
                 )
                 .map_err(|error| BackendError::Unsupported(error.to_string()))?,
             ],
@@ -9521,7 +9534,7 @@ impl RecipeBackend for ArchBackend {
             .with_install(install)
             .with_config_files(config_files)
             .with_staging(staging)
-            .with_build_steps(vec![build_step])
+            .with_build_steps(build_steps)
             .with_artifact_specs(specs);
         let plan = buildcrab_core::sccache::apply(plan, request)?;
         plan.validate()?;
@@ -9990,15 +10003,22 @@ mod tests {
             Some("6.1"),
         )
         .unwrap();
-        let step = &plan.build_steps()[0];
+        let ids: Vec<&str> = plan
+            .build_steps()
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(ids, ["prepare", "makepkg", "allsource"]);
+        let step = &plan.build_steps()[1];
         assert_eq!(
             step.command.args(),
             [
-                "--noconfirm",
-                "--log",
-                "--holdver",
+                "--config",
+                "../makepkg.conf",
+                "--skippgpcheck",
                 "-p",
-                "PKGBUILD.buildcrab-stamped"
+                "PKGBUILD.buildcrab-stamped",
+                "-ef"
             ]
         );
         // Login shell declared once; no explicit profile source.
@@ -10034,8 +10054,8 @@ mod tests {
         assert_eq!(
             patterns,
             [
-                "SOURCES/hello-1.0-6.1-x86_64.pkg.tar.zst",
-                "SOURCES/hello-debug-1.0-6.1-x86_64.pkg.tar.zst"
+                "usr/src/packages/ARCHPKGS/hello-1.0-6.1-x86_64.pkg.tar.zst",
+                "usr/src/packages/ARCHPKGS/hello-debug-1.0-6.1-x86_64.pkg.tar.zst"
             ]
         );
         assert!(plan.artifact_specs()[0].required());
@@ -10073,10 +10093,10 @@ mod tests {
         assert_eq!(
             patterns,
             [
-                "SOURCES/hello-2:1.0-6.1-any.pkg.tar.zst",
-                "SOURCES/hello-tools-2:1.0-6.1-any.pkg.tar.zst",
-                "SOURCES/hello-debug-2:1.0-6.1-any.pkg.tar.zst",
-                "SOURCES/hello-debug-2:1.0-6.1-x86_64.pkg.tar.zst"
+                "usr/src/packages/ARCHPKGS/hello-2:1.0-6.1-any.pkg.tar.zst",
+                "usr/src/packages/ARCHPKGS/hello-tools-2:1.0-6.1-any.pkg.tar.zst",
+                "usr/src/packages/ARCHPKGS/hello-debug-2:1.0-6.1-any.pkg.tar.zst",
+                "usr/src/packages/ARCHPKGS/hello-debug-2:1.0-6.1-x86_64.pkg.tar.zst"
             ]
         );
     }
@@ -10098,7 +10118,10 @@ mod tests {
                 .any(|arg| arg.as_literal() == Some("-p"))
         );
         assert!(plan.build_steps()[0].login_shell);
-        assert_eq!(plan.artifact_specs()[0].pattern(), "SOURCES/*.pkg.tar.zst");
+        assert_eq!(
+            plan.artifact_specs()[0].pattern(),
+            "usr/src/packages/ARCHPKGS/*.pkg.tar.zst"
+        );
     }
 
     #[test]
@@ -20015,8 +20038,14 @@ mod tests {
             assert_eq!(
                 specs,
                 [
-                    ("SOURCES/hello-1.0-6.1-x86_64.pkg.tar.zst", true),
-                    ("SOURCES/hello-debug-1.0-6.1-x86_64.pkg.tar.zst", false),
+                    (
+                        "usr/src/packages/ARCHPKGS/hello-1.0-6.1-x86_64.pkg.tar.zst",
+                        true
+                    ),
+                    (
+                        "usr/src/packages/ARCHPKGS/hello-debug-1.0-6.1-x86_64.pkg.tar.zst",
+                        false
+                    ),
                 ]
             );
         }

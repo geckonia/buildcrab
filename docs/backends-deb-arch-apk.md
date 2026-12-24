@@ -49,10 +49,20 @@ only; every direct arithmetic-evaluating text position
 `[[ ... ]]` comparison operand, a test `-v` operand
 subscript in every spelling, an expansion subscript,
 offset, or length, an array or assignment subscript, a
-quoted declaration assignment subscript, and a string
+declaration assignment subscript, and a string
 literal inside an arithmetic context) is judged on its
 literal text and refuses a direct assignment to
-`pkgrel` or an indirect expansion; and no continuation
+`pkgrel` or an indirect expansion, a subscript judged
+on its full source text rather than the parser's
+truncated index node so a nested subscript assignment
+refuses in every subscript position, a comment, heredoc,
+or case construct inside a command substitution in
+judged arithmetic or pattern text refusing while a
+herestring there (a `#` word directly against the
+operator included) stays modelled, and a valid indirect
+read in a pattern part staying modelled while an
+indirect form bash rejects outright there refuses; and
+no continuation
 splits a word anywhere. A builtin outside the modelled
 set (`eval`, a sourced file, `trap`, `alias`, `exec`,
 `coproc`, `enable`, `history`, `fc`, `bind`, `compgen`,

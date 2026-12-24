@@ -92,8 +92,8 @@ attached-option and char-class spellings included — equivalence,
 collating, and POSIX classes among them, an unrecognized POSIX
 class name matching nothing so its negation matches, and a
 multi-character or empty equivalence or collating class, a
-non-ASCII equivalence class, and a range with a non-ASCII bound
-refusing fail-closed — judged as the union of exact matching
+non-ASCII equivalence class, and a range with a non-ASCII or
+collating bound refusing fail-closed — judged as the union of exact matching
 (`nocaseglob` off in the C locale, where a negated class naming
 the other case matches and an equivalence class matches only its
 own character) and case-insensitive matching (`nocaseglob` on,
@@ -104,7 +104,12 @@ match in either mode (`pkgre[x]`, `pkgre[!l]`, `pkgre[[.].]]`,
 `other[0]`) stays modelled, a declaration name word the parser
 cannot parse (`declare pkgre[[.].]]`) refusing under the parse
 bound, and an assignment-like declaration or nameref value word
-is not pathname-expanded. `PS4` is prompt-expanded
+is not pathname-expanded. An option word in `printf`, `wait`,
+`jobs`, or `test` whose pattern can match the assigning option
+form (`printf [-]vpkgrel 2`, `wait [-]ppkgrel`, `jobs [-]x`,
+`test [-]v`) refuses the same way, because bash
+pathname-expands it before the builtin parses its options.
+`PS4` is prompt-expanded
 for every modelled xtrace line, so a literal value assigned to it is
 judged as prompt-expansion text and an expansion there assigning
 `pkgrel` refuses; `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`,

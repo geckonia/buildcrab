@@ -9760,6 +9760,106 @@ mod tests {
                 "RANDOM",
             ),
             (
+                "glob printf redirect target",
+                format!("{base}printf >/dev/null -v pkgre[l] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf command prefix",
+                format!("{base}command printf -v pkgre[l] 2\n"),
+                "printf",
+            ),
+            (
+                "glob unset option name",
+                format!("{base}unset -v pkgre[l]\n"),
+                "unset",
+            ),
+            (
+                "glob unset dashdash name",
+                format!("{base}unset -- pkgre[l]\n"),
+                "unset",
+            ),
+            (
+                "glob declare redirect prompt name",
+                format!("{base}declare >/dev/null PS[4]\n"),
+                "declaration",
+            ),
+            (
+                "prompt in package assignment",
+                format!("{base}package() {{\n  PS4='$((pkgrel=2)) '\n  set -x\n  :\n}}\n"),
+                "PS4",
+            ),
+            (
+                "prompt declare global in package",
+                format!("{base}package() {{\n  declare -g PS4='$((pkgrel=2)) '\n}}\n"),
+                "PS4",
+            ),
+            (
+                "prompt read array target",
+                format!("{base}read -a PS4 <<<x\n"),
+                "PS4",
+            ),
+            (
+                "prompt select variable",
+                format!("{base}select PS4 in x; do break; done <<<1\n"),
+                "refusing",
+            ),
+            (
+                "prompt element assign-default",
+                format!("{base}: ${{PS4[0]:='$((pkgrel=2)) '}}\n"),
+                "PS4",
+            ),
+            (
+                "prompt concatenated value",
+                format!("{base}PS4='$((pkgrel''=2)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt ansi-c value",
+                format!("{base}PS4=$'$((pkgrel=2)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "prompt ternary",
+                format!("{base}PS4='$((1?pkgrel=2:0)) '\nset -x\n:\n"),
+                "PS4",
+            ),
+            (
+                "integer in package assignment",
+                format!("{base}package() {{\n  RANDOM='pkgrel=2'\n}}\n"),
+                "RANDOM",
+            ),
+            (
+                "integer concatenated value",
+                format!("{base}RANDOM='pkg'rel=2\n"),
+                "RANDOM",
+            ),
+            (
+                "integer translated value",
+                format!("{base}RANDOM=$\"pkgrel=2\"\n"),
+                "RANDOM",
+            ),
+            (
+                "integer ternary",
+                format!("{base}RANDOM='1?pkgrel=2:0'\n"),
+                "RANDOM",
+            ),
+            (
+                "integer element printf target",
+                format!("{base}printf -v 'RANDOM[0]' '%s' 'pkgrel=2'\n"),
+                "RANDOM",
+            ),
+            (
+                "nameref quoted prompt target",
+                format!("{base}declare -n 'r=PS4'\nr='$((pkgrel=2)) '\n"),
+                "PS4",
+            ),
+            (
+                "nameref element prompt target",
+                format!("{base}declare -n r='PS4[0]'\n"),
+                "PS4",
+            ),
+            (
                 "prompt assignment",
                 format!("{base}PS4='$((pkgrel=2)) '\nset -x\n:\nset +x\n"),
                 "PS4",

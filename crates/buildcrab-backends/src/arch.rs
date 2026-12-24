@@ -9227,7 +9227,16 @@ impl RecipeBackend for ArchBackend {
             release: None,
             arches: &["x86_64"],
             mode: ExecutionMode::EngineRoot,
-            waived_differences: &[],
+            waived_differences: &[
+                "pkgrel scheduler stamp: engine stamps the incarnation, stock leaves the recipe pkgrel (openSUSE/obs-build#984 parity-compat); engine stamp pinned to its _buildenv release",
+                "scheduler release incarnation (counter and bcnt) in binary names and modelled meta fields",
+                "_statistics values and download subtree, shape compared and domain-checked per arm",
+                "_buildenv content beyond presence and per-arm identity checks",
+                "build log text beyond canonical stage markers",
+                "makepkg.conf PACKAGER worker hostname",
+                "arch builddate and packager meta fields",
+                "payload mtimes",
+            ],
         };
         static CLAIMED: &[Claimed] = &[Claimed {
             format: "arch",

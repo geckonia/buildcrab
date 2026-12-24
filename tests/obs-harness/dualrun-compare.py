@@ -1824,10 +1824,9 @@ def buildenv_problems_and_stamp(snap, expected):
             or release_incarnation(pkgrel)[0] is None
             for pkgrel in arch_pkgrels
         )
+        excess = releases - {values["release"]}
         if (slotted and slotted != {values["release"]}) or (
-            releases
-            and not releases <= {values["release"]}
-            and not arch_ok
+            excess and not excess <= arch_pkgrels
         ) or not arch_ok or missing:
             problems.append(
                 f"_buildenv release {values['release']!r} does "
@@ -4598,7 +4597,7 @@ def compare(
         for name, _version, release, _required in \
                 stamped_artifacts(engine["binaries"]):
             if binary_format(name) == "arch" and (
-                engine_stamp is None or release != engine_stamp
+                engine_stamp is not None and release != engine_stamp
             ):
                 diffs.append(
                     f"engine arch pkgrel is not the scheduler "
@@ -5066,8 +5065,16 @@ def compare(
                     name.rsplit("_", 2)[0] for name in artifacts
                 )
             elif backend == "arch":
-                listed = sorted(
+                # makepkg's Finished making line names the
+                # pkgbase once, split packages included; the
+                # listed artifacts pin the split set itself.
+                listed_names = sorted(
                     name.rsplit("-", 3)[0] for name in artifacts
+                )
+                listed = (
+                    [source_package(package)]
+                    if source_package(package) in listed_names
+                    else listed_names
                 )
             else:
                 listed = sorted(

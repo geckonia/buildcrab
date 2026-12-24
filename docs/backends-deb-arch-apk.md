@@ -2,22 +2,28 @@
 
 Contract for the deb, Arch, and apk backends in
 `crates/buildcrab-backends/`. Declaration and build plans are
-implemented and registered with the engine orchestrator; claimed
-entries are empty, so real builds refuse at init until a dual-run
-corpus is clean.
+implemented and registered with the engine orchestrator. Arch
+on Arch Linux x86_64 is claimed on its dual-run corpus; deb
+and apk claimed entries are empty, so their real builds
+refuse at init until a dual-run corpus is clean.
 
 One shape, mirroring rpm: narrow declaration through a
 dedicated parser where a static declaration format exists, and
 the distro's own build tool inside the engine-prepared root.
 The engine owns isolation, dependency installation, and
-artifact return. No shell recipe is evaluated; the one
-parse is the Arch release stamp below, judged by a
-dedicated bash parser and never evaluated.
+artifact return. No shell recipe is evaluated; the Arch
+parses are the literal declaration and the release stamp
+below, judged by a dedicated bash parser and never
+evaluated. OBS rejects dotfile source names, so an OBS arch
+package carries no `.SRCINFO`: declaration reads the literal
+PKGBUILD metadata assignments and refuses a non-literal
+value, a duplicate, or an assignment outside the modelled
+top level and package bodies, naming the variable.
 
 | | Declaration | Build in prepared root | Artifacts |
 |---|---|---|---|
 | deb | `debian/control` or `.dsc` via `deb822-lossless` crate (Apache-2.0), Debian versions via `debversion` crate (Apache-2.0) | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes`; `.dsc` first extracts with `dpkg-source --extract`; a stamped `.dsc` builds source-inclusive with `-sa` | `*.deb` required, `*.changes`/`*.dsc` optional beside the source root; a stamped build declares the exact stamped `.deb`/`.changes`/`.dsc`/source-tarball names, all required |
-| arch | `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) | `makepkg --noconfirm --log --holdver`, plus `-p PKGBUILD.buildcrab-stamped` when a release stamp applies | `*.pkg.tar.zst` beside the staged recipe; exact stamped names plus an exact optional debug-package name when a release stamp applies |
+| arch | literal PKGBUILD assignments via `tree-sitter-bash`, or `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) when present | stock shape: tar-extract preinstall, one chroot `pacman -U` transaction, then `makepkg --config ../makepkg.conf --skippgpcheck` prepare/build/allsource, plus `-p PKGBUILD.buildcrab-stamped` when a release stamp applies | `ARCHPKGS/*.pkg.tar.zst`; exact stamped names plus an exact optional debug-package name when a release stamp applies |
 | apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | engine installs the caller-resolved closure as root (`apk --root <root> add --allow-untrusted --no-network --no-progress ./deps/...`, preinstall first; install steps run on the host, not chrooted, so `--root` names the prepared root as the executor sees it), then `abuild-keygen -a -n` and `abuild -m` (sources recipe, builds, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
 
 Arch honours the `release` request field as a pkgrel stamp:
@@ -436,13 +442,15 @@ a target-architecture root; cross-building is unsupported.
 Install steps run as root; builds run as a non-root builder
 user (makepkg/abuild refuse root).
 
-Executor deployment is an open blocker, not decided here: the
-binary runs steps in-root, the per-step container executor is
-library-only, and a root engine refuses build-user steps
-because it cannot clear supplementary groups (`setgroups`)
-before dropping identity. A claimed deb/Arch/apk build needs one
-shape proven end to end — root install steps, then build-user
-build steps, in one plan.
+Executor deployment for deb/apk is an open blocker, not
+decided here: the binary runs steps in-root, the per-step
+container executor is library-only, and a root engine
+refuses build-user steps because it cannot clear
+supplementary groups (`setgroups`) before dropping
+identity. The claimed Arch build proves the shape end to
+end on the OBS surface — root install steps, then
+build-user build steps, in one plan; a claimed deb/apk
+build needs the same proof.
 
 The parser crates pull a large transitive tree (alpm-srcinfo
 includes its PKGBUILD bridge, unused here); that is the price

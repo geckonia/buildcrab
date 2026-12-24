@@ -5191,6 +5191,20 @@ fn prepare_root(context: &BuildContext, recipe: &Recipe) -> Result<(), String> {
         }
     }
     ensure_dir_no_symlink(root, Path::new("home/abuild"))?;
+    if recipe.build_type == BuildType::Arch {
+        // Stock recipe_setup_arch writes TOPDIR/makepkg.conf
+        // (collected with the binaries) and builds under it:
+        // BUILDDIR/PKGDEST under TOPDIR, PACKAGER naming the
+        // worker host.
+        let host = &context.host;
+        let contents = format!(
+            "source /etc/makepkg.conf\n\
+             BUILDDIR={TOPDIR}/BUILD\n\
+             PKGDEST={TOPDIR}/ARCHPKGS\n\
+             PACKAGER=\"{host} <abuild@{host}>\"\n"
+        );
+        write_file_no_symlink(&root.join(TOPDIR).join("makepkg.conf"), contents.as_bytes())?;
+    }
     let marker = root.join(ENGINE_MARKER);
     match fs::symlink_metadata(&marker) {
         Ok(_) => {

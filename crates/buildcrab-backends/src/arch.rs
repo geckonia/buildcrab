@@ -975,9 +975,20 @@ fn command_text_unlexable(text: &str, start: usize, end: usize) -> bool {
     while index < end {
         let byte = bytes[index];
         if byte == b'\\' {
-            index += 2;
-            command_position = false;
-            previous = Some(b'x');
+            // A continuation is removed: it neither
+            // ends the command position nor separates
+            // the words around it, so a case construct,
+            // heredoc, or comment after one is judged
+            // where bash reads it.
+            if bytes.get(index + 1) == Some(&b'\n') {
+                index += 2;
+            } else if bytes.get(index + 1) == Some(&b'\r') && bytes.get(index + 2) == Some(&b'\n') {
+                index += 3;
+            } else {
+                index += 2;
+                command_position = false;
+                previous = Some(b'x');
+            }
             continue;
         }
         if let Some((_, opener)) = span_opener(text, index, false) {
@@ -1154,10 +1165,21 @@ fn command_text_unlexable(text: &str, start: usize, end: usize) -> bool {
 /// span whose output or decoded value carries into the
 /// arithmetic (`$(echo pkgrel\[0\]=2)`,
 /// `$'pkgrel\[0\]=2'` in an array subscript). A
-/// continuation between the subscript and its operator
-/// (`[pkgrel[0] \\\n = 2]`) is whitespace bash removes
-/// before arithmetic evaluation and normalises the
-/// same way.
+/// continuation is removed entirely, as bash removes
+/// it, joining the surrounding text: between the
+/// subscript and its operator
+/// (`[pkgrel[0] \\\n = 2]`, where the space already
+/// present stays) and inside a quoted string or
+/// substitution span splitting the name or operator
+/// (`"pkg\\\nrel[0]=2"`, `"pkgrel[0]+\\\n=2"`). An
+/// ANSI-C quoted part is decoded to the characters
+/// bash word-expands before arithmetic evaluation
+/// (`$'pkgrel\x5b0\x5d=2'` in an array subscript is
+/// `pkgrel[0]=2`), so an encoded assignment spelling
+/// is judged as the assignment it is. Encoding only
+/// a command interprets (a `printf` format escape) is
+/// computed command output, the residual named in
+/// `stamp_pkgrel`, and is not decoded here.
 /// Expansion pattern literal text is masked before
 /// this runs, so a pattern bracket spelling there
 /// stays masked. Quotes inside a substitution span
@@ -1182,10 +1204,8 @@ fn normalise_arithmetic_text_inner(text: &str, depth: usize, strip_quotes: bool)
     while index < bytes.len() {
         if bytes[index] == b'\\' && index + 1 < bytes.len() {
             if bytes[index + 1] == b'\n' {
-                normalised.push(' ');
                 index += 2;
             } else if bytes[index + 1] == b'\r' && bytes.get(index + 2) == Some(&b'\n') {
-                normalised.push(' ');
                 index += 3;
             } else if matches!(bytes[index + 1], b'[' | b']') {
                 normalised.push(bytes[index + 1] as char);
@@ -1214,17 +1234,106 @@ fn normalise_arithmetic_text_inner(text: &str, depth: usize, strip_quotes: bool)
         if !(quote && strip_quotes) {
             normalised.push_str(&text[index..index + opener]);
         }
-        normalised.push_str(&normalise_arithmetic_text_inner(
-            &text[index + opener..span_end - 1],
-            depth + 1,
-            false,
-        ));
+        if kind == SpanKind::AnsiCQuote {
+            normalised.push_str(&decode_ansi_c(&text[index + opener..span_end - 1]));
+        } else {
+            normalised.push_str(&normalise_arithmetic_text_inner(
+                &text[index + opener..span_end - 1],
+                depth + 1,
+                false,
+            ));
+        }
         if !(quote && strip_quotes) {
             normalised.push_str(&text[span_end - 1..span_end]);
         }
         index = span_end;
     }
     normalised
+}
+
+/// The characters an ANSI-C quoted part word-expands
+/// to, for judgement: hex, octal, and unicode escapes
+/// decode to the character they name, a named escape
+/// to its control character, and any other escaped
+/// character to itself (the arithmetic evaluation of
+/// the decoded string reads `\[` as the bracket it
+/// escapes). A continuation joins the surrounding
+/// text. A malformed escape decodes to a replacement
+/// character, which spells no name or operator, rather
+/// than guessing a character bash would not produce.
+fn decode_ansi_c(content: &str) -> String {
+    let mut decoded = String::with_capacity(content.len());
+    let mut chars = content.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            decoded.push(ch);
+            continue;
+        }
+        let Some(escape) = chars.next() else {
+            decoded.push('\\');
+            break;
+        };
+        match escape {
+            '\n' => {}
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            'a' => decoded.push('\u{7}'),
+            'b' => decoded.push('\u{8}'),
+            'e' | 'E' => decoded.push('\u{1b}'),
+            'f' => decoded.push('\u{c}'),
+            'n' => decoded.push('\n'),
+            'r' => decoded.push('\r'),
+            't' => decoded.push('\t'),
+            'v' => decoded.push('\u{b}'),
+            'c' => {
+                chars.next();
+                decoded.push('\u{1}');
+            }
+            'x' | 'u' | 'U' => {
+                let digits = match escape {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
+                let mut value = 0u32;
+                let mut taken = 0;
+                while taken < digits && chars.peek().is_some_and(|next| next.is_ascii_hexdigit()) {
+                    value = value * 16 + chars.next().unwrap().to_digit(16).unwrap();
+                    taken += 1;
+                }
+                // A unicode escape names its character
+                // only at full width; a short one is a
+                // different code point, not the bracket
+                // or letter its digits suggest.
+                let full = escape == 'x' && taken > 0 || taken == digits;
+                match full.then(|| char::from_u32(value)).flatten() {
+                    Some(named) if named.is_ascii() => decoded.push(named),
+                    _ => decoded.push('\u{fffd}'),
+                }
+            }
+            '0'..='7' => {
+                let mut value = escape.to_digit(8).unwrap();
+                for _ in 0..2 {
+                    match chars.peek().and_then(|next| next.to_digit(8)) {
+                        Some(digit) => {
+                            value = value * 8 + digit;
+                            chars.next();
+                        }
+                        None => break,
+                    }
+                }
+                match char::from_u32(value) {
+                    Some(named) if named.is_ascii() => decoded.push(named),
+                    _ => decoded.push('\u{fffd}'),
+                }
+            }
+            other => decoded.push(other),
+        }
+    }
+    decoded
 }
 
 /// Whether `text` assigns `pkgrel` through an operator
@@ -1745,8 +1854,23 @@ impl Scan<'_> {
                 continue;
             }
             if byte == b'\\' {
-                index += 2;
-                boundary = false;
+                // A continuation is removed, not a word
+                // character: the boundary state before it
+                // stands, so an element after it
+                // (`b=(x \\\n[pkgrel=2]=99)`) is judged
+                // as the element bash evaluates. An
+                // escaped space or other escaped
+                // character joins the word instead.
+                if bytes.get(index + 1) == Some(&b'\n') {
+                    index += 2;
+                } else if bytes.get(index + 1) == Some(&b'\r')
+                    && bytes.get(index + 2) == Some(&b'\n')
+                {
+                    index += 3;
+                } else {
+                    index += 2;
+                    boundary = false;
+                }
                 continue;
             }
             if span_opener(text, index, false).is_some() {
@@ -1788,6 +1912,46 @@ impl Scan<'_> {
         }
     }
 
+    /// The words one redirect node carries past its
+    /// destination: a file redirect's second and later
+    /// destination words and a heredoc redirect's
+    /// argument words are the command's following words
+    /// (`time >/dev/null a[pkgrel=2]=99`,
+    /// `printf <<EOF -v pkgrel x`), not destinations.
+    fn redirect_extra_words<'t>(&self, node: tree_sitter::Node<'t>) -> Vec<tree_sitter::Node<'t>> {
+        match node.kind() {
+            "file_redirect" => {
+                let mut cursor = node.walk();
+                node.children_by_field_name("destination", &mut cursor)
+                    .skip(1)
+                    .collect()
+            }
+            "heredoc_redirect" => self.arguments(node),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The command a redirected statement's trailing
+    /// words belong to, through a negation, a pipeline
+    /// or list's last command, and a nested redirected
+    /// statement's body.
+    fn redirect_target<'t>(&self, node: tree_sitter::Node<'t>) -> tree_sitter::Node<'t> {
+        match node.kind() {
+            "negated_command" => self
+                .named_children(node)
+                .first()
+                .map_or(node, |child| self.redirect_target(*child)),
+            "pipeline" | "list" => self
+                .named_children(node)
+                .last()
+                .map_or(node, |child| self.redirect_target(*child)),
+            "redirected_statement" => node
+                .child_by_field_name("body")
+                .map_or(node, |body| self.redirect_target(body)),
+            _ => node,
+        }
+    }
+
     /// Walk the tree in source order, refusing the first
     /// construct outside the modelled shape. The traversal
     /// is iterative with an explicit stack and a depth
@@ -1795,8 +1959,16 @@ impl Scan<'_> {
     /// syntax instead of overflowing the call stack. A
     /// node kind outside the modelled list refuses.
     fn walk(&mut self, root: tree_sitter::Node<'_>) -> Result<(), BackendError> {
-        let mut stack = vec![(root, "", Ctx::default(), 0usize)];
-        while let Some((node, parent, ctx, depth)) = stack.pop() {
+        // The last stack element carries the words a
+        // redirect interleaves into a command
+        // (`declare >/dev/null pkgrel=2`,
+        // `time >/dev/null a[pkgrel=2]=99`): the parser
+        // surfaces them as extra redirect destinations,
+        // not arguments, and bash runs them as the
+        // command's words all the same, so they travel
+        // with the command node they belong to.
+        let mut stack = vec![(root, "", Ctx::default(), 0usize, Vec::new())];
+        while let Some((node, parent, ctx, depth, mut extra_words)) = stack.pop() {
             if depth > 256 {
                 return Err(self.refuse("in a recipe with unmodelled shell syntax"));
             }
@@ -1808,17 +1980,57 @@ impl Scan<'_> {
                     // The definition names the function, it
                     // does not run it: `source() { ... }`
                     // sources nothing. The name is a
-                    // modelled command word and only the
-                    // body is scanned.
+                    // modelled command word; the body and
+                    // the definition's redirects are
+                    // scanned, because a redirect word is
+                    // expanded when the function runs
+                    // (`package() { true; } >${a[pkgrel=2]}`).
+                    // A word after a definition redirect is
+                    // not bash syntax and refuses.
                     if let Some(name) = node.child_by_field_name("name")
                         && !is_command_word(self.text(name))
                     {
                         return Err(self.refuse("assigned through an unmodelled command word"));
                     }
-                    if let Some(body) = node.child_by_field_name("body") {
-                        stack.push((body, node.kind(), ctx, depth + 1));
+                    for child in self.named_children(node) {
+                        if matches!(child.kind(), "file_redirect" | "heredoc_redirect")
+                            && !self.redirect_extra_words(child).is_empty()
+                        {
+                            return Err(self.refuse("in a recipe with unmodelled shell syntax"));
+                        }
+                        if child.kind() != "word" {
+                            stack.push((child, node.kind(), ctx, depth + 1, Vec::new()));
+                        }
                     }
                     continue;
+                }
+                "redirected_statement" => {
+                    // Words after a redirect destination
+                    // are the body command's words
+                    // (`printf >/dev/null -v pkgrel x`),
+                    // however the parser surfaces them.
+                    // They belong to a command, declaration,
+                    // or unset body, through a negation or
+                    // a pipeline's last command; a trailing
+                    // word after a compound, conditional,
+                    // loop, case, subshell, or test body is
+                    // not bash syntax and refuses instead
+                    // of stamping a shape bash rejects.
+                    extra_words = self
+                        .children(node)
+                        .iter()
+                        .flat_map(|child| self.redirect_extra_words(*child))
+                        .collect();
+                    if !extra_words.is_empty() {
+                        let body = node.child_by_field_name("body");
+                        let target = body.map(|body| self.redirect_target(body));
+                        if !matches!(
+                            target.map(|target| target.kind()),
+                            Some("command" | "declaration_command" | "unset_command")
+                        ) {
+                            return Err(self.refuse("in a recipe with unmodelled shell syntax"));
+                        }
+                    }
                 }
                 // ANSI-C, translated, and indirect forms in
                 // value and argument position are modelled
@@ -2025,22 +2237,26 @@ impl Scan<'_> {
                         .first()
                         .map(|child| self.text(*child).to_owned())
                         .unwrap_or_default();
-                    let args: Vec<_> = self
+                    let mut args: Vec<_> = self
                         .named_children(node)
                         .into_iter()
+                        .chain(extra_words.iter().copied())
                         .filter(|arg| !self.is_fd_alloc_arg(*arg))
                         .collect();
+                    args.sort_by_key(|arg| arg.start_byte());
                     self.check_declaration(&keyword, &args)?;
                 }
                 "unset_command" => {
-                    let args: Vec<_> = self
+                    let mut args: Vec<_> = self
                         .named_children(node)
                         .into_iter()
+                        .chain(extra_words.iter().copied())
                         .filter(|arg| !self.is_fd_alloc_arg(*arg))
                         .collect();
+                    args.sort_by_key(|arg| arg.start_byte());
                     self.check_unset(&args)?;
                 }
-                "command" => self.check_command(node)?,
+                "command" => self.check_command(node, &extra_words)?,
                 "for_statement" => {
                     if let Some(variable) = node.child_by_field_name("variable") {
                         if !is_identifier(self.text(variable)) {
@@ -2103,7 +2319,24 @@ impl Scan<'_> {
                     "negated_command" => child_ctx.negated = true,
                     _ => {}
                 }
-                framed.push((child, node.kind(), child_ctx, depth + 1));
+                // Redirect words travel to the body
+                // command they belong to: the redirected
+                // statement's body, then through a
+                // negation or a pipeline's last command.
+                let target = self.redirect_target(node);
+                let child_extra = if !extra_words.is_empty()
+                    && matches!(
+                        node.kind(),
+                        "redirected_statement" | "negated_command" | "pipeline" | "list"
+                    )
+                    && child.start_byte() <= target.start_byte()
+                    && target.end_byte() <= child.end_byte()
+                {
+                    extra_words.clone()
+                } else {
+                    Vec::new()
+                };
+                framed.push((child, node.kind(), child_ctx, depth + 1, child_extra));
             }
             stack.extend(framed.into_iter().rev());
         }
@@ -2235,11 +2468,17 @@ impl Scan<'_> {
     /// name and stays modelled.
     fn check_arithmetic(&self, node: tree_sitter::Node<'_>) -> Result<(), BackendError> {
         let names_pkgrel = |text: &str| {
-            let normalised: String = text
+            // The same normalisation judged arithmetic
+            // text gets: quotes stripped, escaped
+            // brackets and ANSI-C escapes decoded, and
+            // a continuation removed joining the name
+            // (`++"pkg\\\nrel"` in a C-style for header,
+            // where no whole-text judgement runs).
+            let normalised = normalise_arithmetic_text(text);
+            let normalised: String = normalised
                 .chars()
                 .filter(|ch| !matches!(ch, '"' | '\''))
                 .collect();
-            let normalised = normalised.replace("\\[", "[").replace("\\]", "]");
             let normalised = normalised.trim();
             normalised == "pkgrel" || normalised.starts_with("pkgrel[")
         };
@@ -2786,7 +3025,14 @@ impl Scan<'_> {
     /// the header refuse naming the shape. Ordinary
     /// external commands and argument words are modelled:
     /// a child process cannot assign a shell variable.
-    fn check_command(&self, node: tree_sitter::Node<'_>) -> Result<(), BackendError> {
+    /// Words a redirect interleaves into the command
+    /// (`extra_words`) are its words in source order,
+    /// judged the same way its arguments are.
+    fn check_command(
+        &self,
+        node: tree_sitter::Node<'_>,
+        extra_words: &[tree_sitter::Node<'_>],
+    ) -> Result<(), BackendError> {
         let Some(name_node) = node.child_by_field_name("name") else {
             return Ok(());
         };
@@ -2806,11 +3052,41 @@ impl Scan<'_> {
                 })
         });
         let mut name = self.command_name(name_node)?;
-        let args: Vec<_> = self
+        // The command's words in source order: its
+        // arguments and the words a redirect interleaves
+        // past its destination, each marked when it
+        // follows a redirect. A `time` option is an
+        // option only before any redirect
+        // (`time -p >/dev/null a[pkgrel=2]=99` assigns;
+        // `time >/dev/null -p a[pkgrel=2]=99` runs a
+        // command named `-p`), while a builtin's
+        // options are its arguments wherever the
+        // redirect sits.
+        let first_redirect = self
+            .children(node)
+            .iter()
+            .filter(|child| {
+                matches!(
+                    child.kind(),
+                    "file_redirect" | "heredoc_redirect" | "herestring_redirect"
+                )
+            })
+            .map(|child| child.start_byte())
+            .min();
+        let mut words: Vec<_> = self
             .arguments(node)
             .into_iter()
-            .filter(|arg| !self.is_fd_alloc_arg(*arg))
+            .map(|arg| {
+                (
+                    arg,
+                    first_redirect.is_some_and(|redirect| arg.start_byte() > redirect),
+                )
+            })
+            .chain(extra_words.iter().map(|arg| (*arg, true)))
+            .filter(|(arg, _)| !self.is_fd_alloc_arg(*arg))
             .collect();
+        words.sort_by_key(|(arg, _)| arg.start_byte());
+        let (args, after_redirect): (Vec<_>, Vec<_>) = words.into_iter().unzip();
         let mut offset = 0;
         let mut allow_time = true;
         loop {
@@ -2846,7 +3122,7 @@ impl Scan<'_> {
                     allow_time = false;
                 }
                 "time" if allow_time => {
-                    while offset < args.len() {
+                    while offset < args.len() && !after_redirect[offset] {
                         let Some(text) = self.literal_arg(args[offset]) else {
                             break;
                         };
@@ -2870,39 +3146,32 @@ impl Scan<'_> {
                     // `time FOO=1 true` is an environment
                     // prefix for the command and assigns
                     // nothing in the shell, subscript
-                    // included. A quoted or escape-quoted
-                    // assignment-shaped word is a command
-                    // name, not an assignment, and is
-                    // judged as one below.
-                    // An assignment word with a subscript
-                    // surfaces as a concatenation of plain
-                    // word fragments; a quoted or
-                    // escape-quoted fragment makes it a
-                    // command name instead.
-                    let unquoted_assignment = |node: tree_sitter::Node<'_>| {
-                        fn plain(scan: &Scan<'_>, node: tree_sitter::Node<'_>) -> bool {
-                            match node.kind() {
-                                "word" | "number" => true,
-                                "concatenation" => scan
-                                    .named_children(node)
-                                    .iter()
-                                    .all(|child| plain(scan, *child)),
-                                _ => false,
-                            }
-                        }
-                        plain(self, node) && is_assignment_word(self.text(node))
-                    };
+                    // included. Bash recognises an
+                    // assignment word by its unquoted name,
+                    // subscript brackets, and operator in
+                    // the source text: a quoted value or
+                    // subscript part still assigns
+                    // (`time a[pkgrel=2]='99'`,
+                    // `time a["pkgrel=2"]=99`,
+                    // `time pkgrel='2'`), wherever a
+                    // redirect interleaves it, while a
+                    // wholly quoted or escaped name or
+                    // operator (`time 'a[pkgrel=2]=99'`,
+                    // `time a'[pkgrel=2]=99'`) is a command
+                    // name bash tries to execute and
+                    // assigns nothing in the shell.
                     let mut assignments: Vec<&str> = Vec::new();
-                    while offset < args.len() && unquoted_assignment(args[offset]) {
+                    while offset < args.len()
+                        && assignment_word_name(self.text(args[offset])).is_some()
+                    {
                         assignments.push(self.text(args[offset]));
                         offset += 1;
                     }
                     if !assignments.is_empty() {
-                        if assignments.iter().any(|text| {
-                            text.starts_with("pkgrel=")
-                                || text.starts_with("pkgrel+=")
-                                || text.starts_with("pkgrel[")
-                        }) {
+                        if assignments
+                            .iter()
+                            .any(|text| assignment_word_name(text) == Some("pkgrel"))
+                        {
                             return Err(self.refuse("assigned after the time keyword"));
                         }
                         if offset >= args.len() {
@@ -2915,11 +3184,6 @@ impl Scan<'_> {
                         .literal_arg(args[offset])
                         .is_some_and(|text| is_assignment_word(&text))
                     {
-                        // A quoted or escape-quoted
-                        // assignment-shaped word after
-                        // `time` is a command name bash
-                        // tries to execute; it assigns
-                        // nothing in the shell.
                         return Ok(());
                     }
                     name = self.command_name(args[offset])?;
@@ -3777,6 +4041,32 @@ fn is_assignment_word(text: &str) -> bool {
         }
     }
     rest.starts_with('=') || rest.starts_with("+=")
+}
+
+/// The name of a source word bash recognises as an
+/// assignment (`name=value`, `name+=value`,
+/// `name[subscript]=value`), judged on the source text
+/// rather than its decoded literal: the name, the
+/// subscript brackets, and the operator are unquoted
+/// and unescaped in the source, while the subscript
+/// content and the value may carry quoted or expansion
+/// parts (`a["pkgrel=2"]='99'`). A quoted or escaped
+/// name, bracket, or operator (`'a[x]=1'`, `a'[x]=1'`,
+/// `a\[x\]=1`) is a command name, not an assignment.
+fn assignment_word_name(text: &str) -> Option<&str> {
+    let name_len = text
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(text.len());
+    let name = &text[..name_len];
+    if !is_identifier(name) {
+        return None;
+    }
+    let mut rest = &text[name_len..];
+    if let Some(subscript) = rest.strip_prefix('[') {
+        let (_, tail) = split_subscript(subscript)?;
+        rest = tail;
+    }
+    (rest.starts_with('=') || rest.starts_with("+=")).then_some(name)
 }
 
 /// The first function definition in the tree, in source
@@ -5451,6 +5741,221 @@ mod tests {
                 "arithmetic",
             ),
             (
+                "time redirect-first subscript assignment",
+                format!("{base}a=(10 20 30)\ntime >/dev/null a[pkgrel=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time stderr redirect-first subscript assignment",
+                format!("{base}a=(10 20 30)\ntime 2>/dev/null a[pkgrel=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time -p redirect-first subscript assignment",
+                format!("{base}a=(10 20 30)\ntime -p >/dev/null a[pkgrel=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time redirect between assignments",
+                format!("{base}a=(10 20 30)\ntime x=1 >/dev/null a[pkgrel=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time multiple assignments after redirect",
+                format!("{base}a=(10 20 30)\ntime >/dev/null x=1 a[pkgrel=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time second redirect subscript assignment",
+                format!("{base}a=(10 20 30)\ntime >/dev/null x=1 2>/dev/null a[pkgrel=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time heredoc subscript assignment",
+                format!("{base}a=(10 20 30)\ntime <<EOF a[pkgrel=2]=99\nhi\nEOF\n"),
+                "arithmetic",
+            ),
+            (
+                "time herestring subscript assignment",
+                format!("{base}a=(10 20 30)\ntime <<<x a[pkgrel=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time negated redirect subscript assignment",
+                format!("{base}a=(10 20 30)\n! time >/dev/null a[pkgrel=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time quoted value subscript assignment",
+                format!("{base}a=(10 20 30)\ntime a[pkgrel=2]='99'\n"),
+                "arithmetic",
+            ),
+            (
+                "time double-quoted value subscript assignment",
+                format!("{base}a=(10 20 30)\ntime a[pkgrel=2]=\"99\"\n"),
+                "arithmetic",
+            ),
+            (
+                "time merged value subscript assignment",
+                format!("{base}a=(10 20 30)\ntime a[pkgrel=2]=9'9'\n"),
+                "arithmetic",
+            ),
+            (
+                "time quoted subscript assignment",
+                format!("{base}a=(10 20 30)\ntime a[\"pkgrel=2\"]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "time ansi-c value subscript assignment",
+                format!("{base}a=(10 20 30)\ntime a[pkgrel=2]=$'99'\n"),
+                "arithmetic",
+            ),
+            (
+                "time append quoted value subscript assignment",
+                format!("{base}a=(10 20 30)\ntime a[pkgrel=2]+='99'\n"),
+                "arithmetic",
+            ),
+            (
+                "time pkgrel quoted value assignment",
+                format!("{base}time pkgrel='2'\n"),
+                "time",
+            ),
+            (
+                "time pkgrel ansi-c value assignment",
+                format!("{base}time pkgrel=$'2'\n"),
+                "time",
+            ),
+            (
+                "time redirect merged quoted assignment",
+                format!("{base}a=(10 20 30)\ntime >/dev/null a[pkgrel=2]='99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare redirect assignment",
+                format!("{base}declare >/dev/null pkgrel=2\n"),
+                "declare",
+            ),
+            (
+                "export redirect assignment",
+                format!("{base}export >/dev/null pkgrel=2\n"),
+                "export",
+            ),
+            (
+                "readonly redirect assignment",
+                format!("{base}readonly >/dev/null pkgrel=2\n"),
+                "readonly",
+            ),
+            (
+                "local redirect assignment",
+                format!("{base}package() {{\n  local >/dev/null pkgrel=2\n}}\n"),
+                "local",
+            ),
+            (
+                "declare nameref redirect assignment",
+                format!("{base}declare -n r >/dev/null r=pkgrel\n"),
+                "nameref",
+            ),
+            (
+                "printf redirect -v target",
+                format!("{base}printf >/dev/null -v pkgrel x\n"),
+                "printf",
+            ),
+            (
+                "printf heredoc -v target",
+                format!("{base}printf <<EOF -v pkgrel x\nhi\nEOF\n"),
+                "printf",
+            ),
+            (
+                "unset redirect name",
+                format!("{base}unset >/dev/null pkgrel\n"),
+                "unset",
+            ),
+            (
+                "let redirect assignment",
+                format!("{base}let >/dev/null pkgrel=2\n"),
+                "let",
+            ),
+            (
+                "read redirect target",
+                format!("{base}read >/dev/null pkgrel\n"),
+                "read",
+            ),
+            (
+                "mapfile redirect target",
+                format!("{base}mapfile >/dev/null pkgrel\n"),
+                "mapfile",
+            ),
+            (
+                "getopts redirect target",
+                format!("{base}getopts >/dev/null a pkgrel\n"),
+                "getopts",
+            ),
+            (
+                "wait redirect -p target",
+                format!("{base}wait >/dev/null -p pkgrel\n"),
+                "wait",
+            ),
+            (
+                "test redirect -v subscript",
+                format!("{base}a=(10 20 30)\ntest >/dev/null -v a[pkgrel=2]\n"),
+                "test",
+            ),
+            (
+                "eval redirect argument",
+                format!("{base}eval >/dev/null 'pkgrel=2'\n"),
+                "eval",
+            ),
+            (
+                "command redirect eval",
+                format!("{base}command >/dev/null eval 'pkgrel=2'\n"),
+                "eval",
+            ),
+            (
+                "builtin redirect eval",
+                format!("{base}builtin >/dev/null eval 'pkgrel=2'\n"),
+                "eval",
+            ),
+            (
+                "time redirect eval",
+                format!("{base}time >/dev/null eval 'pkgrel=2'\n"),
+                "eval",
+            ),
+            (
+                "set redirect posix mode",
+                format!("{base}set >/dev/null -o posix\n"),
+                "mode",
+            ),
+            (
+                "jobs redirect -x",
+                format!("{base}jobs >/dev/null -x\n"),
+                "jobs",
+            ),
+            (
+                "function redirect expansion subscript",
+                format!("{base}a=(10 20 30)\npackage() {{ true; }} >${{a[pkgrel=2]}}\n"),
+                "arithmetic",
+            ),
+            (
+                "compound redirect trailing word",
+                format!("{base}{{ true; }} >/dev/null pkgrel=2\n"),
+                "syntax",
+            ),
+            (
+                "printf option redirect target",
+                format!("{base}printf -v >/dev/null pkgrel x\n"),
+                "printf",
+            ),
+            (
+                "declare redirect integer attribute",
+                format!("{base}declare >/dev/null -i q\nq=pkgrel=2\n"),
+                "attribute",
+            ),
+            (
+                "time redirect declare assignment",
+                format!("{base}time >/dev/null declare pkgrel=2\n"),
+                "declare",
+            ),
+            (
                 "while time subscript assignment",
                 format!("{base}a=(10 20 30)\nwhile time a[pkgrel=2]=99; do break; done\n"),
                 "arithmetic",
@@ -5573,6 +6078,161 @@ mod tests {
             (
                 "array continuation in element subscript",
                 format!("{base}a=([pkgrel[0] \\\n = 2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array element after continuation",
+                format!("{base}b=(x \\\n[pkgrel=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array element after start continuation",
+                format!("{base}b=(\\\n[pkgrel=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array element after tab continuation",
+                format!("{base}b=(x\t\\\n[pkgrel=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array element after comment continuation",
+                format!("{base}b=(x #c\n\\\n[pkgrel=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array element after double continuation",
+                format!("{base}b=(x \\\n\\\n[pkgrel=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array element after quoted value continuation",
+                format!("{base}b=('x' \\\n[pkgrel=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array append element after continuation",
+                format!("{base}b=(x \\\n[pkgrel=2]+=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array declare element after continuation",
+                format!("{base}declare b=(x \\\n[pkgrel=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array append assignment element after continuation",
+                format!("{base}b=(1 2)\nb+=(x \\\n[pkgrel=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array local element after continuation",
+                format!("{base}package() {{\n  local b=(x \\\n[pkgrel=2]=99)\n}}\n"),
+                "arithmetic",
+            ),
+            (
+                "array element after crlf continuation",
+                format!("{base}b=(x \\\r\n[pkgrel=2]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "quoted subscript continuation joins name",
+                format!("{base}a=(10 20 30)\na[\"pkg\\\nrel[0]=2\"]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic string continuation joins name",
+                format!("{base}((q=\"pkg\\\nrel[0]=2\"))\n"),
+                "arithmetic",
+            ),
+            (
+                "quoted subscript continuation joins operator",
+                format!("{base}a=(10 20 30)\na[\"pkgrel[0]+\\\n=2\"]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "command substitution continuation joins name",
+                format!("{base}a=(10 20 30)\na[$(echo \"pkg\\\nrel[0]=2\")]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "backquote continuation joins name",
+                format!("{base}a=(10 20 30)\na[`echo \"pkg\\\nrel[0]=2\"`]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "array quoted element continuation joins name",
+                format!("{base}b=([\"pkg\\\nrel[0]=2\"]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "expansion subscript continuation joins name",
+                format!("{base}a=(10 20 30)\necho ${{a[\"pkg\\\nrel[0]=2\"]}}\n"),
+                "arithmetic",
+            ),
+            (
+                "declare quoted subscript continuation joins name",
+                format!("{base}a=(10 20 30)\ndeclare 'a[\"pkg\\\nrel[0]=2\"]=99'\n"),
+                "continuation",
+            ),
+            (
+                "c-style for prefix continuation joins name",
+                format!("{base}for ((++\"pkg\\\nrel\";0;)); do true; done\n"),
+                "arithmetic",
+            ),
+            (
+                "array ansi-c hex element",
+                format!("{base}b=([$'pkgrel\\x5b0\\x5d=2']=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array ansi-c octal element",
+                format!("{base}b=([$'pkgrel\\1330\\135=2']=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array ansi-c unicode element",
+                format!("{base}b=([$'pkgrel\\u005b0\\u005d=2']=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array ansi-c hex name element",
+                format!("{base}b=([$'\\x70kgrel[0]=2']=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array ansi-c hex operator element",
+                format!("{base}b=([$'pkgrel[0]\\x3d2']=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array ansi-c declare element",
+                format!("{base}declare b=([$'pkgrel\\x5b0\\x5d=2']=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array ansi-c append element",
+                format!("{base}b=(1 2)\nb+=([$'pkgrel\\x5b0\\x5d=2']=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "ansi-c command output subscript",
+                format!("{base}a=(10 20 30)\na[$(echo $'pkgrel\\x5b0\\x5d=2')]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "command substitution case after continuation",
+                format!("{base}c=([pkgrel[$(\\\ncase x in x) echo ] >&2;; esac; echo 0)]=2]=x)\n"),
+                "arithmetic",
+            ),
+            (
+                "translated array element subscript",
+                format!("{base}c=([ $\"pkgrel[0]=2\" ]=99)\n"),
+                "arithmetic",
+            ),
+            (
+                "array ansi-c local element",
+                format!("{base}package() {{\n  local c=([$'pkgrel\\x5b0\\x5d=2']=99)\n}}\n"),
                 "arithmetic",
             ),
             (
@@ -7946,6 +8606,71 @@ mod tests {
             (
                 "time merged quoted assignment word command",
                 format!("{base}time a'[pkgrel=2]=99'\n"),
+            ),
+            (
+                "time redirect environment prefix subscript",
+                format!("{base}time >/dev/null a[pkgrel[0]=2]=99 true\n"),
+            ),
+            (
+                "time redirect quoted assignment word command",
+                format!("{base}time >/dev/null 'a[pkgrel=2]=99'\n"),
+            ),
+            (
+                "time redirect -p command word",
+                format!("{base}b=(0 0)\ntime >/dev/null -p a[b[0]]=99\n"),
+            ),
+            (
+                "time quoted name assignment word command",
+                format!("{base}time 'pkgrel'=2\n"),
+            ),
+            (
+                "time merged quoted name assignment word command",
+                format!("{base}time pkg\"rel\"=2\n"),
+            ),
+            (
+                "array element read after continuation",
+                format!("{base}b=(0 0)\nc=(x \\\n[b[0]]=99)\n"),
+            ),
+            (
+                "array escaped space value",
+                format!("{base}c=(x\\ [pkgrel=2]=99)\n"),
+            ),
+            (
+                "array ansi-c element read",
+                format!("{base}b=(0 0)\nc=([$'b[0]']=99)\n"),
+            ),
+            (
+                "array ansi-c hex element read",
+                format!("{base}b=(0 0)\nc=([$'\\x62[0]']=99)\n"),
+            ),
+            (
+                "quoted subscript continuation read",
+                format!("{base}b=(0 0)\na[\"b\\\n[0]\"]=99\n"),
+            ),
+            (
+                "declare redirect read",
+                format!("{base}declare >/dev/null q=1\n"),
+            ),
+            (
+                "printf redirect read",
+                format!("{base}printf >/dev/null '%s\\n' hello\n"),
+            ),
+            // Computed command output is the named
+            // residual beside carried values: a printf
+            // format escape is decoded by printf, not by
+            // the scan, and the exact artifact names
+            // backstop it.
+            (
+                "encoded command output residual",
+                format!("{base}a[$(printf 'pkgrel\\x5b0\\x5d=2')]=99\n"),
+            ),
+            (
+                "carried command output residual",
+                format!("{base}v='pkgrel=2'\na[$(echo $v)]=99\n"),
+            ),
+            (
+                "command redirect external time read",
+                format!("{base}b=(0 0)\ncommand >/dev/null time a[b[0]]=99\n"),
             ),
             (
                 "array backquote element read",

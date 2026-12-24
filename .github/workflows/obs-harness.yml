@@ -7,10 +7,10 @@
 # (rpm, deb, arch, flatpak): three tiny packages (hello,
 # failing, unresolvable) per backend dual-run, stock arm
 # then buildcrab engine arm, compared -- harness wiring and
-# comparison proof in minutes. The rpm leg gates; the
-# deb/arch/flatpak legs are report-only prep until their
-# backend is claimed, because an unclaimed engine refuses
-# at init and those legs diff by design. Report-only is
+# comparison proof in minutes. The rpm and arch legs
+# gate; the deb/flatpak legs are report-only prep until
+# their backend is claimed, because an unclaimed engine
+# refuses at init and those legs diff by design. Report-only is
 # presentation, not a weaker assertion: the harness step
 # is continue-on-error and a verdict step
 # (tests/obs-harness/report-only-verdict.sh) neutralises
@@ -30,11 +30,11 @@
 # Neither tier is opt-in: a tier that cannot run fails, it
 # never skips.
 #
-# rpm on Tumbleweed x86_64 is claimed on this corpus, so
-# its smoke comparison must stay clean. No deb/arch/flatpak
-# entry is claimed, so those engine arms refuse at init and
-# their legs report the differences as prep evidence, never
-# as proof. The assertions are the claim gate; they are not
+# rpm on Tumbleweed x86_64 and arch on Arch Linux x86_64
+# are claimed on this corpus, so their smoke comparisons
+# must stay clean. No deb/flatpak entry is claimed, so
+# those engine arms refuse at init and their legs report
+# the differences as prep evidence, never as proof. The assertions are the claim gate; they are not
 # weakened to pass on an unclaimed format. Snapshots and
 # captures upload as artifacts either way, so the exact
 # differences are readable from the run.

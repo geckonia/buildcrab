@@ -81,8 +81,9 @@ timeout) are implemented in `buildcrab-core`. Caller surface
 adapters (OBS-compat argv and the JSON info/run argv) are
 implemented in the standalone binary. The container isolation
 shape is proven by the live e2e proof cases; rpm on
-Tumbleweed x86_64 is claimed on dual-run corpus evidence,
-every other format/distro/arch refuses fail-closed. The
+Tumbleweed x86_64 and arch on Arch Linux x86_64 are
+claimed on dual-run corpus evidence, every other
+format/distro/arch refuses fail-closed. The
 table below is remaining scope.
 
 ### Engine core

@@ -21,14 +21,15 @@ expose them. Lifecycle calls delegate the same way: an engine
 that refuses `--kill` or `--wipe` is recorded refusing, never
 masked by the stock engine.
 
-rpm on Tumbleweed x86_64 is claimed on this corpus, so
-its comparison must stay clean: the assertions are the claim
-gate, they are not weakened to pass, and every package is
-attempted so all differences report together. A corpus
-difference unclaims the entry until it is re-proven. No
-deb/arch/flatpak entry is claimed, so the engine refuses
-those builds at init; their legs are prep evidence under
-the same assertions, never proof.
+rpm on Tumbleweed x86_64 and arch on Arch Linux x86_64
+are claimed on this corpus, so their comparisons must stay
+clean: the assertions are the claim gate, they are not
+weakened to pass, and every package is attempted so all
+differences report together. A corpus difference unclaims
+the entry until it is re-proven. No deb/flatpak entry is
+claimed, so the engine refuses those builds at init; their
+legs are prep evidence under the same assertions, never
+proof.
 
 Backends: rpm (the original corpus), deb, arch, and flatpak,
 selected as `run-harness.sh <tier> <backend>` and provisioned
@@ -41,7 +42,8 @@ dimension yet -- the dual-run corpus and claimed entry are
 #60 -- so it is refused by name everywhere a backend is
 taken; it has no corpus and no CI leg until that slice lands.
 
-The deb/arch/flatpak legs are prep, not proof. Their
+The deb/flatpak legs are prep, not proof; the arch leg is
+the claimed entry's gate. Their
 repository shapes, as provisioned by
 `provision-fixture.sh`: deb is one project
 (`buildcrab:stage2-deb`) whose repository carries a
@@ -60,20 +62,25 @@ repository carries the Tumbleweed download element and
 builds the corpus runtime packages
 (`corpus/flatpak/runtime`, against the reduced Tumbleweed
 config), which then enter the main repository as
-aggregates. The aux project names are single-sourced in
+aggregates. The arch project config carries the
+`Release: <CI_CNT>.<B_CNT>` template: the engine stamps
+pkgrel with the scheduler incarnation while stock leaves
+the recipe pkgrel (openSUSE/obs-build#984), a named waived
+difference the comparator pins on the engine arm. The aux
+project names are single-sourced in
 `corpus.sh` (`backend_aux_project`). Project configs are
 `corpus/<backend>.conf` (`Type: dsc`/`arch`/`flatpak`;
 flatpak's is only the type/support lines, the Tumbleweed
-closure inherited through the repository path). These
-smoke-tier shapes are live-proven in CI: on each
-report-only leg the stock arm builds clean, the engine
-arm refuses the dispatched packages at init (arch and
-flatpak carry no modelled distro identity; deb refuses
+closure inherited through the repository path). The arch shape is live-proven by the full-tier corpus:
+hello, extra, failing, and unresolvable compare clean.
+On each report-only leg the stock arm builds clean, the
+engine arm refuses the dispatched packages at init
+(flatpak carries no modelled distro identity; deb refuses
 the buildconfig `Order:` line), the comparison diffs
 exactly the two dispatched packages, and the
 unresolvable package compares clean. That is prep
 evidence for the repository shapes and the harness
-wiring, not a backend claim: no deb/arch/flatpak entry
+wiring, not a backend claim: no deb/flatpak entry
 is claimed, and the full-tier corpus on those backends
 is not live-proven. A wrong shape fails as a stock
 baseline failure with the evidence in the report, never
@@ -92,7 +99,7 @@ main, and manual dispatch: three tiny packages
 (`buildcrab-hello`, `buildcrab-failing`,
 `buildcrab-unresolvable` -- the success, failure, and
 no-dispatch shapes) per backend dual-run, stock arm then
-engine arm, compared. The rpm leg gates; deb/arch/flatpak
+engine arm, compared. The rpm and arch legs gate; deb/flatpak
 legs are report-only prep until claimed (their engine arm
 refuses at init, so they diff by design), and claiming a
 backend flips its leg to gating in the same change.

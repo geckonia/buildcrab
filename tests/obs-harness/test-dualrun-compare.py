@@ -4547,6 +4547,13 @@ try:
         "buildcrab-hello_1.0+9.9_amd64.changes",
         "buildcrab-hello_1.0+9.9_amd64.buildinfo",
         "buildcrab-hello_1.0+9.9.tar.xz",
+        # Orig/debian/component tarballs are unmodelled
+        # stamped or not: the infix would parse into
+        # the version and hide a stamp before it.
+        "buildcrab-hello_1.0+9.9.orig.tar.xz",
+        "buildcrab-hello_1.0+9.9.debian.tar.xz",
+        "buildcrab-hello_1.0+9.9.orig-foo.tar.xz",
+        "buildcrab-hello_1.0.orig.tar.xz",
     ):
         assert not compare_mod.binary_name_ok(
             bookkeeping, "buildcrab-hello", "deb"), bookkeeping

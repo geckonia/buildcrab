@@ -152,14 +152,17 @@
 //! next word in operator position, a pattern that can
 //! supply the conjunction and `-v` judges the following
 //! operand (`test x = x [-][av] a[pkgrel=2]`), and a
-//! modelled-cluster pattern in `wait`, `jobs`, `set`, or
-//! `shopt` (`wait [-]n -p pkgrel`, `jobs [-]l -x printf -v
-//! pkgrel 2`, `set [+]e -o posix`, `shopt [-]s extglob
-//! lastpipe`) keeps option parsing
-//! and its state alive for the following words, so the
-//! sequence refuses where the expanded words assign and
-//! stays modelled where they assign nothing (`test x = x
-//! [-]a [-]v pkgrel`, `wait [-]n %1`). `PS4` is
+//! modelled-cluster pattern in `wait`, `jobs`, `set`, `shopt`,
+//! `read`, or `mapfile`, or a modelled prefix pattern in `command`,
+//! `builtin`, or `time`, in any spelling including one the parser
+//! splits into adjacent argument nodes (`wait [\-]n -p pkgrel`, `jobs
+//! [\-]xl printf -v pkgrel 2`, `set [\+]e -o posix`, `shopt [\-]s
+//! extglob lastpipe`, `read [\-]a pkgrel`, `command [\-]p set -o
+//! posix`) keeps option parsing and its state alive for the following
+//! words, so the sequence refuses where the expanded words assign and
+//! stays modelled where they assign nothing (`test x = x [-]a [-]v
+//! pkgrel`, `wait [\-]n %1`, `set [\+]e`, `command [\-]p set -o
+//! pipefail`). `PS4` is
 //! prompt-expanded for every modelled xtrace line, so a literal value assigned to it is judged as prompt-
 //! expansion text and an expansion there assigning `pkgrel` refuses;
 //! `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`, `TIMEFORMAT`,
@@ -8315,14 +8318,17 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// next word in operator position, a pattern that can
 /// supply the conjunction and `-v` judges the following
 /// operand (`test x = x [-][av] a[pkgrel=2]`), and a
-/// modelled-cluster pattern in `wait`, `jobs`, `set`, or
-/// `shopt` (`wait [-]n -p pkgrel`, `jobs [-]l -x printf -v
-/// pkgrel 2`, `set [+]e -o posix`, `shopt [-]s extglob
-/// lastpipe`) keeps option parsing
-/// and its state alive for the following words, so the
-/// sequence refuses where the expanded words assign and
-/// stays modelled where they assign nothing (`test x = x
-/// [-]a [-]v pkgrel`, `wait [-]n %1`). `PS4` is
+/// modelled-cluster pattern in `wait`, `jobs`, `set`, `shopt`,
+/// `read`, or `mapfile`, or a modelled prefix pattern in `command`,
+/// `builtin`, or `time`, in any spelling including one the parser
+/// splits into adjacent argument nodes (`wait [\-]n -p pkgrel`, `jobs
+/// [\-]xl printf -v pkgrel 2`, `set [\+]e -o posix`, `shopt [\-]s
+/// extglob lastpipe`, `read [\-]a pkgrel`, `command [\-]p set -o
+/// posix`) keeps option parsing and its state alive for the following
+/// words, so the sequence refuses where the expanded words assign and
+/// stays modelled where they assign nothing (`test x = x [-]a [-]v
+/// pkgrel`, `wait [\-]n %1`, `set [\+]e`, `command [\-]p set -o
+/// pipefail`). `PS4` is
 /// prompt-expanded for every modelled xtrace line, so a literal value assigned to it is judged as prompt-
 /// expansion text and an expansion there assigning `pkgrel` refuses;
 /// `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`, `TIMEFORMAT`,
@@ -8349,8 +8355,10 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// modelled options and shell modes only; and no
 /// continuation splits a word anywhere. Prefixes
 /// (`command -p`, `time -p`, `builtin --`, redirects,
-/// assignment prefixes) are unwrapped to the command
-/// that actually runs before judging it. A builtin
+/// assignment prefixes, and their pattern spellings
+/// `command [\-]p`, `time [\-]p`, `builtin [\-]-`) are
+/// unwrapped to the command that actually runs before
+/// judging it. A builtin
 /// outside the modelled set, an unmodelled mode or
 /// option, an indirect, escape-quoted, glob, or
 /// other expansion word form in a name, command, or
@@ -18329,7 +18337,12 @@ mod tests {
         // is recognised in any spelling. The same
         // sequence judgement keeps option parsing alive
         // after a modelled-cluster pattern in `wait`,
-        // `jobs`, `set`, and `shopt`, carries an enabling
+        // `jobs`, `set`, and `shopt`, in every spelling
+        // the parser splits into adjacent argument nodes
+        // (`set [\+]e -o posix`, `jobs [\-]xl printf -v
+        // pkgrel 2`, `command [\-]p set -o posix`,
+        // `read [\-]a pkgrel`) as in the whole-word
+        // spelling, carries an enabling
         // or `-o` `shopt` pattern's state into the names
         // after it, and consumes a `set` `-o`/`+o` name
         // only where bash consumes it. Modelled reads, a
@@ -18873,6 +18886,242 @@ mod tests {
                 "jobs $''{[-]l,-x,printf,-v,pkgrel,2}\n",
                 "jobs",
             ),
+            (
+                "set split plus glob sequence",
+                "set [\\+]e -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set split minus glob sequence",
+                "set [\\-]e -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set split plus o glob sequence",
+                "set [\\+]o posix -k\n",
+                "shell mode",
+            ),
+            (
+                "set split minus o glob sequence",
+                "set [\\-]o posix\n",
+                "shell mode",
+            ),
+            (
+                "set split plus keyword glob sequence",
+                "set [\\+]k -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set split plus alone sequence",
+                "set [\\+] -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set split class escape sequence",
+                "set [\\-a]e -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set split suffix escape sequence",
+                "set [+]\\e -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set split brace sequence",
+                "set {[\\+]e,-o,posix}\n",
+                "shell mode",
+            ),
+            (
+                "set plus glob split following sequence",
+                "set [+]e [\\-]o posix\n",
+                "shell mode",
+            ),
+            (
+                "set split minus o unknown cluster",
+                "set [\\-]ofoo posix\n",
+                "shell mode",
+            ),
+            (
+                "jobs split x cluster sequence",
+                "jobs [\\-]xl printf -v pkgrel 2\n",
+                "jobs",
+            ),
+            (
+                "jobs split modelled x sequence",
+                "jobs [\\-]l -x printf -v pkgrel 2\n",
+                "jobs",
+            ),
+            (
+                "jobs modelled split x sequence",
+                "jobs [-]l [\\-]x printf -v pkgrel 2\n",
+                "jobs",
+            ),
+            (
+                "jobs split x sequence",
+                "jobs [\\-]x printf -v pkgrel 2\n",
+                "jobs",
+            ),
+            (
+                "wait split modelled sequence",
+                "wait [\\-]n -p pkgrel\n",
+                "wait",
+            ),
+            ("wait split p sequence", "wait [\\-]p pkgrel\n", "wait"),
+            (
+                "wait split brace sequence",
+                "wait {[\\-]n,-p,pkgrel}\n",
+                "wait",
+            ),
+            (
+                "wait modelled split p sequence",
+                "wait [-]n [\\-]p pkgrel\n",
+                "wait",
+            ),
+            (
+                "wait split attached p sequence",
+                "wait [\\-]ppkgrel\n",
+                "wait",
+            ),
+            (
+                "shopt split enabling sequence",
+                "shopt [\\-]s lastpipe\n",
+                "shell mode",
+            ),
+            (
+                "shopt split escaped enabling sequence",
+                "shopt [\\-]\\s lastpipe\n",
+                "shell mode",
+            ),
+            (
+                "shopt split brace sequence",
+                "shopt {[\\-]s,lastpipe}\n",
+                "shell mode",
+            ),
+            (
+                "shopt query split enabling sequence",
+                "shopt [-]q [\\-]s lastpipe\n",
+                "shell mode",
+            ),
+            (
+                "shopt split enabling names sequence",
+                "shopt [\\-]s extglob lastpipe\n",
+                "shell mode",
+            ),
+            (
+                "command set split plus glob sequence",
+                "command set [\\+]e -o posix\n",
+                "shell mode",
+            ),
+            (
+                "command split prefix sequence",
+                "command [\\-]p set -o posix\n",
+                "shell mode",
+            ),
+            (
+                "command glob prefix sequence",
+                "command [-]p set -o posix\n",
+                "shell mode",
+            ),
+            (
+                "command ambiguous glob prefix sequence",
+                "command [-][pv] set -o posix\n",
+                "shell mode",
+            ),
+            (
+                "builtin split terminator sequence",
+                "builtin [\\-]- set -o posix\n",
+                "shell mode",
+            ),
+            (
+                "builtin glob terminator sequence",
+                "builtin [-]- set -o posix\n",
+                "shell mode",
+            ),
+            (
+                "command split terminator sequence",
+                "command [\\-][\\-] set -o posix\n",
+                "shell mode",
+            ),
+            (
+                "if set split plus glob sequence",
+                "if set [\\+]e -o posix; then true; fi\n",
+                "shell mode",
+            ),
+            (
+                "command split command word sequence",
+                "command [\\s]et -o posix\n",
+                "command",
+            ),
+            (
+                "builtin split command word sequence",
+                "builtin [\\s]et -o posix\n",
+                "command",
+            ),
+            (
+                "time split command word sequence",
+                "time [\\s]et -o posix\n",
+                "command",
+            ),
+            (
+                "command split prefix split command word",
+                "command [\\-]p [\\s]et -o posix\n",
+                "command",
+            ),
+            (
+                "time split prefix sequence",
+                "time [\\-]p set -o posix\n",
+                "shell mode",
+            ),
+            (
+                "time split assignment sequence",
+                "time [\\a][pkgrel=2]=99\n",
+                "command",
+            ),
+            (
+                "read split array target sequence",
+                "read [\\-]a pkgrel\n",
+                "read",
+            ),
+            (
+                "read split modelled target sequence",
+                "read [\\-]r pkgrel\n",
+                "read",
+            ),
+            (
+                "read split prompt target sequence",
+                "read [\\-]p prompt pkgrel\n",
+                "read",
+            ),
+            (
+                "read split brace target sequence",
+                "read {[\\-]a,pkgrel}\n",
+                "read",
+            ),
+            (
+                "mapfile split modelled target sequence",
+                "mapfile [\\-]t pkgrel\n",
+                "mapfile",
+            ),
+            (
+                "mapfile split callback sequence",
+                "mapfile [\\-]C cb\n",
+                "mapfile",
+            ),
+            (
+                "mapfile consumed split callback sequence",
+                "mapfile -d [\\-]C cb\n",
+                "mapfile",
+            ),
+            (
+                "mapfile split callback after consumed",
+                "mapfile -d x [\\-]C cb\n",
+                "mapfile",
+            ),
+            (
+                "let split terminator sequence",
+                "let [\\-]- pkgrel=2\n",
+                "let",
+            ),
         ] {
             let pkgbuild = format!("{base}{suffix}");
             let error = plan_with(&pkgbuild, SRCINFO, Some("6.1")).unwrap_err();
@@ -18959,6 +19208,56 @@ mod tests {
             ("set plus o glob name alone", "set [+]o [a-z]*\n"),
             ("set minus o modelled name alone", "set [-]o pipefail\n"),
             ("wait ansi-c brace modelled", "wait $''{[-]n,%1}\n"),
+            ("set split plus glob modelled", "set [\\+]e\n"),
+            (
+                "set split plus glob modelled name",
+                "set [\\+]e -o pipefail\n",
+            ),
+            (
+                "set split plus glob terminator",
+                "set [\\\\+]e -- -o posix\n",
+            ),
+            ("jobs split x cluster no command", "jobs [\\-]xl\n"),
+            ("wait split modelled pattern", "wait [\\-]n %1\n"),
+            ("shopt split enabling modelled", "shopt [\\-]s extglob\n"),
+            ("shopt split set query", "shopt [\\-]o posix\n"),
+            (
+                "command split prefix modelled name",
+                "command [\\-]p set -o pipefail\n",
+            ),
+            (
+                "command glob prefix modelled name",
+                "command [-]p set -o pipefail\n",
+            ),
+            (
+                "command split lookup sequence",
+                "command [\\-]v set -o posix\n",
+            ),
+            (
+                "command glob lookup sequence",
+                "command [-]v set -o posix\n",
+            ),
+            (
+                "command ambiguous glob prefix modelled",
+                "command [-][pv] set -o pipefail\n",
+            ),
+            (
+                "builtin split terminator modelled",
+                "builtin [\\-]- set -o pipefail\n",
+            ),
+            (
+                "time split prefix modelled name",
+                "time [\\-]p set -o pipefail\n",
+            ),
+            ("read split modelled option", "read [\\-]r x\n"),
+            ("read split array option", "read [\\-]a x\n"),
+            ("read consumed split option", "read -p [\\-]a x\n"),
+            ("mapfile split modelled option", "mapfile [\\-]t x\n"),
+            ("echo split sequence", "echo [\\+]e -o posix\n"),
+            (
+                "printf dashdash split sequence",
+                "printf -- [\\-]v pkgrel 2\n",
+            ),
         ] {
             let pkgbuild = format!("{base}{suffix}");
             let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))

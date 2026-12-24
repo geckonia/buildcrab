@@ -175,12 +175,15 @@ the one word it expands to there: a `test` conjunction pattern
 the next word in operator position, a pattern that can supply the
 conjunction and `-v` judges the following operand
 (`test x = x [-][av] a[pkgrel=2]`), and a modelled-cluster pattern in
-`wait`, `jobs`, `set`, or `shopt` (`wait [-]n -p pkgrel`,
-`jobs [-]l -x printf -v pkgrel 2`, `set [+]e -o posix`,
-`shopt [-]s extglob lastpipe`) keeps
-option parsing and its state alive for the following words, so the
-sequence refuses where the expanded words assign and stays modelled where
-they assign nothing (`test x = x [-]a [-]v pkgrel`, `wait [-]n %1`).
+`wait`, `jobs`, `set`, `shopt`, `read`, or `mapfile`, or a modelled prefix
+pattern in `command`, `builtin`, or `time`, in any spelling including one
+the parser splits into adjacent argument nodes (`wait [\-]n -p pkgrel`,
+`jobs [\-]xl printf -v pkgrel 2`, `set [\+]e -o posix`, `shopt [\-]s extglob
+lastpipe`, `read [\-]a pkgrel`, `command [\-]p set -o posix`) keeps option
+parsing and its state alive for the following words, so the sequence refuses
+where the expanded words assign and stays modelled where they assign nothing
+(`test x = x [-]a [-]v pkgrel`, `wait [\-]n %1`, `set [\+]e`, `command [\-]p
+set -o pipefail`).
 `PS4` is prompt-expanded
 for every modelled xtrace line, so a literal value assigned to it is
 judged as prompt-expansion text and an expansion there assigning

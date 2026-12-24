@@ -80,15 +80,20 @@
 //! {prompt,pkgrel}`, `mapfile -d {x,pkgrel}`, `wait {-p,pkgrel}`, `jobs
 //! {-x,printf,-v,pkgrel,2}`, and `test {-v,a[pkgrel=2]}` refuse; a
 //! brace argument that cannot reach an assigning form, `printf {%s,x}
-//! hi` or `read -p {prompt,x}`, stays modelled). An ANSI-C or
-//! translated part merged into a brace or glob word is literal
-//! deterministic text, not a carried value, so the merged word
-//! is judged on its brace and pathname expansion the same way
-//! (`read -p $''{prompt,pkgrel}`, `printf $''{-v,pkgrel} 2`,
-//! `test $''{-v,a[pkgrel=2]}`, `read -p $''[a-z]* x`, and
-//! `printf $''[-]v pkgrel 2` refuse; `echo $''{pkgrel=2,x}` and
-//! a `printf -- $''{-v,pkgrel} 2` format assign nothing and stay
-//! modelled).
+//! hi` or `read -p {prompt,x}`, stays modelled). An ANSI-C,
+//! translated, or literal default, alternate, or
+//! assign-default part merged into a brace or glob word is
+//! literal deterministic text, not a carried value, so the
+//! merged word is judged on its brace and pathname expansion
+//! the same way (`read -p $''{prompt,pkgrel}`,
+//! `read -p ${z:-}{prompt,pkgrel}`,
+//! `printf $''{-v,pkgrel} 2`, `test $''{-v,a[pkgrel=2]}`,
+//! `test ${z:-}{-v,a[pkgrel=2]}`, `read -p $''[a-z]* x`,
+//! `read -p ${z:-p}[a-z]* x`, and `printf $''[-]v pkgrel 2`
+//! refuse; `echo $''{pkgrel=2,x}`,
+//! `echo ${z:-}{pkgrel=2,x}`, and a
+//! `printf -- $''{-v,pkgrel} 2` format assign nothing and
+//! stay modelled).
 //! A brace expansion past the scan's word or depth bound refuses
 //! fail-closed in every judged position, consumed option-argument,
 //! `getopts` optstring, and `test` operator and operand included,
@@ -1519,6 +1524,19 @@ fn literal_word(text: &str, depth: usize) -> Option<String> {
     Some(literal)
 }
 
+/// Whether one raw word carries only literal text
+/// and literal default, alternate, or assign-default
+/// fragments (`${z:-}{prompt,pkgrel}`,
+/// `"${z:-p}"[a-z]*`): the fragment is neither carried
+/// nor computed, so a brace or glob word merged with
+/// it is judged on its expansion the same way an
+/// ANSI-C or translated merged word is, while a word
+/// carrying a carried or computed part stays under
+/// the residual named in `stamp_pkgrel`.
+fn literal_fragment_word(raw: &str) -> bool {
+    raw.contains("${") && literal_word(raw, 0).is_some()
+}
+
 /// The characters an ANSI-C quoted part word-expands
 /// to, for judgement: hex, octal, and unicode escapes
 /// decode to the character they name, a named escape
@@ -2025,6 +2043,16 @@ fn glob_class_close(chars: &[char], start: usize) -> Option<usize> {
             end += 2;
             continue;
         }
+        if chars[end] == '$' && chars.get(end + 1) == Some(&'{') {
+            // A parameter expansion inside the class is
+            // one span: a `]` in its word does not close
+            // the bracket (`[${z:-]}a]`).
+            let tail: String = chars[end..].iter().collect();
+            if let Some(span) = span_end(&tail, 0) {
+                end += tail[..span].chars().count();
+                continue;
+            }
+        }
         if chars[end] == '[' && matches!(chars.get(end + 1), Some(':' | '=' | '.')) {
             let marker = chars[end + 1];
             let mut class_end = end + 2;
@@ -2054,6 +2082,23 @@ fn glob_class_close(chars: &[char], start: usize) -> Option<usize> {
 /// a literal the scan would judge as one filename.
 fn glob_tokens(raw: &str) -> Vec<GlobToken> {
     glob_tokens_depth(raw, 0)
+}
+
+/// The literal value of the parameter expansion at
+/// the head of `chars`, and its length in characters,
+/// when it is a literal default, alternate, or
+/// assign-default fragment: the value is literal text
+/// in the pattern bash pathname-expands, and a glob
+/// metacharacter in it is a literal filename
+/// character, not pattern syntax.
+fn literal_fragment_at(chars: &[char]) -> Option<(String, usize)> {
+    if chars.first() != Some(&'$') || chars.get(1) != Some(&'{') {
+        return None;
+    }
+    let tail: String = chars.iter().collect();
+    let end = span_end(&tail, 0)?;
+    let value = literal_expansion_value(&tail, 0, end, 0)?;
+    Some((value, tail[..end].chars().count()))
 }
 
 fn glob_tokens_depth(raw: &str, depth: usize) -> Vec<GlobToken> {
@@ -2108,7 +2153,10 @@ fn glob_tokens_depth(raw: &str, depth: usize) -> Vec<GlobToken> {
         if chars[index] == '$' && chars.get(index + 1) == Some(&'"') {
             index += 2;
             while index < chars.len() && chars[index] != '"' {
-                if chars[index] == '\\'
+                if let Some((value, span)) = literal_fragment_at(&chars[index..]) {
+                    tokens.extend(value.chars().map(GlobToken::Literal));
+                    index += span;
+                } else if chars[index] == '\\'
                     && matches!(chars.get(index + 1), Some('$' | '`' | '"' | '\\'))
                 {
                     tokens.push(GlobToken::Literal(chars[index + 1]));
@@ -2123,6 +2171,18 @@ fn glob_tokens_depth(raw: &str, depth: usize) -> Vec<GlobToken> {
             index += 1;
             continue;
         }
+        // A literal default, alternate, or assign-default
+        // fragment merged into a pattern decodes to its
+        // literal value before pathname expansion
+        // (`${z:-p}[a-z]*` is the pattern `p[a-z]*`,
+        // `${z:-}[-a]*` the pattern `[-a]*`); a carried
+        // or computed expansion part stays the residual
+        // and is literal pattern text here.
+        if let Some((value, span)) = literal_fragment_at(&chars[index..]) {
+            tokens.extend(value.chars().map(GlobToken::Literal));
+            index += span;
+            continue;
+        }
         match chars[index] {
             '\'' => {
                 index += 1;
@@ -2135,7 +2195,10 @@ fn glob_tokens_depth(raw: &str, depth: usize) -> Vec<GlobToken> {
             '"' => {
                 index += 1;
                 while index < chars.len() && chars[index] != '"' {
-                    if chars[index] == '\\'
+                    if let Some((value, span)) = literal_fragment_at(&chars[index..]) {
+                        tokens.extend(value.chars().map(GlobToken::Literal));
+                        index += span;
+                    } else if chars[index] == '\\'
                         && matches!(chars.get(index + 1), Some('$' | '`' | '"' | '\\'))
                     {
                         tokens.push(GlobToken::Literal(chars[index + 1]));
@@ -2175,7 +2238,26 @@ fn glob_tokens_depth(raw: &str, depth: usize) -> Vec<GlobToken> {
                     index += 1;
                     continue;
                 };
-                let content = &chars[index + 1..close];
+                // A literal fragment inside the class
+                // contributes its value's characters as
+                // class members and range bounds
+                // (`[${z:-a}-z]` is the class `[a-z]`).
+                let decoded_content: Vec<char> = {
+                    let raw_content = &chars[index + 1..close];
+                    let mut decoded = Vec::new();
+                    let mut at = 0;
+                    while at < raw_content.len() {
+                        if let Some((value, span)) = literal_fragment_at(&raw_content[at..]) {
+                            decoded.extend(value.chars());
+                            at += span;
+                        } else {
+                            decoded.push(raw_content[at]);
+                            at += 1;
+                        }
+                    }
+                    decoded
+                };
+                let content = &decoded_content[..];
                 let (negated, content) = match content.first() {
                     Some('!' | '^') => (true, &content[1..]),
                     _ => (false, content),
@@ -2254,6 +2336,16 @@ fn extglob_close(chars: &[char], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut index = open;
     while index < chars.len() {
+        if chars[index] == '$' && chars.get(index + 1) == Some(&'{') {
+            // A parameter expansion inside the group is
+            // one span: a parenthesis in its word is not
+            // the group's nesting.
+            let tail: String = chars[index..].iter().collect();
+            if let Some(span) = span_end(&tail, 0) {
+                index += tail[..span].chars().count();
+                continue;
+            }
+        }
         match chars[index] {
             '\\' => index += 1,
             '\'' => {
@@ -2300,6 +2392,13 @@ fn split_extglob_alternatives(interior: &str) -> Vec<String> {
     let mut start = 0usize;
     let mut index = 0usize;
     while index < chars.len() {
+        if chars[index] == '$' && chars.get(index + 1) == Some(&'{') {
+            let tail: String = chars[index..].iter().collect();
+            if let Some(span) = span_end(&tail, 0) {
+                index += tail[..span].chars().count();
+                continue;
+            }
+        }
         match chars[index] {
             '\\' => index += 1,
             '\'' => {
@@ -4673,18 +4772,21 @@ impl Scan<'_> {
         kind: &'static str,
         node: Option<tree_sitter::Node<'t>>,
     ) -> Vec<ArgWord<'t>> {
-        // An ANSI-C or translated part merged into a brace
-        // word is literal deterministic text, not a carried
-        // value: bash brace-expands the rest of the merged
-        // word after that part decodes (`read -p
-        // $''{prompt,pkgrel}` is a prompt and a target), so
-        // the merged word is judged on its expansion the
-        // same way a literal word is, overflow included. An
-        // indirect part stays the carried residual.
+        // An ANSI-C, translated, or literal default,
+        // alternate, or assign-default part merged into a
+        // brace word is literal deterministic text, not a
+        // carried value: bash brace-expands the rest of
+        // the merged word (`read -p $''{prompt,pkgrel}`
+        // and `read -p ${z:-}{prompt,pkgrel}` are a prompt
+        // and a target), so the merged word is judged on
+        // its expansion the same way a literal word is,
+        // overflow included. A carried or computed part
+        // stays the residual.
         if !matches!(
             form,
             WordForm::Literal(_) | WordForm::AnsiC | WordForm::Translated
-        ) {
+        ) && !literal_fragment_word(&raw)
+        {
             return vec![ArgWord {
                 raw,
                 form,
@@ -4740,15 +4842,18 @@ impl Scan<'_> {
         if matches!(word.form, WordForm::BraceOverflow) {
             return Err(self.refuse(reason));
         }
-        // An escape-quoted part merged into a pattern
-        // (`read -p $''[a-z]*`) decodes to literal text
-        // before pathname expansion, so the pattern is
-        // judged the same way a literal pattern is; an
-        // indirect part stays the carried residual.
-        if matches!(
+        // An escape-quoted or literal default, alternate,
+        // or assign-default part merged into a pattern
+        // (`read -p $''[a-z]*`, `read -p ${z:-p}[a-z]* x`)
+        // decodes to literal text before pathname
+        // expansion, so the pattern is judged the same
+        // way a literal pattern is; a carried or computed
+        // part stays the residual.
+        if (matches!(
             word.form,
             WordForm::Literal(_) | WordForm::AnsiC | WordForm::Translated
-        ) && glob_multi_match_capable(&word.raw)
+        ) || literal_fragment_word(&word.raw))
+            && glob_multi_match_capable(&word.raw)
             && (glob_name_word_assigns(&word.raw, "")
                 || (element_assigns && glob_can_match_shape(&word.raw, &element_assign_shape())))
         {
@@ -4826,6 +4931,14 @@ impl Scan<'_> {
     /// `test x = x $'\\x2d'a $''-v a[pkgrel=2]` judges
     /// the `-v` word in operator position.
     fn word_could_spell_conjunction(&self, word: &ArgWord<'_>) -> bool {
+        // A literal default fragment merged into the
+        // word decodes to the conjunction it spells
+        // (`test x = x ${z:-}-a $''-v a[pkgrel=2]`).
+        if literal_fragment_word(&word.raw)
+            && let Some(text) = literal_word(&word.raw, 0)
+        {
+            return matches!(text.as_str(), "!" | "-a" | "-o" | "(");
+        }
         if !matches!(word.form, WordForm::AnsiC | WordForm::Translated) {
             return false;
         }
@@ -5587,13 +5700,15 @@ impl Scan<'_> {
                     }
                 }
                 None => {
-                    // An escape-quoted part merged into a
-                    // pattern (`test $''[-a]*`) decodes
-                    // before pathname expansion, so the
-                    // pattern supplies the conjunction,
-                    // operator, and operand the same way
-                    // a literal pattern does.
-                    if matches!(word.form, WordForm::AnsiC | WordForm::Translated)
+                    // An escape-quoted or literal default
+                    // part merged into a pattern (`test
+                    // $''[-a]*`, `test ${z:-}[-a]*`)
+                    // decodes before pathname expansion,
+                    // so the pattern supplies the
+                    // conjunction, operator, and operand
+                    // the same way a literal pattern does.
+                    if (matches!(word.form, WordForm::AnsiC | WordForm::Translated)
+                        || literal_fragment_word(&word.raw))
                         && glob_multi_match_capable(&word.raw)
                         && glob_word_can_match(&word.raw, "-v")
                         && glob_can_match_shape(&word.raw, &element_assign_shape())
@@ -5621,10 +5736,27 @@ impl Scan<'_> {
                             )
                         )
                     });
-                    let operand_ends = words
-                        .get(index + 2)
+                    // Bash evaluates the `-v` operand
+                    // subscript when the expression ends
+                    // there, a conjunction or close paren
+                    // follows, or a comparison follows it
+                    // (`test $''-v a[pkgrel=2] = x`
+                    // assigns, in every operator spelling);
+                    // a following word that could spell
+                    // the comparison is judged the same
+                    // way. A trailing literal word that is
+                    // no comparison assigns nothing there
+                    // and stays modelled, as do ordinary
+                    // string comparisons.
+                    let following = words.get(index + 2);
+                    let operand_ends = following
                         .is_none_or(|next| matches!(next.literal(), Some("-a" | "-o" | ")")));
-                    if operator_position && followed_by_operand && operand_ends {
+                    let comparison_follows = following
+                        .is_some_and(|next| comparison(Some(next)) || next.literal().is_none());
+                    if operator_position
+                        && followed_by_operand
+                        && (operand_ends || comparison_follows)
+                    {
                         return Err(self.refuse("assigned through an unmodelled test option"));
                     }
                 }
@@ -6469,10 +6601,12 @@ impl Scan<'_> {
 /// part is indirect, and a literal part is decoded
 /// with its quoting removed. An ANSI-C part whose
 /// escapes all decode to known characters, and an
-/// empty translated part, merged into the expanded
-/// word decode to the literal text bash word-expands
-/// (`$''pkgrel` from `$''{prompt,pkgrel}` is the
-/// target `pkgrel`, `$''-a` the conjunction), so the
+/// empty translated part, and a literal default,
+/// alternate, or assign-default fragment merged into
+/// the expanded word decode to the literal text bash
+/// word-expands (`$''pkgrel` from `$''{prompt,pkgrel}`
+/// and `${z:-}pkgrel` from `${z:-}{prompt,pkgrel}` are
+/// the target `pkgrel`, `$''-a` the conjunction), so the
 /// expanded sequence is judged whole; an escape that
 /// could decode to an arbitrary character, a
 /// non-empty translated part, and an expansion part
@@ -6509,7 +6643,18 @@ fn classify_expanded_word<'t>(raw: String) -> ArgWord<'t> {
             b'"' => {
                 index += 1;
                 while index < bytes.len() && bytes[index] != b'"' {
-                    if bytes[index] == b'\\'
+                    if bytes[index] == b'$'
+                        && bytes.get(index + 1) == Some(&b'{')
+                        && let Some(end) = span_end(&raw, index)
+                        && let Some(value) = literal_expansion_value(&raw, index, end, 0)
+                    {
+                        // A literal default fragment inside
+                        // the quotes decodes to its value
+                        // (`"${z:-}"pkgrel` is the target
+                        // `pkgrel`).
+                        decoded.push_str(&value);
+                        index = end;
+                    } else if bytes[index] == b'\\'
                         && matches!(bytes.get(index + 1), Some(b'$' | b'`' | b'"' | b'\\'))
                     {
                         decoded.push(bytes[index + 1] as char);
@@ -6551,9 +6696,24 @@ fn classify_expanded_word<'t>(raw: String) -> ArgWord<'t> {
                 index = end;
             }
             b'$' | b'`' => {
-                form = Some(WordForm::Indirect);
-                decodable = false;
-                index = span_end(&raw, index).unwrap_or(bytes.len());
+                // A literal default, alternate, or
+                // assign-default fragment decodes to the
+                // literal value it can carry
+                // (`${z:-}pkgrel` from
+                // `${z:-}{prompt,pkgrel}` is the target
+                // `pkgrel`); a carried or computed part
+                // is indirect.
+                let end = span_end(&raw, index).unwrap_or(bytes.len());
+                if bytes[index] == b'$'
+                    && bytes.get(index + 1) == Some(&b'{')
+                    && let Some(value) = literal_expansion_value(&raw, index, end, 0)
+                {
+                    decoded.push_str(&value);
+                } else {
+                    form = Some(WordForm::Indirect);
+                    decodable = false;
+                }
+                index = end;
             }
             b'<' | b'>' if bytes.get(index + 1) == Some(&b'(') => {
                 form = Some(WordForm::Indirect);
@@ -6949,15 +7109,20 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// {prompt,pkgrel}`, `mapfile -d {x,pkgrel}`, `wait {-p,pkgrel}`, `jobs
 /// {-x,printf,-v,pkgrel,2}`, and `test {-v,a[pkgrel=2]}` refuse; a
 /// brace argument that cannot reach an assigning form, `printf {%s,x}
-/// hi` or `read -p {prompt,x}`, stays modelled). An ANSI-C or
-/// translated part merged into a brace or glob word is literal
-/// deterministic text, not a carried value, so the merged word
-/// is judged on its brace and pathname expansion the same way
-/// (`read -p $''{prompt,pkgrel}`, `printf $''{-v,pkgrel} 2`,
-/// `test $''{-v,a[pkgrel=2]}`, `read -p $''[a-z]* x`, and
-/// `printf $''[-]v pkgrel 2` refuse; `echo $''{pkgrel=2,x}` and
-/// a `printf -- $''{-v,pkgrel} 2` format assign nothing and stay
-/// modelled).
+/// hi` or `read -p {prompt,x}`, stays modelled). An ANSI-C,
+/// translated, or literal default, alternate, or
+/// assign-default part merged into a brace or glob word is
+/// literal deterministic text, not a carried value, so the
+/// merged word is judged on its brace and pathname expansion
+/// the same way (`read -p $''{prompt,pkgrel}`,
+/// `read -p ${z:-}{prompt,pkgrel}`,
+/// `printf $''{-v,pkgrel} 2`, `test $''{-v,a[pkgrel=2]}`,
+/// `test ${z:-}{-v,a[pkgrel=2]}`, `read -p $''[a-z]* x`,
+/// `read -p ${z:-p}[a-z]* x`, and `printf $''[-]v pkgrel 2`
+/// refuse; `echo $''{pkgrel=2,x}`,
+/// `echo ${z:-}{pkgrel=2,x}`, and a
+/// `printf -- $''{-v,pkgrel} 2` format assign nothing and
+/// stay modelled).
 /// A brace expansion past the scan's word or depth bound refuses
 /// fail-closed in every judged position, consumed option-argument,
 /// `getopts` optstring, and `test` operator and operand included,
@@ -13431,6 +13596,326 @@ mod tests {
                 "test",
             ),
             (
+                "test ansi-c operator before comparison",
+                format!("{base}test $''-v a[pkgrel=2] = x\n"),
+                "test",
+            ),
+            (
+                "test ansi-c operator before inequality",
+                format!("{base}test $''-v a[pkgrel=2] != x\n"),
+                "test",
+            ),
+            (
+                "test ansi-c operator before equality",
+                format!("{base}test $''-v a[pkgrel=2] == x\n"),
+                "test",
+            ),
+            (
+                "test ansi-c operator before numeric comparison",
+                format!("{base}test $''-v a[pkgrel=2] -eq 1\n"),
+                "test",
+            ),
+            (
+                "test translated operator before comparison",
+                format!("{base}test $\"-v\" a[pkgrel=2] = x\n"),
+                "test",
+            ),
+            (
+                "test unknown escape operator before comparison",
+                format!("{base}test $'\\x2d'v a[pkgrel=2] = x\n"),
+                "test",
+            ),
+            (
+                "test default fragment operator before comparison",
+                format!("{base}test ${{z:-}}-v a[pkgrel=2] = x\n"),
+                "test",
+            ),
+            (
+                "test ansi-c operator after conjunction before comparison",
+                format!("{base}test -n x -a $''-v a[pkgrel=2] = x\n"),
+                "test",
+            ),
+            (
+                "test ansi-c operator negated before comparison",
+                format!("{base}test ! $''-v a[pkgrel=2] = x\n"),
+                "test",
+            ),
+            (
+                "test ansi-c operator parenthesised before comparison",
+                format!("{base}test \\( $''-v a[pkgrel=2] = x \\)\n"),
+                "test",
+            ),
+            (
+                "test default fragment comparison",
+                format!("{base}test $''-v a[pkgrel=2] ${{z:-}}= x\n"),
+                "test",
+            ),
+            (
+                "test default fragment conjunction",
+                format!("{base}test x = x ${{z:-}}-a $''-v a[pkgrel=2] = x\n"),
+                "test",
+            ),
+            (
+                "test default fragment negation",
+                format!("{base}test ${{z:-}}! $''-v a[pkgrel=2] = x\n"),
+                "test",
+            ),
+            (
+                "default fragment brace read prompt target",
+                format!("{base}read -p ${{z:-}}{{prompt,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment brace read no-colon target",
+                format!("{base}read -p ${{z-}}{{prompt,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "assign-default fragment brace read prompt target",
+                format!("{base}read -p ${{z:=}}{{prompt,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment brace read nested target",
+                format!("{base}read -p ${{z:-${{w:-}}}}{{prompt,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment brace read ansi-c prefix target",
+                format!("{base}read -p ${{z:-}}$''{{prompt,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment brace read translated prefix target",
+                format!("{base}read -p ${{z:-}}$\"\"{{prompt,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment brace read quoted prefix target",
+                format!("{base}read -p \"${{z:-}}\"{{prompt,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "alternate fragment brace read prompt target",
+                format!("{base}z=1\nread -p ${{z:+}}{{prompt,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment brace read inside alternative",
+                format!("{base}read -p {{prompt,${{z:-pkgrel}}}} <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment brace read suffix",
+                format!("{base}read -p {{prompt,pkgrel}}${{z:-}} <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment brace read second consumed word",
+                format!("{base}read -p x -p ${{z:-}}{{prompt,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment brace read delimiter target",
+                format!("{base}read -d ${{z:-}}{{x,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment brace read array target",
+                format!("{base}read -a ${{z:-}}{{x,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment brace read option word",
+                format!("{base}read ${{z:-}}{{-a,pkgrel}} <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment brace test option",
+                format!("{base}test ${{z:-}}{{-v,a[pkgrel=2]}}\n"),
+                "test",
+            ),
+            (
+                "assign-default fragment brace test option",
+                format!("{base}test ${{z=}}{{-v,a[pkgrel=2]}}\n"),
+                "test",
+            ),
+            (
+                "default fragment brace test conjunction operand",
+                format!("{base}test x = x ${{z:-}}{{-a,-v,a[pkgrel=2]}}\n"),
+                "test",
+            ),
+            (
+                "default fragment brace mapfile delimiter target",
+                format!("{base}mapfile -d ${{z:-}}{{x,pkgrel}} <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "default fragment brace mapfile callback shift",
+                format!("{base}mapfile -c 1 -d ${{z:-}}{{!,-C}} typeset <<<pkgrel=2\n"),
+                "mapfile",
+            ),
+            (
+                "default fragment brace getopts optstring target",
+                format!("{base}getopts ${{z:-}}{{a,pkgrel}} x -a\n"),
+                "getopts",
+            ),
+            (
+                "default fragment brace printf option",
+                format!("{base}printf ${{z:-}}{{-v,pkgrel}} 2\n"),
+                "printf",
+            ),
+            (
+                "default fragment brace wait option",
+                format!("{base}sleep 0.2 &\nwait ${{z:-}}{{-p,pkgrel}}\n"),
+                "wait",
+            ),
+            (
+                "default fragment brace jobs option",
+                format!("{base}sleep 0.2 &\njobs ${{z:-}}{{-x,printf,-v,pkgrel,2}}\n"),
+                "jobs",
+            ),
+            (
+                "default fragment brace declare name",
+                format!("{base}declare ${{z:-}}{{x,pkgrel=2}}\n"),
+                "declare",
+            ),
+            (
+                "default fragment brace unset name",
+                format!("{base}unset ${{z:-}}{{-v,pkgrel}}\n"),
+                "unset",
+            ),
+            (
+                "default fragment brace set mode",
+                format!("{base}set ${{z:-}}{{-o,posix}}\n"),
+                "shell mode",
+            ),
+            (
+                "default fragment brace shopt mode",
+                format!("{base}shopt ${{z:-}}{{-s,lastpipe}}\n"),
+                "shell mode",
+            ),
+            (
+                "default fragment brace cap read prompt target",
+                format!("{base}read -p ${{z:-}}{} <<<2\n", cap("prompt,pkgrel")),
+                "read",
+            ),
+            (
+                "default fragment brace cap mapfile delimiter target",
+                format!("{base}mapfile -d ${{z:-}}{} <<<2\n", cap("x,pkgrel")),
+                "mapfile",
+            ),
+            (
+                "default fragment brace cap getopts optstring target",
+                format!("{base}getopts ${{z:-}}{} x -a\n", cap("a,pkgrel")),
+                "getopts",
+            ),
+            (
+                "default fragment brace cap test option",
+                format!("{base}test ${{z:-}}{}\n", cap("-v,a[pkgrel=2]")),
+                "test",
+            ),
+            (
+                "default fragment brace depth read prompt target",
+                format!("{base}read -p ${{z:-}}{} <<<2\n", deep("{prompt,pkgrel}")),
+                "read",
+            ),
+            (
+                "default fragment glob read prompt shift",
+                format!("{base}touch a pkgrel\nread -p ${{z:-p}}[a-z]* x <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment glob read empty fragment shift",
+                format!("{base}touch a pkgrel\nread -p ${{z:-}}[a-z]* x <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment glob read ansi-c prefix shift",
+                format!("{base}touch a pkgrel\nread -p $''${{z:-p}}[a-z]* x <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment glob read quoted prefix shift",
+                format!("{base}touch a pkgrel\nread -p \"${{z:-p}}\"[a-z]* x <<<2\n"),
+                "read",
+            ),
+            (
+                "alternate fragment glob read prompt shift",
+                format!("{base}z=1\ntouch a pkgrel\nread -p ${{z:+p}}[a-z]* x <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment glob read class shift",
+                format!("{base}touch a pkgrel\nread -p [${{z:-a}}-z]* x <<<2\n"),
+                "read",
+            ),
+            (
+                "default fragment glob mapfile delimiter shift",
+                format!("{base}touch a pkgrel\nmapfile -d ${{z:-}}[a-z]* x <<<2\n"),
+                "mapfile",
+            ),
+            (
+                "default fragment glob getopts optstring shift",
+                format!("{base}touch a pkgrel\ngetopts ${{z:-}}[a-z]* x -a\n"),
+                "getopts",
+            ),
+            (
+                "default fragment glob test option supply",
+                format!("{base}export LC_ALL=C\ntouch -- -v 'a[pkgrel=2]'\ntest ${{z:-}}[-a]*\n"),
+                "test",
+            ),
+            (
+                "default fragment glob test ansi-c prefix supply",
+                format!(
+                    "{base}export LC_ALL=C\ntouch -- -v 'a[pkgrel=2]'\ntest $''${{z:-}}[-a]*\n"
+                ),
+                "test",
+            ),
+            (
+                "alternate fragment glob test option supply",
+                format!(
+                    "{base}z=1\nexport LC_ALL=C\ntouch -- -v 'a[pkgrel=2]'\ntest ${{z:+}}[-a]*\n"
+                ),
+                "test",
+            ),
+            (
+                "default fragment glob test translated prefix supply",
+                format!(
+                    "{base}export LC_ALL=C\ntouch -- -v 'a[pkgrel=2]'\ntest $\"${{z:-}}\"[-a]*\n"
+                ),
+                "test",
+            ),
+            (
+                "default fragment glob test conjunction supply",
+                format!(
+                    "{base}export LC_ALL=C\ntouch -- -a -v 'a[pkgrel=2]'\ntest x = x ${{z:-}}[-a]*\n"
+                ),
+                "test",
+            ),
+            (
+                "default fragment glob mapfile callback shift",
+                format!(
+                    "{base}export LC_ALL=C\nmkdir sub\ncd sub\ntouch -- '!' -C\nmapfile -c 1 -d ${{z:-}}[!a-zA-Z]* typeset <<<pkgrel=2\n"
+                ),
+                "mapfile",
+            ),
+            (
+                "default fragment glob printf option separate",
+                format!("{base}touch -- -v\nprintf ${{z:-}}[-]v pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "default fragment glob wait option",
+                format!("{base}sleep 0.2 &\ntouch -- -p\nwait ${{z:-}}[-]p pkgrel\n"),
+                "wait",
+            ),
+            (
+                "default fragment glob jobs option",
+                format!("{base}sleep 0.2 &\ntouch -- -x\njobs ${{z:-}}[-]x printf -v pkgrel 2\n"),
+                "jobs",
+            ),
+            (
                 "glob jobs option supply let",
                 format!(
                     "{base}export LC_ALL=C\nmkdir sub\ncd sub\nsleep 0.2 &\ntouch -- -x let 'pkgrel=2'\njobs [!d=]*\n"
@@ -14173,6 +14658,74 @@ mod tests {
             (
                 "ansi-c brace depth printf dashdash cannot assign",
                 format!("{base}printf -- $''{} 2\n", deep("{-v,pkgrel}")),
+            ),
+            (
+                "default fragment brace echo cannot assign",
+                format!("{base}echo ${{z:-}}{{pkgrel=2,x}}\n"),
+            ),
+            (
+                "default fragment brace printf dashdash cannot assign",
+                format!("{base}printf -- ${{z:-}}{{-v,pkgrel}} 2\n"),
+            ),
+            (
+                "default fragment brace read prompt cannot assign",
+                format!("{base}read -p ${{z:-}}{{prompt,x}} <<<2\n"),
+            ),
+            (
+                "default fragment brace mapfile delimiter cannot assign",
+                format!("{base}mapfile -d ${{z:-}}{{x,y}} <<<2\n"),
+            ),
+            (
+                "default fragment brace getopts optstring cannot assign",
+                format!("{base}getopts ${{z:-}}{{a,b}} x -a\n"),
+            ),
+            (
+                "default fragment brace printf format cannot assign",
+                format!("{base}printf ${{z:-}}{{%s,x}} hi\n"),
+            ),
+            (
+                "default fragment brace test read cannot assign",
+                format!("{base}test ${{z:-}}{{-n,x}}\n"),
+            ),
+            (
+                "default fragment brace cap echo cannot assign",
+                format!("{base}echo ${{z:-}}{}\n", cap("pkgrel=2")),
+            ),
+            (
+                "default fragment brace cap printf dashdash cannot assign",
+                format!("{base}printf -- ${{z:-}}{} 2\n", cap("-v,pkgrel")),
+            ),
+            (
+                "default fragment glob read prompt cannot match",
+                format!("{base}touch aa ab\nread -p ${{z:-}}[a-c][a-c] x <<<2\n"),
+            ),
+            (
+                "default fragment glob echo cannot assign",
+                format!("{base}echo ${{z:-}}[a-z]*\n"),
+            ),
+            (
+                "default fragment glob printf dashdash cannot assign",
+                format!("{base}printf -- ${{z:-}}[-]v pkgrel 2\n"),
+            ),
+            (
+                "test ordinary string comparison cannot assign",
+                format!("{base}test $x = y\n"),
+            ),
+            (
+                "test default fragment comparison cannot assign",
+                format!("{base}test x ${{z:-}}= x\n"),
+            ),
+            (
+                "test trailing literal word cannot assign",
+                format!("{base}test $''-v a[pkgrel=2] foo\n"),
+            ),
+            (
+                "carried brace read prompt residual",
+                format!("{base}read -p {{prompt,pkgrel}}$x <<<2\n"),
+            ),
+            (
+                "carried glob read prompt residual",
+                format!("{base}touch a pkgrel\nread -p $x[a-z]* y <<<2\n"),
             ),
             (
                 "glob jobs option supply cannot match command",

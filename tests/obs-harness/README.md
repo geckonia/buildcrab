@@ -28,8 +28,8 @@ weakened to pass, and every package is attempted so all
 differences report together. A corpus difference unclaims
 the entry until it is re-proven. No deb/flatpak entry is
 claimed, so the engine refuses those builds at init; their
-legs are prep evidence under the same assertions, never
-proof.
+dual-run is local prep evidence under the same assertions,
+never proof, and they have no CI leg until claimed.
 
 Backends: rpm (the original corpus), deb, arch, and flatpak,
 selected as `run-harness.sh <tier> <backend>` and provisioned
@@ -42,8 +42,7 @@ dimension yet -- the dual-run corpus and claimed entry are
 #60 -- so it is refused by name everywhere a backend is
 taken; it has no corpus and no CI leg until that slice lands.
 
-The deb/flatpak legs are prep, not proof; the arch leg is
-the claimed entry's gate. Their
+The deb/flatpak legs are prep, not proof. Their
 repository shapes, as provisioned by
 `provision-fixture.sh`: deb is one project
 (`buildcrab:stage2-deb`) whose repository carries a
@@ -62,62 +61,42 @@ repository carries the Tumbleweed download element and
 builds the corpus runtime packages
 (`corpus/flatpak/runtime`, against the reduced Tumbleweed
 config), which then enter the main repository as
-aggregates. The arch project config carries the
-`Release: <CI_CNT>.<B_CNT>` template: the engine stamps
-pkgrel with the scheduler incarnation while stock leaves
-the recipe pkgrel (openSUSE/obs-build#984), a named waived
-difference the comparator pins on the engine arm. The aux
-project names are single-sourced in
+aggregates. The aux project names are single-sourced in
 `corpus.sh` (`backend_aux_project`). Project configs are
 `corpus/<backend>.conf` (`Type: dsc`/`arch`/`flatpak`;
 flatpak's is only the type/support lines, the Tumbleweed
-closure inherited through the repository path). The arch shape is live-proven by the full-tier corpus:
-hello, extra, failing, and unresolvable compare clean.
-On each report-only leg the stock arm builds clean, the
-engine arm refuses the dispatched packages at init
-(flatpak carries no modelled distro identity; deb refuses
-the buildconfig `Order:` line), the comparison diffs
-exactly the two dispatched packages, and the
-unresolvable package compares clean. That is prep
-evidence for the repository shapes and the harness
-wiring, not a backend claim: no deb/flatpak entry
-is claimed, and the full-tier corpus on those backends
-is not live-proven. A wrong shape fails as a stock
-baseline failure with the evidence in the report, never
-as a silent pass. Promotion per
-backend is the same gate as rpm: the full-tier dual-run
-clean on a local box, then the claimed entry added in the
-same change that reads the report. No claimed entry is
-added by the harness itself.
+closure inherited through the repository path). The arch
+shape is live-proven by the full-tier corpus: hello, extra,
+failing, and unresolvable compare clean. The engine
+refuses the dispatched deb/flatpak packages at init
+(flatpak carries no modelled distro identity; deb
+refuses the buildconfig `Order:` line), so their local
+dual-run diffs exactly the two dispatched packages and the
+unresolvable package compares clean. That is prep evidence
+for the repository shapes and the harness wiring, not a
+backend claim: no deb/flatpak entry is claimed. A
+wrong shape fails as a stock baseline failure with the
+evidence in the report, never as a silent pass. Promotion
+per backend is the same gate as rpm: the full-tier
+dual-run clean on a local box, then the claimed entry and
+its CI leg added in the same change that reads the report.
+No claimed entry is added by the harness itself.
 
 ## CI
 
-`.github/workflows/obs-harness.yml` runs the smoke tier as a
-matrix job (rpm, deb, arch, flatpak; one leg's differences
-never cancel the others) on every pull request, push to
-main, and manual dispatch: three tiny packages
-(`buildcrab-hello`, `buildcrab-failing`,
-`buildcrab-unresolvable` -- the success, failure, and
-no-dispatch shapes) per backend dual-run, stock arm then
-engine arm, compared. The rpm and arch legs gate; deb/flatpak
-legs are report-only prep until claimed (their engine arm
-refuses at init, so they diff by design), and claiming a
-backend flips its leg to gating in the same change.
-Report-only is presentation, not a weaker assertion: the
-check name carries a `report-only` suffix derived from
-the matrix gating flag, the harness step is
-continue-on-error, and `report-only-verdict.sh` then
-neutralises its failure only for the exact expected
-class -- a well-formed report, stock baseline clean, no
-package step failures, differences present and consistent
-with the per-package verdicts -- writing the report to
-the step summary with a warning naming the leg
-report-only until claimed. A missing or malformed report,
-stock or package-step failures, a failed harness with no
-differences, and any setup or toolchain failure fail the
-leg. Artifacts carry the report either way. That proves
-harness wiring and comparison in minutes; CI never runs
-the full corpus.
+`.github/workflows/obs-harness.yml` runs the smoke tier
+engine-only (`run-harness.sh smoke <backend> engine`): the
+buildcrab arm alone, gated on the corpus shape (expected
+result and binaries per package). CI never dual-runs:
+parity against stock obs-build is the local dual-run proof
+that claims an entry, and a claimed entry does not re-run
+the stock arm on every change to re-prove it. Only claimed
+backends have a leg (rpm and arch today); claiming a backend adds
+its leg in the claiming change, with the local full-tier
+dual-run report as the evidence. The job runs on every
+pull request, push to main, weekly schedule, and manual
+dispatch, and never runs the full corpus. Artifacts carry
+the engine-only report with the captures either way.
 
 The full corpus dual-run is local promotion evidence: run it
 on demand or nightly on a local box, where the cargo build is
@@ -134,12 +113,13 @@ HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
   bash tests/obs-harness/run-harness.sh full deb
 ```
 
-Both tiers write `dualrun/dualrun-report.txt` (per-package
-comparator verdicts, stock-shape and package-step failure
-counts, claimed-entry info alongside in
-`dualrun/buildcrab-info.json`): the diff report artifact a
-promotion decision reads. CI uploads it with the captures and
-snapshots either way. A per-package step failure (snapshot,
+Both tiers write `dualrun/dualrun-report.txt` (dual mode:
+per-package comparator verdicts, stock-shape and
+package-step failure counts; engine mode: corpus-shape and
+package-step failure counts; claimed-entry info alongside
+in `dualrun/buildcrab-info.json`): the report artifact a
+promotion decision reads. CI uploads it with the captures
+and snapshots either way. A per-package step failure (snapshot,
 rebuild, wait, capture, shape) is recorded and the corpus
 continues, so the report covers every package; malformed
 snapshot evidence is a comparator difference, never a pass
@@ -203,17 +183,27 @@ BUILD_ENGINE=/harness/capture-shim.sh \
 ENGINE_TARGET=/harness/buildcrab bash tests/obs-harness/stand-up.sh
 ```
 
-The smoke dual-run, with comparison, is the driver
-(`full` for the whole corpus, local promotion evidence):
+The dual-run is local: stock arm, engine arm, comparison.
+It is the default mode and the only mode that claims an
+entry; CI does not run it. Smoke is the three-package tier,
+`full` the whole corpus (local promotion evidence):
 
 ```sh
+# smoke dual-run, rpm (backend defaults to rpm)
 GEECTL_DIR=/path/to/geectl \
 HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
   bash tests/obs-harness/run-harness.sh smoke rpm
+# full dual-run corpus, one backend at a time
+# (rpm|deb|arch|flatpak; read dualrun/dualrun-report.txt
+# before the next backend overwrites it)
+GEECTL_DIR=/path/to/geectl \
+HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
+  bash tests/obs-harness/run-harness.sh full deb
 ```
 
-The backend argument defaults to rpm; deb/arch/flatpak run
-the same way, one backend at a time.
+`run-harness.sh <tier> <backend> engine` runs the buildcrab
+arm alone against the corpus shape; that is the CI gate
+for claimed entries, not claim proof.
 
 Captures land in `tests/obs-harness/captures/<utc>-<pid>/`
 (gitignored): `argv`, `target`, `env` (secret-looking values
@@ -406,12 +396,7 @@ is pinned per arm against the `_buildenv`
 release/bcnt/versrel the scheduler assigned, and only
 that verified stamp (rpm/arch release, flatpak suffix,
 deb `+stamp`) drops out of the comparison, so an engine
-rendering a stamp of its own choosing still diffs. On
-arch the plain recipe pkgrel stock leaves in place of
-the stamp drops the same way (the parity-compat
-divergence), and the worker hostname in the collected
-`makepkg.conf` PACKAGER normalizes, since the worker
-container is recreated between arms. The
+rendering a stamp of its own choosing still diffs. The
 `_statistics` download subtree is worker cache state
 between the arms, domain-checked per arm but not
 shape-compared. Meta and payload pair across arms by

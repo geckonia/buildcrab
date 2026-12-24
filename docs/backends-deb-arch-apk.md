@@ -91,10 +91,16 @@ special name (`printf -v pkgre[l] 2` with a `pkgrel` file present,
 attached-option and char-class spellings included — equivalence,
 collating, and POSIX classes among them, an unrecognized POSIX
 class name matching nothing so its negation matches, and a
-multi-character or empty equivalence or collating class refusing
-fail-closed — case-insensitively because `nocaseglob` is modelled)
-refuses, while a quoted or escaped
-bracket names the element, a pattern that cannot match (`pkgre[x]`,
+multi-character or empty equivalence or collating class, a
+non-ASCII equivalence class, and a range with a non-ASCII bound
+refusing fail-closed — judged as the union of exact matching
+(`nocaseglob` off in the C locale, where a negated class naming
+the other case matches and an equivalence class matches only its
+own character) and case-insensitive matching (`nocaseglob` on,
+an equivalence class matching its case equivalents in a non-C
+locale), POSIX classes exact in both) refuses, while a quoted
+or escaped bracket names the element, a pattern that cannot
+match in either mode (`pkgre[x]`, `pkgre[!l]`, `pkgre[[.].]]`,
 `other[0]`) stays modelled, and an assignment-like declaration or
 nameref value word is not pathname-expanded. `PS4` is prompt-expanded
 for every modelled xtrace line, so a literal value assigned to it is

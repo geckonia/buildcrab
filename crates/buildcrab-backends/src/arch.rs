@@ -7335,7 +7335,13 @@ impl Scan<'_> {
     /// pattern in a consumed option-argument position
     /// that can shift a judged name into the target
     /// position refuses, and an unmodelled option
-    /// refuses.
+    /// refuses. A pattern in option position is judged
+    /// as the cluster it can match, split spellings
+    /// included (`read [\-]r x` and `read [\-]a x`
+    /// stay modelled, `read [\-]a pkgrel` refuses), so
+    /// option parsing and the consumed or target role
+    /// of the following word carry through the sequence
+    /// the same way a literal cluster's do.
     fn check_read(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
         let words = self.arg_words(args);
         let mut index = 0;
@@ -7346,6 +7352,10 @@ impl Scan<'_> {
             if text == "--" {
                 index += 1;
                 break;
+            }
+            if let Some(advance) = self.check_read_pattern(&words, index)? {
+                index += advance;
+                continue;
             }
             if !text.starts_with('-') || text == "-" {
                 break;
@@ -7421,6 +7431,13 @@ impl Scan<'_> {
     /// is evaluated with the index and line as
     /// arguments, so any identifier there can assign
     /// through them), and an unmodelled option refuse.
+    /// A pattern in option position is judged as the
+    /// cluster it can match, split spellings included
+    /// (`mapfile [\-]t x` stays modelled, `mapfile
+    /// [\-]C cb` refuses), so option parsing and the
+    /// consumed or target role of the following word
+    /// carry through the sequence the same way a
+    /// literal cluster's do.
     fn check_mapfile(
         &self,
         name: &str,
@@ -7449,6 +7466,12 @@ impl Scan<'_> {
                 index += 1;
                 break;
             }
+            if let Some(advance) =
+                self.check_mapfile_pattern(&words, index, assigned, indirect, unmodelled)?
+            {
+                index += advance;
+                continue;
+            }
             if !text.starts_with('-') || text == "-" {
                 break;
             }
@@ -7460,46 +7483,8 @@ impl Scan<'_> {
                 }
                 if matches!(option, 'c' | 'd' | 'n' | 'O' | 's' | 'u') {
                     if cluster[position + option.len_utf8()..].is_empty() {
-                        if let Some(consumed) = words.get(index + 1) {
-                            self.check_consumed_glob(
-                                consumed,
-                                "assigned through an unmodelled mapfile option",
-                                false,
-                            )?;
-                            // A pattern that can also match
-                            // `-C` shifts a callback into
-                            // the option position, with
-                            // the following word or a
-                            // further match as the
-                            // callback bash evaluates per
-                            // line with the index and line
-                            // as arguments: any identifier
-                            // callback can assign through
-                            // those arguments, so the
-                            // callback is judged by its
-                            // identifier shape, not by a
-                            // list of builtin names.
-                            let callback_follows =
-                                words
-                                    .get(index + 2)
-                                    .is_some_and(|next| match next.literal() {
-                                        Some(text) => {
-                                            is_identifier(text)
-                                                || text == "."
-                                                || glob_can_match_shape(
-                                                    &next.raw,
-                                                    &callback_word_shape(),
-                                                )
-                                        }
-                                        None => true,
-                                    });
-                            if glob_multi_match_capable(&consumed.raw)
-                                && glob_word_can_match(&consumed.raw, "-C")
-                                && (callback_follows
-                                    || glob_can_match_shape(&consumed.raw, &callback_word_shape()))
-                            {
-                                return Err(self.refuse("assigned through a mapfile callback"));
-                            }
+                        if words.get(index + 1).is_some() {
+                            self.check_mapfile_consumed(&words, index + 1)?;
                         }
                         consumed_next = true;
                     }
@@ -7513,6 +7498,231 @@ impl Scan<'_> {
         }
         for target in &words[index.min(words.len())..] {
             self.check_target_word(target, assigned, indirect, unmodelled, false)?;
+        }
+        Ok(())
+    }
+    /// A `read` pattern word in option position, judged
+    /// as the cluster it can match: a modelled cluster
+    /// keeps option parsing alive, a consuming cluster
+    /// judges the following word in its consumed or
+    /// `-a` target role (and as a target under an
+    /// attached or modelled reading of the same
+    /// pattern), an attached `-a` judged name refuses,
+    /// and a pattern that can match a data word as well
+    /// as an option cluster refuses fail-closed. An
+    /// exact literal cluster and a plain target word
+    /// carry no pattern shape and return `None` for
+    /// the literal judgement. The return is the number
+    /// of words the pattern consumes.
+    fn check_read_pattern(
+        &self,
+        words: &[ArgWord<'_>],
+        index: usize,
+    ) -> Result<Option<usize>, BackendError> {
+        let raw = &words[index].raw;
+        let cluster = |tail: GlobShape| {
+            GlobShape::Seq(vec![
+                GlobShape::Literal("-"),
+                GlobShape::Star(Box::new(GlobShape::OneOf("ers"))),
+                tail,
+            ])
+        };
+        let can_modelled = glob_can_match_shape(
+            raw,
+            &GlobShape::Seq(vec![
+                GlobShape::Literal("-"),
+                GlobShape::Plus(Box::new(GlobShape::OneOf("ers"))),
+            ]),
+        );
+        let can_a = glob_can_match_shape(raw, &cluster(GlobShape::Literal("a")));
+        let can_other = glob_can_match_shape(raw, &cluster(GlobShape::OneOf("dinNptu")));
+        let can_attached = glob_can_match_shape(
+            raw,
+            &cluster(GlobShape::Seq(vec![
+                GlobShape::OneOf("adinNptu"),
+                GlobShape::Plus(Box::new(GlobShape::Any)),
+            ])),
+        );
+        let can_attached_judged = glob_can_match_shape(
+            raw,
+            &cluster(GlobShape::Seq(vec![
+                GlobShape::Literal("a"),
+                GlobShape::Alt(vec![judged_name_shape(), element_assign_shape()]),
+            ])),
+        );
+        let can_terminator = glob_word_can_match(raw, "--");
+        let can_dash = glob_can_match_shape(
+            raw,
+            &GlobShape::Seq(vec![
+                GlobShape::Literal("-"),
+                GlobShape::Plus(Box::new(GlobShape::Any)),
+            ]),
+        );
+        let can_data = glob_can_match_shape(
+            raw,
+            &GlobShape::Seq(vec![
+                GlobShape::DataStart,
+                GlobShape::Star(Box::new(GlobShape::Any)),
+            ]),
+        );
+        if !can_dash && !can_terminator {
+            return Ok(None);
+        }
+        if can_data {
+            return Err(self.refuse("assigned through an unmodelled read option"));
+        }
+        if can_attached_judged {
+            return Err(self.refuse("assigned through read"));
+        }
+        if can_a || can_other {
+            if let Some(next) = words.get(index + 1) {
+                if can_a || can_attached || can_modelled || can_terminator {
+                    self.check_target_word(
+                        next,
+                        "assigned through read",
+                        "assigned through an indirect read target",
+                        "assigned through an unmodelled word form in a read target",
+                        false,
+                    )?;
+                }
+                if can_other {
+                    self.check_consumed_glob(
+                        next,
+                        "assigned through an unmodelled read option",
+                        true,
+                    )?;
+                }
+            }
+            return Ok(Some(2));
+        }
+        if can_attached || can_modelled || can_terminator {
+            return Ok(Some(1));
+        }
+        Err(self.refuse("assigned through an unmodelled read option"))
+    }
+
+    /// A `mapfile` pattern word in option position,
+    /// judged as the cluster it can match the same way
+    /// a `read` pattern is: a modelled cluster keeps
+    /// option parsing alive, a consuming cluster judges
+    /// the following word as its consumed argument (and
+    /// as a target under an attached or modelled
+    /// reading), a callback cluster refuses, and a
+    /// pattern that can match a data word as well as an
+    /// option cluster refuses fail-closed.
+    fn check_mapfile_pattern(
+        &self,
+        words: &[ArgWord<'_>],
+        index: usize,
+        assigned: &'static str,
+        indirect: &'static str,
+        unmodelled: &'static str,
+    ) -> Result<Option<usize>, BackendError> {
+        let raw = &words[index].raw;
+        let cluster = |tail: GlobShape| {
+            GlobShape::Seq(vec![
+                GlobShape::Literal("-"),
+                GlobShape::Star(Box::new(GlobShape::Literal("t"))),
+                tail,
+            ])
+        };
+        let can_modelled = glob_can_match_shape(
+            raw,
+            &GlobShape::Seq(vec![
+                GlobShape::Literal("-"),
+                GlobShape::Plus(Box::new(GlobShape::Literal("t"))),
+            ]),
+        );
+        let can_consume = glob_can_match_shape(raw, &cluster(GlobShape::OneOf("cdnOsu")));
+        let can_attached = glob_can_match_shape(
+            raw,
+            &cluster(GlobShape::Seq(vec![
+                GlobShape::OneOf("cdnOsu"),
+                GlobShape::Plus(Box::new(GlobShape::Any)),
+            ])),
+        );
+        let can_callback = glob_can_match_shape(
+            raw,
+            &cluster(GlobShape::Seq(vec![
+                GlobShape::Literal("C"),
+                GlobShape::Star(Box::new(GlobShape::Any)),
+            ])),
+        );
+        let can_terminator = glob_word_can_match(raw, "--");
+        let can_dash = glob_can_match_shape(
+            raw,
+            &GlobShape::Seq(vec![
+                GlobShape::Literal("-"),
+                GlobShape::Plus(Box::new(GlobShape::Any)),
+            ]),
+        );
+        let can_data = glob_can_match_shape(
+            raw,
+            &GlobShape::Seq(vec![
+                GlobShape::DataStart,
+                GlobShape::Star(Box::new(GlobShape::Any)),
+            ]),
+        );
+        if !can_dash && !can_terminator {
+            return Ok(None);
+        }
+        if can_data {
+            return Err(self.refuse("assigned through an unmodelled mapfile option"));
+        }
+        if can_callback {
+            return Err(self.refuse("assigned through a mapfile callback"));
+        }
+        if can_consume {
+            if let Some(next) = words.get(index + 1) {
+                self.check_mapfile_consumed(words, index + 1)?;
+                if can_attached || can_modelled || can_terminator {
+                    self.check_target_word(next, assigned, indirect, unmodelled, false)?;
+                }
+            }
+            return Ok(Some(2));
+        }
+        if can_attached || can_modelled || can_terminator {
+            return Ok(Some(1));
+        }
+        Err(self.refuse("assigned through an unmodelled mapfile option"))
+    }
+
+    /// Judge a `mapfile` consumed option argument: a
+    /// pattern there that can shift a judged name into
+    /// the target position refuses, and a pattern that
+    /// can also match `-C` shifts a callback into the
+    /// option position, with the following word or a
+    /// further match as the callback bash evaluates per
+    /// line with the index and line as arguments: any
+    /// identifier callback can assign through those
+    /// arguments, so the callback is judged by its
+    /// identifier shape, not by a list of builtin names.
+    fn check_mapfile_consumed(
+        &self,
+        words: &[ArgWord<'_>],
+        index: usize,
+    ) -> Result<(), BackendError> {
+        let consumed = &words[index];
+        self.check_consumed_glob(
+            consumed,
+            "assigned through an unmodelled mapfile option",
+            false,
+        )?;
+        let callback_follows = words
+            .get(index + 1)
+            .is_some_and(|next| match next.literal() {
+                Some(text) => {
+                    is_identifier(text)
+                        || text == "."
+                        || glob_can_match_shape(&next.raw, &callback_word_shape())
+                }
+                None => true,
+            });
+        if glob_multi_match_capable(&consumed.raw)
+            && glob_word_can_match(&consumed.raw, "-C")
+            && (callback_follows || glob_can_match_shape(&consumed.raw, &callback_word_shape()))
+        {
+            return Err(self.refuse("assigned through a mapfile callback"));
         }
         Ok(())
     }

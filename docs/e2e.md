@@ -88,7 +88,7 @@ supported (see `design.md`).
 |---|---|---|---|---|
 | rpm | `rpmbuild -ba --target x86_64` | openSUSE Tumbleweed + `rpm-build` | `buildcrab-e2e-hello-1.2.3-1.noarch.rpm` + `.src.rpm`, metadata via `rpm -qp` | `%install` exits 3 |
 | deb | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes` (`.dsc` form: `dpkg-source --extract` first) | Ubuntu 24.04 + `build-essential`, `dpkg-dev`, `debhelper` | `buildcrab-e2e-hello_1.2.3_all.deb` from both `debian/control` and `.dsc`+tarball fixtures, metadata via `dpkg-deb --field` | `dh` build override exits 3 |
-| arch | `makepkg --noconfirm --log --holdver` (`-p PKGBUILD.buildcrab-stamped` when stamped) | Arch Linux + `base-devel` | `buildcrab-e2e-hello-1.2.3-1-any.pkg.tar.zst`, plus the release-stamped `buildcrab-e2e-hello-1.2.3-6.1-any.pkg.tar.zst`, metadata via `.PKGINFO` | `build()` exits 3 |
+| arch | `makepkg --config ../makepkg.conf --skippgpcheck -so`/`-ef`/`-ef --allsource` (`-p PKGBUILD.buildcrab-stamped` when stamped), artifacts under `ARCHPKGS/` | Arch Linux + `base-devel` | `buildcrab-e2e-hello-1.2.3-1-any.pkg.tar.zst`, plus the release-stamped `buildcrab-e2e-hello-1.2.3-6.1-any.pkg.tar.zst`, metadata via `.PKGINFO` | `build()` exits 3 |
 | apk | `abuild-keygen -a -n`, then `abuild -m`; isolated install case runs `apk --root <root> add` batches | Alpine + `alpine-sdk` | `buildcrab-e2e-hello-1.2.3-r0.apk`, metadata via `.PKGINFO`; staged makedepends verified inside the build root and absent outside it | `build()` exits 3 |
 | flatpak | `flatpak-builder` + `flatpak build-bundle` | Ubuntu 24.04 + `flatpak-builder`, Freedesktop 24.08 runtime/SDK | `org.buildcrab.E2eHello-1.2.3.flatpak` under `OTHER/` | module build exits 3 |
 

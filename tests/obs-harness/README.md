@@ -406,7 +406,12 @@ is pinned per arm against the `_buildenv`
 release/bcnt/versrel the scheduler assigned, and only
 that verified stamp (rpm/arch release, flatpak suffix,
 deb `+stamp`) drops out of the comparison, so an engine
-rendering a stamp of its own choosing still diffs. The
+rendering a stamp of its own choosing still diffs. On
+arch the plain recipe pkgrel stock leaves in place of
+the stamp drops the same way (the parity-compat
+divergence), and the worker hostname in the collected
+`makepkg.conf` PACKAGER normalizes, since the worker
+container is recreated between arms. The
 `_statistics` download subtree is worker cache state
 between the arms, domain-checked per arm but not
 shape-compared. Meta and payload pair across arms by

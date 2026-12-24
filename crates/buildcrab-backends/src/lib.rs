@@ -108,10 +108,6 @@ pub(crate) fn validate_distro_settings(
     Ok(())
 }
 
-/// Whether a concrete release matches a buildconfig Release
-/// template: `<CI_CNT>`/`<B_CNT>` placeholders consume digit
-/// runs, every other character is literal. Any other
-/// placeholder form does not match.
 /// Scheduler metadata every backend accepts: package,
 /// disturl, incarnation, buildtime and vcs are recorded
 /// identity the adapter renders into `_buildenv`; the one
@@ -132,6 +128,10 @@ pub(crate) fn validate_metadata(request: &BuildRequest) -> Result<(), BackendErr
     Ok(())
 }
 
+/// Whether a concrete release matches a buildconfig Release
+/// template: `<CI_CNT>`/`<B_CNT>` placeholders consume digit
+/// runs, every other character is literal. Any other
+/// placeholder form does not match.
 pub(crate) fn release_template_matches(template: &str, release: &str) -> bool {
     let mut rest = release;
     let mut template = template;

@@ -21,7 +21,13 @@
 //! `.dsc` and the `debian/control` form build at their recipe
 //! version. Debian version grammar and comparison come from
 //! the `debversion` crate; nothing here compares versions by
-//! hand.
+//! hand. After a successful build, lintian runs over the
+//! `.changes` file when the root carries it, as stock does:
+//! a lintian failure fails the build, and post-build checks
+//! off skips it. Stock source siblings that change the build
+//! (`build.script`, `baselibs-deb.conf`, a control-form
+//! `build.origtar`) refuse naming the file instead of being
+//! silently ignored.
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -646,7 +652,27 @@ fn dsc_tarball(paragraph: &Paragraph, source: &str, version: &str) -> Result<Str
 /// by exact name: a source named `debian.foo` stages its
 /// `.dsc` recipe and tarball as `debian.*` files, and those
 /// are the declared inputs, not transform siblings.
-fn check_debian_siblings(dir: &Path, what: &str, staged: &[&str]) -> Result<(), BackendError> {
+///
+/// The same refusal covers the other stock siblings that
+/// change the build without appearing in the recipe: a
+/// `baselibs-deb.conf` forces baselibs generation beside
+/// either form, and a control-form `build.origtar` directory
+/// is exported as the upstream tarball. A `build.script`
+/// replaces the build command beside a `.dsc`; stock misses
+/// it in the control form (the source tree moves before the
+/// test), and refusing it there too is deliberate: a file
+/// whose name promises a custom build is never silently
+/// ignored. None is modelled, so each refuses naming it
+/// rather than building past it. Stock exports
+/// `build.origtar` only in the control form, so the `.dsc`
+/// form ignores it as stock does; the refusal is by name,
+/// any type, where stock acts only on a directory.
+fn check_source_siblings(
+    dir: &Path,
+    what: &str,
+    staged: &[&str],
+    control_form: bool,
+) -> Result<(), BackendError> {
     let entries = std::fs::read_dir(dir).map_err(|error| {
         BackendError::InvalidRecipe(format!("cannot read {what} directory: {error}"))
     })?;
@@ -669,6 +695,18 @@ fn check_debian_siblings(dir: &Path, what: &str, staged: &[&str]) -> Result<(), 
         {
             return Err(BackendError::Unsupported(format!(
                 "{what}: sibling {} is not modelled; debtransform and debian/ overlays are not applied",
+                named_value(&String::from_utf8_lossy(&bytes))
+            )));
+        }
+        let stock_sibling = match bytes.as_slice() {
+            b"build.script" => Some("it replaces the build command"),
+            b"baselibs-deb.conf" => Some("it forces baselibs generation"),
+            b"build.origtar" if control_form => Some("it is exported as the upstream tarball"),
+            _ => None,
+        };
+        if let Some(effect) = stock_sibling {
+            return Err(BackendError::Unsupported(format!(
+                "{what}: sibling {} is not modelled; {effect} in stock builds",
                 named_value(&String::from_utf8_lossy(&bytes))
             )));
         }
@@ -782,7 +820,7 @@ fn declare_dsc(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    check_debian_siblings(recipe_dir, ".dsc", &[recipe_name, &tarball])?;
+    check_source_siblings(recipe_dir, ".dsc", &[recipe_name, &tarball], false)?;
     // The release stamp is recipe opt-in, as stock: only
     // `OBS-DCH-RELEASE: 1` stamps, and a tag that cannot be
     // honoured refuses instead of building unstamped. An
@@ -842,7 +880,7 @@ fn declare_control(request: &BuildRequest) -> Result<Declaration, BackendError> 
     let source_root = recipe_path.parent().and_then(Path::parent).ok_or_else(|| {
         BackendError::InvalidRecipe("debian/control recipe has no source root".into())
     })?;
-    check_debian_siblings(source_root, "debian/control", &[])?;
+    check_source_siblings(source_root, "debian/control", &[], true)?;
     let control = parse(&read_recipe(request)?, "debian/control")?;
     let mut source_name = None;
     let mut deps = Vec::new();
@@ -1007,6 +1045,48 @@ fn stamp_step(stamp: &ReleaseStamp, extracted: &Path) -> Result<Step, BackendErr
     .with_workdir(workdir(extracted)?))
 }
 
+/// The post-build lintian step, as stock build-recipe-dsc
+/// runs it: after a successful build, `lintian -i` over the
+/// `.changes` file beside the source, and a lintian failure
+/// fails the build. Stock runs it only when the root carries
+/// lintian and checks are on; a root without lintian notes
+/// the skip in the log instead of passing silently. The
+/// stamped form names its `.changes` exactly; the other
+/// forms declare no version, so the step requires exactly
+/// one `.changes` beside the source and refuses naming the
+/// count rather than linting a stale or ambiguous file. The
+/// step runs directly as the build user, no login shell.
+fn lintian_step(artifact_dir: &Path, exact_changes: Option<String>) -> Result<Step, BackendError> {
+    const SCRIPT: &str = "if ! command -v lintian >/dev/null 2>&1; then \
+        echo 'lintian not installed in build root; skipping lintian'; exit 0; fi; \
+        if [ -n \"$1\" ]; then changes=$1; else \
+        count=0; changes=; \
+        for f in *.changes; do [ -f \"$f\" ] || continue; \
+        count=$((count + 1)); changes=$f; done; \
+        if [ $count -ne 1 ]; then \
+        echo \"lintian: expected exactly one .changes file beside the source, found $count\" >&2; \
+        exit 1; fi; fi; \
+        test -f \"$changes\" \
+        || { echo \"lintian: $changes is not beside the source\" >&2; exit 1; }; \
+        echo Running lintian; set -x; lintian -i \"$changes\"";
+    let mut step = Step::build(
+        "lintian",
+        BuildCommand::new(
+            "/bin/sh",
+            vec![
+                "-c".into(),
+                SCRIPT.into(),
+                "deb-lintian".into(),
+                exact_changes.unwrap_or_default(),
+            ],
+        )?,
+    );
+    if !artifact_dir.as_os_str().is_empty() && artifact_dir.as_os_str() != "." {
+        step = step.with_workdir(workdir(artifact_dir)?);
+    }
+    Ok(step)
+}
+
 impl RecipeBackend for DebBackend {
     fn id(&self) -> &'static str {
         "deb"
@@ -1166,7 +1246,7 @@ impl RecipeBackend for DebBackend {
         };
         // dpkg-buildpackage writes artifacts to the parent of
         // the source root it runs in.
-        let (build_steps, artifact_dir, directories) = match form {
+        let (mut build_steps, artifact_dir, directories) = match form {
             RecipeForm::Control => {
                 let debian_dir = staged_recipe_dir(request);
                 let source_dir = debian_dir.parent().map(PathBuf::from).ok_or_else(|| {
@@ -1223,6 +1303,20 @@ impl RecipeBackend for DebBackend {
                 )
             }
         };
+        // Lintian after the build, unless post-build checks
+        // are off: stock gates it on DO_CHECKS, and a lintian
+        // failure flips the build to failed.
+        if request.checks() != Some(false) {
+            let exact_changes = stamp.as_ref().map(|stamp| {
+                format!(
+                    "{}_{}_{}.changes",
+                    stamp.source,
+                    stamp.stamped_without_epoch,
+                    request.arch()
+                )
+            });
+            build_steps.push(lintian_step(&artifact_dir, exact_changes)?);
+        }
         // A stamped build declares its artifact names
         // exactly, stamped version and all, and requires the
         // rebuilt .dsc, .changes, and source tarball -sa
@@ -1418,7 +1512,9 @@ mod tests {
         for mount in ["/build root", "/build%nil"] {
             let invocations =
                 super::super::run_steps_under_expansion_unsafe_mount(plan.build_steps(), mount);
-            assert_eq!(invocations.len(), 1, "{mount}");
+            // Build and lintian steps; the lintian script
+            // carries no root-relative path either.
+            assert_eq!(invocations.len(), 2, "{mount}");
             let args = &invocations[0].args;
             assert!(
                 args.contains(&format!("--workdir={mount}/SOURCES")),
@@ -1759,7 +1855,7 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps.len(), 2);
+        assert_eq!(steps.len(), 3);
         assert_eq!(steps[0].command.program(), "dpkg-source");
         assert_eq!(
             steps[0].command.resolved_args("/buildroot").unwrap(),
@@ -2067,7 +2163,7 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.build_steps();
-        assert_eq!(steps.len(), 3);
+        assert_eq!(steps.len(), 4);
         assert_eq!(steps[0].command.program(), "dpkg-source");
         assert_eq!(steps[1].id, "deb-release-stamp");
         assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
@@ -2112,7 +2208,8 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 2);
+        assert_eq!(plan.build_steps().len(), 3);
+        assert_eq!(plan.build_steps()[2].id, "lintian");
         let build_args = format!("{:?}", plan.build_steps()[1].command.args());
         assert!(build_args.contains("--build=any,all"), "{build_args}");
         assert!(!build_args.contains("-sa"), "{build_args}");
@@ -2125,7 +2222,8 @@ mod tests {
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps().len(), 1);
+        assert_eq!(plan.build_steps().len(), 2);
+        assert_eq!(plan.build_steps()[1].id, "lintian");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2422,6 +2520,115 @@ mod tests {
             "{script}"
         );
         assert!(script.contains("test ! -L debian ||"), "{script}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lintian_step_all_forms_and_checks_off() {
+        // Stock runs lintian over the .changes after a
+        // successful build and a lintian failure fails the
+        // build; DO_CHECKS=false skips it. Every form carries
+        // the step last, no step enters a login shell, and
+        // checks off removes the step and sets nocheck.
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let steps = plan.build_steps();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[1].id, "lintian");
+        let script = format!("{:?}", steps[1].command.args());
+        for needle in [
+            "lintian -i",
+            "lintian not installed in build root; skipping lintian",
+            "expected exactly one .changes file",
+        ] {
+            assert!(script.contains(needle), "{needle}: {script}");
+        }
+        assert!(steps.iter().all(|step| !step.login_shell));
+        // Control-form artifacts land beside the source root,
+        // so lintian runs at the root.
+        assert_eq!(steps[1].effective_workdir().as_str(), "/");
+        let off = request.clone().with_checks(false);
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&off, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps().len(), 1);
+        assert_eq!(plan.build_steps()[0].id, "dpkg-buildpackage");
+        let env = format!("{:?}", plan.build_steps()[0].env);
+        assert!(env.contains("DEB_BUILD_OPTIONS"), "{env}");
+        assert!(env.contains("nocheck"), "{env}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // The unstamped .dsc form lints beside the extracted
+        // tree, in the layout build directory.
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let steps = plan.build_steps();
+        assert_eq!(steps[2].id, "lintian");
+        assert_eq!(steps[2].effective_workdir().as_str(), "/BUILD");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // The stamped form lints its exact .changes name.
+        let tagged = DSC.replace("Version: 1.0\n", "Version: 1.0\nOBS-DCH-RELEASE: 1\n");
+        let (dir, request) = dsc_fixture(&tagged, &["hello_1.0.tar.gz"]);
+        let request = request.with_release("6.1").unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let steps = plan.build_steps();
+        assert_eq!(steps[3].id, "lintian");
+        assert_eq!(steps[3].effective_workdir().as_str(), "/BUILD");
+        let args = format!("{:?}", steps[3].command.args());
+        assert!(args.contains("hello_1.0+6.1_amd64.changes"), "{args}");
+        assert!(steps.iter().all(|step| !step.login_shell));
+        let off = request.clone().with_checks(false);
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&off, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps().len(), 3);
+        assert!(plan.build_steps().iter().all(|step| step.id != "lintian"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stock_build_siblings_refused() {
+        // A baselibs-deb.conf forces baselibs in stock
+        // builds beside either recipe form, a build.script
+        // replaces the build command beside a .dsc (and is
+        // refused in the control form too, where stock misses
+        // it after moving the source tree, rather than being
+        // silently ignored), and a build.origtar is exported
+        // as the upstream tarball in the control form only.
+        // None is modelled, so each refuses naming it instead
+        // of building past it.
+        for sibling in ["build.script", "baselibs-deb.conf", "build.origtar"] {
+            let (dir, request) =
+                fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+            std::fs::write(dir.join(sibling), "opaque").unwrap();
+            let error = DebBackend::new().declare(&request).unwrap_err();
+            assert!(
+                matches!(&error, BackendError::Unsupported(message)
+                    if message.contains(sibling)),
+                "{sibling}: {error}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        for sibling in ["build.script", "baselibs-deb.conf"] {
+            let error = dsc_err(DSC, &["hello_1.0.tar.gz", sibling]);
+            assert!(
+                matches!(&error, BackendError::Unsupported(message)
+                    if message.contains(sibling)),
+                "{sibling}: {error}"
+            );
+        }
+        // Stock exports build.origtar only in the control
+        // form; beside a .dsc it is ignored, as stock does.
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz", "build.origtar"]);
+        assert!(DebBackend::new().declare(&request).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

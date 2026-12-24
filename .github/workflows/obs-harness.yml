@@ -96,19 +96,22 @@ jobs:
     # harness aggregate wait budget is 900s smoke (per-wait cap
     # 300s) with progress and deadline diagnostics, so a stuck
     # proof fails inside this budget instead of eating an hour
-    # to the job timeout. Nominal budget: the step caps
-    # below sum to 76 on the worst leg/path (rpm failure:
-    # checkout 5 + rpm install 5 + unit 15 + evidence
-    # tools 5 + toolchain 5 + geectl checkout 5 + buildx 5 +
-    # runtime 2 + harness 18 + diagnostics 2 + list 1 +
-    # chmod 1 + upload 5 + teardown 2), and the job limit
-    # adds a 5-minute reserve for runner overhead outside
-    # the capped steps, so a slow but in-budget run cannot
-    # lose its evidence collection to job cancellation:
-    # 76 + 5 = 81. Network-bound setup steps get 5-minute
-    # caps with apt retries: a slow archive mirror must
-    # not fail the leg before the harness starts (proven
-    # by an apt timeout on slow downloads).
+    # to the job timeout. Nominal budget: unit 15 (rpm
+    # leg only) + setup 32 (checkouts 5+5, install rpm 5,
+    # evidence tools 5, toolchain 5, buildx 5, runtime 2)
+    # + harness 18 + diagnostics 2 (failure path) +
+    # verdict 1 (report-only failure path) + list 1 +
+    # chmod 1 + upload 5 + teardown 2. Worst leg/path is
+    # rpm failure at 76; the job limit adds a 5-minute
+    # reserve for runner overhead outside the capped
+    # steps, so a slow but in-budget run cannot lose its
+    # evidence collection to job cancellation: 76 + 5 =
+    # 81. Network-bound setup steps get 5-minute caps
+    # with apt retries: a slow archive mirror must not
+    # fail the leg before the harness starts (proven by
+    # an apt timeout on slow downloads). test-shims.sh
+    # parses the caps and pins the sum per leg/path
+    # under this limit.
     timeout-minutes: 81
     env:
       COMPOSE: docker compose

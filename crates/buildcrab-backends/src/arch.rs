@@ -294,7 +294,7 @@ impl ArchBackend {
 /// request release beside it. No setting: the request
 /// release alone stamps, the JSON-surface contract.
 fn effective_release_stamp(request: &BuildRequest) -> Result<Option<PackageRelease>, BackendError> {
-    validate_distro_settings(request, &["release"])?;
+    validate_distro_settings(request, &["release", "packager"])?;
     let Some(values) = request.distro().settings().get("release") else {
         return validate_release_stamp(request.release());
     };
@@ -9177,11 +9177,13 @@ impl RecipeBackend for ArchBackend {
     }
 
     fn distro_setting_keys(&self) -> &'static [&'static str] {
-        // Only the setting the plan applies: the project
+        // Only the settings the plan applies: the project
         // config Release template the pkgrel stamp is judged
-        // against. Solver-side directives are caller data
-        // already reflected in the resolved dependency set.
-        &["release"]
+        // against, and the PACKAGER identity rendered into
+        // TOPDIR/makepkg.conf. Solver-side directives are
+        // caller data already reflected in the resolved
+        // dependency set.
+        &["release", "packager"]
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
@@ -9397,6 +9399,40 @@ impl RecipeBackend for ArchBackend {
                 mode: 0o644,
             });
         }
+
+        // Stock recipe_setup_arch TOPDIR/makepkg.conf,
+        // collected with the binaries and read by every
+        // makepkg step through --config ../makepkg.conf.
+        let packager = match request.distro().settings().get("packager") {
+            None => "buildcrab <abuild@buildcrab>".to_owned(),
+            Some(values) => match values.as_slice() {
+                [value]
+                    if !value.is_empty()
+                        && !value
+                            .chars()
+                            .any(|c| c.is_control() || c == '"' || c == '$' || c == '`') =>
+                {
+                    value.clone()
+                }
+                _ => {
+                    return Err(BackendError::Unsupported(
+                        "distro setting \"packager\" must carry exactly \
+                         one plain value"
+                            .into(),
+                    ));
+                }
+            },
+        };
+        config_files.push(ConfigFile {
+            path: PathBuf::from("usr/src/packages/makepkg.conf"),
+            contents: format!(
+                "source /etc/makepkg.conf\n\
+                 BUILDDIR=/usr/src/packages/BUILD\n\
+                 PKGDEST=/usr/src/packages/ARCHPKGS\n\
+                 PACKAGER=\"{packager}\"\n"
+            ),
+            mode: 0o644,
+        });
 
         // Stock pkg_initdb_arch seeds empty sync databases
         // so pacman does not refuse the fresh root.
@@ -10034,7 +10070,7 @@ mod tests {
             "{:?}",
             effective.args()
         );
-        assert_eq!(plan.config_files().len(), 4);
+        assert_eq!(plan.config_files().len(), 5);
         assert_eq!(
             plan.config_files()[0].path,
             PathBuf::from("SOURCES/PKGBUILD.buildcrab-stamped")
@@ -10109,7 +10145,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(plan.config_files().len(), 3);
+        assert_eq!(plan.config_files().len(), 4);
         assert!(
             !plan.build_steps()[0]
                 .command

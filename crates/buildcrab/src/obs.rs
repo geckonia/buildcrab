@@ -5191,20 +5191,6 @@ fn prepare_root(context: &BuildContext, recipe: &Recipe) -> Result<(), String> {
         }
     }
     ensure_dir_no_symlink(root, Path::new("home/abuild"))?;
-    if recipe.build_type == BuildType::Arch {
-        // Stock recipe_setup_arch writes TOPDIR/makepkg.conf
-        // (collected with the binaries) and builds under it:
-        // BUILDDIR/PKGDEST under TOPDIR, PACKAGER naming the
-        // worker host.
-        let host = &context.host;
-        let contents = format!(
-            "source /etc/makepkg.conf\n\
-             BUILDDIR={TOPDIR}/BUILD\n\
-             PKGDEST={TOPDIR}/ARCHPKGS\n\
-             PACKAGER=\"{host} <abuild@{host}>\"\n"
-        );
-        write_file_no_symlink(&root.join(TOPDIR).join("makepkg.conf"), contents.as_bytes())?;
-    }
     let marker = root.join(ENGINE_MARKER);
     match fs::symlink_metadata(&marker) {
         Ok(_) => {
@@ -5456,6 +5442,21 @@ fn build_request(
 ) -> Result<(BuildRequest, Option<tempfile::TempDir>, Vec<String>), String> {
     let backend = recipe.build_type.backend().expect("checked by caller");
     let stamp_release = backend != "arch" || distro.settings().contains_key("release");
+    // Stock recipe_setup_arch renders PACKAGER from the
+    // worker host into TOPDIR/makepkg.conf; the host travels
+    // as the arch `packager` distro setting the plan renders
+    // that file from, after the engine clean.
+    let distro = if backend == "arch" {
+        let host = &context.host;
+        distro
+            .with_setting(
+                "packager".to_owned(),
+                vec![format!("{host} <abuild@{host}>")],
+            )
+            .map_err(|error| error.to_string())?
+    } else {
+        distro
+    };
     // The rpm layout is the stock rpmbuild topdir under the
     // build user's home; every other backend keeps the
     // collection TOPDIR shape. OTHER stays in TOPDIR either

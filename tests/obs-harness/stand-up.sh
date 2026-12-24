@@ -195,6 +195,7 @@ if ! budget_run_bounded 30 "$ENGINE" exec "$BACKEND_CONTAINER" sh -c 'ps aux | g
 fi
 
 echo "Starting worker (engine: ${BUILD_ENGINE:-stock}, target: ${ENGINE_TARGET:-stock}) ..."
+export FIXTURE_BACKEND
 compose up -d --force-recreate worker
 if [ "$(budget_run_bounded 30 "$ENGINE" container inspect -f '{{.State.Running}}' "$WORKER_CONTAINER" 2>/dev/null)" != "true" ]; then
     echo "stand-up: worker container $WORKER_CONTAINER is not running after start" >&2

@@ -460,11 +460,64 @@ grep -q 'call-flatpak-builder shim already bound' \
 # binary on re-run while the helper test still passed.
 bound_line=$(grep -n 'already bound; stock copy preserved' \
     "$HARNESS_DIR/worker-entry.sh" | cut -d: -f1)
-install_line=$(grep -n 'install -D -m 0755 /usr/lib/build/call-flatpak-builder' \
+install_line=$(grep -n 'install -D -m 0755 "$2" "$3"' \
     "$HARNESS_DIR/worker-entry.sh" | cut -d: -f1)
 [ -n "$bound_line" ] && [ -n "$install_line" ] \
     && [ "$bound_line" -lt "$install_line" ] \
     || fail_test "worker-entry shim install is not in the unbound branch"
+
+# The call-flatpak-builder helper is a flatpak-only
+# startup prerequisite: rpm/deb/arch install nothing
+# (a missing helper cannot abort those workers), the
+# flatpak leg installs and binds, a failing install
+# fails that leg, and an unknown backend refuses.
+sed -n '/^install_call_flatpak_builder_shim() {/,/^}/p' \
+    "$HARNESS_DIR/worker-entry.sh" > "$tmp/call-flatpak-install.sh"
+[ -s "$tmp/call-flatpak-install.sh" ] \
+    || fail_test "worker-entry has no install_call_flatpak_builder_shim"
+# shellcheck disable=SC1091
+. "$tmp/call-flatpak-install.sh"
+flatpak_calls="$tmp/call-flatpak-calls"
+: > "$flatpak_calls"
+install() { echo "install $*" >> "$flatpak_calls"; }
+mount() { echo "mount $*" >> "$flatpak_calls"; }
+for backend in rpm deb arch; do
+    install_call_flatpak_builder_shim "$backend" \
+        "$tmp/missing-call-flatpak-builder" "$tmp/stock-copy" \
+        "$tmp/shim" "$tmp/mountinfo-unbound" >"$tmp/flatpak.out" 2>&1 \
+        || fail_test "worker-entry $backend leg failed without flatpak helper: $(cat "$tmp/flatpak.out")"
+done
+[ ! -s "$flatpak_calls" ] \
+    || fail_test "worker-entry installed flatpak helper on a non-flatpak leg: $(cat "$flatpak_calls")"
+install_call_flatpak_builder_shim flatpak \
+    /usr/lib/build/call-flatpak-builder "$tmp/stock-copy" \
+    "$tmp/shim" "$tmp/mountinfo-unbound" >"$tmp/flatpak.out" 2>&1 \
+    || fail_test "worker-entry flatpak leg failed: $(cat "$tmp/flatpak.out")"
+grep -q "^install -D -m 0755 /usr/lib/build/call-flatpak-builder $tmp/stock-copy$" \
+    "$flatpak_calls" \
+    || fail_test "worker-entry flatpak leg did not install stock copy"
+grep -q "^mount --bind $tmp/shim /usr/lib/build/call-flatpak-builder$" \
+    "$flatpak_calls" \
+    || fail_test "worker-entry flatpak leg did not bind shim"
+install() { return 1; }
+if install_call_flatpak_builder_shim flatpak \
+        "$tmp/missing-call-flatpak-builder" "$tmp/stock-copy" \
+        "$tmp/shim" "$tmp/mountinfo-unbound" >"$tmp/flatpak.out" 2>&1; then
+    fail_test "worker-entry flatpak leg accepted a missing helper"
+fi
+if install_call_flatpak_builder_shim bogus \
+        /usr/lib/build/call-flatpak-builder "$tmp/stock-copy" \
+        "$tmp/shim" "$tmp/mountinfo-unbound" >"$tmp/flatpak.out" 2>&1; then
+    fail_test "worker-entry accepted an unknown backend"
+fi
+grep -q "unknown backend bogus" "$tmp/flatpak.out" \
+    || fail_test "worker-entry unknown-backend refusal unnamed"
+unset -f install mount
+grep -q 'FIXTURE_BACKEND: ${FIXTURE_BACKEND:-rpm}' \
+    "$HARNESS_DIR/docker-compose.worker.yml" \
+    || fail_test "worker compose does not pass FIXTURE_BACKEND"
+grep -q '^export FIXTURE_BACKEND$' "$HARNESS_DIR/stand-up.sh" \
+    || fail_test "stand-up does not export FIXTURE_BACKEND to compose"
 
 # Worker setup final targets: the stock symlink loop must
 # not overwrite the shims. Run the extracted setup against
@@ -4206,6 +4259,45 @@ printf '\tdepends = buildcrab-extra-dep\n' \
 python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
     >"$tmp/drift.out" 2>&1 \
     || fail_test "check-srcinfo refused modelled package() depends: $(cat "$tmp/drift.out")"
+# The first = is the assignment delimiter, never a
+# comparison: ${depends==evil} assigns =evil while
+# depends is unset and refuses as a metadata write;
+# depends==evil is the modelled override value =evil,
+# drifting against an unchanged .SRCINFO and passing
+# only when .SRCINFO carries that exact value.
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
+    "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+sed -i "s/^package() {/package() {\n  : \"\${depends==evil}\"/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted ${depends==evil} unset assignment"
+fi
+grep -q "depends assignment" "$tmp/drift.out" \
+    || fail_test "check-srcinfo ${depends==evil} refusal unnamed: $(cat "$tmp/drift.out")"
+cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+sed -i "s/^package() {/package() {\n  depends==evil/" \
+    "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+if python3 "$tmp/arch-drift/check-srcinfo.py" \
+    buildcrab-hello >"$tmp/drift.out" 2>&1; then
+    fail_test "check-srcinfo accepted depends==evil override drift"
+fi
+grep -q "depends drift" "$tmp/drift.out" \
+    || fail_test "check-srcinfo depends==evil drift unnamed: $(cat "$tmp/drift.out")"
+printf '\tdepends = =evil\n' \
+    >> "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+python3 "$tmp/arch-drift/check-srcinfo.py" buildcrab-hello \
+    >"$tmp/drift.out" 2>&1 \
+    || fail_test "check-srcinfo refused modelled depends==evil override: $(cat "$tmp/drift.out")"
+# Path.read_text(newline=) is 3.13+; the workflow runs
+# unpinned python3, so the pair reads through open().
+if grep -q "read_text(newline" \
+        "$HARNESS_DIR/corpus/arch/check-srcinfo.py"; then
+    fail_test "check-srcinfo uses Python 3.13-only read_text(newline=)"
+fi
 cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
     "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
 cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
@@ -5361,6 +5453,45 @@ for mutation in \
 done
 cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/control" \
     "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+# Debian field names are case-insensitive: a lowercase
+# duplicate section refuses instead of hiding beside
+# Section:, a lowercase-only section validates through
+# the same mapping, and lowercase source/package
+# classify their paragraphs.
+cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/control" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+sed -i '1i section: bad value' \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+if python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1; then
+    fail_test "make-dsc accepted lowercase duplicate section field"
+fi
+grep -q "duplicate or malformed field" "$tmp/drift.out" \
+    || fail_test "make-dsc lowercase duplicate refusal unnamed: $(cat "$tmp/drift.out")"
+cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/control" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+sed -i 's/^Section:.*/section: bad value/' \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+if python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1; then
+    fail_test "make-dsc accepted unvalidated lowercase section"
+fi
+grep -q "debian/control Section is not one token" "$tmp/drift.out" \
+    || fail_test "make-dsc lowercase section refusal unnamed: $(cat "$tmp/drift.out")"
+cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/control" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+sed -i -e 's/^Source:/source:/' -e 's/^Package:/package:/' \
+    -e 's/^Maintainer:/maintainer:/' \
+    -e 's/^Standards-Version:/standards-version:/' \
+    -e 's/^Build-Depends:/build-depends:/' \
+    -e 's/^Section:/section:/' -e 's/^Priority:/priority:/' \
+    -e 's/^Architecture:/architecture:/' \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1 \
+    || fail_test "make-dsc refused lowercase field names: $(cat "$tmp/drift.out")"
+grep -q "^ buildcrab-hello deb misc optional arch=all$" \
+    "$tmp/deb-drift/buildcrab-hello/buildcrab-hello_1.0.dsc" \
+    || fail_test "make-dsc lowercase fields did not reach Package-List"
+cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/control" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
 # A source paragraph also carrying Package is neither
 # paragraph shape: the Package field must refuse, not
 # drop silently from the .dsc.
@@ -5546,6 +5677,12 @@ argv_kept = rewritten(
     b"--ro-bind\0/\0/\0",
     ("--unshare-user-try", "--", "/bin/true"))
 assert argv_kept["argv"][3:] == [b"--", b"/bin/true"], argv_kept
+# The args stream command tail is verbatim too: --file
+# after -- is a command argument, never a descriptor.
+command_tail = rewritten(
+    b"--\0demo\0--file\0abc\0out\0")
+assert command_tail["bytes"] == \
+    b"--\0demo\0--file\0abc\0out\0", command_tail["bytes"]
 os.close(payload_fd)
 # A successful --file/--ro-bind-data rewrite with --perms
 # materialises the payload bytes at the mode, binds the

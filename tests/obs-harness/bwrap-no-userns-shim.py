@@ -192,6 +192,11 @@ def main():
         index = 0
         while index < len(stream):
             arg = stream[index]
+            if arg == b"--":
+                # Command arguments follow verbatim: a
+                # --file there names no descriptor.
+                materialised.extend(stream[index:])
+                break
             if arg in (b"--ro-bind-data", b"--bind-data",
                        b"--ro-bind-fd", b"--bind-fd",
                        b"--file") and index + 2 < len(stream):

@@ -4472,26 +4472,114 @@ try:
     ):
         got = compare_mod.binary_name_ok(name, package, backend)
         assert got == want, (name, package, backend, got)
-    renamed = []
-    for label, release in (("stock", "2.1"), ("engine", "3.1")):
-        snap = write_format_snapshot(
-            tmp / f"flatpak-release-{label}", "flatpak"
-        )
-        old = "org.buildcrab.Hello-1.0.flatpak"
-        new = f"org.buildcrab.Hello-1.0-{release}.flatpak"
-        (snap / "files" / old).rename(snap / "files" / new)
+    # Scheduler stamps pair clean only when each arm's
+    # stamp is verified against its own _buildenv
+    # release/bcnt/versrel: arch pkgrel, flatpak suffix,
+    # and deb +stamp all normalize by that licence, and a
+    # stamp the _buildenv does not assign diffs by name.
+    def stamped_snapshot(root, fmt, stamp, buildenv_stamp=None):
+        binary, template, _recipe, _wrote = FORMAT_CASES[fmt]
+        segment = template.format(size=9)
+        if fmt == "arch":
+            new = binary.replace("-1-any", f"-{stamp}-any")
+            segment = segment.replace(
+                "pkgver = 1.0-1", f"pkgver = 1.0-{stamp}")
+            meta = frame_arch(segment)
+        elif fmt == "deb":
+            new = binary.replace("_1.0_", f"_1.0+{stamp}_")
+            segment = segment.replace(
+                "Version: 1.0\n", f"Version: 1.0+{stamp}\n")
+            meta = frame_deb(segment)
+        else:
+            new = binary.replace(
+                "-1.0.flatpak", f"-1.0-{stamp}.flatpak")
+            meta = segment
+        snap = write_format_snapshot(root, fmt, meta=meta)
+        (snap / "files" / binary).rename(snap / "files" / new)
         for kind in ("meta", "payload"):
-            (snap / "flatpak" / f"{old}.{kind}").rename(
-                snap / "flatpak" / f"{new}.{kind}"
+            (snap / fmt / f"{binary}.{kind}").rename(
+                snap / fmt / f"{new}.{kind}"
             )
+        assigned = buildenv_stamp or stamp
+        counter, bcnt = assigned.split(".")
+        buildenv = snap / "files" / "_buildenv"
+        buildenv.write_text(
+            buildenv.read_text().replace(
+                "<release>1</release>",
+                f"<versrel>1.0-{counter}</versrel>"
+                f"<bcnt>{bcnt}</bcnt>"
+                f"<release>{assigned}</release>",
+            )
+        )
         for listing in ("binaries.txt", "binaries.tsv"):
-            path = snap / listing
-            path.write_text(path.read_text().replace(old, new))
-        renamed.append(snap)
-    _package, diffs = compare_mod.compare(
-        renamed[0], renamed[1], backend="flatpak"
-    )
-    assert not diffs, diffs
+            listing_path = snap / listing
+            listing_path.write_text(
+                listing_path.read_text().replace(binary, new))
+        rows = []
+        for row in (snap / "binaries.tsv").read_text().splitlines():
+            name, _size, mtime = row.split("\t")
+            size = (snap / "files" / name).stat().st_size
+            rows.append(f"{name}\t{size}\t{mtime}")
+        (snap / "binaries.tsv").write_text("\n".join(rows) + "\n")
+        return snap
+
+    for fmt in ("arch", "flatpak", "deb"):
+        stock = stamped_snapshot(
+            tmp / f"{fmt}-stamp-stock", fmt, "2.2")
+        engine = stamped_snapshot(
+            tmp / f"{fmt}-stamp-engine", fmt, "4.1")
+        _package, diffs = compare_mod.compare(
+            stock, engine, backend=fmt)
+        assert not diffs, (fmt, diffs)
+        wrong = stamped_snapshot(
+            tmp / f"{fmt}-stamp-wrong", fmt, "9.9",
+            buildenv_stamp="4.1")
+        _package, diffs = compare_mod.compare(
+            stock, wrong, backend=fmt)
+        assert any(
+            "_buildenv release" in d for d in diffs
+        ), (fmt, diffs)
+    # A meta stamp the filename/_buildenv do not carry is
+    # not normalized away: arch pkgver at another stamp
+    # diffs as identity, deb Version likewise.
+    stock = stamped_snapshot(tmp / "arch-meta-stamp-stock", "arch", "2.2")
+    engine = stamped_snapshot(
+        tmp / "arch-meta-stamp-engine", "arch", "4.1")
+    meta_path = next((engine / "arch").glob("*.meta"))
+    meta_path.write_text(frame_arch(
+        FORMAT_CASES["arch"][1].format(size=9).replace(
+            "pkgver = 1.0-1", "pkgver = 1.0-9.9")))
+    _package, diffs = compare_mod.compare(stock, engine, backend="arch")
+    assert any("arch meta" in d for d in diffs), diffs
+    # Deb field names are case-insensitive in meta too: a
+    # lowercase duplicate or reserved spelling diffs, and
+    # lowercase identity fields still judge.
+    stock = write_format_snapshot(tmp / "deb-field-stock", "deb")
+    segment = FORMAT_CASES["deb"][1].format(size=9)
+    for label, bad_segment, needle in (
+        ("duplicate", "version: 9.9\n" + segment,
+         "duplicate field 'Version'"),
+        ("reserved", segment + "ar-member: evil 0644\n",
+         "reserved field 'Ar-Member'"),
+    ):
+        engine = write_format_snapshot(
+            tmp / f"deb-field-{label}", "deb",
+            meta=frame_deb(bad_segment))
+        _package, diffs = compare_mod.compare(
+            stock, engine, backend="deb")
+        assert any(needle in d for d in diffs), (label, diffs)
+    engine = write_format_snapshot(
+        tmp / "deb-field-lower", "deb",
+        meta=frame_deb(
+            segment.replace("Package:", "package:")
+            .replace("Version:", "version:")
+            .replace("Architecture:", "architecture:")
+            .replace("Installed-Size: 9", "installed-size: 10")))
+    _package, diffs = compare_mod.compare(stock, engine, backend="deb")
+    # Identity judges clean; the field-name case itself is
+    # meta text and still diffs, never silently canonical.
+    assert not any("identity" in d for d in diffs), diffs
+    assert any("deb meta differs" in d for d in diffs), diffs
     good_segment = {
         fmt: template.format(size=9)
         for fmt, (_b, template, _r, _w) in FORMAT_CASES.items()

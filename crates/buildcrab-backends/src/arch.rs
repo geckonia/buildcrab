@@ -37,8 +37,14 @@
 //! comment, heredoc, or case construct inside a command
 //! substitution in judged arithmetic text or in one of
 //! those pattern parts is outside the span lexer's bound
-//! and refuses; the same constructs in a plain command
-//! substitution are the parser's nodes and stay modelled.
+//! and refuses, whatever delimiter spelling the heredoc
+//! carries; the same constructs in a plain command
+//! substitution are the parser's nodes and stay modelled,
+//! as do a herestring and a shift inside an arithmetic
+//! expansion or command in such a substitution, while a
+//! shift spelled at shell level there refuses
+//! heredoc-shaped. An indirect read in a pattern part,
+//! the indirect-prefix forms included, stays modelled.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -336,6 +342,11 @@ enum ExpansionOperator {
     Offset,
     /// `@`: a transformation operator letter.
     At,
+    /// `*` or `@` after an indirect name with no
+    /// subscript (`${!pre*}`, `${!pre@}`): an
+    /// indirect-prefix read of the names matching the
+    /// prefix. It carries no word part.
+    IndirectPrefix,
 }
 
 /// The parts of the parameter expansion spanning a byte
@@ -389,7 +400,9 @@ fn parse_parameter_expansion(text: &str, start: usize, end: usize) -> Option<Exp
         pos = inner_end - tail.len();
     }
     let rest = &text[pos..inner_end];
-    let (operator, operator_len) = if rest.starts_with("//") {
+    let (operator, operator_len) = if indirect && subscript.is_none() && matches!(rest, "*" | "@") {
+        (ExpansionOperator::IndirectPrefix, 1)
+    } else if rest.starts_with("//") {
         (ExpansionOperator::Pattern, 2)
     } else if rest.starts_with('/') {
         (ExpansionOperator::Pattern, 1)
@@ -445,7 +458,10 @@ fn parse_parameter_expansion(text: &str, start: usize, end: usize) -> Option<Exp
         if index < inner_end {
             replacement = Some((index + 1, inner_end));
         }
-    } else if operator != ExpansionOperator::None {
+    } else if !matches!(
+        operator,
+        ExpansionOperator::None | ExpansionOperator::IndirectPrefix
+    ) {
         part = Some((part_start, inner_end));
     }
     Some(ExpansionParts {
@@ -649,7 +665,7 @@ fn mask_parameter_expansion(
                 }
                 TextRole::Pattern
             }
-            ExpansionOperator::None => role,
+            ExpansionOperator::None | ExpansionOperator::IndirectPrefix => role,
         };
         if parts.operator != ExpansionOperator::At {
             mask_patterns_in(text, part_start, part_end, masked, depth + 1, part_role);
@@ -772,7 +788,9 @@ fn nested_expansion_assign_kind(
                                 AssignKind::None
                             }
                         }
-                        ExpansionOperator::At | ExpansionOperator::None => AssignKind::None,
+                        ExpansionOperator::At
+                        | ExpansionOperator::None
+                        | ExpansionOperator::IndirectPrefix => AssignKind::None,
                     };
                     if part_assigns != AssignKind::None {
                         return part_assigns;
@@ -879,7 +897,21 @@ fn unlexable_command_substitution(text: &str) -> bool {
 /// text, and a nested command substitution is judged by
 /// its own interior. An arithmetic command is skipped
 /// the same way, so a shift or a variable named `case`
-/// there is not a heredoc or a case construct.
+/// there is not a heredoc or a case construct. A `<<`
+/// at shell level outside those skipped spans is a
+/// heredoc operator whatever delimiter word follows it
+/// (`<<123`, `<<+EOF`, `<<.EOF`, `<<:EOF`, `<<$EOF`,
+/// `<<=EOF`, `<<-123`, a quoted delimiter): bash accepts
+/// a digit- or punctuation-starting delimiter, so the
+/// delimiter spelling is not judged. A herestring
+/// (`<<<`) is one operator and carries no body, whatever
+/// word follows it. A shift spelled at shell level
+/// outside a skipped arithmetic span or command (an
+/// assignment subscript, a C-style `for` header, a test
+/// subscript) is heredoc-shaped to this scan and refuses
+/// the same way; the shift forms inside `$((...))`,
+/// `$[...]`, and `((...))` are skipped spans and stay
+/// modelled.
 fn command_text_unlexable(text: &str, start: usize, end: usize) -> bool {
     let bytes = text.as_bytes();
     let mut index = start;
@@ -954,26 +986,20 @@ fn command_text_unlexable(text: &str, start: usize, end: usize) -> bool {
         {
             return true;
         }
-        if byte == b'<'
-            && bytes.get(index + 1) == Some(&b'<')
-            && !matches!(bytes.get(index + 2), Some(b'<' | b'='))
-        {
-            // A heredoc operator: `<<` or `<<-` before a
-            // delimiter word, quoted or not. A herestring
-            // (`<<<`) and an arithmetic shift-assign
-            // (`<<=`) carry no body.
-            let mut delimiter = index + 2;
-            if bytes.get(delimiter) == Some(&b'-') {
-                delimiter += 1;
+        if byte == b'<' && bytes.get(index + 1) == Some(&b'<') {
+            if bytes.get(index + 2) == Some(&b'<') {
+                // A herestring: one operator, no body. The
+                // word after it is scanned as ordinary
+                // shell text, so a heredoc redirect beside
+                // it (`<<<x<<EOF`) still refuses.
+                index += 3;
+                command_position = false;
+                previous = Some(b'<');
+                continue;
             }
-            while matches!(bytes.get(delimiter), Some(b' ' | b'\t')) {
-                delimiter += 1;
-            }
-            if bytes.get(delimiter).is_some_and(|byte| {
-                byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'\'' | b'"' | b'\\')
-            }) {
-                return true;
-            }
+            // A heredoc operator, whatever delimiter word
+            // follows it.
+            return true;
         }
         if byte.is_ascii_alphabetic() || byte == b'_' {
             let word_start = index;
@@ -3629,7 +3655,13 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<&'static str
 /// comment, heredoc, or case construct inside a command
 /// substitution in judged arithmetic text or in one of
 /// those pattern parts refuses as outside the span
-/// lexer's bound; every command word
+/// lexer's bound, whatever delimiter spelling the
+/// heredoc carries; a herestring and a shift inside an
+/// arithmetic expansion or command in such a
+/// substitution stay modelled, a shift spelled at shell
+/// level there refuses heredoc-shaped, and an indirect
+/// read in a pattern part, the indirect-prefix forms
+/// included, stays modelled; every command word
 /// is a modelled literal external command, path, recipe
 /// function, or builtin in the modelled set, with
 /// modelled options and shell modes only; and no
@@ -6767,6 +6799,155 @@ mod tests {
                 format!("{base}declare 'a[$(cat <<'EOF'\n0\nEOF\n)]=99'\n"),
                 "arithmetic",
             ),
+            // A heredoc delimiter may start with a digit or
+            // punctuation (`<<123`, `<<+EOF`, `<<.EOF`,
+            // `<<:EOF`, `<<$EOF`, `<<=EOF`, `<<-123`): the
+            // operator refuses whatever delimiter word
+            // follows it, in every judged position, because
+            // the subscript text the scan judges is
+            // truncated at the heredoc and the operator
+            // after its terminator would never be judged.
+            (
+                "assign heredoc digit delimiter subscript",
+                format!("{base}y=hello\na[pkgrel[$(cat <<123 >&2\n]\n123\necho 0)]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assign heredoc plus delimiter subscript",
+                format!("{base}a[pkgrel[$(cat <<+EOF >&2\n]\n+EOF\necho 0)]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assign heredoc dot delimiter subscript",
+                format!("{base}a[pkgrel[$(cat <<.EOF >&2\n]\n.EOF\necho 0)]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assign heredoc colon delimiter subscript",
+                format!("{base}a[pkgrel[$(cat <<:EOF >&2\n]\n:EOF\necho 0)]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assign heredoc dollar delimiter subscript",
+                format!("{base}a[pkgrel[$(cat <<$EOF >&2\n]\n$EOF\necho 0)]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assign heredoc percent delimiter subscript",
+                format!("{base}a[pkgrel[$(cat <<%EOF >&2\n]\n%EOF\necho 0)]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assign heredoc tab-strip digit delimiter subscript",
+                format!("{base}a[pkgrel[$(cat <<-123 >&2\n]\n123\necho 0)]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assign heredoc spaced digit delimiter subscript",
+                format!("{base}a[pkgrel[$(cat << 123 >&2\n]\n123\necho 0)]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "assign heredoc quoted digit delimiter subscript",
+                format!("{base}a[pkgrel[$(cat <<'123' >&2\n]\n123\necho 0)]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "declare unquoted heredoc digit delimiter subscript",
+                format!("{base}declare a[pkgrel[$(cat <<123 >&2\n]\n123\necho 0)]=2]=99\n"),
+                "arithmetic",
+            ),
+            (
+                "append heredoc digit delimiter subscript",
+                format!("{base}a[pkgrel[$(cat <<123 >&2\n]\n123\necho 0)]=2]+=99\n"),
+                "arithmetic",
+            ),
+            (
+                "local heredoc digit delimiter subscript",
+                format!(
+                    "{base}package() {{\n  local a[pkgrel[$(cat <<123 >&2\n]\n123\necho 0)]=2]=99\n}}\n"
+                ),
+                "arithmetic",
+            ),
+            (
+                "pattern heredoc digit delimiter subscript",
+                format!(
+                    "{base}y=hello\na[pkgrel[${{y/$(cat <<123 >&2\n]\n123\necho z)/w}}]=2]=99\n"
+                ),
+                "arithmetic",
+            ),
+            (
+                "declare heredoc digit delimiter read",
+                format!("{base}declare 'a[$(cat <<123\n0\n123\n)]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare heredoc equals delimiter read",
+                format!("{base}declare 'a[$(cat <<=EOF\n0\n=EOF\n)]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "array heredoc digit delimiter read",
+                format!("{base}c=([$(cat <<123\n0\n123\n)]=x)\n"),
+                "arithmetic",
+            ),
+            (
+                "declare double-quoted heredoc digit delimiter read",
+                format!("{base}declare 'a[$(echo \"$(cat <<123\n0\n123\n)\" >&2; echo 0)]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "arithmetic expansion heredoc digit delimiter read",
+                format!("{base}echo $(( $(cat <<123\n1\n123\n) + 1 ))\n"),
+                "arithmetic",
+            ),
+            (
+                "echo trim heredoc digit delimiter read",
+                format!("{base}echo ${{x#$(cat <<123\nx\n123\n)}}\n"),
+                "pattern",
+            ),
+            (
+                "declare herestring beside heredoc read",
+                format!("{base}declare 'a[$(cat <<<x<<123 >&2\n]\n123\necho 0)]=99'\n"),
+                "arithmetic",
+            ),
+            // A shift spelled at shell level inside such a
+            // command substitution, outside a skipped
+            // arithmetic span or command, is heredoc-shaped
+            // to the scan and refuses the same way; the
+            // plain forms outside judged text stay modelled
+            // below.
+            (
+                "declare command substitution subscript shift read",
+                format!("{base}declare 'a[$(b[1<<2]=9; echo 0)]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "declare command substitution for shift read",
+                format!(
+                    "{base}declare 'a[$(for ((i=1;i<<2<8;i++)); do echo $i >&2; done; echo 0)]=99'\n"
+                ),
+                "arithmetic",
+            ),
+            // An indirect-prefix read in judged arithmetic
+            // text is an indirect expansion there and
+            // refuses, and a word operator after the prefix
+            // form is not the modelled read.
+            (
+                "declare indirect prefix arithmetic",
+                format!("{base}pre_a=1\ndeclare 'a[${{!pre*}}]=99'\n"),
+                "arithmetic",
+            ),
+            (
+                "echo pattern indirect prefix assign",
+                format!("{base}pre_a=1\necho ${{x/${{!pre*:=2}}/w}}\n"),
+                "pattern",
+            ),
+            (
+                "echo pattern indirect prefix doubled",
+                format!("{base}pre_a=1\necho ${{x/${{!pre**}}/w}}\n"),
+                "pattern",
+            ),
             (
                 "arithmetic expansion comment command substitution",
                 format!("{base}echo $(( $(echo 1 # hi\n) + 1 ))\n"),
@@ -7180,6 +7361,42 @@ mod tests {
                 format!("{base}r=z\nz=q\necho ${{x/${{!r}}/w}}\n"),
             ),
             (
+                "echo pattern indirect prefix read",
+                format!("{base}pre_a=1\necho ${{x/${{!pre*}}/w}}\n"),
+            ),
+            (
+                "echo pattern indirect prefix at read",
+                format!("{base}pre_a=1\necho ${{x/${{!pre@}}/w}}\n"),
+            ),
+            (
+                "echo trim indirect prefix read",
+                format!("{base}pre_a=1\necho ${{x#${{!pre*}}}}\n"),
+            ),
+            (
+                "echo case-mod indirect prefix read",
+                format!("{base}pre_a=1\necho ${{x^${{!pre*}}}}\n"),
+            ),
+            (
+                "echo error indirect prefix read",
+                format!("{base}pre_a=1\necho ${{q:?${{!pre*}}}}\n"),
+            ),
+            (
+                "echo indirect prefix read",
+                format!("{base}pre_a=1\necho ${{!pre*}}\n"),
+            ),
+            (
+                "echo pattern indirect keys read",
+                format!("{base}echo ${{x/${{!a[@]}}/w}}\n"),
+            ),
+            (
+                "echo pattern indirect transformation read",
+                format!("{base}r=z\nz=q\necho ${{x/${{!r@Q}}/w}}\n"),
+            ),
+            (
+                "declare pattern indirect prefix read",
+                format!("{base}y=x\npre_a=1\ndeclare 'a[${{y/${{!pre*}}/w}}]=99'\n"),
+            ),
+            (
                 "echo pattern command substitution text read",
                 format!("{base}echo ${{x/$(echo pkgrel=2)/w}}\n"),
             ),
@@ -7227,11 +7444,17 @@ mod tests {
                 format!("{base}r=z\nz=x\n[[ x =~ ${{!r}} ]]\n"),
             ),
             // A hash inside a word, a length expansion, a
-            // `case` argument, a herestring, and an
-            // arithmetic shift inside a command substitution
-            // in judged arithmetic text are not the comment,
-            // case, or heredoc constructs outside the span
-            // lexer's bound.
+            // `case` argument, a herestring whatever word
+            // follows it, and an arithmetic shift inside an
+            // arithmetic expansion or command inside a
+            // command substitution in judged arithmetic text
+            // are not the comment, case, or heredoc
+            // constructs outside the span lexer's bound. A
+            // heredoc in a plain command substitution is
+            // the parser's node whatever delimiter spelling
+            // it carries, and a plain assignment-subscript
+            // or C-style `for` shift is judged by the parser
+            // the same way.
             (
                 "declare command substitution hash word read",
                 format!("{base}declare 'a[$(echo a#b >&2; echo 0)]=99'\n"),
@@ -7249,12 +7472,57 @@ mod tests {
                 format!("{base}declare 'a[$(cat <<<0)]=99'\n"),
             ),
             (
+                "declare command substitution herestring word read",
+                format!("{base}declare 'a[$(cat <<<x >&2; echo 0)]=99'\n"),
+            ),
+            (
+                "declare command substitution herestring spaced word read",
+                format!("{base}declare 'a[$(cat <<< x >&2; echo 0)]=99'\n"),
+            ),
+            (
+                "declare command substitution herestring quoted word read",
+                format!("{base}declare 'a[$(cat <<<\"x\" >&2; echo 0)]=99'\n"),
+            ),
+            (
+                "declare command substitution herestring single-quoted word read",
+                format!("{base}declare 'a[$(cat <<<'\\''x'\\'' >&2; echo 0)]=99'\n"),
+            ),
+            (
+                "declare command substitution herestring variable read",
+                format!("{base}declare 'a[$(cat <<<$x >&2; echo 0)]=99'\n"),
+            ),
+            (
+                "declare pattern herestring word read",
+                format!("{base}y=x\ndeclare 'a[${{y/$(cat <<<x >&2; echo z)/w}}]=99'\n"),
+            ),
+            (
+                "echo heredoc digit delimiter command substitution read",
+                format!("{base}echo $(cat <<123\nhi\n123\n)\n"),
+            ),
+            (
+                "heredoc digit delimiter body read",
+                format!("{base}cat <<123\npkgrel=9\n123\n"),
+            ),
+            ("assign subscript shift read", format!("{base}b[1<<2]=9\n")),
+            (
+                "for arithmetic shift read",
+                format!("{base}for ((i=1;i<<2<8;i++)); do echo $i; done\n"),
+            ),
+            (
                 "declare command substitution shift read",
                 format!("{base}declare 'a[$(echo $((1<<2)) >&2; echo 0)]=99'\n"),
             ),
             (
                 "declare command substitution arithmetic command read",
                 format!("{base}declare 'a[$( ((z=1<<2)); echo 0 )]=99'\n"),
+            ),
+            (
+                "declare command substitution old arithmetic shift read",
+                format!("{base}declare 'a[$(echo $[1<<2] >&2; echo 0)]=99'\n"),
+            ),
+            (
+                "declare command substitution let shift read",
+                format!("{base}declare 'a[$(let '\\''z=1<<2'\\''; echo 0)]=99'\n"),
             ),
             (
                 "arithmetic expansion command substitution read",

@@ -1685,7 +1685,23 @@ case "${1:-}" in
         echo "$n" > "$PROVISION_LOG/cookie-count"
         if [ "$n" -eq 1 ]; then echo 999999; else echo 1000001; fi
         ;;
-    tee) cat > /dev/null ;;
+    tee)
+        recheck_body="$(cat)"
+        printf 'tee %s %s\n' "$2" "$recheck_body" \
+            >> "$PROVISION_LOG/podman.log"
+        if [ -n "${PROVISION_AUX_SUCCESS:-}" ] \
+            && [ -n "${PROVISION_AUX_RESULT:-}" ]; then
+            case "$2" in
+                *stage2-flatpak-runtime.recheck)
+                    cat "$PROVISION_AUX_SUCCESS" \
+                        > "$PROVISION_AUX_RESULT"
+                    ;;
+            esac
+        fi
+        ;;
+    touch)
+        printf 'touch %s\n' "$2" >> "$PROVISION_LOG/podman.log"
+        ;;
     *) : ;;
 esac
 EOF
@@ -1818,6 +1834,54 @@ for runtime_pkg in org.freedesktop.Sdk-v24.08 \
         "/source/buildcrab:stage2-flatpak/$runtime_pkg/_aggregate" > /dev/null \
         || fail_test "flatpak provision sent no aggregate for $runtime_pkg"
 done
+# A retained flatpak fixture whose auxiliary download
+# failed transiently recovers inside the auxiliary
+# wait: the wait requests the auxiliary recheck (and
+# touches .changed), and only then do the runtime
+# packages build. Without the request this polls to
+# the payload deadline; the main-project recheck is
+# skipped for flatpak and never names the auxiliary.
+printf '%s' "<resultlist><result project='buildcrab:stage2-flatpak-runtime' repository='standard' arch='x86_64'><status package='org.freedesktop.Sdk-v24.08' code='blocked'><details>downloading 3 dod packages</details></status><status package='org.freedesktop.Platform-v24.08' code='blocked'><details>downloading 3 dod packages</details></status></result></resultlist>" \
+    > "$tmp/prov-aux-live"
+cp "$tmp/prov-aux-result" "$tmp/prov-aux-success"
+export PROVISION_AUX_RESULT="$tmp/prov-aux-live"
+export PROVISION_AUX_SUCCESS="$tmp/prov-aux-success"
+set +e
+run_provision_stub_raw smoke "$flatpak_result" \
+    "$tmp/prov-flatpak-recheck" "$HARNESS_DIR" \
+    "$tmp/tumbleweed.conf" x86_64 flatpak
+flatpak_code=$?
+set -e
+unset PROVISION_AUX_RESULT PROVISION_AUX_SUCCESS
+[ "$flatpak_code" -eq 0 ] \
+    || fail_test "flatpak auxiliary recheck recovery failed: $(cat "$tmp/prov-flatpak-recheck.out")"
+grep -qxF 'tee /srv/obs/dods/buildcrab-stage2-flatpak-runtime.recheck buildcrab:stage2-flatpak-runtime/standard' \
+    "$tmp/prov-flatpak-recheck/podman.log" \
+    || fail_test "auxiliary wait requested no auxiliary recheck: $(cat "$tmp/prov-flatpak-recheck/podman.log")"
+grep -qxF 'touch /srv/obs/dods/.changed' \
+    "$tmp/prov-flatpak-recheck/podman.log" \
+    || fail_test "auxiliary wait touched no .changed"
+# The arch auxiliary (extra repository) has no packages
+# to wait on, so its recheck rides the main waits: a
+# stubbed arch provision requests both projects.
+arch_result="<resultlist><result project='buildcrab:stage2-arch' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+set +e
+run_provision_stub_raw smoke "$arch_result" \
+    "$tmp/prov-arch" "$HARNESS_DIR" \
+    "$tmp/tumbleweed.conf" x86_64 arch
+arch_code=$?
+set -e
+[ "$arch_code" -eq 0 ] \
+    || fail_test "stubbed arch provision failed: $(cat "$tmp/prov-arch.out")"
+grep -qxF 'tee /srv/obs/dods/buildcrab-stage2-arch-extra.recheck buildcrab:stage2-arch-extra/standard' \
+    "$tmp/prov-arch/podman.log" \
+    || fail_test "arch provision requested no auxiliary recheck: $(cat "$tmp/prov-arch/podman.log")"
+grep -qxF 'tee /srv/obs/dods/buildcrab-stage2-arch.recheck buildcrab:stage2-arch/standard' \
+    "$tmp/prov-arch/podman.log" \
+    || fail_test "arch provision requested no main recheck"
+grep -qxF 'touch /srv/obs/dods/.changed' \
+    "$tmp/prov-arch/podman.log" \
+    || fail_test "arch provision touched no .changed"
 # A missing runtime spec fails before any PUT, naming
 # its path: the auxiliary project and config must not
 # be written first.
@@ -1851,8 +1915,11 @@ grep -qF \
     || fail_test "missing runtime spec provision sent requests before failing"
 # An unmatched Macros: in the Tumbleweed source drops
 # the rest of the auxiliary reduction: it refuses
-# before any PUT, naming the source config.
-printf 'Macros:\n%%define _x 1\nPrefer: pkg\n' \
+# before any PUT, naming the source config and the
+# validator's problem. A modelled directive beside the
+# unclosed section is that problem, never a config
+# carrying no modelled directive.
+printf 'Prefer: pkg\nMacros:\n' \
     > "$tmp/unmatched-macros.conf"
 set +e
 run_provision_stub_raw smoke "$flatpak_result" \
@@ -1865,8 +1932,37 @@ set -e
 grep -qF "$tmp/unmatched-macros.conf" \
     "$tmp/prov-flatpak-macros.out" \
     || fail_test "unmatched Macros failure does not name the source: $(cat "$tmp/prov-flatpak-macros.out")"
+grep -qF 'config Macros section is not closed' \
+    "$tmp/prov-flatpak-macros.out" \
+    || fail_test "unmatched Macros failure does not name the problem: $(cat "$tmp/prov-flatpak-macros.out")"
+if grep -q 'carries no modelled directive' \
+        "$tmp/prov-flatpak-macros.out"; then
+    fail_test "unmatched Macros failure misreports a modelled directive as absent"
+fi
 [ ! -e "$tmp/prov-flatpak-macros/count" ] \
     || fail_test "unmatched Macros provision sent requests before failing"
+# A config that cannot be read as UTF-8 is a read
+# failure, distinct from a config the model refuses.
+printf 'Prefer: pkg\n\377\n' > "$tmp/utf8-tumbleweed.conf"
+set +e
+run_provision_stub_raw smoke "$flatpak_result" \
+    "$tmp/prov-flatpak-utf8" "$HARNESS_DIR" \
+    "$tmp/utf8-tumbleweed.conf" x86_64 flatpak
+bad_code=$?
+set -e
+[ "$bad_code" -ne 0 ] \
+    || fail_test "invalid UTF-8 config provision succeeded"
+grep -qF "$tmp/utf8-tumbleweed.conf" \
+    "$tmp/prov-flatpak-utf8.out" \
+    || fail_test "invalid UTF-8 failure does not name the source: $(cat "$tmp/prov-flatpak-utf8.out")"
+grep -q 'could not be read' "$tmp/prov-flatpak-utf8.out" \
+    || fail_test "invalid UTF-8 failure is not a read failure: $(cat "$tmp/prov-flatpak-utf8.out")"
+if grep -q 'is not a modelled project config' \
+        "$tmp/prov-flatpak-utf8.out"; then
+    fail_test "invalid UTF-8 failure reported as a modelled-config refusal"
+fi
+[ ! -e "$tmp/prov-flatpak-utf8/count" ] \
+    || fail_test "invalid UTF-8 provision sent requests before failing"
 # A flavor identity without a usable _multibuild
 # declaration must fail before any PUT, naming the
 # path: uploading the base spec and changes and
@@ -4325,10 +4421,22 @@ cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
 cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/.SRCINFO" \
     "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
 for disguise in '1.0;depends=(evil)' '1.0&&depends=(evil)'; do
-    sed -i "s/^pkgver=.*/pkgver=$disguise/" \
+    # Escape & for the sed replacement: unescaped, sed
+    # expands it to the whole match and the && case
+    # writes a concatenated pkgver that never exercises
+    # the operator. The literal lines are asserted
+    # below so the disguise cannot silently vanish.
+    disguise_sed="${disguise//&/\\&}"
+    sed -i "s/^pkgver=.*/pkgver=$disguise_sed/" \
         "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
-    sed -i "s/pkgver = .*/pkgver = $disguise/" \
+    sed -i "s/pkgver = .*/pkgver = $disguise_sed/" \
         "$tmp/arch-drift/buildcrab-hello/.SRCINFO"
+    grep -qxF "pkgver=$disguise" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD" \
+        || fail_test "operator disguise not written literally: $disguise"
+    grep -qF "pkgver = $disguise" \
+        "$tmp/arch-drift/buildcrab-hello/.SRCINFO" \
+        || fail_test "operator disguise not in .SRCINFO literally: $disguise"
     if python3 "$tmp/arch-drift/check-srcinfo.py" \
         buildcrab-hello >"$tmp/drift.out" 2>&1; then
         fail_test "check-srcinfo accepted operator disguise: $disguise"
@@ -5273,6 +5381,42 @@ EOF"
             || fail_test "check-srcinfo refused legit heredoc ($form): $opener: $(cat "$tmp/drift.out")"
     done
 done
+# A descriptor allocation carries the same heredoc
+# operators: {fd}<<-EOF is the tab-stripping heredoc
+# (never a << redirection to a -EOF target), {fd}<<<word
+# the herestring, and code after the descriptor heredoc
+# body is code again.
+for form in multiline function-multiline; do
+    for opener in ': {fd}<<EOF' ': {fd}<<-EOF'; do
+        cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+            "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+        mutate_pkgbuild "$form" "$opener
+data depends=evil
+EOF"
+        python3 "$tmp/arch-drift/check-srcinfo.py" \
+            buildcrab-hello >"$tmp/drift.out" 2>&1 \
+            || fail_test "check-srcinfo refused descriptor heredoc ($form): $opener: $(cat "$tmp/drift.out")"
+    done
+    cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    mutate_pkgbuild "$form" ': {fd}<<<word'
+    python3 "$tmp/arch-drift/check-srcinfo.py" \
+        buildcrab-hello >"$tmp/drift.out" 2>&1 \
+        || fail_test "check-srcinfo refused descriptor herestring ($form): $(cat "$tmp/drift.out")"
+    cp "$HARNESS_DIR/corpus/arch/buildcrab-hello/PKGBUILD" \
+        "$tmp/arch-drift/buildcrab-hello/PKGBUILD"
+    mutate_pkgbuild "$form" ': {fd}<<-EOF
+data
+EOF
+printf -v depends evil'
+    if python3 "$tmp/arch-drift/check-srcinfo.py" \
+        buildcrab-hello >"$tmp/drift.out" 2>&1; then
+        fail_test "check-srcinfo accepted evil after descriptor heredoc ($form)"
+    fi
+    grep -qE 'depends assignment|indirect assignment' \
+        "$tmp/drift.out" \
+        || fail_test "check-srcinfo descriptor-heredoc evil refusal unnamed ($form): $(cat "$tmp/drift.out")"
+done
 # A legit arithmetic shift is not a heredoc opener: the
 # depends line after it is code, recorded as the
 # package() override and drift against a .SRCINFO that
@@ -5866,10 +6010,16 @@ for spec in "apk harness" "bogus FIXTURE_BACKEND" "rpm FIXTURE_TIER"; do
 done
 # Driver tool preflight: a deb run without zstd aborts as
 # tooling before package evidence, like arch. PATH carries
-# every system tool except zstd.
+# every system tool except zstd, plus the active python3
+# directory (run-harness requires python3 before zstd, so
+# a python3 outside /usr/bin and /bin must survive the
+# restriction or the test fails the wrong prerequisite),
+# as the rpmspec restriction below does. The basename
+# skip and the rm still remove zstd wherever it lives.
 if command -v zstd >/dev/null; then
     mkdir -p "$tmp/no-zstd-bin"
-    for tool in /usr/bin/* /bin/*; do
+    for tool in /usr/bin/* /bin/* \
+            "$(dirname "$(command -v python3)")"/*; do
         [ "$(basename "$tool")" = zstd ] && continue
         ln -sf "$tool" "$tmp/no-zstd-bin/$(basename "$tool")" 2>/dev/null || true
     done
@@ -5999,10 +6149,33 @@ if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
     bash "$tmp/prov-tree/provision-fixture.sh" >"$tmp/prov.out" 2>&1; then
     fail_test "provision-fixture accepted a missing corpus file"
 fi
-grep -q "corpus file missing" "$tmp/prov.out" \
+grep -q "readable regular file with content" "$tmp/prov.out" \
     || fail_test "provision-fixture missing-corpus refusal unnamed"
 if grep -q "Creating fixture project" "$tmp/prov.out"; then
     fail_test "provision-fixture created the project before corpus check"
+fi
+# An empty non-rpm corpus source is the same preflight
+# failure, before any project creation: existence alone
+# would upload it and fail only in the build.
+mkdir -p "$tmp/prov-tree/corpus/arch"
+cp "$HARNESS_DIR/corpus/arch.conf" "$tmp/prov-tree/corpus/"
+cp -R "$HARNESS_DIR/corpus/arch/buildcrab-hello" \
+    "$HARNESS_DIR/corpus/arch/buildcrab-failing" \
+    "$HARNESS_DIR/corpus/arch/buildcrab-unresolvable" \
+    "$tmp/prov-tree/corpus/arch/"
+: > "$tmp/prov-tree/corpus/arch/buildcrab-hello/hello.txt"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=arch \
+    bash "$tmp/prov-tree/provision-fixture.sh" >"$tmp/prov.out" 2>&1; then
+    fail_test "provision-fixture accepted an empty arch corpus file"
+fi
+grep -qF "$tmp/prov-tree/corpus/arch/buildcrab-hello/hello.txt" \
+    "$tmp/prov.out" \
+    || fail_test "provision-fixture empty-corpus refusal unnamed: $(cat "$tmp/prov.out")"
+grep -q "readable regular file with content" "$tmp/prov.out" \
+    || fail_test "provision-fixture empty-corpus refusal is not the fixture-file check"
+if grep -q "Creating fixture project" "$tmp/prov.out"; then
+    fail_test "provision-fixture created the project before empty-corpus check"
 fi
 # Report-only verdict: only the exact expected class of an
 # unclaimed backend (well-formed report, stock baseline

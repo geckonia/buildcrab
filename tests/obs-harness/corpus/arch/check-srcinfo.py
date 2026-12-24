@@ -1118,10 +1118,12 @@ _REDIR_RE = re.compile(
 # group { echo hi; }>file carries spaces and a
 # separator inside its braces and is the compound
 # command with a trailing redirection, never a
-# descriptor name.
+# descriptor name. Operators are longest-first, as in
+# _REDIR_RE: a <<<? alternative would consume the <<
+# of <<- and leave -EOF as the redirection target.
 _DESCRIPTOR_RE = re.compile(
     r"\{([^{} \t\r\n;|&()<>]+)\}"
-    r"(>>|>\||>&|<<<?|<<-|<&|<>|>|<)"
+    r"(>>|>\||>&|<<<|<<-|<<|<&|<>|>|<)"
 )
 
 

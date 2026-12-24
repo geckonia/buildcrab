@@ -6491,8 +6491,8 @@ impl Scan<'_> {
     /// brace-expanded argument sequence
     /// (`jobs {-x,printf,-v,pkgrel,2}` runs the
     /// command): listing options and jobspec arguments
-    /// are modelled; `-x` in any repeated cluster,
-    /// which runs a command per job, an expansion in
+    /// are modelled; `x` anywhere in a known-option
+    /// cluster, which runs a command per job, an expansion in
     /// option position, a glob pattern there that can
     /// match the `-x` cluster grammar with a command
     /// after it or a command word supplied by the
@@ -6542,7 +6542,9 @@ impl Scan<'_> {
                     &word.raw,
                     &GlobShape::Seq(vec![
                         GlobShape::Literal("-"),
-                        GlobShape::Plus(Box::new(GlobShape::Literal("x"))),
+                        GlobShape::Star(Box::new(GlobShape::OneOf("lnprsx"))),
+                        GlobShape::Literal("x"),
+                        GlobShape::Star(Box::new(GlobShape::OneOf("lnprsx"))),
                     ]),
                 )
                 && (index + 1 < words.len()
@@ -6576,14 +6578,23 @@ impl Scan<'_> {
     /// change how assignments and command words are
     /// read) and disabling any known mode are
     /// modelled, as are positional arguments after
-    /// `--` or a first positional word. Enabling
+    /// `--`, `-`, or a first positional word; a lone
+    /// `+` keeps option parsing alive. Enabling
     /// POSIX, keyword, monitor, noexec, privileged,
     /// trace, or any other unmodelled mode, an
     /// expansion in option position, and a glob
     /// pattern there that can match an unmodelled
     /// cluster or an `-o` cluster whose mode name
     /// follows it or is supplied by the same expansion
-    /// refuse.
+    /// refuse. A pattern that can match a modelled
+    /// plus or minus cluster keeps option parsing
+    /// alive for the following words the same way a
+    /// literal modelled cluster does (`set [+]e -o
+    /// posix`, `set [-]u -k`), with an `o` anywhere in
+    /// the cluster consuming the following mode name
+    /// only where bash consumes it (`set [+]o posix
+    /// -o posix` and `set [+]o -o posix` both enable
+    /// POSIX, `set [+]o -- -o posix` does not).
     fn check_set(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
         const MODELLED: &[char] = &['a', 'b', 'B', 'C', 'e', 'f', 'h', 'P', 'u', 'v', 'x'];
         const KNOWN: &[char] = &[
@@ -6634,86 +6645,184 @@ impl Scan<'_> {
             "xtrace",
         ];
         let words = self.arg_words(args);
-        let mut index = 0;
-        while index < words.len() {
-            let word = &words[index];
-            let Some(text) = word.literal().map(str::to_owned) else {
-                return Err(self.refuse("assigned through an unmodelled shell mode"));
-            };
-            if text == "--" || text == "-" || text == "+" {
-                return Ok(());
-            }
-            if text.len() > 1 && (text.starts_with('-') || text.starts_with('+')) {
-                let enabling = text.starts_with('-');
-                let cluster = &text[1..];
-                let mut consumed_next = false;
-                for (position, option) in cluster.char_indices() {
-                    if option == 'o' {
-                        if position + option.len_utf8() != cluster.len() {
-                            return Err(self.refuse("assigned through an unmodelled shell mode"));
-                        }
-                        if let Some(next) = words.get(index + 1) {
-                            let Some(option_name) = next.literal() else {
-                                return Err(
-                                    self.refuse("assigned through an unmodelled shell mode")
-                                );
-                            };
-                            if !KNOWN_OPTIONS.contains(&option_name)
-                                || (enabling && !MODELLED_OPTIONS.contains(&option_name))
-                            {
+        // A modelled `o` cluster pattern whose following
+        // word can be both the mode name it consumes and
+        // an option word (`set [+]o * posix`) judges the
+        // sequence under both readings, so the consumed
+        // reading is queued while the option reading
+        // continues here.
+        let mut pending = vec![0usize];
+        let mut visited = vec![false; words.len()];
+        while let Some(mut index) = pending.pop() {
+            while index < words.len() {
+                if visited[index] {
+                    break;
+                }
+                visited[index] = true;
+                let word = &words[index];
+                let Some(text) = word.literal().map(str::to_owned) else {
+                    return Err(self.refuse("assigned through an unmodelled shell mode"));
+                };
+                if text == "--" || text == "-" {
+                    break;
+                }
+                if text == "+" {
+                    index += 1;
+                    continue;
+                }
+                if text.len() > 1 && (text.starts_with('-') || text.starts_with('+')) {
+                    let enabling = text.starts_with('-');
+                    let cluster = &text[1..];
+                    let mut consumed_next = false;
+                    for (position, option) in cluster.char_indices() {
+                        if option == 'o' {
+                            if position + option.len_utf8() != cluster.len() {
                                 return Err(
                                     self.refuse("assigned through an unmodelled shell mode")
                                 );
                             }
-                            consumed_next = true;
+                            if let Some(next) = words.get(index + 1) {
+                                let Some(option_name) = next.literal() else {
+                                    return Err(
+                                        self.refuse("assigned through an unmodelled shell mode")
+                                    );
+                                };
+                                if !KNOWN_OPTIONS.contains(&option_name)
+                                    || (enabling && !MODELLED_OPTIONS.contains(&option_name))
+                                {
+                                    return Err(
+                                        self.refuse("assigned through an unmodelled shell mode")
+                                    );
+                                }
+                                consumed_next = true;
+                            }
+                            break;
                         }
-                        break;
+                        if !KNOWN.contains(&option) || (enabling && !MODELLED.contains(&option)) {
+                            return Err(self.refuse("assigned through an unmodelled shell mode"));
+                        }
                     }
-                    if !KNOWN.contains(&option) || (enabling && !MODELLED.contains(&option)) {
-                        return Err(self.refuse("assigned through an unmodelled shell mode"));
-                    }
+                    index += if consumed_next { 2 } else { 1 };
+                    continue;
                 }
-                index += if consumed_next { 2 } else { 1 };
-                continue;
+                // A first positional word ends option parsing,
+                // unless the word is a pattern that can
+                // expand into an option cluster first: a
+                // cluster carrying an unmodelled enabling
+                // flag anywhere among known flags, an `-o`
+                // cluster whose unmodelled mode name follows
+                // it or matches the same pattern (`set *o
+                // posix`, `set *`), or a modelled plus or
+                // minus cluster, which keeps option parsing
+                // alive for the following words.
+                const KNOWN_LETTERS: &str = "abBCEefhHkmnPptTuvxo";
+                const MODELLED_LETTERS: &str = "abBCefhPuvxo";
+                let unmodelled_cluster = GlobShape::Seq(vec![
+                    GlobShape::Literal("-"),
+                    GlobShape::Star(Box::new(GlobShape::OneOf(KNOWN_LETTERS))),
+                    GlobShape::OneOf("EHkmnptT"),
+                    GlobShape::Star(Box::new(GlobShape::OneOf(KNOWN_LETTERS))),
+                ]);
+                let o_cluster = GlobShape::Seq(vec![
+                    GlobShape::Literal("-"),
+                    GlobShape::Star(Box::new(GlobShape::OneOf(KNOWN_LETTERS))),
+                    GlobShape::Literal("o"),
+                    GlobShape::Star(Box::new(GlobShape::Alt(vec![
+                        GlobShape::Any,
+                        GlobShape::Literal("/"),
+                    ]))),
+                ]);
+                let modelled_cluster = GlobShape::Alt(vec![
+                    GlobShape::Literal("+"),
+                    GlobShape::Seq(vec![
+                        GlobShape::Literal("+"),
+                        GlobShape::Plus(Box::new(GlobShape::OneOf(KNOWN_LETTERS))),
+                    ]),
+                    GlobShape::Seq(vec![
+                        GlobShape::Literal("-"),
+                        GlobShape::Plus(Box::new(GlobShape::OneOf(MODELLED_LETTERS))),
+                    ]),
+                ]);
+                let modelled_o_cluster = GlobShape::Alt(vec![
+                    GlobShape::Seq(vec![
+                        GlobShape::Literal("+"),
+                        GlobShape::Star(Box::new(GlobShape::OneOf(KNOWN_LETTERS))),
+                        GlobShape::Literal("o"),
+                        GlobShape::Star(Box::new(GlobShape::OneOf(KNOWN_LETTERS))),
+                    ]),
+                    GlobShape::Seq(vec![
+                        GlobShape::Literal("-"),
+                        GlobShape::Star(Box::new(GlobShape::OneOf(MODELLED_LETTERS))),
+                        GlobShape::Literal("o"),
+                        GlobShape::Star(Box::new(GlobShape::OneOf(MODELLED_LETTERS))),
+                    ]),
+                ]);
+                let unmodelled_names: Vec<&&str> = KNOWN_OPTIONS
+                    .iter()
+                    .filter(|name| !MODELLED_OPTIONS.contains(name))
+                    .collect();
+                if glob_can_match_shape(&word.raw, &unmodelled_cluster)
+                    || (glob_can_match_shape(&word.raw, &o_cluster)
+                        && (unmodelled_names
+                            .iter()
+                            .any(|name| glob_word_can_match(&word.raw, name))
+                            || words.get(index + 1).is_some_and(|next| {
+                                next.literal().is_some_and(|name| {
+                                    unmodelled_names.iter().any(|known| **known == name)
+                                }) || unmodelled_names
+                                    .iter()
+                                    .any(|name| glob_word_can_match(&next.raw, name))
+                            })))
+                {
+                    return Err(self.refuse("assigned through an unmodelled shell mode"));
+                }
+                if !glob_can_match_shape(&word.raw, &modelled_cluster) {
+                    break;
+                }
+                if !glob_can_match_shape(&word.raw, &modelled_o_cluster) {
+                    index += 1;
+                    continue;
+                }
+                // An `o` in the modelled cluster consumes
+                // the following word as its mode name only
+                // where bash consumes it: a known name, or
+                // a pattern that can match one. A following
+                // option, terminator, or lone sign word is
+                // parsed as itself, and an unknown name
+                // ends the sequence the way a first
+                // positional word does.
+                let Some(next) = words.get(index + 1) else {
+                    break;
+                };
+                let Some(next_text) = next.literal() else {
+                    return Err(self.refuse("assigned through an unmodelled shell mode"));
+                };
+                if KNOWN_OPTIONS.contains(&next_text) {
+                    index += 2;
+                    continue;
+                }
+                if next_text.starts_with('-') || next_text.starts_with('+') {
+                    index += 1;
+                    continue;
+                }
+                let can_name = KNOWN_OPTIONS
+                    .iter()
+                    .any(|name| glob_word_can_match(&next.raw, name));
+                let can_option = ["--", "-", "+"]
+                    .iter()
+                    .any(|target| glob_word_can_match(&next.raw, target))
+                    || glob_can_match_shape(&next.raw, &unmodelled_cluster)
+                    || glob_can_match_shape(&next.raw, &o_cluster)
+                    || glob_can_match_shape(&next.raw, &modelled_cluster);
+                if can_name {
+                    pending.push(index + 2);
+                }
+                if can_option {
+                    index += 1;
+                    continue;
+                }
+                break;
             }
-            // A first positional word ends option parsing,
-            // unless the word is a pattern that can
-            // expand into an option cluster first: a
-            // cluster carrying an unmodelled enabling
-            // flag, or an `-o` cluster whose unmodelled
-            // mode name follows it or matches the same
-            // pattern (`set *o posix`, `set *`).
-            let unmodelled_cluster = GlobShape::Seq(vec![
-                GlobShape::Literal("-"),
-                GlobShape::Star(Box::new(GlobShape::OneOf("abBCEefhHkmnPptTuvx"))),
-                GlobShape::OneOf("EHkmnptT"),
-                GlobShape::Star(Box::new(GlobShape::OneOf("abBCEefhHkmnPptTuvxo"))),
-            ]);
-            let o_cluster = GlobShape::Seq(vec![
-                GlobShape::Literal("-"),
-                GlobShape::Star(Box::new(GlobShape::OneOf("abBCEefhHkmnPptTuvx"))),
-                GlobShape::Literal("o"),
-            ]);
-            let unmodelled_names: Vec<&&str> = KNOWN_OPTIONS
-                .iter()
-                .filter(|name| !MODELLED_OPTIONS.contains(name))
-                .collect();
-            if glob_can_match_shape(&word.raw, &unmodelled_cluster)
-                || (glob_can_match_shape(&word.raw, &o_cluster)
-                    && (unmodelled_names
-                        .iter()
-                        .any(|name| glob_word_can_match(&word.raw, name))
-                        || words.get(index + 1).is_some_and(|next| {
-                            next.literal().is_some_and(|name| {
-                                unmodelled_names.iter().any(|known| **known == name)
-                            }) || unmodelled_names
-                                .iter()
-                                .any(|name| glob_word_can_match(&next.raw, name))
-                        })))
-            {
-                return Err(self.refuse("assigned through an unmodelled shell mode"));
-            }
-            return Ok(());
         }
         Ok(())
     }
@@ -17878,11 +17987,13 @@ mod tests {
         // is recognised in any spelling. The same
         // sequence judgement keeps option parsing alive
         // after a modelled-cluster pattern in `wait`,
-        // `jobs`, and `shopt`, and carries an enabling
+        // `jobs`, `set`, and `shopt`, carries an enabling
         // or `-o` `shopt` pattern's state into the names
-        // after it. Modelled reads, a quoted or escaped
-        // pattern spelling, `echo` and `printf --`
-        // sequences, and carried values stay modelled.
+        // after it, and consumes a `set` `-o`/`+o` name
+        // only where bash consumes it. Modelled reads, a
+        // quoted or escaped pattern spelling, `echo` and
+        // `printf --` sequences, and carried values stay
+        // modelled.
         let base = "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\na=(10 20 30)\n";
         for (name, suffix, shape) in [
             (
@@ -18103,6 +18214,273 @@ mod tests {
                 "shopt [-]s [-]o posix\n",
                 "shell mode",
             ),
+            (
+                "set plus glob sequence",
+                "touch -- +e\nset [+]e -o posix\n",
+                "shell mode",
+            ),
+            ("set plus glob keyword", "set [+]e -k\n", "shell mode"),
+            ("set plus glob nounset", "set [+]u -o posix\n", "shell mode"),
+            (
+                "set plus glob multi",
+                "set [+][eu] -o posix\n",
+                "shell mode",
+            ),
+            ("set plus glob xtrace", "set [+]x -k\n", "shell mode"),
+            (
+                "set plus o glob consumed name",
+                "touch -- +o\nset [+]o posix -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set plus o glob unconsumed option",
+                "set [+]o -o posix\n",
+                "shell mode",
+            ),
+            ("set plus o glob keyword", "set [+]o -k\n", "shell mode"),
+            (
+                "set plus glob following glob o",
+                "set [+]e [-]o posix\n",
+                "shell mode",
+            ),
+            (
+                "set plus glob following glob keyword",
+                "set [+]e [-]k\n",
+                "shell mode",
+            ),
+            (
+                "set plus glob following star o",
+                "set [+]e *o posix\n",
+                "shell mode",
+            ),
+            (
+                "set plus glob following brace",
+                "set [+]e {-o,posix}\n",
+                "shell mode",
+            ),
+            (
+                "set plus glob following ansi-c",
+                "set [+]e $'-o' posix\n",
+                "shell mode",
+            ),
+            (
+                "set plus glob following fragment",
+                "set [+]e ${z:--o} posix\n",
+                "shell mode",
+            ),
+            (
+                "command set plus glob sequence",
+                "command set [+]e -o posix\n",
+                "shell mode",
+            ),
+            (
+                "builtin set plus glob sequence",
+                "builtin set [+]e -o posix\n",
+                "shell mode",
+            ),
+            (
+                "if set plus glob sequence",
+                "if set [+]e -o posix; then true; fi\n",
+                "shell mode",
+            ),
+            (
+                "function set plus glob sequence",
+                "package() { set [+]e -o posix; }\n",
+                "shell mode",
+            ),
+            (
+                "redirect set plus glob sequence",
+                "set [+]e >/dev/null -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set minus glob nounset",
+                "set [-]u -o posix\n",
+                "shell mode",
+            ),
+            ("set minus glob allexport", "set [-]a -k\n", "shell mode"),
+            (
+                "set minus glob multi",
+                "set [-][au] -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set sign glob nounset",
+                "set [+-]u -o posix\n",
+                "shell mode",
+            ),
+            ("set question nounset", "set ?u -o posix\n", "shell mode"),
+            (
+                "set negated class allexport",
+                "set [!x]a -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set minus o modelled name sequence",
+                "set [-]o pipefail -k\n",
+                "shell mode",
+            ),
+            (
+                "set question o modelled name sequence",
+                "set ?o pipefail -k\n",
+                "shell mode",
+            ),
+            (
+                "set plus o glob name sequence",
+                "set [+]o [p]osix -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set plus o question name sequence",
+                "set [+]o ?ipefail -k\n",
+                "shell mode",
+            ),
+            (
+                "set plus o star sequence",
+                "set [+]o * posix\n",
+                "shell mode",
+            ),
+            (
+                "set plus multi o consumed name",
+                "set [+][eo] posix -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set plus multi o unconsumed option",
+                "set [+][eo] -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set plus cluster o name sequence",
+                "set [+]eo posix -k\n",
+                "shell mode",
+            ),
+            (
+                "set minus cluster o name sequence",
+                "set [-]eo pipefail -k\n",
+                "shell mode",
+            ),
+            (
+                "set plus o cluster name sequence",
+                "set [+]of posix -k\n",
+                "shell mode",
+            ),
+            (
+                "set minus o cluster name sequence",
+                "set [-]of pipefail -k\n",
+                "shell mode",
+            ),
+            ("set minus o keyword cluster", "set [-]ok\n", "shell mode"),
+            (
+                "set minus o cluster unmodelled name",
+                "set [-]ofoo posix\n",
+                "shell mode",
+            ),
+            (
+                "set minus modelled o cluster name",
+                "set [-]foo posix\n",
+                "shell mode",
+            ),
+            (
+                "set minus o unknown cluster name",
+                "set [-]oz posix\n",
+                "shell mode",
+            ),
+            ("set question o keyword cluster", "set ?ok\n", "shell mode"),
+            ("set plus alone sequence", "set + -o posix\n", "shell mode"),
+            (
+                "set plus glob alone sequence",
+                "set [+] -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set question alone sequence",
+                "set ? -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set sign glob alone sequence",
+                "set [+-] -o posix\n",
+                "shell mode",
+            ),
+            (
+                "set brace plus sequence",
+                "set {+,-o,posix}\n",
+                "shell mode",
+            ),
+            (
+                "set plus glob chain",
+                "set [+]e [+]u [+]o posix -k\n",
+                "shell mode",
+            ),
+            (
+                "set ansi-c brace plus glob sequence",
+                "set $''{[+]e,-o,posix}\n",
+                "shell mode",
+            ),
+            (
+                "set fragment brace plus glob sequence",
+                "set ${z:-}{[+]e,-o,posix}\n",
+                "shell mode",
+            ),
+            (
+                "set plus glob question o sequence",
+                "set [+]e ?o pipefail -k\n",
+                "shell mode",
+            ),
+            (
+                "set plus o following glob o",
+                "set [+]o [-]o posix\n",
+                "shell mode",
+            ),
+            (
+                "set plus o following brace",
+                "set [+]o {-o,posix}\n",
+                "shell mode",
+            ),
+            (
+                "set plus o following ansi-c",
+                "set [+]o $'-o' posix\n",
+                "shell mode",
+            ),
+            (
+                "jobs modelled x cluster",
+                "jobs [-]lx printf -v pkgrel 2\n",
+                "jobs",
+            ),
+            (
+                "jobs x modelled cluster",
+                "jobs [-]xl printf -v pkgrel 2\n",
+                "jobs",
+            ),
+            (
+                "jobs question modelled x cluster",
+                "jobs ?lx printf -v pkgrel 2\n",
+                "jobs",
+            ),
+            (
+                "jobs modelled glob x cluster",
+                "jobs [-]l[x] printf -v pkgrel 2\n",
+                "jobs",
+            ),
+            (
+                "declare glob flag sequence",
+                "declare [-]x pkgrel\n",
+                "declaration",
+            ),
+            ("unset glob flag sequence", "unset [-]v pkgrel\n", "unset"),
+            ("read glob flag sequence", "read [-]r pkgrel\n", "read"),
+            (
+                "mapfile glob flag sequence",
+                "mapfile [-]t pkgrel\n",
+                "mapfile",
+            ),
+            (
+                "getopts glob optstring sequence",
+                "getopts [+]a pkgrel -a\n",
+                "getopts",
+            ),
+            ("let glob terminator sequence", "let [-]- pkgrel=2\n", "let"),
         ] {
             let pkgbuild = format!("{base}{suffix}");
             let error = plan_with(&pkgbuild, SRCINFO, Some("6.1")).unwrap_err();
@@ -18141,6 +18519,51 @@ mod tests {
             ),
             ("residual brace carried", "echo {prompt,pkgrel}$x\n"),
             ("residual glob carried", "echo $x[a-z]*\n"),
+            ("set plus glob modelled", "set [+]e\n"),
+            ("set plus glob modelled name", "set [+]e -o pipefail\n"),
+            ("set plus o glob modelled name", "set [+]o posix\n"),
+            (
+                "set plus glob plus o modelled name",
+                "set [+]e [+]o posix\n",
+            ),
+            ("set plus glob terminator", "set [+]e -- -o posix\n"),
+            ("set plus o glob terminator", "set [+]o -- -o posix\n"),
+            (
+                "set plus glob glob terminator",
+                "set [+]e [-]- [-]o posix\n",
+            ),
+            ("set glob terminator", "set [-]- -o posix\n"),
+            ("set question terminator", "set ?- -o posix\n"),
+            ("set plus glob positional", "set [+]e foo -o posix\n"),
+            ("set plus glob invalid", "set [+]z -o posix\n"),
+            ("set minus glob invalid cluster", "set [-]kz\n"),
+            (
+                "set minus o unknown modelled name",
+                "set [-]oz pipefail -k\n",
+            ),
+            ("set plus o unknown modelled name", "set [+]oz posix -k\n"),
+            ("set quoted plus glob", "set '[+]e' -o posix\n"),
+            ("set escaped plus glob", "set \\[+]e -o posix\n"),
+            ("set plus o unknown name", "set [+]o foo -k\n"),
+            ("set plus multi o modelled name", "set [+][eo] pipefail\n"),
+            (
+                "set plus multi o modelled option",
+                "set [+][eo] -o pipefail\n",
+            ),
+            ("jobs modelled x no command", "jobs [-]lx\n"),
+            (
+                "jobs plus glob invalid",
+                "jobs [+]l -x printf -v pkgrel 2\n",
+            ),
+            ("jobs glob terminator", "jobs [-]- -x printf -v pkgrel 2\n"),
+            ("wait plus glob invalid", "wait [+]n -p pkgrel\n"),
+            ("shopt plus glob invalid", "shopt [+]s lastpipe\n"),
+            (
+                "test plus conjunction",
+                "test x = x [+]a [-]v a[pkgrel=2]\n",
+            ),
+            ("printf plus glob format", "printf [+]v pkgrel 2\n"),
+            ("printf glob terminator format", "printf [-]- -v pkgrel 2\n"),
         ] {
             let pkgbuild = format!("{base}{suffix}");
             let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))

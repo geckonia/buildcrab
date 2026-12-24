@@ -34,5 +34,6 @@ jobs:
           dependency-review-comment-summary-in-pr: never
           # Mirrors deny.toml.
           dependency-review-allow-licenses: 'Apache-2.0, MIT, Unicode-3.0'
-          # rust-cache is CI-only; colored MPL-2.0 exception mirrors deny.toml.
-          dependency-review-allow-dependencies-licenses: 'pkg:githubactions/swatinem/rust-cache, pkg:cargo/colored'
+          # rust-cache is CI-only; colored MPL-2.0 and foldhash Zlib
+          # exceptions mirror deny.toml.
+          dependency-review-allow-dependencies-licenses: 'pkg:githubactions/swatinem/rust-cache, pkg:cargo/colored, pkg:cargo/foldhash'

@@ -703,9 +703,17 @@ def binary_name_ok(name, package, backend="rpm"):
             if name.endswith(suffix):
                 stem = name[: -len(suffix)]
                 pkg, sep, version = stem.rpartition("_")
+                # Orig/debian/component tarballs are not
+                # modelled (corpus.sh): the infix parses
+                # into the version, where a stamp before
+                # it would evade the refusal above.
                 return bool(sep) and pkg == package \
                     and deb_version_ok(version) \
-                    and deb_stamp_suffix(version) is None
+                    and deb_stamp_suffix(version) is None \
+                    and not re.search(
+                        r"(?:^|\.)(?:orig|debian)(?:[-.]|$)",
+                        version,
+                    )
         for suffix in (".buildinfo", ".changes"):
             if name.endswith(suffix):
                 parts = name[: -len(suffix)].rsplit("_", 2)
@@ -3826,12 +3834,15 @@ def normalized_format_meta(fmt, text, stamp=None):
                     # Token boundary before the package name:
                     # a lib<package> sibling at the stamped
                     # version is not the own-name dependency.
+                    replacement = (
+                        f"{package} (= "
+                        f"{spelling[: -len(stamp) - 1]}"
+                        f"+incarnation)"
+                    )
                     line = re.sub(
                         r"(?<![A-Za-z0-9+.-])"
                         + re.escape(f"{package} (= {spelling})"),
-                        f"{package} (= "
-                        f"{spelling[: -len(stamp) - 1]}"
-                        f"+incarnation)",
+                        lambda _match: replacement,
                         line,
                     )
             out.append(line)

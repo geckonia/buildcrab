@@ -3879,13 +3879,7 @@ def normalized_format_meta(fmt, text, stamp=None):
                     + r"-(\d+(?:\.\d+)?)(: .*)?",
                     line,
                 )
-            ) is not None and (
-                match.group(4) == pkgrel
-                or (
-                    pkgrel == stamp
-                    and release_incarnation(match.group(4))[0] is None
-                )
-            ):
+            ) is not None and match.group(4) == pkgrel:
                 # Pins at the package version carry the
                 # pkgrel slot (own-name, split sibling, or
                 # an external pin coinciding with it); a

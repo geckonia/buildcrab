@@ -15,3 +15,5 @@ bd = "bd"
 wronly = "wronly"
 # Time-zone abbreviation in .changes headings (stock offset +05:30).
 ist = "ist"
+# Bash OPTIND name split by a glob char class in a test spelling.
+optin = "optin"

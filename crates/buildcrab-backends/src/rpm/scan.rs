@@ -608,6 +608,18 @@ impl ParamState {
         }
     }
 
+    /// Whether `%**` (every argument) can be empty: no
+    /// positionals and no option passed, or an unknown
+    /// argument that may carry neither.
+    fn all_args_can_empty(&self) -> bool {
+        self.star_empty && (self.options_unknown || self.options_present.is_empty())
+    }
+
+    /// Whether `%**` is certainly empty.
+    fn all_args_must_empty(&self) -> bool {
+        self.star_empty && !self.options_unknown && self.options_present.is_empty()
+    }
+
     /// The memoisation signature of this invocation state.
     fn signature(&self) -> String {
         let mut options: Vec<String> = self
@@ -645,6 +657,7 @@ fn parse_invocation(
     spec: &str,
     argument: Option<&str>,
     brace_form: bool,
+    nil_empty: bool,
 ) -> (
     std::collections::HashMap<char, Option<String>>,
     Vec<String>,
@@ -658,7 +671,10 @@ fn parse_invocation(
         return (present, positional, unknown);
     };
     if brace_form {
-        if argument.contains('%') && !matches!(argument, "%{nil}" | "%{verbose}" | "%nil") {
+        if argument.contains('%')
+            && !matches!(argument, "%{verbose}")
+            && !(nil_empty && matches!(argument, "%{nil}" | "%nil"))
+        {
             unknown = true;
         }
         if argument.trim().is_empty() {
@@ -716,7 +732,10 @@ fn parse_invocation(
     let mut tokens = argument.split_whitespace().peekable();
     let mut after_dashdash = false;
     while let Some(token) = tokens.next() {
-        if token.contains('%') && !matches!(token, "%{nil}" | "%{verbose}" | "%nil") {
+        if token.contains('%')
+            && !matches!(token, "%{verbose}")
+            && !(nil_empty && matches!(token, "%{nil}" | "%nil"))
+        {
             unknown = true;
         }
         if after_dashdash {
@@ -751,7 +770,9 @@ fn parse_invocation(
                 } else {
                     attached.to_owned()
                 };
-                if value.contains('%') && !matches!(value.as_str(), "%{nil}" | "%nil") {
+                if value.contains('%')
+                    && !(nil_empty && matches!(value.as_str(), "%{nil}" | "%nil"))
+                {
                     unknown = true;
                 }
                 present.insert(option, Some(value));
@@ -807,8 +828,15 @@ impl Position {
 
 /// Sequential scan state: macro taint in definition order.
 /// One macro stack level: body, option spec, conditional,
-/// registration, and the definition-time expansion capture
-/// for an expanding definition.
+/// registration, the definition-time expansion capture
+/// for an expanding definition, and local provenance:
+/// `Some(depth)` for a definition local to a parametric
+/// invocation scope at that depth, `None` for a
+/// persistent or pre-scope level), and replacement
+/// provenance: an event that may have replaced this
+/// level's body taints the level itself, so a clean
+/// redefinition above it does not clear the provenance
+/// a pop or restart resurfaces.
 type BodyLevel = (
     String,
     Option<String>,
@@ -816,17 +844,126 @@ type BodyLevel = (
     bool,
     Option<CapturedExpansion>,
     Option<usize>,
+    bool,
 );
 
 /// What an expanding definition's body expanded to at
 /// definition time, judged against the state then: later
 /// redefinition or scope exit of a referenced name does
-/// not change the captured value.
+/// not change the captured value. Only the preserved
+/// parameter leaves of a parametric body expand per
+/// invocation, so the capture carries the judgement for
+/// every combination of those leaves, evaluated against
+/// the definition-time state; the invocation state
+/// selects its row. Fragments need no row: a parameter
+/// reference contributes the percent and the invocation
+/// argument's fragments ride on the invocation
+/// construct.
 #[derive(Clone)]
 struct CapturedExpansion {
     empty: bool,
     must_empty: bool,
     fragments: (String, bool),
+    param: Option<ParamCapture>,
+}
+
+/// Captured emptiness by preserved-leaf combination:
+/// the positional and star leaves the body references
+/// directly. A capture -- parametric or plain -- is
+/// modelled only when its stored body is provably
+/// constant or a tabulated direct leaf; anything
+/// else refuses, uncertain both ways (can-be-empty
+/// and not must-be-empty), fail-closed rather than
+/// tabulating an options-presence or indirect leaf.
+/// The refusal covers `%**` however it reaches the
+/// capture, indirect `%1`/star leaves, escaped and
+/// fragment-composed stored forms, bang/question and
+/// constructed forms, transforming/shell and
+/// argument-carrying invocations, and any referenced
+/// name not certainly defined at capture time, since
+/// a later definition can supply a leaf into the
+/// stored body.
+/// Option and conditional-option references are not
+/// preserved through an expanding definition -- rpm
+/// expands them at definition time against the absent
+/// option state -- so they are part of the constant
+/// captured part, judged once, and add no row. `%0`
+/// (the macro name), `%2`..`%9` (a missing positional
+/// stays literal, a present one is a non-empty token),
+/// and `%{#}` (the count) are never empty and add no
+/// row either.
+#[derive(Clone)]
+struct ParamCapture {
+    positional: bool,
+    star: bool,
+    rows: Vec<(bool, bool)>,
+}
+
+/// One segment of an expanding capture's expansion,
+/// judged provably constant: whether it may expand
+/// empty, whether it may end with a bare percent
+/// fragment a following segment could complete into
+/// a stored construct, and whether it may start with
+/// a spelling that completes such a fragment.
+#[derive(Clone, Copy)]
+struct CaptureSegment {
+    empty_possible: bool,
+    ends_fragment: bool,
+    starts_completing: bool,
+}
+
+/// Whether a character can complete a bare percent
+/// fragment into a stored construct spelling.
+fn capture_completing(char: char) -> bool {
+    char.is_ascii_alphanumeric()
+        || matches!(
+            char,
+            '_' | '{' | '*' | '#' | '-' | '?' | '!' | '(' | '[' | '%'
+        )
+}
+
+impl CapturedExpansion {
+    /// Can-be-empty under one invocation state: the
+    /// captured row for its parameter leaves, or the
+    /// no-argument judgement for a plain body.
+    fn empty_for(&self, state: &ParamState) -> bool {
+        match &self.param {
+            Some(param) => param.row(state).0,
+            None => self.empty,
+        }
+    }
+
+    /// Must-be-empty under one invocation state.
+    fn must_empty_for(&self, state: &ParamState) -> bool {
+        match &self.param {
+            Some(param) => param.row(state).1,
+            None => self.must_empty,
+        }
+    }
+}
+
+impl ParamCapture {
+    fn row(&self, state: &ParamState) -> (bool, bool) {
+        let mut index = 0usize;
+        if self.positional {
+            index = index * 2 + usize::from(state.positional_empty);
+        }
+        if self.star {
+            index = index * 2 + usize::from(state.star_empty);
+        }
+        self.rows[index]
+    }
+}
+
+/// The preserved parameter leaves a body references:
+/// `%1` and the star forms, nested spellings included
+/// (a raw scan, so a literal spelling only widens the
+/// capture). Every other parameter spelling is a
+/// definition-time constant or never empty.
+fn referenced_param_leaves(body: &str) -> (bool, bool) {
+    let positional = body.contains("%1") || body.contains("%{1}");
+    let star = body.contains("%*") || body.contains("%{*}");
+    (positional, star)
 }
 
 /// The tracked state of one name before a parametric
@@ -846,15 +983,24 @@ struct LocalSnapshot {
     conditional: bool,
     tag_registered: bool,
     underlying_gone: bool,
+    defined_after_spliced: bool,
+    replacement_uncertain: bool,
+    restart_possible: bool,
+    restart_popped: bool,
+    guaranteed_depth: Option<usize>,
 }
 
 /// A stored macro body with its definition-time
 /// continuation joins applied, as the expansion text
-/// rpm rescans: a single trailing backslash joins the
-/// definition lines and leaves the newline, an odd run
-/// past one is escaped backslashes plus a join that
-/// removes the newline, and an even run is escaped
-/// backslashes before a real newline.
+/// rpm rescans. The transform is two-stage: definition
+/// reading halves a trailing backslash run (each pair
+/// is one escaped backslash, an odd remainder joins the
+/// lines), and the expansion rescan reads the halved
+/// run again, so the next line executes exactly when
+/// the halved run is even -- runs 1/5/9 execute, runs
+/// 3/7 join into the inner definition body (period 4,
+/// rpmspec 4.20.1). A run not before a newline is
+/// literal body text and stands.
 fn joined_continuations(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -870,12 +1016,9 @@ fn joined_continuations(text: &str) -> String {
         }
         if chars.peek() == Some(&'\n') {
             chars.next();
-            if run == 1 {
-                out.push('\n');
-            } else if run % 2 == 1 {
-                out.extend(std::iter::repeat_n('\\', run - 1));
-            } else {
-                out.extend(std::iter::repeat_n('\\', run));
+            let halved = run / 2;
+            out.extend(std::iter::repeat_n('\\', halved));
+            if halved.is_multiple_of(2) {
                 out.push('\n');
             }
         } else {
@@ -944,6 +1087,12 @@ struct Scanner {
     /// (conditional registration or preamble restart).
     source_uncertain: bool,
     patch_uncertain: bool,
+    /// Generation or a spliced tag may have registered
+    /// a source/patch index beyond every modelled one,
+    /// so a later unnumbered registration may land on
+    /// any tracked index, not only the computed range.
+    source_counter_unbounded: bool,
+    patch_counter_unbounded: bool,
     /// A spliced tag name registered an unmodelled tag:
     /// definedness from here is open.
     spliced_tag_unmodelled: bool,
@@ -959,6 +1108,70 @@ struct Scanner {
     /// the branch is certainly taken, `Some(false)`
     /// certainly not, `None` unknown.
     branch_stack: Vec<Option<bool>>,
+    /// The literal single-arch `BuildArch:` value, when
+    /// one stands unconditionally: `%ifarch` certainty
+    /// follows it. Unknown otherwise, fail-closed.
+    build_arch: Option<String>,
+    /// Names unconditionally defined after the last
+    /// event that may have replaced their body -- an
+    /// unmodelled spliced tag, generation, an uncertain
+    /// list entry, or an uncertain-index registration:
+    /// their tracked body stands certain despite the
+    /// uncertainty mark, until the next such event.
+    defined_after_spliced: HashSet<String>,
+    /// Tracked names an unmodelled generation event --
+    /// an unknown invocation, shell, load, or lua --
+    /// may have replaced by defining them, beyond
+    /// the tag/source/patch class a generated tag can
+    /// replace. An unconditional redefinition clears it.
+    replacement_uncertain_names: HashSet<String>,
+    /// Names whose underlying definition below the user
+    /// stack an unmodelled generation event may have
+    /// replaced: popping every user or registration
+    /// level resurfaces that provenance, exactly as a
+    /// marked level resurfaces its own.
+    replacement_underlying_names: HashSet<String>,
+    /// Replacement event pending in the expansion being
+    /// registered: bit 1 a generated tag/source/patch
+    /// class event, bit 2 unmodelled generation that
+    /// may define any name, bits 4/8 an uncertain
+    /// sourcelist/patchlist entry. A definition executed
+    /// inside the same expansion earns no exemption
+    /// from the event and its level carries the mark,
+    /// whichever side of the generating construct it
+    /// sits: ordering inside one expansion is not
+    /// modelled finer than the expansion itself.
+    pending_replacement: u8,
+    /// Names whose stack may carry a level duplicated by
+    /// an unmodelled spliced tag that expanded to a
+    /// BuildArch restart: the possible level is retained
+    /// on the stack, so a pop cannot judge the name
+    /// certain-literal while it may still stand.
+    restart_possible_names: HashSet<String>,
+    /// Restart-possible names a pop has since removed a
+    /// level from: the retained body is possible, not
+    /// certain, so must-be-empty refuses for them.
+    restart_popped_names: HashSet<String>,
+    /// Guaranteed stack depth of a name: the minimum
+    /// level count across every world the scan cannot
+    /// distinguish, tracked continuously from the
+    /// first registration. An unconditional
+    /// registration raises it, a conditional
+    /// registration or conditional BuildArch restart
+    /// leaves it (the duplicated levels are possible,
+    /// not guaranteed), an unconditional restart
+    /// doubles it, a spliced tag leaves it (whether
+    /// it restarted is unmodelled), and every pop or
+    /// scope truncation lowers it. Definedness is
+    /// open exactly when the guaranteed depth is
+    /// spent while a possible level still stands --
+    /// through every registration level above it,
+    /// build-time included, whose registration and
+    /// pop move the guaranteed depth like any other.
+    /// Reconstructing it from level flags at the
+    /// first spliced tag would count levels a prior
+    /// conditional restart duplicated as guaranteed.
+    guaranteed_depth: HashMap<String, usize>,
     /// Registration is suppressed in a certainly-dead
     /// branch: definitions there do not happen.
     suppress_registration: bool,
@@ -972,6 +1185,7 @@ struct Scanner {
     /// depended on a cycle is not memoised.
     cycle_hits: Cell<usize>,
     newline_cache: RefCell<HashMap<String, bool>>,
+    generation_cache: RefCell<HashMap<String, u8>>,
     executed_defining: RefCell<HashSet<String>>,
     local_define_depth: Cell<usize>,
     /// Local-definition snapshots per parametric invocation
@@ -980,7 +1194,9 @@ struct Scanner {
     /// restored away when the scope ends, while %global
     /// and %define -g persist.
     local_frames: Vec<(usize, Vec<LocalSnapshot>)>,
-    next_local_scope: usize,
+    /// Names whose stack carries a local level, so a
+    /// scope exit sweeps exactly those names.
+    local_level_names: HashSet<String>,
     defines_cache: RefCell<HashMap<String, (u64, bool)>>,
     references_cache: RefCell<HashMap<String, Option<HashSet<String>>>>,
     /// Every undefined name some cached judgement
@@ -1303,6 +1519,7 @@ fn substitute_params(
     options: Option<&str>,
     argument: Option<&str>,
     brace_form: bool,
+    nil_empty: bool,
 ) -> String {
     // `%%` is a literal percent, never a reference start.
     let protected = body.replace("%%", "\u{1}");
@@ -1314,7 +1531,7 @@ fn substitute_params(
             let tail = &rest[index..];
             if let Some((_, _, consumed)) = option_reference(tail) {
                 rest = &tail[consumed..];
-            } else if let Some((_, value, consumed)) = conditional_option(tail, false) {
+            } else if let Some((_, value, consumed, _)) = conditional_option(tail, false) {
                 result.push_str(&value);
                 rest = &tail[consumed..];
             } else {
@@ -1325,7 +1542,7 @@ fn substitute_params(
         result.push_str(rest);
         return result.replace('\u{1}', "%");
     };
-    let (present, positional, _) = parse_invocation(spec, argument, brace_form);
+    let (present, positional, _) = parse_invocation(spec, argument, brace_form, nil_empty);
     let mut result = String::new();
     let mut rest = protected.as_str();
     while let Some(index) = rest.find('%') {
@@ -1343,11 +1560,15 @@ fn substitute_params(
                 None => {}
             }
             rest = &tail[consumed..];
-        } else if let Some((option, value, consumed)) =
+        } else if let Some((option, value, consumed, no_value_positive)) =
             conditional_option(tail, present.contains_key(&option_of(tail)))
         {
-            let _ = option;
             result.push_str(&value);
+            // The no-value positive form expands to the
+            // option as passed, value included.
+            if no_value_positive && let Some(Some(passed)) = present.get(&option) {
+                result.push_str(&format!(" {passed}"));
+            }
             rest = &tail[consumed..];
         } else if let Some(stripped) = tail.strip_prefix("%**") {
             result.push_str(argument.unwrap_or_default().trim());
@@ -1404,6 +1625,26 @@ fn option_of(tail: &str) -> char {
         .unwrap_or('\0')
 }
 
+/// A digit parameter reference at `tail`: `%0`..`%9` or
+/// `%{0}`..`%{9}`. Returns the digit and the consumed
+/// length. Only `%1` can be empty (an empty first
+/// positional); `%0` is the macro name, and `%2`..`%9`
+/// are a non-empty token or stay literal when missing.
+fn digit_reference(tail: &str) -> Option<(char, usize)> {
+    let bytes = tail.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'%' && bytes[1].is_ascii_digit() {
+        Some((bytes[1] as char, 2))
+    } else if bytes.len() >= 4
+        && tail.starts_with("%{")
+        && bytes[2].is_ascii_digit()
+        && bytes[3] == b'}'
+    {
+        Some((bytes[2] as char, 4))
+    } else {
+        None
+    }
+}
+
 /// An option reference at `tail`: `%-x`, `%-x*`, `%{-x}`,
 /// or `%{-x*}`. Returns the letter, whether only the value
 /// expands, and the consumed length.
@@ -1435,8 +1676,18 @@ fn option_reference(tail: &str) -> Option<(char, bool, usize)> {
 /// A conditional option form at `tail`:
 /// `%{?-x:value}`, `%{!-x:value}`, and the negated
 /// spellings. Returns the letter, the expansion given
-/// whether the option is present, and the consumed length.
-fn conditional_option(tail: &str, present: bool) -> Option<(char, String, usize)> {
+/// whether the option is present, and the consumed
+/// length, and whether it is the no-value positive
+/// form. The positive form with no value (or an
+/// empty one) or a space suffix expands to the
+/// option as passed. The
+/// modelled suffixes are exactly those: none, a colon
+/// value, or a literal space first character. Every
+/// other suffix -- the star forms expand to the option
+/// value, `%{?-x+}` and a tab/CR/FF first character
+/// to nothing -- is refused as an unknown form,
+/// fail-closed, rather than judged by a suffix table.
+fn conditional_option(tail: &str, present: bool) -> Option<(char, String, usize, bool)> {
     let rest = tail.strip_prefix("%{")?;
     let (negated, rest) = if let Some(rest) = rest.strip_prefix("!?") {
         (true, rest)
@@ -1467,16 +1718,32 @@ fn conditional_option(tail: &str, present: bool) -> Option<(char, String, usize)
         }
     }
     let end = end?;
+    let suffix = &after[..end];
+    if !(suffix.is_empty() || suffix.starts_with(':') || suffix.starts_with(' ')) {
+        return None;
+    }
     let value = after.strip_prefix(':').map(|value| &value[..end - 1]);
     let expands = present != negated;
+    // The parsed no-value positive form: bare, empty
+    // colon, and space suffix alike expand to the
+    // option as passed, value included.
+    let no_value_positive = !negated && value.is_none_or(|value| value.is_empty());
     Some((
         option,
-        if expands {
-            value.unwrap_or_default().to_owned()
-        } else {
+        if !expands {
             String::new()
+        } else if no_value_positive {
+            // No value written (or an empty one): the
+            // positive form expands to the option as
+            // passed, `-a` plus its value; the letter
+            // alone is the non-empty part judgement
+            // needs, and substitution appends the value.
+            format!("-{option}")
+        } else {
+            value.unwrap_or_default().to_owned()
         },
         tail.len() - after.len() + end + 1,
+        no_value_positive,
     ))
 }
 
@@ -1562,6 +1829,17 @@ fn spliced_tag_line(trimmed: &str) -> bool {
     false
 }
 
+/// A literal lowercase arch token: the only arch list
+/// spelling branch certainty follows. Anything else --
+/// a macro, a glued expansion, a case variant -- is
+/// unknown certainty, fail-closed.
+fn is_literal_arch_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.'))
+}
+
 pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
     // Keep a trailing CR on each line: `lines()` strips
     // it, which would read backslash-CR as a continuation
@@ -1586,6 +1864,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         let text = physical[index];
         index += 1;
         let trimmed = trim_ascii_start(text);
+        scanner.pending_replacement = 0;
         let depth_before = scanner.depth;
         scanner.suppress_registration = scanner.branch_dead();
         let directive = directive_name(trimmed);
@@ -1677,7 +1956,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                         | "undefine"
                         | "load"
                         | "dump"
-                ) || (matches!(name, "nil" | "trace") && rest.trim().is_empty())
+                ) || ((name == "trace" || scanner.exempt_builtin(name)) && rest.trim().is_empty())
             });
             if non_text_directive
                 || scanner.text_must_be_empty(
@@ -1712,20 +1991,8 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                         scanner.patch_max.unwrap_or(0),
                     )
                 };
-                let mut index = certain_next;
-                while index <= modelled_max && index < certain_next + 100_000 {
-                    scanner.tick();
-                    scanner
-                        .uncertain_names
-                        .insert(format!("{}{index}", prefix.to_ascii_uppercase()));
-                    index += 1;
-                }
-                if modelled_max >= certain_next + 100_000 {
-                    scanner.work_exceeded.set(true);
-                }
-                scanner
-                    .uncertain_names
-                    .insert(format!("{}{modelled_max}", prefix.to_ascii_uppercase()));
+                scanner.pending_replacement |= if prefix == "source" { 4 } else { 8 };
+                scanner.taint_source_patch_replacement(prefix, certain_next, modelled_max);
             } else {
                 scanner.register_next_source_patch(prefix, trimmed, conditional);
             }
@@ -1736,13 +2003,39 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             && macro_undefinition(trimmed).is_none()
         {
             // Generation anywhere on a line can register
-            // a tag: tag definedness is open.
+            // a tag: tag definedness is open. That broad
+            // taint spends no exemption by itself -- a
+            // known setter or wrapper invocation
+            // generates nothing -- but a line that may
+            // actually generate a registration replaces
+            // tracked bodies of the class beyond index 0
+            // and the computed index, and spends the
+            // exemption those bodies earned.
             for name in TAG_DEFINED {
                 scanner.uncertain_names.insert((*name).to_owned());
                 scanner.uncertain_names.insert(name.to_ascii_uppercase());
             }
             scanner.source_uncertain = true;
             scanner.patch_uncertain = true;
+            // A branch directive's expression is not a
+            // generation position: a conditional test on
+            // an unknown name there replaces nothing.
+            let branch_expression = matches!(
+                directive,
+                Some((
+                    "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "elif" | "elifarch" | "elifos",
+                    _
+                ))
+            );
+            let generation = if branch_expression {
+                0
+            } else {
+                scanner.text_may_generate_replacement(trimmed)
+            };
+            if generation > 0 {
+                scanner.pending_replacement |= if generation > 1 { 2 } else { 1 };
+                scanner.taint_generation_replacement(generation > 1);
+            }
         }
         if trimmed.starts_with('#') {
             // A comment-line definition continues like a
@@ -1826,7 +2119,14 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 // runs at definition time: side effects and
                 // newline generation in it
                 // happen whether or not the name is invoked.
+                let generation = scanner.text_may_generate_replacement(&logical);
+                let saved_pending = scanner.pending_replacement;
+                if logical.contains('\n') || Scanner::tag_shaped(&logical) || generation > 0 {
+                    scanner.pending_replacement |= if generation > 1 { 2 } else { 1 };
+                    scanner.taint_generation_replacement(generation > 1);
+                }
                 scanner.register_side_effects(&logical, true);
+                scanner.pending_replacement = saved_pending;
                 scanner.executed_global_hazards(&logical)
             } else {
                 Hazards::default()
@@ -1922,6 +2222,10 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             hazards.add_both(HazardKind::Generation, "%dnl".to_owned());
         }
         include_present |= hazards.include;
+        // The expansion is registered: a tag, source, or
+        // build-time registration below executes after it
+        // and earns its exemption from the event.
+        scanner.pending_replacement = 0;
         if section == Some("package") {
             scanner.literal_package_headers += 1;
             package_headers.push(depth_before > 0);
@@ -1960,6 +2264,19 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             // every definition level so far is duplicated,
             // and no buildarch macro is defined.
             let conditional = scanner.registration_conditional();
+            if !conditional
+                && let Some((tag, value)) = trimmed.split_once(':')
+                && tag.trim().eq_ignore_ascii_case("buildarch")
+            {
+                let value = value.trim();
+                if !value.is_empty()
+                    && value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                {
+                    scanner.build_arch = Some(value.to_owned());
+                }
+            }
             if scanner.source_max.is_some() {
                 scanner.source_uncertain = true;
             }
@@ -2016,13 +2333,30 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                         scanner.uncertain_names.insert(name.clone());
                         continue;
                     }
+                    // An unconditional restart duplicates
+                    // in every world, doubling the
+                    // guaranteed depth; a conditional
+                    // restart duplicates only in the
+                    // branch-taken world, leaving the
+                    // minimum where it stood.
+                    if !conditional
+                        && let Some(guaranteed) = scanner.guaranteed_depth.get_mut(&name)
+                    {
+                        *guaranteed *= 2;
+                    }
                     scanner
                         .body_levels
                         .entry(name.clone())
                         .or_default()
                         .extend(levels.iter().cloned());
+                    if levels.iter().any(|level| level.6) {
+                        // A restart replaying a possibly
+                        // replaced level widens the whole
+                        // duplicated stack, fail-closed.
+                        scanner.mark_replacement(&name);
+                    }
                     let all = scanner.body_levels.get(&name).cloned().unwrap_or_default();
-                    scanner.restore_levels(&name, &all);
+                    scanner.restore_levels(&name, &all, false);
                     if conditional {
                         scanner.uncertain_names.insert(name);
                     }
@@ -2063,7 +2397,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                             .chars()
                             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                             .collect();
-                        (NON_TEXT_BUILTINS.contains(&name.as_str())
+                        (scanner.non_text_builtin(&name)
                             && !matches!(
                                 name.as_str(),
                                 "defined" | "undefined" | "with" | "without"
@@ -2078,12 +2412,68 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             // A spliced tag name registers the expanded
             // tag in stock; the expansion is not modelled,
             // so every tag macro and the next source/patch
-            // index are uncertain.
+            // index are uncertain. A spliced BuildArch
+            // also restarts the preamble, duplicating
+            // every level defined so far, so those names
+            // lose certainty until redefined.
+            for name in scanner.defined_certain.clone() {
+                scanner.uncertain_names.insert(name);
+            }
             for name in TAG_DEFINED {
                 scanner.uncertain_names.insert((*name).to_owned());
                 scanner.uncertain_names.insert(name.to_ascii_uppercase());
             }
             scanner.spliced_tag_unmodelled = true;
+            scanner.defined_after_spliced.clear();
+            scanner.taint_generation_replacement(false);
+            // A spliced BuildArch restart duplicates every
+            // level defined so far, exactly as the literal
+            // restart does; whether this tag was one is
+            // unmodelled, so the duplicated levels stand
+            // as possible bodies and a later pop retains
+            // them instead of judging the name
+            // certain-literal. The restart also replays
+            // underlying pops and adds an arch level, so
+            // those names lose certainty too.
+            for name in scanner.underlying_pops.keys().cloned().collect::<Vec<_>>() {
+                scanner.uncertain_names.insert(name);
+            }
+            for name in ["_target_cpu", "_docdir"] {
+                scanner.uncertain_names.insert(name.to_owned());
+            }
+            let names: Vec<String> = scanner.body_levels.keys().cloned().collect();
+            for name in names {
+                if let Some(levels) = scanner.body_levels.get(&name).cloned() {
+                    for _ in &levels {
+                        scanner.tick();
+                    }
+                    if scanner.work_exceeded.get() {
+                        scanner.uncertain_names.insert(name);
+                        continue;
+                    }
+                    // The guaranteed depth already
+                    // stands from continuous tracking:
+                    // whether this tag restarted is
+                    // unmodelled, so the duplicated
+                    // levels are possible only and the
+                    // minimum does not move.
+                    scanner
+                        .body_levels
+                        .entry(name.clone())
+                        .or_default()
+                        .extend(levels.iter().cloned());
+                    if levels.iter().any(|level| level.6) {
+                        // A restart replaying a possibly
+                        // replaced level widens the whole
+                        // duplicated stack, fail-closed.
+                        scanner.mark_replacement(&name);
+                    }
+                    let all = scanner.body_levels.get(&name).cloned().unwrap_or_default();
+                    scanner.restore_levels(&name, &all, false);
+                    scanner.uncertain_names.insert(name.clone());
+                    scanner.restart_possible_names.insert(name);
+                }
+            }
             scanner.source_uncertain = true;
             scanner.patch_uncertain = true;
             for prefix in ["SOURCE", "PATCH"] {
@@ -2191,19 +2581,47 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                     && (rest.is_empty() || starts_ascii_whitespace(rest)) =>
             {
                 scanner.depth += 1;
+                // Branch certainty follows the literal
+                // BuildArch when one stands, and only for
+                // a wholly literal lowercase arch list
+                // against a literal lowercase BuildArch:
+                // rpm expands macros in the list and
+                // matches case-insensitively, so a macro,
+                // glued, or case-variant token leaves
+                // both branches unknown, fail-closed.
+                let arch_taken = scanner.build_arch.as_ref().and_then(|arch| {
+                    if !matches!(name, "ifarch" | "ifnarch")
+                        || !is_literal_arch_token(arch)
+                        || rest.split_whitespace().next().is_none()
+                        || !rest.split_whitespace().all(is_literal_arch_token)
+                    {
+                        return None;
+                    }
+                    let listed = rest.split_whitespace().any(|listed| listed == arch);
+                    Some(listed == (name == "ifarch"))
+                });
                 scanner.branch_stack.push(match rest.trim() {
-                    "0" => Some(false),
-                    "1" => Some(true),
-                    _ => None,
+                    "0" if name == "if" => Some(false),
+                    "1" if name == "if" => Some(true),
+                    _ => arch_taken,
                 });
             }
             Some((name, rest))
                 if matches!(name, "else" | "elif" | "elifarch" | "elifos")
                     && (rest.is_empty() || starts_ascii_whitespace(rest)) =>
             {
+                let arch_listed = scanner.build_arch.as_ref().is_some_and(|arch| {
+                    name == "elifarch"
+                        && is_literal_arch_token(arch)
+                        && rest.split_whitespace().next().is_some()
+                        && rest.split_whitespace().all(is_literal_arch_token)
+                        && rest.split_whitespace().any(|listed| listed == arch)
+                });
                 if let Some(top) = scanner.branch_stack.last_mut() {
                     *top = match (name, *top) {
                         ("else", Some(taken)) => Some(!taken),
+                        ("elifarch", Some(true)) => Some(false),
+                        ("elifarch", Some(false)) if arch_listed => Some(true),
                         _ => None,
                     };
                 }
@@ -2269,7 +2687,7 @@ fn starts_ascii_whitespace(text: &str) -> bool {
 /// before its body is space/tab only in rpm: VT, FF, and
 /// CR indent and glue, but a definition separated by them
 /// does not take effect.
-fn is_separator_whitespace(c: char) -> bool {
+pub(crate) fn is_separator_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t')
 }
 
@@ -2565,6 +2983,10 @@ fn macro_undefinition(trimmed: &str) -> Option<String> {
 struct Construct<'a> {
     /// Byte range end in the analysed text.
     end: usize,
+    /// A brace construct found its closing brace; an
+    /// unclosed brace is malformed and capture refuses
+    /// it rather than judging it as if closed.
+    closed: bool,
     kind: ConstructKind<'a>,
 }
 
@@ -2599,6 +3021,7 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
     let bytes = text.as_bytes();
     let other = Construct {
         end: start + 1,
+        closed: true,
         kind: ConstructKind::Other,
     };
     let Some(&next) = bytes.get(start + 1) else {
@@ -2607,10 +3030,12 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
     match next {
         b'-' => Construct {
             end: start + 2,
+            closed: true,
             kind: ConstructKind::Other,
         },
         b'%' => Construct {
             end: start + 2,
+            closed: true,
             kind: ConstructKind::Escaped,
         },
         b'(' | b'[' => {
@@ -2637,6 +3062,7 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
             }
             Construct {
                 end: index,
+                closed: depth == 0,
                 kind: ConstructKind::ShellOrExpr { construct },
             }
         }
@@ -2662,11 +3088,12 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
             } else {
                 text.len()
             };
+            let closed = index < bytes.len();
             let inner = &text[start + 2..inner_end];
             // Brace parameter references are not constructed
             // names: they expand by the invocation state.
             let parameter_value =
-                conditional_option(&text[start..end], true).map(|(_, value, _)| value);
+                conditional_option(&text[start..end], true).map(|(_, value, _, _)| value);
             let is_parameter = matches!(inner, "*" | "#")
                 || (inner.len() == 1 && inner.bytes().all(|b| b.is_ascii_digit()))
                 || option_reference(&text[start..end]).is_some()
@@ -2680,6 +3107,7 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
                     .map(|(_, value)| value);
                 return Construct {
                     end,
+                    closed,
                     kind: ConstructKind::Parameter { value },
                 };
             }
@@ -2700,6 +3128,7 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
             if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
                 return Construct {
                     end,
+                    closed,
                     kind: ConstructKind::Constructed,
                 };
             }
@@ -2717,11 +3146,13 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
             } else {
                 return Construct {
                     end,
+                    closed,
                     kind: ConstructKind::Constructed,
                 };
             };
             Construct {
                 end,
+                closed,
                 kind: ConstructKind::Brace {
                     name,
                     conditional,
@@ -2743,6 +3174,7 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
             if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
                 Construct {
                     end: text.len() - rest.len() + end,
+                    closed: true,
                     kind: ConstructKind::Plain { name },
                 }
             } else {
@@ -2801,16 +3233,25 @@ impl Scanner {
             depth: 0,
             in_preamble: true,
             branch_stack: Vec::new(),
+            build_arch: None,
+            defined_after_spliced: HashSet::new(),
+            replacement_uncertain_names: HashSet::new(),
+            replacement_underlying_names: HashSet::new(),
+            pending_replacement: 0,
+            restart_possible_names: HashSet::new(),
+            restart_popped_names: HashSet::new(),
+            guaranteed_depth: HashMap::new(),
             suppress_registration: false,
             fragment_cache: RefCell::new(HashMap::new()),
             empty_cache: RefCell::new(HashMap::new()),
             must_cache: RefCell::new(HashMap::new()),
             cycle_hits: Cell::new(0),
             newline_cache: RefCell::new(HashMap::new()),
+            generation_cache: RefCell::new(HashMap::new()),
             executed_defining: RefCell::new(HashSet::new()),
             local_define_depth: Cell::new(0),
             local_frames: Vec::new(),
-            next_local_scope: 0,
+            local_level_names: HashSet::new(),
             defines_cache: RefCell::new(HashMap::new()),
             references_cache: RefCell::new(HashMap::new()),
             undefined_referenced: RefCell::new(HashSet::new()),
@@ -2835,6 +3276,8 @@ impl Scanner {
             patch_certain_max: None,
             source_uncertain: false,
             patch_uncertain: false,
+            source_counter_unbounded: false,
+            patch_counter_unbounded: false,
             spliced_tag_unmodelled: false,
             consumed_package_positions: Vec::new(),
             literal_package_headers: 0,
@@ -2867,7 +3310,39 @@ impl Scanner {
 
     /// Definedness of `name` at this point in the scan.
     fn definedness(&self, name: &str) -> Definedness {
-        if self.spliced_tag_unmodelled {
+        // A later unconditional definition earns its
+        // exemption against the spliced tag too: the
+        // tracked body stands certain.
+        if self.defined_after_spliced.contains(name) {
+            return Definedness::Defined;
+        }
+        // An unmodelled spliced tag registers a tag
+        // macro, so only tag names lose certainty; a
+        // tracked user definition stands.
+        if self.spliced_tag_unmodelled
+            && (TAG_DEFINED.iter().any(|tag| tag.eq_ignore_ascii_case(name))
+                || source_patch_macro(name).is_some())
+        {
+            return Definedness::Maybe;
+        }
+        if self.guaranteed_depth.get(name).copied().unwrap_or(0) == 0
+            && self
+                .body_levels
+                .get(name)
+                .is_some_and(|levels| !levels.is_empty())
+        {
+            // Every guaranteed level is spent and only
+            // possible levels stand -- a conditional
+            // definition, a conditional restart
+            // duplication, or a spliced-tag duplication:
+            // which world holds decides, whatever
+            // registration levels stood and popped above
+            // it since (build-time included, whose
+            // transition removes the uncertainty mark
+            // but not this provenance).
+            return Definedness::Maybe;
+        }
+        if self.replacement_uncertain_names.contains(name) {
             return Definedness::Maybe;
         }
         if self.maybe_names.contains(name) || self.uncertain_names.contains(name) {
@@ -2920,6 +3395,37 @@ impl Scanner {
         Definedness::Maybe
     }
 
+    /// Whether the nil/defined-family builtin special
+    /// case applies to `name`: the five names are
+    /// redefinable, so the builtin judgement (nil empty
+    /// and discarding its argument, the defined family
+    /// non-empty and expanding theirs) models only when
+    /// no tracked body shadows the name and it is
+    /// certainly defined. Shadowed, the tracked body
+    /// judges like any macro; undefined or maybe, the
+    /// form refuses uncertain both ways.
+    fn exempt_builtin(&self, name: &str) -> bool {
+        matches!(name, "nil" | "defined" | "undefined" | "with" | "without")
+            && !self.bodies.contains_key(name)
+            && self.definedness(name) == Definedness::Defined
+    }
+
+    /// Whether the non-text builtin special case applies
+    /// to `name`: the defined family and nil through
+    /// `exempt_builtin`, `discard` only while no tracked
+    /// body shadows it (rpm does not define it, and a
+    /// shadow expands like any macro), and the remaining
+    /// non-text builtins always (rpm refuses to redefine
+    /// them).
+    fn non_text_builtin(&self, name: &str) -> bool {
+        NON_TEXT_BUILTINS.contains(&name)
+            && match name {
+                "nil" | "defined" | "undefined" | "with" | "without" => self.exempt_builtin(name),
+                "discard" => !self.bodies.contains_key(name),
+                _ => true,
+            }
+    }
+
     /// Whether a conditional form on `name` can expand its
     /// value: positive when it may be defined, negated
     /// when it may be undefined.
@@ -2941,6 +3447,476 @@ impl Scanner {
     /// Whether every enclosing branch is certainly taken.
     fn branch_certain_taken(&self) -> bool {
         self.depth > 0 && self.branch_stack.iter().all(|branch| *branch == Some(true))
+    }
+
+    /// Whether `name` is a name a tag, source, or patch
+    /// registration can replace: a tag macro in its lower
+    /// or upper spelling, or an exact `SOURCE<n>` /
+    /// `PATCH<n>`. Case variants rpm never registers from
+    /// a tag (`Version`, `source0`, `SOURCE00`) are
+    /// ordinary names.
+    fn tag_source_patch_class(name: &str) -> bool {
+        TAG_DEFINED.contains(&name)
+            || TAG_DEFINED
+                .iter()
+                .any(|tag| tag.to_ascii_uppercase() == name)
+            || source_patch_macro(name).is_some_and(|macro_name| macro_name == name)
+    }
+
+    /// A generation event may have registered any tag,
+    /// source, or patch: every tracked name of the class
+    /// is uncertain beyond index 0 and the computed
+    /// index alike, its defined-after exemption is
+    /// spent, and both counters are unbounded. Ordinary
+    /// names keep their exemption under tag generation:
+    /// a named define or undefine inside it registers
+    /// through the side effects of the construct itself.
+    /// Unmodelled generation (`any`) may define any
+    /// tracked name, ordinary included.
+    /// Mark every level of `name`, and the underlying
+    /// definition below them, as possibly replaced.
+    fn mark_replacement(&mut self, name: &str) {
+        if let Some(levels) = self.body_levels.get_mut(name) {
+            for level in levels {
+                level.6 = true;
+            }
+        }
+        self.replacement_underlying_names.insert(name.to_owned());
+        self.replacement_uncertain_names.insert(name.to_owned());
+    }
+
+    /// Whether the replacement event pending in the
+    /// current expansion may replace `name`.
+    fn pending_affects(&self, name: &str) -> bool {
+        let pending = self.pending_replacement;
+        pending & 2 != 0
+            || (pending & 1 != 0 && Self::tag_source_patch_class(name))
+            || (pending & 4 != 0
+                && source_patch_macro(name)
+                    .is_some_and(|macro_name| macro_name == name && name.starts_with("SOURCE")))
+            || (pending & 8 != 0
+                && source_patch_macro(name)
+                    .is_some_and(|macro_name| macro_name == name && name.starts_with("PATCH")))
+    }
+
+    fn taint_generation_replacement(&mut self, any: bool) {
+        for name in TAG_DEFINED {
+            self.uncertain_names.insert((*name).to_owned());
+            self.uncertain_names.insert(name.to_ascii_uppercase());
+        }
+        let mut tracked: Vec<String> = self
+            .bodies
+            .keys()
+            .chain(self.body_levels.keys())
+            .chain(self.defined.iter())
+            .chain(self.defined_certain.iter())
+            .chain(self.conditional_names.iter())
+            .chain(self.defined_after_spliced.iter())
+            .filter(|name| any || Self::tag_source_patch_class(name))
+            .cloned()
+            .collect();
+        if any {
+            // Build-time names are tracked targets even
+            // before the package transition registers
+            // them: the event may have undefined the
+            // level the transition later pops back to.
+            tracked.extend(BUILD_TIME_DEFINED.iter().map(|name| (*name).to_owned()));
+        }
+        for name in tracked {
+            self.uncertain_names.insert(name.clone());
+            self.defined_after_spliced.remove(&name);
+            self.mark_replacement(&name);
+        }
+        self.source_uncertain = true;
+        self.patch_uncertain = true;
+        self.source_counter_unbounded = true;
+        self.patch_counter_unbounded = true;
+        self.clear_caches();
+    }
+
+    /// An uncertain list entry or unnumbered registration
+    /// for `prefix` may land on every index in the
+    /// modelled range -- and, when generation or a
+    /// spliced tag left the counter unbounded, on any
+    /// tracked index of that prefix beyond the computed
+    /// one. Those names are uncertain and their
+    /// defined-after exemption is spent.
+    fn taint_source_patch_replacement(
+        &mut self,
+        prefix: &str,
+        certain_next: u64,
+        modelled_max: u64,
+    ) {
+        let unbounded = if prefix == "source" {
+            self.source_counter_unbounded
+        } else {
+            self.patch_counter_unbounded
+        };
+        if unbounded {
+            let upper = prefix.to_ascii_uppercase();
+            let tracked: Vec<String> = self
+                .bodies
+                .keys()
+                .chain(self.defined_certain.iter())
+                .chain(self.conditional_names.iter())
+                .chain(self.defined_after_spliced.iter())
+                .filter(|name| {
+                    source_patch_macro(name)
+                        .is_some_and(|macro_name| macro_name == **name && name.starts_with(&upper))
+                })
+                .cloned()
+                .collect();
+            for name in tracked {
+                self.uncertain_names.insert(name.clone());
+                self.defined_after_spliced.remove(&name);
+                self.mark_replacement(&name);
+            }
+        }
+        let mut index = certain_next;
+        while index <= modelled_max && index < certain_next + 100_000 {
+            self.tick();
+            let name = format!("{}{index}", prefix.to_ascii_uppercase());
+            self.uncertain_names.insert(name.clone());
+            self.defined_after_spliced.remove(&name);
+            self.mark_replacement(&name);
+            index += 1;
+        }
+        if modelled_max >= certain_next + 100_000 {
+            self.work_exceeded.set(true);
+        }
+        let name = format!("{}{modelled_max}", prefix.to_ascii_uppercase());
+        self.uncertain_names.insert(name.clone());
+        self.defined_after_spliced.remove(&name);
+        self.mark_replacement(&name);
+    }
+
+    /// Whether expanding `text` may generate a line that
+    /// registers a tag, source, or patch, replacing a
+    /// tracked body of the class (1), or may define any
+    /// tracked name at all (2): a newline-bearing or
+    /// tag-shaped tracked body is class generation; an
+    /// unknown or maybe-defined invocation, a
+    /// shell/expression, constructed name, load/lua, or
+    /// a newline-capable
+    /// transforming builtin is unmodelled generation,
+    /// either nested in an expanding argument, a
+    /// conditional value that can expand, or an expanding
+    /// definition body. A known setter, wrapper, builtin,
+    /// config, or tag invocation generates nothing, and a
+    /// plain definition body does not execute.
+    fn text_may_generate_replacement(&self, text: &str) -> u8 {
+        if !self.enter() {
+            self.leave();
+            return 2;
+        }
+        let result = self.text_may_generate_replacement_inner(text, &mut Vec::new(), false);
+        self.leave();
+        result
+    }
+
+    fn text_may_generate_replacement_inner(
+        &self,
+        text: &str,
+        visited: &mut Vec<String>,
+        in_body: bool,
+    ) -> u8 {
+        // Inner argument walks carry the depth guard
+        // too: tick bounds total work, not call depth,
+        // and syntactic nesting recurses here directly.
+        if !self.enter() {
+            self.leave();
+            return 2;
+        }
+        let result = self.text_may_generate_replacement_walk(text, visited, in_body);
+        self.leave();
+        result
+    }
+
+    fn text_may_generate_replacement_walk(
+        &self,
+        text: &str,
+        visited: &mut Vec<String>,
+        in_body: bool,
+    ) -> u8 {
+        if self.tick() {
+            return 2;
+        }
+        let mut generation = if Self::leading_tag_shaped(text) { 1 } else { 0 };
+        let mut index = 0;
+        while index < text.len() {
+            if text.as_bytes()[index] != b'%' {
+                index += 1;
+                continue;
+            }
+            let construct = parse_construct(text, index);
+            let raw = &text[index..construct.end];
+            let generates = match &construct.kind {
+                ConstructKind::Escaped | ConstructKind::Other => 0,
+                ConstructKind::ShellOrExpr { .. } | ConstructKind::Constructed => 2,
+                ConstructKind::Parameter { value } => value.map_or(0, |value| {
+                    self.text_may_generate_replacement_inner(value, visited, in_body)
+                }),
+                ConstructKind::Plain { name } => {
+                    let name = *name;
+                    if matches!(name, "define" | "global") {
+                        // The rest of the line is the
+                        // definition body: it executes now
+                        // only for an expanding definition.
+                        return generation.max(macro_definition(&text[index..]).map_or(
+                            0,
+                            |definition| {
+                                if !definition.expand {
+                                    return 0;
+                                }
+                                let class = definition.body.contains('\n')
+                                    || Self::tag_shaped(definition.body)
+                                    || Self::leading_tag_shaped(definition.body);
+                                self.text_may_generate_replacement_inner(
+                                    definition.body,
+                                    visited,
+                                    true,
+                                )
+                                .max(if class { 1 } else { 0 })
+                            },
+                        ));
+                    }
+                    if matches!(name, "undefine") {
+                        return generation;
+                    }
+                    if name == "dnl" && self.non_text_builtin(name) {
+                        // The rest of the line is inert.
+                        return generation;
+                    }
+                    if matches!(name, "nil" | "verbose") && self.non_text_builtin(name) {
+                        // Zero-text constructs: constructs
+                        // after them still expand.
+                        0
+                    } else if name == "include" {
+                        // The include itself is the
+                        // represented hazard; its file may
+                        // register a tag, but ordinary
+                        // provenance stands as modelled
+                        // after it.
+                        1
+                    } else if matches!(name, "load" | "lua")
+                        && (in_body || text[..index].trim().is_empty())
+                    {
+                        2
+                    } else if SECTION_HEADERS
+                        .iter()
+                        .any(|header| header.eq_ignore_ascii_case(name))
+                        || DIRECTIVES.contains(&name)
+                        || matches!(
+                            name,
+                            "bcond" | "bcond_with" | "bcond_without" | "trace" | "dump"
+                        )
+                    {
+                        // A directive or section header
+                        // itself registers no tag; its
+                        // argument constructs still expand
+                        // and are scanned as the walk goes
+                        // on. Inside a tracked body the
+                        // directive can land at a line
+                        // start the invocation composes.
+                        if in_body
+                            && !matches!(
+                                name,
+                                "if" | "ifarch"
+                                    | "ifnarch"
+                                    | "ifos"
+                                    | "ifnos"
+                                    | "elif"
+                                    | "elifarch"
+                                    | "elifos"
+                                    | "else"
+                                    | "endif"
+                            )
+                        {
+                            1
+                        } else {
+                            0
+                        }
+                    } else if case_variant_builtin(name) && !self.bodies.contains_key(name) {
+                        0
+                    } else {
+                        let argument_class = self.bodies.get(name).is_some_and(|bodies| {
+                            bodies.iter().any(|body| {
+                                body.contains("%1")
+                                    || body.contains("%{1}")
+                                    || body.contains("%*")
+                                    || body.contains("%{*}")
+                            })
+                        }) && Self::tag_shaped(&text[construct.end..]);
+                        self.invocation_may_generate_replacement(name, visited)
+                            .max(if argument_class { 1 } else { 0 })
+                    }
+                }
+                ConstructKind::Brace {
+                    name,
+                    conditional,
+                    argument,
+                } => {
+                    let name = *name;
+                    let negated = raw.starts_with("%{!?") || raw.starts_with("%{?!");
+                    if *conditional {
+                        if !self.conditional_can_expand(name, negated) {
+                            0
+                        } else if let Some(argument) = argument {
+                            self.text_may_generate_replacement_inner(argument, visited, in_body)
+                                .max(if Self::tag_shaped(argument) { 1 } else { 0 })
+                        } else {
+                            self.invocation_may_generate_replacement(name, visited)
+                        }
+                    } else if matches!(name, "define" | "global") {
+                        // A brace definition body executes
+                        // now only for %global or an
+                        // expanding option.
+                        argument.map_or(0, |argument| {
+                            // The same parsed expansion flag
+                            // brace_definition registers: a
+                            // space after the colon does not
+                            // hide -e/-g.
+                            let (_, expand, global) = skip_define_options(argument);
+                            if name == "global" || expand || global {
+                                self.text_may_generate_replacement_inner(argument, visited, true)
+                            } else {
+                                0
+                            }
+                        })
+                    } else if name == "undefine" {
+                        0
+                    } else if name == "include" {
+                        1
+                    } else if matches!(name, "load" | "lua") {
+                        2
+                    } else if matches!(name, "nil" | "dnl" | "verbose")
+                        && self.non_text_builtin(name)
+                    {
+                        0
+                    } else if TRANSFORMING_BUILTINS.contains(&name)
+                        && !self.bodies.contains_key(name)
+                    {
+                        if NEWLINE_BUILTINS.contains(&name) {
+                            2
+                        } else {
+                            argument.map_or(0, |argument| {
+                                self.text_may_generate_replacement_inner(argument, visited, in_body)
+                                    .max(if Self::tag_shaped(argument) { 1 } else { 0 })
+                            })
+                        }
+                    } else if self.bodies.contains_key(name)
+                        || self.definedness(name) == Definedness::Maybe
+                    {
+                        self.invocation_may_generate_replacement(name, visited).max(
+                            argument.map_or(0, |argument| {
+                                self.text_may_generate_replacement_inner(argument, visited, in_body)
+                                    .max(if Self::tag_shaped(argument) { 1 } else { 0 })
+                            }),
+                        )
+                    } else {
+                        argument.map_or(0, |argument| {
+                            let class = Self::tag_shaped(argument)
+                                || argument
+                                    .split_once(':')
+                                    .is_some_and(|(_, tail)| Self::tag_shaped(tail));
+                            self.text_may_generate_replacement_inner(argument, visited, in_body)
+                                .max(if class { 1 } else { 0 })
+                        })
+                    }
+                }
+            };
+            generation = generation.max(generates);
+            if generation == 2 {
+                return 2;
+            }
+            index = construct.end.max(index + 1);
+        }
+        generation
+    }
+
+    /// Whether invoking `name` may expand to generated
+    /// text: any tracked body carrying a newline, a
+    /// tag-shaped opening, or a generating construct, or
+    /// an unknown/maybe-defined name whose unmodelled
+    /// body may define anything. A certain builtin,
+    /// config, tag, or undefined name generates nothing.
+    fn invocation_may_generate_replacement(&self, name: &str, visited: &mut Vec<String>) -> u8 {
+        if self.tick() || visited.len() >= 64 {
+            return 2;
+        }
+        if visited.iter().any(|seen| seen == name) {
+            self.cycle_hits.set(self.cycle_hits.get() + 1);
+            return 0;
+        }
+        if let Some(cached) = self.generation_cache.borrow().get(name) {
+            return *cached;
+        }
+        let Some(bodies) = self.bodies.get(name) else {
+            return if self.definedness(name) == Definedness::Maybe
+                || matches!(name, "set_build_flags" | "make_build")
+            {
+                2
+            } else {
+                0
+            };
+        };
+        let cycle_hits = self.cycle_hits.get();
+        visited.push(name.to_owned());
+        let result = bodies
+            .iter()
+            .map(|body| {
+                let class =
+                    body.contains('\n') || Self::tag_shaped(body) || Self::leading_tag_shaped(body);
+                self.text_may_generate_replacement_inner(body, visited, true)
+                    .max(if class { 1 } else { 0 })
+            })
+            .max()
+            .unwrap_or(0);
+        visited.pop();
+        if self.cycle_hits.get() == cycle_hits && !self.work_exceeded.get() {
+            self.generation_cache
+                .borrow_mut()
+                .insert(name.to_owned(), result);
+        }
+        result
+    }
+
+    /// Whether `text` opens with a tag, source, or patch
+    /// registration shape, so expanding it at a line
+    /// start registers that name.
+    fn tag_shaped(text: &str) -> bool {
+        let trimmed = trim_ascii_start(text);
+        let Some((tag, _)) = trimmed.split_once(':') else {
+            return false;
+        };
+        let tag = tag.trim();
+        TAG_DEFINED
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(tag))
+            || source_patch_macro(tag).is_some()
+            || matches!(
+                tag.to_ascii_lowercase().as_str(),
+                "source" | "patch" | "buildarch" | "buildarchitectures"
+            )
+    }
+
+    /// Whether `text` opens with constructs glued to a
+    /// tag registration shape -- `%{nil}Version: 2` --
+    /// so expanding it at a line start registers the tag
+    /// the constructs splice.
+    fn leading_tag_shaped(text: &str) -> bool {
+        let mut rest = trim_ascii_start(text);
+        if !rest.starts_with('%') {
+            return false;
+        }
+        while rest.starts_with('%') {
+            let construct = parse_construct(rest, 0);
+            rest = trim_ascii_start(&rest[construct.end.min(rest.len())..]);
+            if Self::tag_shaped(rest) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Register the next source/patch index for an
@@ -2969,16 +3945,13 @@ impl Scanner {
         if !conditional && !uncertain {
             *certain_max = Some(next);
         }
-        if uncertain {
+        if uncertain || conditional {
             // Every index this registration could take is
-            // tainted, not only the computed one.
-            let mut index = certain_next;
-            while index <= next && index < certain_next + 100_000 {
-                self.tick();
-                self.uncertain_names
-                    .insert(format!("{}{index}", prefix.to_ascii_uppercase()));
-                index += 1;
-            }
+            // tainted and its exemption spent, not only
+            // the computed one: the modelled range, and
+            // any tracked index when the counter is
+            // unbounded.
+            self.taint_source_patch_replacement(prefix, certain_next, next);
         }
         let name = format!("{}{next}", prefix.to_ascii_uppercase());
         if conditional || uncertain || next >= 2_147_483_648 {
@@ -2992,7 +3965,11 @@ impl Scanner {
             self.tag_registered.insert(name.clone());
         }
         self.registration_level = true;
-        self.register(&name, value, conditional, None, false, None);
+        // An uncertain index is a conditional
+        // registration: the level appends as a possible
+        // body and the guaranteed depth leaves, exactly
+        // as a conditional numbered tag leaves it.
+        self.register(&name, value, conditional || uncertain, None, false, None);
         if conditional || uncertain {
             self.uncertain_names.insert(name);
         }
@@ -3013,6 +3990,7 @@ impl Scanner {
         self.empty_arg_cache.borrow_mut().clear();
         self.must_arg_cache.borrow_mut().clear();
         self.newline_cache.borrow_mut().clear();
+        self.generation_cache.borrow_mut().clear();
         self.executed_defining.borrow_mut().clear();
         self.defines_cache.borrow_mut().clear();
         self.references_cache.borrow_mut().clear();
@@ -3029,8 +4007,15 @@ impl Scanner {
     /// have happened, so undefining it leaves definedness
     /// open.
     fn undefine_name(&mut self, name: &str) {
+        self.defined_after_spliced.remove(name);
+        if self.restart_possible_names.contains(name) {
+            self.restart_popped_names.insert(name.to_owned());
+        }
+        if let Some(guaranteed) = self.guaranteed_depth.get_mut(name) {
+            *guaranteed = guaranteed.saturating_sub(1);
+        }
         if let Some(levels) = self.body_levels.get_mut(name)
-            && let Some((_, _, conditional, registration, _, _)) = levels.pop()
+            && let Some((_, _, conditional, registration, _, _, _)) = levels.pop()
         {
             let remaining = levels.clone();
             if remaining.is_empty() {
@@ -3051,9 +4036,15 @@ impl Scanner {
                 self.underlying_gone.insert(name.to_owned());
             }
             if !remaining.is_empty() {
-                self.restore_levels(name, &remaining);
+                self.restore_levels(name, &remaining, conditional);
                 self.clear_caches();
                 return;
+            }
+            // Every level popped: the underlying
+            // provenance resurfaces.
+            if self.replacement_underlying_names.contains(name) {
+                self.replacement_uncertain_names.insert(name.to_owned());
+                self.uncertain_names.insert(name.to_owned());
             }
             if conditional {
                 self.clear_caches();
@@ -3133,15 +4124,32 @@ impl Scanner {
     }
 
     /// Restore the tracked bodies from the remaining stack
-    /// levels after a pop: every level is a possible body
-    /// once conditional operations have touched the stack.
-    fn restore_levels(&mut self, name: &str, levels: &[BodyLevel]) {
-        // Every level is a possible body once conditional
-        // operations have touched the stack.
-        let alternatives: Vec<BodyLevel> = levels.to_vec();
+    /// levels after a pop or scope truncation. The
+    /// possible bodies walk top-down through conditional
+    /// levels to the first unconditional level inclusive:
+    /// below it no level can be the body without another
+    /// pop, and an unconditional top is exact. When the
+    /// stack state itself is open -- a conditional
+    /// undefine may have popped, or the popped level was
+    /// conditional and may never have existed -- every
+    /// level stays a possible body.
+    fn restore_levels(&mut self, name: &str, levels: &[BodyLevel], keep_all: bool) {
+        self.defined_after_spliced.remove(name);
+        let alternatives: Vec<BodyLevel> = if keep_all {
+            levels.to_vec()
+        } else {
+            let first = levels.iter().rposition(|level| !level.2).unwrap_or(0);
+            levels[first..].to_vec()
+        };
         let top_conditional = levels.last().is_some_and(|level| level.2);
         let mut taint = Taint::default();
-        for (body, options, _, _, _, _) in &alternatives {
+        if alternatives.iter().any(|level| level.6) {
+            self.replacement_uncertain_names.insert(name.to_owned());
+            self.uncertain_names.insert(name.to_owned());
+        } else {
+            self.replacement_uncertain_names.remove(name);
+        }
+        for (body, options, _, _, _, _, _) in &alternatives {
             taint.or(self.body_taint(body, options.as_deref()));
         }
         self.tainted.insert(name.to_owned(), taint);
@@ -3168,6 +4176,13 @@ impl Scanner {
 
     /// A conditional undefine: definedness is open again.
     fn conditional_undefine_name(&mut self, name: &str) {
+        self.defined_after_spliced.remove(name);
+        if self.restart_possible_names.contains(name) {
+            self.restart_popped_names.insert(name.to_owned());
+        }
+        if let Some(guaranteed) = self.guaranteed_depth.get_mut(name) {
+            *guaranteed = guaranteed.saturating_sub(1);
+        }
         self.defined_certain.remove(name);
         self.undefined_certain.remove(name);
         self.maybe_names.insert(name.to_owned());
@@ -3177,9 +4192,11 @@ impl Scanner {
         if let Some(levels) = self.body_levels.get(name).cloned()
             && !levels.is_empty()
         {
-            self.restore_levels(name, &levels);
+            self.restore_levels(name, &levels, true);
             self.maybe_names.insert(name.to_owned());
             self.uncertain_names.insert(name.to_owned());
+        } else if self.replacement_underlying_names.contains(name) {
+            self.replacement_uncertain_names.insert(name.to_owned());
         }
         self.clear_caches();
     }
@@ -3232,7 +4249,8 @@ impl Scanner {
         let Some(spec) = options else {
             return ParamState::plain_body();
         };
-        let (present, positional, unknown) = parse_invocation(spec, Some(argument), brace_form);
+        let (present, positional, unknown) =
+            parse_invocation(spec, Some(argument), brace_form, self.exempt_builtin("nil"));
         let token_empty = |token: &str, visited: &mut Vec<String>| {
             if must {
                 self.text_must_be_empty(token, visited, outer, depth + 1)
@@ -3401,7 +4419,7 @@ impl Scanner {
                     let construct = parse_construct(body, index);
                     if let ConstructKind::Plain { name } | ConstructKind::Brace { name, .. } =
                         construct.kind
-                        && !NON_TEXT_BUILTINS.contains(&name)
+                        && !(self.non_text_builtin(name) && name != "discard")
                         && !TRANSFORMING_BUILTINS.contains(&name)
                         && !DIRECTIVES.iter().any(|d| d.eq_ignore_ascii_case(name))
                         && !SECTION_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
@@ -3461,6 +4479,363 @@ impl Scanner {
         }
     }
 
+    /// Whether an expanding capture body -- parametric
+    /// or plain -- is refused as unmodelled: its stored
+    /// body is not provably constant or a tabulated
+    /// direct leaf. The analysis is by construction,
+    /// not by spelling: a capture is modelled only
+    /// when every segment of its expansion is a literal,
+    /// a direct parameter/option leaf, a conditional
+    /// literal value, or a reference to a name certainly
+    /// defined at capture whose every possible body is
+    /// itself provably constant, and no segment
+    /// boundary can compose a stored construct from
+    /// fragments (a segment that may end with a bare
+    /// percent followed, past any may-be-empty
+    /// segments, by a segment that may start with a
+    /// completing spelling). Everything else refuses
+    /// uncertain both ways: `%**` however it reaches
+    /// the capture, indirect `%1`/star leaves, escaped
+    /// stored forms, fragment composition, bang/question
+    /// and constructed forms, transforming/shell and
+    /// argument-carrying invocations, and any referenced
+    /// name not certainly defined at capture -- `discard`
+    /// and exempt names undefined to undefined/maybe
+    /// included -- since a later definition can supply
+    /// a leaf into the stored body and it then expands
+    /// per invocation or per later definition
+    /// (rpmspec 4.20.1). Past the walk bound the
+    /// capture refuses, fail-closed.
+    fn capture_reaches_unmodelled(&self, body: &str) -> bool {
+        let mut visited = Vec::new();
+        let mut work = 0usize;
+        self.capture_text_segment(body, true, &mut visited, &mut work)
+            .is_none()
+    }
+
+    /// The provably-constant segment a capture text
+    /// expands to, or `None` when it refuses. `direct`
+    /// is true only in the capture body itself, where
+    /// `%1` and star leaves are tabulated (parametric)
+    /// or stored literal (plain); through a referenced
+    /// macro they are preserved untabulated and refuse.
+    fn capture_text_segment(
+        &self,
+        text: &str,
+        direct: bool,
+        visited: &mut Vec<String>,
+        work: &mut usize,
+    ) -> Option<CaptureSegment> {
+        // Conditional and parameter values recurse
+        // syntactically: the work limit counts
+        // constructs, not stack depth, so descent
+        // through both carries the depth guard and
+        // refuses past it.
+        if !self.enter() {
+            self.leave();
+            return None;
+        }
+        let result = self.capture_text_segment_inner(text, direct, visited, work);
+        self.leave();
+        result
+    }
+
+    fn capture_text_segment_inner(
+        &self,
+        text: &str,
+        direct: bool,
+        visited: &mut Vec<String>,
+        work: &mut usize,
+    ) -> Option<CaptureSegment> {
+        if text.contains("%**") || text.contains("%{**") {
+            return None;
+        }
+        let mut segments = Vec::new();
+        let mut index = 0;
+        while index < text.len() {
+            if text.as_bytes()[index] != b'%' {
+                let end = text[index..]
+                    .find('%')
+                    .map_or(text.len(), |offset| index + offset);
+                segments.push(CaptureSegment {
+                    empty_possible: false,
+                    ends_fragment: false,
+                    starts_completing: text[index..end]
+                        .chars()
+                        .next()
+                        .is_some_and(capture_completing),
+                });
+                index = end;
+                continue;
+            }
+            *work += 1;
+            if *work > 100_000 {
+                return None;
+            }
+            let tail = &text[index..];
+            let construct = parse_construct(text, index);
+            let raw = &text[index..construct.end];
+            if !construct.closed {
+                return None;
+            }
+            let (segment, advance) = match &construct.kind {
+                ConstructKind::Escaped => (
+                    CaptureSegment {
+                        empty_possible: false,
+                        ends_fragment: true,
+                        starts_completing: true,
+                    },
+                    construct.end,
+                ),
+                ConstructKind::ShellOrExpr { .. } | ConstructKind::Constructed => return None,
+                ConstructKind::Other => {
+                    if let Some((_, _, consumed)) = option_reference(tail) {
+                        (
+                            CaptureSegment {
+                                empty_possible: true,
+                                ends_fragment: false,
+                                starts_completing: true,
+                            },
+                            index + consumed,
+                        )
+                    } else if tail.len() >= 2
+                        && (tail.as_bytes()[1].is_ascii_digit() || tail.as_bytes()[1] == b'*')
+                    {
+                        let leaf = tail.as_bytes()[1];
+                        if !direct && (leaf == b'1' || leaf == b'*') {
+                            return None;
+                        }
+                        (
+                            CaptureSegment {
+                                empty_possible: leaf == b'1' || leaf == b'*',
+                                ends_fragment: false,
+                                starts_completing: true,
+                            },
+                            index + 2,
+                        )
+                    } else {
+                        // Bang/question spellings, a trailing
+                        // percent, and every other form the
+                        // parser cannot name refuse outright.
+                        return None;
+                    }
+                }
+                ConstructKind::Parameter { value } => {
+                    if !direct && matches!(raw, "%{1}" | "%{*}") {
+                        return None;
+                    }
+                    let value_segment = match value {
+                        Some(value) => {
+                            Some(self.capture_text_segment(value, direct, visited, work)?)
+                        }
+                        None => None,
+                    };
+                    (
+                        CaptureSegment {
+                            empty_possible: true,
+                            ends_fragment: value_segment
+                                .is_some_and(|segment| segment.ends_fragment),
+                            starts_completing: true,
+                        },
+                        construct.end,
+                    )
+                }
+                ConstructKind::Plain { name } => {
+                    let mut segment = self.capture_name_segment(name, visited, work)?;
+                    if tail.starts_with("%?") || tail.starts_with("%!?") || tail.starts_with("%?!")
+                    {
+                        segment.empty_possible = true;
+                    }
+                    (segment, construct.end)
+                }
+                ConstructKind::Brace {
+                    name,
+                    conditional,
+                    argument,
+                } => {
+                    let segment = if *conditional {
+                        // A conditional test name is skipped
+                        // only for the modelled non-empty
+                        // colon value, which expands the
+                        // value and never the test body.
+                        // Empty-colon and space-argument
+                        // forms expand the body, and a
+                        // non-space whitespace argument is
+                        // an unknown form (rpmspec 4.20.1).
+                        // An unclosed conditional is
+                        // malformed: refuse, never slice a
+                        // name out of an empty inner.
+                        let inner = raw
+                            .strip_prefix("%{")
+                            .and_then(|inner| inner.strip_suffix('}'))?;
+                        let (negated, inner) = if let Some(rest) = inner.strip_prefix("!?") {
+                            (true, rest)
+                        } else if let Some(rest) = inner.strip_prefix("?!") {
+                            (true, rest)
+                        } else {
+                            (false, inner.strip_prefix('?').unwrap_or(inner))
+                        };
+                        let tail = inner.strip_prefix(name)?;
+                        if tail.starts_with(|c: char| is_rpm_whitespace(c) && c != ' ') {
+                            return None;
+                        }
+                        if let Some(value) = tail.strip_prefix(':').filter(|v| !v.is_empty()) {
+                            let mut segment =
+                                self.capture_text_segment(value, direct, visited, work)?;
+                            let may_not_expand = match self.definedness(name) {
+                                Definedness::Defined => negated,
+                                Definedness::Undefined => !negated,
+                                Definedness::Maybe => true,
+                            };
+                            segment.empty_possible |= may_not_expand;
+                            segment
+                        } else {
+                            if argument.is_some_and(|argument| argument.contains('%')) {
+                                return None;
+                            }
+                            let mut segment = self.capture_name_segment(name, visited, work)?;
+                            segment.empty_possible = true;
+                            segment
+                        }
+                    } else {
+                        // The nil/defined/with special
+                        // cases are exempt names like any
+                        // other: they model only when
+                        // certainly defined at capture,
+                        // the same gate capture_name_segment
+                        // applies. Undefined or maybe, the
+                        // reference stays literal in the
+                        // stored body and a later
+                        // definition supplies the leaf, so
+                        // it refuses uncertain both ways.
+                        match (*name, argument) {
+                            ("nil", _) if self.exempt_builtin("nil") => CaptureSegment {
+                                empty_possible: true,
+                                ends_fragment: false,
+                                starts_completing: false,
+                            },
+                            ("defined" | "undefined" | "with" | "without", Some(argument))
+                                if is_plain_macro_name(argument) && self.exempt_builtin(name) =>
+                            {
+                                CaptureSegment {
+                                    empty_possible: false,
+                                    ends_fragment: false,
+                                    starts_completing: true,
+                                }
+                            }
+                            (_, Some(_)) => return None,
+                            _ => self.capture_name_segment(name, visited, work)?,
+                        }
+                    };
+                    (segment, construct.end)
+                }
+            };
+            segments.push(segment);
+            index = advance.max(index + 1);
+        }
+        // Fragment composition: a segment that may end
+        // with a bare percent, followed past any
+        // may-be-empty segments by a segment that may
+        // start with a completing spelling, composes a
+        // stored construct neither segment names.
+        for (position, segment) in segments.iter().enumerate() {
+            if !segment.ends_fragment {
+                continue;
+            }
+            for next in &segments[position + 1..] {
+                if next.starts_completing {
+                    return None;
+                }
+                if !next.empty_possible {
+                    break;
+                }
+            }
+        }
+        Some(CaptureSegment {
+            empty_possible: segments.iter().all(|segment| segment.empty_possible),
+            ends_fragment: {
+                let mut ends = false;
+                for segment in segments.iter().rev() {
+                    if segment.ends_fragment {
+                        ends = true;
+                        break;
+                    }
+                    if !segment.empty_possible {
+                        break;
+                    }
+                }
+                ends
+            },
+            starts_completing: {
+                let mut starts = false;
+                for segment in &segments {
+                    if segment.starts_completing {
+                        starts = true;
+                        break;
+                    }
+                    if !segment.empty_possible {
+                        break;
+                    }
+                }
+                starts
+            },
+        })
+    }
+
+    /// The provably-constant segment a referenced name
+    /// expands to at capture time, or `None` when it
+    /// refuses: the name must be certainly defined at
+    /// capture, and either every possible body is
+    /// itself provably constant or it is a config name
+    /// whose value carries no construct. Builtins that
+    /// transform, generate, or need an argument, and
+    /// names rpm does not define at capture, refuse.
+    fn capture_name_segment(
+        &self,
+        name: &str,
+        visited: &mut Vec<String>,
+        work: &mut usize,
+    ) -> Option<CaptureSegment> {
+        if visited.iter().any(|seen| seen == name) || visited.len() > 64 {
+            return None;
+        }
+        if self.definedness(name) != Definedness::Defined {
+            return None;
+        }
+        visited.push(name.to_owned());
+        let result = match self.bodies.get(name) {
+            Some(bodies) => {
+                let mut combined: Option<CaptureSegment> = None;
+                for body in bodies {
+                    let segment = self.capture_text_segment(body, false, visited, work)?;
+                    combined = Some(match combined {
+                        None => segment,
+                        Some(previous) => CaptureSegment {
+                            empty_possible: previous.empty_possible || segment.empty_possible,
+                            ends_fragment: previous.ends_fragment || segment.ends_fragment,
+                            starts_completing: previous.starts_completing
+                                || segment.starts_completing,
+                        },
+                    });
+                }
+                combined
+            }
+            None if name == "nil" => Some(CaptureSegment {
+                empty_possible: true,
+                ends_fragment: false,
+                starts_completing: false,
+            }),
+            None if CONFIG_DEFINED.contains(&name) => Some(CaptureSegment {
+                empty_possible: true,
+                ends_fragment: false,
+                starts_completing: true,
+            }),
+            None => None,
+        };
+        visited.pop();
+        result
+    }
+
     fn register(
         &mut self,
         name: &str,
@@ -3499,13 +4874,76 @@ impl Scanner {
         // registration changes it.
         let captured = expand.then(|| {
             let state = ParamState::no_argument(options.is_some());
+            // A parametric body's preserved leaves expand
+            // per invocation against the definition-time
+            // state for everything else, option references
+            // included: judge every preserved-leaf
+            // combination now, with options absent, while
+            // that state stands.
+            // A capture whose stored body is not
+            // provably constant or a tabulated direct
+            // leaf refuses, uncertain both ways,
+            // however the unmodelled form reaches it:
+            // spelled in the body, composed from
+            // fragments, through a referenced macro's
+            // possible bodies, or through a name a
+            // later definition could supply it to.
+            // Plain captures refuse the same stored
+            // forms as parametric ones.
+            let capture_unmodelled = self.capture_reaches_unmodelled(body);
+            let param = options.as_ref().and_then(|_| {
+                let (positional, star) = referenced_param_leaves(body);
+                if !positional && !star {
+                    return None;
+                }
+                let combinations = (if positional { 2 } else { 1 }) * (if star { 2 } else { 1 });
+                let rows = (0..combinations)
+                    .map(|mut index| {
+                        // Decode in row() order, least
+                        // significant leaf last.
+                        let star_leaf = star && index % 2 == 1;
+                        if star {
+                            index /= 2;
+                        }
+                        let positional_leaf = positional && index % 2 == 1;
+                        let synthetic = ParamState {
+                            parametric: true,
+                            positional_present: true,
+                            positional_empty: positional_leaf,
+                            star_empty: star_leaf,
+                            options_present: std::collections::HashMap::new(),
+                            options_unknown: false,
+                        };
+                        if capture_unmodelled {
+                            (true, false)
+                        } else {
+                            (
+                                self.text_is_empty_depth(body, &mut Vec::new(), &synthetic, 0),
+                                self.text_must_be_empty(body, &mut Vec::new(), &synthetic, 0),
+                            )
+                        }
+                    })
+                    .collect();
+                Some(ParamCapture {
+                    positional,
+                    star,
+                    rows,
+                })
+            });
             CapturedExpansion {
-                empty: self.text_is_empty_depth(body, &mut Vec::new(), &state, 0),
-                must_empty: self.text_must_be_empty(body, &mut Vec::new(), &state, 0),
+                empty: capture_unmodelled
+                    || self.text_is_empty_depth(body, &mut Vec::new(), &state, 0),
+                must_empty: !capture_unmodelled
+                    && self.text_must_be_empty(body, &mut Vec::new(), &state, 0),
                 fragments: self.text_fragments(body, 0, &mut Vec::new()),
+                param,
             }
         });
         let registration = std::mem::take(&mut self.registration_level);
+        if local_scope.is_some() {
+            self.local_level_names.insert(name.to_owned());
+        }
+        let pending_marked = self.pending_affects(name);
         self.body_levels.entry(name.to_owned()).or_default().push((
             body.to_owned(),
             options.clone(),
@@ -3513,7 +4951,13 @@ impl Scanner {
             registration,
             captured,
             local_scope,
+            pending_marked,
         ));
+        if pending_marked {
+            self.replacement_underlying_names.insert(name.to_owned());
+            self.replacement_uncertain_names.insert(name.to_owned());
+            self.uncertain_names.insert(name.to_owned());
+        }
         if conditional {
             self.tainted.entry(name.to_owned()).or_default().or(taint);
             self.bodies
@@ -3528,6 +4972,7 @@ impl Scanner {
             self.undefined_certain.remove(name);
             self.conditional_names.insert(name.to_owned());
             self.uncertain_names.insert(name.to_owned());
+            self.defined_after_spliced.remove(name);
         } else {
             self.tainted.insert(name.to_owned(), taint);
             self.bodies.insert(name.to_owned(), vec![body.to_owned()]);
@@ -3537,6 +4982,33 @@ impl Scanner {
             self.undefined_certain.remove(name);
             self.conditional_names.remove(name);
             self.maybe_names.remove(name);
+            // The duplicated possible level stays below
+            // the new certain level and resurfaces on a
+            // pop, so only the popped mark clears. The
+            // new level is guaranteed in every world,
+            // user, tag, source and build-time
+            // registration alike; a conditional
+            // registration above leaves the minimum
+            // where it stood.
+            self.restart_popped_names.remove(name);
+            *self.guaranteed_depth.entry(name.to_owned()).or_insert(0) += 1;
+            if !pending_marked {
+                self.replacement_uncertain_names.remove(name);
+            }
+            if !pending_marked
+                && (self.spliced_tag_unmodelled
+                    || self.uncertain_names.contains(name)
+                    || (Self::tag_source_patch_class(name)
+                        && ((name.starts_with("SOURCE") && self.source_uncertain)
+                            || (name.starts_with("PATCH") && self.patch_uncertain))))
+            {
+                // Defined unconditional after the last
+                // event that may have replaced the body:
+                // the tracked body stands certain until
+                // the next generation, list entry, or
+                // uncertain-index registration spends it.
+                self.defined_after_spliced.insert(name.to_owned());
+            }
         }
         self.defined.insert(name.to_owned());
     }
@@ -3675,10 +5147,12 @@ impl Scanner {
                                 effects.defines = true;
                                 effects.include = true;
                             }
-                            _ if matches!(name, "nil" | "dnl" | "verbose") => {
+                            _ if matches!(name, "dnl" | "verbose")
+                                || self.exempt_builtin(name) && name == "nil" =>
+                            {
                                 // The argument is not expanded.
                             }
-                            _ if NON_TEXT_BUILTINS.contains(&name) => {
+                            _ if self.non_text_builtin(name) => {
                                 // defined/undefined/with/without
                                 // and echo/warn/error expand
                                 // their argument.
@@ -3755,6 +5229,165 @@ impl Scanner {
         effects
     }
 
+    /// Whether an invocation of `name` executes in the
+    /// scan: a defining macro's body registers its side
+    /// effects, and a parametric invocation's scope exit
+    /// sweeps exposed locals even when its body defines
+    /// nothing, so it executes whenever a sweep is
+    /// pending at the depth it would enter. Reachability
+    /// follows invocation nesting: a plain wrapper whose
+    /// body reaches a parametric invocation executes for
+    /// the sweep too, and the conditional certainty of
+    /// the nested invocation decides the sweep itself.
+    fn invocation_executes(&self, name: &str) -> bool {
+        if self.defines_dynamic(name, &mut Vec::new()) {
+            return true;
+        }
+        let depth = self.local_frames.len() + 1;
+        let sweep_pending = self.local_level_names.iter().any(|local| {
+            self.body_levels.get(local).is_some_and(|levels| {
+                let keep = levels
+                    .iter()
+                    .rposition(|level| level.5.is_none_or(|provenance| provenance < depth))
+                    .map_or(0, |index| index + 1);
+                keep < levels.len()
+            })
+        });
+        sweep_pending && self.reaches_parametric(name, &mut Vec::new())
+    }
+
+    /// Whether the side effects of invoking `name` are
+    /// conditional: the invocation line's own
+    /// conditionality, or the defining macro's
+    /// provenance. A macro with alternative bodies
+    /// executes only the body the branch world
+    /// selected, and a conditional-only or
+    /// maybe-defined macro may not execute at all, so
+    /// its define/undefine side effects register as
+    /// conditional -- the guaranteed depth of their
+    /// targets leaves, exactly as a directly
+    /// conditional registration leaves it. An uncertain
+    /// tag, source, or patch name widens likewise: a
+    /// spliced or generated tag registration may have
+    /// replaced its tracked body, so the body an
+    /// invocation executes is open. That widening is
+    /// fail-closed for the whole class -- a version
+    /// setter under a spliced Name tag, or under a
+    /// conditional restart that only duplicated its
+    /// level, hazards though rpm executes its body in
+    /// both worlds. An ordinary uncertain name does
+    /// not widen: a spliced tag or a conditional
+    /// restart duplicates its levels without replacing
+    /// its body, and that body is still certain. A name
+    /// defined unconditional after the spliced tag
+    /// stands certain again. Nested invocations
+    /// inherit the widening through the conditional
+    /// they are registered under, so a wrapper around
+    /// an alternative-body setter is covered at the
+    /// inner invocation.
+    fn invocation_side_effects_conditional(
+        &self,
+        name: &str,
+        bodies: usize,
+        conditional: bool,
+    ) -> bool {
+        conditional
+            || bodies > 1
+            || self.conditional_names.contains(name)
+            || self.maybe_names.contains(name)
+            || (self.uncertain_names.contains(name)
+                && !self.defined_after_spliced.contains(name)
+                && (Self::tag_source_patch_class(name)
+                    || self.replacement_uncertain_names.contains(name)))
+    }
+
+    /// Whether invoking `name` can reach a parametric
+    /// invocation, through nested invocations and
+    /// expanding arguments. Definition arguments do not
+    /// expand, so they are not followed.
+    fn reaches_parametric(&self, name: &str, visited: &mut Vec<String>) -> bool {
+        if self.tick() || visited.len() >= 64 {
+            return false;
+        }
+        if self
+            .bodies
+            .get(name)
+            .is_some_and(|bodies| (0..bodies.len()).any(|index| self.body_parametric(name, index)))
+        {
+            return true;
+        }
+        if visited.iter().any(|seen| seen == name) {
+            return false;
+        }
+        let Some(bodies) = self.bodies.get(name) else {
+            return false;
+        };
+        visited.push(name.to_owned());
+        let result = bodies
+            .iter()
+            .any(|body| self.text_reaches_parametric(body, visited));
+        visited.pop();
+        result
+    }
+
+    fn text_reaches_parametric(&self, text: &str, visited: &mut Vec<String>) -> bool {
+        // Brace arguments and parameter values recurse
+        // syntactically; the visited-name set cannot
+        // bound that nesting, so past the depth limit
+        // a parametric invocation is assumed.
+        if !self.enter() {
+            self.leave();
+            return true;
+        }
+        let result = self.text_reaches_parametric_inner(text, visited);
+        self.leave();
+        result
+    }
+
+    fn text_reaches_parametric_inner(&self, text: &str, visited: &mut Vec<String>) -> bool {
+        let mut index = 0;
+        while index < text.len() {
+            if text.as_bytes()[index] != b'%' {
+                index += 1;
+                continue;
+            }
+            let construct = parse_construct(text, index);
+            let reached = match construct.kind {
+                ConstructKind::Plain { name } => {
+                    !matches!(name, "define" | "global" | "undefine" | "dnl" | "load")
+                        && self.reaches_parametric(name, visited)
+                }
+                ConstructKind::Brace { name, argument, .. } => {
+                    (!matches!(
+                        name,
+                        "define" | "global" | "undefine" | "dnl" | "load" | "verbose"
+                    ) && !self.exempt_builtin(name)
+                        && self.reaches_parametric(name, visited))
+                        || argument.is_some_and(|argument| {
+                            !matches!(name, "define" | "global" | "undefine" | "dnl")
+                                && !(name == "nil" && self.exempt_builtin(name))
+                                && self.text_reaches_parametric(argument, visited)
+                        })
+                }
+                ConstructKind::Parameter { value } => {
+                    value.is_some_and(|value| self.text_reaches_parametric(value, visited))
+                }
+                ConstructKind::ShellOrExpr { .. } => {
+                    let inner = &text[index + 2..construct.end]
+                        .strip_suffix([')', ']'])
+                        .unwrap_or(&text[index + 2..construct.end]);
+                    self.text_reaches_parametric(inner, visited)
+                }
+                ConstructKind::Escaped | ConstructKind::Constructed | ConstructKind::Other => false,
+            };
+            if reached {
+                return true;
+            }
+            index = construct.end.max(index + 1);
+        }
+        false
+    }
+
     /// Register a definition local to the innermost
     /// parametric invocation scope: visible to invocations
     /// inside the scope, restored away at its end. With no
@@ -3786,15 +5419,22 @@ impl Scanner {
                 conditional: self.conditional_names.contains(name),
                 tag_registered: self.tag_registered.contains(name),
                 underlying_gone: self.underlying_gone.contains(name),
+                defined_after_spliced: self.defined_after_spliced.contains(name),
+                replacement_uncertain: self.replacement_uncertain_names.contains(name),
+                restart_possible: self.restart_possible_names.contains(name),
+                restart_popped: self.restart_popped_names.contains(name),
+                guaranteed_depth: self.guaranteed_depth.get(name).copied(),
             });
         }
         self.register(name, body, conditional, options, expand, Some(scope));
     }
 
     fn push_local_frame(&mut self) {
-        let scope = self.next_local_scope;
-        self.next_local_scope += 1;
-        self.local_frames.push((scope, Vec::new()));
+        // Provenance is scope depth, not identity: a
+        // sibling invocation at the same depth sweeps an
+        // exposed local from an earlier invocation.
+        let depth = self.local_frames.len() + 1;
+        self.local_frames.push((depth, Vec::new()));
     }
 
     fn restore_snapshot(&mut self, snapshot: LocalSnapshot) {
@@ -3840,6 +5480,16 @@ impl Scanner {
             (&mut self.conditional_names, snapshot.conditional),
             (&mut self.tag_registered, snapshot.tag_registered),
             (&mut self.underlying_gone, snapshot.underlying_gone),
+            (
+                &mut self.defined_after_spliced,
+                snapshot.defined_after_spliced,
+            ),
+            (
+                &mut self.replacement_uncertain_names,
+                snapshot.replacement_uncertain,
+            ),
+            (&mut self.restart_possible_names, snapshot.restart_possible),
+            (&mut self.restart_popped_names, snapshot.restart_popped),
         ] {
             if present {
                 set.insert(name.clone());
@@ -3847,49 +5497,176 @@ impl Scanner {
                 set.remove(name);
             }
         }
+        match snapshot.guaranteed_depth {
+            Some(guaranteed) => {
+                self.guaranteed_depth.insert(name.clone(), guaranteed);
+            }
+            None => {
+                self.guaranteed_depth.remove(name);
+            }
+        }
     }
 
     /// End the innermost parametric invocation scope.
-    /// Level provenance is carried on the level itself:
-    /// local levels of this scope above the last retained
-    /// (persistent or outer) level are restored away, a
-    /// local level under a persistent level stays on the
-    /// stack and resurfaces when the persistent level is
-    /// undefined, and undefines inside the scope have
-    /// already popped the actual levels they named.
-    fn restore_local_frame(&mut self) {
-        let Some((scope, frame)) = self.local_frames.pop() else {
+    /// Level provenance is scope depth carried on the
+    /// level itself: the exit sweeps every name carrying
+    /// a local level, dropping exposed locals at or
+    /// below the exiting depth above the last retained
+    /// (persistent or outer-scope) level. A local under
+    /// a retained level stays on the stack and resurfaces
+    /// when that level is undefined, until a later scope
+    /// exit at its depth or above sweeps it exposed;
+    /// undefines inside the scope have already popped the
+    /// actual levels they named. A snapshot restores only
+    /// where its levels were never popped: popped
+    /// snapshot state stands.
+    fn restore_local_frame(&mut self, conditional: bool) {
+        let Some((depth, frame)) = self.local_frames.pop() else {
             return;
         };
-        if frame.is_empty() {
-            return;
+        let mut snapshots: HashMap<String, LocalSnapshot> = frame
+            .into_iter()
+            .map(|snapshot| (snapshot.name.clone(), snapshot))
+            .collect();
+        // A conditional invocation may not execute, so
+        // its exit sweeps only its own frame: sweeping an
+        // exposed local from an earlier scope would drop
+        // a hazard the branch may never remove.
+        let mut names: Vec<String> = if conditional {
+            Vec::new()
+        } else {
+            self.local_level_names.iter().cloned().collect()
+        };
+        for name in snapshots.keys() {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
         }
-        for snapshot in frame.into_iter().rev() {
-            let current = self
-                .body_levels
-                .get(&snapshot.name)
-                .cloned()
-                .unwrap_or_default();
+        for name in names {
+            let current = self.body_levels.get(&name).cloned().unwrap_or_default();
             if current.is_empty() {
                 // Every level was undefined inside the
                 // scope; that state already stands.
+                self.local_level_names.remove(&name);
                 continue;
             }
             let keep = current
                 .iter()
-                .rposition(|level| level.5 != Some(scope))
+                .rposition(|level| level.5.is_none_or(|local| local < depth))
                 .map_or(0, |index| index + 1);
-            if keep == 0 {
-                // Only this scope's local levels remain:
-                // the shadowed state is restored.
-                self.restore_snapshot(snapshot);
+            if keep == current.len() {
                 continue;
             }
-            if keep < current.len() {
-                let final_levels = current[..keep].to_vec();
-                self.body_levels
-                    .insert(snapshot.name.clone(), final_levels.clone());
-                self.restore_levels(&snapshot.name, &final_levels);
+            if self.restart_possible_names.contains(&name) {
+                self.restart_popped_names.insert(name.clone());
+            }
+            // Only removed guaranteed levels spend the
+            // guaranteed depth: register raised it for
+            // unconditional levels alone, so sweeping a
+            // conditional local shadow leaves a
+            // guaranteed outer level standing.
+            let removed_guaranteed = current[keep..].iter().filter(|level| !level.2).count();
+            if let Some(guaranteed) = self.guaranteed_depth.get_mut(&name) {
+                *guaranteed = guaranteed.saturating_sub(removed_guaranteed);
+            }
+            let final_levels = current[..keep].to_vec();
+            if final_levels.iter().all(|level| level.5.is_none()) {
+                self.local_level_names.remove(&name);
+            }
+            if !final_levels.is_empty() {
+                self.body_levels.insert(name.clone(), final_levels.clone());
+                self.restore_levels(&name, &final_levels, false);
+                // The retained level resurfaces with the
+                // provenance it had before the scope: a
+                // local redefinition earning certainty
+                // inside the scope does not spend the
+                // replacement uncertainty standing on it.
+                if let Some(snapshot) = snapshots.get(&name) {
+                    if snapshot.uncertain {
+                        self.uncertain_names.insert(name.clone());
+                    }
+                    if snapshot.replacement_uncertain {
+                        self.replacement_uncertain_names.insert(name.clone());
+                    }
+                    // The retained stack is the pre-scope
+                    // stack itself: uncertainty the swept
+                    // local levels carried (a conditional
+                    // shadow marks the name uncertain while
+                    // it stands) does not outlive the
+                    // scope. Guaranteed depth and the
+                    // defined-after exemption are not
+                    // restored: an in-scope conditional
+                    // undefine spends those even when the
+                    // levels stand unchanged.
+                    let restored_stack = snapshot.body_levels.as_ref().is_some_and(|levels| {
+                        levels.len() == final_levels.len()
+                            && levels.iter().zip(&final_levels).all(|(before, after)| {
+                                before.0 == after.0
+                                    && before.1 == after.1
+                                    && before.2 == after.2
+                                    && before.3 == after.3
+                                    && before.5 == after.5
+                                    && before.6 == after.6
+                            })
+                    });
+                    if restored_stack {
+                        for (set, present) in [
+                            (&mut self.uncertain_names, snapshot.uncertain),
+                            (&mut self.maybe_names, snapshot.maybe),
+                            (&mut self.conditional_names, snapshot.conditional),
+                            (&mut self.defined_certain, snapshot.defined_certain),
+                            (&mut self.undefined_certain, snapshot.undefined_certain),
+                        ] {
+                            if present {
+                                set.insert(name.clone());
+                            } else {
+                                set.remove(&name);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            self.body_levels.remove(&name);
+            match snapshots.remove(&name) {
+                // No levels stood before the scope: the
+                // shadowed definedness is restored.
+                Some(snapshot)
+                    if snapshot
+                        .body_levels
+                        .as_ref()
+                        .is_none_or(|levels| levels.is_empty()) =>
+                {
+                    self.restore_snapshot(snapshot);
+                }
+                // Snapshot levels were popped inside the
+                // scope, or an exposed local from an
+                // earlier scope was swept: the popped
+                // state stands, undefined unless an
+                // underlying definition remains.
+                _ => {
+                    self.tainted.remove(&name);
+                    self.defined.remove(&name);
+                    self.bodies.remove(&name);
+                    self.parametric_bodies.remove(&name);
+                    self.conditional_names.remove(&name);
+                    self.maybe_names.remove(&name);
+                    if self.tag_registered.contains(&name) && !self.underlying_gone.contains(&name)
+                    {
+                        self.defined_certain.insert(name.clone());
+                        self.undefined_certain.remove(&name);
+                    } else if CONFIG_DEFINED.contains(&name.as_str())
+                        || BUILTIN_DEFINED.contains(&name.as_str())
+                        || NON_TEXT_BUILTINS.contains(&name.as_str())
+                        || TRANSFORMING_BUILTINS.contains(&name.as_str())
+                    {
+                        self.defined_certain.remove(&name);
+                        self.undefined_certain.remove(&name);
+                    } else {
+                        self.defined_certain.remove(&name);
+                        self.undefined_certain.insert(name.clone());
+                    }
+                }
             }
         }
         self.clear_caches();
@@ -4014,12 +5791,23 @@ impl Scanner {
                     _ => {
                         // Invoking a defining macro executes
                         // the definitions in its body.
-                        if self.defines_dynamic(name, &mut Vec::new())
+                        if self.invocation_executes(name)
                             && let Some(bodies) = self.bodies.get(name).cloned()
                         {
                             let argument = trim_ascii_start(&text[construct.end..]);
                             let argument =
                                 argument.split('\n').next().unwrap_or_default().trim_end();
+                            // A sweep at scope exit is certain
+                            // only when every alternative body
+                            // is parametric.
+                            let sweep_conditional = conditional
+                                || !(0..bodies.len())
+                                    .all(|index| self.body_parametric(name, index));
+                            let side_conditional = self.invocation_side_effects_conditional(
+                                name,
+                                bodies.len(),
+                                conditional,
+                            );
                             for (body_index, body) in bodies.iter().enumerate() {
                                 let options = self
                                     .parametric_bodies
@@ -4047,17 +5835,18 @@ impl Scanner {
                                     },
                                     Some(argument),
                                     false,
+                                    self.exempt_builtin("nil"),
                                 ));
                                 if parametric {
                                     self.local_define_depth
                                         .set(self.local_define_depth.get() + 1);
                                     self.push_local_frame();
                                 }
-                                self.register_side_effects(&substituted, conditional);
+                                self.register_side_effects(&substituted, side_conditional);
                                 if parametric {
                                     self.local_define_depth
                                         .set(self.local_define_depth.get() - 1);
-                                    self.restore_local_frame();
+                                    self.restore_local_frame(sweep_conditional);
                                 }
                             }
                         }
@@ -4127,14 +5916,25 @@ impl Scanner {
                         let negated = raw.starts_with("%{!?") || raw.starts_with("%{?!");
                         let value_can_expand =
                             !is_conditional || self.conditional_can_expand(name, negated);
-                        if (is_conditional || !matches!(name, "nil" | "dnl" | "verbose"))
+                        if (is_conditional
+                            || !matches!(name, "dnl" | "verbose")
+                                && !(name == "nil" && self.exempt_builtin(name)))
                             && !case_variant_builtin(name)
                         {
                             if value_can_expand
                                 && (!is_conditional || argument.is_none())
-                                && self.defines_dynamic(name, &mut Vec::new())
+                                && self.invocation_executes(name)
                                 && let Some(bodies) = self.bodies.get(name).cloned()
                             {
+                                let sweep_conditional = conditional
+                                    || is_conditional
+                                    || !(0..bodies.len())
+                                        .all(|index| self.body_parametric(name, index));
+                                let side_conditional = self.invocation_side_effects_conditional(
+                                    name,
+                                    bodies.len(),
+                                    conditional || is_conditional,
+                                );
                                 for (body_index, body) in bodies.iter().enumerate() {
                                     let options = self
                                         .parametric_bodies
@@ -4154,6 +5954,7 @@ impl Scanner {
                                         },
                                         argument,
                                         true,
+                                        self.exempt_builtin("nil"),
                                     ));
                                     // A parametric body's plain
                                     // definitions are local; only
@@ -4163,14 +5964,11 @@ impl Scanner {
                                             .set(self.local_define_depth.get() + 1);
                                         self.push_local_frame();
                                     }
-                                    self.register_side_effects(
-                                        &substituted,
-                                        conditional || is_conditional,
-                                    );
+                                    self.register_side_effects(&substituted, side_conditional);
                                     if parametric {
                                         self.local_define_depth
                                             .set(self.local_define_depth.get() - 1);
-                                        self.restore_local_frame();
+                                        self.restore_local_frame(sweep_conditional);
                                     }
                                 }
                             }
@@ -4225,6 +6023,8 @@ impl Scanner {
                 self.register_side_effects(definition.body, true);
                 hazards.merge(self.executed_global_hazards(definition.body));
             }
+            let saved_pending = self.pending_replacement;
+            self.pending_replacement = 0;
             self.register(
                 &definition.name,
                 definition.body,
@@ -4233,6 +6033,7 @@ impl Scanner {
                 definition.expand,
                 None,
             );
+            self.pending_replacement = saved_pending;
             return hazards;
         }
         if let Some(name) = macro_undefinition(body) {
@@ -4381,8 +6182,9 @@ impl Scanner {
                             ("load", Some(_)) => {
                                 hazards.add_include("%{load:...}".to_owned());
                             }
-                            _ if matches!(name, "nil" | "dnl" | "verbose") => {}
-                            _ if NON_TEXT_BUILTINS.contains(&name) => {
+                            _ if matches!(name, "dnl" | "verbose")
+                                || self.exempt_builtin(name) && name == "nil" => {}
+                            _ if self.non_text_builtin(name) => {
                                 if let Some(argument) = argument {
                                     hazards.merge(self.comment_hazards(argument));
                                 }
@@ -4584,7 +6386,9 @@ impl Scanner {
                     let negated = raw.starts_with("%{!?") || raw.starts_with("%{?!");
                     let argument_is_header = if *conditional {
                         self.conditional_can_expand(name, negated)
-                    } else if matches!(*name, "nil" | "dnl" | "verbose") {
+                    } else if matches!(*name, "dnl" | "verbose")
+                        || self.exempt_builtin(name) && *name == "nil"
+                    {
                         false
                     } else if self.defined.contains(*name) {
                         // A defined macro places its argument
@@ -4748,6 +6552,7 @@ impl Scanner {
                     // in a form no consumer represents.
                     if at_header
                         && name == "nil"
+                        && self.construct_is_empty(&construct.kind, "%nil", &mut Vec::new())
                         && let Some((section, _)) = directive_name(rest)
                         && let Some(target) = name_target(section)
                     {
@@ -4779,7 +6584,11 @@ impl Scanner {
                     // An empty brace form glued to a section
                     // name (`%{?foo}%changelog`) likewise.
                     if at_header
-                        && (conditional || matches!(name, "nil" | "dnl" | "verbose" | "discard"))
+                        && (conditional
+                            || matches!(name, "dnl" | "verbose")
+                            || name == "discard"
+                            || (name == "nil"
+                                && self.construct_is_empty(&construct.kind, raw, &mut Vec::new())))
                         && let Some((section, _)) = directive_name(rest)
                         && let Some(target) = name_target(section)
                     {
@@ -4840,18 +6649,20 @@ impl Scanner {
         }
         match kind {
             ConstructKind::Plain { name } => {
+                if matches!(*name, "nil" | "defined" | "undefined" | "with" | "without") {
+                    // The plain builtin forms expand to
+                    // nothing; shadowed, the tracked body
+                    // judges, and undefined or maybe the
+                    // form refuses can-be-empty.
+                    return self.exempt_builtin(name)
+                        || self.definedness(name) != Definedness::Defined
+                        || self.body_is_empty_depth(name, visited, depth);
+                }
                 raw.starts_with("%?")
                     || raw.starts_with("%!?")
                     || matches!(
                         *name,
-                        "nil"
-                            | "dnl"
-                            | "verbose"
-                            | "echo"
-                            | "warn"
-                            | "define"
-                            | "global"
-                            | "undefine"
+                        "dnl" | "verbose" | "echo" | "warn" | "define" | "global" | "undefine"
                     )
                     || self.body_is_empty_depth(name, visited, depth)
             }
@@ -4873,7 +6684,17 @@ impl Scanner {
                         None => self.body_is_empty_depth(name, visited, depth),
                     };
                 }
-                if matches!(
+                if matches!(*name, "nil" | "defined" | "undefined" | "with" | "without")
+                    && !self.exempt_builtin(name)
+                {
+                    // Shadowed certainly defined, the
+                    // tracked body judges below like any
+                    // macro; undefined or maybe, the form
+                    // refuses can-be-empty.
+                    if self.definedness(name) != Definedness::Defined {
+                        return true;
+                    }
+                } else if matches!(
                     *name,
                     "nil"
                         | "dnl"
@@ -4888,7 +6709,9 @@ impl Scanner {
                 ) {
                     return true;
                 }
-                if matches!(*name, "defined" | "undefined" | "with" | "without") {
+                if matches!(*name, "defined" | "undefined" | "with" | "without")
+                    && self.exempt_builtin(name)
+                {
                     // A plain name expands 0/1 and a colon
                     // tail expands with :0/:1 appended:
                     // neither is empty. Other argument
@@ -4951,7 +6774,7 @@ impl Scanner {
                         let empty = self.bodies.get(*name).is_some_and(|bodies| {
                             bodies.iter().enumerate().any(|(index, body)| {
                                 match self.captured_expansion(name, index) {
-                                    Some(captured) => captured.empty,
+                                    Some(captured) => captured.empty_for(&states[index]),
                                     None => self.text_is_empty_depth(
                                         body,
                                         visited,
@@ -4982,8 +6805,11 @@ impl Scanner {
                 } else if let Some((option, value_only, _)) = option_reference(raw) {
                     state.option_can_empty(option, value_only)
                 } else {
-                    // A missing positional stays literal.
-                    state.positional_empty
+                    // Only %{1} can be empty; %{0} is the
+                    // macro name and a missing %{2}..%{9}
+                    // stays literal.
+                    digit_reference(raw).is_some_and(|(digit, _)| digit == '1')
+                        && state.positional_empty
                 }
             }
             ConstructKind::Other => raw == "%-",
@@ -5018,17 +6844,19 @@ impl Scanner {
         }
         match kind {
             ConstructKind::Plain { name } => {
+                if matches!(*name, "nil" | "defined" | "undefined" | "with" | "without") {
+                    // The plain builtin forms are certainly
+                    // empty; shadowed certainly defined,
+                    // the tracked body judges, and
+                    // undefined or maybe the form refuses
+                    // must-be-empty.
+                    return self.exempt_builtin(name)
+                        || (self.definedness(name) == Definedness::Defined
+                            && self.body_must_be_empty(name, visited, depth));
+                }
                 matches!(
                     *name,
-                    "nil"
-                        | "dnl"
-                        | "echo"
-                        | "warn"
-                        | "define"
-                        | "global"
-                        | "undefine"
-                        | "trace"
-                        | "dump"
+                    "dnl" | "echo" | "warn" | "define" | "global" | "undefine" | "trace" | "dump"
                 ) || self.body_must_be_empty(name, visited, depth)
             }
             ConstructKind::Brace {
@@ -5049,7 +6877,17 @@ impl Scanner {
                         None => self.body_must_be_empty(name, visited, depth),
                     };
                 }
-                if matches!(
+                if matches!(*name, "nil" | "defined" | "undefined" | "with" | "without")
+                    && !self.exempt_builtin(name)
+                {
+                    // Shadowed certainly defined, the
+                    // tracked body judges below like any
+                    // macro; undefined or maybe, the form
+                    // refuses must-be-empty.
+                    if self.definedness(name) != Definedness::Defined {
+                        return false;
+                    }
+                } else if matches!(
                     *name,
                     "nil"
                         | "dnl"
@@ -5063,7 +6901,9 @@ impl Scanner {
                 ) {
                     return true;
                 }
-                if matches!(*name, "defined" | "undefined" | "with" | "without") {
+                if matches!(*name, "defined" | "undefined" | "with" | "without")
+                    && self.exempt_builtin(name)
+                {
                     return argument.is_none_or(|argument| {
                         !argument.contains(':')
                             && !is_plain_macro_name(argument)
@@ -5074,6 +6914,9 @@ impl Scanner {
                     return argument.is_some_and(|argument| {
                         self.text_must_be_empty(argument, visited, state, depth + 1)
                     });
+                }
+                if self.restart_popped_names.contains(*name) {
+                    return false;
                 }
                 match argument {
                     None => self.body_must_be_empty(name, visited, depth),
@@ -5117,7 +6960,7 @@ impl Scanner {
                         let empty = self.bodies.get(*name).is_some_and(|bodies| {
                             bodies.iter().enumerate().all(|(index, body)| {
                                 match self.captured_expansion(name, index) {
-                                    Some(captured) => captured.must_empty,
+                                    Some(captured) => captured.must_empty_for(&states[index]),
                                     None => self.text_must_be_empty(
                                         body,
                                         visited,
@@ -5148,7 +6991,8 @@ impl Scanner {
                 } else if raw == "%{#}" {
                     false
                 } else {
-                    state.positional_empty
+                    digit_reference(raw).is_some_and(|(digit, _)| digit == '1')
+                        && state.positional_empty
                 }
             }
             ConstructKind::Other => raw == "%-",
@@ -5157,7 +7001,7 @@ impl Scanner {
     }
 
     fn body_must_be_empty(&self, name: &str, visited: &mut Vec<String>, depth: usize) -> bool {
-        if self.tick() {
+        if self.tick() || self.restart_popped_names.contains(name) {
             return false;
         }
         if let Some(must) = self.must_cache.borrow().get(&(name.to_owned(), true)) {
@@ -5175,7 +7019,7 @@ impl Scanner {
         let empty = bodies.iter().enumerate().all(|(index, body)| {
             let state = ParamState::no_argument(self.body_parametric(name, index));
             match self.captured_expansion(name, index) {
-                Some(captured) => captured.must_empty,
+                Some(captured) => captured.must_empty_for(&state),
                 None => self.text_must_be_empty(body, visited, &state, depth + 1),
             }
         });
@@ -5207,6 +7051,9 @@ impl Scanner {
         if !(0..bodies.len()).any(|index| self.body_parametric(name, index)) {
             return None;
         }
+        if must && self.restart_popped_names.contains(name) {
+            return Some(false);
+        }
         if visited.iter().any(|seen| seen == name) {
             self.cycle_hits.set(self.cycle_hits.get() + 1);
             return Some(false);
@@ -5229,14 +7076,14 @@ impl Scanner {
         let empty = if must {
             bodies.iter().enumerate().all(|(index, body)| {
                 match self.captured_expansion(name, index) {
-                    Some(captured) => captured.must_empty,
+                    Some(captured) => captured.must_empty_for(&states[index]),
                     None => self.text_must_be_empty(body, visited, &states[index], depth + 1),
                 }
             })
         } else {
             bodies.iter().enumerate().any(|(index, body)| {
                 match self.captured_expansion(name, index) {
-                    Some(captured) => captured.empty,
+                    Some(captured) => captured.empty_for(&states[index]),
                     None => self.text_is_empty_depth(body, visited, &states[index], depth + 1),
                 }
             })
@@ -5267,7 +7114,7 @@ impl Scanner {
                     index += consumed;
                     continue;
                 }
-                if let Some((option, value, consumed)) = conditional_option(
+                if let Some((option, value, consumed, _)) = conditional_option(
                     tail,
                     if state.options_unknown {
                         tail.starts_with("%{!?-") || tail.starts_with("%{?!-")
@@ -5286,7 +7133,12 @@ impl Scanner {
                     continue;
                 }
                 if tail.starts_with("%**") || tail.starts_with("%{*}") || tail.starts_with("%*") {
-                    if !state.star_empty {
+                    let empty = if tail.starts_with("%**") {
+                        state.all_args_must_empty()
+                    } else {
+                        state.star_empty
+                    };
+                    if !empty {
                         return false;
                     }
                     index += if tail.starts_with("%**") {
@@ -5298,11 +7150,11 @@ impl Scanner {
                     };
                     continue;
                 }
-                if tail.starts_with("%{1}") || tail.starts_with("%1") {
-                    if !state.positional_empty {
+                if let Some((digit, consumed)) = digit_reference(tail) {
+                    if digit != '1' || !state.positional_empty {
                         return false;
                     }
-                    index += if tail.starts_with("%{1}") { 4 } else { 2 };
+                    index += consumed;
                     continue;
                 }
                 let construct = parse_construct(text, index);
@@ -5398,7 +7250,7 @@ impl Scanner {
         let empty = bodies.iter().enumerate().any(|(index, body)| {
             let state = ParamState::no_argument(self.body_parametric(name, index));
             match self.captured_expansion(name, index) {
-                Some(captured) => captured.empty,
+                Some(captured) => captured.empty_for(&state),
                 None => self.text_is_empty_depth(body, visited, &state, depth + 1),
             }
         });
@@ -5435,7 +7287,7 @@ impl Scanner {
                     index += consumed;
                     continue;
                 }
-                if let Some((option, value, consumed)) = conditional_option(
+                if let Some((option, value, consumed, _)) = conditional_option(
                     tail,
                     if state.options_unknown {
                         tail.starts_with("%{!?-") || tail.starts_with("%{?!-")
@@ -5453,7 +7305,12 @@ impl Scanner {
                     continue;
                 }
                 if tail.starts_with("%**") || tail.starts_with("%{*}") || tail.starts_with("%*") {
-                    if !state.star_empty {
+                    let empty = if tail.starts_with("%**") {
+                        state.all_args_can_empty()
+                    } else {
+                        state.star_empty
+                    };
+                    if !empty {
                         return false;
                     }
                     index += if tail.starts_with("%**") {
@@ -5465,11 +7322,11 @@ impl Scanner {
                     };
                     continue;
                 }
-                if tail.starts_with("%{1}") || tail.starts_with("%1") {
-                    if !state.positional_empty {
+                if let Some((digit, consumed)) = digit_reference(tail) {
+                    if digit != '1' || !state.positional_empty {
                         return false;
                     }
-                    index += if tail.starts_with("%{1}") { 4 } else { 2 };
+                    index += consumed;
                     continue;
                 }
                 let construct = parse_construct(text, index);
@@ -5810,10 +7667,12 @@ impl Scanner {
                 }
                 match (*name, argument) {
                     ("define" | "global" | "undefine" | "load", _) => (String::new(), false),
-                    _ if matches!(*name, "nil" | "dnl" | "verbose") => (String::new(), false),
-                    _ if NON_TEXT_BUILTINS.contains(name)
-                        || TRANSFORMING_BUILTINS.contains(name) =>
+                    _ if matches!(*name, "dnl" | "verbose")
+                        || self.exempt_builtin(name) && *name == "nil" =>
                     {
+                        (String::new(), false)
+                    }
+                    _ if self.non_text_builtin(name) || TRANSFORMING_BUILTINS.contains(name) => {
                         match argument {
                             Some(argument) => self.text_fragments(argument, depth + 1, visited),
                             None => (String::new(), false),
@@ -6167,7 +8026,7 @@ impl Scanner {
             ("load", Some(_)) => {
                 hazards.add_include("%{load:...}".to_owned());
             }
-            _ if NON_TEXT_BUILTINS.contains(&name) => {
+            _ if self.non_text_builtin(name) => {
                 // nil/dnl/verbose do not expand their
                 // argument; defined/undefined/with/without
                 // and echo/warn/error expand theirs, side
@@ -6335,7 +8194,8 @@ impl Scanner {
                         if *conditional {
                             self.conditional_can_expand(name, negated)
                         } else {
-                            !matches!(*name, "nil" | "dnl" | "verbose")
+                            !matches!(*name, "dnl" | "verbose")
+                                && !(*name == "nil" && self.exempt_builtin(name))
                         }
                     } && (self.text_has_newline_invocation(argument)
                         || self.text_can_end_newline(argument, &mut Vec::new())) =>
@@ -6722,10 +8582,51 @@ mod tests {
     }
 
     #[test]
+    fn malformed_non_ascii_and_unclosed_conditional_refuse_without_panic() {
+        // Non-ASCII after `%` and an unclosed conditional
+        // are malformed input: scanning refuses or stays
+        // literal, never unwinds on a byte boundary.
+        let _ = scan_spec("%define foo %\u{e9}x\n%foo\nName: demo\n");
+        let _ = hazards(&spec("%global alias %{?foo\n"));
+        let _ = hazards(&spec("%define alias %{?foo\n%alias\n"));
+        // Every unclosed brace capture refuses (can be
+        // empty), not only the conditional spelling:
+        // nested, plain, defined-family, and parameter.
+        for form in [
+            "%global alias %{?foo:%{bar}\n%{alias} %include file\n",
+            "%global alias %{bar\n%{alias} %include file\n",
+            "%global alias %{defined:bar\n%{alias} %include file\n",
+            "%global alias(a) %{1\n%{alias} %include file\n",
+            "%define foo bar\n%global alias %{?foo\u{b}bar}\n%{alias} %include file\n",
+        ] {
+            let (_, _, include) = hazards(&spec(form));
+            assert!(include, "unclosed/VT capture refuses for {form:?}");
+        }
+    }
+
+    #[test]
     fn option_bearing_define_registers() {
         // %define -e/-g (combined, separate, glued, brace,
         // comment) defines its name like the plain form, and
         // its body expands at definition time like %global.
+        // The replacement walk uses the same parsed
+        // expansion flag: a space after the colon does
+        // not hide -e/-g from it.
+        for form in [
+            "%{define:-e x %(echo hi)}",
+            "%{define: -e x %(echo hi)}",
+            "%{define: -g x %(echo hi)}",
+            "%{define:\t-e x %(echo hi)}",
+        ] {
+            assert!(
+                test_scanner().text_may_generate_replacement(form) > 0,
+                "expanding spaced option {form:?}"
+            );
+        }
+        assert_eq!(
+            test_scanner().text_may_generate_replacement("%{define: x %(echo hi)}"),
+            0
+        );
         for form in [
             "%define -e subpkg %package sub\n%subpkg\n",
             "%define -g subpkg %package sub\n%subpkg\n",
@@ -6733,6 +8634,8 @@ mod tests {
             "%define -e -g subpkg %package sub\n%subpkg\n",
             "%define-e subpkg %package sub\n%subpkg\n",
             "%{define:-e subpkg %package sub}\n%subpkg\n",
+            "%{define: -e subpkg %package sub}\n%subpkg\n",
+            "%{define: -g subpkg %package sub}\n%subpkg\n",
             "# %define -e subpkg %package sub\n%subpkg\n",
         ] {
             let (_, package, _) = hazards(&spec(form));
@@ -6743,6 +8646,7 @@ mod tests {
             "%define -g x %{define:oldlog %changelog}\n%oldlog\n- old\n",
             "%define-eg x %{define:oldlog %changelog}\n%oldlog\n- old\n",
             "%{define:-e x %{define:oldlog %changelog}}\n%oldlog\n- old\n",
+            "%{define: -e x %{define:oldlog %changelog}}\n%oldlog\n- old\n",
             "# %define -e x %{define:oldlog %changelog}\n%oldlog\n- old\n",
             // A -g definition inside a parametric body is
             // global: it persists past the invocation, where
@@ -6884,6 +8788,1257 @@ mod tests {
             "%define setter(x) %{define:-e inner %{define:e %{nil}}}\n%{setter:y}\n%{e} %include file\n",
         ] {
             assert_eq!(hazards(&spec(form)), (false, false, false), "{form:?}");
+        }
+    }
+
+    #[test]
+    fn scanner_model_depths() {
+        // Continuation runs in a parametric body are
+        // period-4 (rpmspec 4.20.1): runs 1/5/9 leave a
+        // newline in the expansion so the next line
+        // executes, runs 3/7 join it into the inner
+        // definition body, and even runs do not continue
+        // the outer definition at all. Plain and brace
+        // invocation and inner forms alike.
+        for invoke in ["%setter y", "%{setter:y}"] {
+            for inner in ["%inner", "%{inner}"] {
+                for run in 1..=9usize {
+                    let form = format!(
+                        "%define setter(x) %define inner %{{global:e %{{nil}}}} {}\n{inner}\n{invoke}\n%{{e}} %include file\n",
+                        "\\".repeat(run)
+                    );
+                    let (_, _, include) = hazards(&spec(&form));
+                    assert_eq!(include, run % 4 == 1, "run {run} {invoke} {inner}");
+                }
+            }
+        }
+        // An expanding parametric definition captures the
+        // non-parameter expansion at definition time; the
+        // parameter part expands per invocation.
+        for (form, include) in [
+            ("%global alias(x) %1\n%{alias:} %include file\n", true),
+            ("%global alias(x) %1\n%{alias:hello} %include file\n", false),
+            ("%global alias(x) %1\n%{alias} %include file\n", false),
+            ("%global alias(x) %*\n%{alias:} %include file\n", true),
+            ("%global alias(x) %*\n%{alias:hello} %include file\n", false),
+            ("%global alias(a:) %{-a*}\n%{alias:} %include file\n", true),
+            // Option references are not preserved through
+            // an expanding definition: they expand against
+            // the definition-time absent state, so the
+            // captured option part is a constant however
+            // the invocation passes the option (rpmspec
+            // 4.20.1, every spelling).
+            (
+                "%global alias(a:) %{-a*}\n%{alias:-a foo} %include file\n",
+                true,
+            ),
+            (
+                "%global alias(a:) %-a*\n%{alias:-a foo} %include file\n",
+                true,
+            ),
+            ("%global alias(a) %{-a}\n%{alias:-a} %include file\n", true),
+            ("%global alias(a) %-a\n%{alias:-a} %include file\n", true),
+            (
+                "%{global:alias(a:) %{-a*}}\n%{alias:-a foo} %include file\n",
+                true,
+            ),
+            (
+                "%global alias(a:) %{expand:%{-a*}}\n%{alias:-a foo} %include file\n",
+                true,
+            ),
+            (
+                "%global alias(a:) %{?-a:yes}\n%{alias:-a foo} %include file\n",
+                true,
+            ),
+            (
+                "%global alias(a:) %{!-a:no}\n%{alias:-a foo} %include file\n",
+                false,
+            ),
+            (
+                "%global alias(a:) %{!-a:%1}\n%{alias:hello} %include file\n",
+                false,
+            ),
+            (
+                "%global alias(a:) %{!-a:%1}\n%{alias:} %include file\n",
+                true,
+            ),
+            // %0 is the macro name and a missing %2 stays
+            // literal: neither can be empty.
+            ("%global alias(x) %0\n%{alias:} %include file\n", false),
+            ("%global alias(x) %{0}\n%{alias:} %include file\n", false),
+            ("%global alias(x) %2\n%{alias:} %include file\n", false),
+            (
+                "%global alias(x) %{2}\n%{alias:hello} %include file\n",
+                false,
+            ),
+            ("%global alias(x) %{#}\n%{alias:} %include file\n", false),
+            (
+                "%define inner %{nil}\n%global alias(x) %{inner}%1\n%define inner x\n%{alias:} %include file\n",
+                true,
+            ),
+            (
+                "%define inner %{nil}\n%global alias(x) %{inner}%1\n%define inner x\n%{alias:hello} %include file\n",
+                false,
+            ),
+            (
+                "%define inner x\n%global alias(x) %{inner}%1\n%define inner %{nil}\n%{alias:} %include file\n",
+                false,
+            ),
+            ("%global alias(x) %1%*\n%{alias:} %include file\n", true),
+            (
+                "%global alias(x) %1%*\n%{alias:hello} %include file\n",
+                false,
+            ),
+            (
+                "%global alias(a:) %{?-a:%1}\n%{alias:} %include file\n",
+                true,
+            ),
+            (
+                "%global alias(a:) %{?-a:%1}\n%{alias:-a hello} %include file\n",
+                true,
+            ),
+            // Referenced options add no capture rows, so
+            // many option leaves stay modelled.
+            (
+                "%global alias(a:b:c:d:e:) %{-a*}%{-b*}%{-c*}%{-d*}%{-e*}\n%{alias:-a 1 -b 1 -c 1 -d 1 -e 1} %include file\n",
+                true,
+            ),
+            (
+                "%global alias(a:b:c:d:e:f:g:) %{-a*}%{-b*}%{-c*}%{-d*}%{-e*}%{-f*}%{-g*}\n%{alias:-a 1 -b 1 -c 1 -d 1 -e 1 -f 1 -g 1} %include file\n",
+                true,
+            ),
+            // Fragments carry the parameter part: the
+            // argument completes the composed name.
+            ("%global alias(x) %inc%1\n%{alias:}lude file\n", true),
+        ] {
+            let (_, _, actual) = hazards(&spec(form));
+            assert_eq!(actual, include, "{form:?}");
+        }
+        let (changelog, _, _) = hazards(&spec("%global alias(x) %cha%1\n%{alias:nge}log\n- old\n"));
+        assert!(changelog, "captured fragments compose with argument");
+        let (changelog, _, _) = hazards(&spec("%global alias(x) %1\n%{alias:%change}log\n- old\n"));
+        assert!(changelog, "argument fragments through captured body");
+        // Must-empty capture is per invocation too: the
+        // empty-argument expansion certainly expands to
+        // nothing before a glued %dnl, so the %dnl does
+        // not consume the section line.
+        assert_eq!(
+            hazards(&spec(
+                "%global alias(x) %1\n%define e %{alias:}\n%{e} %dnl x \\\n%changelog\n- old\n"
+            )),
+            (false, false, false),
+            "captured must-empty per invocation"
+        );
+        // A conditional option with no value expands to
+        // the option as passed, so a glued %dnl after it
+        // consumes the section line (rpmspec 4.20.1).
+        for form in ["%{?-a}", "%{?-a:}"] {
+            let text = spec(&format!(
+                "%define alias(a:) {form}\n%files\n%{{alias:-a foo}}%dnl x \\\n%changelog\n- old\n"
+            ));
+            assert!(
+                scan_spec(&text)
+                    .lines
+                    .iter()
+                    .all(|line| line.section != Some("changelog")),
+                "conditional option no-value consumes via %dnl: {form}"
+            );
+        }
+        // %** is every argument: an option alone makes
+        // it non-empty, so a glued %dnl after it
+        // consumes; no argument is must-empty.
+        let text =
+            spec("%define alias(a:) %**\n%files\n%{alias:-a foo}%dnl x \\\n%changelog\n- old\n");
+        assert!(
+            scan_spec(&text)
+                .lines
+                .iter()
+                .all(|line| line.section != Some("changelog")),
+            "%** with an option consumes via %dnl"
+        );
+        assert_eq!(
+            hazards(&spec(
+                "%define alias(a:) %**\n%{alias:-a foo} %include file\n"
+            )),
+            (false, false, false),
+            "%** with an option is not empty"
+        );
+        // Narrowed bound: `%**` in an expanding
+        // parametric capture is unmodelled, in every
+        // spelling that reaches the capture. The
+        // judgement is uncertain both ways (can-be-empty
+        // and not must-be-empty), so a glued `%dnl`
+        // refuses and an include after it is kept,
+        // whatever the invocation passes (rpmspec
+        // 4.20.1: the option-only form expands to the
+        // option as passed, the empty form to nothing).
+        for form in [
+            "%global alias(a:) %**\n%files\n%{alias:-a foo}%dnl x \\\n%changelog\n- old\n",
+            "%global alias(a:) %**\n%files\n%{alias:}%dnl x \\\n%changelog\n- old\n",
+            "%global alias(a:) %{expand:%**}\n%files\n%{alias:-a foo}%dnl x \\\n%changelog\n- old\n",
+            "%{global:alias(a:) %**}\n%files\n%{alias:-a foo}%dnl x \\\n%changelog\n- old\n",
+            "%define -e alias(a:) %**\n%files\n%{alias:-a foo}%dnl x \\\n%changelog\n- old\n",
+            "%define -g alias(a:) %**\n%files\n%{alias:-a foo}%dnl x \\\n%changelog\n- old\n",
+            "%global alias(a:) %**\n%files\n%alias%dnl x \\\n%changelog\n- old\n",
+        ] {
+            let (changelog, package, _) = hazards(&spec(form));
+            assert!(changelog || package, "captured %** refused: {form:?}");
+        }
+        let (_, _, include) = hazards(&spec(
+            "%global alias(a:) %**\n%{alias:-a foo} %include file\n",
+        ));
+        assert!(include, "captured %** can-be-empty keeps the include");
+        // `%{**}` stays an unknown form, refused as
+        // before.
+        let (changelog, package, _) = hazards(&spec(
+            "%global alias(a:) %{**}\n%{alias:-a foo} %include file\n",
+        ));
+        assert!(changelog || package, "%{{**}} refused");
+        // Narrowed bound: a conditional option is
+        // modelled only with no suffix, a colon value,
+        // or a space suffix. Every other suffix
+        // (the star forms expand to the option value,
+        // `%{?-a+}` to nothing; rpmspec 4.20.1) is an
+        // unknown form and refuses, present or absent,
+        // positive or negated.
+        for form in [
+            "%{?-a*}",
+            "%{?-a*:}",
+            "%{?-a*:yes}",
+            "%{?-a**}",
+            "%{!?-a*}",
+            "%{?!-a*:yes}",
+            "%{!-a*}",
+            "%{?-a+}",
+        ] {
+            for invoke in ["%{alias:-a}", "%{alias:}"] {
+                let text = format!("%define alias(a) {form}\n{invoke} %include file\n");
+                let (changelog, package, _) = hazards(&spec(&text));
+                assert!(
+                    changelog || package,
+                    "conditional option suffix refused: {form} {invoke}"
+                );
+            }
+        }
+        // A refused suffix in an expanding capture
+        // refuses the same way.
+        let (changelog, package, _) = hazards(&spec(
+            "%global alias(a) %{?-a*}\n%{alias:-a} %include file\n",
+        ));
+        assert!(changelog || package, "captured conditional suffix refused");
+        // The space suffix stays modelled: it expands
+        // to the option as passed, and a tab after the
+        // space changes nothing (rpmspec 4.20.1).
+        for form in ["%{?-a }", "%{?-a \t}"] {
+            assert_eq!(
+                hazards(&spec(&format!(
+                    "%define alias(a) {form}\n%{{alias:-a}} %include file\n"
+                ))),
+                (false, false, false),
+                "conditional option space suffix modelled: {form:?}"
+            );
+            let (_, _, include) = hazards(&spec(&format!(
+                "%define alias(a) {form}\n%{{alias:}} %include file\n"
+            )));
+            assert!(include, "conditional option space suffix absent: {form:?}");
+        }
+        // Narrowed bound: only a literal space first
+        // character is the modelled suffix. A tab, CR,
+        // FF, or VT first character expands to nothing
+        // in rpm even with the option present, so those
+        // suffixes refuse as unknown forms, present or
+        // absent, positive or negated, plain or captured.
+        for form in [
+            "%{?-a\t}",
+            "%{?-a\r}",
+            "%{?-a\u{c}}",
+            "%{?-a\u{b}}",
+            "%{?-a\t }",
+            "%{!?-a\t}",
+            "%{?!-a\r}",
+            "%{!-a\t}",
+        ] {
+            for invoke in ["%{alias:-a}", "%{alias:}"] {
+                let text = format!("%define alias(a) {form}\n{invoke} %include file\n");
+                let (changelog, package, _) = hazards(&spec(&text));
+                assert!(
+                    changelog || package,
+                    "conditional option non-space suffix refused: {form:?} {invoke}"
+                );
+            }
+        }
+        let (changelog, package, _) = hazards(&spec(
+            "%global alias(a) %{?-a\t}\n%{alias:-a} %include file\n",
+        ));
+        assert!(
+            changelog || package,
+            "captured conditional non-space suffix refused"
+        );
+        // Reachability bound: `%**` reaching an
+        // expanding parametric capture through a
+        // referenced macro refuses exactly like the
+        // direct spelling, uncertain both ways. The
+        // refusal follows transitive possible bodies,
+        // conditional forms included, and a name
+        // undefined or uncertain at capture time that a
+        // later definition could supply (rpmspec
+        // 4.20.1: the option-only invocation expands to
+        // the option as passed, the empty one to
+        // nothing, late-defined names included).
+        for (setup, body) in [
+            ("%define other %**\n", "%{other}"),
+            ("%define other %**\n", "%other"),
+            ("%global other %**\n", "%{other}"),
+            ("%define other(x) %**\n", "%{other}"),
+            ("%define other %**\n%define other2 %{other}\n", "%{other2}"),
+            ("%define other %**\n%define other2 %{?other}\n", "%{other2}"),
+            ("%define other %**\n", "%{?other}"),
+            ("%define other %**\n", "%{?other:%{other}}"),
+            ("%define other %**\n", "%{expand:%{other}}"),
+            ("%define other %**\n", "%{quote:%{other}}"),
+            (
+                "%define other x\n%ifarch i586\n%define other %**\n%endif\n",
+                "%{other}",
+            ),
+        ] {
+            let (changelog, package, _) = hazards(&spec(&format!(
+                "{setup}%global alias(a:) {body}\n%files\n%{{alias:-a foo}}%dnl x \\\n%changelog\n- old\n"
+            )));
+            assert!(
+                changelog || package,
+                "indirect captured %** refused via %dnl: {setup:?} {body}"
+            );
+            let (_, _, include) = hazards(&spec(&format!(
+                "{setup}%global alias(a:) {body}\n%{{alias:}} %include file\n"
+            )));
+            assert!(
+                include,
+                "indirect captured %** can-be-empty keeps include: {setup:?} {body}"
+            );
+        }
+        // Every expanding capture spelling refuses the
+        // indirect form, plain invocation included.
+        for capture in [
+            "%global alias(a:) %{other}\n",
+            "%define -e alias(a:) %{other}\n",
+            "%define -g alias(a:) %{other}\n",
+            "%{global:alias(a:) %{other}}\n",
+        ] {
+            let (changelog, package, _) = hazards(&spec(&format!(
+                "%define other %**\n{capture}%files\n%alias%dnl x \\\n%changelog\n- old\n"
+            )));
+            assert!(
+                changelog || package,
+                "indirect captured %** refused: {capture:?}"
+            );
+        }
+        // A name undefined or uncertain at capture time
+        // refuses: a later definition can supply `%**`
+        // (or any leaf) into the captured body, directly
+        // or through a referenced body.
+        for setup in [
+            "%global alias(a:) %{other}\n%define other %**\n",
+            "%global alias(a:) %{other2}\n%define other %**\n%define other2 %{other}\n",
+            "%define other %{later}\n%global alias(a:) %{other}\n%define later %**\n",
+            "%global alias(a:) %{other}\n",
+            "%ifarch i586\n%define other x\n%endif\n%global alias(a:) %{other}\n",
+        ] {
+            let (changelog, package, _) = hazards(&spec(&format!(
+                "{setup}%files\n%{{alias:-a foo}}%dnl x \\\n%changelog\n- old\n"
+            )));
+            assert!(
+                changelog || package,
+                "uncertain captured reference refused via %dnl: {setup:?}"
+            );
+            let (_, _, include) = hazards(&spec(&format!("{setup}%{{alias:}} %include file\n")));
+            assert!(
+                include,
+                "uncertain captured reference keeps include: {setup:?}"
+            );
+        }
+        // Sibling spellings of the same reachability:
+        // shell and constructed interiors, negated and
+        // plain conditional forms, a shadowed builtin
+        // or config name, and an untracked tag name all
+        // refuse the same way.
+        for (setup, body) in [
+            ("%define other %**\n", "%(echo %{other})"),
+            ("%define other %**\n", "%{%{other}}"),
+            ("%define other %**\n", "%{!?other}"),
+            ("%define other %**\n", "%?other"),
+            ("%define other %**\n", "%{?foo:%{other}}"),
+            ("%define nil %**\n", "%{nil}"),
+            ("%define buildroot %**\n", "%{buildroot}"),
+            ("", "%{epoch}"),
+            ("%define other %{**}\n", "%{other}"),
+        ] {
+            let (changelog, package, _) = hazards(&spec(&format!(
+                "{setup}%global alias(a:) {body}\n%files\n%{{alias:-a foo}}%dnl x \\\n%changelog\n- old\n"
+            )));
+            assert!(
+                changelog || package,
+                "sibling indirect captured %** refused: {setup:?} {body}"
+            );
+            let (_, _, include) = hazards(&spec(&format!(
+                "{setup}%global alias(a:) {body}\n%{{alias:}} %include file\n"
+            )));
+            assert!(
+                include,
+                "sibling indirect captured %** keeps include: {setup:?} {body}"
+            );
+        }
+        // A conditional test name with a value expands
+        // the value, never its own body, and an escaped
+        // reference is literal text: neither refuses.
+        assert_eq!(
+            hazards(&spec(
+                "%define other %**\n%global alias(a:) %{?other:x}\n%{alias:-a foo} %include file\n"
+            )),
+            (false, false, false),
+            "conditional test body not reached"
+        );
+        // A certainly defined referenced body without
+        // `%**`, a config name, and a builtin stay
+        // modelled: no refusal.
+        assert_eq!(
+            hazards(&spec(
+                "%define other x\n%global alias(a:) %{other}\n%{alias:-a foo} %include file\n"
+            )),
+            (false, false, false),
+            "defined referenced body modelled"
+        );
+        assert_eq!(
+            hazards(&spec(
+                "%define other x\n%define other2 %{other}\n%global alias(a:) %{other2}\n%{alias:} %include file\n"
+            )),
+            (false, false, false),
+            "defined referenced chain modelled"
+        );
+        let (_, _, include) = hazards(&spec(
+            "%define other %{nil}\n%global alias(a:) %{other}\n%{alias:} %include file\n",
+        ));
+        assert!(include, "defined empty referenced body modelled");
+        assert_eq!(
+            hazards(&spec(
+                "%global alias(a:) %{optflags}\n%{alias:-a foo} %include file\n"
+            )),
+            (false, false, false),
+            "config reference in capture modelled"
+        );
+        // Normalization bound: the stored captured body
+        // is the unescaped, argument-normalised form,
+        // so an escaped reference or leaf in an
+        // expanding capture expands per invocation
+        // (rpmspec 4.20.1: `%%{other}` with
+        // `other = %**` expands to the option as
+        // passed, empty with no argument). Escaped
+        // forms refuse uncertain both ways, directly,
+        // in a referenced body, and in a conditional
+        // value.
+        for (setup, body) in [
+            ("%define other %**\n", "%%{other}"),
+            ("%define other %**\n", "%%other"),
+            ("", "%%*"),
+            ("", "%%1"),
+            ("", "%%-a"),
+            ("", "%%{?-a }"),
+            ("%define later %**\n%define other %%{later}\n", "%{other}"),
+            ("%define other %**\n%define foo 1\n", "%{?foo:%%{other}}"),
+        ] {
+            let (changelog, package, _) = hazards(&spec(&format!(
+                "{setup}%global alias(a:) {body}\n%files\n%{{alias:-a foo}}%dnl x \\\n%changelog\n- old\n"
+            )));
+            assert!(
+                changelog || package,
+                "escaped captured form refused via %dnl: {setup:?} {body}"
+            );
+            let (_, _, include) = hazards(&spec(&format!(
+                "{setup}%global alias(a:) {body}\n%{{alias:}} %include file\n"
+            )));
+            assert!(
+                include,
+                "escaped captured form can-be-empty keeps include: {setup:?} {body}"
+            );
+        }
+        // A conditional test name is skipped only for
+        // the modelled non-empty colon value: an empty
+        // colon, a space argument, a tab argument, and
+        // the plain bang form expand the test body in
+        // rpm (rpmspec 4.20.1), so they walk the name
+        // and refuse like the plain conditional.
+        for body in [
+            "%{?other:}",
+            "%{?other }",
+            "%{?other x}",
+            "%{?other\tx}",
+            "%!other",
+            "%!other:x",
+            "%{!?other:}",
+            "%{!?other x}",
+            "%{!other}",
+            "%{!other:x}",
+        ] {
+            let (changelog, package, _) = hazards(&spec(&format!(
+                "%define other %**\n%global alias(a:) {body}\n%files\n%{{alias:-a foo}}%dnl x \\\n%changelog\n- old\n"
+            )));
+            assert!(
+                changelog || package,
+                "conditional argument form refused via %dnl: {body:?}"
+            );
+            let (_, _, include) = hazards(&spec(&format!(
+                "%define other %**\n%global alias(a:) {body}\n%{{alias:}} %include file\n"
+            )));
+            assert!(
+                include,
+                "conditional argument form can-be-empty keeps include: {body:?}"
+            );
+        }
+        // Exemption only for names certainly defined at
+        // capture: build-time names are undefined in
+        // the preamble and section/directive names are
+        // not macros until defined, so a later
+        // definition supplies `%**` per invocation
+        // (rpmspec 4.20.1) and the capture refuses.
+        for name in [
+            "buildroot",
+            "_builddir",
+            "_buildrootdir",
+            "files",
+            "changelog",
+            "include",
+            "if",
+        ] {
+            let (changelog, package, _) = hazards(&spec(&format!(
+                "%global alias(a:) %{{{name}}}\n%define {name} %**\n%files\n%{{alias:-a foo}}%dnl x \\\n%changelog\n- old\n"
+            )));
+            assert!(
+                changelog || package,
+                "later-defined exempt name refused via %dnl: {name}"
+            );
+            let (_, _, include) = hazards(&spec(&format!(
+                "%global alias(a:) %{{{name}}}\n%define {name} %**\n%{{alias:}} %include file\n"
+            )));
+            assert!(
+                include,
+                "later-defined exempt name can-be-empty keeps include: {name}"
+            );
+        }
+        // Preserved `%1` and star leaves reaching the
+        // capture through a referenced macro are not
+        // tabulated: rpm preserves them into the
+        // captured body (rpmspec 4.20.1: empty and
+        // option-only invocations expand empty, a
+        // positional expands to it), so indirect,
+        // chain, and conditional forms refuse
+        // uncertain both ways.
+        for (setup, body) in [
+            ("%define other %*\n", "%{other}"),
+            ("%define other %{*}\n", "%{other}"),
+            ("%define other %1\n", "%{other}"),
+            ("%define other %{1}\n", "%{other}"),
+            ("%define other %*\n%define other2 %{other}\n", "%{other2}"),
+            ("%define other %*\n", "%{?other}"),
+            ("%define other %(echo %*)\n", "%{other}"),
+            ("%define foo 1\n%define other %{?foo:%1}\n", "%{other}"),
+            ("%define foo 1\n%define other %*\n", "%{?foo:%{other}}"),
+        ] {
+            let (changelog, package, _) = hazards(&spec(&format!(
+                "{setup}%global alias(a:) {body}\n%files\n%{{alias:-a foo}}%dnl x \\\n%changelog\n- old\n"
+            )));
+            assert!(
+                changelog || package,
+                "indirect preserved leaf refused via %dnl: {setup:?} {body}"
+            );
+            let (_, _, include) = hazards(&spec(&format!(
+                "{setup}%global alias(a:) {body}\n%{{alias:}} %include file\n"
+            )));
+            assert!(
+                include,
+                "indirect preserved leaf can-be-empty keeps include: {setup:?} {body}"
+            );
+        }
+        // Sibling spellings: case-variant section and
+        // directive names and plain directive forms
+        // refuse the same way, while a build-time name
+        // past the preamble is certainly defined and
+        // stays modelled.
+        for body in ["%{Files}", "%{INCLUDE}", "%include", "%if"] {
+            let (_, _, include) = hazards(&spec(&format!(
+                "%global alias(a:) {body}\n%{{alias:}} %include file\n"
+            )));
+            assert!(include, "directive/section capture refused: {body}");
+        }
+        assert_eq!(
+            hazards(&spec(
+                "%description\nx\n%global alias(a:) %{buildroot}\n%{alias:} %include file\n"
+            )),
+            (false, false, false),
+            "build-time name past preamble modelled"
+        );
+        // Indirect option and never-empty leaves stay
+        // modelled: they expand at definition time or
+        // never expand empty (rpmspec 4.20.1).
+        for (setup, include) in [
+            ("%define other %-a\n", true),
+            ("%define other %{-a*}\n", true),
+            ("%define other %{?-a}\n", true),
+            ("%define other %0\n", false),
+            ("%define other %2\n", false),
+            ("%define other %{#}\n", false),
+        ] {
+            let (_, _, actual) = hazards(&spec(&format!(
+                "{setup}%global alias(a:) %{{other}}\n%{{alias:}} %include file\n"
+            )));
+            assert_eq!(actual, include, "indirect modelled leaf: {setup:?}");
+        }
+        // Refuse-captures bound: an expanding capture
+        // (parametric or plain) is modelled only when
+        // its stored body is provably constant or a
+        // tabulated direct leaf. A referenced name not
+        // certainly defined at capture -- `discard`,
+        // which rpm does not define, and exempt names
+        // undefined or conditionally undefined to
+        // undefined/maybe -- stays literal in the stored
+        // body and a later definition supplies the leaf
+        // per invocation (rpmspec 4.20.1), so it refuses
+        // uncertain both ways.
+        for (before, body, after) in [
+            ("", "%{discard}", "%define discard %**\n"),
+            ("", "%discard", "%define discard %**\n"),
+            ("", "%{discard:x}", "%define discard %**\n"),
+            (
+                "%define discard x\n%undefine discard\n",
+                "%{discard}",
+                "%define discard %**\n",
+            ),
+            (
+                "%undefine suse_version\n",
+                "%{suse_version}",
+                "%define suse_version %**\n",
+            ),
+            (
+                "%undefine _prefix\n%undefine _prefix\n",
+                "%{_prefix}",
+                "%define _prefix %**\n",
+            ),
+            (
+                "%undefine optflags\n%undefine optflags\n",
+                "%{optflags}",
+                "%define optflags %**\n",
+            ),
+            (
+                "%ifarch i586\n%undefine suse_version\n%endif\n",
+                "%{suse_version}",
+                "%define suse_version %**\n",
+            ),
+            ("", "%{bcond_with}", "%define bcond_with %**\n"),
+            (
+                "%description\nx\n%undefine buildroot\n",
+                "%{buildroot}",
+                "%define buildroot %**\n",
+            ),
+            // The brace nil/defined/with special cases
+            // are exempt names like any other: undefining
+            // (or conditionally undefining) one leaves
+            // the reference literal in the stored body
+            // and a later definition supplies the leaf
+            // (rpmspec 4.20.1), so they refuse uncertain
+            // both ways instead of modelling must-empty
+            // or non-empty constant.
+            ("%undefine nil\n", "%{nil}", "%define nil %**\n"),
+            ("%undefine nil\n", "%{nil x}", "%define nil %**\n"),
+            ("%undefine nil\n", "%{nil:%{other}}", "%define nil %**\n"),
+            (
+                "%ifarch i586\n%undefine nil\n%endif\n",
+                "%{nil}",
+                "%define nil %**\n",
+            ),
+            ("%undefine with\n", "%{with:foo}", "%define with %**\n"),
+            (
+                "%undefine without\n",
+                "%{without:foo}",
+                "%define without %**\n",
+            ),
+            (
+                "%undefine defined\n",
+                "%{defined:foo}",
+                "%define defined %**\n",
+            ),
+            (
+                "%undefine undefined\n",
+                "%{undefined:foo}",
+                "%define undefined %**\n",
+            ),
+            ("%undefine with\n", "%{with foo}", "%define with %**\n"),
+            (
+                "%undefine defined\n",
+                "%{defined foo}",
+                "%define defined %**\n",
+            ),
+            (
+                "%ifarch i586\n%undefine with\n%endif\n",
+                "%{with:foo}",
+                "%define with %**\n",
+            ),
+        ] {
+            let (changelog, package, _) = hazards(&spec(&format!(
+                "{before}%global alias(a:) {body}\n{after}%files\n%{{alias:-a foo}}%dnl x \\\n%changelog\n- old\n"
+            )));
+            assert!(
+                changelog || package,
+                "not-certainly-defined capture refused via %dnl: {before:?} {body}"
+            );
+            let (_, _, include) = hazards(&spec(&format!(
+                "{before}%global alias(a:) {body}\n{after}%{{alias:}} %include file\n"
+            )));
+            assert!(
+                include,
+                "not-certainly-defined capture can-be-empty keeps include: {before:?} {body}"
+            );
+        }
+        // Undefining one underlying level of a config
+        // name leaves the config value: still modelled.
+        for setup in ["%undefine _prefix\n", "%undefine optflags\n"] {
+            let name = if setup.contains("_prefix") {
+                "_prefix"
+            } else {
+                "optflags"
+            };
+            assert_eq!(
+                hazards(&spec(&format!(
+                    "{setup}%global alias(a:) %{{{name}}}\n%{{alias:-a foo}} %include file\n"
+                ))),
+                (false, false, false),
+                "config level remains modelled: {setup:?}"
+            );
+        }
+        // A stored reference or leaf assembled from
+        // expansion fragments across construct
+        // boundaries composes in the stored body and
+        // expands per invocation (rpmspec 4.20.1):
+        // fragment composition in an expanding capture
+        // refuses by construction, whatever spelling
+        // assembles it.
+        for (setup, body) in [
+            ("%define other %**\n%define pct %%\n", "%{pct}{other}"),
+            ("%define other %**\n%define pct %%\n", "%{pct}other"),
+            ("%define pct %%\n", "%{pct}*"),
+            ("%define pct %%\n", "%{pct}1"),
+            ("%define pct %%\n", "%{pct}**"),
+            ("%define pct %%\n", "%{pct}-a"),
+            ("%define pct %%\n", "%{pct}{?-a }"),
+            (
+                "%define other %**\n%define pct %%\n%define nm other\n",
+                "%{pct}{%{nm}}",
+            ),
+            ("%define pct %%\n%define star *\n", "%{pct}%{star}"),
+            ("%define other %**\n%define pct %%\n", "%{pct}%{nil}{other}"),
+            ("%define other %**\n%define brace {other}\n", "%%%{brace}"),
+            ("%define other %**\n%define foo 1\n", "%{?foo:%%}{other}"),
+            ("%define other %**\n", "%{!-a:%%}{other}"),
+            (
+                "%define other %**\n%define pct %%\n%define mid %{pct}{other}\n",
+                "%{mid}",
+            ),
+            (
+                "%define other %**\n%define pct %%\n",
+                "%{pct}%{pct}%{pct}{other}",
+            ),
+            ("%define other %**\n%define pct %%\n", "%{pct}%{pct}{other}"),
+        ] {
+            let (changelog, package, _) = hazards(&spec(&format!(
+                "{setup}%global alias(a:) {body}\n%files\n%{{alias:-a foo}}%dnl x \\\n%changelog\n- old\n"
+            )));
+            assert!(
+                changelog || package,
+                "fragment-composed capture refused via %dnl: {setup:?} {body}"
+            );
+            let (_, _, include) = hazards(&spec(&format!(
+                "{setup}%global alias(a:) {body}\n%{{alias:}} %include file\n"
+            )));
+            assert!(
+                include,
+                "fragment-composed capture can-be-empty keeps include: {setup:?} {body}"
+            );
+        }
+        // Bang/question prefix forms are unknown forms
+        // in the capture: they expand the test body in
+        // rpm (rpmspec 4.20.1) in spellings the walk
+        // cannot name, so they refuse outright.
+        for body in [
+            "%!{other}",
+            "%!!other",
+            "%!?{other}",
+            "%?{other}",
+            "%!{?other}",
+            "%!{other:x}",
+        ] {
+            let (changelog, package, _) = hazards(&spec(&format!(
+                "%define other %**\n%global alias(a:) {body}\n%files\n%{{alias:-a foo}}%dnl x \\\n%changelog\n- old\n"
+            )));
+            assert!(
+                changelog || package,
+                "bang/question capture refused via %dnl: {body}"
+            );
+            let (_, _, include) = hazards(&spec(&format!(
+                "%define other %**\n%global alias(a:) {body}\n%{{alias:}} %include file\n"
+            )));
+            assert!(
+                include,
+                "bang/question capture can-be-empty keeps include: {body}"
+            );
+        }
+        // Transforming, shell, and argument-carrying
+        // invocations in an expanding capture are not
+        // provably constant leaves: they refuse.
+        for body in [
+            "%{expand:x}",
+            "%{lower:X}",
+            "%{quote:x}",
+            "%(echo x)",
+            "%{other:y}",
+            "%{P:0}",
+        ] {
+            let (changelog, package, _) = hazards(&spec(&format!(
+                "%define other x\n%global alias(a:) {body}\n%files\n%{{alias:-a foo}}%dnl x \\\n%changelog\n- old\n"
+            )));
+            assert!(
+                changelog || package,
+                "unmodelled invocation capture refused via %dnl: {body}"
+            );
+            let (_, _, include) = hazards(&spec(&format!(
+                "%define other x\n%global alias(a:) {body}\n%{{alias:}} %include file\n"
+            )));
+            assert!(
+                include,
+                "unmodelled invocation capture can-be-empty keeps include: {body}"
+            );
+        }
+        // A plain expanding capture refuses the same
+        // stored forms: the stored body expands per
+        // later definition exactly as a parametric one
+        // (rpmspec 4.20.1).
+        for setup in [
+            "%global alias %{later}\n%define later %{nil}\n",
+            "%global alias %{discard}\n%define discard %{nil}\n",
+            "%define pct %%\n%define other %{nil}\n%global alias %{pct}{other}\n",
+            "%define other %{nil}\n%global alias %!{other}\n",
+            "%define other x\n%global alias %%{other}\n%define other %{nil}\n",
+            "%define other %*\n%global alias %{other}\n%define other %{nil}\n",
+        ] {
+            let (changelog, package, _) = hazards(&spec(&format!(
+                "{setup}%files\n%{{alias}}%dnl x \\\n%changelog\n- old\n"
+            )));
+            assert!(
+                changelog || package,
+                "plain capture refused via %dnl: {setup:?}"
+            );
+            let (_, _, include) = hazards(&spec(&format!("{setup}%{{alias}} %include file\n")));
+            assert!(
+                include,
+                "plain capture can-be-empty keeps include: {setup:?}"
+            );
+        }
+        // The same undef-defined special cases refuse
+        // however they reach the capture: through a
+        // referenced body, a conditional or negated
+        // conditional-option value, a plain capture,
+        // and a local capture inside a parametric
+        // invocation (rpmspec 4.20.1).
+        for setup in [
+            "%undefine nil\n%define inner %{nil}\n%global alias(a:) %{inner}\n%define nil %**\n",
+            "%undefine with\n%define inner %{with:foo}\n%global alias(a:) %{inner}\n%define with %**\n",
+            "%undefine nil\n%define foo 1\n%global alias(a:) %{?foo:%{nil}}\n%define nil %**\n",
+            "%undefine nil\n%global alias(a:) %{!-a:%{nil}}\n%define nil %**\n",
+            "%undefine with\n%global alias %{with:foo}\n%define with %{nil}\n",
+            "%undefine nil\n%global alias %{nil}\n%define nil x\n",
+        ] {
+            let (_, _, include) = hazards(&spec(&format!("{setup}%{{alias:}} %include file\n")));
+            assert!(
+                include,
+                "undef-defined special case can-be-empty keeps include: {setup:?}"
+            );
+        }
+        let (changelog, package, _) = hazards(&spec(
+            "%undefine with\n%define setter(x) %{global:alias %{with:foo}}\n%setter y\n%define with %{nil}\n%files\n%{alias}%dnl x \\\n%changelog\n- old\n",
+        ));
+        assert!(
+            changelog || package,
+            "local undef-defined special case refused via %dnl"
+        );
+        // Certainly defined special cases stay
+        // modelled with the correct direction, and
+        // define-then-undefine restores the builtin.
+        for (setup, include) in [
+            ("%global alias(a:) %{nil}\n%{alias:} %include file\n", true),
+            (
+                "%global alias(a:) %{with:foo}\n%{alias:} %include file\n",
+                false,
+            ),
+            (
+                "%global alias(a:) %{defined:foo}\n%{alias:} %include file\n",
+                false,
+            ),
+            (
+                "%define nil x\n%undefine nil\n%global alias(a:) %{nil}\n%{alias:} %include file\n",
+                true,
+            ),
+            (
+                "%define with x\n%undefine with\n%global alias(a:) %{with:foo}\n%{alias:} %include file\n",
+                false,
+            ),
+        ] {
+            let (_, _, actual) = hazards(&spec(setup));
+            assert_eq!(actual, include, "defined special case modelled: {setup:?}");
+        }
+        // Provably constant captures stay modelled,
+        // plain and parametric: literal text, `%{nil}`,
+        // a certainly defined constant reference and
+        // chain, a config name, a conditional literal
+        // value, and an escaped percent that cannot
+        // compose (rpmspec 4.20.1).
+        for (setup, include) in [
+            ("%global alias literal\n%{alias} %include file\n", false),
+            ("%global alias %{nil}\n%{alias} %include file\n", true),
+            (
+                "%define inner x\n%global alias %{inner}\n%{alias} %include file\n",
+                false,
+            ),
+            (
+                "%define inner %{nil}\n%global alias %{inner}\n%{alias} %include file\n",
+                true,
+            ),
+            (
+                "%define inner 1\n%global alias %{?inner:yes}\n%{alias} %include file\n",
+                false,
+            ),
+            ("%global alias %% \n%{alias} %include file\n", false),
+            ("%global alias(a:) %% \n%{alias:} %include file\n", false),
+            (
+                "%global alias(a:) %{optflags}\n%{alias:} %include file\n",
+                false,
+            ),
+        ] {
+            let (_, _, actual) = hazards(&spec(setup));
+            assert_eq!(actual, include, "constant capture modelled: {setup:?}");
+        }
+        // Sibling composition spellings refuse the same
+        // way: a fragment through a conditional value,
+        // a reference cycle, and a shadowed builtin
+        // name. A diamond reference to one constant
+        // body stays modelled.
+        for (setup, body) in [
+            (
+                "%define other %**\n%define pct %%\n%define foo 1\n",
+                "%{?foo:%{pct}}{other}",
+            ),
+            ("%define a %{b}\n%define b %{a}\n", "%{a}"),
+            ("%define defined %{nil}\n", "%{defined:inner}"),
+        ] {
+            let (_, _, include) = hazards(&spec(&format!(
+                "{setup}%global alias(a:) {body}\n%{{alias:}} %include file\n"
+            )));
+            assert!(include, "sibling capture refused: {setup:?} {body}");
+        }
+        assert_eq!(
+            hazards(&spec(
+                "%define other x\n%global alias(a:) %{other}%{other}\n%{alias:} %include file\n"
+            )),
+            (false, false, false),
+            "diamond constant reference modelled"
+        );
+        // Narrowed bound: `%ifarch` certainty only for
+        // a wholly literal lowercase arch list against
+        // a literal lowercase `BuildArch:`. A macro,
+        // glued, or case-variant token (rpm expands the
+        // list and matches case-insensitively, rpmspec
+        // 4.20.1) leaves both branches uncertain: the
+        // else branch does not sweep, a definition in
+        // the branch is not suppressed, and `%ifnarch`
+        // does not sweep either.
+        for list in ["%{myarch}", "x86_64%{nil}", "X86_64", "x86_64 %{myarch}"] {
+            let form = format!(
+                "BuildArch: x86_64\n%define myarch x86_64\n%define setter(x) %{{define:inner %{{nil}}}}%{{global:inner x}}\n%{{setter:y}}\n%undefine inner\n%define other(x) %{{nil}}\n%ifarch {list}\n%else\n%{{other:y}}\n%endif\n%{{inner}} %include file\n"
+            );
+            let (_, _, include) = hazards(&spec(&form));
+            assert!(include, "non-literal ifarch list uncertain: {list}");
+        }
+        for form in [
+            "BuildArch: x86_64\n%define myarch x86_64\n%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%undefine inner\n%define other(x) %{nil}\n%ifnarch %{myarch}\n%{other:y}\n%endif\n%{inner} %include file\n",
+            "BuildArch: X86_64\n%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%undefine inner\n%define other(x) %{nil}\n%ifarch x86_64\n%else\n%{other:y}\n%endif\n%{inner} %include file\n",
+            "BuildArch: x86_64\n%define myarch x86_64\n%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%undefine inner\n%define other(x) %{nil}\n%ifarch i586\n%elifarch %{myarch}\n%{other:y}\n%endif\n%{inner} %include file\n",
+        ] {
+            let (_, _, include) = hazards(&spec(form));
+            assert!(include, "arch certainty refused: {form:?}");
+        }
+        for list in ["%{myarch}", "X86_64"] {
+            let form = format!(
+                "BuildArch: x86_64\n%define myarch x86_64\n%ifarch {list}\n%define e %{{nil}}\n%endif\n%{{e}} %include file\n"
+            );
+            let (_, _, include) = hazards(&spec(&form));
+            assert!(include, "definition in uncertain ifarch stands: {list}");
+        }
+        // A wholly literal lowercase list still decides,
+        // taken and not taken alike.
+        for (list, branch) in [("i586 x86_64", ""), ("i586 aarch64", "%else\n")] {
+            let form = format!(
+                "BuildArch: x86_64\n%define setter(x) %{{define:inner %{{nil}}}}%{{global:inner x}}\n%{{setter:y}}\n%undefine inner\n%define other(x) %{{nil}}\n%ifarch {list}\n{branch}%{{other:y}}\n%endif\n%{{inner}} %include file\n"
+            );
+            let (_, _, include) = hazards(&spec(&form));
+            assert!(!include, "literal ifarch list decides: {list}");
+        }
+        // A literal lowercase `%elifarch` list still
+        // decides after a certainly-not-taken branch.
+        let (_, _, include) = hazards(&spec(
+            "BuildArch: x86_64\n%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%undefine inner\n%define other(x) %{nil}\n%ifarch i586\n%elifarch x86_64\n%{other:y}\n%endif\n%{inner} %include file\n",
+        ));
+        assert!(!include, "literal elifarch list decides");
+        // Declared out of bound, fail-closed: a
+        // brace-conditional plain wrapper sweeps only
+        // its own frame, so the exposed local stands.
+        let (_, _, include) = hazards(&spec(
+            "%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%undefine inner\n%define other(x) %{nil}\n%define wrapper %{other:y}\n%{?wrapper}\n%{inner} %include file\n",
+        ));
+        assert!(include, "brace-conditional wrapper sweep out of bound");
+        // Scope exit sweeps exposed locals by depth for
+        // every name, and a snapshot whose levels were
+        // popped inside the scope does not resurrect.
+        for (form, include) in [
+            // Snapshot levels popped: undefined after.
+            (
+                "%define inner %{nil}\n%define setter(x) %{define:inner x}%{undefine:inner}%{undefine:inner}%{define:inner x}\n%{setter:y}\n%{inner} %include file\n",
+                false,
+            ),
+            // Descendant local exposed by an in-scope pop
+            // of the persistent level above it.
+            (
+                "%define mid(x) %{define:inner %{nil}}%{global:inner x}\n%define setter(x) %{mid:y}%{undefine:inner}\n%{setter:y}\n%{inner} %include file\n",
+                false,
+            ),
+            (
+                "%define mid(x) %{define:inner %{nil}}%{global:inner x}\n%define setter(x) %{define:inner y}%{mid:y}%{undefine:inner}\n%{setter:y}\n%{inner} %include file\n",
+                false,
+            ),
+            // Outer level under the swept locals stands.
+            (
+                "%define inner x\n%define mid(x) %{define:inner y}%{global:inner z}\n%define setter(x) %{define:inner %{nil}}%{mid:y}%{undefine:inner}\n%{setter:y}\n%{inner} %include file\n",
+                false,
+            ),
+            // A previous invocation's exposed local is
+            // swept by a sibling invocation's exit, even
+            // one defining nothing or only undefining the
+            // persistent level inside its scope.
+            (
+                "%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%undefine inner\n%define other(x) %{nil}\n%{other:y}\n%{inner} %include file\n",
+                false,
+            ),
+            (
+                "%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%define other(x) %{undefine:inner}\n%{other:y}\n%{inner} %include file\n",
+                false,
+            ),
+            // Before any sibling exit the exposed local
+            // stands, and a local under a persistent level
+            // or a shadowed outer level is retained.
+            (
+                "%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%undefine inner\n%{inner} %include file\n",
+                true,
+            ),
+            (
+                "%define inner %{nil}\n%define setter(x) %{define:inner x}\n%{setter:y}\n%{inner} %include file\n",
+                true,
+            ),
+            // Sweep reachability follows invocation
+            // nesting: a plain non-defining wrapper, a
+            // certainly-expanding conditional value, and
+            // a certainly-taken branch all reach the
+            // parametric invocation whose exit sweeps.
+            (
+                "%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%undefine inner\n%define other(x) %{nil}\n%define wrapper %other y\n%wrapper\n%{inner} %include file\n",
+                false,
+            ),
+            (
+                "%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%undefine inner\n%define other(x) %{nil}\n%define wrapper %{other:y}\n%{wrapper}\n%{inner} %include file\n",
+                false,
+            ),
+            (
+                "%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%undefine inner\n%define other(x) %{nil}\n%define foo 1\n%{?foo:%{other:y}}\n%{inner} %include file\n",
+                false,
+            ),
+            (
+                "%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%undefine inner\n%define other(x) %{nil}\n%if 1\n%{other:y}\n%endif\n%{inner} %include file\n",
+                false,
+            ),
+            (
+                "BuildArch: x86_64\n%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%undefine inner\n%define other(x) %{nil}\n%ifarch x86_64\n%{other:y}\n%endif\n%{inner} %include file\n",
+                false,
+            ),
+            // An uncertain conditional value does not
+            // sweep the exposed local.
+            (
+                "%define setter(x) %{define:inner %{nil}}%{global:inner x}\n%{setter:y}\n%undefine inner\n%define other(x) %{nil}\n%{?foo:%{other:y}}\n%{inner} %include file\n",
+                true,
+            ),
+        ] {
+            let (_, _, actual) = hazards(&spec(form));
+            assert_eq!(actual, include, "{form:?}");
+        }
+        // Possible bodies after an unconditional pop or
+        // scope truncation walk top-down through
+        // conditional levels to the first unconditional
+        // level: levels below it cannot be the body.
+        for (form, include) in [
+            (
+                "%define inner %{nil}\n%define inner x\n%define inner y\n%undefine inner\n%{inner} %include file\n",
+                false,
+            ),
+            (
+                "%define inner %{nil}\n%define inner x\n%define setter(x) %{define:inner y}\n%{setter:y}\n%{inner} %include file\n",
+                false,
+            ),
+            // A conditional level above the unconditional
+            // one is a possible body.
+            (
+                "%define inner x\n%ifarch i586\n%define inner %{nil}\n%endif\n%{inner} %include file\n",
+                true,
+            ),
+        ] {
+            let (_, _, actual) = hazards(&spec(form));
+            assert_eq!(actual, include, "{form:?}");
+        }
+    }
+
+    #[test]
+    fn exempt_builtin_shadow_and_undefine_refuse_outside_capture() {
+        // The nil/defined-family special cases are
+        // redefinable names: shadowed, conditionally
+        // shadowed, undefined, or undefined-then-redefined,
+        // the builtin judgement (defined-family non-empty,
+        // nil argument unexpanded) is wrong in rpm
+        // (rpmspec 4.20.1) and every non-capture judgement
+        // refuses uncertain both ways or judges the tracked
+        // body, exactly as the capture walk does.
+        for name in ["defined", "undefined", "with", "without"] {
+            for form in [
+                format!("%define {name} %{{nil}}\n%{{{name}:foo}} %include file\n"),
+                format!(
+                    "%define {name} %{{nil}}\n%define e %{{{name}:foo}}\n%{{e}} %include file\n"
+                ),
+                format!("%define {name} %{{nil}}\n%{{{name} foo}} %include file\n"),
+                format!(
+                    "%ifarch i586\n%define {name} %{{nil}}\n%endif\n%{{{name}:foo}} %include file\n"
+                ),
+                format!(
+                    "%undefine {name}\n%define e %{{{name}:foo}}\n%define {name} %{{nil}}\n%{{e}} %include file\n"
+                ),
+                format!("%undefine {name}\n%{{{name}:foo}} %include file\n"),
+                format!("%ifarch i586\n%undefine {name}\n%endif\n%{{{name}:foo}} %include file\n"),
+            ] {
+                let (_, _, include) = hazards(&spec(&form));
+                assert!(include, "shadowed/undefined {name} keeps include: {form:?}");
+            }
+            // A shadowed body with side effects counts at
+            // invocation, and a parametric shadow expands
+            // its argument.
+            let (changelog, _, _) = hazards(&spec(&format!(
+                "%define {name} %{{define:oldlog %changelog}}\n%{{{name}:foo}}\n%oldlog\n- old\n"
+            )));
+            assert!(changelog, "shadowed {name} side effect: {name}");
+            let (changelog, _, _) = hazards(&spec(&format!(
+                "%define {name}(x) %1\n%{{{name}:%changelog}}\n- old\n"
+            )));
+            assert!(changelog, "parametric shadowed {name} argument: {name}");
+            // Must-be-empty direction: a conditionally
+            // shadowed or undefined form glued to %dnl
+            // is uncertain whether the %dnl consumes.
+            for form in [
+                format!(
+                    "%ifarch i586\n%define {name} %{{nil}}\n%endif\n%files\n%{{{name}:foo}}%dnl x \\\n%changelog\n- old\n"
+                ),
+                format!("%undefine {name}\n%files\n%{{{name}:foo}}%dnl x \\\n%changelog\n- old\n"),
+            ] {
+                let (changelog, package, _) = hazards(&spec(&form));
+                assert!(
+                    changelog || package,
+                    "uncertain {name} glued %dnl: {form:?}"
+                );
+            }
+        }
+        // Shadowed parametric nil expands its argument:
+        // direct, through a referenced body, and as a
+        // registration side effect.
+        for form in [
+            "%define nil(x) %1\n%define e %{nil:%changelog}\n%e\n- old\n",
+            "%define nil(x) %1\nSummary: %{nil:%{define:oldlog %changelog}}\n%oldlog\n- old\n",
+            "%undefine nil\n%{nil:%changelog}\n- old\n",
+            "%ifarch i586\n%define nil(x) %1\n%endif\n%{nil:%changelog}\n- old\n",
+        ] {
+            let (changelog, package, _) = hazards(&spec(form));
+            assert!(
+                changelog || package,
+                "shadowed/undefined nil argument hazard: {form:?}"
+            );
+        }
+        // A shadowed nil body with side effects counts,
+        // and its fragments compose a section name.
+        let (changelog, _, _) = hazards(&spec(
+            "%define nil %{define:oldlog %changelog}\n%{nil}\n%oldlog\n- old\n",
+        ));
+        assert!(changelog, "shadowed nil side effect");
+        let (changelog, _, _) = hazards(&spec("%define nil %change\n%{nil}log\n- old\n"));
+        assert!(changelog, "shadowed nil fragments compose changelog");
+        // Plain forms judge the tracked body too: plain
+        // %nil/%with shadowed non-empty glued to %dnl do
+        // not consume it.
+        for form in [
+            "%ifarch i586\n%define nil x\n%endif\n%files\n%nil%dnl x \\\n%changelog\n- old\n",
+            "%ifarch i586\n%define with x\n%endif\n%files\n%with%dnl x \\\n%changelog\n- old\n",
+            "%undefine nil\n%files\n%nil%dnl x \\\n%changelog\n- old\n",
+            "%undefine nil\n%files\n%{nil}%dnl x \\\n%changelog\n- old\n",
+            "%undefine with\n%files\n%{with:foo}%dnl x \\\n%changelog\n- old\n",
+        ] {
+            let (changelog, package, _) = hazards(&spec(form));
+            assert!(
+                changelog || package,
+                "plain/brace shadowed or undefined glued %dnl: {form:?}"
+            );
+        }
+        // A judgement cached against the builtin does
+        // not survive shadowing it.
+        let (_, _, include) = hazards(&spec(
+            "%define e %{with:foo}\n%{e} %include file\n%define with %{nil}\n%{e} %include file\n",
+        ));
+        assert!(include, "shadowing with invalidates cached judgement");
+        // Certainly-defined controls stay modelled in
+        // both directions, and define-then-undefine
+        // restores the builtin.
+        for (form, include) in [
+            ("%{with:foo} %include file\n", false),
+            ("%{defined:foo} %include file\n", false),
+            ("%{nil} %include file\n", true),
+            (
+                "%define with x\n%undefine with\n%{with:foo} %include file\n",
+                false,
+            ),
+            ("%define nil x\n%undefine nil\n%{nil} %include file\n", true),
+            (
+                "%define with %{nil}\n%undefine with\n%{with:foo} %include file\n",
+                false,
+            ),
+        ] {
+            let (_, _, actual) = hazards(&spec(form));
+            assert_eq!(actual, include, "defined special case modelled: {form:?}");
+        }
+        for form in [
+            "%{nil:%changelog}\n- old\n",
+            "%define nil(x) %1\n%undefine nil\n%{nil:%changelog}\n- old\n",
+            "%define defined x\n%files\n%{defined:foo}%dnl x \\\n%changelog\n- old\n",
+            "%define nil x\n%files\n%nil%dnl x \\\n%changelog\n- old\n",
+        ] {
+            let (changelog, package, _) = hazards(&spec(form));
+            assert!(
+                !changelog && !package,
+                "defined special case must-empty modelled: {form:?}"
+            );
         }
     }
 
@@ -7292,7 +10447,7 @@ mod tests {
         // Can-be-empty glued %dnl consumes: following line is
         // body text, not a section.
         let text = spec(
-            "%define e foo\n%if 0\n%define e %{nil}\n%endif\n%files\n/usr/bin/demo\n%{e}%dnl x \\\n%changelog\n/usr/bin/other\n",
+            "%define e foo\n%if 0\n%define e %{nil}\n%endif\n%files\n/usr/bin/demo\n%{e} %dnl x \\\n%changelog\n/usr/bin/other\n",
         );
         assert!(
             scan_spec(&text)
@@ -7346,8 +10501,8 @@ mod tests {
         }
         // Must-empty glued sequences do not consume.
         for form in [
-            "%define e %{nil}\n%files\n/usr/bin/demo\n%{nil}%{e}%dnl x \\\n%changelog\n- old\n",
-            "%define e %{nil}\n%files\n/usr/bin/demo\n%-%{e}%dnl x \\\n%changelog\n- old\n",
+            "%define e %{nil}\n%files\n/usr/bin/demo\n%{nil}%{e} %dnl x \\\n%changelog\n- old\n",
+            "%define e %{nil}\n%files\n/usr/bin/demo\n%-%{e} %dnl x \\\n%changelog\n- old\n",
             "%files\n/usr/bin/demo\n%-%-%dnl x \\\n%changelog\n- old\n",
         ] {
             let text = spec(form);
@@ -7404,7 +10559,7 @@ mod tests {
         let (_, package, _) = hazards(&spec(form));
         assert!(package, "empty cache poisoning");
         let text = spec(
-            "%define e %1\n%files\n/usr/bin/demo\n%{e}%dnl x \\\n%changelog\n/usr/bin/other\n",
+            "%define e %1\n%files\n/usr/bin/demo\n%{e} %dnl x \\\n%changelog\n/usr/bin/other\n",
         );
         assert!(
             scan_spec(&text)
@@ -7868,6 +11023,977 @@ mod tests {
         ] {
             let (changelog, package, include) = hazards(&spec(form));
             assert!(changelog || package || include, "hazard for {form:?}");
+        }
+    }
+
+    #[test]
+    fn spliced_tag_restart_uncertainty_survives_undefine() {
+        for form in [
+            "%define foo %{nil}\n%{nil}BuildArch: noarch\n%undefine foo\n%description\n%{foo} %include file\n",
+            "%define foo %{nil}\nBuildArch%{nil}: noarch\n%undefine foo\n%description\n%{foo} %include file\n",
+            "%define foo %{nil}\n%{echo:}BuildArch: noarch\n%undefine foo\n%description\n%{foo} %include file\n",
+            "%define foo %{nil}\n%define discard BuildArch\n%{discard}: noarch\n%undefine foo\n%description\n%{foo} %include file\n",
+            "%define foo %{nil}\n%define discard BuildArch: noarch\n%{discard}\n%undefine foo\n%description\n%{foo} %include file\n",
+            "%define foo %{nil}\n%{nil}BuildArch: noarch\n%undefine foo\n%description\n%{?foo:%include file}\n",
+            "%define foo %{nil}\n%{nil}BuildArch: noarch\n%undefine foo\n%description\n%{!?foo:%include file}\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+    }
+
+    #[test]
+    fn spliced_restart_definedness_survives_build_time_registration() {
+        // rpmspec 4.20.1: the spliced tag expanding to
+        // BuildArch restarts and duplicates the user level,
+        // expanding to Name it does not. A pop before the
+        // %package build-time registration and a pop of
+        // that registration therefore leave definedness
+        // open for every build-time name, in both
+        // conditional directions, empty and must-be-empty
+        // alike; without the pre-package pop the original
+        // level certainly stands after one post-package
+        // pop, a second post-package pop reopens it, and
+        // pops on both sides twice leave it certainly
+        // undefined.
+        for name in ["buildroot", "_builddir", "_buildrootdir"] {
+            let head = format!("%define {name} %{{nil}}\n%{{nil}}BuildArch: noarch\n");
+            let package = "%package sub\nSummary: sub\n";
+            for tail in [
+                format!("%{{!?{name}:%include file}}\n"),
+                format!("%{{?{name}:%include file}}\n"),
+                format!("%{{{name}}} %include file\n"),
+                format!("%{{{name}}}%dnl\n%include file\n"),
+            ] {
+                let form = format!(
+                    "{head}%undefine {name}\n{package}%undefine {name}\n%description sub\n{tail}"
+                );
+                let (changelog, package_hazard, include) = hazards(&spec(&form));
+                assert!(
+                    changelog || package_hazard || include,
+                    "hazard for {form:?}"
+                );
+            }
+            // No pre-package pop, two post-package pops:
+            // definedness is open again.
+            for tail in [
+                format!("%{{!?{name}:%include file}}\n"),
+                format!("%{{?{name}:%include file}}\n"),
+            ] {
+                let form = format!(
+                    "{head}{package}%undefine {name}\n%undefine {name}\n%description sub\n{tail}"
+                );
+                let (changelog, package_hazard, include) = hazards(&spec(&form));
+                assert!(
+                    changelog || package_hazard || include,
+                    "hazard for {form:?}"
+                );
+            }
+            // Controls: no pre-package pop and one
+            // post-package pop is certainly defined, so
+            // the negated conditional drops the include
+            // and the positive keeps it; pops on both
+            // sides twice is certainly undefined.
+            let form = format!(
+                "{head}{package}%undefine {name}\n%description sub\n%{{!?{name}:%include file}}\n"
+            );
+            assert_eq!(hazards(&spec(&form)), (false, false, false), "{form:?}");
+            let form = format!(
+                "{head}{package}%undefine {name}\n%description sub\n%{{?{name}:%include file}}\n"
+            );
+            assert!(hazards(&spec(&form)).2, "include for {form:?}");
+            let form = format!(
+                "{head}%undefine {name}\n{package}%undefine {name}\n%undefine {name}\n%description sub\n%{{?{name}:%include file}}\n"
+            );
+            assert_eq!(hazards(&spec(&form)), (false, false, false), "{form:?}");
+            let form = format!(
+                "{head}%undefine {name}\n{package}%undefine {name}\n%undefine {name}\n%description sub\n%{{!?{name}:%include file}}\n"
+            );
+            assert!(hazards(&spec(&form)).2, "include for {form:?}");
+        }
+        // Registration-level siblings: a conditional
+        // pop, a local definition snapshot, a user
+        // redefinition, a second spliced tag, and a
+        // literal restart all move the same guaranteed
+        // depth; none erases it.
+        for form in [
+            "%define buildroot %{nil}\n%{nil}BuildArch: noarch\n%ifarch noarch\n%undefine buildroot\n%endif\n%package sub\nSummary: sub\n%undefine buildroot\n%description sub\n%{!?buildroot:%include file}\n",
+            "%define buildroot %{nil}\n%{nil}BuildArch: noarch\n%undefine buildroot\n%define m(x) %{define:buildroot x}%1\n%m y\n%package sub\nSummary: sub\n%undefine buildroot\n%description sub\n%{!?buildroot:%include file}\n",
+            "%define buildroot %{nil}\n%{nil}BuildArch: noarch\n%undefine buildroot\n%package sub\nSummary: sub\n%undefine buildroot\n%define buildroot x\n%undefine buildroot\n%description sub\n%{!?buildroot:%include file}\n",
+            "%define buildroot %{nil}\n%{nil}BuildArch: noarch\n%{nil}BuildArch: noarch\n%package sub\nSummary: sub\n%undefine buildroot\n%undefine buildroot\n%description sub\n%{!?buildroot:%include file}\n",
+            "%define buildroot %{nil}\n%{nil}BuildArch: noarch\nBuildArch: noarch\n%package sub\nSummary: sub\n%undefine buildroot\n%undefine buildroot\n%undefine buildroot\n%description sub\n%{!?buildroot:%include file}\n",
+        ] {
+            let (changelog, package, include) = hazards(&spec(form));
+            assert!(changelog || package || include, "hazard for {form:?}");
+        }
+        // Literal restart control: two post-package pops
+        // still leave a guaranteed level either way.
+        let form = "%define buildroot %{nil}\n%{nil}BuildArch: noarch\nBuildArch: noarch\n%package sub\nSummary: sub\n%undefine buildroot\n%undefine buildroot\n%description sub\n%{!?buildroot:%include file}\n";
+        assert_eq!(hazards(&spec(form)), (false, false, false), "{form:?}");
+    }
+
+    #[test]
+    fn cr_depth_shadow_spliced_and_option_suffix() {
+        // Syntactic nesting past the scanner depth budget
+        // refuses conservatively in every recursive walk:
+        // capture segments (conditional and parameter
+        // values), generation arguments, and parametric
+        // reachability. Shallow nesting judges as before.
+        let scanner = Scanner::new();
+        let deep_conditional = format!("{}x{}", "%{?foo:".repeat(200), "}".repeat(200));
+        assert!(scanner.capture_reaches_unmodelled(&deep_conditional));
+        assert!(!scanner.capture_reaches_unmodelled("%{?foo:x}"));
+        let deep_parameter = format!("{}x{}", "%{?-a:".repeat(200), "}".repeat(200));
+        assert!(scanner.capture_reaches_unmodelled(&deep_parameter));
+        let deep_argument = format!("{}x{}", "%{expand:".repeat(200), "}".repeat(200));
+        assert_eq!(scanner.text_may_generate_replacement(&deep_argument), 2);
+        assert_eq!(scanner.text_may_generate_replacement("%{expand:x}"), 0);
+        assert!(scanner.text_reaches_parametric(&deep_argument, &mut Vec::new()));
+        assert!(!scanner.text_reaches_parametric("%{expand:x}", &mut Vec::new()));
+        // The space-suffix conditional option is the
+        // parsed no-value positive form: substitution
+        // appends the passed value exactly as the bare
+        // and empty-colon spellings do (rpmspec 4.20.1).
+        for form in ["%{?-a}", "%{?-a:}", "%{?-a }", "%{?-a  \t}", "%{?-a bar}"] {
+            assert_eq!(
+                substitute_params(form, "alias", Some("a:"), Some("-a foo"), true, false),
+                "-a  foo",
+                "conditional option no-value form {form:?}"
+            );
+        }
+        // A conditional local shadow swept at scope exit
+        // does not spend the guaranteed outer level:
+        // definedness stands certain after the scope.
+        assert_eq!(
+            hazards(&spec(
+                "%define inner %{nil}\n%define setter(x) %{?foo:%{define:inner y}}\n%description\n%setter y\n%{!?inner:%include file}\n%files\n"
+            )),
+            (false, false, false),
+            "conditional local shadow keeps guaranteed outer"
+        );
+        // An unconditional definition after a spliced tag
+        // earns its exemption before the spliced-tag
+        // uncertainty: version stands defined.
+        assert_eq!(
+            hazards(&spec(
+                "%{nil}Version: 2\n%define version x\n%{!?version:%include file}\n"
+            )),
+            (false, false, false),
+            "defined after spliced tag stands"
+        );
+    }
+
+    #[test]
+    fn guaranteed_depth_provenance_before_spliced_tag() {
+        // rpmspec 4.20.1: a conditional literal BuildArch
+        // restart before the first spliced tag duplicates
+        // the user level only in the branch-taken world,
+        // so the guaranteed depth is the pre-restart
+        // depth, not the duplicated level count. After
+        // the %package build-time registration and two
+        // pops definedness is open for every build-time
+        // name; the same holds with no spliced tag at
+        // all, where the build-time transition removes
+        // the conditional-restart uncertainty mark.
+        for name in ["buildroot", "_builddir", "_buildrootdir"] {
+            let define = format!("%define {name} %{{nil}}\n");
+            let condlit = "%if 0%{?foo}\nBuildArch: noarch\n%endif\n";
+            let spliced = "%{nil}BuildArch: noarch\n";
+            let package = "%package sub\nSummary: sub\n";
+            let pop = format!("%undefine {name}\n");
+            for tail in [
+                format!("%{{!?{name}:%include file}}\n"),
+                format!("%{{?{name}:%include file}}\n"),
+                format!("%{{{name}}} %include file\n"),
+                format!("%{{{name}}}%dnl\n%include file\n"),
+            ] {
+                for head in [
+                    format!("{define}{condlit}{spliced}{package}{pop}{pop}"),
+                    format!("{define}{condlit}{package}{pop}{pop}"),
+                ] {
+                    let form = format!("{head}%description sub\n{tail}");
+                    let (changelog, package_hazard, include) = hazards(&spec(&form));
+                    assert!(
+                        changelog || package_hazard || include,
+                        "hazard for {form:?}"
+                    );
+                }
+            }
+            // Siblings: %ifarch form, a pop between the
+            // conditional restart and the spliced tag, a
+            // user level between them, two conditional
+            // restarts, and conditional then unconditional
+            // restart all leave the same guaranteed depth.
+            for head in [
+                format!(
+                    "{define}%ifarch x86_64\nBuildArch: noarch\n%endif\n{spliced}{package}{pop}{pop}"
+                ),
+                format!("{define}{condlit}{pop}{spliced}{package}{pop}"),
+                format!("{define}{condlit}%define {name} x\n{spliced}{package}{pop}{pop}{pop}"),
+                format!("{define}{condlit}{condlit}{spliced}{package}{pop}{pop}"),
+                format!("{define}{condlit}BuildArch: noarch\n{spliced}{package}{pop}{pop}{pop}"),
+            ] {
+                let form = format!("{head}%description sub\n%{{!?{name}:%include file}}\n");
+                let (changelog, package_hazard, include) = hazards(&spec(&form));
+                assert!(
+                    changelog || package_hazard || include,
+                    "hazard for {form:?}"
+                );
+            }
+            // Controls: one post-package pop still leaves
+            // the guaranteed level, so the negated
+            // conditional drops the include; an
+            // unconditional restart before the spliced tag
+            // doubles the guaranteed depth (two pops
+            // certain, three open); a conditional restart
+            // after the spliced tag hazards as before.
+            let form = format!(
+                "{define}{condlit}{spliced}{package}{pop}%description sub\n%{{!?{name}:%include file}}\n"
+            );
+            assert_eq!(hazards(&spec(&form)), (false, false, false), "{form:?}");
+            let form = format!(
+                "{define}BuildArch: noarch\n{spliced}{package}{pop}{pop}%description sub\n%{{!?{name}:%include file}}\n"
+            );
+            assert_eq!(hazards(&spec(&form)), (false, false, false), "{form:?}");
+            for head in [
+                format!("{define}BuildArch: noarch\n{spliced}{package}{pop}{pop}{pop}"),
+                format!("{define}{spliced}{condlit}{package}{pop}{pop}"),
+            ] {
+                let form = format!("{head}%description sub\n%{{!?{name}:%include file}}\n");
+                let (changelog, package_hazard, include) = hazards(&spec(&form));
+                assert!(
+                    changelog || package_hazard || include,
+                    "hazard for {form:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alternative_setter_side_effect_provenance() {
+        // rpmspec 4.20.1: a defining macro with
+        // alternative bodies executes only the body the
+        // branch world selected, so its define/undefine
+        // side effects are conditional even when the
+        // invocation itself is unconditional. After the
+        // %package build-time registration and one pop,
+        // definedness of every build-time name is open
+        // for the define, undefine, local+global, plain,
+        // and wrapper forms alike; a certain setter is
+        // the control.
+        for name in ["buildroot", "_builddir", "_buildrootdir"] {
+            let package = "%package sub\nSummary: sub\n";
+            let pop = format!("%undefine {name}\n");
+            let tails = [
+                format!("%{{!?{name}:%include file}}\n"),
+                format!("%{{?{name}:%include file}}\n"),
+                format!("%{{{name}}} %include file\n"),
+                format!("%{{{name}}}%dnl\n%include file\n"),
+            ];
+            let alt_define = format!(
+                "%define setter(x) %{{nil}}\n%if 0%{{?foo}}\n%define setter(x) %{{global:{name} %{{nil}}}}\n%endif\n"
+            );
+            for head in [
+                format!("{alt_define}%{{setter:y}}\n{package}{pop}"),
+                format!("{alt_define}%setter y\n{package}{pop}"),
+                format!(
+                    "%define setter(x) %{{nil}}\n%if 0%{{?foo}}\n%define setter(x) %{{define:{name} %{{nil}}}}%{{global:{name} %{{nil}}}}\n%endif\n%{{setter:y}}\n{package}{pop}"
+                ),
+                format!(
+                    "%define setter %{{nil}}\n%if 0%{{?foo}}\n%define setter %{{global:{name} %{{nil}}}}\n%endif\n%setter\n{package}{pop}"
+                ),
+                format!(
+                    "%define setter %{{nil}}\n%if 0%{{?foo}}\n%define setter %{{global:{name} %{{nil}}}}\n%endif\n%{{setter}}\n{package}{pop}"
+                ),
+                format!("{alt_define}%define wrap(x) %{{setter:%1}}\n%{{wrap:y}}\n{package}{pop}"),
+                format!("{alt_define}%define wrap %{{setter:y}}\n%wrap\n{package}{pop}"),
+                format!("{alt_define}%define wrap %{{setter:y}}\n%{{wrap}}\n{package}{pop}"),
+                format!(
+                    "%if 0%{{?foo}}\n%define setter(x) %{{global:{name} %{{nil}}}}\n%endif\n%{{setter:y}}\n{package}{pop}"
+                ),
+                format!(
+                    "%define setter(x) %{{global:{name} %{{nil}}}}\n%if 0%{{?foo}}\n%undefine setter\n%endif\n%{{setter:y}}\n{package}{pop}"
+                ),
+            ] {
+                for tail in &tails {
+                    let form = format!("{head}%description sub\n{tail}");
+                    let (changelog, package_hazard, include) = hazards(&spec(&form));
+                    assert!(
+                        changelog || package_hazard || include,
+                        "hazard for {form:?}"
+                    );
+                }
+            }
+            // The undefine form: the name stands defined
+            // in the branch-not-taken world and undefined
+            // in the taken world after the pop, so both
+            // conditional directions hazard. Its body is
+            // non-empty, so the empty/must tails do not
+            // apply to this form.
+            let head = format!(
+                "%define {name} x\n%define setter(x) %{{nil}}\n%if 0%{{?foo}}\n%define setter(x) %{{undefine:{name}}}\n%endif\n%{{setter:y}}\n{package}{pop}"
+            );
+            for tail in &tails[..2] {
+                let form = format!("{head}%description sub\n{tail}");
+                let (changelog, package_hazard, include) = hazards(&spec(&form));
+                assert!(
+                    changelog || package_hazard || include,
+                    "hazard for {form:?}"
+                );
+            }
+            // Controls: a certain setter defines in every
+            // world, so the negated conditional drops the
+            // include after the pop; a conditional-value
+            // invocation and an invocation after %package
+            // hazard as before.
+            let form = format!(
+                "%define setter(x) %{{global:{name} %{{nil}}}}\n%{{setter:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n"
+            );
+            assert_eq!(hazards(&spec(&form)), (false, false, false), "{form:?}");
+            for form in [
+                format!(
+                    "{alt_define}%{{?foo:%{{setter:y}}}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n"
+                ),
+                format!(
+                    "{alt_define}{package}%{{setter:y}}\n{pop}%description sub\n%{{!?{name}:%include file}}\n"
+                ),
+            ] {
+                let (changelog, package_hazard, include) = hazards(&spec(&form));
+                assert!(
+                    changelog || package_hazard || include,
+                    "hazard for {form:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uncertain_setter_side_effect_provenance() {
+        // rpmspec 4.20.1: an uncertain defining macro
+        // may have had its body replaced by a spliced or
+        // generated tag registration, so its side effects
+        // register as conditional; an unnumbered
+        // source/patch registration whose index is
+        // uncertain is likewise conditional. After the
+        // %package build-time registration and one pop,
+        // definedness of every build-time name is open
+        // for the tag, source, patch, and summary
+        // setters and both unnumbered directions alike.
+        // Widening on the whole tag class is the
+        // fail-closed form: an other-tag setter under a
+        // spliced tag hazards too, though rpm defines
+        // it in both worlds; an ordinary setter under
+        // the same spliced tag is the certain control.
+        for name in ["buildroot", "_builddir", "_buildrootdir"] {
+            let package = "%package sub\nSummary: sub\n";
+            let pop = format!("%undefine {name}\n");
+            let tails = [
+                format!("%{{!?{name}:%include file}}\n"),
+                format!("%{{?{name}:%include file}}\n"),
+                format!("%{{{name}}} %include file\n"),
+                format!("%{{{name}}}%dnl\n%include file\n"),
+            ];
+            let setter =
+                |macro_name: &str| format!("%define {macro_name}(x) %{{global:{name} %{{nil}}}}\n");
+            for head in [
+                format!(
+                    "{}%{{nil}}Version: 2\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "%define version %{{global:{name} %{{nil}}}}\n%{{nil}}Version: 2\nSummary: x%version\n{package}{pop}"
+                ),
+                format!(
+                    "{}%{{nil}}Source0: a.tar.gz\nSummary: x%{{SOURCE0:y}}\n{package}{pop}",
+                    setter("SOURCE0")
+                ),
+                format!(
+                    "{}%{{nil}}Patch0: a.patch\nSummary: x%{{PATCH0:y}}\n{package}{pop}",
+                    setter("PATCH0")
+                ),
+                format!(
+                    "{}%{{nil}}Summary: s\nSummary: x%{{summary:y}}\n{package}{pop}",
+                    setter("summary")
+                ),
+                format!(
+                    "{}%{{nil}}Version: 2\n%define wrap %{{version:y}}\n%wrap\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "{}%{{nil}}Version: 2\n# %{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "%define foo \\\nVersion: 2\n{}Summary: x%{{foo}}%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "%define foo \\\nSource0: a.tar.gz\n{}Summary: x%{{foo}}\nSummary: x%{{SOURCE0:y}}\n{package}{pop}",
+                    setter("SOURCE0")
+                ),
+                format!(
+                    "{}%if 0%{{?foo}}\nSource0: a.tar.gz\n%endif\nSource: b.tar.gz\nSummary: x%{{SOURCE1:y}}\n{package}{pop}",
+                    setter("SOURCE1")
+                ),
+                format!(
+                    "{}%if 0%{{?foo}}\nPatch0: a.patch\n%endif\nPatch: b.patch\nSummary: x%{{PATCH1:y}}\n{package}{pop}",
+                    setter("PATCH1")
+                ),
+                format!(
+                    "{}Source%{{nil}}5: a.tar.gz\nSource: b.tar.gz\nSummary: x%{{SOURCE0:y}}\n{package}{pop}",
+                    setter("SOURCE0")
+                ),
+                format!(
+                    "{}Source%{{nil}}0: a.tar.gz\nSource: b.tar.gz\nSummary: x%{{SOURCE1:y}}\n{package}{pop}",
+                    setter("SOURCE1")
+                ),
+                format!(
+                    "{}%{{nil}}Name: demo\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+            ] {
+                for tail in &tails {
+                    let form = format!("{head}%description sub\n{tail}");
+                    let (changelog, package_hazard, include) = hazards(&spec(&form));
+                    assert!(
+                        changelog || package_hazard || include,
+                        "hazard for {form:?}"
+                    );
+                }
+            }
+            // Controls: a setter defined or redefined
+            // unconditional after the spliced tag executes
+            // certainly, so the negated conditional drops
+            // the include after the pop; a literal tag
+            // after the setter replaces it certainly, so
+            // the positive conditional drops it instead.
+            for form in [
+                format!(
+                    "%{{nil}}Version: 2\n{}Summary: x%{{version:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    setter("version")
+                ),
+                format!(
+                    "{}%{{nil}}Version: 2\n{}Summary: x%{{version:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    setter("version"),
+                    setter("version")
+                ),
+            ] {
+                assert_eq!(hazards(&spec(&form)), (false, false, false), "{form:?}");
+            }
+            let form = format!(
+                "{}Version: 2\nSummary: x%{{version:y}}\n{package}{pop}%description sub\n%{{?{name}:%include file}}\n",
+                setter("version")
+            );
+            assert_eq!(hazards(&spec(&form)), (false, false, false), "{form:?}");
+            let form = format!(
+                "{}%{{nil}}Name: demo\nSummary: x%{{setter:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                setter("setter")
+            );
+            assert_eq!(hazards(&spec(&form)), (false, false, false), "{form:?}");
+        }
+    }
+
+    #[test]
+    fn uncertain_setter_provenance_lifetime_and_coverage() {
+        // rpmspec 4.20.1: the exemption a tag/source/patch
+        // setter earns by being defined unconditional after
+        // an unmodelled spliced tag lasts only until a later
+        // event may replace its body -- a generated tag, an
+        // uncertain sourcelist/patchlist entry, or an
+        // uncertain-index unnumbered registration landing on
+        // it. Generation and uncertain-index taint reach
+        // tracked SOURCE/PATCH names beyond index 0 and the
+        // computed index alike. A setter defined or
+        // redefined unconditional after the replacement
+        // event stands certain again. Widening is
+        // fail-closed for the whole tag class: a generated
+        // other-tag hazards though rpm executes the setter
+        // body in both worlds.
+        for name in ["buildroot", "_builddir", "_buildrootdir"] {
+            let package = "%package sub\nSummary: sub\n";
+            let pop = format!("%undefine {name}\n");
+            let tails = [
+                format!("%{{!?{name}:%include file}}\n"),
+                format!("%{{?{name}:%include file}}\n"),
+                format!("%{{{name}}} %include file\n"),
+                format!("%{{{name}}}%dnl\n%include file\n"),
+            ];
+            let setter =
+                |macro_name: &str| format!("%define {macro_name}(x) %{{global:{name} %{{nil}}}}\n");
+            let generation = |tag: &str| format!("%define foo \\\n{tag}\nSummary: x%{{foo}}\n");
+            let spliced = "%{nil}Name: demo\n";
+            for head in [
+                format!(
+                    "{spliced}{}{}Summary: x%{{version:y}}\n{package}{pop}",
+                    setter("version"),
+                    generation("Version: 2")
+                ),
+                format!(
+                    "{spliced}%define version %{{global:{name} %{{nil}}}}\n{}Summary: x%version\n{package}{pop}",
+                    generation("Version: 2")
+                ),
+                format!(
+                    "{spliced}{}{}%define wrap %{{version:y}}\n%wrap\n{package}{pop}",
+                    setter("version"),
+                    generation("Version: 2")
+                ),
+                format!(
+                    "{spliced}{}{}# %{{version:y}}\n{package}{pop}",
+                    setter("version"),
+                    generation("Version: 2")
+                ),
+                format!(
+                    "{spliced}{}{}Summary: x%{{expand:%{{version:y}}}}\n{package}{pop}",
+                    setter("version"),
+                    generation("Version: 2")
+                ),
+                format!(
+                    "{spliced}{}{}Summary: x%{{version:%{{nil}}}}\n{package}{pop}",
+                    setter("version"),
+                    generation("Version: 2")
+                ),
+                format!(
+                    "{spliced}{}{}{package}Summary: x%{{version:y}}\n{pop}",
+                    setter("version"),
+                    generation("Version: 2")
+                ),
+                format!(
+                    "{spliced}{}{}Summary: x%{{VERSION:y}}\n{package}{pop}",
+                    setter("VERSION"),
+                    generation("Version: 2")
+                ),
+                format!(
+                    "{spliced}{}{}Summary: x%{{release:y}}\n{package}{pop}",
+                    setter("release"),
+                    generation("Release: 2")
+                ),
+                format!(
+                    "{spliced}{}{}Summary: x%{{SOURCE0:y}}\n{package}{pop}",
+                    setter("SOURCE0"),
+                    generation("Source0: a.tar.gz")
+                ),
+                format!(
+                    "{spliced}{}{}Summary: x%{{version:y}}\n{package}{pop}",
+                    setter("version"),
+                    generation("Name: other")
+                ),
+                format!(
+                    "{spliced}{}%sourcelist\n%{{?condflag:a.tar.gz}}\n{package}Summary: x%{{SOURCE0:y}}\n{pop}",
+                    setter("SOURCE0")
+                ),
+                format!(
+                    "{spliced}{}%patchlist\n%{{?condflag:a.patch}}\n{package}Summary: x%{{PATCH0:y}}\n{pop}",
+                    setter("PATCH0")
+                ),
+                format!(
+                    "{spliced}Source0: a.tar.gz\n{}%sourcelist\n%{{?condflag:b.tar.gz}}\n{package}Summary: x%{{SOURCE1:y}}\n{pop}",
+                    setter("SOURCE1")
+                ),
+                format!(
+                    "{spliced}{}%if 0%{{?condflag}}\nSource5: a.tar.gz\n%endif\nSource: b.tar.gz\nSummary: x%{{SOURCE0:y}}\n{package}{pop}",
+                    setter("SOURCE0")
+                ),
+                format!(
+                    "{}{}Summary: x%{{SOURCE1:y}}\n{package}{pop}",
+                    setter("SOURCE1"),
+                    generation("Source1: a.tar.gz")
+                ),
+                format!(
+                    "{}{}Summary: x%{{SOURCE5:y}}\n{package}{pop}",
+                    setter("SOURCE5"),
+                    generation("Source5: a.tar.gz")
+                ),
+                format!(
+                    "{}{}Summary: x%{{PATCH1:y}}\n{package}{pop}",
+                    setter("PATCH1"),
+                    generation("Patch1: a.patch")
+                ),
+                format!(
+                    "%define SOURCE1 %{{global:{name} %{{nil}}}}\n{}Summary: x%SOURCE1\n{package}{pop}",
+                    generation("Source1: a.tar.gz")
+                ),
+                format!(
+                    "{}{}%define wrap %{{SOURCE1:y}}\n%wrap\n{package}{pop}",
+                    setter("SOURCE1"),
+                    generation("Source1: a.tar.gz")
+                ),
+                format!(
+                    "{}{}# %{{SOURCE1:y}}\n{package}{pop}",
+                    setter("SOURCE1"),
+                    generation("Source1: a.tar.gz")
+                ),
+                format!(
+                    "{}{}Source: b.tar.gz\nSummary: x%{{SOURCE1:y}}\n{package}{pop}",
+                    setter("SOURCE1"),
+                    generation("Source0: a.tar.gz")
+                ),
+                format!(
+                    "{}{}Source: b.tar.gz\nSummary: x%{{SOURCE2:y}}\n{package}{pop}",
+                    setter("SOURCE2"),
+                    generation("Source1: a.tar.gz")
+                ),
+                format!(
+                    "{}{}Patch: b.patch\nSummary: x%{{PATCH1:y}}\n{package}{pop}",
+                    setter("PATCH1"),
+                    generation("Patch0: a.patch")
+                ),
+                format!(
+                    "{spliced}{}Source: a.tar.gz\nSummary: x%{{SOURCE1:y}}\n{package}{pop}",
+                    setter("SOURCE1")
+                ),
+                format!(
+                    "{spliced}{}Source: a.tar.gz\nSummary: x%{{SOURCE2:y}}\n{package}{pop}",
+                    setter("SOURCE2")
+                ),
+                format!(
+                    "{spliced}{}Patch: a.patch\nSummary: x%{{PATCH1:y}}\n{package}{pop}",
+                    setter("PATCH1")
+                ),
+                format!(
+                    "{}{}%sourcelist\n%{{?condflag:b.tar.gz}}\n{package}Summary: x%{{SOURCE1:y}}\n{pop}",
+                    setter("SOURCE1"),
+                    generation("Source0: a.tar.gz")
+                ),
+                format!(
+                    "{spliced}{}%sourcelist\n%{{?condflag:a.tar.gz}}\n{package}Summary: x%{{SOURCE1:y}}\n{pop}",
+                    setter("SOURCE1")
+                ),
+                format!(
+                    "{spliced}{}Summary: x%{{unknownmacro}}\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "{spliced}{}Summary: x%(echo hi)\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "{spliced}{}%load file\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "{spliced}{}Summary: x%{{lua:print(1)}}\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "{spliced}{}{}Summary: x%{{expand:%{{foo}}}}\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version"),
+                    "%define foo \\\nVersion: 2\n"
+                ),
+                format!(
+                    "{spliced}{}{}Summary: x%{{?condflag:%{{foo}}}}\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version"),
+                    "%define foo \\\nVersion: 2\n"
+                ),
+                format!(
+                    "{spliced}{}{}%define wrap %{{foo}}\nSummary: x%{{wrap}}\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version"),
+                    "%define foo \\\nVersion: 2\n"
+                ),
+                format!(
+                    "{spliced}{}{}# %{{foo}}\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version"),
+                    "%define foo \\\nVersion: 2\n"
+                ),
+                format!(
+                    "{spliced}{}{}%global other %{{foo}}\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version"),
+                    "%define foo \\\nVersion: 2\n"
+                ),
+                format!(
+                    "{spliced}{}{}Summary: x%global other %{{foo}}\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version"),
+                    "%define foo \\\nVersion: 2\n"
+                ),
+                format!(
+                    "{spliced}{}%define gen Version: 2\n%gen\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "{spliced}{}%define gen %{{nil}}Version: 2\n%gen\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "{}Summary: x%{{unknownmacro}}\nSummary: x%{{setter:y}}\n{package}{pop}",
+                    setter("setter")
+                ),
+                format!(
+                    "{}Summary: x%(echo hi)\nSummary: x%{{setter:y}}\n{package}{pop}",
+                    setter("setter")
+                ),
+                format!(
+                    "{}%load file\nSummary: x%{{setter:y}}\n{package}{pop}",
+                    setter("setter")
+                ),
+                format!(
+                    "{}Summary: x%{{unknownmacro}}\n%define wrap(x) %{{define:setter %{{nil}}}}\n%{{wrap:y}}\nSummary: x%{{setter:y}}\n{package}{pop}",
+                    setter("setter")
+                ),
+            ] {
+                for (tail_index, tail) in tails.iter().enumerate() {
+                    // Invocation inside %package: the pop
+                    // removes the conditional setter level
+                    // or the package level, leaving the
+                    // package path or an absent literal,
+                    // never empty, so the glued tail is
+                    // clean in both worlds.
+                    if tail_index == 2 && head.contains("Summary: sub\nSummary: x%{") {
+                        continue;
+                    }
+                    let form = format!("{head}%description sub\n{tail}");
+                    let (changelog, package_hazard, include) = hazards(&spec(&form));
+                    assert!(
+                        changelog || package_hazard || include,
+                        "hazard for {form:?}"
+                    );
+                }
+            }
+            // The undefine direction: the generated tag
+            // replaces the undefine setter, so the build-time
+            // name stands defined after the pop in rpm and
+            // the positive conditional keeps the include.
+            let head = format!(
+                "{spliced}%define version(x) %{{undefine:{name}}}\n{}{package}Summary: x%{{version:y}}\n",
+                generation("Version: 2")
+            );
+            for tail in &tails[..2] {
+                let form = format!("{head}%description sub\n{tail}");
+                let (changelog, package_hazard, include) = hazards(&spec(&form));
+                assert!(
+                    changelog || package_hazard || include,
+                    "hazard for {form:?}"
+                );
+            }
+            // Controls: a setter defined or redefined
+            // unconditional after the generation, list entry,
+            // or uncertain-index registration executes
+            // certainly; an ordinary setter is untouched by
+            // a generated tag; case-variant names rpm never
+            // registers from a tag stand certain under a
+            // spliced same-tag.
+            for form in [
+                format!(
+                    "{}%{{nil}}Version: 2\n{}Summary: x%{{version:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    generation("Version: 2"),
+                    setter("version")
+                ),
+                format!(
+                    "{}{}Summary: x%{{SOURCE1:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    generation("Source1: a.tar.gz"),
+                    setter("SOURCE1")
+                ),
+                format!(
+                    "{}{}{}Summary: x%{{SOURCE1:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    setter("SOURCE1"),
+                    generation("Source1: a.tar.gz"),
+                    setter("SOURCE1")
+                ),
+                format!(
+                    "%sourcelist\n%{{?condflag:a.tar.gz}}\n{package}{}Summary: x%{{SOURCE0:y}}\n{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    setter("SOURCE0")
+                ),
+                format!(
+                    "%if 0%{{?condflag}}\nSource5: a.tar.gz\n%endif\nSource: b.tar.gz\n{}Summary: x%{{SOURCE0:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    setter("SOURCE0")
+                ),
+                format!(
+                    "{spliced}{}{}Summary: x%{{setter:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    setter("setter"),
+                    generation("Version: 2")
+                ),
+                format!(
+                    "{}%{{nil}}Version: 2\nSummary: x%{{Version:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    setter("Version")
+                ),
+                format!(
+                    "{}%{{nil}}Source0: a.tar.gz\nSummary: x%{{source0:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    setter("source0")
+                ),
+                format!(
+                    "{}%{{nil}}Source0: a.tar.gz\nSummary: x%{{Source0:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    setter("Source0")
+                ),
+                format!(
+                    "{}%{{nil}}Source0: a.tar.gz\nSummary: x%{{SOURCE00:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    setter("SOURCE00")
+                ),
+                format!(
+                    "{spliced}{}{}%if 0\nSummary: x%{{foo}}\n%endif\nSummary: x%{{version:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    setter("version"),
+                    "%define foo \\\nVersion: 2\n"
+                ),
+                format!(
+                    "{}Summary: x%{{unknownmacro}}\n{}Summary: x%{{setter:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    setter("setter"),
+                    setter("setter")
+                ),
+            ] {
+                assert_eq!(hazards(&spec(&form)), (false, false, false), "{form:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn uncertain_setter_ordering_and_level_provenance() {
+        // rpmspec 4.20.1: plain %nil/%verbose produce no
+        // text and constructs after them still expand, so
+        // generation or an unknown invocation after them
+        // spends the exemption exactly as the brace forms
+        // do; only %dnl makes the rest inert. A definition
+        // executed inside the same expansion as the
+        // generation or uncertain-entry event that may
+        // replace it earns no exemption from that event.
+        // Replacement provenance is carried by the level
+        // it taints and by the target below the stack: the
+        // %package transition does not spend it, and a
+        // redefinition above it does not clear the level
+        // a pop or restart resurfaces.
+        for name in ["buildroot", "_builddir", "_buildrootdir"] {
+            let package = "%package sub\nSummary: sub\n";
+            let pop = format!("%undefine {name}\n");
+            let tails = [
+                format!("%{{!?{name}:%include file}}\n"),
+                format!("%{{?{name}:%include file}}\n"),
+                format!("%{{{name}}} %include file\n"),
+                format!("%{{{name}}}%dnl\n%include file\n"),
+            ];
+            let setter =
+                |macro_name: &str| format!("%define {macro_name}(x) %{{global:{name} %{{nil}}}}\n");
+            let foo = "%define foo \\\nVersion: 2\n";
+            for head in [
+                // Plain nil/verbose before generation or an
+                // unknown invocation, every position.
+                format!(
+                    "%{{nil}}Name: demo\n{}{foo}Summary: x%nil %{{foo}}\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "%{{nil}}Name: demo\n{}{foo}Summary: x%verbose %{{foo}}\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "{}{foo}%define wrap %nil %{{foo}}\nSummary: x%{{wrap}}\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "{}{foo}# %nil %{{foo}}\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "{}{foo}%define id(x) %1\nSummary: x%{{id:%nil %{{foo}}}}\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "{}{foo}Summary: x%{{?condflag:%nil %{{foo}}}}\nSummary: x%{{version:y}}\n{package}{pop}",
+                    setter("version")
+                ),
+                format!(
+                    "{}Summary: x%nil %{{unknownmacro}}\nSummary: x%{{setter:y}}\n{package}{pop}",
+                    setter("setter")
+                ),
+                format!(
+                    "{}Summary: x%verbose %{{unknownmacro}}\nSummary: x%{{setter:y}}\n{package}{pop}",
+                    setter("setter")
+                ),
+                // Define-then-generation/entry inside one
+                // expansion, invoked after it.
+                format!(
+                    "{foo}%define id(x) %1\nSummary: x%{{id:%{{define:version(x) %{{global:{name} %{{nil}}}}}} %{{foo}}}}\nSummary: x%{{version:y}}\n{package}{pop}"
+                ),
+                format!(
+                    "{foo}Summary: x%{{define:version(x) %{{global:{name} %{{nil}}}}}} %{{foo}}\nSummary: x%{{version:y}}\n{package}{pop}"
+                ),
+                format!(
+                    "{foo}# %{{define:version(x) %{{global:{name} %{{nil}}}}}} %{{foo}}\nSummary: x%{{version:y}}\n{package}{pop}"
+                ),
+                format!(
+                    "{foo}%define wrap %{{define:version(x) %{{global:{name} %{{nil}}}}}} %{{foo}}\nSummary: x%{{wrap}}\nSummary: x%{{version:y}}\n{package}{pop}"
+                ),
+                format!(
+                    "%sourcelist\n%{{define:SOURCE0(x) %{{global:{name} %{{nil}}}}}}%{{?condflag:a.tar.gz}}\n{package}Summary: x%{{SOURCE0:y}}\n{pop}"
+                ),
+                format!(
+                    "%patchlist\n%{{define:PATCH0(x) %{{global:{name} %{{nil}}}}}}%{{?condflag:a.patch}}\n{package}Summary: x%{{PATCH0:y}}\n{pop}"
+                ),
+                format!(
+                    "%define gen \\\nSource0: a.tar.gz\n%sourcelist\n%{{define:SOURCE0(x) %{{global:{name} %{{nil}}}}}}%{{gen}}\n{package}Summary: x%{{SOURCE0:y}}\n{pop}"
+                ),
+                format!(
+                    "Summary: x%{{define:setter(x) %{{global:{name} %{{nil}}}}}} %{{unknownmacro}}\nSummary: x%{{setter:y}}\n{package}{pop}"
+                ),
+                // Unknown after the defining invocation,
+                // before the package transition spends it.
+                format!(
+                    "{}Summary: x%{{setter:y}}\nSummary: x%{{unknownmacro}}\n{package}{pop}",
+                    setter("setter")
+                ),
+                format!("Summary: x%{{unknownmacro}}\n{package}{pop}"),
+                // Ordinary setter redefined after an unknown
+                // event, then popped or restart-popped to
+                // the possibly-replaced level.
+                format!(
+                    "{}Summary: x%{{unknownmacro}}\n{}%undefine setter\nSummary: x%{{setter:y}}\n{package}{pop}",
+                    setter("setter"),
+                    setter("setter")
+                ),
+                format!(
+                    "{}Summary: x%{{unknownmacro}}\n{}BuildArch: x86_64\n%undefine setter\n%undefine setter\nSummary: x%{{setter:y}}\n{package}{pop}",
+                    setter("setter"),
+                    setter("setter")
+                ),
+            ] {
+                for (tail_index, tail) in tails.iter().enumerate() {
+                    // Invocation inside %package: the pop
+                    // removes the conditional setter level
+                    // or the package level, never empty, so
+                    // the glued tail is clean in both worlds.
+                    if tail_index == 2
+                        && (head.contains("Summary: sub\nSummary: x%{")
+                            || head.starts_with("Summary: x%{unknownmacro}"))
+                    {
+                        continue;
+                    }
+                    let form = format!("{head}%description sub\n{tail}");
+                    let (changelog, package_hazard, include) = hazards(&spec(&form));
+                    assert!(
+                        changelog || package_hazard || include,
+                        "hazard for {form:?}"
+                    );
+                }
+            }
+            // Undefine direction for the ordering shapes.
+            for head in [
+                format!(
+                    "%{{nil}}Name: demo\n%define version(x) %{{undefine:{name}}}\n{foo}Summary: x%nil %{{foo}}\n{package}Summary: x%{{version:y}}\n"
+                ),
+                format!(
+                    "{foo}Summary: x%{{define:version(x) %{{undefine:{name}}}}} %{{foo}}\n{package}Summary: x%{{version:y}}\n"
+                ),
+            ] {
+                for tail in &tails[..2] {
+                    let form = format!("{head}%description sub\n{tail}");
+                    let (changelog, package_hazard, include) = hazards(&spec(&form));
+                    assert!(
+                        changelog || package_hazard || include,
+                        "hazard for {form:?}"
+                    );
+                }
+            }
+            // Controls: a definition on a later line than the
+            // event stands certain; known class generation
+            // after the invocation cannot replace the
+            // ordinary target.
+            for form in [
+                format!(
+                    "{foo}Summary: x%{{foo}}\n{}Summary: x%{{version:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    setter("version")
+                ),
+                format!(
+                    "{}Summary: x%{{setter:y}}\n{foo}Summary: x%{{foo}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n",
+                    setter("setter")
+                ),
+            ] {
+                assert_eq!(hazards(&spec(&form)), (false, false, false), "{form:?}");
+            }
         }
     }
 
@@ -8687,7 +12813,10 @@ mod tests {
             None,
             false,
         );
-        // A conditional first source still takes index 0.
+        // A conditional first source still takes index 0
+        // for the glued judgement: SOURCE1 either holds
+        // the second source body or stands absent and
+        // expands literal, never empty.
         assert_line_hazards(
             "%if %{?x}\nSource: %{nil}\n%endif\nSource: x\n%description\n%{SOURCE0} %include f\n%{SOURCE1} %include f\n",
             5,
@@ -8870,77 +12999,78 @@ mod tests {
     fn parse_invocation_brace_forms() {
         // A value option after a flag takes the rest of the
         // cluster as its value.
-        let (present, positional, unknown) = parse_invocation("ab:", Some("-abVAL"), true);
+        let (present, positional, unknown) = parse_invocation("ab:", Some("-abVAL"), true, true);
         assert_eq!(present.get(&'a'), Some(&None));
         assert_eq!(present.get(&'b'), Some(&Some("VAL".to_owned())));
         assert!(positional.is_empty() && !unknown);
         // A flag cluster followed by a non-letter is unknown.
-        let (present, _, unknown) = parse_invocation("ab", Some("-ab1"), true);
+        let (present, _, unknown) = parse_invocation("ab", Some("-ab1"), true, true);
         assert!(present.contains_key(&'a') && present.contains_key(&'b'));
         assert!(unknown);
         // An option outside the spec is unknown, not present.
-        let (present, positional, unknown) = parse_invocation("a", Some("-z"), true);
+        let (present, positional, unknown) = parse_invocation("a", Some("-z"), true, true);
         assert!(present.is_empty() && positional.is_empty() && unknown);
         // Empty and whitespace brace arguments are one
         // positional; `--` alone is none, `-- rest` one.
-        let (_, positional, unknown) = parse_invocation("a", Some(""), true);
+        let (_, positional, unknown) = parse_invocation("a", Some(""), true, true);
         assert_eq!(positional, vec![String::new()]);
         assert!(!unknown);
-        let (_, positional, _) = parse_invocation("a", Some("  "), true);
+        let (_, positional, _) = parse_invocation("a", Some("  "), true, true);
         assert_eq!(positional, vec!["  ".to_owned()]);
-        let (_, positional, _) = parse_invocation("a", Some("--"), true);
+        let (_, positional, _) = parse_invocation("a", Some("--"), true, true);
         assert!(positional.is_empty());
-        let (_, positional, _) = parse_invocation("a", Some("--  rest here"), true);
+        let (_, positional, _) = parse_invocation("a", Some("--  rest here"), true, true);
         assert_eq!(positional, vec!["rest here".to_owned()]);
         // A non-option argument is one positional whole, and
         // an expansion in it makes options unknown unless it
         // is a known-empty form.
-        let (_, positional, unknown) = parse_invocation("a", Some("one two"), true);
+        let (_, positional, unknown) = parse_invocation("a", Some("one two"), true, true);
         assert_eq!(positional, vec!["one two".to_owned()]);
         assert!(!unknown);
-        let (_, _, unknown) = parse_invocation("a", Some("%{foo}"), true);
+        let (_, _, unknown) = parse_invocation("a", Some("%{foo}"), true, true);
         assert!(unknown);
-        let (_, _, unknown) = parse_invocation("a", Some("%{nil}"), true);
+        let (_, _, unknown) = parse_invocation("a", Some("%{nil}"), true, true);
         assert!(!unknown);
-        let (present, positional, unknown) = parse_invocation("a", None, true);
+        let (present, positional, unknown) = parse_invocation("a", None, true, true);
         assert!(present.is_empty() && positional.is_empty() && !unknown);
     }
 
     #[test]
     fn parse_invocation_plain_forms() {
         // Attached value after a flag in one token.
-        let (present, positional, unknown) = parse_invocation("ab:", Some("-abVAL pos"), false);
+        let (present, positional, unknown) =
+            parse_invocation("ab:", Some("-abVAL pos"), false, true);
         assert_eq!(present.get(&'a'), Some(&None));
         assert_eq!(present.get(&'b'), Some(&Some("VAL".to_owned())));
         assert_eq!(positional, vec!["pos".to_owned()]);
         assert!(!unknown);
         // Separate value token: an expansion value is unknown,
         // a known-empty spelling is not.
-        let (present, _, unknown) = parse_invocation("a:", Some("-a %foo"), false);
+        let (present, _, unknown) = parse_invocation("a:", Some("-a %foo"), false, true);
         assert_eq!(present.get(&'a'), Some(&Some("%foo".to_owned())));
         assert!(unknown);
         for empty in ["%{nil}", "%nil"] {
-            let (_, _, unknown) = parse_invocation("a:", Some(&format!("-a {empty}")), false);
+            let (_, _, unknown) = parse_invocation("a:", Some(&format!("-a {empty}")), false, true);
             assert!(!unknown, "{empty}");
         }
         // `--` stops option parsing; options permute past
         // positionals; a repeated option keeps its last value.
-        let (present, positional, _) = parse_invocation("a:b", Some("pos -b -- -a x"), false);
+        let (present, positional, _) = parse_invocation("a:b", Some("pos -b -- -a x"), false, true);
         assert_eq!(present.get(&'b'), Some(&None));
         assert!(!present.contains_key(&'a'));
         assert_eq!(
             positional,
             vec!["pos".to_owned(), "-a".to_owned(), "x".to_owned()]
         );
-        let (present, _, _) = parse_invocation("a:", Some("-a one -a two"), false);
+        let (present, _, _) = parse_invocation("a:", Some("-a one -a two"), false, true);
         assert_eq!(present.get(&'a'), Some(&Some("two".to_owned())));
         // A lone dash and a dash-digit token are positionals,
         // even when the spec names the digit.
-        let (present, positional, unknown) = parse_invocation("1", Some("- -1"), false);
+        let (present, positional, unknown) = parse_invocation("1", Some("- -1"), false, true);
         assert!(present.is_empty() && !unknown);
         assert_eq!(positional, vec!["-".to_owned(), "-1".to_owned()]);
         // An unknown option token stays positional.
-        let (present, positional, _) = parse_invocation("a", Some("-z pos"), false);
+        let (present, positional, _) = parse_invocation("a", Some("-z pos"), false, true);
         assert!(present.is_empty());
         assert_eq!(positional, vec!["-z".to_owned(), "pos".to_owned()]);
     }
@@ -8998,37 +13128,98 @@ mod tests {
         // including a nested brace in the value.
         assert_eq!(
             conditional_option("%{?-a:value}rest", true),
-            Some(('a', "value".to_owned(), 12))
+            Some(('a', "value".to_owned(), 12, false))
         );
         assert_eq!(
             conditional_option("%{?-a:value}rest", false),
-            Some(('a', String::new(), 12))
+            Some(('a', String::new(), 12, false))
         );
         assert_eq!(
             conditional_option("%{?-a:v{inner}w}rest", true),
-            Some(('a', "v{inner}w".to_owned(), 16))
+            Some(('a', "v{inner}w".to_owned(), 16, false))
         );
         // Negated spellings expand exactly when absent.
         for form in ["%{!-a:v}", "%{!?-a:v}", "%{?!-a:v}"] {
             assert_eq!(
-                conditional_option(form, false).map(|(_, value, _)| value),
+                conditional_option(form, false).map(|(_, value, _, _)| value),
                 Some("v".to_owned()),
                 "{form}"
             );
             assert_eq!(
-                conditional_option(form, true).map(|(_, value, _)| value),
+                conditional_option(form, true).map(|(_, value, _, _)| value),
                 Some(String::new()),
                 "{form}"
             );
         }
-        // No colon: expands to nothing either way.
-        assert_eq!(
-            conditional_option("%{?-a}", true),
-            Some(('a', String::new(), 6))
-        );
+        // No value, or an empty one: the positive form
+        // expands to the option as passed when present
+        // and to nothing when absent; the negated form
+        // expands to nothing either way (rpmspec 4.20.1).
+        for form in ["%{?-a}", "%{?-a:}"] {
+            assert_eq!(
+                conditional_option(form, true).map(|(_, value, _, _)| value),
+                Some("-a".to_owned()),
+                "{form}"
+            );
+            assert_eq!(
+                conditional_option(form, false).map(|(_, value, _, _)| value),
+                Some(String::new()),
+                "{form}"
+            );
+        }
+        for form in ["%{!-a}", "%{!-a:}", "%{!?-a}", "%{?!-a}"] {
+            assert_eq!(
+                conditional_option(form, false).map(|(_, value, _, _)| value),
+                Some(String::new()),
+                "{form}"
+            );
+        }
         // Not conditional option forms.
         for form in ["%{?a:v}", "%{-a:v}", "%{?-a:v", "%{?-1:v}", "plain"] {
             assert_eq!(conditional_option(form, true), None, "{form}");
+        }
+        // Narrowed bound: every suffix but none, a
+        // colon value, or whitespace is refused.
+        for form in [
+            "%{?-a*}",
+            "%{?-a*:}",
+            "%{?-a*:yes}",
+            "%{?-a**}",
+            "%{!?-a*}",
+            "%{?!-a*:yes}",
+            "%{!-a*}",
+            "%{?-a+}",
+            "%{?-a1}",
+        ] {
+            assert_eq!(conditional_option(form, true), None, "{form}");
+            assert_eq!(conditional_option(form, false), None, "{form}");
+        }
+        assert_eq!(
+            conditional_option("%{?-a }", true).map(|(_, value, _, _)| value),
+            Some("-a".to_owned())
+        );
+        assert_eq!(
+            conditional_option("%{?-a \t}", true).map(|(_, value, _, _)| value),
+            Some("-a".to_owned())
+        );
+        // Only a literal space first character is the
+        // modelled suffix: tab, CR, FF, VT, and LF
+        // first characters refuse (rpmspec 4.20.1
+        // expands them to nothing, option present or
+        // not, positive or negated).
+        for form in [
+            "%{?-a\t}",
+            "%{?-a\r}",
+            "%{?-a\u{c}}",
+            "%{?-a\u{b}}",
+            "%{?-a\n}",
+            "%{?-a\t }",
+            "%{!?-a\t}",
+            "%{?!-a\r}",
+            "%{!-a\t}",
+        ] {
+            assert_eq!(conditional_option(form, true), None, "{form:?}");
+            assert_eq!(conditional_option(form, false), None, "{form:?}");
         }
     }
 

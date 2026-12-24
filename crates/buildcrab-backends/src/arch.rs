@@ -94,24 +94,33 @@
 //! `echo ${z:-}{pkgrel=2,x}`, and a
 //! `printf -- $''{-v,pkgrel} 2` format assign nothing and
 //! stay modelled).
-//! Bash brace-expands before parameter expansion, but a
-//! literal fragment's unquoted value then word-splits on
-//! IFS and pathname-expands, so a literal default,
-//! alternate, or assign-default word in a consumed
-//! option-argument, `getopts` optstring, or `test`
-//! position whose value carries unquoted IFS whitespace
-//! or a glob metacharacter, or an assigning shape a
-//! non-default IFS could isolate (`pkgrel`, a judged
-//! special, or `-C` in a consumed position; `-v`, `-a`,
-//! or `-o` in a `test` position), refuses fail-closed
-//! (`read -p ${z:-*} x`, `read -p ${z:-prompt pkgrel}`,
-//! `mapfile -d ${z:-x -C} typeset`,
-//! `getopts ${z:-a pkgrel} -a`,
-//! `test ${z:- -v a[pkgrel=2]}`); a quoted fragment and
-//! quoted, escaped, or ANSI-C text inside the value stay
-//! modelled, as do `echo` and `printf --` fragment
-//! values and carried or computed values under the
-//! residual.
+//! Bash brace-expands before parameter expansion, but
+//! then word-splits the concatenated result of every
+//! part of a word on IFS and pathname-expands it, so a
+//! literal default, alternate, or assign-default word
+//! in a consumed option-argument, `getopts` optstring,
+//! or `test` position is judged on one joined skeleton
+//! over all its literal fragments plus the literal,
+//! quoted, ANSI-C, and translated parts between and
+//! around them: unquoted IFS whitespace or a glob
+//! metacharacter in a fragment value, a glob
+//! metacharacter in literal text joined to a fragment
+//! value, or an assigning shape a non-default IFS
+//! could isolate across a part boundary (`pkgrel`, a
+//! judged special, or `-C` in a consumed position;
+//! `-v`, `-a`, or `-o` in a `test` position) refuses
+//! fail-closed (`read -p ${z:-*} x`,
+//! `read -p ${z:-prompt,}${w:-pkgrel}`,
+//! `read -p ${z:-prompt,}pkgrel`,
+//! `mapfile -c 1 -d ${z:-x,}${w:--C} typeset`,
+//! `getopts ${z:-a,}${w:-pkgrel} x -a`,
+//! `test x = ${z:-x,}${w:--a} -v a[pkgrel=2]`); a
+//! quoted fragment, quoted, escaped, or ANSI-C text, a
+//! literal separator outside a fragment value, and a
+//! plain multi-fragment word (`read -p
+//! ${z:-pro}${w:-mpt} x`) stay modelled, as do `echo`
+//! and `printf --` fragment values and carried or
+//! computed values under the residual.
 //! A brace expansion past the scan's word or depth bound refuses
 //! fail-closed in every judged position, consumed option-argument,
 //! `getopts` optstring, and `test` operator and operand included,
@@ -1563,64 +1572,312 @@ enum FragmentValuePosition {
     Test,
 }
 
-/// Whether an unquoted literal default, alternate, or
-/// assign-default fragment in one raw word carries a
-/// value bash word-splits or pathname-expands into an
-/// assigning form in a consumed option-argument,
-/// `getopts` optstring, or `test` position: brace
-/// expansion runs before parameter expansion, but the
-/// fragment's unquoted value then splits on IFS and
-/// glob metacharacters in it pathname-expand
-/// (`read -p ${z:-*} x`, `read -p ${z:-prompt pkgrel}`,
-/// `test ${z:- -v a[pkgrel=2]}`), and a non-default IFS
-/// can isolate an assigning shape the value carries
-/// (`read -p ${z:-a,pkgrel}` with `IFS=,`). The scan
-/// does not split or expand the value whole, so such a
-/// word refuses fail-closed there; a quoted fragment,
-/// and quoted, escaped, or ANSI-C text inside the
-/// value, is literal and stays modelled, as does a
-/// carried or computed part under the residual named
-/// in `stamp_pkgrel`.
+/// Whether one raw word in a consumed option-argument,
+/// `getopts` optstring, or `test` position word-splits
+/// or pathname-expands into an assigning form through
+/// an unquoted literal default, alternate, or
+/// assign-default fragment: brace expansion runs before
+/// parameter expansion, but bash then word-splits the
+/// concatenated result of every part of the word, so
+/// the word is judged on one joined skeleton over all
+/// its literal fragments plus the literal, quoted,
+/// ANSI-C, and translated parts between and around
+/// them. A separator at one fragment's end isolating
+/// an assigning shape the next fragment or a literal
+/// suffix supplies (`read -p ${z:-prompt,}${w:-pkgrel}`,
+/// `read -p ${z:-prompt,}pkgrel`,
+/// `mapfile -c 1 -d ${z:-x,}${w:--C} typeset`,
+/// `test x = ${z:-x,}${w:--a} -v a[pkgrel=2]`), a shape
+/// split across parts (`read -p ${z:-prompt,pkg}${w:-rel}`),
+/// unquoted IFS whitespace or a glob metacharacter in a
+/// fragment value, and a glob metacharacter in literal
+/// text joined to a fragment value refuse fail-closed;
+/// a quoted fragment, quoted, escaped, or ANSI-C text,
+/// a literal separator outside a fragment value, a
+/// plain multi-fragment word (`read -p
+/// ${z:-pro}${w:-mpt} x`), and a carried or computed
+/// part under the residual named in `stamp_pkgrel`
+/// stay modelled.
 fn literal_fragment_value_assigns(raw: &str, position: FragmentValuePosition) -> bool {
+    let joined = joined_word_skeleton(raw);
+    if !joined.has_unquoted_fragment {
+        return false;
+    }
+    if joined.unlexable {
+        return true;
+    }
+    joined_skeleton_assigns(&joined.chars, position)
+}
+
+/// One character of a joined word skeleton: the
+/// character bash word-expands to, whether word
+/// splitting applies to it (an unquoted character of a
+/// literal fragment value), and whether pathname
+/// expansion applies to it (that, or an unquoted
+/// literal character of the word). A quoted, escaped,
+/// ANSI-C, or translated character carries neither; a
+/// carried or computed part is one placeholder
+/// character carrying neither, so a shape it could
+/// supply stays under the residual.
+type JoinedChar = (char, bool, bool);
+
+struct JoinedSkeleton {
+    chars: Vec<JoinedChar>,
+    has_unquoted_fragment: bool,
+    unlexable: bool,
+}
+
+/// The joined skeleton of one raw word, in word order.
+fn joined_word_skeleton(raw: &str) -> JoinedSkeleton {
     let bytes = raw.as_bytes();
+    let mut joined = JoinedSkeleton {
+        chars: Vec::new(),
+        has_unquoted_fragment: false,
+        unlexable: false,
+    };
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'\\' {
-            index += 1 + raw[index + 1..].chars().next().map_or(0, char::len_utf8);
+            match raw[index + 1..].chars().next() {
+                None => {
+                    joined.chars.push(('\\', false, false));
+                    index += 1;
+                }
+                Some('\n') => index += 2,
+                Some('\r') if bytes.get(index + 2) == Some(&b'\n') => index += 3,
+                Some(ch) => {
+                    joined.chars.push((ch, false, false));
+                    index += 1 + ch.len_utf8();
+                }
+            }
             continue;
         }
         let Some((kind, opener)) = span_opener(raw, index, false) else {
-            index += raw[index..].chars().next().map_or(1, char::len_utf8);
+            if bytes[index] == b'$' {
+                joined.chars.push(('\u{fffd}', false, false));
+                index += 1;
+                // A simple or special expansion is one
+                // carried part, its name included.
+                let name_len = raw[index..]
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+                index += if name_len > 0 {
+                    name_len
+                } else {
+                    raw[index..].chars().next().map_or(0, char::len_utf8)
+                };
+                continue;
+            }
+            let ch = raw[index..].chars().next().unwrap_or('\u{fffd}');
+            joined.chars.push((ch, false, true));
+            index += ch.len_utf8();
             continue;
         };
         let Some(end) = span_end(raw, index) else {
-            return false;
+            joined.unlexable = true;
+            break;
         };
-        if kind == SpanKind::Brace
-            && let Some(parts) = parse_parameter_expansion(raw, index, end)
-            && !parts.indirect
-            && !parts.length
-            && parts.name.0 != parts.name.1
-            && matches!(
-                parts.operator,
-                ExpansionOperator::Word | ExpansionOperator::Assign
-            )
-            && let Some((part_start, part_end)) = parts.part
-            && literal_word(&raw[part_start..part_end], 0).is_some()
-        {
-            match fragment_part_skeleton(&raw[part_start..part_end], 0) {
-                Some(skeleton) if fragment_skeleton_assigns(&skeleton, position) => {
-                    return true;
+        match kind {
+            SpanKind::Brace => {
+                let literal_part = parse_parameter_expansion(raw, index, end).and_then(|parts| {
+                    if parts.indirect
+                        || parts.length
+                        || parts.name.0 == parts.name.1
+                        || !matches!(
+                            parts.operator,
+                            ExpansionOperator::Word | ExpansionOperator::Assign
+                        )
+                    {
+                        return None;
+                    }
+                    let (part_start, part_end) = parts.part?;
+                    literal_word(&raw[part_start..part_end], 0).map(|_| (part_start, part_end))
+                });
+                match literal_part {
+                    Some((part_start, part_end)) => {
+                        joined.has_unquoted_fragment = true;
+                        match fragment_part_skeleton(&raw[part_start..part_end], 0) {
+                            Some(skeleton) => joined.chars.extend(
+                                skeleton
+                                    .into_iter()
+                                    .map(|(ch, unquoted)| (ch, unquoted, unquoted)),
+                            ),
+                            // A literal part the skeleton
+                            // cannot lex refuses fail-closed
+                            // rather than being judged as
+                            // one literal word.
+                            None => joined.unlexable = true,
+                        }
+                    }
+                    None => joined.chars.push(('\u{fffd}', false, false)),
                 }
-                Some(_) => {}
-                // A literal part the skeleton cannot lex
-                // refuses fail-closed rather than being
-                // judged as one literal word.
-                None => return true,
+            }
+            SpanKind::SingleQuote => {
+                joined.chars.extend(
+                    raw[index + opener..end - 1]
+                        .chars()
+                        .map(|ch| (ch, false, false)),
+                );
+            }
+            SpanKind::AnsiCQuote => {
+                joined.chars.extend(
+                    decode_ansi_c(&raw[index + opener..end - 1])
+                        .chars()
+                        .map(|ch| (ch, false, false)),
+                );
+            }
+            SpanKind::DoubleQuote => {
+                joined
+                    .chars
+                    .extend(double_quoted_joined_skeleton(&raw[index + opener..end - 1]));
+            }
+            SpanKind::Paren | SpanKind::Bracket | SpanKind::Backquote => {
+                joined.chars.push(('\u{fffd}', false, false));
             }
         }
-        let _ = opener;
         index = end;
+    }
+    joined
+}
+
+/// The characters of double-quoted or translated text
+/// in a joined word, all quoted: a nested literal
+/// fragment contributes its value's characters quoted,
+/// a carried or computed part one placeholder.
+fn double_quoted_joined_skeleton(text: &str) -> Vec<JoinedChar> {
+    let bytes = text.as_bytes();
+    let mut chars = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\'
+            && matches!(
+                bytes.get(index + 1),
+                Some(b'$' | b'`' | b'"' | b'\\' | b'\n')
+            )
+        {
+            if bytes[index + 1] != b'\n' {
+                chars.push((bytes[index + 1] as char, false, false));
+            }
+            index += 2;
+            continue;
+        }
+        let Some((kind, _opener)) = span_opener(text, index, true) else {
+            if bytes[index] == b'$' {
+                chars.push(('\u{fffd}', false, false));
+                index += 1;
+                let name_len = text[index..]
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+                index += if name_len > 0 {
+                    name_len
+                } else {
+                    text[index..].chars().next().map_or(0, char::len_utf8)
+                };
+                continue;
+            }
+            let ch = text[index..].chars().next().unwrap_or('\u{fffd}');
+            chars.push((ch, false, false));
+            index += ch.len_utf8();
+            continue;
+        };
+        let Some(end) = span_end(text, index) else {
+            chars.push(('\u{fffd}', false, false));
+            break;
+        };
+        let literal_part = if kind == SpanKind::Brace {
+            parse_parameter_expansion(text, index, end).and_then(|parts| {
+                if parts.indirect
+                    || parts.length
+                    || parts.name.0 == parts.name.1
+                    || !matches!(
+                        parts.operator,
+                        ExpansionOperator::Word | ExpansionOperator::Assign
+                    )
+                {
+                    return None;
+                }
+                let (part_start, part_end) = parts.part?;
+                literal_word(&text[part_start..part_end], 0).map(|_| (part_start, part_end))
+            })
+        } else {
+            None
+        };
+        match literal_part.and_then(|(part_start, part_end)| {
+            fragment_part_skeleton(&text[part_start..part_end], 0)
+        }) {
+            Some(skeleton) => {
+                chars.extend(
+                    skeleton
+                        .into_iter()
+                        .map(|(ch, _unquoted)| (ch, false, false)),
+                );
+            }
+            None => chars.push(('\u{fffd}', false, false)),
+        }
+        index = end;
+    }
+    chars
+}
+
+/// Whether one joined word skeleton splits or
+/// pathname-expands into an assigning form: unquoted
+/// IFS whitespace in a fragment value, a glob
+/// metacharacter pathname expansion applies to in a
+/// word carrying a split-subject character, or an
+/// assigning shape preceded by a split-subject
+/// character a non-default IFS could split on,
+/// wherever in the joined word each part sits.
+fn joined_skeleton_assigns(skeleton: &[JoinedChar], position: FragmentValuePosition) -> bool {
+    let any_split = skeleton.iter().any(|(_, split, _)| *split);
+    for (index, (ch, split, glob)) in skeleton.iter().enumerate() {
+        if *split && matches!(ch, ' ' | '\t' | '\n') {
+            return true;
+        }
+        if *glob && any_split {
+            if matches!(ch, '*' | '?') {
+                return true;
+            }
+            if *ch == '['
+                && skeleton[index + 1..]
+                    .iter()
+                    .any(|(next, _, _)| *next == ']')
+            {
+                return true;
+            }
+            if matches!(ch, '+' | '@' | '!')
+                && skeleton
+                    .get(index + 1)
+                    .is_some_and(|(next, _, next_glob)| *next == '(' && *next_glob)
+            {
+                return true;
+            }
+        }
+    }
+    let text: String = skeleton.iter().map(|(ch, _, _)| ch).collect();
+    let shapes: Vec<&str> = match position {
+        FragmentValuePosition::Consumed => {
+            let mut shapes = vec!["pkgrel", PROMPT_EVALUATED_NAME, "-C"];
+            shapes.extend(INTEGER_SPECIAL_NAMES);
+            shapes
+        }
+        FragmentValuePosition::Test => vec!["pkgrel", "-v", "-a", "-o"],
+    };
+    for shape in shapes {
+        let mut start = 0;
+        while let Some(found) = text[start..].find(shape) {
+            let at = start + found;
+            if at > 0 {
+                let previous = text[..at].chars().count() - 1;
+                if skeleton[previous].1 {
+                    return true;
+                }
+            }
+            start = at + shape.len();
+        }
     }
     false
 }
@@ -1759,53 +2016,51 @@ fn double_quoted_skeleton(text: &str, depth: usize) -> Option<Vec<(char, bool)>>
     Some(skeleton)
 }
 
-/// Whether one literal fragment value's skeleton
-/// splits or pathname-expands into an assigning form:
-/// unquoted IFS whitespace or a glob metacharacter, or
-/// an assigning shape preceded by an unquoted
-/// character a non-default IFS could split on.
-fn fragment_skeleton_assigns(skeleton: &[(char, bool)], position: FragmentValuePosition) -> bool {
-    for (index, (ch, unquoted)) in skeleton.iter().enumerate() {
-        if !unquoted {
-            continue;
+/// The shell words of one `[ ... ]` command's source
+/// text, split at top-level whitespace with quoted and
+/// expansion spans kept whole, so each word's joined
+/// skeleton is judged on its own parts and never
+/// across a word boundary.
+fn shell_words(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut words = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
         }
-        if matches!(ch, ' ' | '\t' | '\n' | '*' | '?') {
-            return true;
+        if index >= bytes.len() {
+            break;
         }
-        if *ch == '[' && skeleton[index + 1..].iter().any(|(next, _)| *next == ']') {
-            return true;
-        }
-        if matches!(ch, '+' | '@' | '!')
-            && skeleton
-                .get(index + 1)
-                .is_some_and(|(next, next_unquoted)| *next == '(' && *next_unquoted)
-        {
-            return true;
-        }
-    }
-    let text: String = skeleton.iter().map(|(ch, _)| ch).collect();
-    let shapes: Vec<&str> = match position {
-        FragmentValuePosition::Consumed => {
-            let mut shapes = vec!["pkgrel", PROMPT_EVALUATED_NAME, "-C"];
-            shapes.extend(INTEGER_SPECIAL_NAMES);
-            shapes
-        }
-        FragmentValuePosition::Test => vec!["pkgrel", "-v", "-a", "-o"],
-    };
-    for shape in shapes {
-        let mut start = 0;
-        while let Some(found) = text[start..].find(shape) {
-            let at = start + found;
-            if at > 0 {
-                let previous = text[..at].chars().count() - 1;
-                if skeleton[previous].1 {
-                    return true;
-                }
+        let start = index;
+        while index < bytes.len() && !bytes[index].is_ascii_whitespace() {
+            if bytes[index] == b'\\' {
+                index += 1 + text[index + 1..].chars().next().map_or(0, char::len_utf8);
+            } else if span_opener(text, index, false).is_some() {
+                index = span_end(text, index).unwrap_or(bytes.len());
+            } else {
+                index += text[index..].chars().next().map_or(1, char::len_utf8);
             }
-            start = at + shape.len();
         }
+        words.push(text[start..index].to_owned());
     }
-    false
+    words
+}
+
+/// Whether one `[ ... ]` word, judged on its
+/// brace-expanded forms the way a `test` word is,
+/// splits or pathname-expands into an assigning form
+/// through a literal fragment. A brace expansion past
+/// the bound carrying a literal fragment refuses
+/// fail-closed, as in a `test` position.
+fn bracket_word_fragment_assigns(raw: &str) -> bool {
+    match brace_expand_word(raw) {
+        Ok(Some(words)) => words
+            .iter()
+            .any(|word| literal_fragment_value_assigns(word, FragmentValuePosition::Test)),
+        Ok(None) => literal_fragment_value_assigns(raw, FragmentValuePosition::Test),
+        Err(()) => literal_fragment_word(raw),
+    }
 }
 
 /// The characters an ANSI-C quoted part word-expands
@@ -4584,15 +4839,13 @@ impl Scan<'_> {
                         .map(|child| self.text(*child))
                         .unwrap_or_default();
                     if opener == "["
-                        && (literal_fragment_value_assigns(
-                            self.text(node),
-                            FragmentValuePosition::Test,
-                        ) || extra_words.iter().any(|word| {
-                            literal_fragment_value_assigns(
-                                self.text(*word),
-                                FragmentValuePosition::Test,
-                            )
-                        }))
+                        && (shell_words(self.text(node))
+                            .iter()
+                            .any(|word| bracket_word_fragment_assigns(word))
+                            || self.merged_args(&extra_words).iter().any(|run| {
+                                let raw: String = run.iter().map(|word| self.text(*word)).collect();
+                                bracket_word_fragment_assigns(&raw)
+                            }))
                     {
                         return Err(self.refuse("assigned through an unmodelled test option"));
                     }
@@ -7442,24 +7695,33 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// `echo ${z:-}{pkgrel=2,x}`, and a
 /// `printf -- $''{-v,pkgrel} 2` format assign nothing and
 /// stay modelled).
-/// Bash brace-expands before parameter expansion, but a
-/// literal fragment's unquoted value then word-splits on
-/// IFS and pathname-expands, so a literal default,
-/// alternate, or assign-default word in a consumed
-/// option-argument, `getopts` optstring, or `test`
-/// position whose value carries unquoted IFS whitespace
-/// or a glob metacharacter, or an assigning shape a
-/// non-default IFS could isolate (`pkgrel`, a judged
-/// special, or `-C` in a consumed position; `-v`, `-a`,
-/// or `-o` in a `test` position), refuses fail-closed
-/// (`read -p ${z:-*} x`, `read -p ${z:-prompt pkgrel}`,
-/// `mapfile -d ${z:-x -C} typeset`,
-/// `getopts ${z:-a pkgrel} -a`,
-/// `test ${z:- -v a[pkgrel=2]}`); a quoted fragment and
-/// quoted, escaped, or ANSI-C text inside the value stay
-/// modelled, as do `echo` and `printf --` fragment
-/// values and carried or computed values under the
-/// residual.
+/// Bash brace-expands before parameter expansion, but
+/// then word-splits the concatenated result of every
+/// part of a word on IFS and pathname-expands it, so a
+/// literal default, alternate, or assign-default word
+/// in a consumed option-argument, `getopts` optstring,
+/// or `test` position is judged on one joined skeleton
+/// over all its literal fragments plus the literal,
+/// quoted, ANSI-C, and translated parts between and
+/// around them: unquoted IFS whitespace or a glob
+/// metacharacter in a fragment value, a glob
+/// metacharacter in literal text joined to a fragment
+/// value, or an assigning shape a non-default IFS
+/// could isolate across a part boundary (`pkgrel`, a
+/// judged special, or `-C` in a consumed position;
+/// `-v`, `-a`, or `-o` in a `test` position) refuses
+/// fail-closed (`read -p ${z:-*} x`,
+/// `read -p ${z:-prompt,}${w:-pkgrel}`,
+/// `read -p ${z:-prompt,}pkgrel`,
+/// `mapfile -c 1 -d ${z:-x,}${w:--C} typeset`,
+/// `getopts ${z:-a,}${w:-pkgrel} x -a`,
+/// `test x = ${z:-x,}${w:--a} -v a[pkgrel=2]`); a
+/// quoted fragment, quoted, escaped, or ANSI-C text, a
+/// literal separator outside a fragment value, and a
+/// plain multi-fragment word (`read -p
+/// ${z:-pro}${w:-mpt} x`) stay modelled, as do `echo`
+/// and `printf --` fragment values and carried or
+/// computed values under the residual.
 /// A brace expansion past the scan's word or depth bound refuses
 /// fail-closed in every judged position, consumed option-argument,
 /// `getopts` optstring, and `test` operator and operand included,
@@ -16777,16 +17039,23 @@ mod tests {
     fn release_stamp_refuses_literal_fragment_value_split_and_glob() {
         // Copy-and-mutate over the fragment-value bound:
         // brace expansion runs before parameter
-        // expansion, but a literal fragment's unquoted
-        // value then word-splits on IFS and
-        // pathname-expands, so a consumed
+        // expansion, but bash then word-splits the
+        // concatenated result of every part of a word
+        // on IFS and pathname-expands it, so a consumed
         // option-argument, `getopts` optstring, or
-        // `test` word carrying unquoted IFS whitespace,
-        // a glob metacharacter, or an assigning shape a
-        // non-default IFS could isolate refuses, while
-        // a quoted fragment, quoted or escaped text
-        // inside the value, a data position, and a
-        // carried or computed value stay modelled.
+        // `test` word is judged on one joined skeleton
+        // over all its literal fragments plus the
+        // literal, quoted, ANSI-C, and translated parts
+        // between and around them: unquoted IFS
+        // whitespace or a glob metacharacter in a
+        // fragment value, a glob metacharacter in
+        // literal text joined to a fragment value, or
+        // an assigning shape a non-default IFS could
+        // isolate across a part boundary refuses, while
+        // a quoted fragment, quoted or escaped text, a
+        // literal separator outside a fragment value, a
+        // plain multi-fragment word, a data position,
+        // and a carried or computed value stay modelled.
         let base = "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n";
         for (name, suffix, shape) in [
             (
@@ -17131,6 +17400,166 @@ mod tests {
                 "read",
             ),
             (
+                "read joined two fragments IFS shape",
+                "IFS=,\nread -p ${z:-prompt,}${w:-pkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "getopts joined two fragments IFS shape",
+                "IFS=,\ngetopts ${z:-a,}${w:-pkgrel} x -a\n",
+                "getopts",
+            ),
+            (
+                "mapfile callback joined two fragments",
+                "IFS=,\nmapfile -c 1 -d ${z:-x,}${w:--C} typeset <<<pkgrel=2\n",
+                "mapfile",
+            ),
+            (
+                "read shape split across fragments",
+                "IFS=,\nread -p ${z:-prompt,pkg}${w:-rel} <<<2\n",
+                "read",
+            ),
+            (
+                "mapfile callback split across fragments",
+                "IFS=,\nmapfile -c 1 -d ${z:-x,-}${w:-C} typeset <<<pkgrel=2\n",
+                "mapfile",
+            ),
+            (
+                "read quoted shape second fragment",
+                "IFS=,\nread -p ${z:-prompt,}${w:-'pkgrel'} <<<2\n",
+                "read",
+            ),
+            (
+                "read literal suffix shape",
+                "IFS=,\nread -p ${z:-prompt,}pkgrel <<<2\n",
+                "read",
+            ),
+            (
+                "read ansi-c suffix shape",
+                "IFS=,\nread -p ${z:-prompt,}$'pkgrel' <<<2\n",
+                "read",
+            ),
+            (
+                "read glob suffix shape",
+                "IFS=,\ntouch pkgrel\nread -p ${z:-prompt,}pkgre[l] <<<2\n",
+                "read",
+            ),
+            (
+                "read double-quoted suffix shape",
+                "IFS=,\nread -p ${z:-prompt,}\"pkgrel\" <<<2\n",
+                "read",
+            ),
+            (
+                "read single-quoted suffix shape",
+                "IFS=,\nread -p ${z:-prompt,}'pkgrel' <<<2\n",
+                "read",
+            ),
+            (
+                "read translated suffix shape",
+                "IFS=,\nread -p ${z:-prompt,}$\"pkgrel\" <<<2\n",
+                "read",
+            ),
+            (
+                "read double-quoted fragment suffix shape",
+                "IFS=,\nread -p ${z:-prompt,}\"${w:-pkgrel}\" <<<2\n",
+                "read",
+            ),
+            (
+                "read three fragments shape",
+                "IFS=,\nread -p ${z:-prompt,}${w:-pkg}${v:-rel} <<<2\n",
+                "read",
+            ),
+            (
+                "read nested second fragment shape",
+                "IFS=,\nread -p ${z:-prompt,}${w:-${v:-pkgrel}} <<<2\n",
+                "read",
+            ),
+            (
+                "read delimiter joined target shape",
+                "IFS=,\nread -d ${z:-x,}${w:-pkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "mapfile delimiter joined target shape",
+                "IFS=,\nmapfile -d ${z:-x,}${w:-pkgrel} <<<2\n",
+                "mapfile",
+            ),
+            (
+                "test conjunction across fragments",
+                "IFS=,\ntest x = ${z:-x,}${w:--a} ${v:--v} a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "bracket conjunction across fragments",
+                "IFS=,\n[ ${z:-x,}${w:--a} -v 'a[pkgrel=2]' ]\n",
+                "test",
+            ),
+            (
+                "test operator split across fragments",
+                "IFS=,\ntest x = ${z:-x,-}${w:-v} a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "brace consumed joined fragments",
+                "IFS=,\nread -p {${z:-prompt,},x}${w:-pkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "brace bracket joined fragments",
+                "IFS=,\n[ ${z:-x,}{-a,-o} -v 'a[pkgrel=2]' ]\n",
+                "test",
+            ),
+            (
+                "read glob star suffix",
+                "IFS=,\nread -p ${z:-prompt,}* <<<2\n",
+                "read",
+            ),
+            (
+                "read glob question suffix",
+                "IFS=,\nread -p ${z:-prompt,}pkgre? <<<2\n",
+                "read",
+            ),
+            (
+                "read glob class split across fragments",
+                "IFS=,\ntouch pkgrel\nread -p ${z:-prompt,pkgre[}${w:-l]} <<<2\n",
+                "read",
+            ),
+            (
+                "read prefix glob separator fragment",
+                "IFS=,\ntouch a pkgrel\nread -p [a-z]*${z:-,x} <<<2\n",
+                "read",
+            ),
+            (
+                "mapfile quantum callback joined fragments",
+                "IFS=,\nmapfile -c ${z:-1,}${w:--C} typeset <<<pkgrel=2\n",
+                "mapfile",
+            ),
+            (
+                "read second consumed joined fragments",
+                "IFS=,\nread -p prompt -d ${z:-x,}${w:-pkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "read special shape across boundary",
+                "IFS=,\nread -p ${z:-prompt,}${w:-PS4} <<<'${pkgrel=2}'\n",
+                "read",
+            ),
+            (
+                "read alternate joined fragments",
+                "z=1\nIFS=,\nread -p ${z:+prompt,}${w:-pkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "read assign joined fragments",
+                "IFS=,\nread -p ${z:=prompt,}${w:-pkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "getopts shape split across fragments",
+                "IFS=,\ngetopts ${z:-a,pkg}${w:-rel} x -a\n",
+                "getopts",
+            ),
+            (
                 "attached mapfile fragment split",
                 "mapfile -d${z:-x pkgrel} <<<2\n",
                 "mapfile",
@@ -17251,6 +17680,51 @@ mod tests {
             ),
             ("residual carried consumed", "read -p $x y <<<2\n"),
             ("residual computed consumed", "read -p $(printf x) y <<<2\n"),
+            (
+                "plain two fragment read prompt",
+                "read -p ${z:-pro}${w:-mpt} x <<<2\n",
+            ),
+            ("plain two fragment test", "test ${z:-x}${w:-y} = xy\n"),
+            (
+                "literal comma prefix fragment shape",
+                "IFS=,\nread -p prompt,${w:-pkgrel} x <<<2\n",
+            ),
+            (
+                "literal comma between fragments",
+                "IFS=,\nread -p ${z:-prompt},${w:-pkgrel} x <<<2\n",
+            ),
+            (
+                "quoted separator suffix shape",
+                "IFS=,\nread -p ${z:-'prompt,'}pkgrel x <<<2\n",
+            ),
+            (
+                "empty fragment shape prompt",
+                "read -p ${z:-}${w:-pkgrel} x <<<2\n",
+            ),
+            (
+                "literal prefix shape fragment",
+                "read -p pkg${z:-rel} x <<<2\n",
+            ),
+            (
+                "echo joined fragments",
+                "IFS=,\necho ${z:-prompt,}${w:-pkgrel}\n",
+            ),
+            (
+                "printf dashdash joined fragments",
+                "IFS=,\nprintf -- ${z:-x,}${w:--v} pkgrel 2\n",
+            ),
+            (
+                "bracket joined words plain",
+                "[ ${z:-x,} = ${w:-pkgrel} ]\n",
+            ),
+            (
+                "residual carried suffix separator",
+                "IFS=,\nread -p ${z:-prompt,}$x y <<<2\n",
+            ),
+            (
+                "residual computed suffix separator",
+                "IFS=,\nread -p ${z:-prompt,}$(printf x) y <<<2\n",
+            ),
             ("residual carried test", "test x = x $x\n"),
         ] {
             let pkgbuild = format!("{base}{suffix}");

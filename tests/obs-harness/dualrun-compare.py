@@ -56,14 +56,17 @@ arms on one instance (on a fresh instance stock settles at
 arm's re-upload of the same srcmd5 dispatches no settle
 build and its baseline lands at 4.1, for spec release 1):
 binary names, log Wrote markers, and the modelled
-meta fields carrying the incarnation (RELEASE, SOURCERPM, and
-own-package dependency EVRs) compare by normalized identity
-with the incarnation dropped, and the SRPM spec payload digest
+meta fields carrying the incarnation (rpm RELEASE,
+SOURCERPM, and own-package dependency EVRs; arch pkgver;
+deb Version) compare by normalized identity with the
+incarnation dropped, and the SRPM spec payload digest
 is dropped because the stamped spec carries that release.
-The incarnation itself is pinned per arm: every rpm in an arm
-shares one incarnation and it must agree with the _buildenv
-release/bcnt the scheduler assigned, so an engine rendering a
-release of its own choosing still diffs. Meta and payload
+The incarnation itself is pinned per arm: every stamped
+artifact in an arm shares one incarnation and it must
+agree with the _buildenv release/bcnt/versrel the
+scheduler assigned, and only that verified stamp drops
+out of the comparison, so an engine rendering a stamp
+of its own choosing still diffs. Meta and payload
 evidence pairs across arms by normalized identity, so a
 difference under a differing incarnation name cannot hide.
 Everything else -- result, failure shape, binary list including
@@ -768,12 +771,18 @@ def flatpak_bundle_parts(name):
     return app_id, version, release
 
 
-def normalized_flatpak_name(name):
-    """Bundle name with the scheduler release dropped."""
+def normalized_flatpak_name(name, stamp=None):
+    """Bundle name with the verified stamp dropped.
+
+    Only the arm's own scheduler stamp (the _buildenv
+    release, validated by buildenv_problems) drops: an
+    unverified or wrong suffix keeps the exact name and
+    diffs, never normalizes away.
+    """
     parts = flatpak_bundle_parts(name)
-    if parts is None:
+    if parts is None or not verified_stamp(parts[2], stamp):
         return name
-    return f"{parts[0]}-{parts[1]}.flatpak"
+    return f"{parts[0]}-{parts[1]}-incarnation.flatpak"
 
 
 def release_incarnation(release):
@@ -796,18 +805,135 @@ def release_incarnation(release):
     return None, release
 
 
-def normalized_rpm_name(name):
-    """Rpm filename with the scheduler incarnation dropped."""
+def verified_stamp(release, stamp):
+    """True when release is the arm's verified stamp.
+
+    The stamp is the _buildenv release of the same arm,
+    returned by the buildenv check only when that
+    evidence is problem-free; equality with a canonical
+    counter.bcnt is what licenses dropping it from a
+    name or meta line. Anything else compares exact.
+    """
+    return (
+        stamp is not None
+        and release == stamp
+        and release_incarnation(release)[0] is not None
+    )
+
+
+def normalized_rpm_name(name, stamp=None):
+    """Rpm filename with the verified stamp dropped."""
     parsed = parse_rpm_filename(name)
-    if parsed is None:
-        return name
-    counter, _bcnt = release_incarnation(parsed["release"])
-    if counter is None:
+    if parsed is None or not verified_stamp(
+            parsed["release"], stamp):
         return name
     return (
         f"{parsed['name']}-{parsed['version']}-incarnation"
         f".{parsed['arch']}.rpm"
     )
+
+
+def normalized_arch_name(name, stamp=None):
+    """Arch filename with the verified pkgrel stamp dropped.
+
+    The compression suffix stays in the identity: arms
+    producing .pkg.tar.zst and .pkg.tar.xz differ.
+    """
+    parsed = parse_arch_filename(name)
+    if parsed is None or not verified_stamp(
+            parsed["release"], stamp):
+        return name
+    suffix = name[name.rfind(".pkg.tar."):] if ".pkg.tar." in name else ""
+    return (
+        f"{parsed['name']}-{parsed['version']}-incarnation"
+        f"-{parsed['arch']}{suffix}"
+    )
+
+
+def deb_stamp_suffix(version):
+    """The +counter.bcnt stamp a deb version carries, or None.
+
+    A tagged .dsc stamps the changelog version as
+    <version>+<counter>.<bcnt>; an untagged deb version
+    carries no stamp and compares exact.
+    """
+    _base, plus, suffix = version.rpartition("+")
+    if plus and release_incarnation(suffix)[0] is not None:
+        return suffix
+    return None
+
+
+def normalized_deb_name(name, stamp=None):
+    """Deb/bookkeeping name with the verified stamp dropped."""
+    if stamp is None or "/" in name:
+        return name
+    match = re.fullmatch(
+        r"([^_]+)_([^_]+?)(_[^_]+)?"
+        r"(\.deb|\.dsc|\.changes|\.buildinfo"
+        r"|\.tar\.(?:xz|gz|bz2|zst))",
+        name,
+    )
+    if match is None:
+        return name
+    pkg_name, version, arch_part, suffix = match.groups()
+    if deb_stamp_suffix(version) != stamp:
+        return name
+    version = version[: -len(stamp) - 1] + "+incarnation"
+    return f"{pkg_name}_{version}{arch_part or ''}{suffix}"
+
+
+def normalized_binary_name(name, stamp=None):
+    """Binary identity: verified stamp dropped, else exact."""
+    fmt = binary_format(name)
+    if fmt == "flatpak":
+        return normalized_flatpak_name(name, stamp)
+    if fmt == "arch":
+        return normalized_arch_name(name, stamp)
+    if fmt == "rpm":
+        return normalized_rpm_name(name, stamp)
+    return normalized_deb_name(name, stamp)
+
+
+def stamped_artifacts(binaries):
+    """(name, version, release|None, stamp_required) rows.
+
+    One row per listed artifact whose filename carries a
+    scheduler release slot: rpm/arch always, flatpak
+    when RELEASE appended the suffix, deb only when a
+    tagged .dsc stamped the version. stamp_required
+    marks the formats whose modelled name always
+    carries the stamp, so a missing stamp beside an
+    incarnation _buildenv release is a mismatch, not
+    an unstamped build.
+    """
+    rows = []
+    for name in binaries:
+        fmt = binary_format(name)
+        if fmt == "rpm":
+            parsed = parse_rpm_filename(name)
+            if parsed is not None:
+                rows.append((name, parsed["version"],
+                             parsed["release"], True))
+        elif fmt == "arch":
+            parsed = parse_arch_filename(name)
+            if parsed is not None:
+                rows.append((name, parsed["version"],
+                             parsed["release"], True))
+        elif fmt == "flatpak":
+            parts = flatpak_bundle_parts(name)
+            if parts is not None:
+                rows.append((name, parts[1], parts[2], True))
+        elif fmt == "deb":
+            parsed = parse_deb_filename(name)
+            if parsed is not None:
+                suffix = deb_stamp_suffix(parsed["version"])
+                version = (
+                    parsed["version"][: -len(suffix) - 1]
+                    if suffix is not None
+                    else parsed["version"]
+                )
+                rows.append((name, version, suffix, False))
+    return rows
 
 
 def safe_binary_name(name):
@@ -1421,28 +1547,37 @@ def project_path_ok(text):
 
 
 def buildenv_problems(snap, expected):
-    """Shape errors in files/_buildenv; absent is no problem.
+    """Shape errors in files/_buildenv; absent is no problem."""
+    return buildenv_problems_and_stamp(snap, expected)[0]
+
+
+def buildenv_problems_and_stamp(snap, expected):
+    """(problems, verified stamp|None) for files/_buildenv.
 
     _buildenv compares by presence only (its content names the
     build host and time), but the content must still be the
     buildinfo document OBS serves for the expected identity
     (package/project/repository/arch, threaded from compare):
     garbage identical in both arms, or a plausible identity
-    for another cell, is broken evidence, not presence.
+    for another cell, is broken evidence, not presence. The
+    stamp is the scheduler release incarnation, returned
+    only when the whole document is problem-free: it is
+    the licence to drop that exact stamp from binary
+    names and meta lines, and nothing else drops.
     """
     if "_buildenv" not in snap["binaries"]:
-        return []
+        return [], None
     path = snap["dir"] / "files" / "_buildenv"
     try:
         data = read_regular_bytes(path)
     except (OSError, ValueError) as error:
-        return [f"_buildenv listed but unreadable: {error!r}"]
+        return [f"_buildenv listed but unreadable: {error!r}"], None
     root, problem = parse_xml_evidence(data, "_buildenv")
     if problem:
-        return [problem]
+        return [problem], None
     problems = []
     if root.tag != "buildinfo":
-        return [f"_buildenv root is {root.tag!r}, not buildinfo"]
+        return [f"_buildenv root is {root.tag!r}, not buildinfo"], None
     if set(root.attrib) != {"project", "repository", "package"}:
         problems.append(f"_buildenv attributes are unmodelled: {root.attrib!r}")
     else:
@@ -1579,24 +1714,20 @@ def buildenv_problems(snap, expected):
     # from two path projects).
     if len(bdep_names) != len(set(bdep_names)):
         problems.append("_buildenv bdep identities are duplicated")
-    # The scheduler-assigned release pins the arm: every rpm
-    # the arm produced carries exactly the _buildenv release,
-    # its incarnation is counter.bcnt, and versrel is the spec
-    # version-release. An engine rendering a release of its
-    # own choosing diffs here even though the incarnation
-    # drops out of the cross-arm comparison.
-    rpm_parsed = [
-        parsed for parsed in (
-            parse_rpm_filename(name) for name in snap["binaries"]
-        ) if parsed is not None
-    ]
-    if rpm_parsed and "release" in values:
-        releases = {parsed["release"] for parsed in rpm_parsed}
-        if releases != {values["release"]}:
-            problems.append(
-                f"_buildenv release {values['release']!r} does "
-                f"not match binary releases {sorted(releases)!r}"
-            )
+    # The scheduler-assigned release pins the arm: every
+    # stamped artifact the arm produced carries exactly
+    # the _buildenv release (rpm/arch release, flatpak
+    # suffix, deb +stamp), its incarnation is
+    # counter.bcnt, and versrel is the recipe
+    # version-counter. An engine rendering a stamp of
+    # its own choosing diffs here even though a verified
+    # stamp drops out of the cross-arm comparison. A
+    # format whose name always carries the stamp but
+    # lists none beside an incarnation release is the
+    # same mismatch; an unstamped deb (untagged .dsc)
+    # beside one is ordinary.
+    stamp = None
+    if "release" in values:
         counter, bcnt = release_incarnation(values["release"])
         if counter is not None and "bcnt" in values \
                 and values["bcnt"] != bcnt:
@@ -1604,10 +1735,42 @@ def buildenv_problems(snap, expected):
                 f"_buildenv bcnt {values['bcnt']!r} does not "
                 f"match release bcnt {bcnt!r}"
             )
-        if counter is not None and "versrel" in values:
+        rows = stamped_artifacts(snap["binaries"])
+        releases = {
+            release for _name, _version, release, _required
+            in rows if release is not None
+        }
+        missing = counter is not None and any(
+            release is None and required
+            for _name, _version, release, required in rows
+        )
+        # Rpm/arch names carry the release slot even when
+        # it is the plain recipe release, so their set
+        # must equal the _buildenv release outright;
+        # flatpak/deb stamps only have to agree when
+        # present (plus the missing-stamp rule above).
+        slotted = {
+            release
+            for name, _version, release, _required in rows
+            if binary_format(name) in ("rpm", "arch")
+        }
+        if (slotted and slotted != {values["release"]}) or (
+            releases and not releases <= {values["release"]}
+        ) or missing:
+            problems.append(
+                f"_buildenv release {values['release']!r} does "
+                f"not match binary releases {sorted(releases)!r}"
+            )
+        versrel_rows = [
+            row for row in rows
+            if binary_format(row[0]) != "deb"
+        ]
+        if counter is not None and "versrel" in values \
+                and versrel_rows:
             versrels = {
-                f"{parsed['version']}-{counter}"
-                for parsed in rpm_parsed
+                f"{version}-{counter}"
+                for _name, version, _release, _required
+                in versrel_rows
             }
             if versrels != {values["versrel"]}:
                 problems.append(
@@ -1615,7 +1778,9 @@ def buildenv_problems(snap, expected):
                     f"does not match version-counter "
                     f"{sorted(versrels)!r}"
                 )
-    return problems
+        if counter is not None and not problems:
+            stamp = values["release"]
+    return problems, stamp
 
 
 # The rpmlint check-time report shape: the exact header and
@@ -2879,7 +3044,7 @@ def payload_problems_and_rows(text, filename, package):
     return problems, rows
 
 
-def normalized_meta(text, filename, package):
+def normalized_meta(text, filename, package, stamp=None):
     """Meta text with the scheduler incarnation dropped.
 
     Only the modelled fields that carry the arm release
@@ -2890,10 +3055,8 @@ def normalized_meta(text, filename, package):
     other meta difference, still diffs.
     """
     parsed = parse_rpm_filename(filename)
-    if parsed is None:
-        return text
-    counter, _bcnt = release_incarnation(parsed["release"])
-    if counter is None:
+    if parsed is None or not verified_stamp(
+            parsed["release"], stamp):
         return text
     own_evr = f"{parsed['version']}-{parsed['release']}"
     norm_evr = f"{parsed['version']}-incarnation"
@@ -2903,7 +3066,7 @@ def normalized_meta(text, filename, package):
             line = "RELEASE incarnation"
         elif line.startswith("SOURCERPM "):
             line = "SOURCERPM " + normalized_rpm_name(
-                line[len("SOURCERPM "):]
+                line[len("SOURCERPM "):], stamp
             )
         elif line.startswith("CHANGELOG ") \
                 and line.endswith(f" - {own_evr}"):
@@ -2931,7 +3094,7 @@ def normalized_meta(text, filename, package):
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
 
-def normalized_payload_rows(rows, filename, package):
+def normalized_payload_rows(rows, filename, package, stamp=None):
     """Payload rows with the SRPM spec stamp dropped.
 
     The stamped spec in the source rpm carries the arm
@@ -2943,11 +3106,10 @@ def normalized_payload_rows(rows, filename, package):
     every other payload digest compares exact.
     """
     parsed = parse_rpm_filename(filename)
-    if parsed is None or not parsed["src"]:
+    if parsed is None or not parsed["src"] or not verified_stamp(
+            parsed["release"], stamp):
         return rows
     counter, bcnt = release_incarnation(parsed["release"])
-    if counter is None:
-        return rows
     out = []
     for row in rows:
         fields = row.split(" ")
@@ -2997,7 +3159,7 @@ def normalized_rpmlint(text):
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
 
-def canonical_markers(markers):
+def canonical_markers(markers, stamp=None):
     """Log markers for cross-arm comparison.
 
     Wrote names normalize by incarnation and the Wrote set
@@ -3005,7 +3167,8 @@ def canonical_markers(markers):
     sequence. Every other marker keeps its exact order.
     """
     wrote = sorted(
-        "wrote " + normalized_rpm_name(name.split(" ", 1)[1])
+        "wrote " + normalized_rpm_name(
+            name.split(" ", 1)[1], stamp)
         for name in markers if name.startswith("wrote ")
     )
     out = []
@@ -3370,6 +3533,14 @@ def arch_evidence_problems(extra):
     return problems
 
 
+def canonical_deb_field(key):
+    """Canonical spelling of a Debian control field name."""
+    return "-".join(
+        part[:1].upper() + part[1:].lower()
+        for part in key.split("-")
+    )
+
+
 def meta_identity_problems(fmt, name, text):
     """Identity problems for one binary's meta evidence.
 
@@ -3417,6 +3588,10 @@ def meta_identity_problems(fmt, name, text):
                 problems.append(f"deb meta line malformed: {line!r}")
                 continue
             key, value = match.groups()
+            # Field names are case-insensitive: a lowercase
+            # duplicate or reserved spelling is the same
+            # field, never a second one beside it.
+            key = canonical_deb_field(key)
             if key in ("Control-Meta", "Control-File", "Ar-Member"):
                 # Reserved evidence lines inside the primary
                 # segment are a forgery shape, not fields.
@@ -3532,8 +3707,8 @@ def meta_identity_problems(fmt, name, text):
     return problems
 
 
-def normalized_format_meta(fmt, text):
-    """Meta text minus the format's build-specific lines.
+def normalized_format_meta(fmt, text, stamp=None):
+    """Meta text minus build-specific lines and stamp.
 
     The deb/arch framing header reduces to its mode: its
     length and digest cover the primary segment including
@@ -3542,7 +3717,13 @@ def normalized_format_meta(fmt, text):
     them would diff exactly what the drop allows. The
     segment itself and the evidence lines compare as
     written; a malformed header compares verbatim and
-    diffs through the identity problems.
+    diffs through the identity problems. The verified
+    scheduler stamp drops from the modelled identity
+    lines only (arch pkgver and own-name dependency
+    EVRs, deb Version and own-name (= version)
+    dependencies); an unverified stamp, or a sibling
+    dependency at the stamped version, compares exact
+    and diffs rather than hiding.
     """
     if fmt in ("deb", "arch"):
         first, separator, rest = text.partition("\n")
@@ -3556,15 +3737,91 @@ def normalized_format_meta(fmt, text):
         if match is not None and separator:
             text = header_re[1].format(match.group(1)) + "\n" + rest
     drop = META_DROP_PREFIXES[fmt]
-    return "\n".join(
+    lines = [
         line
         for line in text.splitlines()
         if not any(line.startswith(prefix) for prefix in drop)
         and not (
+            fmt == "deb"
+            and canonical_deb_field(
+                line.split(":", 1)[0]) == "Installed-Size"
+            and ":" in line
+        )
+        and not (
             fmt == "arch" and ARCH_GENERATED_RE.fullmatch(line)
         )
         and (fmt != "arch" or line.strip())
-    )
+    ]
+    if stamp is None or release_incarnation(stamp)[0] is None:
+        return "\n".join(lines)
+    if fmt == "arch":
+        pkgname = next(
+            (line[len("pkgname = "):] for line in lines
+             if line.startswith("pkgname = ")),
+            None,
+        )
+        pkgver = next(
+            (line[len("pkgver = "):] for line in lines
+             if line.startswith("pkgver = ")),
+            None,
+        )
+        if pkgver is None or not pkgver.endswith(f"-{stamp}"):
+            return "\n".join(lines)
+        version = pkgver[: -len(stamp) - 1]
+        out = []
+        for line in lines:
+            if line == f"pkgver = {pkgver}":
+                line = f"pkgver = {version}-incarnation"
+            elif pkgname and line.split(" = ", 1)[0] in (
+                "depend", "optdepend", "provides",
+                "conflict", "replaces",
+            ) and line.endswith(
+                f" = {pkgname}={version}-{stamp}"
+            ):
+                line = line[: -len(stamp)] + "incarnation"
+            out.append(line)
+        return "\n".join(out)
+    if fmt == "deb":
+        fields = {}
+        for line in lines:
+            match = re.fullmatch(
+                r"([A-Za-z][A-Za-z0-9-]*): ?(.*)", line)
+            if match is not None:
+                fields.setdefault(
+                    canonical_deb_field(match.group(1)),
+                    match.group(2).strip(),
+                )
+        version = fields.get("Version", "")
+        package = fields.get("Package")
+        if not version.endswith(f"+{stamp}"):
+            return "\n".join(lines)
+        base = version[: -len(stamp) - 1]
+        spellings = {version, re.sub(r"^[0-9]+:", "", version)}
+        out = []
+        for line in lines:
+            match = re.fullmatch(
+                r"([A-Za-z][A-Za-z0-9-]*): ?(.*)", line)
+            key = (
+                canonical_deb_field(match.group(1))
+                if match is not None else None
+            )
+            if key == "Version" and match.group(2).strip() == version:
+                line = f"{match.group(1)}: {base}+incarnation"
+            elif package and key in (
+                "Depends", "Pre-Depends", "Recommends",
+                "Suggests", "Enhances", "Conflicts",
+                "Breaks", "Replaces", "Provides",
+            ):
+                for spelling in spellings:
+                    line = line.replace(
+                        f"{package} (= {spelling})",
+                        f"{package} (= "
+                        f"{spelling[: -len(stamp) - 1]}"
+                        f"+incarnation)",
+                    )
+            out.append(line)
+        return "\n".join(out)
+    return "\n".join(lines)
 
 
 # The one evidence-shape boundary: every rpm evidence kind is
@@ -4169,33 +4426,62 @@ def compare(
                     f"{label} binary {name!r} predates the rebuild "
                     f"request (stale evidence)"
                 )
-    # Binary identity drops the scheduler incarnation: the
-    # sequential arms rebuild at differing counter and bcnt
-    # for the same spec release. One arm carrying two
-    # incarnations, or
-    # two names normalizing to one identity, is broken
-    # evidence, not a pair to compare.
+    # Each arm's scheduler stamp is validated against its
+    # own _buildenv first: only that verified stamp drops
+    # from binary identity and meta lines below. The
+    # problems themselves append at their usual place
+    # after the per-binary evidence.
+    buildenv_by_label = {}
+    for label, snap in (("stock", stock), ("engine", engine)):
+        expected = {
+            "package": snap["result"].get("package") or package,
+            "project": project,
+            "repository": repository,
+            "arch": arch,
+            # Bdep arch spellings per backend, mapped from
+            # the fixture arch (deb arm64 on aarch64, never
+            # amd64 beside it).
+            "bdep_arches": bdep_arches(backend, arch),
+            "backend": backend,
+            # Bdep provenance projects: the corpus project,
+            # plus the auxiliary path project where the
+            # backend closure spans two sources. The aux
+            # names are single-sourced in corpus.sh
+            # (backend_aux_project); BACKEND_AUX_PROJECTS is
+            # the comparator copy test-shims.sh drift-checks
+            # against it.
+            "bdep_projects": (project,) + (
+                (BACKEND_AUX_PROJECTS[backend],)
+                if BACKEND_AUX_PROJECTS[backend]
+                else ()
+            ),
+        }
+        buildenv_by_label[label] = buildenv_problems_and_stamp(
+            snap, expected)
+    # Binary identity drops the verified scheduler stamp:
+    # the sequential arms rebuild at differing counter
+    # and bcnt for the same recipe release. One arm
+    # carrying two incarnations, or two names normalizing
+    # to one identity, is broken evidence, not a pair to
+    # compare.
     normalized = {}
     for label, snap in (("stock", stock), ("engine", engine)):
         incarnations = {
-            release_incarnation(parsed["release"])
-            for parsed in (
-                parse_rpm_filename(name)
-                for name in snap["binaries"]
-            ) if parsed is not None
+            release
+            for _name, _version, release, _required
+            in stamped_artifacts(snap["binaries"])
+            if release is not None
+            and release_incarnation(release)[0] is not None
         }
         if len(incarnations) > 1:
             diffs.append(
                 f"{label} binaries carry mixed release "
-                f"incarnations: {sorted(incarnations, key=str)!r}"
+                f"incarnations: {sorted(incarnations)!r}"
             )
+        stamp = buildenv_by_label[label][1]
         mapping = {}
         for name in snap["binaries"]:
-            key = (
-                normalized_flatpak_name(name)
-                if binary_format(name) == "flatpak"
-                else normalized_rpm_name(name)
-            )
+            key = normalized_binary_name(name, stamp)
             if key in mapping:
                 diffs.append(
                     f"{label} binaries {mapping[key]!r} and "
@@ -4333,11 +4619,13 @@ def compare(
                             f"{label} rpm {kind} shape error "
                             f"for {raw!r}: {problem}"
                         )
+                    stamp = buildenv_by_label[label][1]
                     parsed[label] = (
-                        normalized_meta(value, raw, package)
+                        normalized_meta(
+                            value, raw, package, stamp)
                         if kind == "meta"
                         else normalized_payload_rows(
-                            value, raw, package
+                            value, raw, package, stamp
                         )
                     )
                 if parsed["stock"] is None or parsed["engine"] is None:
@@ -4396,8 +4684,12 @@ def compare(
                     same = parsed["stock"] == parsed["engine"]
                 else:
                     same = normalized_format_meta(
-                        fmt, texts["stock"]
-                    ) == normalized_format_meta(fmt, texts["engine"])
+                        fmt, texts["stock"],
+                        buildenv_by_label["stock"][1],
+                    ) == normalized_format_meta(
+                        fmt, texts["engine"],
+                        buildenv_by_label["engine"][1],
+                    )
                 if not same:
                     diffs.append(f"{fmt} {kind} differs for {identity!r}")
         else:
@@ -4443,30 +4735,7 @@ def compare(
             )
 
     for label, snap in (("stock", stock), ("engine", engine)):
-        expected = {
-            "package": snap["result"].get("package") or package,
-            "project": project,
-            "repository": repository,
-            "arch": arch,
-            # Bdep arch spellings per backend, mapped from
-            # the fixture arch (deb arm64 on aarch64, never
-            # amd64 beside it).
-            "bdep_arches": bdep_arches(backend, arch),
-            "backend": backend,
-            # Bdep provenance projects: the corpus project,
-            # plus the auxiliary path project where the
-            # backend closure spans two sources. The aux
-            # names are single-sourced in corpus.sh
-            # (backend_aux_project); BACKEND_AUX_PROJECTS is
-            # the comparator copy test-shims.sh drift-checks
-            # against it.
-            "bdep_projects": (project,) + (
-                (BACKEND_AUX_PROJECTS[backend],)
-                if BACKEND_AUX_PROJECTS[backend]
-                else ()
-            ),
-        }
-        for problem in buildenv_problems(snap, expected):
+        for problem in buildenv_by_label[label][0]:
             diffs.append(f"{label} {problem}")
         if backend == "rpm":
             for problem in ccache_archive_problems(snap):
@@ -4513,11 +4782,14 @@ def compare(
         diffs.append("stock log has no stage markers")
     if eres.get("result_code") != "unresolvable" and not emarkers:
         diffs.append("engine log has no stage markers")
-    if canonical_markers(smarkers) != canonical_markers(emarkers):
+    stock_markers = canonical_markers(
+        smarkers, buildenv_by_label["stock"][1])
+    engine_markers = canonical_markers(
+        emarkers, buildenv_by_label["engine"][1])
+    if stock_markers != engine_markers:
         diffs.append(
-            f"log markers differ: stock "
-            f"{canonical_markers(smarkers)!r} engine "
-            f"{canonical_markers(emarkers)!r}"
+            f"log markers differ: stock {stock_markers!r} "
+            f"engine {engine_markers!r}"
         )
     # The Wrote names carry the arm's one main Name variant
     # whatever the result: a log that wrote the other

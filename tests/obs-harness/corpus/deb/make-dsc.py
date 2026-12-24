@@ -36,6 +36,38 @@ SECTION_RE = re.compile(r"(?:[a-z][a-z0-9-]*/)?[a-z0-9][a-z0-9-]*")
 PRIORITIES = {"required", "important", "standard", "optional",
               "extra"}
 ARCHITECTURE_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+FIELD_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
+# Debian field names are case-insensitive; the canonical
+# spelling is the one mapping duplicate detection,
+# paragraph classification, and validation all share, so
+# a lowercase section: cannot hide beside Section:.
+CANONICAL_FIELDS = {
+    "source": "Source",
+    "package": "Package",
+    "maintainer": "Maintainer",
+    "standards-version": "Standards-Version",
+    "build-depends": "Build-Depends",
+    "build-depends-indep": "Build-Depends-Indep",
+    "build-depends-arch": "Build-Depends-Arch",
+    "section": "Section",
+    "priority": "Priority",
+    "architecture": "Architecture",
+    "description": "Description",
+    "homepage": "Homepage",
+}
+
+
+def canonical_field(key):
+    """Canonical Debian field name for key, or None."""
+    if not FIELD_RE.fullmatch(key):
+        return None
+    return CANONICAL_FIELDS.get(
+        key.lower(),
+        "-".join(
+            part[:1].upper() + part[1:].lower()
+            for part in key.split("-")
+        ),
+    )
 
 
 def tarball_bytes(src):
@@ -133,11 +165,12 @@ def control_fields(src):
                 (paragraph[last_key] + " " + line.strip()).split()
             )
         elif ":" in line:
-            key, value = line.split(":", 1)
-            key = key.strip()
-            if not key or key in paragraph:
+            raw_key, value = line.split(":", 1)
+            key = canonical_field(raw_key.strip())
+            if key is None or key in paragraph:
                 raise ValueError(
-                    f"debian/control duplicate or empty field {key!r}"
+                    "debian/control duplicate or malformed "
+                    f"field {raw_key.strip()!r}"
                 )
             paragraph[key] = value.strip()
             last_key = key

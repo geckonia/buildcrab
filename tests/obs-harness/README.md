@@ -395,9 +395,11 @@ modelled meta fields carrying the incarnation compare
 normalized, the SRPM spec digest drops and its size
 compares with the incarnation digits removed (the stamped
 spec carries the incarnation), and the incarnation itself
-is pinned per arm against the `_buildenv` release/bcnt the
-scheduler assigned, so an engine rendering a release of its
-own choosing still diffs. The
+is pinned per arm against the `_buildenv`
+release/bcnt/versrel the scheduler assigned, and only
+that verified stamp (rpm/arch release, flatpak suffix,
+deb `+stamp`) drops out of the comparison, so an engine
+rendering a stamp of its own choosing still diffs. The
 `_statistics` download subtree is worker cache state
 between the arms, domain-checked per arm but not
 shape-compared. Meta and payload pair across arms by

@@ -77,11 +77,14 @@ echo "worker-entry: init_buildsystem shim: $statedir/build/init_buildsystem"
 echo "worker-entry: mknod shim: $statedir/build/mknod"
 
 # bubblewrap cannot create a user namespace inside the
-# build-root chroot; bind the shim installer over
-# call-flatpak-builder (see call-flatpak-builder-shim.sh).
-# The recipe calls $BUILD_DIR/call-flatpak-builder and
-# BUILD_DIR is /usr/lib/build, not this directory, so a
-# symlink here would never be reached.
+# build-root chroot; on the flatpak leg bind the shim
+# installer over call-flatpak-builder (see
+# call-flatpak-builder-shim.sh). The recipe calls
+# $BUILD_DIR/call-flatpak-builder and BUILD_DIR is
+# /usr/lib/build, not this directory, so a symlink here
+# would never be reached. The helper is a flatpak-only
+# prerequisite: rpm/deb/arch workers start without it,
+# and a missing helper fails only the flatpak leg.
 # A second run in the same mount namespace must not copy
 # the already-bound shim over the preserved stock binary
 # or stack another bind: the shim would then exec itself.
@@ -92,17 +95,34 @@ call_flatpak_builder_bound() {
     awk -v target="$1" '$5 == target { found = 1 }
         END { exit(found ? 0 : 1) }' "$2"
 }
-if call_flatpak_builder_bound \
-        /usr/lib/build/call-flatpak-builder \
-        /proc/self/mountinfo; then
-    echo "worker-entry: call-flatpak-builder shim already bound; stock copy preserved"
-else
-    install -D -m 0755 /usr/lib/build/call-flatpak-builder \
-        /usr/local/lib/call-flatpak-builder-stock
-    mount --bind /harness/call-flatpak-builder-shim.sh \
-        /usr/lib/build/call-flatpak-builder
-    echo "worker-entry: call-flatpak-builder shim bound over /usr/lib/build/call-flatpak-builder"
-fi
+install_call_flatpak_builder_shim() {
+    # $1 = backend, $2 = target, $3 = stock copy,
+    # $4 = shim, $5 = mountinfo to read.
+    case "$1" in
+        flatpak) ;;
+        rpm|deb|arch)
+            echo "worker-entry: call-flatpak-builder shim not needed for $1 backend"
+            return 0
+            ;;
+        *)
+            echo "worker-entry: unknown backend $1" >&2
+            return 1
+            ;;
+    esac
+    if call_flatpak_builder_bound "$2" "$5"; then
+        echo "worker-entry: call-flatpak-builder shim already bound; stock copy preserved"
+    else
+        install -D -m 0755 "$2" "$3" || return 1
+        mount --bind "$4" "$2" || return 1
+        echo "worker-entry: call-flatpak-builder shim bound over $2"
+    fi
+}
+install_call_flatpak_builder_shim \
+    "${FIXTURE_BACKEND:-rpm}" \
+    /usr/lib/build/call-flatpak-builder \
+    /usr/local/lib/call-flatpak-builder-stock \
+    /harness/call-flatpak-builder-shim.sh \
+    /proc/self/mountinfo
 
 chown -R obsrun:obsrun /srv/obs/run/
 exec /obs/src/backend/bs_worker --hardstatus \

@@ -29,6 +29,9 @@ services:
       # worker-entry.sh and capture-shim.sh).
       BUILD_ENGINE: ${BUILD_ENGINE:-}
       ENGINE_TARGET: ${ENGINE_TARGET:-}
+      # Selected backend: worker-entry installs the
+      # call-flatpak-builder shim only on the flatpak leg.
+      FIXTURE_BACKEND: ${FIXTURE_BACKEND:-rpm}
     depends_on:
       - backend
     command: /bin/bash /harness/worker-entry.sh

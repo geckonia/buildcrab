@@ -1912,8 +1912,11 @@ class _Body:
             rest = rest[end:]
         if not rest:
             return
+        # The first = is the assignment operator:
+        # ${depends==evil} assigns =evil when depends
+        # is unset, it is not a comparison.
         assign = re.match(r"(:?\+=|:=|=)", rest)
-        if assign is not None and not rest.startswith("=="):
+        if assign is not None:
             if name in METADATA_KEYS:
                 raise _Refuse(f"{name} assignment")
             raw_value = rest[assign.end():]
@@ -1985,7 +1988,9 @@ class _Body:
         if rest.startswith("+="):
             append = True
             value = rest[2:]
-        elif rest.startswith("=") and not rest.startswith("=="):
+        elif rest.startswith("="):
+            # depends==evil assigns =evil: the first =
+            # is the delimiter, the rest is the value.
             value = rest[1:]
         else:
             return None
@@ -4058,6 +4063,17 @@ def srcinfo_fields(text):
     return base, packages, per_package
 
 
+def read_preserving_newlines(path):
+    """File text with line endings untranslated.
+
+    The newline keyword on Path.read_text is 3.13+ and the
+    workflow invokes unpinned python3, so read through
+    open(newline="") for the same bytes on 3.12.
+    """
+    with path.open(newline="") as handle:
+        return handle.read()
+
+
 def check(package):
     directory = HERE / package
     # The pair is checked-in regular files: a symlinked
@@ -4076,10 +4092,10 @@ def check(package):
             return False
     try:
         pkgbuild, overrides = pkgbuild_fields(
-            (directory / "PKGBUILD").read_text(newline="")
+            read_preserving_newlines(directory / "PKGBUILD")
         )
         base, packages, per_package = srcinfo_fields(
-            (directory / ".SRCINFO").read_text(newline="")
+            read_preserving_newlines(directory / ".SRCINFO")
         )
     except (OSError, ValueError) as error:
         print(f"check-srcinfo: {package}: {error}", file=sys.stderr)

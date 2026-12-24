@@ -984,6 +984,14 @@ if grep -nE '^[[:space:]]*(rpm|python3|grep|find|cat|tail|head|sort|cut|awk) ' \
     "$HARNESS_DIR/stand-up.sh"; then
     fail_test "unbounded evidence read outside budget_run_bounded"
 fi
+# The same read inside a command substitution is just as
+# unbounded; budget_run_bounded substitutions do not match.
+if grep -nE '\$\((rpm|python3|grep|find|cat|tail|head|sort|cut|awk) ' \
+    "$HARNESS_DIR/run-harness.sh" \
+    "$HARNESS_DIR/provision-fixture.sh" \
+    "$HARNESS_DIR/stand-up.sh"; then
+    fail_test "unbounded evidence read in command substitution"
+fi
 grep -q 'budget_run_bounded 60 rpm -qp' "$HARNESS_DIR/run-harness.sh" \
     || fail_test "snapshot rpm queries are not budget-bounded"
 grep -q "budget_run_bounded \"\$BUDGET_MAX_SECONDS\" python3" \
@@ -1484,7 +1492,7 @@ run_provision_stub() {
         fail_test "stubbed $1 provision failed"
     fi
 }
-full_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-c' code='succeeded'/><status package='buildcrab-python' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/></result></resultlist>"
+full_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-c' code='succeeded'/><status package='buildcrab-python' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/><status package='buildcrab-baselibs' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/></result></resultlist>"
 run_provision_stub full "$full_result" "$tmp/prov-full"
 config_body="$(provision_body "$tmp/prov-full" /source/buildcrab:stage2/_config)" \
     || fail_test "full provision sent no _config"
@@ -1509,7 +1517,14 @@ for upload in buildcrab-sccache.spec buildcrab-sccache.changes \
     cmp "$HARNESS_DIR/$upload" "$upload_body" \
         || fail_test "full $upload body differs from the corpus file"
 done
-for meta_pkg in buildcrab-flavor buildcrab-sccache buildcrab-genbuildreqs; do
+for upload in buildcrab-baselibs.spec buildcrab-baselibs.changes \
+        baselibs.conf; do
+    upload_body="$(provision_body "$tmp/prov-full" "/source/buildcrab:stage2/buildcrab-baselibs/$upload")" \
+        || fail_test "full provision sent no $upload"
+    cmp "$HARNESS_DIR/corpus/baselibs/$upload" "$upload_body" \
+        || fail_test "full $upload body differs from the corpus file"
+done
+for meta_pkg in buildcrab-flavor buildcrab-sccache buildcrab-baselibs buildcrab-genbuildreqs; do
     provision_body "$tmp/prov-full" \
         "/source/buildcrab:stage2/$meta_pkg/_meta" > /dev/null \
         || fail_test "full provision sent no _meta for $meta_pkg"
@@ -1524,7 +1539,7 @@ config_body="$(provision_body "$tmp/prov-smoke" /source/buildcrab:stage2/_config
     || fail_test "smoke provision sent no _config"
 cmp "$tmp/tumbleweed.conf" "$config_body" \
     || fail_test "smoke _config is not the unmodified Tumbleweed config"
-if grep -rq '_multibuild\|buildcrab-flavor\|buildcrab-sccache\|buildcrab-genbuildreqs' \
+if grep -rq '_multibuild\|buildcrab-flavor\|buildcrab-sccache\|buildcrab-baselibs\|buildcrab-genbuildreqs' \
         "$tmp/prov-smoke" --include='*.url'; then
     fail_test "smoke provision sent full-tier package requests"
 fi
@@ -1542,6 +1557,9 @@ cp "$HARNESS_DIR/provision-fixture.sh" \
     "$HARNESS_DIR/fixture_model.py" \
     "$HARNESS_DIR"/*.spec "$HARNESS_DIR"/*.changes \
     "$tmp/prov-missing-harness/"
+mkdir -p "$tmp/prov-missing-harness/corpus"
+cp -R "$HARNESS_DIR/corpus/baselibs" \
+    "$tmp/prov-missing-harness/corpus/"
 for bad_case in missing directory wrong-flavor empty unreadable; do
     case "$bad_case" in
         missing) ;;
@@ -1967,6 +1985,177 @@ for exact_case in extra-flavor duplicate-flavor junk-multibuild \
             ;;
     esac
 done
+
+# Fixture provisioning uploads each corpus package from its
+# corpus directory when it has one and from beside the script
+# otherwise, baselibs.conf included; a baselibs package
+# without its config refuses instead of silently skipping
+# the upload that makes the fixture exercise generation.
+sed -n -e '/^fixture_package_dir() {/,/^}/p' \
+    -e '/^is_baselibs_package() {/,/^}/p' \
+    -e '/^check_baselibs_conf() {/,/^}/p' \
+    -e '/^provision_fixture_package() {/,/^}/p' \
+    "$HARNESS_DIR/provision-fixture.sh" > "$tmp/provision-package.sh"
+[ -s "$tmp/provision-package.sh" ] \
+    || fail_test "provision-fixture.sh has no provision_fixture_package"
+provision_case() {
+    # $1 = package, $2 = script dir, $3 = record file;
+    # curl_bounded records argv and uploaded file content,
+    # failing on a missing upload file as curl does.
+    (
+        # shellcheck disable=SC2034 # read by the extracted function
+        SCRIPT_DIR="$2"
+        # shellcheck disable=SC2034
+        BASE_URL="http://127.0.0.1:9"
+        # shellcheck disable=SC2034
+        PROJECT="buildcrab:stage2"
+        auth=(-u "Admin:opensuse")
+        record="$3"
+        # shellcheck disable=SC2329 # invoked by the extracted function
+        curl_bounded() {
+            shift
+            printf '%s\n' "$*" >> "$record"
+            local arg data=""
+            for arg in "$@"; do
+                case "$arg" in
+                    @*) data="${arg#@}" ;;
+                esac
+            done
+            if [ "$data" = "-" ]; then
+                cat >> "$record"
+            elif [ -n "$data" ]; then
+                [ -f "$data" ] || return 26
+                cat "$data" >> "$record"
+            fi
+        }
+        # shellcheck disable=SC1091
+        . "$tmp/provision-package.sh"
+        provision_fixture_package "$1"
+    )
+}
+: > "$tmp/provision-baselibs.record"
+provision_case buildcrab-baselibs "$HARNESS_DIR" \
+    "$tmp/provision-baselibs.record" \
+    || fail_test "provisioning buildcrab-baselibs failed"
+grep -q -- "--data-binary @$HARNESS_DIR/corpus/baselibs/buildcrab-baselibs.spec http://127.0.0.1:9/source/buildcrab:stage2/buildcrab-baselibs/buildcrab-baselibs.spec" \
+    "$tmp/provision-baselibs.record" \
+    || fail_test "baselibs spec not uploaded from corpus/baselibs"
+grep -q -- "--data-binary @$HARNESS_DIR/corpus/baselibs/buildcrab-baselibs.changes http://127.0.0.1:9/source/buildcrab:stage2/buildcrab-baselibs/buildcrab-baselibs.changes" \
+    "$tmp/provision-baselibs.record" \
+    || fail_test "baselibs changes not uploaded from corpus/baselibs"
+grep -q -- "--data-binary @$HARNESS_DIR/corpus/baselibs/baselibs.conf http://127.0.0.1:9/source/buildcrab:stage2/buildcrab-baselibs/baselibs.conf" \
+    "$tmp/provision-baselibs.record" \
+    || fail_test "baselibs.conf not uploaded"
+grep -qx "targettype 32bit buildcrab-baselibs" \
+    "$tmp/provision-baselibs.record" \
+    || fail_test "uploaded baselibs.conf content differs"
+: > "$tmp/provision-hello.record"
+provision_case buildcrab-hello "$HARNESS_DIR" \
+    "$tmp/provision-hello.record" \
+    || fail_test "provisioning buildcrab-hello failed"
+grep -q -- "--data-binary @$HARNESS_DIR/buildcrab-hello.spec http://127.0.0.1:9/source/buildcrab:stage2/buildcrab-hello/buildcrab-hello.spec" \
+    "$tmp/provision-hello.record" \
+    || fail_test "hello spec not uploaded from the flat fallback"
+grep -q -- "--data-binary @$HARNESS_DIR/buildcrab-hello.changes http://127.0.0.1:9/source/buildcrab:stage2/buildcrab-hello/buildcrab-hello.changes" \
+    "$tmp/provision-hello.record" \
+    || fail_test "hello changes not uploaded from the flat fallback"
+if grep -q "baselibs.conf" "$tmp/provision-hello.record"; then
+    fail_test "flat package uploaded a baselibs.conf"
+fi
+mkdir -p "$tmp/fake-harness/corpus/baselibs"
+cp "$HARNESS_DIR/corpus/baselibs/buildcrab-baselibs.spec" \
+    "$HARNESS_DIR/corpus/baselibs/buildcrab-baselibs.changes" \
+    "$tmp/fake-harness/corpus/baselibs/"
+: > "$tmp/provision-missing.record"
+if provision_case buildcrab-baselibs "$tmp/fake-harness" \
+    "$tmp/provision-missing.record" 2>"$tmp/provision-missing.err"; then
+    fail_test "missing baselibs.conf silently skipped"
+fi
+grep -q "baselibs.conf" "$tmp/provision-missing.err" \
+    || fail_test "missing baselibs.conf refusal does not name it"
+# Wrong baselibs.conf content refuses before any upload: a
+# typo in the target or the fixture name names no built
+# package, so both arms could do nothing and agree.
+for wrong_conf in "targettype 32bit buildcrab-baselib" \
+        "targettype 64bit buildcrab-baselibs" \
+        "targettype 32bit buildcrab-baselibs extra" ""; do
+    printf '%s\n' "$wrong_conf" \
+        > "$tmp/fake-harness/corpus/baselibs/baselibs.conf"
+    : > "$tmp/provision-wrong.record"
+    if provision_case buildcrab-baselibs "$tmp/fake-harness" \
+        "$tmp/provision-wrong.record" 2>"$tmp/provision-wrong.err"; then
+        fail_test "wrong baselibs.conf '$wrong_conf' provisioned"
+    fi
+    [ ! -s "$tmp/provision-wrong.record" ] \
+        || fail_test "wrong baselibs.conf '$wrong_conf' uploaded before refusing"
+    grep -q "baselibs.conf" "$tmp/provision-wrong.err" \
+        || fail_test "wrong baselibs.conf refusal does not name it"
+done
+# An unreadable baselibs.conf refuses as a read failure,
+# never as wrong content: the two need different fixes,
+# and the read draws from the provisioning budget like
+# every other fixture read.
+if [ "$(id -u)" -ne 0 ]; then
+    printf '%s\n' "targettype 32bit buildcrab-baselibs" \
+        > "$tmp/fake-harness/corpus/baselibs/baselibs.conf"
+    chmod 000 "$tmp/fake-harness/corpus/baselibs/baselibs.conf"
+    : > "$tmp/provision-unreadable.record"
+    if provision_case buildcrab-baselibs "$tmp/fake-harness" \
+        "$tmp/provision-unreadable.record" \
+        2>"$tmp/provision-unreadable.err"; then
+        chmod 644 "$tmp/fake-harness/corpus/baselibs/baselibs.conf"
+        fail_test "unreadable baselibs.conf provisioned"
+    fi
+    chmod 644 "$tmp/fake-harness/corpus/baselibs/baselibs.conf"
+    [ ! -s "$tmp/provision-unreadable.record" ] \
+        || fail_test "unreadable baselibs.conf uploaded before refusing"
+    grep -q "could not read baselibs.conf" \
+        "$tmp/provision-unreadable.err" \
+        || fail_test "unreadable baselibs.conf refusal is not a read failure"
+    if grep -q "does not name the expected" \
+        "$tmp/provision-unreadable.err"; then
+        fail_test "unreadable baselibs.conf reported as wrong content"
+    fi
+fi
+# A baselibs.conf that is not a regular file (directory,
+# fifo) refuses naming that, never as missing, and never
+# blocks on reading it.
+for not_regular in directory fifo; do
+    rm -f "$tmp/fake-harness/corpus/baselibs/baselibs.conf"
+    if [ "$not_regular" = directory ]; then
+        mkdir "$tmp/fake-harness/corpus/baselibs/baselibs.conf"
+    else
+        mkfifo "$tmp/fake-harness/corpus/baselibs/baselibs.conf"
+    fi
+    : > "$tmp/provision-not-regular.record"
+    if provision_case buildcrab-baselibs "$tmp/fake-harness" \
+        "$tmp/provision-not-regular.record" \
+        2>"$tmp/provision-not-regular.err"; then
+        fail_test "$not_regular baselibs.conf provisioned"
+    fi
+    [ ! -s "$tmp/provision-not-regular.record" ] \
+        || fail_test "$not_regular baselibs.conf uploaded before refusing"
+    grep -q "is not a regular file" \
+        "$tmp/provision-not-regular.err" \
+        || fail_test "$not_regular baselibs.conf refusal does not name it"
+    rm -rf "$tmp/fake-harness/corpus/baselibs/baselibs.conf"
+done
+# A stray baselibs.conf beside a flat package refuses
+# before any upload instead of being sent with it.
+mkdir -p "$tmp/flat-harness"
+cp "$HARNESS_DIR/buildcrab-hello.spec" \
+    "$HARNESS_DIR/buildcrab-hello.changes" "$tmp/flat-harness/"
+printf '%s\n' "targettype 32bit buildcrab-baselibs" \
+    > "$tmp/flat-harness/baselibs.conf"
+: > "$tmp/provision-stray.record"
+if provision_case buildcrab-hello "$tmp/flat-harness" \
+    "$tmp/provision-stray.record" 2>"$tmp/provision-stray.err"; then
+    fail_test "stray baselibs.conf beside a flat package provisioned"
+fi
+[ ! -s "$tmp/provision-stray.record" ] \
+    || fail_test "stray baselibs.conf uploaded before refusing"
+grep -q "baselibs.conf" "$tmp/provision-stray.err" \
+    || fail_test "stray baselibs.conf refusal does not name it"
 
 # XML bytes and constructs are modelled whole by the one
 # strict parser in obs_model.py, for every shell evidence
@@ -2465,8 +2654,8 @@ run_driver_case() {
     local pkg
     for pkg in buildcrab-hello buildcrab-c buildcrab-python \
         buildcrab-flavor:extra buildcrab-sccache \
-        buildcrab-failing buildcrab-unresolvable \
-        buildcrab-genbuildreqs; do
+        buildcrab-baselibs buildcrab-failing \
+        buildcrab-unresolvable buildcrab-genbuildreqs; do
         echo $(( $(date +%s) - 1000 )) > "$dir/state/jobend-$pkg"
         echo 0 > "$dir/state/rebuilt-$pkg"
         case "$pkg" in
@@ -2587,7 +2776,7 @@ if [ "\$arch" = src ]; then
     compressor=gzip
     payloadflags=9
     case "\$srcname" in
-        buildcrab-c|buildcrab-sccache) metaarch=x86_64 ;;
+        buildcrab-c|buildcrab-sccache|buildcrab-baselibs) metaarch=x86_64 ;;
         *) metaarch=noarch ;;
     esac
 else
@@ -2701,6 +2890,11 @@ binaries_for() {
                 buildcrab-c-debuginfo-1.0-1.x86_64.rpm \\
                 buildcrab-c-debugsource-1.0-1.x86_64.rpm \\
                 buildcrab-c-devel-1.0-1.x86_64.rpm
+            ;;
+        buildcrab-baselibs:*)
+            printf '%s\n' _buildenv _statistics rpmlint.log \\
+                buildcrab-baselibs-1.0-1.src.rpm \\
+                buildcrab-baselibs-1.0-1.x86_64.rpm
             ;;
         buildcrab-python:*)
             printf '%s\n' _buildenv _statistics rpmlint.log \\
@@ -3034,7 +3228,7 @@ case "\$url" in
             echo '<resultlist><result project="buildcrab:stage2" repository="standard" arch="x86_64"><status package="buildcrab-hello" code="succeeded"/>'
         else
             printf '<resultlist><result project="buildcrab:stage2" repository="standard" arch="x86_64">'
-            for p in buildcrab-hello buildcrab-c buildcrab-python buildcrab-flavor:extra buildcrab-sccache buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs; do
+            for p in buildcrab-hello buildcrab-c buildcrab-python buildcrab-flavor:extra buildcrab-sccache buildcrab-baselibs buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs; do
                 printf '<status package="%s" code="%s"/>' "\$p" "\$(cat "\$state/result-\$p")"
             done
             printf '</result></resultlist>\n'
@@ -3076,7 +3270,7 @@ case "\$url" in
         pkg="\${pkg##*/}"
         log_for "\$pkg"
         ;;
-    */buildcrab-hello|*/buildcrab-c|*/buildcrab-python|*/buildcrab-flavor:extra|*/buildcrab-sccache|*/buildcrab-failing|*/buildcrab-unresolvable|*/buildcrab-genbuildreqs)
+    */buildcrab-hello|*/buildcrab-c|*/buildcrab-python|*/buildcrab-flavor:extra|*/buildcrab-sccache|*/buildcrab-baselibs|*/buildcrab-failing|*/buildcrab-unresolvable|*/buildcrab-genbuildreqs)
         pkg="\${url##*/}"
         if [ "$mode" = "binaries-unicode-stock" ] && [ "\$arm" = stock ]; then
             printf '<binarylist><binary filename="_buildenv" size="\\xc2\\xb2" mtime="1"/></binarylist>\\n'
@@ -3229,6 +3423,24 @@ run_driver_case src-arches fail "modelled arches unavailable"
 # fails as a dispatch, in either arm.
 run_driver_case full-happy pass "dual-run clean" full
 run_driver_case stock-no-generated-buildreqs fail "stock buildcrab-genbuildreqs binaries lack _generated_buildreqs" full
+# The rpm stub's source metadata arch matches each
+# successful corpus package's binary arch: the x86_64
+# packages (C, sccache, baselibs) carry no BuildArch
+# override, the noarch packages declare it.
+for stub_arch in "buildcrab-hello noarch" \
+        "buildcrab-c x86_64" "buildcrab-python noarch" \
+        "buildcrab-flavor noarch" \
+        "buildcrab-sccache x86_64" \
+        "buildcrab-baselibs x86_64" \
+        "buildcrab-genbuildreqs noarch"; do
+    # shellcheck disable=SC2086
+    set -- $stub_arch
+    : > "$tmp/$1-1.0-1.src.rpm"
+    "$tmp/driver-full-happy/bin/rpm" -qp --queryformat x \
+        "$tmp/$1-1.0-1.src.rpm" > "$tmp/stub-meta"
+    grep -qx "ARCH $2" "$tmp/stub-meta" \
+        || fail_test "rpm stub source arch for $1 is not $2: $(grep '^ARCH' "$tmp/stub-meta")"
+done
 run_driver_case unresolvable-dispatched fail "dispatched in this arm" full
 run_driver_case unresolvable-early-dispatch fail "dispatched in this arm"
 run_driver_case metadata-query-fail fail "rpm meta missing"

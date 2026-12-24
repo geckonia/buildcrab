@@ -623,6 +623,38 @@ pub(crate) fn validate_exclusions(
     Ok(())
 }
 
+/// Every summary input label is a kind the parser emits:
+/// `Source`/`Patch` with an optional number, `Icon`, or a
+/// numbered `include`/`sourcelist`/`patchlist` entry. A
+/// hand-built summary carrying any other label refuses:
+/// declaration generates its own input names (`recipe`,
+/// `baselibs:<config>`, the `#count` union suffix), and a
+/// summary label colliding with one would declare duplicate
+/// input names. The label itself is never echoed: it is
+/// summary data, not a construct name.
+pub(crate) fn validate_input_labels(inputs: &[SpecInput]) -> Result<(), BackendError> {
+    let numbered = |label: &str, prefix: &str| {
+        label
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    };
+    for input in inputs {
+        let label = &input.label;
+        let parser_kind = label == "Icon"
+            || input_number(label, "Source")?.is_some()
+            || input_number(label, "Patch")?.is_some()
+            || numbered(label, "include")
+            || numbered(label, "sourcelist")
+            || numbered(label, "patchlist");
+        if !parser_kind {
+            return Err(BackendError::InvalidRecipe(
+                "input label is not a parser-emitted kind in spec summary".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Number of a `SourceN` / `PatchN` input label (the bare form
 /// is 0), `None` for a label of another kind. A label carrying
 /// the prefix with a non-numeric suffix is malformed summary

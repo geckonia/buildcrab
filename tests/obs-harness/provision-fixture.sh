@@ -4,9 +4,8 @@
 # repository, the Tumbleweed build config as _config, and the
 # corpus packages for the tier (FIXTURE_TIER=smoke, the default,
 # is hello/failing/unresolvable; full adds the C, Python,
-# multibuild-flavor, sccache, and genbuildreqs corpus
-# packages). Shape
-# follows geectl's
+# multibuild-flavor, sccache, baselibs, and genbuildreqs
+# corpus packages). Shape follows geectl's
 # tests/local_build_e2e/provision-fixture.sh; the difference is
 # that here the scheduler dispatches to a real worker instead of
 # the package being built locally.
@@ -156,6 +155,66 @@ require_fixture_file() {
         echo "required fixture file for $2 is not a" \
             "readable regular file with content: $1" >&2
         exit 1
+    fi
+}
+fixture_package_dir() {
+    # $1 = base package; prints its corpus directory: a
+    # package with sources beyond spec+changes keeps them
+    # together under corpus/<short name>/, the rest sit
+    # beside this script. Preflight and upload share the
+    # lookup, so they judge and send the same files.
+    if [ -d "$SCRIPT_DIR/corpus/${1#buildcrab-}" ]; then
+        printf '%s\n' "$SCRIPT_DIR/corpus/${1#buildcrab-}"
+    else
+        printf '%s\n' "$SCRIPT_DIR"
+    fi
+}
+# The one baselibs fixture selector: validation and upload
+# share it, and the expected baselibs.conf line derives
+# from the checked base, so the three cannot drift apart.
+is_baselibs_package() {
+    [ "$1" = buildcrab-baselibs ]
+}
+check_baselibs_conf() {
+    # $1 = base package, $2 = its corpus directory. A
+    # baselibs.conf is uploaded exactly for the baselibs
+    # fixture, whose generation it drives, and its content
+    # names the expected target and fixture whole: a typo
+    # there names no built package, so both arms could do
+    # nothing and agree. Missing or wrong content there,
+    # or a stray config beside any other package, refuses
+    # before any PUT instead of silently skipping the
+    # upload or sending it. The read draws from the
+    # provisioning budget like every other fixture read,
+    # and a read failure (unreadable, budget exhausted,
+    # timed out) refuses naming the read, never as wrong
+    # content. Preflight and upload share this check, so
+    # they judge the same file.
+    if is_baselibs_package "$1"; then
+        if [ ! -e "$2/baselibs.conf" ] \
+            && [ ! -L "$2/baselibs.conf" ]; then
+            echo "missing baselibs.conf for $1 in $2; refusing to provision without it" >&2
+            return 1
+        fi
+        if [ ! -f "$2/baselibs.conf" ]; then
+            echo "baselibs.conf for $1 is not a regular file: $2/baselibs.conf" >&2
+            return 1
+        fi
+        local conf conf_rc=0
+        conf="$(budget_run_bounded 30 cat "$2/baselibs.conf")" \
+            || conf_rc=$?
+        if [ "$conf_rc" -ne 0 ]; then
+            echo "could not read baselibs.conf for $1 (exit $conf_rc): $2/baselibs.conf" >&2
+            return 1
+        fi
+        local expected="targettype 32bit $1"
+        if [ "$conf" != "$expected" ]; then
+            echo "baselibs.conf for $1 does not name the expected target and fixture ($expected): $2/baselibs.conf" >&2
+            return 1
+        fi
+    elif [ -e "$2/baselibs.conf" ] || [ -L "$2/baselibs.conf" ]; then
+        echo "baselibs.conf beside $1 is not the baselibs fixture: $2/baselibs.conf" >&2
+        return 1
     fi
 }
 require_fixture_file "$SCRIPT_DIR/fixture_model.py" \
@@ -706,12 +765,14 @@ for pkg in "${PACKAGES[@]}"; do
     fi
 done
 for base in "${bases[@]}"; do
-    require_fixture_file "$SCRIPT_DIR/$base.spec" "$base"
-    require_fixture_file "$SCRIPT_DIR/$base.changes" "$base"
+    pkg_dir="$(fixture_package_dir "$base")"
+    require_fixture_file "$pkg_dir/$base.spec" "$base"
+    require_fixture_file "$pkg_dir/$base.changes" "$base"
+    check_baselibs_conf "$base" "$pkg_dir" || exit 1
     identity_code=0
     budget_run_bounded 30 python3 /dev/fd/3 \
-        "$SCRIPT_DIR" "$base" "$SCRIPT_DIR/$base.spec" \
-        "$SCRIPT_DIR/$base.changes" 3<<'PYEOF' || identity_code=$?
+        "$SCRIPT_DIR" "$base" "$pkg_dir/$base.spec" \
+        "$pkg_dir/$base.changes" 3<<'PYEOF' || identity_code=$?
 import sys
 
 sys.path.insert(0, sys.argv[1])
@@ -738,13 +799,13 @@ PYEOF
         2)
             echo "spec does not name package $base" \
                 "whole-document:" \
-                "$SCRIPT_DIR/$base.spec" >&2
+                "$pkg_dir/$base.spec" >&2
             exit 1
             ;;
         3)
             echo "changes carries no valid changelog" \
                 "entry for $base:" \
-                "$SCRIPT_DIR/$base.changes" >&2
+                "$pkg_dir/$base.changes" >&2
             exit 1
             ;;
         *)
@@ -752,7 +813,7 @@ PYEOF
             exit 1
             ;;
     esac
-    multibuild_file="$SCRIPT_DIR/$base.multibuild"
+    multibuild_file="$pkg_dir/$base.multibuild"
     flavors="${selected_flavors[$base]:-}"
     if [ -z "$flavors" ]; then
         if [ -e "$multibuild_file" ] || [ -L "$multibuild_file" ]; then
@@ -940,34 +1001,51 @@ if [ -n "$config_tmp" ]; then
     trap - EXIT
 fi
 
-for pkg in "${PACKAGES[@]}"; do
+provision_fixture_package() {
+    # $1 = corpus package: create it and upload its sources.
     # A flavor entry (package:flavor) is the OBS build
     # identity; the source package it provisions is the part
     # before the colon, carrying the spec, changes, and the
-    # _multibuild file that declares the flavor.
-    base="${pkg%%:*}"
+    # _multibuild file that declares the flavor. A corpus
+    # package with sources beyond spec+changes keeps them
+    # together under corpus/<short name>/; the rest sit
+    # beside this script.
+    local pkg="$1"
+    local base="${pkg%%:*}"
+    local pkg_dir
+    pkg_dir="$(fixture_package_dir "$base")"
+    check_baselibs_conf "$base" "$pkg_dir" || return 1
     echo "Creating fixture package $base ..."
     curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/xml' \
         --data-binary @- "$BASE_URL/source/$PROJECT/$base/_meta" <<XML
 <package name="$base" project="$PROJECT"><title>buildcrab harness corpus package</title><description>Corpus package for the buildcrab OBS harness.</description></package>
 XML
     curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
-        --data-binary @"$SCRIPT_DIR/$base.spec" \
+        --data-binary @"$pkg_dir/$base.spec" \
         "$BASE_URL/source/$PROJECT/$base/$base.spec"
     # The .changes entry is the corpus SOURCE_DATE_EPOCH:
     # both arms stamp the same changelog and build with the
     # same epoch, so payload digests compare exact.
     curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
-        --data-binary @"$SCRIPT_DIR/$base.changes" \
+        --data-binary @"$pkg_dir/$base.changes" \
         "$BASE_URL/source/$PROJECT/$base/$base.changes"
     # Present exactly for flavor identities and
     # validated whole (preflight above); a base
     # package without one uploads none.
-    if [ -f "$SCRIPT_DIR/$base.multibuild" ]; then
+    if [ -f "$pkg_dir/$base.multibuild" ]; then
         curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
-            --data-binary @"$SCRIPT_DIR/$base.multibuild" \
+            --data-binary @"$pkg_dir/$base.multibuild" \
             "$BASE_URL/source/$PROJECT/$base/_multibuild"
     fi
+    if is_baselibs_package "$base"; then
+        curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
+            --data-binary @"$pkg_dir/baselibs.conf" \
+            "$BASE_URL/source/$PROJECT/$base/baselibs.conf"
+    fi
+}
+
+for pkg in "${PACKAGES[@]}"; do
+    provision_fixture_package "$pkg"
 done
 
 echo "Waiting for the download-on-demand daemon to recheck $PROJECT/$REPO ..."

@@ -223,14 +223,21 @@ arms (stock, then engine) at the same srcmd5:
    both arms snapshot; when an archive does appear in a
    snapshot its tar shape and type marker are checked per
    arm and cache entries compare as run state.
-6. `buildcrab-failing` — smoke + full tiers; `%build` exits 1,
+6. `buildcrab-baselibs` — full tier; library payload with an
+   update-alternatives `%ghost` symlink, a pkgconfig file,
+   and a `baselibs.conf` naming it for `32bit`. On x86_64
+   there is no baselibs target, so both arms are the stock
+   no-op and the comparison is spec-build/no-op parity;
+   generation parity waits for a baselibs architecture in
+   the corpus.
+7. `buildcrab-failing` — smoke + full tiers; `%build` exits 1,
    failure shape.
-7. `buildcrab-unresolvable` — smoke + full tiers;
+8. `buildcrab-unresolvable` — smoke + full tiers;
    scheduler-side control, no dispatch.
-8. `buildcrab-genbuildreqs` — full tier;
+9. `buildcrab-genbuildreqs` — full tier;
    `%generate_buildrequires` additional set in
    `OTHER/_generated_buildreqs`, build succeeds.
-9. A small real Factory package, once 1-8 are clean.
+10. A small real Factory package, once 1-9 are clean.
 
 Per package, the comparison asserts: result code, job code,
 and recorded exit code (an unchanged job, exit 2, retains

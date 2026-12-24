@@ -34,28 +34,55 @@ One engine, two caller surfaces:
   one, builds without a stamp, logged; a malformed or
   ambiguous one refuses at init; entries order and render by
   epoch, rendered in the first named zone, as stock converts them;
-  the latest entry epoch also stamps `SOURCE_DATE_EPOCH` on the
-  rpmbuild step, with file mtimes clamped to epoch+1, as stock
+  the latest entry epoch also stamps `SOURCE_DATE_EPOCH` on
+  every rpmbuild step (the generated baselibs packages'
+  included), with file mtimes clamped to epoch+1, as stock
   obs-build derives it; other backends refuse the capability
   naming it). The rpm layout is the stock rpmbuild topdir
   (`home/abuild/rpmbuild` in the root, so build paths match
   stock); produced artifacts stage into the collection
   TOPDIR (`usr/src/packages`) bs_worker reads.
   `--baselibs-internal`, also passed unconditionally, is
-  honoured through the rpm backend as the stock no-op it is
-  where generation would create nothing: no `baselibs.conf`
+  honoured through the rpm backend. Where generation would
+  create nothing it is the stock no-op: no `baselibs.conf`
   at the sources root (or beside a subdirectory recipe)
   naming a built package (debuginfo/debugsource variants
   included) for an architecture with a baselibs target, where
   a conditional `BuildArch:` counts every architecture the
   package can build for, a `block!` line suppresses the
-  package it sections, and each config location is judged
-  independently. A naming config that would produce
-  packages refuses at init naming it, as baselibs generation
-  is not honoured yet, and `--baselibs` and other backends
-  refuse naming the capability. Lifecycle verbs are
-  marker-safe: `--wipe` removes only a marked root with no
-  tied processes, no mount under it, and the caller standing
+  package it sections (a `block!` in a regex package
+  section refuses where it could block a named package,
+  as regex matching is not modelled), and each config
+  location is judged independently. Every consumed config
+  is a declared input, so retargeting one changes the
+  declaration with the generated outputs; a config already
+  named as a Source is declared once. Modelled naming —
+  narrowed to exactly one
+  `32bit` or `64bit` target — generates the baselibs package
+  in the root after `rpmbuild`: the source package's library
+  payload (`.so`, `.so.*`, `.o`, `.a`, `.la` under the
+  target's library directories) at the same paths, a
+  `%ghost` symlink kept as a ghost symlink with its recorded
+  target, pkgconfig `.pc` files excluded by default, and
+  auto-requires/provides with an ldconfig scriptlet pair.
+  Changelog, file-flag/capability metadata, explicit
+  Requires/Obsoletes/Conflicts/Recommends and non-ldconfig
+  scriptlets/triggers are not carried, and a named package
+  with no library payload fails the generation step.
+  Naming outside the modelled core (unnarrowed naming
+  matching several targets, debuginfo/debugsource
+  variants or debuginfo generation, noarch or conditional
+  architectures or subpackages, other target types,
+  generated-name collisions, and generation-shaping
+  directives or filter rules) refuses
+  at init naming it, and `--baselibs` and other backends
+  refuse naming the capability. Baselibs targets are not
+  claimed: the dual-run corpus carries the baselibs
+  package in its full tier (spec-build/no-op parity on
+  x86_64) but no baselibs architecture yet.
+  Lifecycle verbs are marker-safe: `--wipe` removes only a
+  marked root with no tied processes, no mount under it, and
+  the caller standing
   outside it; `--kill` signals tied processes and their
   descendants, rescanning until none remain, so a respawned
   tied process is signalled too; `--sysrq` refuses —

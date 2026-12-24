@@ -7,11 +7,9 @@
 //! naming the flag; inert VM plumbing is accepted, ignored, and
 //! logged by name. `--changelog` stamps the recipe's SUSE
 //! `.changes` onto the spec through the rpm backend.
-//! `--baselibs-internal` is honoured as the stock no-op it is
-//! where generation would create nothing (no `baselibs.conf`
-//! naming a built package for an architecture with a baselibs
-//! target); a naming config that would produce packages
-//! refuses at init, as generation is not honoured yet, and
+//! `--baselibs-internal` is honoured through the rpm backend:
+//! modelled naming generates the baselibs package, naming
+//! outside the modelled core refuses at init, and
 //! `--baselibs` refuses naming the capability. The lifecycle
 //! verbs are marker-safe: `--wipe` removes only a marked root
 //! with no build processes running in it, `--kill` signals
@@ -960,10 +958,10 @@ fn help_text(env: &Env) -> String {
          \x20 --sysrq C   Refused: container isolation has no VM kernel.\n\n\
          \x20 --changelog Stamp the recipe .changes file onto the spec.\n\n\
          \x20 --baselibs-internal\n\
-         \x20             Accepted where stock baselibs generation\n\
-         \x20             creates nothing; a baselibs.conf naming a\n\
-         \x20             built package for an architecture with a\n\
-         \x20             baselibs target refuses.\n\n\
+         \x20             Generate the modelled baselibs packages\n\
+         \x20             a baselibs.conf names for this\n\
+         \x20             architecture; unmodelled generation\n\
+         \x20             refuses.\n\n\
          \x20 --no-init   Skip initialization of build root and start with build\n\
          \x20             immediately. Given twice, also skip TOPDIR init.\n\n\
          \x20 --no-checks Do not run checks (postbuild and %check)\n\n\
@@ -5146,10 +5144,10 @@ fn build_request(
     }
     if let Some(baselibs) = args.baselibs {
         // `--baselibs-internal` travels as the request field
-        // plus the capability, so the rpm backend honours the
-        // stock no-op and refuses generation; `--baselibs`
-        // carries the capability alone and refuses naming it,
-        // as no backend declares it.
+        // plus the capability, so the rpm backend generates
+        // the modelled packages; `--baselibs` carries the
+        // capability alone and refuses naming it, as no
+        // backend declares it.
         capabilities.push(baselibs.to_owned());
     }
     if args.target.is_some() {
@@ -5194,14 +5192,22 @@ fn build_request(
     }
     if args.baselibs == Some("baselibs-internal") {
         request = request.with_baselibs_internal(true);
-        // Generation-triggering baselibs.conf refuses here,
-        // before the root is adopted, laid out, or marked; the
-        // backend plan re-checks the same rule for the JSON
-        // surface. Other backends refuse the field and the
-        // capability at init validation.
+        // Unmodelled generation-triggering baselibs.conf
+        // refuses here, before the root is adopted, laid out,
+        // or marked; the backend plan re-checks the same rule
+        // for the JSON surface. Other backends refuse the
+        // field and the capability at init validation.
         if backend == "rpm" {
-            validate_baselibs_internal_recipe(&view.path, &recipe.relative, &context.arch)
-                .map_err(|error| error.to_string())?;
+            validate_baselibs_internal_recipe(
+                &view.path,
+                &recipe.relative,
+                &context.arch,
+                request
+                    .required_capabilities()
+                    .iter()
+                    .any(|capability| capability == "debuginfo"),
+            )
+            .map_err(|error| error.to_string())?;
         }
     }
     if args.sccache {
@@ -7995,17 +8001,22 @@ mod tests {
     }
 
     #[test]
-    fn baselibs_internal_naming_conf_refuses_before_adoption() {
-        // A baselibs.conf naming the built package for an
-        // architecture with a baselibs target would make stock
-        // create baselibs packages; generation is not honoured,
-        // so init refuses naming it and --clean deletes nothing.
+    fn baselibs_internal_unmodelled_naming_refuses_before_adoption() {
+        // A baselibs.conf naming the built package with a
+        // generation-shaping directive is outside the modelled
+        // generation core, so init refuses naming it and
+        // --clean deletes nothing. Modelled naming is covered
+        // by the generation plan tests in the rpm backend.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("keep"), "stock").unwrap();
         let recipe = write_recipe(dir.path());
-        fs::write(recipe.with_file_name("baselibs.conf"), "demo\n").unwrap();
+        fs::write(
+            recipe.with_file_name("baselibs.conf"),
+            "package demo\nextension 32\n",
+        )
+        .unwrap();
         let code = run_args(
             &[
                 "--clean",
@@ -8024,6 +8035,62 @@ mod tests {
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(log.contains("baselibs.conf"), "{log}");
         assert!(!log.contains("does not claim"), "{log}");
+    }
+
+    #[test]
+    fn baselibs_internal_modelled_naming_with_debuginfo_refuses_before_adoption() {
+        // Modelled naming plus debuginfo is outside the
+        // generation core, however debuginfo is requested:
+        // the --debuginfo flag and BUILD_DEBUG alone both
+        // carry the capability the baselibs validation must
+        // judge, so init refuses before adoption and --clean
+        // deletes nothing.
+        for debuginfo_flag in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("keep"), "stock").unwrap();
+            let recipe = write_recipe(dir.path());
+            fs::write(
+                recipe.with_file_name("baselibs.conf"),
+                "targettype 32bit package demo\n",
+            )
+            .unwrap();
+            let mut args: Vec<String> = [
+                "--clean",
+                "--baselibs-internal",
+                "--arch",
+                "i586",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ]
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect();
+            if debuginfo_flag {
+                args.insert(2, "--debuginfo".to_owned());
+            }
+            let mut env = env(dir.path());
+            if !debuginfo_flag {
+                env.vars.insert("BUILD_DEBUG".to_owned(), "1".to_owned());
+            }
+            let code = run_with_env(&args, &registry().unwrap(), &env);
+            assert_eq!(code, 1, "debuginfo_flag={debuginfo_flag}");
+            assert_eq!(
+                fs::read_to_string(root.join("keep")).unwrap(),
+                "stock",
+                "debuginfo_flag={debuginfo_flag}"
+            );
+            assert!(
+                !root.join(ENGINE_MARKER).exists(),
+                "debuginfo_flag={debuginfo_flag}"
+            );
+            let log = fs::read_to_string(root.join(".build.log")).unwrap();
+            assert!(log.contains("baselibs.conf"), "{log}");
+            assert!(log.contains("debuginfo"), "{log}");
+            assert!(!log.contains("does not claim"), "{log}");
+        }
     }
 
     #[test]

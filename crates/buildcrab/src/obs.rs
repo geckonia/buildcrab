@@ -1467,11 +1467,13 @@ fn copy_tree_stripped(from: &Path, to: &Path, top_level: bool) -> Result<(), Str
 /// cross-checked against the macro identity proof. The worker
 /// spelling `.build.config` carries no identity in its name,
 /// so only a modelled identity proof names a distro there:
-/// the Tumbleweed macro tuple, or the Alpine apk proof
-/// below. The Factory stem is the claimed entry, so it
+/// the Tumbleweed or Leap macro tuple, or the Alpine apk
+/// proof below. The Factory stem is the claimed entry, so it
 /// requires the full tuple proof — no identity macros at all
-/// does not pass on the stem alone. A non-Factory stem must
-/// not carry Tumbleweed macros, and partial identity macros
+/// does not pass on the stem alone; a Leap stem likewise
+/// requires the Leap tuple, with any stem release
+/// cross-checked against the tuple major. A non-Factory stem
+/// must not carry Tumbleweed macros, and partial identity macros
 /// (a Tumbleweed version alone, a lone vendor, an unexpanded
 /// version) prove nothing either way and refuse. Contradictory
 /// identity macros (`sle_version`/`fedora`/`rhel`, a
@@ -1531,23 +1533,139 @@ fn distro_from_buildconfig_identity(
     // `distribution` also carries the project name on the
     // worker spelling, so only a value naming a distro at
     // its start counts as identity; a project called
-    // `home:Leap:demo` is not Leap identity.
+    // `home:Leap:demo` is not Leap identity. A distro-naming
+    // value outside the modelled forms (Slowroll, Factory
+    // beside Leap macros, Debian, ...) is contradictory
+    // identity, never a project name.
     let distribution = macros.get("distribution").unwrap_or_default();
-    let distribution_tumbleweed =
-        distribution == "Tumbleweed" || distribution.starts_with("openSUSE Tumbleweed");
+    // Agreeing distribution forms per tuple, colon project
+    // spellings included: Factory/Tumbleweed naming agrees
+    // only with Tumbleweed, Leap naming only with Leap.
+    let distribution_tumbleweed = matches!(
+        distribution,
+        "Tumbleweed" | "openSUSE:Factory" | "openSUSE:Tumbleweed"
+    ) || distribution.starts_with("openSUSE Tumbleweed");
+    let distribution_leap = distribution == "openSUSE Leap"
+        || distribution == "openSUSE:Leap"
+        || distribution.starts_with("openSUSE Leap ")
+        || distribution.starts_with("openSUSE:Leap:");
     let distribution_other = [
-        "openSUSE Leap",
-        "SUSE Linux Enterprise",
-        "Fedora",
-        "Red Hat",
-        "CentOS",
+        "openSUSE", "SUSE", "Fedora", "Red Hat", "CentOS", "Debian", "Ubuntu", "Arch",
     ]
     .iter()
-    .any(|name| distribution.starts_with(name));
+    .any(|name| distribution.starts_with(name))
+        && !distribution_tumbleweed
+        && !distribution_leap;
     let other_family = plain_nonzero("sle_version")
         || plain_nonzero("fedora")
         || plain_nonzero("rhel")
-        || distribution_other;
+        || distribution_other
+        || distribution_leap;
+    // Present-but-unmodelled identity values refuse beside
+    // any tuple or stem: only the unset spellings (absent,
+    // empty, `0`) pass, so a malformed or unexpanded
+    // `sle_version`/`fedora`/`rhel`/`leap_version` beside a
+    // modelled tuple is contradictory identity, not noise.
+    let unset = |name: &str| matches!(macros.get(name), None | Some("" | "0"));
+    let plain_numeric = |name: &str| {
+        macros
+            .get(name)
+            .is_some_and(|value| !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()))
+    };
+    // Canonical modelled Leap release: major 15 or 16, a
+    // single-digit minor, no leading zeros.
+    let canonical_leap_release = |release: &str| {
+        release.split_once('.').is_some_and(|(major, minor)| {
+            matches!(major, "15" | "16")
+                && minor.len() == 1
+                && minor.chars().all(|c| c.is_ascii_digit())
+        })
+    };
+    let leap_version_release = match macros.get("leap_version") {
+        None | Some("" | "0") => None,
+        Some(value) => {
+            let release = format!(
+                "{}.{}",
+                value.get(..2).unwrap_or_default(),
+                value.get(3..).unwrap_or_default()
+            );
+            (value.len() == 4
+                && value.as_bytes().get(2) == Some(&b'0')
+                && canonical_leap_release(&release))
+            .then_some(release)
+        }
+    };
+    let identity_malformed = ["sle_version", "fedora", "rhel"]
+        .iter()
+        .any(|name| !unset(name) && !plain_numeric(name))
+        || (!unset("leap_version") && leap_version_release.is_none())
+        || matches!(macros.get("is_opensuse"), Some(value) if !matches!(value, "" | "0" | "1"))
+        || macros
+            .get("suse_version")
+            .is_some_and(|value| !value.is_empty() && !plain_numeric("suse_version"));
+    // The modelled Leap tuple, bounded to the real Leap
+    // 15/16 shapes: `is_opensuse` 1 and vendor `suse` beside
+    // `suse_version` 1500 (Leap 15), 1600 (Leap 16), or 1610
+    // (Leap 16.1), no fedora/rhel identity, and a
+    // `distribution` that is either the worker project name
+    // or Leap naming. On Leap 15 the SLE base identity is
+    // part of the shape: `sle_version` 150600 proves 15.6.
+    // The release minor is proven only by `leap_version`
+    // (`1506` is 15.6), that `sle_version`, `1610`, or a
+    // Leap-naming `distribution` (`openSUSE:Leap:16.0`);
+    // `1600` alone proves the major, never the minor, so an
+    // unproven minor stays `None` instead of guessing.
+    let distribution_leap_release = distribution
+        .strip_prefix("openSUSE:Leap:")
+        .map(|release| release.strip_suffix(":Update").unwrap_or(release))
+        .or_else(|| distribution.strip_prefix("openSUSE Leap "))
+        .filter(|release| canonical_leap_release(release));
+    let sle_version_release = match macros.get("sle_version") {
+        Some(value) if value.len() == 6 && value.starts_with("150") && value.ends_with("00") => {
+            let release = format!("15.{}", &value[3..4]);
+            canonical_leap_release(&release).then_some(release)
+        }
+        _ => None,
+    };
+    let suse_version_release =
+        (macros.get("suse_version") == Some("1610")).then(|| "16.1".to_owned());
+    let proven_releases: Vec<&str> = [
+        leap_version_release.as_deref(),
+        distribution_leap_release,
+        sle_version_release.as_deref(),
+        suse_version_release.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let leap_release = proven_releases.first().map(|release| (*release).to_owned());
+    let leap_release_disagrees = proven_releases
+        .iter()
+        .any(|release| Some(*release) != leap_release.as_deref());
+    let leap_major = match macros.get("suse_version") {
+        Some("1500") => Some("15"),
+        Some("1600" | "1610") => Some("16"),
+        _ => None,
+    };
+    let leap = macros.get("is_opensuse") == Some("1")
+        && macros.get("_vendor") == Some("suse")
+        && leap_major.is_some()
+        && leap_release.as_deref().is_none_or(|release| {
+            release
+                .split_once('.')
+                .is_some_and(|(major, _)| Some(major) == leap_major)
+        })
+        && !leap_release_disagrees
+        && !identity_malformed
+        && !plain_nonzero("fedora")
+        && !plain_nonzero("rhel")
+        && (leap_major == Some("15") || !plain_nonzero("sle_version"))
+        && (leap_major != Some("15") || unset("sle_version") || sle_version_release.is_some())
+        && !distribution_tumbleweed
+        && !distribution_other
+        && (!distribution_leap
+            || matches!(distribution, "openSUSE Leap" | "openSUSE:Leap")
+            || distribution_leap_release.is_some());
     let identity_macros_present = [
         "suse_version",
         "is_opensuse",
@@ -1560,11 +1678,13 @@ fn distro_from_buildconfig_identity(
     .iter()
     .any(|name| macros.is_defined(name))
         || distribution_tumbleweed
+        || distribution_leap
         || distribution_other;
     let not_tumbleweed = macros.get("suse_version").is_some_and(|version| {
         !version.is_empty() && version.chars().all(|c| c.is_ascii_digit()) && version != "1699"
     }) || other_family;
-    let contradictory = (tumbleweed && other_family)
+    let contradictory = identity_malformed
+        || (tumbleweed && (other_family || distribution_other))
         || (distribution_tumbleweed && (other_family || not_tumbleweed && !tumbleweed));
     let disagree = || {
         format!(
@@ -1587,14 +1707,26 @@ fn distro_from_buildconfig_identity(
             _ => DistroConfig::new("alpine").map_err(|error| error.to_string()),
         };
     }
-    let Some(named) = DistroConfig::new(id).ok() else {
-        if !tumbleweed {
-            return Err(format!(
-                "buildconfig {} carries no modelled distro identity; refusing",
-                file.display()
-            ));
+    let leap_distro = |release: Option<String>| {
+        let distro = DistroConfig::new("openSUSE:Leap").map_err(|error| error.to_string())?;
+        match release {
+            Some(release) => distro
+                .with_release(release)
+                .map_err(|error| error.to_string()),
+            None => Ok(distro),
         }
-        return DistroConfig::new("openSUSE:Factory").map_err(|error| error.to_string());
+    };
+    let Some(named) = DistroConfig::new(id).ok() else {
+        if tumbleweed {
+            return DistroConfig::new("openSUSE:Factory").map_err(|error| error.to_string());
+        }
+        if leap {
+            return leap_distro(leap_release);
+        }
+        return Err(format!(
+            "buildconfig {} carries no modelled distro identity; refusing",
+            file.display()
+        ));
     };
     if named.id() == "openSUSE:Factory" {
         // The claimed entry: the stem alone proves nothing.
@@ -1607,6 +1739,27 @@ fn distro_from_buildconfig_identity(
         // No apk Type/Binarytype proof above: the stem
         // alone proves nothing, as with the Factory stem.
         return Err(disagree());
+    }
+    if named.id() == "openSUSE:Leap" || named.id().starts_with("openSUSE:Leap:") {
+        // A Leap stem normalizes to the Leap distro with the
+        // release split out, and requires the tuple proof: the
+        // stem alone never names a Leap target. A stem release
+        // must agree with a proven release, and its major must
+        // agree with the tuple major when the minor is
+        // unproven.
+        let stem_release = named.id().strip_prefix("openSUSE:Leap:");
+        if stem_release.is_some_and(|stem| !canonical_leap_release(stem)) {
+            return Err(disagree());
+        }
+        if !leap
+            || stem_release.is_some_and(|stem| {
+                leap_release.as_deref().is_some_and(|proven| proven != stem)
+                    || stem.split_once('.').map(|(major, _)| major) != leap_major
+            })
+        {
+            return Err(disagree());
+        }
+        return leap_distro(leap_release.or_else(|| stem_release.map(str::to_owned)));
     }
     if tumbleweed || distribution_tumbleweed {
         return Err(disagree());
@@ -9552,6 +9705,18 @@ mod tests {
         let error =
             resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
         assert!(error.contains("identity"), "{error}");
+        // A Leap-naming distribution alone beside the apk
+        // proof is rpm identity too and refuses, like
+        // Tumbleweed/other distribution naming.
+        fs::write(
+            &dist,
+            "Binarytype: apk\nMacros:\n%distribution openSUSE Leap 16.0\n:Macros\n",
+        )
+        .unwrap();
+        let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
     }
 
     #[test]
@@ -9624,15 +9789,169 @@ mod tests {
             ),
             ("example", leap, true),
             // The worker spelling carries no identity in its
-            // stem: only the Tumbleweed tuple names a distro.
+            // stem: only a modelled tuple names a distro.
             (".build", tumbleweed, true),
-            (".build", leap, false),
+            (".build", leap, true),
+            // The Leap 16 worker shape: no leap_version, the
+            // project name as distribution. The major is
+            // proven, the minor is not.
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%_vendor suse\n%distribution buildcrab:stage2\n:Macros\n",
+                true,
+            ),
+            // Leap 15 shape: the SLE base identity carries
+            // the minor, leap_version agrees.
+            (
+                ".build",
+                "Macros:\n%suse_version 1500\n%sle_version 150600\n%is_opensuse 1\n%leap_version 1506\n%_vendor suse\n%distribution openSUSE Leap 15.6\n:Macros\n",
+                true,
+            ),
+            // Leap 16.1 shape: suse_version 1610.
+            (
+                ".build",
+                "Macros:\n%suse_version 1610\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+                true,
+            ),
+            // Malformed or unexpanded identity macros beside
+            // either tuple refuse, never pass as noise.
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%leap_version abc\n%_vendor suse\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%leap_version %{?leap_version}\n%_vendor suse\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%sle_version abc\n%_vendor suse\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1699\n%is_opensuse 1\n%leap_version 0\n%sle_version abc\n%_vendor suse\n:Macros\n",
+                false,
+            ),
+            (
+                "openSUSE:Factory",
+                "Macros:\n%suse_version 1699\n%is_opensuse 1\n%leap_version 0\n%fedora %{?fedora}\n%_vendor suse\n:Macros\n",
+                false,
+            ),
+            // Distro-naming distribution outside the modelled
+            // forms refuses beside either tuple.
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%_vendor suse\n%distribution openSUSE:Factory\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%_vendor suse\n%distribution Debian\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1699\n%is_opensuse 1\n%leap_version 0\n%_vendor suse\n%distribution openSUSE:Slowroll\n:Macros\n",
+                false,
+            ),
+            // Unbounded or non-canonical releases refuse.
+            (
+                ".build",
+                "Macros:\n%suse_version 9900\n%is_opensuse 1\n%leap_version 9900\n%_vendor suse\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 01600\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%_vendor suse\n%distribution openSUSE:Leap:016.00\n:Macros\n",
+                false,
+            ),
+            // Agreeing colon/project distribution forms pass
+            // beside their own tuple, refuse beside the other.
+            (
+                ".build",
+                "Macros:\n%suse_version 1699\n%is_opensuse 1\n%leap_version 0\n%_vendor suse\n%distribution openSUSE:Factory\n:Macros\n",
+                true,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1699\n%is_opensuse 1\n%leap_version 0\n%_vendor suse\n%distribution openSUSE:Tumbleweed\n:Macros\n",
+                true,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%_vendor suse\n%distribution openSUSE:Leap\n:Macros\n",
+                true,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%_vendor suse\n%distribution openSUSE:Leap:16.0:Update\n:Macros\n",
+                true,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1699\n%is_opensuse 1\n%leap_version 0\n%_vendor suse\n%distribution openSUSE:Leap:16.0\n:Macros\n",
+                false,
+            ),
+            ("openSUSE:Leap:16.99.1", leap, false),
+            ("openSUSE:Leap:16", leap, false),
+            ("openSUSE:Leap:016.00", leap, false),
+            // SLE shape: is_opensuse 0 is not Leap.
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 0\n%_vendor suse\n:Macros\n",
+                false,
+            ),
+            // Partial Leap identity proves nothing.
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%_vendor suse\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n:Macros\n",
+                false,
+            ),
+            // A Leap distribution naming another major, or a
+            // leap_version disagreeing with it, refuses.
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%_vendor suse\n%distribution openSUSE:Leap:15.6\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%leap_version 1600\n%_vendor suse\n%distribution openSUSE:Leap:16.1\n:Macros\n",
+                false,
+            ),
+            // A Leap stem needs the tuple, and its release
+            // major must agree with the tuple.
+            ("openSUSE:Leap:16.0", "Release: 1.1\n", false),
+            ("openSUSE:Leap:16.0:extra", leap, false),
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%leap_version 1699\n%_vendor suse\n:Macros\n",
+                false,
+            ),
+            ("openSUSE:Leap", leap, true),
+            (
+                "openSUSE:Leap:15.6",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+                false,
+            ),
             // Partial identity macros prove nothing either way:
             // a Tumbleweed version alone under a Leap stem, a
-            // lone vendor, and an unexpanded version all refuse
-            // instead of passing on the stem alone. A plain
-            // non-Tumbleweed version classifies the macros as
-            // not Tumbleweed and passes under a non-Factory stem.
+            // Leap version alone under a Leap stem, a lone
+            // vendor, and an unexpanded version all refuse
+            // instead of passing on the stem alone.
             (
                 "openSUSE:Leap:16.0",
                 "Macros:\n%suse_version 1699\n:Macros\n",
@@ -9647,7 +9966,7 @@ mod tests {
             (
                 "openSUSE:Leap:16.0",
                 "Macros:\n%suse_version 1600\n:Macros\n",
-                true,
+                false,
             ),
         ] {
             let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
@@ -9656,6 +9975,46 @@ mod tests {
             if !ok {
                 assert!(result.unwrap_err().contains("identity"));
             }
+        }
+        // The Leap tuple names the distro, with the release
+        // only where proven: leap_version or a Leap-naming
+        // distribution proves the minor, the worker shape
+        // proves the major alone, and a Leap stem release
+        // splits out of the id.
+        for (stem, text, release) in [
+            (".build", leap, Some("16.0")),
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%_vendor suse\n%distribution buildcrab:stage2\n:Macros\n",
+                None,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%_vendor suse\n%distribution openSUSE:Leap:16.1\n:Macros\n",
+                Some("16.1"),
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1500\n%sle_version 150600\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+                Some("15.6"),
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1610\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+                Some("16.1"),
+            ),
+            ("openSUSE:Leap:16.0", leap, Some("16.0")),
+            (
+                "openSUSE:Leap:16.0",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+                Some("16.0"),
+            ),
+        ] {
+            let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
+            let distro =
+                distro_from_buildconfig_identity(stem, Path::new("dist.conf"), &config).unwrap();
+            assert_eq!(distro.id(), "openSUSE:Leap", "{stem} {text:?}");
+            assert_eq!(distro.release(), release, "{stem} {text:?}");
         }
         // The file path still feeds the stem through: a
         // colon-free name with Leap macros resolves, and the

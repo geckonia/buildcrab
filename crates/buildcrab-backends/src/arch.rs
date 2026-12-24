@@ -6093,9 +6093,11 @@ impl Scan<'_> {
                         let can_prefix = glob_word_can_match(&word.raw, "-p")
                             || glob_word_can_match(&word.raw, "--");
                         let can_command = glob_can_match_shape(&word.raw, &command_word_shape());
-                        if text == "-p" || text == "--" || text == "!" {
-                            offset += 1;
-                        } else if can_prefix && !can_command {
+                        if text == "-p"
+                            || text == "--"
+                            || text == "!"
+                            || (can_prefix && !can_command)
+                        {
                             offset += 1;
                         } else {
                             break;
@@ -7542,7 +7544,7 @@ impl Scan<'_> {
         let can_attached = glob_can_match_shape(
             raw,
             &cluster(GlobShape::Seq(vec![
-                GlobShape::OneOf("adinNptu"),
+                GlobShape::OneOf("dinNptua"),
                 GlobShape::Plus(Box::new(GlobShape::Any)),
             ])),
         );

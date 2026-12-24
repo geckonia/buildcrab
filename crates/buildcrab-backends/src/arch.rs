@@ -5303,30 +5303,23 @@ impl Scan<'_> {
         Ok(())
     }
 
-    /// Adjacent argument nodes form one shell word the
+    /// The brace-expanded argument words of a command:
+    /// adjacent argument nodes form one shell word the
     /// parser split (`declare pkgre{l,}=2` is a name node
-    /// beside a concatenation). Merge each run of adjacent
-    /// arguments so the word is judged whole.
-    /// The brace-expanded argument words of one node:
-    /// a literal word carrying a brace expansion is
-    /// the sequence bash expands it to, an expansion
-    /// past the word bound is an indirect word the
-    /// option and name checks refuse fail-closed, and
-    /// every other word is itself.
-    fn arg_word<'t>(&self, node: tree_sitter::Node<'t>) -> Vec<ArgWord<'t>> {
-        let raw = self.text(node).to_owned();
-        let form = self.word_form(node);
-        self.brace_expanded(raw, form, node.kind(), Some(node))
-    }
-
+    /// beside a concatenation, `set [\+]e -o posix` a
+    /// `[` word beside a `\+]e` concatenation), so each
+    /// run of adjacent arguments merges and the merged
+    /// word is judged whole, brace expansion included: a
+    /// literal word carrying a brace expansion is the
+    /// sequence bash expands it to, an expansion past
+    /// the word bound is an indirect word the option
+    /// and name checks refuse fail-closed, and every
+    /// other word is itself. Every builtin judge reads
+    /// its sequence through here, so a split spelling
+    /// judges the same as the word bash expands it to
+    /// in option, consumed, target, and name positions
+    /// alike.
     fn arg_words<'t>(&self, args: &[tree_sitter::Node<'t>]) -> Vec<ArgWord<'t>> {
-        args.iter().flat_map(|arg| self.arg_word(*arg)).collect()
-    }
-
-    /// The brace-expanded merged argument words: a
-    /// merged run is one word bash brace-expands
-    /// whole, quoted parts included.
-    fn merged_arg_words<'t>(&self, args: &[tree_sitter::Node<'t>]) -> Vec<ArgWord<'t>> {
         self.merged_args(args)
             .iter()
             .flat_map(|run| {
@@ -5667,7 +5660,7 @@ impl Scan<'_> {
         };
         let mut nameref = false;
         let mut options = true;
-        for word in self.merged_arg_words(args) {
+        for word in self.arg_words(args) {
             if word.kind == "variable_assignment"
                 && let Some(node) = word.node
             {
@@ -5823,7 +5816,7 @@ impl Scan<'_> {
     /// the value the stamp cannot see.
     fn check_unset(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
         let mut options = true;
-        for word in self.merged_arg_words(args) {
+        for word in self.arg_words(args) {
             if word.raw.contains("\\\n") || word.raw.contains("\\\r\n") {
                 return Err(self.refuse("joined by a continuation splitting a word"));
             }
@@ -5906,7 +5899,7 @@ impl Scan<'_> {
                                 .is_some_and(|base| self.text(base) == "pkgrel"))
                 })
         });
-        let mut name = self.command_name(name_node)?;
+        let mut name = self.command_name(&[name_node])?;
         // The command's words in source order: its
         // arguments and the words a redirect interleaves
         // past its destination, each marked when it
@@ -5942,52 +5935,170 @@ impl Scan<'_> {
             .collect();
         words.sort_by_key(|(arg, _)| arg.start_byte());
         let (args, after_redirect): (Vec<_>, Vec<_>) = words.into_iter().unzip();
+        // Adjacent argument nodes are one word the parser
+        // split (`command [\-]p set -o posix`,
+        // `command [\s]et -o posix`), so the prefix loop
+        // judges merged runs, each carrying its first
+        // node's redirect mark and argument offset, the
+        // same way the builtin judges read their
+        // sequence through `arg_words`.
+        let mut runs: Vec<(Vec<tree_sitter::Node<'_>>, bool, usize)> = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            match runs.last_mut() {
+                Some((run, _, _))
+                    if run
+                        .last()
+                        .is_some_and(|last| last.end_byte() == arg.start_byte()) =>
+                {
+                    run.push(*arg);
+                }
+                _ => runs.push((vec![*arg], after_redirect[index], index)),
+            }
+        }
         let mut offset = 0;
         let mut allow_time = true;
         loop {
             match name.as_str() {
                 "command" | "builtin" => {
+                    // A prefix word is judged as the word
+                    // bash expands it to: a pattern that
+                    // can match the terminator or a
+                    // modelled `command` cluster keeps
+                    // prefix parsing alive for the words
+                    // after it (`command [\-]p set -o
+                    // posix` refuses, `command [\-]p set
+                    // -o pipefail` and a definite lookup
+                    // `command [\-]v set -o posix` stay
+                    // modelled), an ambiguous lookup or
+                    // terminator pattern judges the
+                    // following words under the reading
+                    // that runs them, and a pattern that
+                    // can match a command word is the
+                    // command word, judged as one.
                     let mut lookup = false;
-                    while offset < args.len() {
-                        let Some(text) = self.literal_arg(args[offset]) else {
+                    while offset < runs.len() {
+                        let Some(word) = self.run_word(&runs[offset].0) else {
+                            return Err(self.refuse("assigned through an unmodelled command word"));
+                        };
+                        let Some(text) = word.literal().map(str::to_owned) else {
                             break;
                         };
                         if text == "--" {
                             offset += 1;
                             break;
                         }
-                        if !text.starts_with('-') || text == "-" {
+                        let can_terminator = glob_word_can_match(&word.raw, "--");
+                        let can_cluster = glob_can_match_shape(
+                            &word.raw,
+                            &GlobShape::Seq(vec![
+                                GlobShape::Literal("-"),
+                                GlobShape::Plus(Box::new(GlobShape::OneOf("pvV"))),
+                            ]),
+                        );
+                        let can_lookup = glob_can_match_shape(
+                            &word.raw,
+                            &GlobShape::Seq(vec![
+                                GlobShape::Literal("-"),
+                                GlobShape::Star(Box::new(GlobShape::OneOf("pvV"))),
+                                GlobShape::OneOf("vV"),
+                                GlobShape::Star(Box::new(GlobShape::OneOf("pvV"))),
+                            ]),
+                        );
+                        let can_p_only = glob_can_match_shape(
+                            &word.raw,
+                            &GlobShape::Seq(vec![
+                                GlobShape::Literal("-"),
+                                GlobShape::Plus(Box::new(GlobShape::Literal("p"))),
+                            ]),
+                        );
+                        let can_dash = glob_can_match_shape(
+                            &word.raw,
+                            &GlobShape::Seq(vec![
+                                GlobShape::Literal("-"),
+                                GlobShape::Plus(Box::new(GlobShape::Any)),
+                            ]),
+                        );
+                        let can_command = glob_can_match_shape(&word.raw, &command_word_shape());
+                        // An exact literal cluster carries
+                        // no pattern shape and is judged on
+                        // its text, quoted and escaped
+                        // spellings included.
+                        if !can_terminator && !can_cluster && !can_dash && !can_command {
+                            if text.starts_with('-') && text != "-" {
+                                if name == "command"
+                                    && text[1..].chars().all(|c| matches!(c, 'p' | 'v' | 'V'))
+                                {
+                                    lookup = text.contains('v') || text.contains('V');
+                                    offset += 1;
+                                    if lookup {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                return Err(
+                                    self.refuse("assigned through an unmodelled command prefix")
+                                );
+                            }
                             break;
                         }
-                        if name == "builtin"
-                            || !text[1..].chars().all(|c| matches!(c, 'p' | 'v' | 'V'))
-                        {
+                        if can_terminator && !can_command && !(name == "command" && can_cluster) {
+                            offset += 1;
+                            break;
+                        }
+                        if name == "command" && can_cluster && !can_command {
+                            lookup = can_lookup && !can_p_only && !can_terminator;
+                            offset += 1;
+                            if lookup {
+                                break;
+                            }
+                            continue;
+                        }
+                        if can_terminator && !can_command {
+                            offset += 1;
+                            continue;
+                        }
+                        if can_dash && !can_command {
                             return Err(
                                 self.refuse("assigned through an unmodelled command prefix")
                             );
                         }
-                        lookup |= text.contains('v') || text.contains('V');
-                        offset += 1;
+                        break;
                     }
-                    if lookup || offset >= args.len() {
+                    if lookup || offset >= runs.len() {
                         return Ok(());
                     }
-                    name = self.command_name(args[offset])?;
+                    name = self.command_name(&runs[offset].0)?;
                     offset += 1;
                     allow_time = false;
                 }
                 "time" if allow_time => {
-                    while offset < args.len() && !after_redirect[offset] {
-                        let Some(text) = self.literal_arg(args[offset]) else {
+                    while offset < runs.len() && !runs[offset].1 {
+                        let Some(word) = self.run_word(&runs[offset].0) else {
                             break;
                         };
+                        let Some(text) = word.literal().map(str::to_owned) else {
+                            break;
+                        };
+                        // A pattern that can match the
+                        // `-p` or terminator word is
+                        // judged as that prefix word, the
+                        // same way a `command` prefix
+                        // pattern is (`time [\-]p set -o
+                        // posix` refuses); a pattern that
+                        // can match a command word is the
+                        // command word.
+                        let can_prefix = glob_word_can_match(&word.raw, "-p")
+                            || glob_word_can_match(&word.raw, "--");
+                        let can_command = glob_can_match_shape(&word.raw, &command_word_shape());
                         if text == "-p" || text == "--" || text == "!" {
+                            offset += 1;
+                        } else if can_prefix && !can_command {
                             offset += 1;
                         } else {
                             break;
                         }
                     }
-                    if offset >= args.len() {
+                    if offset >= runs.len() {
                         return Ok(());
                     }
                     // `time pkgrel=2` is an assignment
@@ -6015,11 +6126,14 @@ impl Scan<'_> {
                     // `time a'[pkgrel=2]=99'`) is a command
                     // name bash tries to execute and
                     // assigns nothing in the shell.
-                    let mut assignments: Vec<&str> = Vec::new();
-                    while offset < args.len()
-                        && assignment_word_name(self.text(args[offset])).is_some()
-                    {
-                        assignments.push(self.text(args[offset]));
+                    let mut assignments: Vec<String> = Vec::new();
+                    while offset < runs.len() {
+                        let raw: String =
+                            runs[offset].0.iter().map(|node| self.text(*node)).collect();
+                        if assignment_word_name(&raw).is_none() {
+                            break;
+                        }
+                        assignments.push(raw);
                         offset += 1;
                     }
                     if !assignments.is_empty() {
@@ -6032,25 +6146,26 @@ impl Scan<'_> {
                         for text in &assignments {
                             self.judge_assignment_word_special(text)?;
                         }
-                        if offset >= args.len() {
-                            for text in assignments {
+                        if offset >= runs.len() {
+                            for text in &assignments {
                                 self.judge_assignment_word_subscript(text)?;
                             }
                             return Ok(());
                         }
                     } else if self
-                        .literal_arg(args[offset])
+                        .run_word(&runs[offset].0)
+                        .and_then(|word| word.literal().map(str::to_owned))
                         .is_some_and(|text| is_assignment_word(&text))
                     {
                         return Ok(());
                     }
-                    name = self.command_name(args[offset])?;
+                    name = self.command_name(&runs[offset].0)?;
                     offset += 1;
                 }
                 _ => break,
             }
         }
-        let rest = &args[offset..];
+        let rest = &args[runs.get(offset).map_or(args.len(), |run| run.2)..];
         if prefix_assigns_pkgrel
             && matches!(
                 name.as_str(),
@@ -6115,7 +6230,7 @@ impl Scan<'_> {
                 // merged word (`getopts $""{a,pkgrel} x`
                 // parses as a translated part beside a
                 // brace part), judged whole.
-                let words = self.merged_arg_words(rest);
+                let words = self.arg_words(rest);
                 if let Some(optstring) = words.first() {
                     self.check_consumed_glob(
                         optstring,
@@ -6215,7 +6330,7 @@ impl Scan<'_> {
     /// before an operand refuses; ordinary string
     /// comparisons and reads stay modelled.
     fn check_test(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
-        let words = self.merged_arg_words(args);
+        let words = self.arg_words(args);
         let comparison = |word: Option<&ArgWord<'_>>| {
             word.is_some_and(|word| {
                 self.word_can_spell(
@@ -7031,23 +7146,45 @@ impl Scan<'_> {
         Ok(())
     }
 
-    /// The literal command name of a command word, or the
-    /// refusal for an indirect, escape-quoted,
-    /// assignment-shaped, or unmodelled one (`$c`,
-    /// `$'eval'`, `pkgrel\=2`, a brace or glob spelling).
-    fn command_name(&self, node: tree_sitter::Node<'_>) -> Result<String, BackendError> {
-        let name = self.literal_name(
-            node,
-            "assigned through an ANSI-C command word",
-            "assigned through a translated command word",
-            "assigned through an indirect command word",
-        )?;
+    /// The one brace-expanded word of a merged run, when
+    /// the run expands to exactly one word; a brace
+    /// sequence in a prefix position is unmodelled there
+    /// and refuses fail-closed.
+    fn run_word<'t>(&self, run: &[tree_sitter::Node<'t>]) -> Option<ArgWord<'t>> {
+        let mut words = self.arg_words(run);
+        if words.len() == 1 { words.pop() } else { None }
+    }
+
+    /// The literal command name of a command word, judged
+    /// on its merged run so a split spelling is the word
+    /// bash expands it to, or the refusal for an
+    /// indirect, escape-quoted, assignment-shaped, or
+    /// unmodelled one (`$c`, `$'eval'`, `pkgrel\=2`, a
+    /// brace or glob spelling, `command [\s]et -o
+    /// posix`).
+    fn command_name(&self, run: &[tree_sitter::Node<'_>]) -> Result<String, BackendError> {
+        let raw: String = run.iter().map(|node| self.text(*node)).collect();
+        if raw.contains("\\\n") || raw.contains("\\\r\n") {
+            return Err(self.refuse("joined by a continuation splitting a word"));
+        }
+        let name = match self.merged_form(run) {
+            WordForm::Literal(name) => name,
+            WordForm::AnsiC => {
+                return Err(self.refuse("assigned through an ANSI-C command word"));
+            }
+            WordForm::Translated => {
+                return Err(self.refuse("assigned through a translated command word"));
+            }
+            WordForm::Indirect | WordForm::BraceOverflow => {
+                return Err(self.refuse("assigned through an indirect command word"));
+            }
+        };
         if is_assignment_word(&name) {
             // An assignment-shaped word joined to the
             // previous command by a continuation
             // (`pkgname=hello \\<newline>pkgrel=1`) is an
             // argument of that command, not the literal.
-            let before = self.source[..node.start_byte()].trim_end();
+            let before = self.source[..run[0].start_byte()].trim_end();
             if before.ends_with('\\') {
                 return Err(self.refuse("joined to the previous command by a continuation"));
             }
@@ -7057,15 +7194,6 @@ impl Scan<'_> {
             return Err(self.refuse("assigned through an unmodelled command word"));
         }
         Ok(name)
-    }
-
-    /// The literal text of an argument word, when it has
-    /// one; options and prefix words are judged on this.
-    fn literal_arg(&self, node: tree_sitter::Node<'_>) -> Option<String> {
-        match self.word_form(node) {
-            WordForm::Literal(text) => Some(text),
-            _ => None,
-        }
     }
 
     /// Whether an argument node is a file descriptor
@@ -7101,7 +7229,7 @@ impl Scan<'_> {
     /// pattern that cannot match either form is the
     /// format and stays modelled.
     fn check_printf(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
-        let words = self.merged_arg_words(args);
+        let words = self.arg_words(args);
         let mut index = 0;
         while index < words.len() {
             let word = &words[index];

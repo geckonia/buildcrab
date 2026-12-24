@@ -42,7 +42,10 @@ pub use artifacts::{
     ArtifactKind, ArtifactReport, ExpectedArtifact, FoundArtifact, RpmFileName, discover_artifacts,
     expected_artifacts, parse_rpm_file_name, scan_artifacts,
 };
-pub use baselibs::{validate_baselibs_internal, validate_baselibs_internal_recipe};
+pub use baselibs::{
+    BASELIBS_GENERATION_SCRIPT, BaselibsPackage, baselibs_generation, validate_baselibs_internal,
+    validate_baselibs_internal_recipe,
+};
 pub use build::{RpmbuildInvocation, is_spec_recipe, rpmbuild_command, rpmbuild_command_for_stage};
 pub use buildconfig::{
     BuildConfig, SolverHints, Substitute, apply_buildconfig, parse_buildconfig,
@@ -201,8 +204,50 @@ impl RpmBackend {
         request: &BuildRequest,
         summary: &SpecSummary,
     ) -> Result<Declaration, BackendError> {
+        self.declaration_with_baselibs(request, summary)
+            .map(|(declaration, _generated)| declaration)
+    }
+
+    /// Declaration plus the baselibs packages it declares.
+    /// The derivation runs inside the metered declaration:
+    /// reading and parsing the config is part of the work
+    /// the declaration timer measures, and a refused config
+    /// counts as a declaration failure like any other.
+    fn declaration_with_baselibs(
+        &self,
+        request: &BuildRequest,
+        summary: &SpecSummary,
+    ) -> Result<(Declaration, baselibs::BaselibsDerivation), BackendError> {
+        self.metered_declaration(|| {
+            let derivation = baselibs::baselibs_generation_for_request(request, summary)?;
+            let declaration = self.declaration_inner(request, summary, &derivation)?;
+            Ok((declaration, derivation))
+        })
+    }
+
+    /// Declaration from packages an earlier metered
+    /// declaration already derived (the changelog-stamped
+    /// recheck in planning reuses the plan's derivation, so
+    /// no derivation work sits outside this timer either).
+    fn declaration_from_baselibs(
+        &self,
+        request: &BuildRequest,
+        summary: &SpecSummary,
+        derivation: &baselibs::BaselibsDerivation,
+    ) -> Result<Declaration, BackendError> {
+        self.metered_declaration(|| self.declaration_inner(request, summary, derivation))
+    }
+
+    /// The one declaration meter. The work arrives as a
+    /// closure and the timer starts before it runs, so no
+    /// caller can do declaration work first and hand only
+    /// its result to the meter.
+    fn metered_declaration<T>(
+        &self,
+        work: impl FnOnce() -> Result<T, BackendError>,
+    ) -> Result<T, BackendError> {
         let _timer = self.metrics.timer("backend.rpm.declaration");
-        let result = self.declaration_inner(request, summary);
+        let result = work();
         self.metrics.increment(match &result {
             Ok(_) => "backend.rpm.declaration.ok",
             Err(_) => "backend.rpm.declaration.error",
@@ -214,7 +259,9 @@ impl RpmBackend {
         &self,
         request: &BuildRequest,
         summary: &SpecSummary,
+        derivation: &baselibs::BaselibsDerivation,
     ) -> Result<Declaration, BackendError> {
+        let generated = &derivation.packages;
         validate_declaration(request, summary)?;
         if !summary.build_conflicts.is_empty() {
             return Err(BackendError::Unsupported(
@@ -250,10 +297,83 @@ impl RpmBackend {
             inputs.push(Input { name, source });
         }
 
+        // Every config the baselibs derivation consumed is a
+        // declared input: retargeting one changes the
+        // generated outputs (name, architecture) without
+        // touching the spec. A config already named as a
+        // Source/Patch entry is the same file declared once,
+        // never duplicated: identity is physical, so a
+        // Source naming the config through a symlinked
+        // directory dedupes against the consumed config's
+        // physical spelling, not only an identical spelling.
+        // The recipe input is source-tree-relative where the
+        // other file inputs already carry the sources prefix,
+        // so it joins the sources before resolving. A path
+        // that cannot resolve (a symlink loop) names no
+        // existing config file and simply never dedupes.
+        // The recipe input is the first by construction; its
+        // join keys on that position, never on the name a
+        // summary input could also carry.
+        let physical_identity = |(position, input): (usize, &Input)| -> Option<PathBuf> {
+            let InputSource::File(path) = &input.source else {
+                return None;
+            };
+            let joined = if position == 0 && !path.is_absolute() {
+                request.sources().join(path)
+            } else {
+                path.clone()
+            };
+            buildcrab_core::physical_path(&joined).ok()
+        };
+        let mut declared: Vec<PathBuf> = inputs
+            .iter()
+            .enumerate()
+            .filter_map(physical_identity)
+            .collect();
+        for config in &derivation.configs {
+            let source = InputSource::File(request.sources().join(config));
+            let identity =
+                buildcrab_core::physical_path(request.sources().join(config).as_path()).ok();
+            if let Some(identity) = &identity
+                && declared.contains(identity)
+            {
+                continue;
+            }
+            if let Some(identity) = identity {
+                declared.push(identity);
+            }
+            inputs.push(Input {
+                name: format!("baselibs:{}", config.display()),
+                source,
+            });
+        }
+
+        // Input names are unique within a declaration: the
+        // recipe, the summary union, and the consumed configs
+        // are generated in three places, so the assembled set
+        // is judged once here rather than trusted per source.
+        let mut input_names: Vec<&str> = Vec::new();
+        for input in &inputs {
+            if input_names.contains(&input.name.as_str()) {
+                return Err(BackendError::InvalidRecipe(
+                    "declaration repeats an input name".into(),
+                ));
+            }
+            input_names.push(&input.name);
+        }
+        baselibs::refuse_generated_without_binary_stage(
+            generated,
+            self.config.effective_stage().produces_binary(),
+        )?;
         let mut outputs: Vec<Output> = Vec::new();
         if self.config.effective_stage().produces_binary() {
             outputs.extend(summary.package_names().map(|name| Output {
                 name: name.to_owned(),
+                kind: "rpm".into(),
+                name_is_placeholder: false,
+            }));
+            outputs.extend(generated.iter().map(|package| Output {
+                name: package.generated.clone(),
                 kind: "rpm".into(),
                 name_is_placeholder: false,
             }));
@@ -404,20 +524,18 @@ impl RpmBackend {
             }
             _ => (source, summary),
         };
-        // Internal baselibs generation is honoured only as the
-        // stock no-op: a baselibs.conf naming a built package
-        // for an architecture with a baselibs target refuses
-        // naming it, never builds without the baselibs packages
-        // stock would create.
-        if request.baselibs_internal() {
-            baselibs::validate_baselibs_internal(
-                request.sources(),
-                request.recipe(),
-                &summary,
-                request.arch(),
-            )?;
-        }
-        let declaration = self.declaration(request, &summary)?;
+        // Internal baselibs: the modelled generation plan, or
+        // a refusal naming what is outside it — never a build
+        // without the baselibs packages stock would create.
+        // Generation derives from built binary packages, so a
+        // stage producing none refuses when naming applies.
+        // The derivation runs inside the metered
+        // declaration, and declaration_inner refuses
+        // generation without a binary stage; planning adds
+        // no unmetered refusal of its own before it.
+        let (declaration, baselibs_derivation) =
+            self.declaration_with_baselibs(request, &summary)?;
+        let baselibs_packages = &baselibs_derivation.packages;
 
         // Staging from the topdir plan; a macro-bearing
         // destination cannot be staged literally.
@@ -561,21 +679,42 @@ impl RpmBackend {
         // request. Without it rpmbuild stamps build time
         // into payload digests and build-id, and the same
         // source builds differently in each arm.
-        if let Some(epoch) = request.source_date_epoch() {
-            let mtime = epoch.checked_add(1).ok_or_else(|| {
-                BackendError::Unsupported("source_date_epoch has no mtime successor".into())
-            })?;
-            build_step = build_step.with_env(std::collections::BTreeMap::from([
-                ("SOURCE_DATE_EPOCH".into(), epoch.to_string().into()),
-                ("SOURCE_DATE_EPOCH_MTIME".into(), mtime.to_string().into()),
-            ]));
+        // The epoch environment is shared by every rpmbuild
+        // step: the baselibs generation step below runs a
+        // second rpmbuild for the generated packages, and
+        // their payload digests stamp build time exactly as
+        // the source package's would without it.
+        let epoch_env = match request.source_date_epoch() {
+            Some(epoch) => {
+                let mtime = epoch.checked_add(1).ok_or_else(|| {
+                    BackendError::Unsupported("source_date_epoch has no mtime successor".into())
+                })?;
+                Some(std::collections::BTreeMap::from([
+                    ("SOURCE_DATE_EPOCH".into(), epoch.to_string().into()),
+                    ("SOURCE_DATE_EPOCH_MTIME".into(), mtime.to_string().into()),
+                ]))
+            }
+            None => None,
+        };
+        if let Some(env) = &epoch_env {
+            build_step = build_step.with_env(env.clone());
         }
 
-        // Artifacts: exact expected paths only. A summary whose
-        // expected names cannot be derived fails closed; no
-        // glob fallback collects whatever packages are present.
+        // Artifacts: exact expected paths only, generated
+        // baselibs packages included. A summary whose expected
+        // names cannot be derived fails closed; no glob
+        // fallback collects whatever packages are present. The
+        // validated list is derived once and reused by the
+        // artifact specs, the rpmlint file list, and the
+        // baselibs source lookup below.
+        let artifacts = artifacts::expected_artifacts_with_baselibs(
+            &config,
+            request,
+            &summary,
+            baselibs_packages,
+        )?;
         let mut specs = Vec::new();
-        for artifact in expected_artifacts(&config, request, &summary)? {
+        for artifact in &artifacts {
             let kind = match artifact.kind {
                 ArtifactKind::Binary => "rpm",
                 ArtifactKind::Source => "srpm",
@@ -638,7 +777,8 @@ impl RpmBackend {
         let recipe_contents = if let Some(changelog) = request.changelog() {
             let stamped = changelog::stamp_changelog(&source, changelog)?;
             let stamped_summary = parse_spec(&stamped)?;
-            let stamped_declaration = self.declaration(request, &stamped_summary)?;
+            let stamped_declaration =
+                self.declaration_from_baselibs(request, &stamped_summary, &baselibs_derivation)?;
             if stamped_declaration != declaration {
                 return Err(BackendError::Unsupported(
                     "stamping the changelog changed the spec declaration; refusing".into(),
@@ -702,7 +842,7 @@ impl RpmBackend {
         // path travels root-relative for the executor to
         // resolve against the prepared root or mount point.
         let mut lint_files: Vec<(String, bool)> = Vec::new();
-        for artifact in expected_artifacts(&config, request, &summary)? {
+        for artifact in &artifacts {
             if artifact.kind == ArtifactKind::Binary
                 && (artifact.package.ends_with("-debuginfo")
                     || artifact.package.ends_with("-debugsource"))
@@ -896,6 +1036,69 @@ impl RpmBackend {
             );
         }
         build_steps.push(build_step);
+        // Baselibs generation runs in the root after rpmbuild
+        // and before rpmlint, deriving each generated package
+        // from its built source package (see
+        // `baselibs::BASELIBS_GENERATION_SCRIPT` for the payload
+        // fidelity rules). Paths travel as argv values the
+        // executor resolves, as with the rpmlint step.
+        if !baselibs_packages.is_empty() {
+            let topdir = layout.topdir.clone();
+            // The same component conversion the main build
+            // applies to a root-relative topdir: a layout
+            // spelled a//b renders /a/b, never the raw
+            // spelling PosixPath rejects for empty
+            // components. An absolute topdir is literal and
+            // the dot topdir is the root itself.
+            let topdir_text = if topdir.is_absolute() {
+                topdir.to_string_lossy().into_owned()
+            } else if topdir.as_os_str() == "." {
+                "/".to_owned()
+            } else {
+                format!("/{}", buildcrab_core::backend::posix_path(&topdir)?)
+            };
+            let mut args = vec![
+                StepText::literal("-c"),
+                StepText::literal(baselibs::BASELIBS_GENERATION_SCRIPT),
+                StepText::literal("buildcrab-baselibs"),
+                step_path(&topdir_text, topdir.is_absolute())?,
+            ];
+            for package in baselibs_packages {
+                let source = artifacts
+                    .iter()
+                    .find(|artifact| {
+                        artifact.kind == ArtifactKind::Binary && artifact.package == package.source
+                    })
+                    .ok_or_else(|| {
+                        BackendError::Unsupported(format!(
+                            "baselibs source package {} has no expected artifact; refusing",
+                            package.source
+                        ))
+                    })?;
+                let directory = source.directory.to_string_lossy();
+                args.push(step_path(
+                    &if directory.starts_with('/') {
+                        format!("{directory}/{}", source.file_name)
+                    } else {
+                        format!(
+                            "/{}/{}",
+                            buildcrab_core::backend::posix_path(&source.directory)?,
+                            source.file_name
+                        )
+                    },
+                    source.directory.is_absolute(),
+                )?);
+                args.push(StepText::literal(package.generated.clone()));
+                args.push(StepText::literal(package.target_arch.clone()));
+                args.push(StepText::literal(package.target_type.clone()));
+            }
+            let mut baselibs_step =
+                Step::build("baselibs", BuildCommand::new_typed("/bin/sh", args)?);
+            if let Some(env) = epoch_env {
+                baselibs_step = baselibs_step.with_env(env);
+            }
+            build_steps.push(baselibs_step);
+        }
         build_steps.push(rpmlint_step);
 
         let directories = TopdirLayout::from_config(&config).directories();
@@ -1537,6 +1740,7 @@ pub(crate) fn validate_declaration(
         }
         names.push(name);
     }
+    spec::validate_input_labels(&summary.inputs)?;
     spec::validate_exclusions(
         &summary.inputs,
         &summary.excluded_sources,
@@ -1928,6 +2132,424 @@ mod tests {
         );
         let unknown = backend.classify_failure(ContractStage::Build, Some(1), "");
         assert_eq!(unknown.kind, ErrorKind::Recipe);
+    }
+
+    #[test]
+    fn plan_generates_baselibs_package_after_rpmbuild() {
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-rpm-baselibs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("baselibs.conf"), "targettype 32bit package demo\n").unwrap();
+        let request = request()
+            .with_sources(dir.clone())
+            .unwrap()
+            .with_arch("i586")
+            .unwrap()
+            .with_baselibs_internal(true);
+        let plan = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let step_ids: Vec<&str> = plan
+            .build_steps()
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(step_ids, ["rpmbuild", "baselibs", "rpmlint"]);
+        // No epoch declared: neither rpmbuild step invents one.
+        for step in &plan.build_steps()[..2] {
+            assert!(!step.env.contains_key("SOURCE_DATE_EPOCH"), "{}", step.id);
+            assert!(
+                !step.env.contains_key("SOURCE_DATE_EPOCH_MTIME"),
+                "{}",
+                step.id
+            );
+        }
+        // The generated package is a second rpmbuild: the
+        // declared epoch and its mtime clamp travel on both
+        // steps, so generated payload digests are as
+        // reproducible as the source package's.
+        let epoch_request = request
+            .clone()
+            .with_source_date_epoch(1_765_972_800)
+            .unwrap();
+        let epoch_plan = RpmBackend::new()
+            .plan(&PlanContext::new(&epoch_request, ExecutionMode::EngineRoot))
+            .unwrap();
+        for step in &epoch_plan.build_steps()[..2] {
+            assert_eq!(
+                step.env
+                    .get("SOURCE_DATE_EPOCH")
+                    .map(|value| value.resolve("/")),
+                Some("1765972800".to_owned()),
+                "{}",
+                step.id
+            );
+            assert_eq!(
+                step.env
+                    .get("SOURCE_DATE_EPOCH_MTIME")
+                    .map(|value| value.resolve("/")),
+                Some("1765972801".to_owned()),
+                "{}",
+                step.id
+            );
+        }
+        let baselibs_args = plan.build_steps()[1].command.args();
+        assert!(
+            baselibs_args.iter().any(|arg| arg == "demo-32bit"),
+            "{baselibs_args:?}"
+        );
+        assert!(
+            plan.artifact_specs()
+                .iter()
+                .any(|spec| spec.pattern().ends_with("demo-32bit-1-1.x86_64.rpm")),
+            "{:?}",
+            plan.artifact_specs()
+        );
+        assert!(
+            plan.declaration()
+                .outputs
+                .iter()
+                .any(|output| output.name == "demo-32bit" && output.kind == "rpm"),
+            "{:?}",
+            plan.declaration().outputs
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn declaration_declares_consumed_baselibs_configs() {
+        // Generated outputs derive from every baselibs.conf
+        // the derivation reads (source root, and beside a
+        // nested recipe), so each consumed config is a
+        // declared input; a config already named as a Source
+        // is declared once, never duplicated.
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-rpm-baselibs-inputs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let spec = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n";
+        std::fs::write(dir.join("sub/demo.spec"), spec).unwrap();
+        std::fs::write(dir.join("baselibs.conf"), "targettype 32bit package demo\n").unwrap();
+        std::fs::write(dir.join("sub/baselibs.conf"), "# inert beside the recipe\n").unwrap();
+        let summary = parse_spec(spec).unwrap();
+        let request = request()
+            .with_sources(dir.clone())
+            .unwrap()
+            .with_recipe("sub/demo.spec")
+            .unwrap()
+            .with_arch("i586")
+            .unwrap()
+            .with_baselibs_internal(true);
+        let declaration = RpmBackend::new().declaration(&request, &summary).unwrap();
+        let files: Vec<&PathBuf> = declaration
+            .inputs
+            .iter()
+            .filter_map(|input| match &input.source {
+                InputSource::File(path) => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            files.contains(&&dir.join("baselibs.conf")),
+            "root config declared: {files:?}"
+        );
+        assert!(
+            files.contains(&&dir.join("sub/baselibs.conf")),
+            "nested config declared: {files:?}"
+        );
+        let names: Vec<&str> = declaration
+            .inputs
+            .iter()
+            .map(|input| input.name.as_str())
+            .collect();
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(names.len(), unique.len(), "input names unique: {names:?}");
+
+        // The same config named as a Source is one input.
+        let sourced = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\nSource0: ./baselibs.conf\nSource1: sub/baselibs.conf\n";
+        let summary = parse_spec(sourced).unwrap();
+        let declaration = RpmBackend::new().declaration(&request, &summary).unwrap();
+        for config in [dir.join("baselibs.conf"), dir.join("sub/baselibs.conf")] {
+            assert_eq!(
+                declaration
+                    .inputs
+                    .iter()
+                    .filter(|input| input.source == InputSource::File(config.clone()))
+                    .count(),
+                1,
+                "{config:?} declared once: {:?}",
+                declaration.inputs
+            );
+        }
+        // An absolute recipe inside the sources declares the
+        // same consumed configs, source-tree-relative.
+        let absolute_request = request
+            .clone()
+            .with_recipe(dir.join("sub/demo.spec"))
+            .unwrap();
+        let plain = parse_spec(spec).unwrap();
+        let declaration = RpmBackend::new()
+            .declaration(&absolute_request, &plain)
+            .unwrap();
+        for config in [dir.join("baselibs.conf"), dir.join("sub/baselibs.conf")] {
+            assert_eq!(
+                declaration
+                    .inputs
+                    .iter()
+                    .filter(|input| input.source == InputSource::File(config.clone()))
+                    .count(),
+                1,
+                "{config:?} declared once for an absolute recipe: {:?}",
+                declaration.inputs
+            );
+        }
+        // A symlinked recipe directory declares the consumed
+        // config in its physical spelling; a Source naming
+        // the same file through the link is that same input,
+        // never a second declaration of one file.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("sub"), dir.join("link")).unwrap();
+            let linked_request = request.clone().with_recipe("link/demo.spec").unwrap();
+            let linked = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\nSource0: link/baselibs.conf\n";
+            let summary = parse_spec(linked).unwrap();
+            let declaration = RpmBackend::new()
+                .declaration(&linked_request, &summary)
+                .unwrap();
+            let physical = dir.join("sub/baselibs.conf").canonicalize().unwrap();
+            assert_eq!(
+                declaration
+                    .inputs
+                    .iter()
+                    .filter(|input| matches!(
+                        &input.source,
+                        InputSource::File(path)
+                            if path.canonicalize().is_ok_and(|path| path == physical)
+                    ))
+                    .count(),
+                1,
+                "symlinked config declared once: {:?}",
+                declaration.inputs
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hand_built_input_labels_cannot_collide_with_generated_names() {
+        // Summary inputs carry parser-emitted kinds only. A
+        // hand-built label naming a generated input (`recipe`,
+        // `baselibs:<config>`) or no parser kind at all refuses
+        // under relative and absolute sources alike, instead of
+        // declaring duplicate input names or double-joining the
+        // recipe-labelled file against the sources.
+        let dir =
+            std::env::temp_dir().join(format!("buildcrab-rpm-input-labels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let spec = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n";
+        std::fs::write(dir.join("sub/demo.spec"), spec).unwrap();
+        std::fs::write(dir.join("baselibs.conf"), "# inert\n").unwrap();
+        std::fs::write(dir.join("sub/baselibs.conf"), "# inert\n").unwrap();
+        // The relative spelling points at a real tree under
+        // the crate target dir, so the consumed configs and
+        // the recipe join are exercised, not just validation.
+        let relative = PathBuf::from(format!("target/ocr70-decl-rel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&relative);
+        std::fs::create_dir_all(relative.join("sub")).unwrap();
+        std::fs::write(relative.join("sub/demo.spec"), spec).unwrap();
+        std::fs::write(relative.join("baselibs.conf"), "# inert\n").unwrap();
+        std::fs::write(relative.join("sub/baselibs.conf"), "# inert\n").unwrap();
+        for sources in [dir.clone(), relative.clone()] {
+            let request = request()
+                .with_sources(sources)
+                .unwrap()
+                .with_recipe("sub/demo.spec")
+                .unwrap()
+                .with_baselibs_internal(true);
+            for label in [
+                "recipe",
+                "baselibs:baselibs.conf",
+                "baselibs:sub/baselibs.conf",
+                "Source0#2",
+                "include",
+                "sourcelist",
+                "patchlist",
+                "Icon0",
+                "other",
+            ] {
+                let mut summary = parse_spec(spec).unwrap();
+                summary.inputs.push(SpecInput {
+                    label: label.into(),
+                    value: "baselibs.conf".into(),
+                });
+                assert!(
+                    RpmBackend::new().declaration(&request, &summary).is_err(),
+                    "label {label:?} refuses"
+                );
+            }
+            // Every parser-emitted kind still declares, with
+            // conditional duplicates unioned under `#count`.
+            let mut summary = parse_spec(spec).unwrap();
+            for label in [
+                "Source",
+                "Source0",
+                "Source0",
+                "Patch",
+                "Patch2",
+                "Icon",
+                "include0",
+                "sourcelist0",
+                "patchlist0",
+            ] {
+                summary.inputs.push(SpecInput {
+                    label: label.into(),
+                    value: "demo.tar".into(),
+                });
+            }
+            let declaration = RpmBackend::new().declaration(&request, &summary).unwrap();
+            let names: Vec<&str> = declaration
+                .inputs
+                .iter()
+                .map(|input| input.name.as_str())
+                .collect();
+            let mut unique = names.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(names.len(), unique.len(), "input names unique: {names:?}");
+        }
+        let _ = std::fs::remove_dir_all(&relative);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn baselibs_refusal_counts_as_declaration_error() {
+        // A baselibs derivation refusal is a declaration
+        // failure like any other: the declaration timer and
+        // error counter record it on the declaration surface
+        // and inside planning, never return before them. The
+        // assertions are on the recorded counts, never a
+        // wall-clock floor a faster parser could miss.
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-rpm-baselibs-meter-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n";
+        std::fs::write(dir.join("demo.spec"), spec).unwrap();
+        // Unnarrowed naming on i586 matches two targets and
+        // refuses: a small fixture, judged by counts alone.
+        std::fs::write(dir.join("baselibs.conf"), "package demo\n").unwrap();
+        let request = request()
+            .with_sources(dir.clone())
+            .unwrap()
+            .with_arch("i586")
+            .unwrap()
+            .with_baselibs_internal(true);
+        let summary = parse_spec(spec).unwrap();
+        let count = |backend: &RpmBackend, name: &str| {
+            backend
+                .metrics()
+                .snapshot()
+                .iter()
+                .find(|metric| metric.name == name)
+                .map_or(0, |metric| metric.counter.count)
+        };
+        let backend = RpmBackend::new();
+        assert!(backend.declaration(&request, &summary).is_err());
+        assert_eq!(count(&backend, "backend.rpm.declaration.error"), 1);
+        assert_eq!(count(&backend, "backend.rpm.declaration"), 1);
+        assert_eq!(count(&backend, "backend.rpm.declaration.ok"), 0);
+        let backend = RpmBackend::new();
+        assert!(
+            backend
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .is_err()
+        );
+        assert_eq!(count(&backend, "backend.rpm.declaration.error"), 1);
+        assert_eq!(count(&backend, "backend.rpm.declaration"), 1);
+        assert_eq!(count(&backend, "backend.rpm.declaration.ok"), 0);
+        assert_eq!(count(&backend, "backend.rpm.plan.error"), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_baselibs_topdir_normalizes_empty_components() {
+        // A layout topdir spelled with empty components
+        // (a//b) plans the main build through the component
+        // conversion; the baselibs step topdir travels the
+        // same conversion, never the raw spelling PosixPath
+        // rejects.
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-rpm-baselibs-topdir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("baselibs.conf"), "targettype 32bit package demo\n").unwrap();
+        let layout = RootLayout::new(crate::test_root())
+            .unwrap()
+            .with_sources("a//b/SOURCES")
+            .unwrap()
+            .with_build("a//b/BUILD")
+            .unwrap()
+            .with_other("a//b/OTHER")
+            .unwrap()
+            .with_rpms("a//b/RPMS")
+            .unwrap()
+            .with_srpms("a//b/SRPMS")
+            .unwrap();
+        let request = BuildRequest::new(
+            None,
+            "demo.spec",
+            dir.clone(),
+            "i586",
+            DistroConfig::new("example").unwrap(),
+            layout,
+        )
+        .unwrap()
+        .with_baselibs_internal(true);
+        let plan = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let baselibs = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "baselibs")
+            .unwrap();
+        let args: Vec<String> = baselibs
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        assert!(
+            args.iter().any(|arg| arg == "/a/b"),
+            "baselibs topdir normalized: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "/a//b"),
+            "no empty component reaches argv: {args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3433,6 +4055,69 @@ mod tests {
                 .is_ok()
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plan_baselibs_tilde_layout_topdir() {
+        use buildcrab_core::contract::{DistroConfig, RootLayout};
+
+        // The accepted ~top layout with generation enabled:
+        // the baselibs step carries /~top, the same
+        // expansion-safe path the generation script accepts,
+        // never a step guaranteed to fail after the build.
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-rpm-baselibs-tilde-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("demo.spec"),
+            "Name: demo\nVersion: 1\nRelease: 1\nSummary: demo\nLicense: MIT\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("baselibs.conf"), "targettype 32bit package demo\n").unwrap();
+        let layout = RootLayout::new(crate::test_root())
+            .unwrap()
+            .with_sources("~top/SOURCES")
+            .unwrap()
+            .with_build("~top/BUILD")
+            .unwrap()
+            .with_other("~top/OTHER")
+            .unwrap()
+            .with_rpms("~top/RPMS")
+            .unwrap()
+            .with_srpms("~top/SRPMS")
+            .unwrap();
+        let request = BuildRequest::new(
+            None,
+            "demo.spec",
+            dir.clone(),
+            "i586",
+            DistroConfig::new("example").unwrap(),
+            layout,
+        )
+        .unwrap()
+        .with_baselibs_internal(true);
+        let plan = RpmBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let baselibs = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "baselibs")
+            .unwrap();
+        let args: Vec<String> = baselibs
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect();
+        assert!(
+            args.iter().any(|arg| arg == "/~top"),
+            "baselibs topdir is /~top: {args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

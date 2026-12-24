@@ -171,7 +171,7 @@ fail() {
 expected_result() {
     # The corpus baseline shape the stock arm must reproduce.
     case "$1" in
-        buildcrab-hello|buildcrab-c|buildcrab-python|buildcrab-flavor:extra|buildcrab-sccache|buildcrab-genbuildreqs) echo succeeded ;;
+        buildcrab-hello|buildcrab-c|buildcrab-python|buildcrab-flavor:extra|buildcrab-sccache|buildcrab-baselibs|buildcrab-genbuildreqs) echo succeeded ;;
         buildcrab-failing) echo failed ;;
         buildcrab-unresolvable) echo unresolvable ;;
         *) echo unknown ;;

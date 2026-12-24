@@ -7,10 +7,13 @@
 #
 # Smoke is the CI tier: three tiny packages covering the
 # success, failure, and no-dispatch shapes. Full adds the C,
-# Python, multibuild-flavor, sccache, and genbuildreqs
-# corpus packages for local promotion evidence. A flavor entry names the OBS
-# build identity (package:flavor); its source package is the
-# part before the colon.
+# Python, multibuild-flavor, sccache, baselibs, and
+# genbuildreqs corpus packages for local promotion
+# evidence. A flavor entry names the OBS build identity
+# (package:flavor); its source package is the part before
+# the colon. Baselibs generation itself needs a baselibs
+# architecture, so on x86_64 the package is
+# spec-build/no-op parity evidence.
 # shellcheck shell=bash
 # PACKAGES is the output, read by the sourcing script.
 # shellcheck disable=SC2034
@@ -44,6 +47,7 @@ tier_packages() {
                 buildcrab-python
                 buildcrab-flavor:extra
                 buildcrab-sccache
+                buildcrab-baselibs
                 buildcrab-failing
                 buildcrab-unresolvable
                 buildcrab-genbuildreqs

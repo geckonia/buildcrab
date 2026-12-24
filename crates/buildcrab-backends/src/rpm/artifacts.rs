@@ -1,18 +1,23 @@
 //! Expected artifacts and artifact discovery.
 //!
 //! `rpmbuild` writes binary packages to `RPMS/<arch>/` and the
-//! source package to `SRPMS/` under `_topdir`. Expected file
-//! names derive from the spec summary only when name, version,
-//! and release are literal; macro-bearing values fail closed as
-//! [`BackendError::Unsupported`] instead of being pattern-matched
-//! against guesses — expansion is `rpmbuild`'s job, and the
-//! engine reconciles against what it actually wrote.
+//! source package to `SRPMS/` under `_topdir`; modelled
+//! baselibs generation writes its packages beside them.
+//! Expected file names derive from the spec summary only when
+//! name, version, and release are literal; macro-bearing
+//! values fail closed as [`BackendError::Unsupported`] instead
+//! of being pattern-matched against guesses — expansion is
+//! `rpmbuild`'s job, and the engine reconciles against what
+//! it actually wrote.
 
 use std::path::{Path, PathBuf};
 
 use buildcrab_core::backend::BackendError;
 use buildcrab_core::contract::BuildRequest;
 
+use crate::rpm::baselibs::{
+    BaselibsPackage, baselibs_generation_for_request, refuse_generated_without_binary_stage,
+};
 use crate::rpm::config::RpmConfig;
 use crate::rpm::plan::TopdirLayout;
 use crate::rpm::spec::SpecSummary;
@@ -198,15 +203,33 @@ fn package_arch(
     }
 }
 
-/// Artifacts the configured stage produces for a parsed spec.
+/// Artifacts the configured stage produces for a parsed spec,
+/// generated baselibs packages included: the one output
+/// derivation planning, declaration, and discovery share, so
+/// a generated RPM is expected wherever it is produced and
+/// missing wherever it is absent.
 pub fn expected_artifacts(
     config: &RpmConfig,
     request: &BuildRequest,
     summary: &SpecSummary,
 ) -> Result<Vec<ExpectedArtifact>, BackendError> {
+    let generated = baselibs_generation_for_request(request, summary)?.packages;
+    expected_artifacts_with_baselibs(config, request, summary, &generated)
+}
+
+/// [`expected_artifacts`] with the generated baselibs
+/// packages already derived, for callers that derived them
+/// once for several consumers.
+pub(crate) fn expected_artifacts_with_baselibs(
+    config: &RpmConfig,
+    request: &BuildRequest,
+    summary: &SpecSummary,
+    generated: &[BaselibsPackage],
+) -> Result<Vec<ExpectedArtifact>, BackendError> {
     crate::rpm::validate_declaration(request, summary)?;
     let layout = TopdirLayout::from_config(config);
     let stage = config.effective_stage();
+    refuse_generated_without_binary_stage(generated, stage.produces_binary())?;
     // A stage that produces no packages expects no artifacts,
     // whatever the identity values carry; the literal requirement
     // belongs only to stages producing binary or source packages.
@@ -272,6 +295,18 @@ pub fn expected_artifacts(
             directory: layout.srpms.clone(),
             file_name: format!("{package}-{version}-{release}.{arch}.rpm"),
             arch: arch.to_owned(),
+        });
+    }
+    for package in generated {
+        expected.push(ExpectedArtifact {
+            package: package.generated.clone(),
+            kind: ArtifactKind::Binary,
+            directory: layout.rpms_for_arch(&package.target_arch)?,
+            file_name: format!(
+                "{}-{version}-{release}.{}.rpm",
+                package.generated, package.target_arch
+            ),
+            arch: package.target_arch.clone(),
         });
     }
     Ok(expected)
@@ -448,6 +483,47 @@ mod tests {
         assert_eq!(report.missing.len(), 1);
         assert_eq!(report.unexpected.len(), 1);
         assert!(!report.is_complete());
+    }
+
+    #[test]
+    fn baselibs_generated_rpm_is_expected_and_discovered() {
+        let dir = std::env::temp_dir().join(format!(
+            "buildcrab-artifacts-baselibs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("baselibs.conf"), "targettype 32bit demo\n").unwrap();
+        let summary = parse_spec("Name: demo\nVersion: 1\nRelease: 1\n").unwrap();
+        let request = request()
+            .with_sources(dir.clone())
+            .unwrap()
+            .with_arch("i586")
+            .unwrap()
+            .with_baselibs_internal(true);
+        let config = RpmConfig::default();
+        let expected = expected_artifacts(&config, &request, &summary).unwrap();
+        let names: Vec<&str> = expected.iter().map(|a| a.file_name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "demo-1-1.i586.rpm",
+                "demo-1-1.src.rpm",
+                "demo-32bit-1-1.x86_64.rpm"
+            ]
+        );
+        let present: Vec<PathBuf> = expected.iter().map(|a| a.path()).collect();
+        let report = discover_artifacts(&config, &request, &summary, &present).unwrap();
+        assert!(report.is_complete(), "{report:?}");
+        // Without the generated RPM the build is incomplete,
+        // naming it missing rather than complete.
+        let report =
+            discover_artifacts(&config, &request, &summary, &present[..present.len() - 1]).unwrap();
+        assert!(!report.is_complete(), "{report:?}");
+        assert_eq!(report.missing.len(), 1);
+        assert_eq!(report.missing[0].file_name, "demo-32bit-1-1.x86_64.rpm");
+        assert!(report.unexpected.is_empty(), "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

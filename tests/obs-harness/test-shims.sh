@@ -6220,7 +6220,7 @@ verdict_expect_fail() {
     grep -q "$2" "$verdict_dir/verdict.out" \
         || fail_test "report-only verdict $1 refusal unnamed: $(cat "$verdict_dir/verdict.out")"
 }
-for verdict_backend in deb arch flatpak; do
+for verdict_backend in deb flatpak; do
     write_verdict_report "$verdict_backend" 0 0 2
     run_verdict "$verdict_backend" "$verdict_dir/report.txt"
     [ "$verdict_code" -eq 0 ] \
@@ -6264,6 +6264,12 @@ verdict_expect_fail "an unwritable step summary" \
 write_verdict_report rpm 0 0 2
 run_verdict rpm "$verdict_dir/report.txt"
 verdict_expect_fail "the gating rpm backend" \
+    "not a report-only backend"
+# Arch is gating: even an otherwise neutralisable
+# report refuses, the helper's independent guard.
+write_verdict_report arch 0 0 2
+run_verdict arch "$verdict_dir/report.txt"
+verdict_expect_fail "the gating arch backend" \
     "not a report-only backend"
 write_verdict_report apk 0 0 2
 run_verdict apk "$verdict_dir/report.txt"

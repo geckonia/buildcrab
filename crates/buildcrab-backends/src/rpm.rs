@@ -1288,11 +1288,6 @@ fn apply_request_values(
     Ok((distro_optflags, effective_release))
 }
 
-/// Metadata subfields this backend cannot honour refuse
-/// naming the field: a host arch differing from the target
-/// arch is a cross build, which no claimed entry covers.
-/// Every other stamp is consumed by the plan (macros,
-/// `.buildenv`, `@OBS_PACKAGE@` substitution).
 /// Stock `substitutedeps` replaces `@OBS_PACKAGE@` in the
 /// recipe with the OBS package name and dies when the token
 /// is present with no package set; `@BUILD_FLAVOR@` is

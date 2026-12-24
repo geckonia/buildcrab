@@ -57,8 +57,8 @@
 //! them, an unrecognized POSIX class name matching nothing so
 //! its negation matches, and a multi-character or empty
 //! equivalence or collating class, a non-ASCII equivalence
-//! class, and a range with a non-ASCII bound refusing
-//! fail-closed — judged as the union of exact matching
+//! class, and a range with a non-ASCII or collating bound
+//! refusing fail-closed — judged as the union of exact matching
 //! (`nocaseglob` off in the C locale, where a negated class
 //! naming the other case matches and an equivalence class
 //! matches only its own character) and case-insensitive
@@ -70,7 +70,12 @@
 //! stays modelled, a declaration name word the parser
 //! cannot parse (`declare pkgre[[.].]]`) refusing under the
 //! parse bound, and an assignment-like declaration or nameref
-//! value word is not pathname-expanded. `PS4` is
+//! value word is not pathname-expanded. An option word in
+//! `printf`, `wait`, `jobs`, or `test` whose pattern can
+//! match the assigning option form (`printf [-]vpkgrel 2`,
+//! `wait [-]ppkgrel`, `jobs [-]x`, `test [-]v`) refuses
+//! the same way, because bash pathname-expands it before
+//! the builtin parses its options. `PS4` is
 //! prompt-expanded for every modelled xtrace line, so a literal value assigned to it is judged as prompt-
 //! expansion text and an expansion there assigning `pkgrel` refuses;
 //! `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`, `TIMEFORMAT`,
@@ -1810,28 +1815,43 @@ enum GlobClassItem {
     Char(char),
     /// A collating class spelling `[.c.]`: it matches
     /// `c`, and it can bound a range the way a plain
-    /// character can (`[[.a.]-z]`, `[a-[.z.]]`).
+    /// character can (`[[.a.]-z]`, `[a-[.z.]]`), but a
+    /// range it bounds is judged in locale collation
+    /// order, not codepoint order, so that range
+    /// refuses fail-closed under both polarities.
     Collating(char),
     /// An equivalence class spelling `[=c=]`: it
     /// matches `c` and, in a non-C locale, its
     /// equivalents, the other case of `c` among them
     /// (`[[=L=]]` matches `l` there, only `L` in the
-    /// C locale), and it cannot bound a range:
+    /// C locale) and the other punctuation characters
+    /// when `c` is punctuation (`[[=!=]]` matches `-`
+    /// there), and it cannot bound a range:
     /// `[[=a=]-z]` is a literal word in bash. A
     /// non-ASCII equivalence character can have an
     /// ASCII equivalent (`[[=ł=]]` matches `l`), so
     /// it refuses fail-closed under both polarities.
     Equivalence(char),
-    Range(char, char),
+    Range {
+        low: char,
+        high: char,
+        /// A collating spelling bounds the range on
+        /// either side: bash judges it in locale
+        /// collation order (`[a-[.0.]]` matches `l`
+        /// where digits collate after letters, and
+        /// `[!a-[.~.]]` matches where `~` collates
+        /// before them), which the scan does not
+        /// evaluate.
+        collating_bound: bool,
+    },
     Posix(String),
     /// A multi-character or empty equivalence or
     /// collating class the scan does not evaluate: it
     /// can match, fail-closed under both polarities.
     /// A range with a non-ASCII bound is the same
-    /// class: a collating range is judged in locale
-    /// collation order (`[[.à.]-[.ÿ.]]` matches `l`
-    /// in a non-C locale), which the scan does not
-    /// evaluate.
+    /// class: it is judged in locale collation order
+    /// (`[[.à.]-[.ÿ.]]` matches `l` in a non-C
+    /// locale), which the scan does not evaluate.
     Unknown,
 }
 
@@ -1843,7 +1863,11 @@ impl GlobClassItem {
         match self {
             Self::Unknown => true,
             Self::Equivalence(ch) => !ch.is_ascii(),
-            Self::Range(low, high) => !low.is_ascii() || !high.is_ascii(),
+            Self::Range {
+                low,
+                high,
+                collating_bound,
+            } => *collating_bound || !low.is_ascii() || !high.is_ascii(),
             _ => false,
         }
     }
@@ -1862,21 +1886,46 @@ impl GlobClassItem {
     /// two modes: folding membership before negation
     /// would miss `pkgre[!L]`, whose negated class
     /// matches `l` exactly and assigns `pkgrel`.
-    fn matches(&self, candidate: char, folded: bool) -> bool {
+    fn matches(&self, candidate: char, folded: bool, turkish: bool) -> bool {
         match self {
-            Self::Char(ch) | Self::Collating(ch) | Self::Equivalence(ch) => {
+            Self::Char(ch) | Self::Collating(ch) => {
                 if folded {
                     candidate.eq_ignore_ascii_case(ch)
                 } else {
                     candidate == *ch
                 }
             }
-            Self::Range(low, high) => {
+            Self::Equivalence(ch) => {
                 if folded {
-                    (low.to_ascii_lowercase()..=high.to_ascii_lowercase())
-                        .contains(&candidate.to_ascii_lowercase())
-                        || (low.to_ascii_uppercase()..=high.to_ascii_uppercase())
-                            .contains(&candidate.to_ascii_uppercase())
+                    candidate.eq_ignore_ascii_case(ch)
+                        || (ch.is_ascii_punctuation() && candidate.is_ascii_punctuation())
+                } else {
+                    candidate == *ch
+                }
+            }
+            Self::Range { low, high, .. } => {
+                if folded {
+                    // Bash folds candidate and bounds to
+                    // lower only: an upper-fold disjunct
+                    // is redundant for a positive range
+                    // and unsound under negation, where
+                    // `[!#-^]` matches `M` folded to `m`
+                    // outside the range. In a Turkish
+                    // locale `I` has no single-byte lower
+                    // fold and stays `I` while the bounds
+                    // fold, so `[!A-Z]` matches `I` and
+                    // `[#-A]` matches it there; that fold
+                    // is a separate modelled mode, judged
+                    // whole like the others, because
+                    // negation must not mix locales.
+                    let fold = |ch: char| {
+                        if turkish && ch == 'I' {
+                            'I'
+                        } else {
+                            ch.to_ascii_lowercase()
+                        }
+                    };
+                    (fold(*low)..=fold(*high)).contains(&fold(candidate))
                 } else {
                     (*low..=*high).contains(&candidate)
                 }
@@ -1958,9 +2007,9 @@ fn glob_class_close(chars: &[char], start: usize) -> Option<usize> {
 /// so its negation matches, and a multi-character
 /// or empty equivalence or collating class, a
 /// non-ASCII equivalence class, and a range with a
-/// non-ASCII bound matching fail-closed under both
-/// polarities. A pattern that cannot match in
-/// either mode (`pkgre[x]`, `pkgre[!l]`,
+/// non-ASCII or collating bound matching
+/// fail-closed under both polarities. A pattern
+/// that cannot match in either mode (`pkgre[x]`, `pkgre[!l]`,
 /// `pkgre[[.].]]`, `other[0]`) names an element or
 /// another variable and stays modelled.
 fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
@@ -2054,13 +2103,16 @@ fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
                     (GlobClassItem::Char(content[at]), at + 1)
                 }
                 // The character an atom bounds a range
-                // with, if it can: a plain or collating
-                // character can, an equivalence or POSIX
-                // class cannot, so the dash beside one
-                // stays a literal class character.
-                fn range_bound(item: &GlobClassItem) -> Option<char> {
+                // with, if it can, and whether the bound
+                // is a collating spelling: a plain or
+                // collating character can bound a range,
+                // an equivalence or POSIX class cannot,
+                // so the dash beside one stays a literal
+                // class character.
+                fn range_bound(item: &GlobClassItem) -> Option<(char, bool)> {
                     match item {
-                        GlobClassItem::Char(ch) | GlobClassItem::Collating(ch) => Some(*ch),
+                        GlobClassItem::Char(ch) => Some((*ch, false)),
+                        GlobClassItem::Collating(ch) => Some((*ch, true)),
                         _ => None,
                     }
                 }
@@ -2068,13 +2120,17 @@ fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
                 let mut at = 0;
                 while at < content.len() {
                     let (item, next) = class_atom(content, at);
-                    if let Some(low) = range_bound(&item)
+                    if let Some((low, low_collating)) = range_bound(&item)
                         && content.get(next) == Some(&'-')
                         && next + 1 < content.len()
                     {
                         let (high_item, after) = class_atom(content, next + 1);
-                        if let Some(high) = range_bound(&high_item) {
-                            items.push(GlobClassItem::Range(low, high));
+                        if let Some((high, high_collating)) = range_bound(&high_item) {
+                            items.push(GlobClassItem::Range {
+                                low,
+                                high,
+                                collating_bound: low_collating || high_collating,
+                            });
                             at = after;
                             continue;
                         }
@@ -2108,55 +2164,58 @@ fn glob_word_can_match(raw: &str, candidate: &str) -> bool {
     // matches folded and a negated class that only
     // matches exactly (`PKGRE[!L]`) match in neither
     // mode bash can be in.
-    [false, true].into_iter().any(|folded| {
-        // Dynamic programming over token and candidate
-        // positions; both are one word long.
-        let mut reachable = vec![vec![false; candidate.len() + 1]; tokens.len() + 1];
-        reachable[0][0] = true;
-        for (at, token) in tokens.iter().enumerate() {
-            for used in 0..=candidate.len() {
-                if !reachable[at][used] {
-                    continue;
-                }
-                match token {
-                    GlobToken::AnySequence => {
-                        for slot in reachable[at + 1].iter_mut().skip(used) {
-                            *slot = true;
-                        }
+    [(false, false), (true, false), (true, true)]
+        .into_iter()
+        .any(|(folded, turkish)| {
+            // Dynamic programming over token and candidate
+            // positions; both are one word long.
+            let mut reachable = vec![vec![false; candidate.len() + 1]; tokens.len() + 1];
+            reachable[0][0] = true;
+            for (at, token) in tokens.iter().enumerate() {
+                for used in 0..=candidate.len() {
+                    if !reachable[at][used] {
+                        continue;
                     }
-                    GlobToken::Literal(ch) => {
-                        if candidate.get(used).is_some_and(|got| {
-                            if folded {
-                                got.eq_ignore_ascii_case(ch)
-                            } else {
-                                got == ch
+                    match token {
+                        GlobToken::AnySequence => {
+                            for slot in reachable[at + 1].iter_mut().skip(used) {
+                                *slot = true;
                             }
-                        }) {
-                            reachable[at + 1][used + 1] = true;
                         }
-                    }
-                    GlobToken::AnyChar => {
-                        if used < candidate.len() {
-                            reachable[at + 1][used + 1] = true;
+                        GlobToken::Literal(ch) => {
+                            if candidate.get(used).is_some_and(|got| {
+                                if folded {
+                                    got.eq_ignore_ascii_case(ch)
+                                } else {
+                                    got == ch
+                                }
+                            }) {
+                                reachable[at + 1][used + 1] = true;
+                            }
                         }
-                    }
-                    GlobToken::Class { negated, items } => {
-                        // An unknown item matches
-                        // fail-closed under both
-                        // polarities: negation must not
-                        // invert it into match-nothing.
-                        if let Some(got) = candidate.get(used)
-                            && (items.iter().any(GlobClassItem::unknown)
-                                || items.iter().any(|item| item.matches(*got, folded)) != *negated)
-                        {
-                            reachable[at + 1][used + 1] = true;
+                        GlobToken::AnyChar => {
+                            if used < candidate.len() {
+                                reachable[at + 1][used + 1] = true;
+                            }
+                        }
+                        GlobToken::Class { negated, items } => {
+                            // An unknown item matches
+                            // fail-closed under both
+                            // polarities: negation must not
+                            // invert it into match-nothing.
+                            if let Some(got) = candidate.get(used)
+                                && (items.iter().any(GlobClassItem::unknown)
+                                    || items.iter().any(|item| item.matches(*got, folded, turkish))
+                                        != *negated)
+                            {
+                                reachable[at + 1][used + 1] = true;
+                            }
                         }
                     }
                 }
             }
-        }
-        reachable[tokens.len()][candidate.len()]
-    })
+            reachable[tokens.len()][candidate.len()]
+        })
 }
 
 /// Whether the raw name word `raw`, with the literal
@@ -2168,6 +2227,20 @@ fn glob_name_word_assigns(raw: &str, prefix: &str) -> bool {
         .chain(std::iter::once(PROMPT_EVALUATED_NAME))
         .chain(INTEGER_SPECIAL_NAMES.iter().copied())
         .any(|name| glob_word_can_match(raw, &format!("{prefix}{name}")))
+}
+
+/// Whether the raw option word `raw`, pathname-expanded
+/// before the builtin parses its options, can match an
+/// assigning option form: a separate option spelling in
+/// `separate` (the target or command follows as its own
+/// word) or an attached form, an option prefix in
+/// `attached` naming `pkgrel` or a judged special
+/// (`printf [-]vpkgrel 2`, `wait [-]ppkgrel`).
+fn glob_option_word_assigns(raw: &str, separate: &[&str], attached: &[&str]) -> bool {
+    separate.iter().any(|form| glob_word_can_match(raw, form))
+        || attached
+            .iter()
+            .any(|prefix| glob_name_word_assigns(raw, prefix))
 }
 
 /// The syntax node kinds the modelled shape is built
@@ -4277,7 +4350,46 @@ impl Scan<'_> {
                         }
                     }
                 }
-                Some(_) => {}
+                Some(_) => {
+                    // The operator word is
+                    // pathname-expanded before `test`
+                    // parses it: a pattern that can
+                    // match `-v` in operator position
+                    // (`test [-]v 'a[pkgrel=2]'`) judges
+                    // its operand the same way.
+                    let operator_position = index == 0
+                        || matches!(
+                            literal(&runs[index - 1]).as_deref(),
+                            Some("!" | "-a" | "-o" | "(")
+                        );
+                    let raw: String = run.iter().map(|node| self.text(*node)).collect();
+                    if operator_position
+                        && glob_word_can_match(&raw, "-v")
+                        && let Some(operand) = runs.get(index + 1)
+                        && !matches!(
+                            literal(operand).as_deref(),
+                            Some("=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")
+                        )
+                    {
+                        match literal(operand) {
+                            Some(text) => {
+                                if let Some((_, rest)) = text.split_once('[') {
+                                    let element =
+                                        split_subscript(rest).map_or(rest, |(index, _)| index);
+                                    self.judge_arithmetic_text(
+                                        element,
+                                        "assigned by arithmetic in a test command",
+                                    )?;
+                                }
+                            }
+                            None => {
+                                return Err(
+                                    self.refuse("assigned through an unmodelled test option")
+                                );
+                            }
+                        }
+                    }
+                }
                 None => {
                     // A word the scan cannot read in
                     // operator position (first, or after
@@ -4321,7 +4433,8 @@ impl Scan<'_> {
     /// `wait` in the modelled shape: `-f` and `-n` are
     /// modelled, a `-p` target is an identifier-validated
     /// name other than `pkgrel`, and a jobspec argument
-    /// is data. An expansion in option position or an
+    /// is data. An expansion in option position, a glob
+    /// pattern there that can match the `-p` form, or an
     /// unmodelled option refuses.
     fn check_wait(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
         let mut index = 0;
@@ -4386,6 +4499,28 @@ impl Scan<'_> {
                 index += if consumed_next { 2 } else { 1 };
                 continue;
             }
+            if options {
+                // The jobspec word is pathname-expanded
+                // before option parsing: a pattern that
+                // can match a `-p` cluster, separate
+                // with a target after it or attached
+                // naming a judged name, assigns
+                // (`wait [-]ppkgrel`). A pattern that
+                // cannot match either form is a jobspec
+                // and stays modelled.
+                let separate: &[&str] = if index + 1 < args.len() {
+                    &["-p", "-np", "-fp", "-nfp", "-fnp"]
+                } else {
+                    &[]
+                };
+                if glob_option_word_assigns(
+                    self.text(arg),
+                    separate,
+                    &["-p", "-np", "-fp", "-nfp", "-fnp"],
+                ) {
+                    return Err(self.refuse("assigned through an unmodelled wait option"));
+                }
+            }
             options = false;
             index += 1;
         }
@@ -4395,7 +4530,8 @@ impl Scan<'_> {
     /// `jobs` in the modelled shape: listing options and
     /// jobspec arguments are modelled; `-x`, which runs a
     /// command per job, an expansion in option position,
-    /// and an unmodelled option refuse.
+    /// a glob pattern there that can match `-x`, and an
+    /// unmodelled option refuse.
     fn check_jobs(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
         let mut index = 0;
         let mut options = true;
@@ -4425,6 +4561,17 @@ impl Scan<'_> {
                 }
                 index += 1;
                 continue;
+            }
+            if options
+                && index + 1 < args.len()
+                && glob_option_word_assigns(self.text(arg), &["-x"], &[])
+            {
+                // The jobspec word is pathname-expanded
+                // before option parsing: a pattern that
+                // can match `-x` with a command after it
+                // runs that command (`jobs [-]x printf
+                // -v pkgrel 2`).
+                return Err(self.refuse("assigned through jobs -x"));
             }
             options = false;
             index += 1;
@@ -4672,9 +4819,10 @@ impl Scan<'_> {
     /// `-v`, and argument words
     /// are modelled. `printf --` stops option parsing, so
     /// a following `-v` is the format. An unmodelled
-    /// option, and an expansion in option position that
+    /// option, an expansion in option position that
     /// could split or spell `-v` before a target and a
-    /// value, refuse.
+    /// value, and a glob pattern there that can match
+    /// the `-v` form refuse.
     fn check_printf(&self, args: &[tree_sitter::Node<'_>]) -> Result<(), BackendError> {
         let runs = self.merged_args(args);
         let mut index = 0;
@@ -4708,7 +4856,26 @@ impl Scan<'_> {
                     return Err(self.refuse("assigned through an unmodelled printf option"));
                 }
             };
-            if text == "--" || !text.starts_with('-') || text == "-" {
+            if text == "--" {
+                return Ok(());
+            }
+            if !text.starts_with('-') || text == "-" {
+                // The format word is pathname-expanded
+                // before option parsing: a pattern that
+                // can match `-v` with a target and a
+                // format after it, or an attached
+                // `-v<name>` with a format after it,
+                // assigns (`printf [-]vpkgrel 2`,
+                // `printf *vpkgrel 2`). A pattern that
+                // cannot match either form is the
+                // format and stays modelled.
+                let raw: String = run.iter().map(|node| self.text(*node)).collect();
+                let remaining = runs.len() - index;
+                let separate: &[&str] = if remaining >= 3 { &["-v"] } else { &[] };
+                let attached: &[&str] = if remaining >= 2 { &["-v"] } else { &[] };
+                if glob_option_word_assigns(&raw, separate, attached) {
+                    return Err(self.refuse("assigned through an unmodelled printf option"));
+                }
                 return Ok(());
             }
             if text == "-v" {
@@ -5224,8 +5391,8 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// them, an unrecognized POSIX class name matching nothing so
 /// its negation matches, and a multi-character or empty
 /// equivalence or collating class, a non-ASCII equivalence
-/// class, and a range with a non-ASCII bound refusing
-/// fail-closed — judged as the union of exact matching
+/// class, and a range with a non-ASCII or collating bound
+/// refusing fail-closed — judged as the union of exact matching
 /// (`nocaseglob` off in the C locale, where a negated class
 /// naming the other case matches and an equivalence class
 /// matches only its own character) and case-insensitive
@@ -5237,7 +5404,12 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// stays modelled, a declaration name word the parser
 /// cannot parse (`declare pkgre[[.].]]`) refusing under the
 /// parse bound, and an assignment-like declaration or nameref
-/// value word is not pathname-expanded. `PS4` is
+/// value word is not pathname-expanded. An option word in
+/// `printf`, `wait`, `jobs`, or `test` whose pattern can
+/// match the assigning option form (`printf [-]vpkgrel 2`,
+/// `wait [-]ppkgrel`, `jobs [-]x`, `test [-]v`) refuses
+/// the same way, because bash pathname-expands it before
+/// the builtin parses its options. `PS4` is
 /// prompt-expanded for every modelled xtrace line, so a literal value assigned to it is judged as prompt-
 /// expansion text and an expansion there assigning `pkgrel` refuses;
 /// `PS0`, `PS1`, `PS2`, `PS3`, `PROMPT_COMMAND`, `TIMEFORMAT`,
@@ -10404,6 +10576,343 @@ mod tests {
                 "printf",
             ),
             (
+                "glob printf integer negated punctuation range",
+                format!(
+                    "{base}shopt -s nocaseglob\ntouch RANDOM\nprintf -v RANDO[!#-^] 'pkgrel=2'\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf integer caret punctuation range",
+                format!(
+                    "{base}shopt -s nocaseglob\ntouch RANDOM\nprintf -v RANDO[^#-^] 'pkgrel=2'\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf integer negated bang range",
+                format!(
+                    "{base}shopt -s nocaseglob\ntouch RANDOM\nprintf -v RANDO[!!-^] 'pkgrel=2'\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf folded negated punctuation range",
+                format!("{base}shopt -s nocaseglob\ntouch pkgrel\nprintf -v PKGRE[!#-^] 2\n"),
+                "printf",
+            ),
+            (
+                "glob read integer negated punctuation range",
+                format!(
+                    "{base}shopt -s nocaseglob\ntouch RANDOM\nread -r RANDO[!#-^] <<<'pkgrel=2'\n"
+                ),
+                "read",
+            ),
+            (
+                "glob read array integer negated punctuation range",
+                format!(
+                    "{base}shopt -s nocaseglob\ntouch RANDOM\nread -a RANDO[!#-^] <<<'pkgrel=2'\n"
+                ),
+                "read",
+            ),
+            (
+                "glob read attached integer negated punctuation range",
+                format!(
+                    "{base}shopt -s nocaseglob\ntouch -- -aRANDOM\nread -aRANDO[!#-^] <<<'pkgrel=2'\n"
+                ),
+                "read",
+            ),
+            (
+                "glob mapfile integer negated punctuation range",
+                format!(
+                    "{base}shopt -s nocaseglob\ntouch RANDOM\nmapfile -t RANDO[!#-^] <<<'pkgrel=2'\n"
+                ),
+                "mapfile",
+            ),
+            (
+                "glob readarray integer negated punctuation range",
+                format!(
+                    "{base}shopt -s nocaseglob\ntouch RANDOM\nreadarray -t RANDO[!#-^] <<<'pkgrel=2'\n"
+                ),
+                "readarray",
+            ),
+            (
+                "glob getopts integer negated punctuation range",
+                format!("{base}shopt -s nocaseglob\ntouch RANDOM\ngetopts a RANDO[!#-^] -a\n"),
+                "getopts",
+            ),
+            (
+                "glob wait integer negated punctuation range",
+                format!("{base}shopt -s nocaseglob\ntouch RANDOM\nwait -p RANDO[!#-^]\n"),
+                "wait",
+            ),
+            (
+                "glob wait attached integer negated punctuation range",
+                format!("{base}shopt -s nocaseglob\ntouch -- -pRANDOM\nwait -pRANDO[!#-^]\n"),
+                "wait",
+            ),
+            (
+                "glob unset integer negated punctuation range",
+                format!("{base}shopt -s nocaseglob\ntouch RANDOM\nunset RANDO[!#-^]\n"),
+                "unset",
+            ),
+            (
+                "glob unset option integer negated punctuation range",
+                format!("{base}shopt -s nocaseglob\ntouch RANDOM\nunset -v RANDO[!#-^]\n"),
+                "unset",
+            ),
+            (
+                "glob printf attached integer negated punctuation range",
+                format!(
+                    "{base}shopt -s nocaseglob\ntouch -- -vRANDOM\nprintf -vRANDO[!#-^] 'pkgrel=2'\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob declare integer negated punctuation range",
+                format!("{base}shopt -s nocaseglob\ntouch RANDOM\ndeclare RANDO[!#-^]\n"),
+                "refusing",
+            ),
+            (
+                "glob printf seed negated punctuation range",
+                format!(
+                    "{base}shopt -s nocaseglob\ntouch SRANDOM\nprintf -v SRANDO[!#-^] 'pkgrel=2'\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf history negated punctuation range",
+                format!(
+                    "{base}shopt -s nocaseglob\ntouch HISTCMD\nprintf -v HISTCM[!#-^] 'pkgrel=2'\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf option index negated punctuation range",
+                format!(
+                    "{base}shopt -s nocaseglob\ntouch OPTIND\nprintf -v OPTIN[!#-^] 'pkgrel=2'\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf prompt negated punctuation range",
+                format!(
+                    "{base}shopt -s nocaseglob\ntouch PS4\nprintf -v P[!#-^]4 '%s' '$((pkgrel=2)) '\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf collating range digit bound",
+                format!(
+                    "{base}export LC_ALL=cs_CZ.UTF-8\ntouch pkgrel\nprintf -v pkgre[a-[.0.]] 2\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf collating range digit bound nine",
+                format!(
+                    "{base}export LC_ALL=cs_CZ.UTF-8\ntouch pkgrel\nprintf -v pkgre[a-[.9.]] 2\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf collating range low digit",
+                format!(
+                    "{base}export LC_ALL=cs_CZ.UTF-8\ntouch pkgrel\nprintf -v pkgre[[.a.]-0] 2\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf collating range both digit",
+                format!(
+                    "{base}export LC_ALL=cs_CZ.UTF-8\ntouch pkgrel\nprintf -v pkgre[[.a.]-[.0.]] 2\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf negated collating range tilde bound",
+                format!(
+                    "{base}export LC_ALL=en_US.UTF-8\ntouch pkgrel\nprintf -v pkgre[!a-[.~.]] 2\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf negated collating range low tilde",
+                format!(
+                    "{base}export LC_ALL=en_US.UTF-8\ntouch pkgrel\nprintf -v pkgre[![.a.]-~] 2\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf negated collating range both tilde",
+                format!(
+                    "{base}export LC_ALL=en_US.UTF-8\ntouch pkgrel\nprintf -v pkgre[![.a.]-[.~.]] 2\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf collating range reversed",
+                format!("{base}printf -v pkgre[[.z.]-a] 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf negated collating range cannot match spelling",
+                format!("{base}printf -v pkgre[!a-[.z.]] 2\n"),
+                "printf",
+            ),
+            (
+                "glob read collating range digit bound",
+                format!(
+                    "{base}export LC_ALL=cs_CZ.UTF-8\ntouch pkgrel\nread -r pkgre[a-[.0.]] <<<2\n"
+                ),
+                "read",
+            ),
+            (
+                "glob read array collating range digit bound",
+                format!(
+                    "{base}export LC_ALL=cs_CZ.UTF-8\ntouch pkgrel\nread -a pkgre[a-[.0.]] <<<2\n"
+                ),
+                "read",
+            ),
+            (
+                "glob read attached collating range digit bound",
+                format!(
+                    "{base}export LC_ALL=cs_CZ.UTF-8\ntouch -- -apkgrel\nread -apkgre[a-[.0.]] <<<2\n"
+                ),
+                "read",
+            ),
+            (
+                "glob mapfile collating range digit bound",
+                format!(
+                    "{base}export LC_ALL=cs_CZ.UTF-8\ntouch pkgrel\nmapfile -t pkgre[a-[.0.]] <<<2\n"
+                ),
+                "mapfile",
+            ),
+            (
+                "glob readarray negated collating range tilde bound",
+                format!(
+                    "{base}export LC_ALL=en_US.UTF-8\ntouch pkgrel\nreadarray -t pkgre[!a-[.~.]] <<<2\n"
+                ),
+                "readarray",
+            ),
+            (
+                "glob getopts collating range digit bound",
+                format!(
+                    "{base}export LC_ALL=cs_CZ.UTF-8\ntouch pkgrel\ngetopts a pkgre[a-[.0.]] -a\n"
+                ),
+                "getopts",
+            ),
+            (
+                "glob wait collating range digit bound",
+                format!("{base}export LC_ALL=cs_CZ.UTF-8\ntouch pkgrel\nwait -p pkgre[a-[.0.]]\n"),
+                "wait",
+            ),
+            (
+                "glob wait attached negated collating range tilde bound",
+                format!(
+                    "{base}export LC_ALL=en_US.UTF-8\ntouch -- -ppkgrel\nwait -ppkgre[!a-[.~.]]\n"
+                ),
+                "wait",
+            ),
+            (
+                "glob unset collating range digit bound",
+                format!("{base}export LC_ALL=cs_CZ.UTF-8\ntouch pkgrel\nunset pkgre[a-[.0.]]\n"),
+                "unset",
+            ),
+            (
+                "glob unset option negated collating range tilde bound",
+                format!(
+                    "{base}export LC_ALL=en_US.UTF-8\ntouch pkgrel\nunset -v pkgre[!a-[.~.]]\n"
+                ),
+                "unset",
+            ),
+            (
+                "glob printf attached collating range digit bound",
+                format!(
+                    "{base}export LC_ALL=cs_CZ.UTF-8\ntouch -- -vpkgrel\nprintf -vpkgre[a-[.0.]] 2\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob declare collating range digit bound",
+                format!("{base}export LC_ALL=cs_CZ.UTF-8\ntouch pkgrel\ndeclare pkgre[a-[.0.]]\n"),
+                "refusing",
+            ),
+            (
+                "glob printf integer collating range digit bound",
+                format!(
+                    "{base}export LC_ALL=cs_CZ.UTF-8\ntouch RANDOM\nprintf -v RANDO[a-[.0.]] 'pkgrel=2'\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf prompt collating range digit bound",
+                format!(
+                    "{base}export LC_ALL=cs_CZ.UTF-8\ntouch PS4\nprintf -v PS[a-[.9.]] '%s' '$((pkgrel=2)) '\n"
+                ),
+                "printf",
+            ),
+            (
+                "glob printf option attached",
+                format!("{base}touch -- -vpkgrel\nprintf [-]vpkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf option star",
+                format!("{base}touch -- -vpkgrel\nprintf *vpkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf option equivalence punct",
+                format!("{base}touch -- -vpkgrel\nprintf [[=!=]]vpkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf option posix punct",
+                format!("{base}touch -- -vpkgrel\nprintf [[:punct:]]vpkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf option separate",
+                format!("{base}touch -- -v\nprintf [-]v pkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf option after target",
+                format!("{base}touch -- -vpkgrel\nprintf -v x [-]vpkgrel 2\n"),
+                "printf",
+            ),
+            (
+                "glob printf option integer attached",
+                format!("{base}touch -- -vRANDOM\nprintf [-]vRANDOM 'pkgrel=2'\n"),
+                "printf",
+            ),
+            (
+                "glob wait option attached",
+                format!("{base}touch -- -ppkgrel\nwait [-]ppkgrel\n"),
+                "wait",
+            ),
+            (
+                "glob wait option separate",
+                format!("{base}touch -- -p\nwait [-]p pkgrel\n"),
+                "wait",
+            ),
+            (
+                "glob wait option cluster attached",
+                format!("{base}touch -- -nppkgrel\nwait [-]nppkgrel\n"),
+                "wait",
+            ),
+            (
+                "glob jobs option",
+                format!("{base}touch -- -x\nsleep 0.2 &\njobs [-]x printf -v pkgrel 2\n"),
+                "jobs",
+            ),
+            (
+                "glob test option",
+                format!("{base}touch -- -v\ntest [-]v 'a[pkgrel=2]'\n"),
+                "test",
+            ),
+            (
                 "glob printf prompt negated other case",
                 format!("{base}touch PS4\nprintf -v P[!s]4 '%s' '$((pkgrel=2)) '\n"),
                 "printf",
@@ -10822,12 +11331,52 @@ mod tests {
                 format!("{base}printf -v pkgre[[=a=]-z] 2\n"),
             ),
             (
-                "glob collating range reversed cannot match",
-                format!("{base}printf -v pkgre[[.z.]-a] 2\n"),
+                "glob plain range digit bound cannot match",
+                format!("{base}export LC_ALL=cs_CZ.UTF-8\ntouch pkgrel\nprintf -v pkgre[a-0] 2\n"),
             ),
             (
-                "glob negated collating range cannot match",
-                format!("{base}printf -v pkgre[!a-[.z.]] 2\n"),
+                "glob plain negated range tilde bound cannot match",
+                format!("{base}export LC_ALL=en_US.UTF-8\ntouch pkgrel\nprintf -v pkgre[!a-~] 2\n"),
+            ),
+            (
+                "glob equivalence range high cannot match",
+                format!("{base}printf -v pkgre[a-[=z=]] 2\n"),
+            ),
+            (
+                "glob printf option cannot match",
+                format!("{base}touch -- -xpkgrel\nprintf [-]xpkgrel 2\n"),
+            ),
+            (
+                "glob printf option attached no format cannot assign",
+                format!("{base}touch -- -vpkgrel\nprintf [-]vpkgrel\n"),
+            ),
+            (
+                "glob printf option separate no format cannot assign",
+                format!("{base}touch -- -v\nprintf [-]v pkgrel\n"),
+            ),
+            (
+                "glob printf option after dashdash cannot match",
+                format!("{base}touch -- -vpkgrel\nprintf -- [-]vpkgrel 2\n"),
+            ),
+            (
+                "glob wait option cannot match",
+                format!("{base}touch -- -xpkgrel\nwait [-]xpkgrel\n"),
+            ),
+            (
+                "glob wait option separate alone cannot assign",
+                format!("{base}touch -- -p\nwait [-]p\n"),
+            ),
+            (
+                "glob jobs option cannot match",
+                format!("{base}touch -- -l\njobs [-]l\n"),
+            ),
+            (
+                "glob jobs option alone cannot assign",
+                format!("{base}touch -- -x\njobs [-]x\n"),
+            ),
+            (
+                "glob test option cannot match",
+                format!("{base}touch -- -x\ntest [-]x 'a[pkgrel=2]'\n"),
             ),
             (
                 "glob negated same case cannot match",

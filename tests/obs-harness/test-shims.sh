@@ -1490,6 +1490,47 @@ payload_out="$(printf '%s' "$live_result" | PROJECT='' dod_payload_state $payloa
 [ -n "$payload_out" ] \
     || fail_test "payload readiness accepted an empty project expectation"
 
+# Auxiliary package readiness counts packages, not
+# lines: compact XML with both runtime packages
+# succeeded in the intended project/repository/arch is
+# ready; a missing package replaced by an unrelated
+# success, a wrong arch, and a failed package are not.
+sed -n '/^aux_packages_state() {/,/^}/p' \
+    "$HARNESS_DIR/provision-fixture.sh" > "$tmp/aux-state.sh"
+# shellcheck disable=SC1091
+. "$tmp/aux-state.sh"
+aux_pkgs="org.freedesktop.Sdk-v24.08 org.freedesktop.Platform-v24.08"
+aux_result_head="<resultlist><result project='buildcrab:stage2-flatpak-runtime' repository='standard' arch='x86_64'>"
+# shellcheck disable=SC2086
+aux_out="$(printf '%s' "$aux_result_head<status package='org.freedesktop.Sdk-v24.08' code='succeeded'/><status package='org.freedesktop.Platform-v24.08' code='succeeded'/></result></resultlist>" | AUX_PROJECT=buildcrab:stage2-flatpak-runtime REPO=standard ARCH=x86_64 aux_packages_state $aux_pkgs)"
+[ -z "$aux_out" ] \
+    || fail_test "compact auxiliary success not ready: $aux_out"
+set +e
+# shellcheck disable=SC2086
+aux_out="$(printf '%s' "$aux_result_head<status package='org.freedesktop.Sdk-v24.08' code='succeeded'/><status package='unrelated' code='succeeded'/></result></resultlist>" | AUX_PROJECT=buildcrab:stage2-flatpak-runtime REPO=standard ARCH=x86_64 aux_packages_state $aux_pkgs)"
+aux_code=$?
+set -e
+[ "$aux_code" -eq 1 ] \
+    || fail_test "missing auxiliary package read as ready (code $aux_code)"
+case "$aux_out" in
+    *"org.freedesktop.Platform-v24.08: no status"*"unrelated: status for a non-auxiliary package"*) ;;
+    *) fail_test "missing auxiliary package not named: $aux_out" ;;
+esac
+set +e
+# shellcheck disable=SC2086
+aux_out="$(printf '%s' "<resultlist><result project='buildcrab:stage2-flatpak-runtime' repository='standard' arch='aarch64'><status package='org.freedesktop.Sdk-v24.08' code='succeeded'/><status package='org.freedesktop.Platform-v24.08' code='succeeded'/></result></resultlist>" | AUX_PROJECT=buildcrab:stage2-flatpak-runtime REPO=standard ARCH=x86_64 aux_packages_state $aux_pkgs)"
+aux_code=$?
+set -e
+[ "$aux_code" -ne 0 ] && [ -n "$aux_out" ] \
+    || fail_test "wrong-arch auxiliary success read as ready"
+set +e
+# shellcheck disable=SC2086
+aux_out="$(printf '%s' "$aux_result_head<status package='org.freedesktop.Sdk-v24.08' code='failed'/><status package='org.freedesktop.Platform-v24.08' code='succeeded'/></result></resultlist>" | AUX_PROJECT=buildcrab:stage2-flatpak-runtime REPO=standard ARCH=x86_64 aux_packages_state $aux_pkgs)"
+aux_code=$?
+set -e
+[ "$aux_code" -eq 2 ] \
+    || fail_test "failed auxiliary package not terminal (code $aux_code: $aux_out)"
+
 # Full-tier provisioning requests, stubbed end to end: the
 # stub driver above supplies finished snapshots, so only a
 # stubbed provision run can catch dropped build flags or a
@@ -1524,10 +1565,17 @@ case "$data" in
 esac
 case "$url" in
     */_buildinfo)
-        printf '%s' '<buildinfo project="buildcrab:stage2" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc"/></buildinfo>' > "$out"
+        proj="$(printf '%s' "$url" | sed 's|.*/build/||; s|/standard/.*||')"
+        printf '<buildinfo project="%s" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc"/></buildinfo>' "$proj" > "$out"
         printf '200'
         ;;
-    */_result) cat "$PROVISION_RESULT" ;;
+    */_result)
+        case "$url" in
+            *stage2-flatpak-runtime*)
+                cat "${PROVISION_AUX_RESULT:-$PROVISION_RESULT}" ;;
+            *) cat "$PROVISION_RESULT" ;;
+        esac
+        ;;
 esac
 EOF
 cat > "$tmp/provbin/podman" <<'EOF'
@@ -1568,7 +1616,8 @@ run_provision_stub_raw() {
     # $1 = tier, $2 = _result document, $3 = request log
     # dir, $4 = harness dir holding provision-fixture.sh,
     # $5 = Tumbleweed config (default the stub config),
-    # $6 = fixture arch (default x86_64).
+    # $6 = fixture arch (default x86_64),
+    # $7 = backend (default rpm).
     # Returns the provision exit code.
     mkdir -p "$3"
     printf '%s' "$2" > "$tmp/prov-result-$1"
@@ -1581,6 +1630,7 @@ run_provision_stub_raw() {
         TUMBLEWEED_CONF="${5:-$tmp/tumbleweed.conf}" \
         FIXTURE_TIER="$1" \
         FIXTURE_ARCH="${6:-x86_64}" \
+        FIXTURE_BACKEND="${7:-rpm}" \
         FIXTURE_POLL_TIMEOUT_SECONDS=5 \
         FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS=5 \
         FIXTURE_PAYLOAD_TIMEOUT_SECONDS=5 \
@@ -1645,6 +1695,85 @@ if grep -rq '_multibuild\|buildcrab-flavor\|buildcrab-sccache\|buildcrab-baselib
         "$tmp/prov-smoke" --include='*.url'; then
     fail_test "smoke provision sent full-tier package requests"
 fi
+# Flatpak provision stubbed end to end: the auxiliary
+# runtime packages build (compact result XML, both
+# succeeded in the runtime project), their specs and
+# aggregates upload, and the main corpus provisions.
+printf '%s' "<resultlist><result project='buildcrab:stage2-flatpak-runtime' repository='standard' arch='x86_64'><status package='org.freedesktop.Sdk-v24.08' code='succeeded'/><status package='org.freedesktop.Platform-v24.08' code='succeeded'/></result></resultlist>" \
+    > "$tmp/prov-aux-result"
+flatpak_result="<resultlist><result project='buildcrab:stage2-flatpak' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='org.freedesktop.Sdk-v24.08' code='succeeded'/><status package='org.freedesktop.Platform-v24.08' code='succeeded'/></result></resultlist>"
+export PROVISION_AUX_RESULT="$tmp/prov-aux-result"
+set +e
+run_provision_stub_raw smoke "$flatpak_result" \
+    "$tmp/prov-flatpak" "$HARNESS_DIR" \
+    "$tmp/tumbleweed.conf" x86_64 flatpak
+flatpak_code=$?
+set -e
+unset PROVISION_AUX_RESULT
+[ "$flatpak_code" -eq 0 ] \
+    || fail_test "stubbed flatpak provision failed: $(cat "$tmp/prov-flatpak.out")"
+aux_config_body="$(provision_body "$tmp/prov-flatpak" /source/buildcrab:stage2-flatpak-runtime/_config)" \
+    || fail_test "flatpak provision sent no auxiliary _config"
+grep -q '^Preinstall: rpm$' "$aux_config_body" \
+    || fail_test "auxiliary _config lacks the base closure: $(cat "$aux_config_body")"
+for runtime_pkg in org.freedesktop.Sdk-v24.08 \
+        org.freedesktop.Platform-v24.08; do
+    provision_body "$tmp/prov-flatpak" \
+        "/source/buildcrab:stage2-flatpak-runtime/$runtime_pkg/$runtime_pkg.spec" > /dev/null \
+        || fail_test "flatpak provision sent no runtime spec for $runtime_pkg"
+    provision_body "$tmp/prov-flatpak" \
+        "/source/buildcrab:stage2-flatpak/$runtime_pkg/_aggregate" > /dev/null \
+        || fail_test "flatpak provision sent no aggregate for $runtime_pkg"
+done
+# A missing runtime spec fails before any PUT, naming
+# its path: the auxiliary project and config must not
+# be written first.
+mkdir -p "$tmp/prov-flatpak-harness/corpus/flatpak/runtime"
+cp "$HARNESS_DIR/provision-fixture.sh" \
+    "$HARNESS_DIR/corpus.sh" "$HARNESS_DIR/budget.sh" \
+    "$HARNESS_DIR/obs_model.py" \
+    "$HARNESS_DIR/fixture_model.py" \
+    "$tmp/prov-flatpak-harness/"
+cp "$HARNESS_DIR/corpus/flatpak.conf" \
+    "$tmp/prov-flatpak-harness/corpus/"
+cp -R "$HARNESS_DIR/corpus/flatpak/buildcrab-hello" \
+    "$HARNESS_DIR/corpus/flatpak/buildcrab-failing" \
+    "$HARNESS_DIR/corpus/flatpak/buildcrab-unresolvable" \
+    "$tmp/prov-flatpak-harness/corpus/flatpak/"
+cp "$HARNESS_DIR/corpus/flatpak/runtime/org.freedesktop.Sdk-v24.08.spec" \
+    "$tmp/prov-flatpak-harness/corpus/flatpak/runtime/"
+set +e
+run_provision_stub_raw smoke "$flatpak_result" \
+    "$tmp/prov-flatpak-missing" "$tmp/prov-flatpak-harness" \
+    "$tmp/tumbleweed.conf" x86_64 flatpak
+bad_code=$?
+set -e
+[ "$bad_code" -ne 0 ] \
+    || fail_test "missing runtime spec provision succeeded"
+grep -qF \
+    "$tmp/prov-flatpak-harness/corpus/flatpak/runtime/org.freedesktop.Platform-v24.08.spec" \
+    "$tmp/prov-flatpak-missing.out" \
+    || fail_test "missing runtime spec failure does not name its path: $(cat "$tmp/prov-flatpak-missing.out")"
+[ ! -e "$tmp/prov-flatpak-missing/count" ] \
+    || fail_test "missing runtime spec provision sent requests before failing"
+# An unmatched Macros: in the Tumbleweed source drops
+# the rest of the auxiliary reduction: it refuses
+# before any PUT, naming the source config.
+printf 'Macros:\n%%define _x 1\nPrefer: pkg\n' \
+    > "$tmp/unmatched-macros.conf"
+set +e
+run_provision_stub_raw smoke "$flatpak_result" \
+    "$tmp/prov-flatpak-macros" "$HARNESS_DIR" \
+    "$tmp/unmatched-macros.conf" x86_64 flatpak
+bad_code=$?
+set -e
+[ "$bad_code" -ne 0 ] \
+    || fail_test "unmatched Macros provision succeeded"
+grep -qF "$tmp/unmatched-macros.conf" \
+    "$tmp/prov-flatpak-macros.out" \
+    || fail_test "unmatched Macros failure does not name the source: $(cat "$tmp/prov-flatpak-macros.out")"
+[ ! -e "$tmp/prov-flatpak-macros/count" ] \
+    || fail_test "unmatched Macros provision sent requests before failing"
 # A flavor identity without a usable _multibuild
 # declaration must fail before any PUT, naming the
 # path: uploading the base spec and changes and
@@ -3918,6 +4047,11 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_recipe rpm buildcrab-hello)" = "buildcrab-hello.spec" ] || exit 1
     [ "$(backend_recipe rpm buildcrab-flavor:extra)" = "buildcrab-flavor.spec" ] || exit 1
     [ "$(corpus_expected_result buildcrab-flavor:extra)" = succeeded ] || exit 1
+    # Only the declared flavor is a succeeded control:
+    # any other flavor, even an empty one, stays unknown.
+    [ "$(corpus_expected_result buildcrab-flavor:evil)" = unknown ] || exit 1
+    [ "$(corpus_expected_result buildcrab-flavor:)" = unknown ] || exit 1
+    [ "$(corpus_expected_result buildcrab-flavor)" = unknown ] || exit 1
     [ "$(corpus_expected_result buildcrab-sccache)" = succeeded ] || exit 1
     [ "$(corpus_expected_result buildcrab-genbuildreqs)" = succeeded ] || exit 1
     [ "$(backend_recipe deb buildcrab-hello)" = "buildcrab-hello_1.0.dsc" ] || exit 1
@@ -3962,8 +4096,22 @@ assert 'backend_aux_project "$FIXTURE_BACKEND"' in provision
 # its awk reduction is byte-bounded, never truncated into
 # the upload.
 assert "trap cleanup_temp_files EXIT" in provision
-assert 'rm -f "$aux_conf" "$body_file"' in provision
+assert 'rm -f "$aux_conf" "$body_file" "$config_tmp"' in provision
+assert "trap - EXIT" not in provision
 assert "bytes > 16777216" in provision
+assert 'validate_config_file "$aux_conf"' in provision
+assert "aux_packages_state" in provision
+assert "grep -c 'code=" not in provision
+workflow = (
+    harness / "../../.github/workflows/obs-harness.yml"
+).read_text()
+install_rpm = workflow.split("- name: Install rpm", 1)[1]
+assert "if: matrix.backend == 'rpm'" in \
+    install_rpm.split("- name:", 1)[0]
+assert 'flatpak) pkgs="flatpak ostree rpm"' in workflow
+assert "backend_project" in workflow
+assert "backend_aux_project" in workflow
+assert "for proj in buildcrab:stage2" not in workflow
 DRIFTEOF
 # The checked-in deb .dsc/tarball pairs match their source trees.
 python3 "$HARNESS_DIR/corpus/deb/make-dsc.py" --check \
@@ -4896,6 +5044,30 @@ python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1 \
 grep -q "^ buildcrab-hello deb utils important arch=all$" \
     "$tmp/deb-drift/buildcrab-hello/buildcrab-hello_1.0.dsc" \
     || fail_test "make-dsc hardcoded Package-List section/priority"
+# A multi-arch stanza encodes Package-List arch as one
+# comma-separated field, never a second field.
+sed -i "s/^Architecture:.*/Architecture: amd64 arm64/" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+python3 "$tmp/deb-drift/make-dsc.py" >"$tmp/drift.out" 2>&1 \
+    || fail_test "make-dsc multi-arch failed: $(cat "$tmp/drift.out")"
+grep -q "^ buildcrab-hello deb utils important arch=amd64,arm64$" \
+    "$tmp/deb-drift/buildcrab-hello/buildcrab-hello_1.0.dsc" \
+    || fail_test "make-dsc multi-arch Package-List is not one field: $(grep Package-List -A1 "$tmp/deb-drift/buildcrab-hello/buildcrab-hello_1.0.dsc")"
+cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/control" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/control"
+# A non-native source format refuses: the pair is a
+# native archive and descriptor, never Format: 3.0
+# (native) emitted over a quilt tree.
+printf '3.0 (quilt)\n' \
+    > "$tmp/deb-drift/buildcrab-hello/src/debian/source/format"
+if python3 "$tmp/deb-drift/make-dsc.py" --check \
+    >"$tmp/drift.out" 2>&1; then
+    fail_test "make-dsc accepted a quilt source format"
+fi
+grep -q "debian/source/format" "$tmp/drift.out" \
+    || fail_test "make-dsc source-format refusal unnamed"
+cp "$HARNESS_DIR/corpus/deb/buildcrab-hello/src/debian/source/format" \
+    "$tmp/deb-drift/buildcrab-hello/src/debian/source/format"
 sed -i "s/(1.0)/(2.0)/" \
     "$tmp/deb-drift/buildcrab-hello/src/debian/changelog"
 if python3 "$tmp/deb-drift/make-dsc.py" --check \
@@ -5063,7 +5235,90 @@ for value, kwargs in (
         raise AssertionError(f"parse_int accepted {len(value)} digits")
 assert shim.parse_int(b"0644", "mode", base=8,
                       maximum=0o7777) == 0o644
+# A successful filtered stream keeps the command and
+# drops only the namespace flags; zero arguments (an
+# empty descriptor, or a stream filtered down to
+# nothing) rewrite to zero bytes, never one empty
+# argument. The exec is captured, not performed.
+def rewritten(stream, argv_rest=()):
+    args_file = tmp / "bwrap-stream"
+    args_file.write_bytes(stream)
+    fd = os.open(args_file, os.O_RDONLY)
+    captured = {}
+    real_execv, real_argv = os.execv, sys.argv
+    def fake_execv(path, argv):
+        captured["path"] = path
+        captured["argv"] = argv
+        handle = int(argv[2])
+        captured["bytes"] = os.pread(handle, 65536, 0)
+    os.execv = fake_execv
+    sys.argv = ["bwrap", "--args", str(fd), *argv_rest]
+    try:
+        shim.main()
+    finally:
+        os.execv, sys.argv = real_execv, real_argv
+        os.close(fd)
+    return captured
+kept = rewritten(
+    b"--unshare-user\0--uid\0" b"0\0--gid\0" b"0\0"
+    b"--disable-userns\0--ro-bind\0/\0/\0--\0/bin/true\0")
+assert kept["path"] == b"/usr/bin/bwrap-real", kept
+assert kept["bytes"] == \
+    b"--ro-bind\0/\0/\0--\0/bin/true\0", kept["bytes"]
+assert rewritten(b"")["bytes"] == b""
+assert rewritten(b"--unshare-user\0")["bytes"] == b""
+assert rewritten(b"\0")["bytes"] == b"\0"
+argv_kept = rewritten(
+    b"--ro-bind\0/\0/\0",
+    ("--unshare-user-try", "--", "/bin/true"))
+assert argv_kept["argv"][3:] == [b"--", b"/bin/true"], argv_kept
 BWRAPEOF
+# call-flatpak-builder wrapper: missing --root refuses
+# by name; the real bwrap moves aside once and is
+# preserved on a second invocation; the original argv
+# forwards to the stock builder unchanged. The stock
+# and harness paths are stubbed in a copy.
+mkdir -p "$tmp/flatpak-root/usr/bin"
+printf 'real-bwrap\n' > "$tmp/flatpak-root/usr/bin/bwrap"
+cat > "$tmp/call-flatpak-stock" <<'EOF'
+#!/usr/bin/env bash
+printf 'stock-argv:%s\n' "$*"
+EOF
+chmod +x "$tmp/call-flatpak-stock"
+sed -e "s|/harness/bwrap-no-userns-shim.py|$HARNESS_DIR/bwrap-no-userns-shim.py|" \
+    -e "s|/usr/local/lib/call-flatpak-builder-stock|$tmp/call-flatpak-stock|" \
+    "$HARNESS_DIR/call-flatpak-builder-shim.sh" \
+    > "$tmp/call-flatpak-builder-shim.sh"
+set +e
+bash "$tmp/call-flatpak-builder-shim.sh" --arch x86_64 \
+    > "$tmp/flatpak.out" 2>&1
+flatpak_code=$?
+set -e
+[ "$flatpak_code" -ne 0 ] \
+    || fail_test "call-flatpak-builder accepted a missing --root"
+grep -q "no --root" "$tmp/flatpak.out" \
+    || fail_test "call-flatpak-builder missing-root refusal unnamed: $(cat "$tmp/flatpak.out")"
+bash "$tmp/call-flatpak-builder-shim.sh" \
+    --root "$tmp/flatpak-root" --arch x86_64 recipe.yaml \
+    > "$tmp/flatpak.out" 2>&1 \
+    || fail_test "call-flatpak-builder first run failed: $(cat "$tmp/flatpak.out")"
+grep -qx "stock-argv:--root $tmp/flatpak-root --arch x86_64 recipe.yaml" \
+    "$tmp/flatpak.out" \
+    || fail_test "call-flatpak-builder did not forward argv: $(cat "$tmp/flatpak.out")"
+[ "$(cat "$tmp/flatpak-root/usr/bin/bwrap-real")" = "real-bwrap" ] \
+    || fail_test "call-flatpak-builder did not preserve the real bwrap"
+cmp "$HARNESS_DIR/bwrap-no-userns-shim.py" \
+    "$tmp/flatpak-root/usr/bin/bwrap" \
+    || fail_test "call-flatpak-builder did not install the bwrap shim"
+bash "$tmp/call-flatpak-builder-shim.sh" \
+    --root "$tmp/flatpak-root" --arch x86_64 recipe.yaml \
+    > "$tmp/flatpak.out" 2>&1 \
+    || fail_test "call-flatpak-builder second run failed: $(cat "$tmp/flatpak.out")"
+[ "$(cat "$tmp/flatpak-root/usr/bin/bwrap-real")" = "real-bwrap" ] \
+    || fail_test "call-flatpak-builder second run clobbered bwrap-real"
+grep -qx "stock-argv:--root $tmp/flatpak-root --arch x86_64 recipe.yaml" \
+    "$tmp/flatpak.out" \
+    || fail_test "call-flatpak-builder second run did not forward argv"
 # Apk refusal reaches the driver and provisioner entry points,
 # before any OBS or engine work.
 if bash "$HARNESS_DIR/run-harness.sh" smoke apk >"$tmp/apk-driver.out" 2>&1; then
@@ -5383,6 +5638,35 @@ write_verdict_report deb 0 0 2
 echo "trailing evidence" >> "$verdict_dir/report.txt"
 run_verdict deb "$verdict_dir/report.txt"
 verdict_expect_fail "content after the counts" "malformed"
+# The packages line is the smoke tier exactly: an
+# omitted negative control, a substituted package, and
+# a reordered tier are malformed however consistent
+# their sections and counts are.
+cat > "$verdict_dir/report.txt" <<'EOF'
+dual-run report: deb smoke tier
+packages: buildcrab-hello
+engine info: dualrun/buildcrab-info.json
+--- buildcrab-hello
+dualrun: buildcrab-hello: differences
+stock baseline shape failures: 0
+package step failures: 0
+packages with differences: 1
+EOF
+run_verdict deb "$verdict_dir/report.txt"
+verdict_expect_fail "an omitted negative control" \
+    "is not the deb smoke tier"
+write_verdict_report deb 0 0 2
+sed -i 's/buildcrab-unresolvable/buildcrab-extra/g' \
+    "$verdict_dir/report.txt"
+run_verdict deb "$verdict_dir/report.txt"
+verdict_expect_fail "a substituted package" \
+    "is not the deb smoke tier"
+write_verdict_report deb 0 0 2
+sed -i 's/^packages:.*/packages: buildcrab-failing buildcrab-hello buildcrab-unresolvable/' \
+    "$verdict_dir/report.txt"
+run_verdict deb "$verdict_dir/report.txt"
+verdict_expect_fail "a reordered tier" \
+    "is not the deb smoke tier"
 # A package section missing, an extra section, a section
 # with no comparator verdict, and a section claiming both
 # clean and differences are malformed.

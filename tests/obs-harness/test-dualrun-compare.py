@@ -4094,6 +4094,10 @@ def write_format_snapshot(root, fmt, meta=None, payload=None, log=None):
     binaries = ["_buildenv", "_statistics", binary]
     project = f"buildcrab:stage2-{fmt}"
     buildenv = BUILDENV.replace("buildcrab:stage2", project)
+    if fmt == "deb":
+        # A deb closure carries the Debian arch spelling.
+        buildenv = buildenv.replace(
+            'arch="x86_64"', 'arch="amd64"')
     statistics = (
         "<buildstatistics><times><total>"
         '<time unit="s">6</time></total></times>'
@@ -4316,6 +4320,46 @@ try:
         implausible = [p for p in problems if "bdep" in p]
         assert bool(implausible) != hyphen_clean, (
             backend, problems)
+    # Deb bdep arch follows the fixture arch's Debian
+    # spelling: an aarch64 fixture closes over arm64/all,
+    # never amd64; x86_64 closes over amd64/all.
+    assert compare_mod.bdep_arches("deb", "aarch64") == (
+        "arm64", "all")
+    assert compare_mod.bdep_arches("deb", "x86_64") == (
+        "amd64", "all")
+    assert compare_mod.bdep_arches("deb", "s390") == ("all",)
+    for bdep_arch, want_clean in (
+            ("arm64", True), ("all", True), ("amd64", False),
+            ("aarch64", False)):
+        snaps = []
+        for label in ("stock", "engine"):
+            snap = write_format_snapshot(
+                tmp / f"deb-aarch64-{bdep_arch}-{label}", "deb")
+            buildenv = snap / "files" / "_buildenv"
+            buildenv.write_text(
+                buildenv.read_text()
+                .replace("<arch>x86_64</arch>",
+                         "<arch>aarch64</arch>")
+                .replace('arch="amd64"',
+                         f'arch="{bdep_arch}"'))
+            statistics = snap / "files" / "_statistics"
+            statistics.write_text(
+                statistics.read_text().replace(
+                    "<hostarch>x86_64</hostarch>",
+                    "<hostarch>aarch64</hostarch>"))
+            # The arch respelling changed file sizes; the
+            # binary list carries them exactly.
+            listing = snap / "binaries.tsv"
+            rows = []
+            for row in listing.read_text().splitlines():
+                name, _size, mtime = row.split("\t")
+                size = (snap / "files" / name).stat().st_size
+                rows.append(f"{name}\t{size}\t{mtime}")
+            listing.write_text("\n".join(rows) + "\n")
+            snaps.append(snap)
+        _package, diffs = compare_mod.compare(
+            snaps[0], snaps[1], arch="aarch64", backend="deb")
+        assert bool(diffs) != want_clean, (bdep_arch, diffs)
     # The flatpak bundle release suffix is the scheduler
     # incarnation: arms at differing releases pair clean,
     # and the bare <app-id>.flatpak shape is unmodelled.
@@ -4595,6 +4639,8 @@ try:
         "/x f 3 0644 " + "a" * 64 + "\n"
         "/x f 3 0644 " + "a" * 64 + "\n",             # duplicate path
         "/x 3 0644 " + "a" * 64 + "\n",               # old untyped shape
+        "/ f 3 0644 " + "a" * 64 + "\n",              # root not a directory
+        "/ l 0 0777 - /target\n",                     # root symlink
     ]
     for fmt in FORMAT_CASES:
         for index, payload in enumerate(bad_payloads):

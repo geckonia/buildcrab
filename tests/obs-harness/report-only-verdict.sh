@@ -2,10 +2,11 @@
 # Verdict for a failed report-only obs-harness leg
 # (deb/arch/flatpak until claimed): neutralise the failure
 # only for the exact expected class of an unclaimed
-# backend -- a well-formed dual-run report whose stock
-# baseline is clean, with no package step failures and
-# differences present, consistent with the per-package
-# comparator verdicts. The unclaimed engine refuses the
+# backend -- a well-formed dual-run report naming the
+# backend's smoke tier exactly (tier_packages in
+# corpus.sh), whose stock baseline is clean, with no
+# package step failures and differences present,
+# consistent with the per-package comparator verdicts. The unclaimed engine refuses the
 # dispatched packages at init, so those differences are
 # prep evidence, not a regression. Anything else -- a
 # missing or malformed report, stock or package-step
@@ -132,6 +133,25 @@ for label in "stock baseline shape failures" \
     [ "$occurrences" -eq 1 ] \
         || malformed "'$label' appears $occurrences times"
 done
+
+# The packages line is the backend's smoke tier exactly,
+# single-sourced in corpus.sh beside this script: a
+# report omitting a negative control, or substituting
+# another package for one, is not the expected class
+# however consistent its sections and counts are.
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -r "$script_dir/corpus.sh" ]; then
+    fail_closed "corpus.sh beside the verdict script is unreadable"
+fi
+# shellcheck disable=SC1091 # corpus.sh beside this script
+. "$script_dir/corpus.sh"
+PACKAGES=()
+if ! tier_packages "$backend" smoke; then
+    fail_closed "no smoke tier modelled for backend $backend"
+fi
+expected_packages="${PACKAGES[*]}"
+[ "$packages_line" = "$expected_packages" ] \
+    || malformed "packages line '$packages_line' is not the $backend smoke tier '$expected_packages'"
 
 # The packages line names each package once; the sections
 # between the header and the counts name the same

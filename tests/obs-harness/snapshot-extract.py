@@ -1250,7 +1250,16 @@ def extract_deb(path):
     for name, info, content in control_members:
         if name == "control":
             continue
-        if name == "." and info.isdir():
+        if name == ".":
+            if not info.isdir():
+                # The control root is a directory or the
+                # evidence is malformed, as for the payload
+                # root: a regular root would digest as a
+                # Control-File the comparator refuses.
+                raise ExtractError(
+                    f"{context} root entry is not a "
+                    f"directory: {name!r}"
+                )
             # The control tar root directory: mode evidence,
             # no content digest.
             control_lines.append(
@@ -1521,7 +1530,10 @@ def write_pair(meta_out, meta, payload_out, rows):
     absent payload. Existing targets are renamed aside
     first; a failure at either replace rolls every target
     back to its prior state (content restored, or absence
-    restored) and removes temporaries and backups. Every
+    restored) and removes temporaries and backups. A
+    backup whose restore itself fails is the only
+    remaining copy of the original: both cleanup passes
+    preserve it and the error names its path. Every
     failure is a named ExtractError.
     """
     payload = "".join(row + "\n" for row in rows)
@@ -1611,16 +1623,19 @@ def write_pair(meta_out, meta, payload_out, rows):
                 tmp.unlink()
             except OSError:
                 pass
-        for backup in backups:
-            if backup is not None:
-                try:
-                    backup.unlink()
-                except OSError:
-                    pass
+        # A backup still recorded after rollback is a
+        # failed restore: it is the only copy of that
+        # original, so neither cleanup pass deletes it
+        # (the placeholders list names the same path).
+        preserved = [backup for backup in backups
+                     if backup is not None]
         for placeholder in placeholders:
             # An unused placeholder (its rename never ran or
             # failed) is cleaned up separately; it is never
-            # restored over a target.
+            # restored over a target, and a preserved
+            # backup is never cleaned up at all.
+            if placeholder in preserved:
+                continue
             try:
                 placeholder.unlink()
             except OSError:
@@ -1628,6 +1643,11 @@ def write_pair(meta_out, meta, payload_out, rows):
         detail = f"evidence write failed: {error!r}"
         if rollback_errors:
             detail += f"; rollback also failed: {rollback_errors!r}"
+        if preserved:
+            detail += (
+                "; original preserved at "
+                + ", ".join(repr(path) for path in preserved)
+            )
         raise ExtractError(detail) from error
     for backup in backups:
         if backup is not None:

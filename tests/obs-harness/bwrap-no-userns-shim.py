@@ -135,9 +135,15 @@ def main():
         if not chunk:
             break
         data += chunk
-    stream = filtered(data.split(b"\0")[:-1]
-                       if data.endswith(b"\0")
-                       else data.split(b"\0"))
+    # An empty descriptor carries zero arguments, not one
+    # empty argument; a lone NUL is one empty argument.
+    if not data:
+        stream_args = []
+    elif data.endswith(b"\0"):
+        stream_args = data.split(b"\0")[:-1]
+    else:
+        stream_args = data.split(b"\0")
+    stream = filtered(stream_args)
     # bwrap closes inherited descriptors it does not
     # recognise from argv before processing the --args
     # stream's fd-referencing options, so materialise
@@ -185,7 +191,11 @@ def main():
         index += 1
     stream = materialised
     handle, path = tempfile.mkstemp(prefix="bwrap-args-")
-    write_all(handle, b"\0".join(stream) + b"\0")
+    # Zero surviving arguments rewrite to zero bytes: a
+    # trailing NUL alone would introduce an empty one.
+    write_all(
+        handle, b"\0".join(stream) + b"\0" if stream else b""
+    )
     os.lseek(handle, 0, os.SEEK_SET)
     os.unlink(path)
     # bwrap reads --args from the descriptor number it is

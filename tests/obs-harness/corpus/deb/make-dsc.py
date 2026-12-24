@@ -208,6 +208,18 @@ def changelog_version(package, src):
 
 
 def dsc_text(package, src, tarball):
+    # The pair is a native archive and descriptor: a
+    # source format naming another shape (3.0 (quilt))
+    # is drift to refuse, never a native .dsc emitted
+    # over it.
+    format_text = (
+        src / "debian" / "source" / "format"
+    ).read_text().strip()
+    if format_text != "3.0 (native)":
+        raise ValueError(
+            f"debian/source/format {format_text!r} is not "
+            "'3.0 (native)'"
+        )
     source, binaries = control_fields(src)
     if source["Source"] != package:
         raise ValueError(
@@ -242,9 +254,15 @@ def dsc_text(package, src, tarball):
                 "lacks Section/Priority in its paragraph and "
                 "the source paragraph"
             )
+        # Package-List arch is one field: a multi-arch
+        # stanza encodes comma-separated, never a second
+        # space-separated field.
+        arch_value = ",".join(
+            binary.get("Architecture", "all").split(" ")
+        )
         lines.append(
             f" {binary['Package']} deb {section} {priority} "
-            f"arch={binary.get('Architecture', 'all')}"
+            f"arch={arch_value}"
         )
     for label, digest in (
         ("Checksums-Sha1", hashlib.sha1(tarball).hexdigest()),

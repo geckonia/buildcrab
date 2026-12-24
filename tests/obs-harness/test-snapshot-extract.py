@@ -247,6 +247,18 @@ try:
     ))
     assert "Control-File: . 0700 -" in root_meta, root_meta
     assert "/ d 0 0755 -" in root_rows, root_rows
+    # A non-directory control root refuses during
+    # extraction, as for the payload root: digesting it
+    # as Control-File: . is evidence the comparator
+    # refuses.
+    refuses("m.deb", deb(control=[
+        member(".", b"root-content"),
+        member("./control", CTRL),
+    ]), "root entry is not a directory")
+    refuses("m.deb", deb(control=[
+        member(".", b"", tarfile.SYMTYPE, "/evil"),
+        member("./control", CTRL),
+    ]), "root entry is not a directory")
 
     # Container-member evidence is never dropped silently.
     evil_ctrl = [member("./control", b"Package: evil\nVersion: 9\n")]
@@ -1065,6 +1077,41 @@ try:
             fail_call, payload_out.read_text())
         assert not list(tmp.glob("*.tmp")) \
             and not list(tmp.glob("*.bak")), list(tmp.iterdir())
+    # A second failure during rollback: publishing meta
+    # fails and restoring it fails too. The meta backup
+    # is then the only copy of the original: neither
+    # cleanup pass deletes it, the error names its path,
+    # and the payload still rolls back.
+    meta_out.write_text("old meta\n")
+    payload_out.write_text("old payload\n")
+    calls.clear()
+    def flaky_publish_restore(src, dst):
+        calls.append(dst)
+        if len(calls) in (3, 4):
+            raise OSError(f"injected failure {len(calls)}")
+        return real_replace(src, dst)
+    os.replace = flaky_publish_restore
+    try:
+        try:
+            extract_mod.write_pair(
+                meta_out, "new meta\n",
+                payload_out, ["/x f 0 0644 -"],
+            )
+        except extract_mod.ExtractError as error:
+            preserved_error = str(error)
+        else:
+            raise AssertionError(
+                "write_pair accepted publish+restore failure"
+            )
+    finally:
+        os.replace = real_replace
+    preserved = list(tmp.glob("*.bak"))
+    assert len(preserved) == 1, list(tmp.iterdir())
+    assert preserved[0].read_text() == "old meta\n", preserved
+    assert repr(preserved[0]) in preserved_error, preserved_error
+    assert payload_out.read_text() == "old payload\n"
+    assert not meta_out.exists(), meta_out.read_text()
+    preserved[0].unlink()
     fresh_meta, fresh_payload = tmp / "fresh.meta", tmp / "fresh.payload"
     calls.clear()
     def flaky_replace_fresh(src, dst):

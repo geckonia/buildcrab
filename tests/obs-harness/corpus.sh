@@ -192,7 +192,7 @@ package_files() {
 # every backend's corpus must reproduce.
 corpus_expected_result() {
     case "$1" in
-        buildcrab-hello|buildcrab-c|buildcrab-python|buildcrab-extra|buildcrab-flavor:*|buildcrab-sccache|buildcrab-baselibs|buildcrab-genbuildreqs)
+        buildcrab-hello|buildcrab-c|buildcrab-python|buildcrab-extra|buildcrab-flavor:extra|buildcrab-sccache|buildcrab-baselibs|buildcrab-genbuildreqs)
             echo succeeded
             ;;
         buildcrab-failing) echo failed ;;

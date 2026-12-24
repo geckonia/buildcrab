@@ -128,6 +128,12 @@ jobs:
       # stubs, and the dual-run comparator against fabricated
       # snapshots. Fail before the stack stand-up.
       - name: Install rpm
+        # Unit tests and the rpm leg only: an rpm
+        # installation failure must not block the
+        # unrelated backend legs (flatpak installs rpm
+        # with its evidence tools, where its runtime
+        # spec identity is judged by rpmspec).
+        if: matrix.backend == 'rpm'
         timeout-minutes: 5
         run: |
           if ! command -v rpm >/dev/null; then
@@ -161,7 +167,7 @@ jobs:
           case "${{ matrix.backend }}" in
             rpm) pkgs="rpm" ;;
             deb|arch) pkgs="zstd" ;;
-            flatpak) pkgs="flatpak ostree" ;;
+            flatpak) pkgs="flatpak ostree rpm" ;;
           esac
           missing=()
           for pkg in $pkgs; do
@@ -237,7 +243,9 @@ jobs:
             echo "--- $svc ---"
             timeout 10 docker logs --tail 100 "buildcrab-stage2-$svc-1" 2>&1 || true
           done
-          for proj in buildcrab:stage2 buildcrab:stage2-deb buildcrab:stage2-arch buildcrab:stage2-flatpak; do
+          . tests/obs-harness/corpus.sh
+          for proj in "$(backend_project "${{ matrix.backend }}")" "$(backend_aux_project "${{ matrix.backend }}")"; do
+            [ -n "$proj" ] || continue
             curl --connect-timeout 5 --max-time 10 -sS -u Admin:opensuse "http://127.0.0.1:3000/build/$proj/_result" || true
             echo
           done

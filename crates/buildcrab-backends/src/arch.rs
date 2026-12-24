@@ -32,6 +32,22 @@
 //! word-expands; a carried or computed value is not,
 //! because refusing every arithmetic variable read or
 //! command substitution would refuse ordinary recipes.
+//! A literal default, alternate, or assign-default word
+//! in judged text is judged as the literal value it
+//! can carry concatenated with the surrounding text
+//! (`${z:-pkg}rel[0]=2`), quoted, ANSI-C, translated,
+//! escaped, and nested literal fragments included,
+//! because that fragment is neither carried nor
+//! computed; a word carrying a carried or computed
+//! part, and the fragment an offset, pattern, trim,
+//! case-modification, or error word produces from a
+//! carried value, stay under the residual. An escaped
+//! name or operator fragment and a brace-expansion
+//! spelling in judged text refuse the same way: a word
+//! position expands them before the arithmetic, an
+//! arithmetic position rejects them, and the scan does
+//! not split those positions. A glob spelling inside a
+//! subscript is not expanded there and assigns nothing.
 //! The exact stamped artifact spec is the backstop for
 //! that residual: collection fails
 //! rather than shipping a wrong pkgrel. Expansion
@@ -1222,10 +1238,10 @@ fn command_text_unlexable(text: &str, start: usize, end: usize) -> bool {
 /// literal text is masked before this runs, so a
 /// pattern bracket spelling there stays masked.
 /// Quotes inside a substitution span stay, because
-/// they delimit that span's own text (`$(echo ") ["
-/// >&2; echo 0)`) and removing them would break the
-/// span matching the subscript scan relies on; only
-/// the escaped brackets inside the span normalise.
+/// they delimit that span's own text and removing them
+/// would break the span matching the subscript scan
+/// relies on; only the escaped brackets inside the
+/// span normalise.
 /// Nesting past the bound is copied verbatim; the
 /// nested-expansion judgement refuses that depth on
 /// its own.
@@ -1518,9 +1534,13 @@ fn decode_ansi_c(content: &str) -> String {
 /// name or the operator inside a substitution span
 /// (`${y:-"pkgrel"=2}`) is skipped the same way. A
 /// nested expansion assigning through its evaluated
-/// parts and a comment, heredoc, or case construct
-/// inside a command substitution the span lexer cannot
-/// match refuse the same way, so every judged arithmetic
+/// parts, a literal default, alternate, or
+/// assign-default fragment concatenated with the rest
+/// of the name or the operator, an escaped name or
+/// operator fragment, a brace-expansion spelling, and
+/// a comment, heredoc, or case construct inside a
+/// command substitution the span lexer cannot match
+/// refuse the same way, so every judged arithmetic
 /// text position shares the one judgement.
 fn pkgrel_assign_op(text: &str) -> bool {
     pkgrel_assign_op_inner(text, 0)
@@ -4451,7 +4471,12 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<&'static str
 /// arithmetic text is removed entirely joining the
 /// surrounding text as bash joins it, an ANSI-C quoted
 /// part there is decoded to the characters bash
-/// word-expands, an array element subscript is judged
+/// word-expands, a literal default, alternate, or
+/// assign-default word there is judged as the literal
+/// value it can carry concatenated with the
+/// surrounding text, an escaped name or operator
+/// fragment and a brace-expansion spelling there
+/// refuse, an array element subscript is judged
 /// from the array literal's source text so a backquote
 /// or whitespace inside it does not fragment the
 /// element and an element after a continuation is

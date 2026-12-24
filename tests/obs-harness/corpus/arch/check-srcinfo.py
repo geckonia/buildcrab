@@ -510,10 +510,6 @@ _Token = collections.namedtuple(
 
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _SEPARATOR_OPS = {";", "&", ";;", ";&", ";;&"}
-_STOP_OPS = _SEPARATOR_OPS | {
-    ")", "}", "then", "do", "else", "elif", "fi",
-    "done", "esac",
-}
 _DYNAMIC_WORDS = {"eval", "source", "."}
 _UNMODELLED_WORDS = {"enable", "complete", "compgen", "compopt"}
 _DECLARE_WORDS = {"declare", "local", "typeset", "export", "readonly"}
@@ -932,7 +928,7 @@ def _scan_word(text, index):
             continue
         if char in "*?+@!" and index + 1 < len(text) and (
             text[index + 1] == "("
-        ) and (char in "*?" or index == start or True):
+        ):
             # Extglob: ?( +( *( @( !( pattern list. A plain
             # word ending in one of these before a subshell
             # is not valid bash either, so consuming the
@@ -2033,15 +2029,6 @@ class _Body:
         if end != len(raw):
             return None
         return literal
-
-    def deferred_value(self, raw, what):
-        """Deferred text: literal, parsed as a command line,
-        or refused when constructed."""
-        literal = self.literal_raw(raw)
-        if literal is None:
-            raise _Refuse(what)
-        if literal:
-            self.fragment_parse(literal, deferred=True)
 
     def array_element(self, token, name=None):
         match = re.match(r"\[([^\]]*)\]\+?=", token.raw)

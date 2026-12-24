@@ -549,6 +549,36 @@ ARCH_LINUX_ARCHES = {
     "any", "x86_64", "aarch64", "armv6h", "armv7h",
     "i686", "pentium4", "riscv64", "loong64",
 }
+# OBS fixture arch to its Debian spelling for bdep
+# closure identity: an aarch64 fixture closes over arm64
+# (and all) bdeps, never amd64. A fixture arch with no
+# Debian spelling here (s390) maps to no native arch, so
+# every native bdep diffs fail-closed.
+DEB_ARCH_BY_OBS = {
+    "x86_64": "amd64",
+    "aarch64": "arm64",
+    "i386": "i386",
+    "i486": "i386",
+    "i586": "i386",
+    "i686": "i386",
+    "armv6l": "armel",
+    "armv7l": "armhf",
+    "ppc64": "ppc64",
+    "ppc64le": "ppc64el",
+    "s390x": "s390x",
+    "riscv64": "riscv64",
+    "loongarch64": "loong64",
+}
+
+
+def bdep_arches(backend, arch):
+    """Bdep arch spellings the backend closure may carry."""
+    if backend == "deb":
+        native = DEB_ARCH_BY_OBS.get(arch)
+        return (native, "all") if native else ("all",)
+    if backend == "arch":
+        return (arch, "any")
+    return (arch, "noarch")
 DEB_PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9+.-]*")
 ARCH_PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9@._+-]*")
 
@@ -3127,6 +3157,11 @@ def common_payload_rows(text):
         path = decode_field(fields[0]) if fields else None
         if path is None or not canonical_payload_path(path):
             malformed = True
+        if not malformed and path == "/" and fields[1] != "d":
+            # Both extractors require the payload root to
+            # be a directory; identical malformed root rows
+            # in both arms are not parity.
+            malformed = True
         if not malformed:
             entry_type, size, digest = fields[1], int(fields[2]), fields[4]
             target = (
@@ -4413,15 +4448,10 @@ def compare(
             "project": project,
             "repository": repository,
             "arch": arch,
-            # Bdep arch spellings per backend: deb closure
-            # is amd64/all, arch is x86_64/any, rpm/flatpak
-            # the build arch or noarch.
-            "bdep_arches": {
-                "rpm": (arch, "noarch"),
-                "deb": ("amd64", "all", arch),
-                "arch": (arch, "any"),
-                "flatpak": (arch, "noarch"),
-            }[backend],
+            # Bdep arch spellings per backend, mapped from
+            # the fixture arch (deb arm64 on aarch64, never
+            # amd64 beside it).
+            "bdep_arches": bdep_arches(backend, arch),
             "backend": backend,
             # Bdep provenance projects: the corpus project,
             # plus the auxiliary path project where the

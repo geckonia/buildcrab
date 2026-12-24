@@ -1277,7 +1277,7 @@ PYEOF
                     # comparison claims to measure, however
                     # identically the engine arm matches it.
                     budget_run_bounded 30 grep -qE \
-                        '\.(noarch|x86_64|aarch64|i386|i486|i586|i686|armv6l|armv7l|ppc64|ppc64le|s390|s390x|riscv64|loongarch64)\.rpm$' \
+                        "\.($arch_alt)\.rpm$" \
                         "$dir/binaries.txt" \
                         || stock_shape_fail "stock $pkg binaries lack a binary rpm"
                     ;;

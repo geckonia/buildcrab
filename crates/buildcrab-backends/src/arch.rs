@@ -94,6 +94,24 @@
 //! `echo ${z:-}{pkgrel=2,x}`, and a
 //! `printf -- $''{-v,pkgrel} 2` format assign nothing and
 //! stay modelled).
+//! Bash brace-expands before parameter expansion, but a
+//! literal fragment's unquoted value then word-splits on
+//! IFS and pathname-expands, so a literal default,
+//! alternate, or assign-default word in a consumed
+//! option-argument, `getopts` optstring, or `test`
+//! position whose value carries unquoted IFS whitespace
+//! or a glob metacharacter, or an assigning shape a
+//! non-default IFS could isolate (`pkgrel`, a judged
+//! special, or `-C` in a consumed position; `-v`, `-a`,
+//! or `-o` in a `test` position), refuses fail-closed
+//! (`read -p ${z:-*} x`, `read -p ${z:-prompt pkgrel}`,
+//! `mapfile -d ${z:-x -C} typeset`,
+//! `getopts ${z:-a pkgrel} -a`,
+//! `test ${z:- -v a[pkgrel=2]}`); a quoted fragment and
+//! quoted, escaped, or ANSI-C text inside the value stay
+//! modelled, as do `echo` and `printf --` fragment
+//! values and carried or computed values under the
+//! residual.
 //! A brace expansion past the scan's word or depth bound refuses
 //! fail-closed in every judged position, consumed option-argument,
 //! `getopts` optstring, and `test` operator and operand included,
@@ -1537,6 +1555,259 @@ fn literal_fragment_word(raw: &str) -> bool {
     raw.contains("${") && literal_word(raw, 0).is_some()
 }
 
+/// The judged position a literal fragment word sits in,
+/// for the assigning shapes its value can supply there.
+#[derive(Clone, Copy, PartialEq)]
+enum FragmentValuePosition {
+    Consumed,
+    Test,
+}
+
+/// Whether an unquoted literal default, alternate, or
+/// assign-default fragment in one raw word carries a
+/// value bash word-splits or pathname-expands into an
+/// assigning form in a consumed option-argument,
+/// `getopts` optstring, or `test` position: brace
+/// expansion runs before parameter expansion, but the
+/// fragment's unquoted value then splits on IFS and
+/// glob metacharacters in it pathname-expand
+/// (`read -p ${z:-*} x`, `read -p ${z:-prompt pkgrel}`,
+/// `test ${z:- -v a[pkgrel=2]}`), and a non-default IFS
+/// can isolate an assigning shape the value carries
+/// (`read -p ${z:-a,pkgrel}` with `IFS=,`). The scan
+/// does not split or expand the value whole, so such a
+/// word refuses fail-closed there; a quoted fragment,
+/// and quoted, escaped, or ANSI-C text inside the
+/// value, is literal and stays modelled, as does a
+/// carried or computed part under the residual named
+/// in `stamp_pkgrel`.
+fn literal_fragment_value_assigns(raw: &str, position: FragmentValuePosition) -> bool {
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 1 + raw[index + 1..].chars().next().map_or(0, char::len_utf8);
+            continue;
+        }
+        let Some((kind, opener)) = span_opener(raw, index, false) else {
+            index += raw[index..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        let Some(end) = span_end(raw, index) else {
+            return false;
+        };
+        if kind == SpanKind::Brace
+            && let Some(parts) = parse_parameter_expansion(raw, index, end)
+            && !parts.indirect
+            && !parts.length
+            && parts.name.0 != parts.name.1
+            && matches!(
+                parts.operator,
+                ExpansionOperator::Word | ExpansionOperator::Assign
+            )
+            && let Some((part_start, part_end)) = parts.part
+            && literal_word(&raw[part_start..part_end], 0).is_some()
+        {
+            match fragment_part_skeleton(&raw[part_start..part_end], 0) {
+                Some(skeleton) if fragment_skeleton_assigns(&skeleton, position) => {
+                    return true;
+                }
+                Some(_) => {}
+                // A literal part the skeleton cannot lex
+                // refuses fail-closed rather than being
+                // judged as one literal word.
+                None => return true,
+            }
+        }
+        let _ = opener;
+        index = end;
+    }
+    false
+}
+
+/// The characters of one literal fragment value with
+/// their quoting: an unquoted character word-splits
+/// and pathname-expands, a quoted, escaped, or ANSI-C
+/// character is literal. A nested literal fragment
+/// contributes its own value's characters; a nested
+/// fragment inside double quotes contributes them
+/// quoted. `None` when a part is carried or computed.
+fn fragment_part_skeleton(text: &str, depth: usize) -> Option<Vec<(char, bool)>> {
+    if depth > 256 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut skeleton = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            let next = text[index + 1..].chars().next()?;
+            if next != '\n' && next != '\r' {
+                skeleton.push((next, false));
+            }
+            index += 1 + next.len_utf8();
+            continue;
+        }
+        let Some((kind, opener)) = span_opener(text, index, false) else {
+            if bytes[index] == b'$' {
+                return None;
+            }
+            let ch = text[index..].chars().next()?;
+            skeleton.push((ch, true));
+            index += ch.len_utf8();
+            continue;
+        };
+        let end = span_end(text, index)?;
+        match kind {
+            SpanKind::SingleQuote => {
+                skeleton.extend(text[index + opener..end - 1].chars().map(|ch| (ch, false)));
+            }
+            SpanKind::AnsiCQuote => {
+                skeleton.extend(
+                    decode_ansi_c(&text[index + opener..end - 1])
+                        .chars()
+                        .map(|ch| (ch, false)),
+                );
+            }
+            SpanKind::DoubleQuote => {
+                skeleton.extend(double_quoted_skeleton(
+                    &text[index + opener..end - 1],
+                    depth + 1,
+                )?);
+            }
+            SpanKind::Brace => {
+                let parts = parse_parameter_expansion(text, index, end)?;
+                if parts.indirect
+                    || parts.length
+                    || parts.name.0 == parts.name.1
+                    || !matches!(
+                        parts.operator,
+                        ExpansionOperator::Word | ExpansionOperator::Assign
+                    )
+                {
+                    return None;
+                }
+                let (part_start, part_end) = parts.part?;
+                skeleton.extend(fragment_part_skeleton(
+                    &text[part_start..part_end],
+                    depth + 1,
+                )?);
+            }
+            SpanKind::Paren | SpanKind::Bracket | SpanKind::Backquote => return None,
+        }
+        index = end;
+    }
+    Some(skeleton)
+}
+
+/// The characters of double-quoted text inside a
+/// literal fragment value, all quoted: a nested
+/// literal fragment's value does not split or expand
+/// there.
+fn double_quoted_skeleton(text: &str, depth: usize) -> Option<Vec<(char, bool)>> {
+    if depth > 256 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut skeleton = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\'
+            && matches!(
+                bytes.get(index + 1),
+                Some(b'$' | b'`' | b'"' | b'\\' | b'\n')
+            )
+        {
+            if bytes[index + 1] != b'\n' {
+                skeleton.push((bytes[index + 1] as char, false));
+            }
+            index += 2;
+            continue;
+        }
+        let Some((kind, _opener)) = span_opener(text, index, true) else {
+            if bytes[index] == b'$' {
+                return None;
+            }
+            let ch = text[index..].chars().next()?;
+            skeleton.push((ch, false));
+            index += ch.len_utf8();
+            continue;
+        };
+        let end = span_end(text, index)?;
+        if kind != SpanKind::Brace {
+            return None;
+        }
+        let parts = parse_parameter_expansion(text, index, end)?;
+        if parts.indirect
+            || parts.length
+            || parts.name.0 == parts.name.1
+            || !matches!(
+                parts.operator,
+                ExpansionOperator::Word | ExpansionOperator::Assign
+            )
+        {
+            return None;
+        }
+        let (part_start, part_end) = parts.part?;
+        skeleton.extend(
+            fragment_part_skeleton(&text[part_start..part_end], depth + 1)?
+                .into_iter()
+                .map(|(ch, _unquoted)| (ch, false)),
+        );
+        index = end;
+    }
+    Some(skeleton)
+}
+
+/// Whether one literal fragment value's skeleton
+/// splits or pathname-expands into an assigning form:
+/// unquoted IFS whitespace or a glob metacharacter, or
+/// an assigning shape preceded by an unquoted
+/// character a non-default IFS could split on.
+fn fragment_skeleton_assigns(skeleton: &[(char, bool)], position: FragmentValuePosition) -> bool {
+    for (index, (ch, unquoted)) in skeleton.iter().enumerate() {
+        if !unquoted {
+            continue;
+        }
+        if matches!(ch, ' ' | '\t' | '\n' | '*' | '?') {
+            return true;
+        }
+        if *ch == '[' && skeleton[index + 1..].iter().any(|(next, _)| *next == ']') {
+            return true;
+        }
+        if matches!(ch, '+' | '@' | '!')
+            && skeleton
+                .get(index + 1)
+                .is_some_and(|(next, next_unquoted)| *next == '(' && *next_unquoted)
+        {
+            return true;
+        }
+    }
+    let text: String = skeleton.iter().map(|(ch, _)| ch).collect();
+    let shapes: Vec<&str> = match position {
+        FragmentValuePosition::Consumed => {
+            let mut shapes = vec!["pkgrel", PROMPT_EVALUATED_NAME, "-C"];
+            shapes.extend(INTEGER_SPECIAL_NAMES);
+            shapes
+        }
+        FragmentValuePosition::Test => vec!["pkgrel", "-v", "-a", "-o"],
+    };
+    for shape in shapes {
+        let mut start = 0;
+        while let Some(found) = text[start..].find(shape) {
+            let at = start + found;
+            if at > 0 {
+                let previous = text[..at].chars().count() - 1;
+                if skeleton[previous].1 {
+                    return true;
+                }
+            }
+            start = at + shape.len();
+        }
+    }
+    false
+}
+
 /// The characters an ANSI-C quoted part word-expands
 /// to, for judgement: hex, octal, and unicode escapes
 /// decode to the character they name, a named escape
@@ -2087,10 +2358,16 @@ fn glob_tokens(raw: &str) -> Vec<GlobToken> {
 /// The literal value of the parameter expansion at
 /// the head of `chars`, and its length in characters,
 /// when it is a literal default, alternate, or
-/// assign-default fragment: the value is literal text
-/// in the pattern bash pathname-expands, and a glob
-/// metacharacter in it is a literal filename
-/// character, not pattern syntax.
+/// assign-default fragment: the value decodes to
+/// literal text in the merged pattern bash
+/// pathname-expands (`${z:-p}[a-z]*` is `p[a-z]*`).
+/// Unquoted IFS whitespace or a glob metacharacter
+/// inside the value itself splits or expands before
+/// that pattern judgement, so a consumed or `test`
+/// word carrying one refuses in
+/// `literal_fragment_value_assigns` first, and every
+/// other judged position refuses the fragment as
+/// indirect.
 fn literal_fragment_at(chars: &[char]) -> Option<(String, usize)> {
     if chars.first() != Some(&'$') || chars.get(1) != Some(&'{') {
         return None;
@@ -4292,6 +4569,34 @@ impl Scan<'_> {
                     args.sort_by_key(|arg| arg.start_byte());
                     self.check_unset(&args)?;
                 }
+                "test_command" => {
+                    // The `[ ... ]` form is the `test`
+                    // builtin: a literal fragment value
+                    // there word-splits and pathname-
+                    // expands the same way
+                    // (`[ ${z:- -v a[pkgrel=2]} ]`), while
+                    // `[[ ... ]]` does neither and its
+                    // operands are judged by the unary and
+                    // binary arms.
+                    let opener = self
+                        .children(node)
+                        .first()
+                        .map(|child| self.text(*child))
+                        .unwrap_or_default();
+                    if opener == "["
+                        && (literal_fragment_value_assigns(
+                            self.text(node),
+                            FragmentValuePosition::Test,
+                        ) || extra_words.iter().any(|word| {
+                            literal_fragment_value_assigns(
+                                self.text(*word),
+                                FragmentValuePosition::Test,
+                            )
+                        }))
+                    {
+                        return Err(self.refuse("assigned through an unmodelled test option"));
+                    }
+                }
                 "command" => self.check_command(node, &extra_words)?,
                 "for_statement" => {
                     if let Some(variable) = node.child_by_field_name("variable") {
@@ -4823,9 +5128,13 @@ impl Scan<'_> {
     /// pattern matching two filenames expands to the
     /// argument and a target (`read -p [a-z]* x` with
     /// `a` and `pkgrel` present reads into `pkgrel`),
-    /// and a brace expansion past the bound expands
-    /// to the argument and targets the scan cannot
-    /// judge whole. Where the target's element
+    /// a literal fragment value carrying unquoted IFS
+    /// whitespace or a glob metacharacter splits or
+    /// expands the same way (`read -p ${z:-*} x`,
+    /// `mapfile -d ${z:-x -C} typeset`), and a brace
+    /// expansion past the bound expands to the
+    /// argument and targets the scan cannot judge
+    /// whole. Where the target's element
     /// subscript is arithmetic-evaluated (`read`), a
     /// pattern that can match an assigning element
     /// form shifts that form into the target the
@@ -4840,6 +5149,9 @@ impl Scan<'_> {
         element_assigns: bool,
     ) -> Result<(), BackendError> {
         if matches!(word.form, WordForm::BraceOverflow) {
+            return Err(self.refuse(reason));
+        }
+        if literal_fragment_value_assigns(&word.raw, FragmentValuePosition::Consumed) {
             return Err(self.refuse(reason));
         }
         // An escape-quoted or literal default, alternate,
@@ -5590,7 +5902,11 @@ impl Scan<'_> {
     /// the same way, and a pattern that can also match
     /// the assigning operand itself supplies both
     /// words from one expansion (`test [-a]*` with
-    /// `-v` and `a[pkgrel=2]` present). An indirect or
+    /// `-v` and `a[pkgrel=2]` present), and a literal
+    /// fragment value carrying unquoted IFS whitespace
+    /// or a glob metacharacter supplies the operator,
+    /// conjunction, and operand the same way
+    /// (`test ${z:- -v a[pkgrel=2]}`). An indirect or
     /// escape-quoted word in operator position that
     /// could spell `-v` before an operand refuses;
     /// ordinary string comparisons and reads stay
@@ -5636,6 +5952,9 @@ impl Scan<'_> {
             // the word the scan judged, so it refuses
             // in operator and operand position alike.
             if matches!(word.form, WordForm::BraceOverflow) {
+                return Err(self.refuse("assigned through an unmodelled test option"));
+            }
+            if literal_fragment_value_assigns(&word.raw, FragmentValuePosition::Test) {
                 return Err(self.refuse("assigned through an unmodelled test option"));
             }
             let operator_position = index == 0
@@ -7123,6 +7442,24 @@ fn fd_allocation(source: &str, ranges: &[(usize, usize)]) -> Option<String> {
 /// `echo ${z:-}{pkgrel=2,x}`, and a
 /// `printf -- $''{-v,pkgrel} 2` format assign nothing and
 /// stay modelled).
+/// Bash brace-expands before parameter expansion, but a
+/// literal fragment's unquoted value then word-splits on
+/// IFS and pathname-expands, so a literal default,
+/// alternate, or assign-default word in a consumed
+/// option-argument, `getopts` optstring, or `test`
+/// position whose value carries unquoted IFS whitespace
+/// or a glob metacharacter, or an assigning shape a
+/// non-default IFS could isolate (`pkgrel`, a judged
+/// special, or `-C` in a consumed position; `-v`, `-a`,
+/// or `-o` in a `test` position), refuses fail-closed
+/// (`read -p ${z:-*} x`, `read -p ${z:-prompt pkgrel}`,
+/// `mapfile -d ${z:-x -C} typeset`,
+/// `getopts ${z:-a pkgrel} -a`,
+/// `test ${z:- -v a[pkgrel=2]}`); a quoted fragment and
+/// quoted, escaped, or ANSI-C text inside the value stay
+/// modelled, as do `echo` and `printf --` fragment
+/// values and carried or computed values under the
+/// residual.
 /// A brace expansion past the scan's word or depth bound refuses
 /// fail-closed in every judged position, consumed option-argument,
 /// `getopts` optstring, and `test` operator and operand included,
@@ -16426,6 +16763,497 @@ mod tests {
                 format!("{base}package() {{\n  printf -v other[0] x\n  read -a other <<<x\n}}\n"),
             ),
         ] {
+            let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(
+                plan.config_files()[0].contents.contains("pkgrel=6.1"),
+                "{name}: {}",
+                plan.config_files()[0].contents
+            );
+        }
+    }
+
+    #[test]
+    fn release_stamp_refuses_literal_fragment_value_split_and_glob() {
+        // Copy-and-mutate over the fragment-value bound:
+        // brace expansion runs before parameter
+        // expansion, but a literal fragment's unquoted
+        // value then word-splits on IFS and
+        // pathname-expands, so a consumed
+        // option-argument, `getopts` optstring, or
+        // `test` word carrying unquoted IFS whitespace,
+        // a glob metacharacter, or an assigning shape a
+        // non-default IFS could isolate refuses, while
+        // a quoted fragment, quoted or escaped text
+        // inside the value, a data position, and a
+        // carried or computed value stay modelled.
+        let base = "pkgname=hello\npkgver=1.0\npkgrel=1\narch=('x86_64')\n";
+        for (name, suffix, shape) in [
+            (
+                "read consumed glob",
+                "touch a pkgrel\nread -p ${z:-*} x <<<2\n",
+                "read",
+            ),
+            (
+                "read consumed class",
+                "touch a pkgrel\nread -p ${z:-[a-z]*} x <<<2\n",
+                "read",
+            ),
+            (
+                "read consumed split",
+                "read -p ${z:-prompt pkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "read consumed ansi prefix glob",
+                "touch a pkgrel\nread -p $''${z:-*} x <<<2\n",
+                "read",
+            ),
+            (
+                "read consumed alternate glob",
+                "z=1\ntouch a pkgrel\nread -p ${z:+*} x <<<2\n",
+                "read",
+            ),
+            (
+                "read consumed assign glob",
+                "touch a pkgrel\nread -p ${z:=*} x <<<2\n",
+                "read",
+            ),
+            (
+                "read consumed dash glob",
+                "touch a pkgrel\nread -p ${z-*} x <<<2\n",
+                "read",
+            ),
+            (
+                "read consumed nested glob",
+                "touch a pkgrel\nread -p ${z:-${w:-*}} x <<<2\n",
+                "read",
+            ),
+            (
+                "read consumed glob suffix",
+                "touch ax pkgrelx\nread -p ${z:-*}[a-z] x <<<2\n",
+                "read",
+            ),
+            (
+                "read consumed extglob",
+                "shopt -s extglob\ntouch a pkgrel\nread -p ${z:-@(*)} x <<<2\n",
+                "read",
+            ),
+            (
+                "read consumed extglob alternative",
+                "shopt -s extglob\ntouch a pkgrel\nread -p ${z:-@(a|pkgrel)} x <<<2\n",
+                "read",
+            ),
+            (
+                "read consumed extglob negation",
+                "shopt -s extglob\ntouch a b pkgrel\nread -p ${z:-!(a)} x <<<2\n",
+                "read",
+            ),
+            (
+                "read delimiter glob",
+                "touch a pkgrel\nread -d ${z:-*} x <<<2\n",
+                "read",
+            ),
+            (
+                "read delimiter split",
+                "read -d ${z:-x pkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "read second consumed glob",
+                "touch a pkgrel\nread -p prompt -d ${z:-*} y <<<2\n",
+                "read",
+            ),
+            (
+                "read split array form",
+                "read -p ${z:-prompt -a pkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "read split newline",
+                "read -p ${z:-prompt\npkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "read split tab",
+                "read -p ${z:-prompt\tpkgrel} <<<2\n",
+                "read",
+            ),
+            ("read count split", "read -n ${z:-1 pkgrel} <<<2\n", "read"),
+            (
+                "read timeout split",
+                "read -t ${z:-1 pkgrel} <<<2\n",
+                "read",
+            ),
+            ("read fd split", "read -u ${z:-0 pkgrel} <<<2\n", "read"),
+            (
+                "read initial split",
+                "read -i ${z:-x pkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "read exact count split",
+                "read -N ${z:-1 pkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "read prefix merged split",
+                "read -p x${z:- y pkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "read suffix after split",
+                "read -p ${z:-prompt }pkgrel <<<2\n",
+                "read",
+            ),
+            (
+                "read consumed in function",
+                "package() {\n  read -p ${z:-prompt pkgrel} <<<2\n}\n",
+                "read",
+            ),
+            (
+                "read consumed in while",
+                "while read -p ${z:-prompt pkgrel} <<<2; do :; done\n",
+                "read",
+            ),
+            (
+                "read IFS comma shape",
+                "IFS=,\nread -p ${z:-a,pkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "read IFS letter shape",
+                "IFS=x\nread -p ${z:-xpkgrel} <<<2\n",
+                "read",
+            ),
+            (
+                "read IFS quoted shape",
+                "IFS=,\nread -p ${z:-a,'pkgrel'} <<<2\n",
+                "read",
+            ),
+            (
+                "read IFS special shape",
+                "IFS=,\nread -p ${z:-a,PS4} <<<'${pkgrel=2}'\n",
+                "read",
+            ),
+            (
+                "mapfile consumed glob",
+                "touch a pkgrel\nmapfile -d ${z:-*} x <<<2\n",
+                "mapfile",
+            ),
+            (
+                "mapfile consumed split",
+                "mapfile -d ${z:-x pkgrel} <<<2\n",
+                "mapfile",
+            ),
+            (
+                "mapfile callback shift",
+                "mapfile -c 1 -d ${z:-x -C} typeset <<<line\n",
+                "mapfile",
+            ),
+            (
+                "mapfile callback supplied",
+                "mapfile -c 1 -d ${z:-x -C typeset} <<<line\n",
+                "mapfile",
+            ),
+            (
+                "mapfile quantum callback shift",
+                "mapfile -c ${z:-1 -C} typeset <<<line\n",
+                "mapfile",
+            ),
+            (
+                "mapfile count callback supplied",
+                "mapfile -n ${z:-1 -C typeset} <<<line\n",
+                "mapfile",
+            ),
+            (
+                "mapfile count split",
+                "mapfile -n ${z:-1 pkgrel} <<<2\n",
+                "mapfile",
+            ),
+            (
+                "mapfile origin split",
+                "mapfile -O ${z:-0 pkgrel} <<<2\n",
+                "mapfile",
+            ),
+            (
+                "mapfile skip split",
+                "mapfile -s ${z:-0 pkgrel} <<<2\n",
+                "mapfile",
+            ),
+            (
+                "mapfile fd split",
+                "mapfile -u ${z:-0 pkgrel} <<<2\n",
+                "mapfile",
+            ),
+            (
+                "mapfile IFS callback shape",
+                "IFS=,\nmapfile -d ${z:-x,-C} typeset <<<line\n",
+                "mapfile",
+            ),
+            (
+                "readarray consumed split",
+                "readarray -d ${z:-x pkgrel} <<<2\n",
+                "mapfile",
+            ),
+            (
+                "getopts optstring glob",
+                "touch a pkgrel\ngetopts ${z:-*} x -a\n",
+                "getopts",
+            ),
+            (
+                "getopts optstring split",
+                "getopts ${z:-a pkgrel} -a\n",
+                "getopts",
+            ),
+            (
+                "getopts optstring colon split",
+                "getopts ${z:-a: pkgrel} -a x\n",
+                "getopts",
+            ),
+            (
+                "getopts optstring IFS shape",
+                "IFS=,\ngetopts ${z:-a,pkgrel} -a\n",
+                "getopts",
+            ),
+            (
+                "test glob",
+                "touch -- -a -v 'a[pkgrel=2]'\ntest ${z:-*}\n",
+                "test",
+            ),
+            (
+                "test glob after comparison",
+                "touch -- -a -v 'a[pkgrel=2]'\ntest x = x ${z:-*}\n",
+                "test",
+            ),
+            (
+                "test split operator",
+                "test ${z:- -v a[pkgrel=2]}\n",
+                "test",
+            ),
+            (
+                "test split conjunction",
+                "test x = x ${z:- -a -v a[pkgrel=2]}\n",
+                "test",
+            ),
+            (
+                "test split rhs conjunction",
+                "test x = ${z:-x -a -v a[pkgrel=2]}\n",
+                "test",
+            ),
+            (
+                "test split whole expression",
+                "test ${z:-x = x -a -v a[pkgrel=2]}\n",
+                "test",
+            ),
+            (
+                "test split parenthesised",
+                "test ${z:-( -v a[pkgrel=2] )}\n",
+                "test",
+            ),
+            (
+                "test IFS conjunction shape",
+                "IFS=,\ntest ${z:-x=x,-a} -v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "test IFS disjunction shape",
+                "IFS=,\ntest ${z:-x=y,-o} -v a[pkgrel=2]\n",
+                "test",
+            ),
+            (
+                "bracket split operator",
+                "[ ${z:- -v a[pkgrel=2]} ]\n",
+                "test",
+            ),
+            (
+                "bracket split conjunction",
+                "[ x = x -a ${z:- -v a[pkgrel=2]} ]\n",
+                "test",
+            ),
+            (
+                "command test split",
+                "command test ${z:- -v a[pkgrel=2]}\n",
+                "test",
+            ),
+            (
+                "builtin test split",
+                "builtin test ${z:- -v a[pkgrel=2]}\n",
+                "test",
+            ),
+            (
+                "negated test split",
+                "! test ${z:- -v a[pkgrel=2]}\n",
+                "test",
+            ),
+            (
+                "printf fragment split",
+                "printf ${z:- -v pkgrel} 2\n",
+                "printf",
+            ),
+            ("wait fragment split", "wait ${z:- -p pkgrel}\n", "wait"),
+            (
+                "jobs fragment split",
+                "jobs ${z:- -x printf -v pkgrel 2}\n",
+                "jobs",
+            ),
+            ("set fragment split", "set ${z:- -o posix}\n", "shell mode"),
+            (
+                "shopt fragment split",
+                "shopt ${z:- -s lastpipe}\n",
+                "shell mode",
+            ),
+            (
+                "declare fragment split",
+                "declare ${z:-x pkgrel=2}\n",
+                "declaration",
+            ),
+            (
+                "unset fragment glob",
+                "touch a pkgrel\nunset ${z:-*}\n",
+                "unset",
+            ),
+            ("let fragment", "let ${z:-pkgrel=2}\n", "let"),
+            (
+                "command fragment split",
+                "command ${z:-read pkgrel} <<<2\n",
+                "command",
+            ),
+            ("read target fragment", "read ${z:-pkgrel} <<<2\n", "read"),
+            (
+                "printf target fragment",
+                "printf -v ${z:-pkgrel} 2\n",
+                "printf",
+            ),
+            (
+                "attached read fragment glob",
+                "touch a pkgrel\nread -p${z:-*} x <<<2\n",
+                "read",
+            ),
+            (
+                "attached mapfile fragment split",
+                "mapfile -d${z:-x pkgrel} <<<2\n",
+                "mapfile",
+            ),
+        ] {
+            let pkgbuild = format!("{base}{suffix}");
+            let error = match plan_with(&pkgbuild, SRCINFO, Some("6.1")) {
+                Ok(_) => panic!("{name}: stamped"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains("pkgrel"), "{name}: {error}");
+            assert!(error.to_string().contains(shape), "{name}: {error}");
+        }
+        for (name, suffix) in [
+            (
+                "quoted fragment",
+                "read -p \"${z:-prompt pkgrel}\" x <<<2\n",
+            ),
+            (
+                "single-quoted inside value",
+                "read -p ${z:-'prompt pkgrel'} x <<<2\n",
+            ),
+            (
+                "double-quoted inside value",
+                "read -p ${z:-\"prompt pkgrel\"} x <<<2\n",
+            ),
+            (
+                "escaped inside value",
+                "read -p ${z:-prompt\\ pkgrel} x <<<2\n",
+            ),
+            (
+                "ansi-c inside value",
+                "read -p ${z:-$'prompt pkgrel'} x <<<2\n",
+            ),
+            (
+                "quoted glob inside value",
+                "touch a pkgrel\nread -p ${z:-'*'} x <<<2\n",
+            ),
+            (
+                "escaped glob inside value",
+                "touch a pkgrel\nread -p ${z:-\\*} x <<<2\n",
+            ),
+            (
+                "nested quoted inside value",
+                "read -p ${z:-\"${w:-a b}\"} x <<<2\n",
+            ),
+            (
+                "nested single-quoted inside value",
+                "read -p ${z:-'${w:-a b}'} x <<<2\n",
+            ),
+            ("nested quoted value", "read -p ${z:-${w:-'a b'}} x <<<2\n"),
+            ("plain fragment prompt", "read -p ${z:-prompt} x <<<2\n"),
+            ("fragment bracket alone", "read -p ${z:-[} x <<<2\n"),
+            ("fragment at alone", "read -p ${z:-@} x <<<2\n"),
+            ("escaped dollar fragment", "read -p \\${z:-*} x <<<2\n"),
+            ("single-quoted fragment", "read -p '${z:-*}' x <<<2\n"),
+            (
+                "attached read plain glob",
+                "touch a pkgrel\nread -p[a-z]* x <<<2\n",
+            ),
+            (
+                "attached mapfile plain glob",
+                "touch a pkgrel\nmapfile -d[a-z]* x <<<2\n",
+            ),
+            ("echo fragment split", "echo ${z:-a pkgrel}\n"),
+            ("echo fragment glob", "echo ${z:-*}\n"),
+            ("printf dashdash fragment", "printf -- ${z:- -v pkgrel} 2\n"),
+            ("printf format data fragment", "printf %s ${z:-*}\n"),
+            ("assign fragment glob", "x=${z:-*}\n"),
+            ("assign fragment split", "x=${z:-a b}\n"),
+            ("declare assign fragment split", "declare x=${z:-a b}\n"),
+            ("export assign fragment split", "export x=${z:-a pkgrel}\n"),
+            ("array fragment split", "a=(${z:-x [pkgrel=2]=y})\n"),
+            (
+                "for list fragment",
+                "for x in ${z:-a pkgrel}; do echo \"$x\"; done\n",
+            ),
+            (
+                "select list fragment",
+                "select x in ${z:-a pkgrel}; do break; done\n",
+            ),
+            ("case subject fragment", "case ${z:-*} in *) ;; esac\n"),
+            (
+                "double bracket pattern fragment",
+                "[[ pkgrel == ${z:-*} ]]\n",
+            ),
+            ("bracket plain fragment", "[ ${z:-x} = x ]\n"),
+            ("bracket quoted fragment", "[ x = \"${z:- -v}\" ]\n"),
+            ("command lookup fragment", "command -v ${z:-*}\n"),
+            ("type fragment", "type ${z:-*}\n"),
+            ("cd fragment", "cd ${z:-*}\n"),
+            ("hash fragment", "hash ${z:- -p /bin/true pkgrel}\n"),
+            ("shift fragment", "package() {\n  shift ${z:-1 pkgrel}\n}\n"),
+            ("set dashdash fragment", "set -- ${z:- -o posix}\n"),
+            ("getopts extra fragment", "getopts a x ${z:-*}\n"),
+            ("herestring fragment", "read x <<< ${z:-*}\n"),
+            ("redirect fragment", "true > ${z:-*}\n"),
+            (
+                "error operator fragment",
+                "z=prompt\nread -p ${z:?a b} x <<<2\n",
+            ),
+            ("test plain fragment comparison", "test ${z:-x} = x\n"),
+            (
+                "test quoted fragment comparison",
+                "test x = x \"${z:- -a -v a[pkgrel=2]}\"\n",
+            ),
+            (
+                "mapfile quoted callback value",
+                "mapfile -d ${z:-'x -C'} typeset <<<line\n",
+            ),
+            (
+                "residual brace carried consumed",
+                "read -p {prompt,pkgrel}$x <<<2\n",
+            ),
+            (
+                "residual glob carried consumed",
+                "read -p $x[a-z]* x <<<2\n",
+            ),
+            ("residual carried consumed", "read -p $x y <<<2\n"),
+            ("residual computed consumed", "read -p $(printf x) y <<<2\n"),
+            ("residual carried test", "test x = x $x\n"),
+        ] {
+            let pkgbuild = format!("{base}{suffix}");
             let plan = plan_with(&pkgbuild, SRCINFO, Some("6.1"))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             assert!(

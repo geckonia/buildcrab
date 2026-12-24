@@ -124,7 +124,21 @@ judged on its brace and pathname expansion the same way
 `read -p ${z:-p}[a-z]* x`, and `printf $''[-]v pkgrel 2` refuse;
 `echo $''{pkgrel=2,x}`, `echo ${z:-}{pkgrel=2,x}`, and a
 `printf -- $''{-v,pkgrel} 2` format assign nothing and stay
-modelled). A brace expansion past the scan's word or depth bound
+modelled). Bash brace-expands before parameter expansion, but a
+literal fragment's unquoted value then word-splits on IFS and
+pathname-expands, so a literal default, alternate, or
+assign-default word in a consumed option-argument, `getopts`
+optstring, or `test` position whose value carries unquoted IFS
+whitespace or a glob metacharacter, or an assigning shape a
+non-default IFS could isolate (`pkgrel`, a judged special, or
+`-C` in a consumed position; `-v`, `-a`, or `-o` in a `test`
+position), refuses fail-closed (`read -p ${z:-*} x`,
+`read -p ${z:-prompt pkgrel}`, `mapfile -d ${z:-x -C} typeset`,
+`getopts ${z:-a pkgrel} -a`, `test ${z:- -v a[pkgrel=2]}`);
+a quoted fragment and quoted, escaped, or ANSI-C text inside
+the value stay modelled, as do `echo` and `printf --` fragment
+values and carried or computed values under the residual.
+A brace expansion past the scan's word or depth bound
 refuses fail-closed in every judged position, consumed
 option-argument, `getopts` optstring, and `test` operator and
 operand included, because the expanded sequence is literal text

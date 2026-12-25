@@ -26,7 +26,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af26c244b2fd96d5aa5264ae2dde39e988c86f7fe9acaaf6cbf5fb39951f3c48"
 dependencies = [
- "alpm-types",
+ "alpm-types 0.13.0",
  "fluent-i18n",
  "thiserror",
 ]
@@ -51,7 +51,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42e882ec2c133cb98c4cce0b02155a070b40096d676ca0558afffddc1991aa59"
 dependencies = [
  "alpm-parsers",
- "alpm-types",
+ "alpm-types 0.13.0",
  "fluent-i18n",
  "log",
  "serde_json",
@@ -70,7 +70,7 @@ dependencies = [
  "alpm-common",
  "alpm-parsers",
  "alpm-pkgbuild",
- "alpm-types",
+ "alpm-types 0.13.0",
  "fluent-i18n",
  "serde",
  "strum",
@@ -83,6 +83,34 @@ name = "alpm-types"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e9956548e64aed46ebb9ba28a45e8ce29245e99be1ba59334410962bf51a3de9"
+dependencies = [
+ "alpm-parsers",
+ "base64",
+ "blake2",
+ "crc",
+ "digest",
+ "email_address",
+ "fluent-i18n",
+ "log",
+ "md-5",
+ "semver",
+ "serde",
+ "serde_with",
+ "sha1",
+ "sha2",
+ "spdx",
+ "strum",
+ "thiserror",
+ "time",
+ "url",
+ "winnow",
+]
+
+[[package]]
+name = "alpm-types"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66b016c82158774a2430fe56180e4b2c771439760621d11d07091dc8973c20ae"
 dependencies = [
  "alpm-parsers",
  "base64",
@@ -249,7 +277,7 @@ name = "buildcrab-backends"
 version = "0.1.0"
 dependencies = [
  "alpm-srcinfo",
- "alpm-types",
+ "alpm-types 0.14.0",
  "buildcrab-core",
  "criterion",
  "deb822-lossless",

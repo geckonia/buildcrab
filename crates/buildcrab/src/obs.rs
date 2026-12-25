@@ -2156,30 +2156,6 @@ fn macro_line_name(line: &str) -> Option<&str> {
 /// format other than the recipe's own refuses naming the
 /// mismatch: a buildconfig for another format is not this
 /// build's configuration.
-/// Scheduler project/identity macros a non-spec buildconfig
-/// may carry: consumed by the identity proof, never
-/// travelling to a backend with no macro environment. A
-/// format whose scheduler config carries another such macro
-/// adds it here, not a branch in `buildconfig_settings`.
-const SCHEDULER_IDENTITY_MACROS: &[&str] = &[
-    "_project",
-    "_repository",
-    "_is_this_project",
-    "_is_in_project",
-    "arch_linux",
-    "debian",
-    "debian_version",
-    "vendor",
-    "_vendor",
-    "distribution",
-    "suse_version",
-    "is_opensuse",
-    "leap_version",
-    "sle_version",
-    "fedora",
-    "rhel",
-];
-
 fn buildconfig_settings(
     config: &buildcrab_backends::rpm::buildconfig::BuildConfig,
     arch: &str,
@@ -2345,6 +2321,10 @@ fn buildconfig_settings(
                 "_is_in_project",
                 "vendor",
                 "distribution",
+                // Consumed by the Debian identity proof,
+                // never travelling to the deb backend.
+                "debian",
+                "debian_version",
             ];
             for value in &values {
                 let trimmed = value.trim_start();
@@ -11179,6 +11159,10 @@ Source: demo
             let error =
                 resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64").unwrap_err();
             assert!(error.contains("excludebuild"), "{build_type:?}: {error}");
+        }
+    }
+
+    #[test]
     fn worker_buildconfig_names_debian_for_dsc() {
         // Stock Debian prjconf shape: Type dsc, Binarytype
         // deb, Repotype debian, version macros naming the

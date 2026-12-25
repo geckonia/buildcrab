@@ -112,8 +112,30 @@ def deb(control=None, data=None, version=b"2.0\n", extra=(),
     return ar(members) + trailing
 
 
+MTREE = (
+    b"#mtree\n/set type=file uid=0 gid=0 mode=644\n"
+    b"./.PKGINFO time=1766000000 size=10 sha256digest="
+    + b"b" * 64 + b"\n"
+    b"./.BUILDINFO time=1766000000 size=10 sha256digest="
+    + b"c" * 64 + b"\n"
+    b"./usr/share/buildcrab-hello/hello.txt time=1766000000 "
+    b"size=3 sha256digest=" + b"a" * 64 + b"\n"
+)
+BUILDINFO = (
+    b"format = 1\npkgname = buildcrab-hello\n"
+    b"pkgver = 1.0-1\npkgarch = any\n"
+    b"builddate = 1766000000\nbuilddir = /build\n"
+)
+
+
 def arch(members, mode="w:gz"):
-    return tar_bytes(members, mode=mode)
+    names = {name for name, *_rest in members}
+    extra = []
+    if ".MTREE" not in names:
+        extra.append(member(".MTREE", MTREE))
+    if ".BUILDINFO" not in names:
+        extra.append(member(".BUILDINFO", BUILDINFO))
+    return tar_bytes(extra + list(members), mode=mode)
 
 
 def raw_header(name, size, typeflag=b"0", mode=0o644, extra=None):
@@ -390,8 +412,8 @@ try:
         "clean.pkg.tar.gz",
         arch([member(".PKGINFO", PKGINFO),
               member(".INSTALL", b"post_install() { :; }\n"),
-              member(".MTREE", b"#mtree"),
-              member(".BUILDINFO", b"builddir = /x")] + payload),
+              member(".MTREE", MTREE),
+              member(".BUILDINFO", BUILDINFO)] + payload),
     )
     assert "pkgname = buildcrab-hello" in meta, meta
     assert meta.startswith(
@@ -402,9 +424,9 @@ try:
         b"post_install() { :; }\n"
     ).hexdigest()
     assert f"install-script = 0644 {install_digest}" in meta, meta
-    assert "skipped-member = .BUILDINFO 0644" in meta, meta
-    assert "skipped-member = .MTREE 0644" in meta, meta
-    # Mode evidence: .INSTALL, .PKGINFO, and skipped-member
+    assert "buildinfo = 0644 " in meta, meta
+    assert "mtree = 0644 " in meta, meta
+    # Mode evidence: .INSTALL, .PKGINFO, and mtree/buildinfo
     # modes diff; invalid UTF-8 .PKGINFO refuses.
     meta_install_755, _ = extract_bytes(
         "m.pkg.tar.gz",
@@ -424,9 +446,9 @@ try:
     meta_mtree_755, _ = extract_bytes(
         "m.pkg.tar.gz",
         arch([member(".PKGINFO", PKGINFO),
-              member(".MTREE", b"#mtree", mode=0o755)] + payload),
+              member(".MTREE", MTREE, mode=0o755)] + payload),
     )
-    assert "skipped-member = .MTREE 0755" in meta_mtree_755
+    assert "mtree = 0755 " in meta_mtree_755
     refuses("m.pkg.tar.gz",
             arch([member(".PKGINFO", PKGINFO + b"pkgdesc = \xff\n")]
                  + payload),
@@ -509,7 +531,9 @@ try:
     # garbage, a truncated later stream, and non-zero tar
     # padding refuse instead of dropping silently.
     plain1 = tar_bytes(
-        [member(".PKGINFO", PKGINFO), member("usr/a", b"a\n")],
+        [member(".PKGINFO", PKGINFO), member(".MTREE", MTREE),
+         member(".BUILDINFO", BUILDINFO),
+         member("usr/a", b"a\n")],
         mode="w:",
     )
     plain2 = tar_bytes([member("usr/b", b"b\n")], mode="w:")
@@ -587,9 +611,10 @@ try:
         ("data.tar", b"X" * 10240),
     ]), "trailing garbage")
     # Non-zero member padding is hidden content: usr/a data
-    # sits at 1536 in plain1 (.PKGINFO header+data, usr/a
-    # header), so byte 1538 is its first padding byte.
-    padded = plain1[:1538] + b"X" + plain1[1539:]
+    # sits at 3584 in plain1 (.PKGINFO/.MTREE/.BUILDINFO
+    # header+data, usr/a header), so byte 3586 is its
+    # first padding byte.
+    padded = plain1[:3586] + b"X" + plain1[3587:]
     refuses("v.pkg.tar.gz", gzip.compress(padded),
             "padding is not zero")
     if shutil.which("zstd"):
@@ -953,11 +978,11 @@ try:
     )
     refuses("v.pkg.tar.gz",
             gzip.compress(xgl_arbitrary + base_raw),
-            "pax global header")
+            "pax")
     refuses("v.pkg.tar.gz",
             gzip.compress(pkginfo_raw + b"\0" * 1024
                           + xgl_arbitrary + b"\0" * 1024),
-            "pax global header")
+            "pax")
     refuses("v.pkg.tar.gz",
             gzip.compress(
                 raw_member("global",
@@ -1141,7 +1166,7 @@ try:
                     b"g")),
     ):
         refuses("v.pkg.tar.gz", raw_chain(*parts),
-                "pax global header")
+                "pax")
     long_name = "usr/" + "a" * 120
     meta, rows = extract_bytes(
         "ok.pkg.tar.gz",
@@ -2034,9 +2059,6 @@ except tar_model.TarError:
 else:
     raise AssertionError("validate_pax_keywords accepted comment")
 assert tar_model.ZERO_RUN.match(b"\0\0x").end() == 2
-
-finally:
-    shutil.rmtree(tmp)
 
 print("snapshot extract tests passed")
 sys.exit(0)

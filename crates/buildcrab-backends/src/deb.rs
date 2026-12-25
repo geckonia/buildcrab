@@ -1149,6 +1149,11 @@ impl RecipeBackend for DebBackend {
                 "buildinfo Build-Date wall-clock and the changes checksums carrying it",
                 "regenerated source tarball compared by payload entries, not entry prefix, modes, or mtimes",
                 "dsc, changes and buildinfo checksum lines naming the source tarball, dsc, or buildinfo",
+                "_statistics values and download subtree, shape compared per arm",
+                "_buildenv content beyond presence and per-arm identity checks",
+                "build log text beyond canonical stage markers",
+                "payload mtimes",
+                "deb Installed-Size and control-meta length and digest",
             ],
         };
         static CLAIMED: &[Claimed] = &[Claimed {

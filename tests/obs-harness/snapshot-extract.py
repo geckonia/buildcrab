@@ -2232,7 +2232,7 @@ def _rpm_header_files(tags, store, context):
         "digest": _rpm_tag_strings(tags, store, 1035, context),
     }
     for values in arrays.values():
-        if values is not None and len(values) != len(paths):
+        if values is None or len(values) != len(paths):
             raise ExtractError(
                 f"{context} rpm header file list is malformed")
     files = {}
@@ -2469,7 +2469,7 @@ def verify_rpm_payload(path, dump_text):
             f"{sorted(set(header_files) - set(expected))!r}")
     ghosts = {
         name for name, info in (header_files or {}).items()
-        if info["flags"] is not None and info["flags"] & 64
+        if info["flags"] & 64
     }
     if set(expected) - ghosts != set(entries):
         raise ExtractError(
@@ -2497,23 +2497,28 @@ def verify_rpm_payload(path, dump_text):
             if symlink == "X" or dump_size != len(
                     symlink.encode("utf-8")):
                 problems.append("symlink target")
-        elif file_type in (0o100000, 0o040000):
+        elif file_type == 0o100000:
+            # A ghost regular file carries its buildroot
+            # size in header and dump (a log file shape);
+            # only the header-size judgement below bounds
+            # it. An %attr-only ghost is size 0, mode
+            # 0100000.
+            if symlink != "X":
+                problems.append("link")
+        elif file_type == 0o040000:
             if dump_size != 0 or symlink != "X":
                 problems.append("size/link")
         else:
             problems.append(f"file type {file_type:o}")
         if digest != "0" * 64 or dump_rdev != 0:
             problems.append("digest/rdev")
-        if info["mode"] is not None \
-                and info["mode"] != dump_mode:
+        if info["mode"] != dump_mode:
             problems.append("header mode")
-        if info["size"] is not None \
-                and info["size"] != dump_size:
+        if info["size"] != dump_size:
             problems.append("header size")
-        if info["link"] is not None \
-                and (info["link"] or "X") != symlink:
+        if (info["link"] or "X") != symlink:
             problems.append("header link")
-        if info["digest"] not in (None, "", "0" * 64):
+        if info["digest"] not in ("", "0" * 64):
             problems.append("header digest")
         if problems:
             raise ExtractError(

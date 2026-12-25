@@ -3790,7 +3790,7 @@ payload = cpio("TRAILER!!!", b"", 0, 0) if missing else \
 # payload file, plus the baselibs %ghost symlink (flags
 # 64, header/dump metadata only) on the binary.
 digest = "a649dbb05965890c0ba745a26fd6d7a451de29dabc6cf5f2ba0704892fef9dee"
-dump_path = path[1:] if arch == "src" else path[1:]
+dump_path = path[1:]
 files = [(dump_path, 0, 0o100644, 24, "", digest)]
 if arch != "src" and pkg == "buildcrab-baselibs":
     target = "/etc/alternatives/libbuildcrab-baselibs.so.1"

@@ -871,6 +871,23 @@ run_case(
     "log section markers are duplicated",
     stock_overrides={"log": probe_leak_log},
 )
+ghost_payload = {
+    "buildcrab-hello-1.0-1.noarch.rpm": (
+        "/usr/lib/hello.so.1 28 1766000000 " + "0" * 64
+        + " 0120777 root root 0 0 0 /etc/alternatives/hello.so.1\n"
+        + PAYLOAD
+        + "/var/log/ghost-attr 0 1766000000 " + "0" * 64
+        + " 0100000 root root 0 0 0 X\n"
+        + "/var/log/ghost.log 11 1766000000 " + "0" * 64
+        + " 0100644 root root 0 0 0 X\n"
+    )
+}
+run_case(
+    "payload-ghost-rows",
+    {"payload_by_name": ghost_payload},
+    True,
+    stock_overrides={"payload_by_name": ghost_payload},
+)
 run_case(
     "payload-mtime",
     {"payload": PAYLOAD.replace("1766000000", "1766000999")},
@@ -3401,9 +3418,6 @@ for name, overrides, text in (
      "rpm payload shape error"),
     ("payload-digest-uppercase",
      payload_case("a" * 64, "A" * 64),
-     "rpm payload shape error"),
-    ("payload-digest-zeros-regular",
-     payload_case("a" * 64, "0" * 64),
      "rpm payload shape error"),
     ("payload-digest-short",
      payload_case("a" * 64, "a" * 40),

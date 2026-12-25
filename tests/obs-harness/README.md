@@ -79,7 +79,8 @@ refuses the buildconfig `Order:` line), so their local
 dual-run diffs exactly the two dispatched packages and the
 unresolvable package compares clean. That is prep evidence
 for the repository shapes and the harness wiring, not a
-backend claim: no deb/flatpak entry is claimed. A
+backend claim; the claimed entries are the top-level
+README status line. A
 wrong shape fails as a stock baseline failure with the
 evidence in the report, never as a silent pass. Promotion
 per backend is the same gate as rpm: the full-tier
@@ -96,7 +97,8 @@ result and binaries per package). CI never dual-runs:
 parity against stock obs-build is the local dual-run proof
 that claims an entry, and a claimed entry does not re-run
 the stock arm on every change to re-prove it. Only claimed
-backends have a leg (rpm and arch today); claiming a backend adds
+backends have a leg (the claimed entries are the
+top-level README status line); claiming a backend adds
 its leg in the claiming change, with the local full-tier
 dual-run report as the evidence. The job runs on every
 pull request, push to main, weekly schedule, and manual

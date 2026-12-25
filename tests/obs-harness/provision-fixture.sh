@@ -619,6 +619,20 @@ PYEOF
             ;;
     esac
 fi
+# The claimed deb entry is Debian 13: the effective
+# config must carry the Debian tuple. Arch is the
+# central arch-orthogonal decision (corpus.sh
+# variant_arch_allowed) and Type/Binarytype/DOD_URL are
+# validate_fixture_config_identity above; what remains
+# here is the release macro, so a FIXTURE_CONF override
+# without it cannot provision a Debian 13 project
+# backed by another release's config.
+if [ "$FIXTURE_BACKEND" = deb ]; then
+    if ! grep -Eq '^%(define )?debian 13$' "$FIXTURE_CONF"; then
+        echo "FIXTURE_CONF $FIXTURE_CONF carries no Debian 13 dsc tuple; refusing" >&2
+        exit 1
+    fi
+fi
 # Provision waits are tier-bounded and draw from the run's
 # aggregate budget (budget.sh): smoke caps each at 300s, the
 # full local tier keeps the cold-cache bounds. Overrides are

@@ -1614,8 +1614,7 @@ fn distro_from_buildconfig_identity(
         || distribution.starts_with("Debian ")
         || distribution.starts_with("Debian:");
     let distribution_other = [
-        "openSUSE", "SUSE", "SLE", "Fedora", "Red Hat", "CentOS", "Ubuntu", "Arch",
-        "Alpine",
+        "openSUSE", "SUSE", "SLE", "Fedora", "Red Hat", "CentOS", "Ubuntu", "Arch", "Alpine",
     ]
     .iter()
     .any(|name| distribution.starts_with(name))

@@ -1354,6 +1354,23 @@ for nonrpm_case in \
         "$tmp/nonrpm-identity.out" \
         || fail_test "non-rpm identity refusal unnamed ($nonrpm_case): $(cat "$tmp/nonrpm-identity.out")"
 done
+# Deb provisioning identity: a config override without
+# the Debian tuple refuses before any provisioning.
+# (Foreign arch is not a case: deb is arch-orthogonal
+# over the modelled arches, corpus.sh; a foreign
+# DOD_URL is the non-rpm identity loop above.)
+for deb_case in \
+    "FIXTURE_CONF=$HARNESS_DIR/corpus/arch.conf"; do
+    # shellcheck disable=SC2086 # deb_case is one env assignment
+    if env GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=deb $deb_case \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/deb-identity.out" 2>&1; then
+        fail_test "provision-fixture accepted deb identity case $deb_case"
+    fi
+    grep -q "refusing" "$tmp/deb-identity.out" \
+        || fail_test "deb identity refusal unnamed ($deb_case): $(cat "$tmp/deb-identity.out")"
+done
 unset HARNESS_DEADLINE_EPOCH
 unset -f date
 # The driver refuses a zero wait/budget before any stand-up.

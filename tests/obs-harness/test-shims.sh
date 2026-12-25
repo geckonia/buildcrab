@@ -536,6 +536,34 @@ grep -q 'FIXTURE_VARIANT: ${FIXTURE_VARIANT:-tumbleweed}' \
 grep -q 'FIXTURE_ARCH: ${FIXTURE_ARCH:-}' \
     "$HARNESS_DIR/docker-compose.worker.yml" \
     || fail_test "worker compose does not pass FIXTURE_ARCH"
+# The binfmt bind rides only the emulated leg: the worker
+# compose carries no host binfmt mount, the overlay does,
+# and stand-up selects it only for an aarch64 fixture on a
+# non-aarch64 host.
+if grep -q 'host-binfmt-misc' \
+        "$HARNESS_DIR/docker-compose.worker.yml"; then
+    fail_test "worker compose binds host binfmt for native legs"
+fi
+grep -q '/proc/sys/fs/binfmt_misc:/host-binfmt-misc:ro' \
+    "$HARNESS_DIR/docker-compose.worker-binfmt.yml" \
+    || fail_test "binfmt overlay lacks the host binfmt bind"
+sed -n '/^worker_binfmt_overlay() {/,/^}/p' \
+    "$HARNESS_DIR/stand-up.sh" > "$tmp/binfmt-overlay.sh"
+[ -s "$tmp/binfmt-overlay.sh" ] \
+    || fail_test "worker_binfmt_overlay not found in stand-up.sh"
+binfmt_overlay_case() {
+    # $1 fixture arch, $2 host arch
+    HARNESS_DIR="$HARNESS_DIR" bash -c \
+        '. "$1"; worker_binfmt_overlay "$2" "$3"' \
+        _ "$tmp/binfmt-overlay.sh" "$1" "$2"
+}
+[ "$(binfmt_overlay_case aarch64 x86_64)" \
+    = "$HARNESS_DIR/docker-compose.worker-binfmt.yml" ] \
+    || fail_test "emulated leg gets no binfmt overlay"
+[ -z "$(binfmt_overlay_case aarch64 aarch64)" ] \
+    || fail_test "native aarch64 leg gets the binfmt overlay"
+[ -z "$(binfmt_overlay_case x86_64 x86_64)" ] \
+    || fail_test "native x86_64 leg gets the binfmt overlay"
 
 # Worker setup final targets: the stock symlink loop must
 # not overwrite the shims. Run the extracted setup against
@@ -2189,7 +2217,8 @@ esac
 case "$url" in
     */_buildinfo)
         proj="$(printf '%s' "$url" | sed 's|.*/build/||; s|/standard/.*||')"
-        printf '<buildinfo project="%s" repository="standard" package="buildcrab-hello"><arch>x86_64</arch><bdep name="gcc"/></buildinfo>' "$proj" > "$out"
+        arch="$(printf '%s' "$url" | sed 's|.*/standard/||; s|/.*||')"
+        printf '<buildinfo project="%s" repository="standard" package="buildcrab-hello"><arch>%s</arch><bdep name="gcc"/></buildinfo>' "$proj" "$arch" > "$out"
         printf '200'
         ;;
     */_result)
@@ -2256,7 +2285,8 @@ run_provision_stub_raw() {
     # dir, $4 = harness dir holding provision-fixture.sh,
     # $5 = Tumbleweed config (default the stub config),
     # $6 = fixture arch (default x86_64),
-    # $7 = backend (default rpm).
+    # $7 = backend (default rpm),
+    # $8 = variant (default tumbleweed).
     # Returns the provision exit code.
     mkdir -p "$3"
     printf '%s' "$2" > "$tmp/prov-result-$1"
@@ -2270,6 +2300,7 @@ run_provision_stub_raw() {
         FIXTURE_TIER="$1" \
         FIXTURE_ARCH="${6:-x86_64}" \
         FIXTURE_BACKEND="${7:-rpm}" \
+        FIXTURE_VARIANT="${8:-tumbleweed}" \
         FIXTURE_POLL_TIMEOUT_SECONDS=5 \
         FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS=5 \
         FIXTURE_PAYLOAD_TIMEOUT_SECONDS=5 \
@@ -2324,6 +2355,54 @@ if grep -rq '_multibuild\|buildcrab-flavor\|buildcrab-sccache\|buildcrab-baselib
         "$tmp/prov-smoke" --include='*.url'; then
     fail_test "smoke provision sent full-tier package requests"
 fi
+# Variant provisioning stubbed end to end: leap and
+# factory-aarch64 emit their own project, DOD URL, arch,
+# and config body -- leap the carried config plus the
+# local additions, factory-aarch64 the Tumbleweed config.
+leap_result="<resultlist><result project='buildcrab:stage2-rpm-leap' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+set +e
+run_provision_stub_raw smoke "$leap_result" \
+    "$tmp/prov-leap" "$HARNESS_DIR" \
+    "$tmp/tumbleweed.conf" x86_64 rpm leap
+leap_code=$?
+set -e
+[ "$leap_code" -eq 0 ] \
+    || fail_test "stubbed leap provision failed: $(cat "$tmp/prov-leap.out")"
+leap_meta="$(provision_body "$tmp/prov-leap" /source/buildcrab:stage2-rpm-leap/_meta)" \
+    || fail_test "leap provision sent no project _meta"
+grep -q '<project name="buildcrab:stage2-rpm-leap">' "$leap_meta" \
+    || fail_test "leap _meta names the wrong project: $(cat "$leap_meta")"
+grep -q 'distribution/leap/16.0/repo/oss/' "$leap_meta" \
+    || fail_test "leap _meta carries the wrong DOD URL: $(cat "$leap_meta")"
+grep -q '<arch>x86_64</arch>' "$leap_meta" \
+    || fail_test "leap _meta carries the wrong arch: $(cat "$leap_meta")"
+leap_config="$(provision_body "$tmp/prov-leap" /source/buildcrab:stage2-rpm-leap/_config)" \
+    || fail_test "leap provision sent no _config"
+cat "$HARNESS_DIR/corpus/leap.conf" \
+    "$HARNESS_DIR/corpus/leap-local.conf" > "$tmp/leap-config-want"
+cmp "$tmp/leap-config-want" "$leap_config" \
+    || fail_test "leap _config is not carried config plus local additions"
+aarch64_result="<resultlist><result project='buildcrab:stage2-rpm-aarch64' repository='standard' arch='aarch64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+set +e
+run_provision_stub_raw smoke "$aarch64_result" \
+    "$tmp/prov-aarch64" "$HARNESS_DIR" \
+    "$tmp/tumbleweed.conf" aarch64 rpm factory-aarch64
+aarch64_code=$?
+set -e
+[ "$aarch64_code" -eq 0 ] \
+    || fail_test "stubbed factory-aarch64 provision failed: $(cat "$tmp/prov-aarch64.out")"
+aarch64_meta="$(provision_body "$tmp/prov-aarch64" /source/buildcrab:stage2-rpm-aarch64/_meta)" \
+    || fail_test "factory-aarch64 provision sent no project _meta"
+grep -q '<project name="buildcrab:stage2-rpm-aarch64">' "$aarch64_meta" \
+    || fail_test "factory-aarch64 _meta names the wrong project: $(cat "$aarch64_meta")"
+grep -q 'ports/aarch64/tumbleweed/repo/oss/' "$aarch64_meta" \
+    || fail_test "factory-aarch64 _meta carries the wrong DOD URL: $(cat "$aarch64_meta")"
+grep -q '<arch>aarch64</arch>' "$aarch64_meta" \
+    || fail_test "factory-aarch64 _meta carries the wrong arch: $(cat "$aarch64_meta")"
+aarch64_config="$(provision_body "$tmp/prov-aarch64" /source/buildcrab:stage2-rpm-aarch64/_config)" \
+    || fail_test "factory-aarch64 provision sent no _config"
+cmp "$tmp/tumbleweed.conf" "$aarch64_config" \
+    || fail_test "factory-aarch64 _config is not the Tumbleweed config"
 # Flatpak provision stubbed end to end: the auxiliary
 # runtime packages build (compact result XML, both
 # succeeded in the runtime project), their specs and
@@ -4417,12 +4496,10 @@ log_for() {
     if [ "\$result" = failed ]; then
         echo "[    6s] failed \\"build \${pkg%%:*}.spec\\" at Thu Dec 20 00:00:06 UTC 2026"
     else
-        if [ "\$arm" = stock ]; then
-            echo "[    6s] ... running 00-check-install-rpms"
-            echo "[    6s] ... installing all built rpms"
-            echo "[    6s] ... running 99-check-remove-rpms"
-            echo "[    6s] ... removing all built rpms"
-        fi
+        echo "[    6s] ... running 00-check-install-rpms"
+        echo "[    6s] ... installing all built rpms"
+        echo "[    6s] ... running 99-check-remove-rpms"
+        echo "[    6s] ... removing all built rpms"
         echo "[    6s] finished \\"build \${pkg%%:*}.spec\\" at Thu Dec 20 00:00:06 UTC 2026"
     fi
 }
@@ -4928,6 +5005,56 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         [ -f "$HARNESS_DIR/corpus/$backend.conf" ] || exit 1
     done
     [ "$(backend_project rpm)" = "buildcrab:stage2" ] || exit 1
+    # Rpm variants (#62): one identity per variant, and a
+    # non-rpm backend refuses a non-default variant.
+    [ "$(fixture_variant_status rpm tumbleweed)" = ok ] || exit 1
+    [ "$(fixture_variant_status rpm leap)" = ok ] || exit 1
+    [ "$(fixture_variant_status rpm factory-aarch64)" = ok ] || exit 1
+    [ "$(fixture_variant_status deb leap)" = unknown ] || exit 1
+    [ "$(fixture_variant_status rpm bogus)" = unknown ] || exit 1
+    [ "$(fixture_project rpm tumbleweed)" = "buildcrab:stage2" ] || exit 1
+    [ "$(fixture_project rpm leap)" = "buildcrab:stage2-rpm-leap" ] || exit 1
+    [ "$(fixture_project rpm factory-aarch64)" = "buildcrab:stage2-rpm-aarch64" ] || exit 1
+    [ "$(fixture_project deb tumbleweed)" = "buildcrab:stage2-deb" ] || exit 1
+    ! fixture_project deb leap || exit 1
+    [ "$(variant_arch tumbleweed)" = x86_64 ] || exit 1
+    [ "$(variant_arch leap)" = x86_64 ] || exit 1
+    [ "$(variant_arch factory-aarch64)" = aarch64 ] || exit 1
+    ! variant_arch bogus || exit 1
+    # The shared identity decision: an empty arch
+    # resolves from the variant; an invalid variant, a
+    # malformed or unmodelled arch, a non-rpm variant,
+    # and a variant/arch mismatch all refuse.
+    [ "$(validate_fixture_identity rpm leap '')" = x86_64 ] \
+        || exit 1
+    [ "$(validate_fixture_identity rpm factory-aarch64 '')" \
+        = aarch64 ] || exit 1
+    [ "$(validate_fixture_identity deb tumbleweed x86_64)" \
+        = x86_64 ] || exit 1
+    ! validate_fixture_identity rpm bogus '' 2>/dev/null \
+        || exit 1
+    ! validate_fixture_identity deb leap x86_64 2>/dev/null \
+        || exit 1
+    ! validate_fixture_identity rpm tumbleweed 'banana!' \
+        2>/dev/null || exit 1
+    ! validate_fixture_identity rpm tumbleweed banana \
+        2>/dev/null || exit 1
+    ! validate_fixture_identity rpm tumbleweed aarch64 \
+        2>/dev/null || exit 1
+    ! validate_fixture_identity rpm factory-aarch64 x86_64 \
+        2>/dev/null || exit 1
+    case "$(variant_dod_url leap)" in
+        */distribution/leap/16.0/repo/oss/) ;;
+        *) exit 1 ;;
+    esac
+    case "$(variant_dod_url factory-aarch64)" in
+        */ports/aarch64/tumbleweed/repo/oss/) ;;
+        *) exit 1 ;;
+    esac
+    [ -s "$HARNESS_DIR/corpus/leap.conf" ] || exit 1
+    grep -q '^%suse_version 1600$' "$HARNESS_DIR/corpus/leap.conf" || exit 1
+    grep -q '^%distribution openSUSE Leap 16.0$' \
+        "$HARNESS_DIR/corpus/leap.conf" || exit 1
     [ "$(backend_aux_project rpm)" = "" ] || exit 1
     [ "$(backend_aux_project deb)" = "" ] || exit 1
     [ "$(backend_aux_project arch)" = "buildcrab:stage2-arch-extra" ] || exit 1
@@ -5006,6 +5133,14 @@ for backend in ("rpm", "deb", "arch", "flatpak"):
             capture_output=True, text=True, check=True,
         ).stdout.strip()
         assert out == table[backend], (function, backend, out)
+for variant in ("leap", "factory-aarch64"):
+    out = subprocess.run(
+        ["bash", "-c",
+         '. "$1/corpus.sh"; fixture_project rpm "$2"',
+         "drift", str(harness), variant],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert out == compare.VARIANT_PROJECTS[variant], (variant, out)
 provision = (harness / "provision-fixture.sh").read_text()
 assert "stage2-arch-extra" not in provision
 assert "stage2-flatpak-runtime" not in provision
@@ -6997,6 +7132,503 @@ grep -q 'up -d --force-recreate worker FIXTURE_BACKEND=\[deb\] FIXTURE_VARIANT=\
 grep -qFx 'provision FIXTURE_BACKEND=[deb] FIXTURE_VARIANT=[tumbleweed] FIXTURE_ARCH=[x86_64]' \
     "$tmp/standup-compose/calls" \
     || fail_test "stand-up provision handoff lacks effective variant/arch: $(cat "$tmp/standup-compose/calls")"
+# Stand-up refuses a variant/arch mismatch before
+# provisioning anything, like the backend/tier refusals.
+rm -rf "$tmp/standup-state"
+if GEECTL_DIR=/nonexistent HARNESS_STATE="$tmp/standup-state" \
+    FIXTURE_BACKEND=rpm FIXTURE_VARIANT=leap \
+    FIXTURE_ARCH=aarch64 \
+    bash "$HARNESS_DIR/stand-up.sh" >"$tmp/standup.out" 2>&1; then
+    fail_test "stand-up accepted a leap/aarch64 mismatch"
+fi
+grep -q "disagrees with FIXTURE_VARIANT" "$tmp/standup.out" \
+    || fail_test "stand-up arch mismatch refusal unnamed: $(cat "$tmp/standup.out")"
+[ ! -e "$tmp/standup-state" ] \
+    || fail_test "stand-up provisioned state before refusing arch mismatch"
+# The driver refuses the same identity inputs at its own
+# entry, before tool preflight or stack work: an invalid
+# variant, a malformed arch, an unmodelled arch, a
+# variant/arch mismatch, and a non-rpm variant.
+run_harness_identity_case() {
+    # $1 backend, $2 variant, $3 arch, $4 refusal needle
+    if FIXTURE_VARIANT="$2" FIXTURE_ARCH="$3" \
+        bash "$HARNESS_DIR/run-harness.sh" smoke "$1" \
+        >"$tmp/driver-identity.out" 2>&1; then
+        fail_test "run-harness accepted $1/$2/$3"
+    fi
+    grep -q "$4" "$tmp/driver-identity.out" \
+        || fail_test "run-harness $1/$2/$3 refusal lacks '$4': $(cat "$tmp/driver-identity.out")"
+}
+run_harness_identity_case rpm bogus x86_64 FIXTURE_VARIANT
+run_harness_identity_case rpm tumbleweed 'banana!' \
+    "FIXTURE_ARCH must match"
+run_harness_identity_case rpm tumbleweed banana unmodelled
+run_harness_identity_case rpm leap aarch64 \
+    "disagrees with FIXTURE_VARIANT"
+run_harness_identity_case deb leap x86_64 FIXTURE_VARIANT
+# Every identity caller uses the corpus.sh decision, so
+# the refusals above cannot drift per script.
+for identity_script in run-harness.sh stand-up.sh \
+        provision-fixture.sh worker-entry.sh; do
+    # The actual call, not a comment mentioning it.
+    grep -Eq '\$\(validate_(fixture|worker)_identity "' \
+        "$HARNESS_DIR/$identity_script" \
+        || fail_test "$identity_script does not call the shared fixture identity"
+done
+# Scheduler probe: exact bs_sched program and exact arch
+# token, options between them allowed, longer tokens and
+# other programs never match.
+sed -n '/^daemon_args_match() {/,/^}/p' \
+    "$HARNESS_DIR/stand-up.sh" > "$tmp/daemon-match.sh"
+[ -s "$tmp/daemon-match.sh" ] \
+    || fail_test "daemon_args_match not found in stand-up.sh"
+scheduler_match() {
+    # $1 arch, $2 ps args line
+    printf '%s\n' "$2" | bash -c \
+        '. "$1"; daemon_args_match bs_sched "$2"' \
+        _ "$tmp/daemon-match.sh" "$1"
+}
+scheduler_match aarch64 \
+    "/usr/bin/perl -w /obs/src/backend/bs_sched aarch64" \
+    || fail_test "scheduler probe missed plain bs_sched aarch64"
+scheduler_match aarch64 \
+    "bs_sched --logfile /path aarch64" \
+    || fail_test "scheduler probe missed options before arch"
+scheduler_match aarch64 \
+    "perl -w -I/obs/src/backend bs_sched aarch64" \
+    || fail_test "scheduler probe missed a flag carrying a slash"
+if scheduler_match aarch64 "bs_sched aarch64foo"; then
+    fail_test "scheduler probe matched a longer arch token"
+fi
+if scheduler_match aarch64 "bs_sched --arch=aarch64"; then
+    fail_test "scheduler probe matched a joined arch token"
+fi
+if scheduler_match aarch64 "bs_dodup aarch64"; then
+    fail_test "scheduler probe matched another program"
+fi
+if scheduler_match aarch64 "bs_sched x86_64"; then
+    fail_test "scheduler probe matched another arch"
+fi
+# A line merely mentioning bs_sched is not the daemon:
+# grep and a non-exec shell wrapper never match.
+if scheduler_match aarch64 "grep -r bs_sched aarch64"; then
+    fail_test "scheduler probe matched a grep mention"
+fi
+if scheduler_match aarch64 \
+    "sh -c /obs/src/backend/bs_sched aarch64"; then
+    fail_test "scheduler probe matched a shell wrapper"
+fi
+scheduler_match aarch64 \
+    "perl -I /obs/src/backend bs_sched aarch64" \
+    || fail_test "scheduler probe missed a separate-arg perl flag"
+# daemon_absent: a failing probe never reads as absence
+# (no duplicate start); absent/running positively
+# probed return their own codes. Stub the probe and
+# the budget clock around the extracted function.
+sed -n '/^daemon_absent() {/,/^}/p' \
+    "$HARNESS_DIR/stand-up.sh" > "$tmp/daemon-absent.sh"
+[ -s "$tmp/daemon-absent.sh" ] \
+    || fail_test "daemon_absent not found in stand-up.sh"
+daemon_absent_case() {
+    # $1 sequence of probe codes, space separated
+    bash -c '
+        codes=($1); calls=0
+        daemon_running() {
+            local rc="${codes[calls]:-2}"
+            calls=$((calls + 1)); return "$rc"
+        }
+        budget_deadline() { echo $((SECONDS + 2)); }
+        budget_poll_sleep() { sleep 0.05; }
+        . "$2"
+        daemon_absent bs_sched aarch64
+    ' _ "$1" "$tmp/daemon-absent.sh"
+}
+daemon_absent_case "1" \
+    || fail_test "daemon_absent refused a positively absent daemon"
+if daemon_absent_case "0"; then
+    fail_test "daemon_absent accepted a running daemon"
+else
+    [ "$?" -eq 1 ] \
+        || fail_test "daemon_absent running code is not 1"
+fi
+if daemon_absent_case "2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2"; then
+    fail_test "daemon_absent accepted a failing probe as absence"
+else
+    [ "$?" -eq 2 ] \
+        || fail_test "daemon_absent probe-failure code is not 2"
+fi
+daemon_absent_case "2 2 1" \
+    || fail_test "daemon_absent did not recover from probe failures"
+# wait_daemon: three sightings confirm; first appearance
+# gets the whole bounded deadline (absence past the old
+# five-second grace is not an exit); a disappearance
+# after a sighting, persistent probe errors, a daemon
+# that never appears, and an exhausted aggregate budget
+# each fail with their own diagnostic. daemon_running
+# and the budget clock are stubbed: each poll advances
+# SECONDS by one, so the deadline is exact.
+sed -n '/^daemon_log_tail() {/,/^}/p; /^wait_daemon() {/,/^}/p; /^ensure_bs_sched() {/,/^}/p' \
+    "$HARNESS_DIR/stand-up.sh" > "$tmp/wait-daemon.sh"
+[ -s "$tmp/wait-daemon.sh" ] \
+    || fail_test "wait_daemon not found in stand-up.sh"
+wait_daemon_case() {
+    # $1 probe codes, $2 deadline offset, $3 budget
+    # remaining; sets wait_code, output in wait.out,
+    # probe count in wait.calls.
+    set +e
+    bash -c '
+        codes=($1); calls=0
+        wd_offset="$2"; wd_remaining="$3"; wd_calls="$4"
+        daemon_running() {
+            local rc="${codes[calls]:-2}"
+            calls=$((calls + 1))
+            echo "$calls" > "$wd_calls"
+            return "$rc"
+        }
+        budget_deadline() { echo $((SECONDS + wd_offset)); }
+        budget_remaining() { echo "$wd_remaining"; }
+        budget_poll_sleep() { SECONDS=$((SECONDS + 1)); }
+        budget_run_bounded() { echo "log-tail-stub"; }
+        ENGINE=stub; BACKEND_CONTAINER=stub
+        . "$5"
+        wait_daemon "bs_sched aarch64" \
+            /srv/obs/log/bs_sched-aarch64.log \
+            bs_sched aarch64
+    ' _ "$1" "$2" "$3" "$tmp/wait.calls" \
+        "$tmp/wait-daemon.sh" >"$tmp/wait.out" 2>&1
+    wait_code=$?
+    set -e
+}
+wait_daemon_case "0 0 0" 30 900
+[ "$wait_code" -eq 0 ] \
+    || fail_test "wait_daemon refused three sightings: $(cat "$tmp/wait.out")"
+[ "$(cat "$tmp/wait.calls")" = 3 ] \
+    || fail_test "wait_daemon three sightings took $(cat "$tmp/wait.calls") probes"
+wait_daemon_case "1 1 1 1 1 1 1 0 0 0" 30 900
+[ "$wait_code" -eq 0 ] \
+    || fail_test "wait_daemon read a slow first appearance as an exit: $(cat "$tmp/wait.out")"
+wait_daemon_case "0 1" 30 900
+[ "$wait_code" -ne 0 ] \
+    || fail_test "wait_daemon accepted a disappearance"
+grep -q "exited during startup after 1 sighting" \
+    "$tmp/wait.out" \
+    || fail_test "wait_daemon disappearance unnamed: $(cat "$tmp/wait.out")"
+wait_daemon_case "2 2 2" 3 900
+[ "$wait_code" -ne 0 ] \
+    || fail_test "wait_daemon accepted persistent probe errors"
+grep -q "could not be probed: 3 probe error" "$tmp/wait.out" \
+    || fail_test "wait_daemon probe errors unnamed: $(cat "$tmp/wait.out")"
+if grep -q "exited during startup" "$tmp/wait.out"; then
+    fail_test "wait_daemon read probe errors as an exit"
+fi
+wait_daemon_case "1 1 1" 3 900
+[ "$wait_code" -ne 0 ] \
+    || fail_test "wait_daemon accepted a daemon that never appeared"
+grep -q "did not appear within 3s" "$tmp/wait.out" \
+    || fail_test "wait_daemon never-appeared unnamed: $(cat "$tmp/wait.out")"
+wait_daemon_case "1 2 1" 3 900
+[ "$wait_code" -ne 0 ] \
+    || fail_test "wait_daemon accepted absence with probe errors"
+grep -q "did not appear" "$tmp/wait.out" \
+    || fail_test "wait_daemon mixed absence unnamed: $(cat "$tmp/wait.out")"
+grep -q "1 probe error" "$tmp/wait.out" \
+    || fail_test "wait_daemon mixed probe errors uncounted: $(cat "$tmp/wait.out")"
+wait_daemon_case "0 2 2" 3 900
+[ "$wait_code" -ne 0 ] \
+    || fail_test "wait_daemon confirmed on one sighting"
+grep -q "not confirmed running: 1 sighting" "$tmp/wait.out" \
+    || fail_test "wait_daemon unconfirmed unnamed: $(cat "$tmp/wait.out")"
+wait_daemon_case "1 1" 2 2
+[ "$wait_code" -ne 0 ] \
+    || fail_test "wait_daemon accepted an exhausted budget"
+grep -q "aggregate harness budget exhausted" "$tmp/wait.out" \
+    || fail_test "wait_daemon budget exhaustion unnamed: $(cat "$tmp/wait.out")"
+if grep -q "did not appear" "$tmp/wait.out"; then
+    fail_test "wait_daemon read budget exhaustion as never appearing"
+fi
+# ensure_bs_sched: x86_64 waits for the backend-managed
+# scheduler and never starts a detached second one;
+# aarch64 starts detached only on positive absence and
+# refuses on probe failure.
+ensure_sched_case() {
+    # $1 arch, $2 daemon_absent code; sets sched_code,
+    # recorded calls in sched.calls, output in sched.out.
+    : > "$tmp/sched.calls"
+    set +e
+    bash -c '
+        arch="$1"; absent_code="$2"; calls_file="$3"
+        . "$4"
+        wait_daemon() { echo "wait:$*" >> "$calls_file"; }
+        daemon_absent() {
+            echo "absent:$*" >> "$calls_file"
+            return "$absent_code"
+        }
+        budget_run_bounded() {
+            echo "exec:$*" >> "$calls_file"
+        }
+        ENGINE=stub; BACKEND_CONTAINER=backend
+        ensure_bs_sched "$arch"
+    ' _ "$1" "$2" "$tmp/sched.calls" \
+        "$tmp/wait-daemon.sh" >"$tmp/sched.out" 2>&1
+    sched_code=$?
+    set -e
+}
+ensure_sched_case x86_64 0
+[ "$sched_code" -eq 0 ] \
+    || fail_test "ensure_bs_sched x86_64 failed: $(cat "$tmp/sched.out")"
+grep -q "wait:bs_sched x86_64 (backend-managed)" \
+    "$tmp/sched.calls" \
+    || fail_test "ensure_bs_sched x86_64 did not wait for the backend scheduler: $(cat "$tmp/sched.calls")"
+if grep -qE '^(absent|exec):' "$tmp/sched.calls"; then
+    fail_test "ensure_bs_sched x86_64 started a detached scheduler: $(cat "$tmp/sched.calls")"
+fi
+ensure_sched_case aarch64 0
+[ "$sched_code" -eq 0 ] \
+    || fail_test "ensure_bs_sched aarch64 absent failed: $(cat "$tmp/sched.out")"
+grep -q "absent:bs_sched aarch64" "$tmp/sched.calls" \
+    || fail_test "ensure_bs_sched aarch64 did not probe absence"
+grep -q "exec:30 stub exec -d backend" "$tmp/sched.calls" \
+    || fail_test "ensure_bs_sched aarch64 did not start detached: $(cat "$tmp/sched.calls")"
+grep -q "wait:bs_sched aarch64 /srv/obs/log/bs_sched-aarch64.log bs_sched aarch64" \
+    "$tmp/sched.calls" \
+    || fail_test "ensure_bs_sched aarch64 did not verify liveness"
+ensure_sched_case aarch64 1
+[ "$sched_code" -eq 0 ] \
+    || fail_test "ensure_bs_sched aarch64 running failed"
+if grep -qE '^(exec|wait):' "$tmp/sched.calls"; then
+    fail_test "ensure_bs_sched aarch64 duplicated a running scheduler"
+fi
+ensure_sched_case aarch64 2
+[ "$sched_code" -ne 0 ] \
+    || fail_test "ensure_bs_sched aarch64 accepted a failing probe"
+grep -q "cannot probe bs_sched aarch64" "$tmp/sched.out" \
+    || fail_test "ensure_bs_sched probe refusal unnamed: $(cat "$tmp/sched.out")"
+if grep -qE '^(exec|wait):' "$tmp/sched.calls"; then
+    fail_test "ensure_bs_sched aarch64 started on a failing probe"
+fi
+ensure_sched_case banana 0
+[ "$sched_code" -ne 0 ] \
+    || fail_test "ensure_bs_sched accepted an unmodelled arch"
+grep -q "no scheduler start mode" "$tmp/sched.out" \
+    || fail_test "ensure_bs_sched unmodelled refusal unnamed"
+# Binfmt guard: enabled plus a usable interpreter --
+# regular executable in-container, or F-pinned. A
+# directory or nonexistent interpreter without F
+# refuses.
+sed -n '/^binfmt_registration_ok() {/,/^}/p' \
+    "$HARNESS_DIR/worker-entry.sh" > "$tmp/binfmt-ok.sh"
+[ -s "$tmp/binfmt-ok.sh" ] \
+    || fail_test "binfmt_registration_ok not found in worker-entry.sh"
+binfmt_case() {
+    # $1 interpreter, $2 flags
+    printf 'enabled\ninterpreter %s\nflags: %s\n' \
+        "$1" "$2" > "$tmp/binfmt-registration"
+    bash -c '. "$1"; binfmt_registration_ok "$2"' \
+        _ "$tmp/binfmt-ok.sh" "$tmp/binfmt-registration"
+}
+binfmt_case /bin/true OC \
+    || fail_test "binfmt guard refused an executable interpreter"
+binfmt_case /nonexistent/qemu-aarch64 OCF \
+    || fail_test "binfmt guard refused an F-pinned interpreter"
+if binfmt_case /nonexistent/qemu-aarch64 OC; then
+    fail_test "binfmt guard accepted a nonexistent interpreter"
+fi
+if binfmt_case "$tmp" OC; then
+    fail_test "binfmt guard accepted a directory interpreter"
+fi
+printf 'disabled\ninterpreter /bin/true\nflags: OC\n' \
+    > "$tmp/binfmt-registration"
+if bash -c '. "$1"; binfmt_registration_ok "$2"' \
+    _ "$tmp/binfmt-ok.sh" "$tmp/binfmt-registration"; then
+    fail_test "binfmt guard accepted a disabled registration"
+fi
+# Worker identity: the backend/variant/arch pair
+# validates through the shared corpus decision before
+# worker setup, so a direct compose invocation with
+# tumbleweed/aarch64 refuses instead of silently
+# registering the wrong hostarch. An unset arch
+# resolves from the variant.
+sed -n '/^validate_worker_identity() {/,/^}/p' \
+    "$HARNESS_DIR/worker-entry.sh" > "$tmp/worker-identity.sh"
+[ -s "$tmp/worker-identity.sh" ] \
+    || fail_test "validate_worker_identity not found in worker-entry.sh"
+worker_identity_case() {
+    # $1 backend, $2 variant, $3 arch; sets
+    # worker_code, output in worker-identity.out.
+    set +e
+    bash -c '. "$1"; . "$2"; validate_worker_identity "$3" "$4" "$5"' \
+        _ "$HARNESS_DIR/corpus.sh" "$tmp/worker-identity.sh" \
+        "$1" "$2" "$3" >"$tmp/worker-identity.out" 2>&1
+    worker_code=$?
+    set -e
+}
+worker_identity_case rpm tumbleweed aarch64
+[ "$worker_code" -ne 0 ] \
+    || fail_test "worker-entry accepted tumbleweed/aarch64"
+grep -q "disagrees with FIXTURE_VARIANT" \
+    "$tmp/worker-identity.out" \
+    || fail_test "worker-entry mismatch refusal unnamed: $(cat "$tmp/worker-identity.out")"
+worker_identity_case rpm factory-aarch64 ""
+[ "$worker_code" -eq 0 ] \
+    || fail_test "worker-entry refused factory-aarch64 with unset arch: $(cat "$tmp/worker-identity.out")"
+grep -qx aarch64 "$tmp/worker-identity.out" \
+    || fail_test "worker-entry unset arch did not resolve to aarch64"
+worker_identity_case rpm leap x86_64
+[ "$worker_code" -eq 0 ] \
+    || fail_test "worker-entry refused leap/x86_64"
+worker_identity_case deb leap x86_64
+[ "$worker_code" -ne 0 ] \
+    || fail_test "worker-entry accepted deb/leap"
+grep -q FIXTURE_VARIANT "$tmp/worker-identity.out" \
+    || fail_test "worker-entry deb/leap refusal unnamed"
+worker_identity_case rpm bogus ""
+[ "$worker_code" -ne 0 ] \
+    || fail_test "worker-entry accepted a bogus variant"
+worker_identity_case rpm tumbleweed 'banana!'
+[ "$worker_code" -ne 0 ] \
+    || fail_test "worker-entry accepted a malformed arch"
+grep -q "FIXTURE_ARCH must match" "$tmp/worker-identity.out" \
+    || fail_test "worker-entry malformed-arch refusal unnamed"
+worker_identity_case rpm tumbleweed banana
+[ "$worker_code" -ne 0 ] \
+    || fail_test "worker-entry accepted an unmodelled arch"
+grep -q unmodelled "$tmp/worker-identity.out" \
+    || fail_test "worker-entry unmodelled-arch refusal unnamed"
+worker_identity_case apk tumbleweed x86_64
+[ "$worker_code" -ne 0 ] \
+    || fail_test "worker-entry accepted the apk backend"
+grep -q "no harness dimension" "$tmp/worker-identity.out" \
+    || fail_test "worker-entry apk refusal unnamed"
+worker_identity_case bogus tumbleweed x86_64
+[ "$worker_code" -ne 0 ] \
+    || fail_test "worker-entry accepted a bogus backend"
+grep -q "unknown backend" "$tmp/worker-identity.out" \
+    || fail_test "worker-entry bogus-backend refusal unnamed"
+# The identity call sits before worker setup in the
+# entry script, and compose carries no arch default
+# that could disagree with the variant.
+# shellcheck disable=SC2016 # literal worker-entry line
+worker_identity_line="$(grep -n 'FIXTURE_ARCH="$(validate_worker_identity' \
+    "$HARNESS_DIR/worker-entry.sh" | cut -d: -f1)"
+worker_setup_line="$(grep -n '^setup_build_dir "' \
+    "$HARNESS_DIR/worker-entry.sh" | cut -d: -f1)"
+[ -n "$worker_identity_line" ] && [ -n "$worker_setup_line" ] \
+    && [ "$worker_identity_line" -lt "$worker_setup_line" ] \
+    || fail_test "worker-entry validates identity after setup"
+# shellcheck disable=SC2016 # literal compose line
+grep -q 'FIXTURE_ARCH: ${FIXTURE_ARCH:-}' \
+    "$HARNESS_DIR/docker-compose.worker.yml" \
+    || fail_test "worker compose carries an arch default"
+# Workflow binfmt enable: a missing or failing
+# update-binfmts under bash -e reports the enabled
+# state and registration path instead of exiting
+# before the diagnostic, and an unusable handler
+# still refuses. The workflow block runs verbatim
+# (dedented, registration path stubbed) with a stub
+# sudo.
+sed -n '/^            registration=\/proc\/sys\/fs\/binfmt_misc\/qemu-aarch64$/,/^          fi$/p' \
+    "$HARNESS_DIR/../../.github/workflows/obs-harness.yml" \
+    | sed '$d' | sed 's/^            //' \
+    | sed "s|/proc/sys/fs/binfmt_misc/qemu-aarch64|$tmp/binfmt-registration|" \
+    > "$tmp/binfmt-workflow.sh"
+[ -s "$tmp/binfmt-workflow.sh" ] \
+    || fail_test "workflow binfmt block not found"
+grep -q 'update-binfmts --enable qemu-aarch64' \
+    "$tmp/binfmt-workflow.sh" \
+    || fail_test "workflow binfmt block lacks the enable call"
+mkdir -p "$tmp/binfmt-bin"
+cat > "$tmp/binfmt-bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+echo "stub sudo: $*" >&2
+exit "${SUDO_RC:-3}"
+EOF
+chmod +x "$tmp/binfmt-bin/sudo"
+printf 'disabled\ninterpreter /bin/true\nflags: OC\n' \
+    > "$tmp/binfmt-registration"
+set +e
+SUDO_RC=3 PATH="$tmp/binfmt-bin:$PATH" \
+    bash -e "$tmp/binfmt-workflow.sh" \
+    >"$tmp/binfmt-workflow.out" 2>&1
+binfmt_code=$?
+set -e
+[ "$binfmt_code" -ne 0 ] \
+    || fail_test "workflow binfmt accepted a disabled handler"
+grep -q "update-binfmts exit 3" "$tmp/binfmt-workflow.out" \
+    || fail_test "workflow binfmt enable failure unreported: $(cat "$tmp/binfmt-workflow.out")"
+grep -q "registration $tmp/binfmt-registration" \
+    "$tmp/binfmt-workflow.out" \
+    || fail_test "workflow binfmt registration path unreported"
+grep -qx disabled "$tmp/binfmt-workflow.out" \
+    || fail_test "workflow binfmt enabled state unreported"
+rm -f "$tmp/binfmt-registration"
+set +e
+SUDO_RC=127 PATH="$tmp/binfmt-bin:$PATH" \
+    bash -e "$tmp/binfmt-workflow.sh" \
+    >"$tmp/binfmt-workflow.out" 2>&1
+binfmt_code=$?
+set -e
+[ "$binfmt_code" -ne 0 ] \
+    || fail_test "workflow binfmt accepted a missing registration"
+grep -q "update-binfmts exit 127" "$tmp/binfmt-workflow.out" \
+    || fail_test "workflow binfmt missing enable unreported: $(cat "$tmp/binfmt-workflow.out")"
+grep -q "no registration at $tmp/binfmt-registration" \
+    "$tmp/binfmt-workflow.out" \
+    || fail_test "workflow binfmt missing registration unnamed"
+cat > "$tmp/binfmt-bin/sudo" <<EOF
+#!/usr/bin/env bash
+printf 'enabled\ninterpreter /bin/true\nflags: OC\n' \
+    > "$tmp/binfmt-registration"
+exit 3
+EOF
+chmod +x "$tmp/binfmt-bin/sudo"
+printf 'disabled\ninterpreter /bin/true\nflags: OC\n' \
+    > "$tmp/binfmt-registration"
+PATH="$tmp/binfmt-bin:$PATH" \
+    bash -e "$tmp/binfmt-workflow.sh" \
+    >"$tmp/binfmt-workflow.out" 2>&1 \
+    || fail_test "workflow binfmt refused an enabled handler after enable failure: $(cat "$tmp/binfmt-workflow.out")"
+grep -q "update-binfmts exited 3 but $tmp/binfmt-registration is enabled" \
+    "$tmp/binfmt-workflow.out" \
+    || fail_test "workflow binfmt enable failure beside enabled handler unreported"
+printf 'enabled\ninterpreter %s\nflags: OC\n' "$tmp" \
+    > "$tmp/binfmt-registration"
+set +e
+PATH="$tmp/binfmt-bin:$PATH" \
+    bash -e "$tmp/binfmt-workflow.sh" \
+    >"$tmp/binfmt-workflow.out" 2>&1
+binfmt_code=$?
+set -e
+[ "$binfmt_code" -ne 0 ] \
+    || fail_test "workflow binfmt accepted a directory interpreter"
+grep -q "not a regular executable file" \
+    "$tmp/binfmt-workflow.out" \
+    || fail_test "workflow binfmt interpreter refusal unnamed"
+# bs_dodup shares the probe: program position, no arch.
+printf '%s\n' "/usr/bin/perl -w /obs/src/backend/bs_dodup --logfile /x" \
+    | bash -c '. "$1"; daemon_args_match bs_dodup' \
+        _ "$tmp/daemon-match.sh" \
+    || fail_test "daemon probe missed bs_dodup"
+if printf '%s\n' "grep bs_dodup" \
+    | bash -c '. "$1"; daemon_args_match bs_dodup' \
+        _ "$tmp/daemon-match.sh"; then
+    fail_test "daemon probe matched a bs_dodup mention"
+fi
+# Provisioner arch validation: spelling, modelled
+# domain, then variant equality. banana is unmodelled,
+# banana! the spelling.
+for arch_case in "banana|unmodelled" \
+        "banana!|FIXTURE_ARCH must match"; do
+    IFS='|' read -r arch_value arch_want <<<"$arch_case"
+    if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=rpm FIXTURE_ARCH="$arch_value" \
+        TUMBLEWEED_CONF="$HARNESS_DIR/corpus/leap.conf" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        >"$tmp/prov.out" 2>&1; then
+        fail_test "provision-fixture accepted FIXTURE_ARCH=$arch_value"
+    fi
+    grep -q "$arch_want" "$tmp/prov.out" \
+        || fail_test "provision-fixture arch $arch_value refusal lacks $arch_want: $(cat "$tmp/prov.out")"
+done
 # Driver tool preflight: a deb or rpm run without zstd
 # aborts as tooling before package evidence, like arch.
 # PATH carries

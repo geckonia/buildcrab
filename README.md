@@ -30,7 +30,7 @@ Full scope — what is to be implemented and what is left behind as crust:
 Integration with geectl and OBS:
 [`docs/integration.md`](docs/integration.md).
 
-Status: rpm on Tumbleweed (openSUSE:Factory) x86_64 and arch on Arch Linux (archlinux) x86_64 are claimed, proven by the dual-run corpus against stock obs-build; every other format/distro/arch refuses fail-closed.
+Status: rpm on Tumbleweed (openSUSE:Factory) x86_64/aarch64 and Leap 16.0 x86_64, and arch on Arch Linux (archlinux) x86_64, are claimed, proven by the dual-run corpus against stock obs-build; every other format/distro/arch refuses fail-closed.
 
 ## Development
 

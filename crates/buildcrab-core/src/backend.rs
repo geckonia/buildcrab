@@ -1275,11 +1275,16 @@ pub trait RecipeBackend: Send + Sync {
         )))
     }
 
-    /// Classify one failed build step from its exit code and
-    /// captured output. The default is a recipe failure.
+    /// Classify one failed build step from its step id,
+    /// exit code, and captured output. The step id names
+    /// which tool ran: a backend interpreting tool markers
+    /// in the output must distinguish its own tool steps
+    /// from shell steps whose output can carry the same
+    /// marker text. The default is a recipe failure.
     fn classify_failure(
         &self,
         _stage: Stage,
+        _step_id: &str,
         exit_code: Option<i32>,
         _output: &str,
     ) -> FailureClassification {

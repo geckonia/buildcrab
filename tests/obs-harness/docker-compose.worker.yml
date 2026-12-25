@@ -33,9 +33,10 @@ services:
       # call-flatpak-builder shim only on the flatpak leg.
       FIXTURE_BACKEND: ${FIXTURE_BACKEND:-rpm}
       # Selected variant and fixture arch: worker-entry
-      # validates the pair against corpus.sh before
-      # setup. An unset arch resolves from the variant
-      # in worker-entry, never to a compose-side
+      # validates the pair against corpus.sh before setup
+      # and registers the aarch64 hostarch for
+      # factory-aarch64. An unset arch resolves from the
+      # variant in worker-entry, never to a compose-side
       # default that could disagree with it.
       FIXTURE_VARIANT: ${FIXTURE_VARIANT:-tumbleweed}
       FIXTURE_ARCH: ${FIXTURE_ARCH:-}

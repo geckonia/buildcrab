@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use buildcrab_core::backend::{BackendError, BuildCommand, ConfigFile};
+use buildcrab_core::backend::{BackendError, BuildCommand, ConfigFile, posix_path};
 use buildcrab_core::contract::BuildRequest;
 use buildcrab_core::runner::{PosixPath, StepText};
 
@@ -85,6 +85,42 @@ fn host_shaped(text: &str) -> bool {
     text.starts_with("//")
         || text.starts_with('\\')
         || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+/// The executor-namespace text for a layout path, with
+/// whether it is already absolute there: an absolute
+/// spelling is literal, the dot path is the root itself,
+/// and a relative path renders root-relative with the
+/// component conversion `posix_path` applies (a layout
+/// spelled `a//b` renders `/a/b`, never the raw spelling
+/// `PosixPath` rejects for empty components). Host-shaped
+/// and non-UTF-8 spellings refuse rather than rendering
+/// lossily into a different in-root path. This is the
+/// one conversion the rpmbuild `_topdir` define, the
+/// baselibs script, the post-build checks script, and
+/// the srpms path all share, so every root script
+/// receives the same path for a noncanonical layout
+/// spelling, on every host.
+pub(crate) fn executor_path_text(path: &Path) -> Result<(String, bool), BackendError> {
+    let Some(text) = path.to_str() else {
+        return Err(BackendError::Unsupported(
+            "executor path is not valid UTF-8".into(),
+        ));
+    };
+    if host_shaped(text) {
+        return Err(BackendError::Unsupported(format!(
+            "executor path {text:?} is host-shaped (drive, UNC, or \
+             backslash-rooted); it names an executor-namespace \
+             path, not a host path"
+        )));
+    }
+    if executor_absolute(text) {
+        Ok((text.to_owned(), true))
+    } else if text == "." {
+        Ok(("/".to_owned(), false))
+    } else {
+        Ok((format!("/{}", posix_path(path)?), false))
+    }
 }
 
 /// One `rpmbuild` invocation: the command plus the config
@@ -168,11 +204,7 @@ pub fn rpmbuild_command_for_stage(
         // topdir and the buildroot are literal executor
         // paths and are checked as given.
         let checked = if what == "topdir" && !executor_absolute(text) {
-            if text == "." {
-                "/".to_owned()
-            } else {
-                format!("/{}", buildcrab_core::backend::posix_path(path)?)
-            }
+            executor_path_text(path)?.0
         } else {
             text.to_owned()
         };
@@ -215,24 +247,12 @@ pub fn rpmbuild_command_for_stage(
         args.push(format!("--undefine={name}").into());
     }
     args.push("--define".into());
-    if config.topdir().to_str().is_some_and(executor_absolute) {
-        args.push(
-            format!(
-                "_topdir {}",
-                config.topdir().to_str().ok_or_else(|| {
-                    BackendError::InvalidRecipe("topdir is not valid UTF-8".into())
-                })?
-            )
-            .into(),
-        );
+    let (topdir_text, topdir_absolute) = executor_path_text(config.topdir())?;
+    if topdir_absolute {
+        args.push(format!("_topdir {topdir_text}").into());
     } else {
-        let topdir = config.topdir();
-        let root_path = if topdir.as_os_str() == "." {
-            PosixPath::root()
-        } else {
-            PosixPath::new(format!("/{}", buildcrab_core::backend::posix_path(topdir)?))
-                .map_err(|error| BackendError::Unsupported(error.to_string()))?
-        };
+        let root_path = PosixPath::new(topdir_text)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?;
         args.push(StepText::literal_then_root_path("_topdir ", root_path));
     }
     for feature in config.with() {
@@ -402,6 +422,29 @@ mod tests {
             .set_buildroot(Some(std::path::PathBuf::from("/build:root")))
             .unwrap();
         assert!(rpmbuild_command(&config, &request()).is_ok());
+    }
+
+    #[test]
+    fn executor_path_text_is_the_shared_layout_conversion() {
+        // Absolute literal, dot is the root, relative
+        // renders root-relative with empty components
+        // collapsed: the one conversion every root
+        // script receives. Host-shaped spellings refuse.
+        for (path, text, absolute) in [
+            ("/build/topdir", "/build/topdir", true),
+            (".", "/", false),
+            ("out/topdir", "/out/topdir", false),
+            ("out//topdir", "/out/topdir", false),
+        ] {
+            assert_eq!(
+                executor_path_text(Path::new(path)).unwrap(),
+                (text.to_owned(), absolute),
+                "{path}"
+            );
+        }
+        for path in ["//server/share", "C:/build", r"\build"] {
+            assert!(executor_path_text(Path::new(path)).is_err(), "{path}");
+        }
     }
 
     #[test]

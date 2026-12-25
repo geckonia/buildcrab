@@ -634,10 +634,12 @@ _CONFIG_UNDEFINE_RE = re.compile(
 _CONFIG_CONDITIONAL_RE = re.compile(
     r"%(if|ifarch|ifnarch)(?:[ \t]+(.+))?$")
 # Package tokens as real configs write them: names with
-# :qualifiers, (capability) suffixes, comma lists, and
-# embedded macros. Junk punctuation (!, #) never matches.
+# :qualifiers, (capability) suffixes, comma lists,
+# embedded macros, and ! negation (Prefer/Support/
+# Substitute exclusion, as the Leap config writes it).
+# Other junk punctuation (#) never matches.
 _CONFIG_PACKAGE_TOKEN_RE = re.compile(
-    r"-?[A-Za-z0-9%][A-Za-z0-9._+,:(){}%-]*")
+    r"!?-?[A-Za-z0-9%][A-Za-z0-9._+,:(){}%-]*")
 _CONFIG_MACRO_TOKEN_RE = re.compile(
     r"%\{?[A-Za-z_][A-Za-z0-9_]*\}?")
 # A release value or template: a concrete release, or the
@@ -665,8 +667,14 @@ def _config_value_ok(name, value):
             or token.startswith("%{")
             for token in tokens)
     if name == "release":
-        return len(tokens) == 1 and bool(
-            _CONFIG_RELEASE_RE.fullmatch(tokens[0]))
+        # The release template, optionally with the spec:
+        # qualifier Leap writes beside it.
+        return bool(_CONFIG_RELEASE_RE.fullmatch(tokens[0])) and (
+            len(tokens) == 1
+            or (len(tokens) == 2
+                and tokens[1].startswith("spec:")
+                and bool(_CONFIG_RELEASE_RE.fullmatch(
+                    tokens[1][len("spec:"):]))))
     return True
 
 

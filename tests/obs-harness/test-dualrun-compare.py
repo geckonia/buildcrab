@@ -1216,6 +1216,180 @@ run_case(
     },
     True,
 )
+# A real extra Wrote artifact is a difference, never
+# normalized away as packaging order.
+run_case(
+    "wrote-extra-artifact",
+    {
+        "log": LOG.replace(
+            "[    6s] ... running 00-check-install-rpms\n",
+            "[    5s] Wrote: /usr/src/packages/RPMS/noarch/"
+            "buildcrab-hello-doc-1.0-1.noarch.rpm\n"
+            "[    6s] ... running 00-check-install-rpms\n",
+        )
+    },
+    False,
+    "Wrote",
+)
+# Wrote-only debug outputs are the empty-debuginfo
+# deletion, for both debug suffixes; a non-debug name
+# merely containing the marker still diffs, and a listed
+# debug rpm with no Wrote line still diffs.
+for debug_name in (
+    "buildcrab-hello-debuginfo-1.0-1.noarch.rpm",
+    "buildcrab-hello-debugsource-1.0-1.noarch.rpm",
+):
+    debug_log = LOG.replace(
+        "[    6s] ... running 00-check-install-rpms\n",
+        "[    5s] Wrote: /usr/src/packages/RPMS/noarch/"
+        f"{debug_name}\n"
+        "[    6s] ... running 00-check-install-rpms\n",
+    )
+    run_case(
+        f"wrote-only-{debug_name.split('-')[2]}",
+        {"log": debug_log},
+        True,
+        stock_overrides={"log": debug_log},
+    )
+tools_log = LOG.replace(
+    "[    6s] ... running 00-check-install-rpms\n",
+    "[    5s] Wrote: /usr/src/packages/RPMS/noarch/"
+    "foo-debuginfo-tools-1.0-1.x86_64.rpm\n"
+    "[    6s] ... running 00-check-install-rpms\n",
+)
+run_case(
+    "wrote-only-debuginfo-tools",
+    {"log": tools_log},
+    False,
+    "Wrote",
+    stock_overrides={"log": tools_log},
+)
+src_debug_log = LOG.replace(
+    "[    6s] ... running 00-check-install-rpms\n",
+    "[    5s] Wrote: /usr/src/packages/SRPMS/"
+    "buildcrab-hello-debuginfo-1.0-1.src.rpm\n"
+    "[    6s] ... running 00-check-install-rpms\n",
+)
+run_case(
+    "wrote-only-debuginfo-src",
+    {"log": src_debug_log},
+    False,
+    "Wrote",
+    stock_overrides={"log": src_debug_log},
+)
+listed_debug = {
+    "binaries": BINARIES + [
+        "buildcrab-hello-debuginfo-1.0-1.noarch.rpm"
+    ]
+}
+run_case(
+    "listed-debuginfo-no-wrote",
+    listed_debug,
+    False,
+    "Wrote",
+    stock_overrides=listed_debug,
+)
+# Leap release grammar: only lp160.<counter>.<bcnt> with
+# canonical counters is a scheduler incarnation; every
+# malformed lp160 shape compares exact.
+assert compare_mod.release_incarnation("lp160.1.2") == (1, "2")
+for malformed_release in (
+    "lp160.1", "lp160.0.1", "lp160.1.0", "lp160.01.1",
+    "lp160.1.01", "lp161.1.1", "lp160.1.1.1",
+    "lp160.a.1", "lp160.1000001.1", "lp160.1.1000001",
+):
+    counter, _rest = compare_mod.release_incarnation(
+        malformed_release)
+    assert counter is None, malformed_release
+# Binary identity: a plain counter.bcnt release and an
+# lp160 release both keep exact identity without the
+# verified stamp -- two unstamped lp160 binaries never
+# collapse to one identity. The verified stamp drops;
+# a wrong stamp does not. The stamp-less lp160 waiver
+# reaches failed-arm Wrote markers only.
+assert compare_mod.normalized_binary_name(
+    "demo-1.0-1.2.x86_64.rpm") == "demo-1.0-1.2.x86_64.rpm"
+assert compare_mod.normalized_binary_name(
+    "demo-1.0-lp160.1.2.x86_64.rpm"
+) == "demo-1.0-lp160.1.2.x86_64.rpm"
+assert compare_mod.normalized_binary_name(
+    "demo-1.0-lp160.2.1.x86_64.rpm"
+) != compare_mod.normalized_binary_name(
+    "demo-1.0-lp160.1.2.x86_64.rpm")
+assert compare_mod.normalized_binary_name(
+    "demo-1.0-lp160.1.2.x86_64.rpm", "lp160.1.2"
+) == "demo-1.0-incarnation.x86_64.rpm"
+assert compare_mod.normalized_binary_name(
+    "demo-1.0-lp160.1.2.x86_64.rpm", "lp160.9.9"
+) == "demo-1.0-lp160.1.2.x86_64.rpm"
+assert compare_mod.normalized_binary_name(
+    "demo-1.0-1.2.x86_64.rpm", "1.2"
+) == "demo-1.0-incarnation.x86_64.rpm"
+assert compare_mod.canonical_markers(
+    ["wrote demo-1.0-lp160.1.2.x86_64.rpm"]
+) == compare_mod.canonical_markers(
+    ["wrote demo-1.0-lp160.2.1.x86_64.rpm"])
+assert compare_mod.canonical_markers(
+    ["wrote demo-1.0-1.2.x86_64.rpm"]
+) != compare_mod.canonical_markers(
+    ["wrote demo-1.0-2.1.x86_64.rpm"])
+# Two-pass log normalization: the stock dynamic
+# buildrequires prefix (mkbuilddir/prep/
+# generate_buildrequires twice) collapses to the
+# engine single pass; a third pass, a duplicated prep
+# alone, or the two-pass shape in the engine arm is
+# duplicated-section evidence, never collapsed.
+# Validation and normalization derive the waived prefix
+# from the one ordered tuple: its sections are the
+# first LOG_SECTIONS in order.
+assert compare_mod.STOCK_TWO_PASS_SECTIONS == (
+    "%mkbuilddir", "%prep", "%generate_buildrequires")
+assert [
+    compare_mod.LOG_SECTIONS[name]
+    for name in compare_mod.STOCK_TWO_PASS_SECTIONS
+] == list(range(len(compare_mod.STOCK_TWO_PASS_SECTIONS)))
+def _gen_log(passes):
+    sections = "".join(
+        f"[    {i}s] Executing({section}): /bin/sh -e /tmp/x\n"
+        for i, section in enumerate(
+            list(compare_mod.STOCK_TWO_PASS_SECTIONS) * passes
+            + ["%build", "%install"], start=2)
+    )
+    return (
+        "[    0s] started \"build buildcrab-hello.spec\" "
+        "at Thu Dec 20 00:00:00 UTC 2026\n"
+        "[    1s] ----- building buildcrab-hello.spec "
+        "(user abuild)\n"
+        + sections
+        + "[    9s] Wrote: /usr/src/packages/RPMS/noarch/"
+          "buildcrab-hello-1.0-1.noarch.rpm\n"
+          "[   10s] finished \"build buildcrab-hello.spec\" "
+          "at Thu Dec 20 00:00:10 UTC 2026\n"
+    )
+_stock_markers, _stock_problems = compare_mod.rpm_log_markers(
+    _gen_log(2), "buildcrab-hello", arm="stock")
+_engine_markers, _engine_problems = compare_mod.rpm_log_markers(
+    _gen_log(1), "buildcrab-hello", arm="engine")
+assert not _stock_problems, _stock_problems
+assert not _engine_problems, _engine_problems
+assert compare_mod.canonical_markers(
+    _stock_markers, arm="stock"
+) == compare_mod.canonical_markers(
+    _engine_markers, arm="engine")
+for _passes, _arm in ((3, "stock"), (2, "engine")):
+    _markers, _problems = compare_mod.rpm_log_markers(
+        _gen_log(_passes), "buildcrab-hello", arm=_arm)
+    assert any("duplicated" in problem for problem in _problems), \
+        (_passes, _arm, _problems)
+_dup_prep_log = _gen_log(1).replace(
+    "Executing(%build)",
+    "Executing(%prep): /bin/sh -e /tmp/x\n"
+    "[    8s] Executing(%build)", 1)
+for _arm in ("stock", "engine"):
+    _markers, _problems = compare_mod.rpm_log_markers(
+        _dup_prep_log, "buildcrab-hello", arm=_arm)
+    assert any("duplicated" in problem for problem in _problems), \
+        (_arm, _problems)
 # Download statistics are domain-checked per arm even though
 # their shape is cache state: garbage still diffs.
 run_case(
@@ -1450,6 +1624,21 @@ for header, check, want_unknown in (
         assert unknowns == [
             (check, "unknown", "unmodelled detail line")
         ], judged
+# Log framing inside a running catch-all check is not a
+# finding, but a nearby unknown line still is.
+framing = compare_mod.postcheck_model.findings(
+    "... running 50-check-filelist\n"
+    'worker1 failed "build buildcrab-hello.spec" at '
+    "Thu Dec 20 00:00:06 UTC 2026\n"
+    'worker1 finished "build buildcrab-hello.spec" at '
+    "Thu Dec 20 00:00:06 UTC 2026\n"
+    "partial artifact collection: 2 of 5\n"
+    "build failed stage install\n"
+    "unmodelled nearby line\n"
+)
+assert framing == [
+    ("50-check-filelist", "unknown", "unmodelled nearby line")
+], framing
 # A control character in a running marker reaches no
 # verdict line raw: the check name is repr-escaped like
 # the subject at every print site.
@@ -1595,10 +1784,9 @@ run_case(
 )
 # Declared opt-outs print their error evidence before
 # suppressing the failure upstream: the evidence is an
-# opt-out finding, not a succeeded-arm failure. Brp runs
-# in both arms, so stale-link opt-out evidence in one arm
-# only diffs; the kernel opt-out is stock-only postcheck
-# evidence and a clean engine arm stays clean.
+# opt-out finding, not a succeeded-arm failure. Brp and
+# post-build-checks run in both arms, so opt-out
+# evidence in one arm only diffs, kernel included.
 STALE_LINK_LINES = (
     "[    6s] ERROR: link target doesn't exist (neither in "
     "build root nor in installed system):\n"
@@ -1627,7 +1815,8 @@ KERNEL_OPT_OUT_LINES = (
 run_case(
     "kernel-buildid-opt-out-stock-only",
     {"log": postcheck_log()},
-    True,
+    False,
+    "opt-out findings differ",
     stock_overrides={"log": postcheck_log(KERNEL_OPT_OUT_LINES)},
 )
 run_case(
@@ -1952,11 +2141,10 @@ run_case(
     True,
     stock_overrides={"log": scope_boundary_log},
 )
-# Presence: a succeeded stock arm without the postcheck
-# bracket and a succeeded arm without the judged brp
-# calls are Unknown, never a silent pass. The engine arm
-# does not run post-build-checks, so its clean log needs
-# brp evidence only; failed arms need neither section
+# Presence: a succeeded arm without the postcheck
+# bracket or the judged brp calls is Unknown, never a
+# silent pass: both arms run post-build-checks. Failed
+# arms need neither section
 # (brp-symlink-failed-both above is that shape).
 def log_without(*needles):
     return "".join(
@@ -1994,12 +2182,14 @@ run_case(
     stock_overrides={"log": LOG},
 )
 run_case(
-    "postcheck-presence-engine-brp-only-clean",
+    "postcheck-presence-engine-no-postchecks",
     {"log": log_without(
         "running 00-check", "running 99-check",
         "installing all built", "removing all built",
     )},
-    True,
+    False,
+    "engine succeeded but post-build-checks section "
+    "absent/incomplete",
     stock_overrides={"log": LOG},
 )
 # Only modelled check-time rows drop: a per-check row is

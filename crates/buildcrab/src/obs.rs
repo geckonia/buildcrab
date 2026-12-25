@@ -2110,10 +2110,12 @@ fn buildconfig_settings(
     // an arch entry exists (stock prints no rpmrc line for a
     // lone all-arch entry). Duplicate entries are a hash in
     // stock, so the last entry per arch wins.
-    // The last entry per arch wins, including an empty
-    // clearing entry: `Optflags: x86_64` after a flagged
-    // entry clears it (and the all-arch append with it)
-    // instead of resurrecting the earlier flags.
+    // The last entry per arch wins. An arch entry that
+    // exists with empty flags (the Leap shape:
+    // `Optflags: x86_64` beside a flagged all-arch entry)
+    // still prints in stock queryconfig, with the
+    // all-arch flags appended; only a lone all-arch entry
+    // prints nothing.
     let last_entry = |wanted: &str| {
         config
             .optflags
@@ -2123,8 +2125,10 @@ fn buildconfig_settings(
             .map(|(_, flags)| flags.as_str())
     };
     let mut optflags: Vec<&str> = Vec::new();
-    if let Some(flags) = last_entry(arch).filter(|flags| !flags.is_empty()) {
-        optflags.push(flags);
+    if let Some(flags) = last_entry(arch) {
+        if !flags.is_empty() {
+            optflags.push(flags);
+        }
         if let Some(all) = last_entry("*").filter(|flags| !flags.is_empty()) {
             optflags.push(all);
         }
@@ -10560,9 +10564,10 @@ mod tests {
 
     #[test]
     fn optflags_clearing_entry_wins() {
-        // Last entry per arch wins, including an empty clearing
-        // entry: it must not resurrect earlier flags or the
-        // all-arch entry.
+        // Last entry per arch wins. An empty arch entry
+        // clears the arch flags but stock queryconfig still
+        // prints the line with the all-arch flags appended
+        // (the Leap shape).
         let settings = |text: &str| {
             let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
             buildconfig_settings(&config, "x86_64", BuildType::Spec).unwrap()
@@ -10579,8 +10584,12 @@ mod tests {
         );
         assert_eq!(macros("Optflags: x86_64 -O2\nOptflags: x86_64\n"), None);
         assert_eq!(
-            macros("Optflags: x86_64 -O2\nOptflags: * -Wall\nOptflags: x86_64\n"),
-            None
+            macros("Optflags: x86_64 -O2\nOptflags: * -Wall\nOptflags: x86_64\n").as_deref(),
+            Some("x86_64 -Wall")
+        );
+        assert_eq!(
+            macros("Optflags: x86_64\nOptflags: * -Wall\n").as_deref(),
+            Some("x86_64 -Wall")
         );
         assert_eq!(
             macros("Optflags: x86_64 -O2\nOptflags: * -Wall\nOptflags: *\n").as_deref(),

@@ -255,23 +255,22 @@ unresolvable_dep() {
 # unknown.
 fixture_variant_status() {
     case "$1:$2" in
-        rpm:tumbleweed|deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed)
-            echo ok ;;
+        rpm:tumbleweed|rpm:leap|rpm:factory-aarch64) echo ok ;;
+        deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed) echo ok ;;
         *) echo unknown ;;
     esac
 }
 
 # fixture_project <backend> <variant>: the OBS project the
 # corpus builds in. The default variant keeps the backend
-# project; another variant gets its own project so its run
-# never reuses the default variant's evidence.
+# project; rpm variants get their own project so a Leap or
+# aarch64 run never reuses the Tumbleweed x86_64 evidence.
 fixture_project() {
-    # Exact pair through the status table: a variant
-    # carrying a colon (x:tumbleweed) is not tumbleweed,
-    # and no wildcard may consume part of either argument.
     [ "$(fixture_variant_status "$1" "$2")" = ok ] || return 1
-    case "$2" in
-        tumbleweed) backend_project "$1" ;;
+    case "$1:$2" in
+        rpm:leap) echo "buildcrab:stage2-rpm-leap" ;;
+        rpm:factory-aarch64) echo "buildcrab:stage2-rpm-aarch64" ;;
+        *:tumbleweed) backend_project "$1" ;;
         *) return 1 ;;
     esac
 }
@@ -280,7 +279,8 @@ fixture_project() {
 # arch, used when FIXTURE_ARCH is unset.
 variant_arch() {
     case "$1" in
-        tumbleweed) echo "x86_64" ;;
+        tumbleweed|leap) echo "x86_64" ;;
+        factory-aarch64) echo "aarch64" ;;
         *) return 1 ;;
     esac
 }
@@ -299,16 +299,19 @@ modelled_binary_arch() {
 
 # variant_arch_allowed <variant> <arch>: whether the
 # variant builds that arch. Tumbleweed is arch-orthogonal;
-# a fixed-arch variant narrows this row.
+# the rpm Leap 16.0 variant is x86_64-only and the rpm
+# Factory aarch64 variant is aarch64-only (#62).
 variant_arch_allowed() {
-    case "$1" in
-        tumbleweed) modelled_binary_arch "$2" ;;
+    case "$1:$2" in
+        leap:x86_64|factory-aarch64:aarch64) return 0 ;;
+        tumbleweed:*) modelled_binary_arch "$2" ;;
         *) return 1 ;;
     esac
 }
 
 # validate_fixture_identity <backend> <variant> [arch]:
 # the one backend/variant/arch decision every caller
+# (run-harness, stand-up, provision-fixture, worker-entry)
 # validates against, so they reject the same inputs with
 # the same refusal. An empty arch resolves to the variant
 # default; a given arch must be spelled as an arch token,
@@ -326,7 +329,7 @@ validate_fixture_identity() {
         "unsupported FIXTURE_BACKEND '$backend'; refusing" \
         || return 1
     if [ "$(fixture_variant_status "$backend" "$variant")" != ok ]; then
-        echo "FIXTURE_VARIANT $variant is not a modelled variant for backend $backend; refusing" >&2
+        echo "FIXTURE_VARIANT must be tumbleweed, leap, or factory-aarch64 for rpm and tumbleweed otherwise: got '$variant' for backend $backend; refusing" >&2
         return 1
     fi
     [ -n "$arch" ] || arch="$(variant_arch "$variant")"
@@ -345,4 +348,23 @@ validate_fixture_identity() {
         return 1
     fi
     printf '%s\n' "$arch"
+}
+
+# variant_dod_url <variant>: the download-on-demand
+# repository the rpm variant builds against, served
+# directly from the content CDN like the Tumbleweed
+# default. DOD_URL overrides in provision-fixture.sh.
+variant_dod_url() {
+    case "$1" in
+        tumbleweed)
+            echo "https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/"
+            ;;
+        leap)
+            echo "https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/"
+            ;;
+        factory-aarch64)
+            echo "https://downloadcontentcdn.opensuse.org/ports/aarch64/tumbleweed/repo/oss/"
+            ;;
+        *) return 1 ;;
+    esac
 }

@@ -169,8 +169,49 @@ install_call_flatpak_builder_shim \
     /harness/call-flatpak-builder-shim.sh \
     /proc/self/mountinfo
 
+# An aarch64 fixture builds aarch64 on this worker:
+# bs_worker registers the aarch64 hostarch so the scheduler
+# dispatches the aarch64 repository here, and the build root
+# executes through the host qemu-aarch64 binfmt registration
+# (native on an aarch64 host). Without either, the root
+# binaries cannot execute, so refuse by name instead of
+# dispatching jobs that fail inside the root.
+# binfmt_registration_ok <registration-file>: enabled,
+# with an interpreter usable from here -- a regular
+# executable file in this container, or pinned by the
+# F flag (the kernel then holds the host binary open,
+# so the path need not exist in the image).
+binfmt_registration_ok() {
+    local registration="$1" interpreter flags
+    grep -qx enabled "$registration" 2>/dev/null || return 1
+    interpreter="$(sed -n 's/^interpreter //p' \
+        "$registration" 2>/dev/null)"
+    flags="$(sed -n 's/^flags: //p' \
+        "$registration" 2>/dev/null)"
+    case "$flags" in
+        *F*) return 0 ;;
+    esac
+    [ -n "$interpreter" ] && [ -f "$interpreter" ] \
+        && [ -x "$interpreter" ]
+}
+
+# The variant/arch pair already validated above; only
+# the aarch64 hostarch registration and its binfmt
+# prerequisite remain here.
+worker_arch_args=()
+if [ "$FIXTURE_ARCH" = aarch64 ]; then
+    if [ "$(uname -m)" != aarch64 ] \
+        && ! binfmt_registration_ok \
+            /host-binfmt-misc/qemu-aarch64; then
+        echo "worker-entry: aarch64 fixture needs an aarch64 host or an enabled qemu-aarch64 binfmt registration with a usable interpreter" >&2
+        exit 1
+    fi
+    worker_arch_args=(--arch aarch64)
+fi
+
 chown -R obsrun:obsrun /srv/obs/run/
 exec /obs/src/backend/bs_worker --hardstatus \
+    "${worker_arch_args[@]}" \
     --root /var/cache/obs/worker/root_1 \
     --statedir "$statedir" \
     --id "$HOSTNAME:1" \

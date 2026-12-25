@@ -33,23 +33,21 @@ Judging, per arm and across arms:
 - opt-out evidence is not a failure in a succeeded arm:
   the package declared the choice and the payload
   comparison judges its effect. Brp opt-out sets must
-  still match across arms, because brp runs in both: an
-  opt-out seen in one arm only is a difference. A
-  post-build-checks opt-out is stock-only evidence (the
-  engine arm does not run post-build-checks), so it is
-  recorded and never diffs on its own. Mutation opt-out
+  still match across arms, because brp and
+  post-build-checks both run in both arms: an opt-out
+  seen in one arm only is a difference. Mutation opt-out
   skipping lines (NO_BRP_PERMISSIONS, NO_BRP_STRIP_DEBUG,
   NO_BRP_AR) carry no finding; the payload judges them.
 
 Presence is judged where the arm runs the checks by
-definition. A succeeded stock arm must carry the
-post-build-checks bracket (00-check-install-rpms and
-99-check-remove-rpms running) and a succeeded arm in
-either role must carry the judged brp calls
-(brp-25-symlink, brp-50-generate-fips-hmac): silent
-absence is Unknown, never a pass. A failed arm may have
-failed before either section, and the engine arm does
-not run post-build-checks, so neither absence diffs.
+definition. Both arms run post-build-checks (the engine
+as its post-build-checks step), so a succeeded arm in
+either role must carry the post-build-checks bracket
+(00-check-install-rpms and 99-check-remove-rpms running)
+and the judged brp calls (brp-25-symlink,
+brp-50-generate-fips-hmac): silent absence is Unknown,
+never a pass. A failed arm may have failed before either
+section, so absence there does not diff.
 Warning-only upstream checks (core files, lanana, libtool
 deps) are rpmcrab-lint or no-merit in the inventory and
 carry no finding here.
@@ -671,7 +669,14 @@ def findings(log_text):
         if line and benign is not None and \
                 not benign.match(line) and not re.match(
                     r"^(?:RPM build errors:"
-                    r"|error: Bad exit status)", line):
+                    r"|error: Bad exit status"
+                    # Log framing after a check failure:
+                    # the bs_worker terminal line and the
+                    # engine's step-failure lines are not
+                    # check verdict evidence.
+                    r"|\S+ (?:failed|finished) \"build \S+\" at "
+                    r"|partial artifact collection: "
+                    r"|build failed stage )", line):
             found.append(Finding(
                 scope, "unknown", line[:200],
             ))
@@ -721,28 +726,25 @@ def diffs(stock_log, stock_result, engine_log, engine_result):
             (finding.check, finding.subject)
             for finding in arm if finding.kind == "fail"
         )
-        # Brp runs in both arms, so its opt-out evidence
-        # must match; a post-build-checks opt-out is
-        # stock-only evidence and never diffs on its own.
+        # Brp and post-build-checks run in both arms, so
+        # opt-out evidence must match across arms.
         opt_out_sets[label] = Counter(
             (finding.check, finding.subject)
             for finding in arm
             if finding.kind == "opt-out"
-            and finding.check.startswith("brp-")
         )
         if result == "succeeded":
             checks, brp = _presence(log)
-            if label == "stock":
-                missing = [
-                    check for check in POSTCHECK_BRACKET
-                    if check not in checks
-                ]
-                if missing:
-                    out.append(
-                        "stock succeeded but post-build-checks "
-                        "section absent/incomplete (unknown): "
-                        f"missing {', '.join(missing)}"
-                    )
+            missing = [
+                check for check in POSTCHECK_BRACKET
+                if check not in checks
+            ]
+            if missing:
+                out.append(
+                    f"{label} succeeded but post-build-checks "
+                    "section absent/incomplete (unknown): "
+                    f"missing {', '.join(missing)}"
+                )
             missing = [
                 script for script in BRP_JUDGED
                 if script not in brp

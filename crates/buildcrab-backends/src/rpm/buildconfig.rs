@@ -239,6 +239,41 @@ fn expand_condition_operand(
 }
 
 fn eval_if(expression: &str, macros: &MacroSet, line_number: usize) -> Result<bool, BackendError> {
+    let unsupported = || {
+        BackendError::Unsupported(format!(
+            "buildconfig line {line_number}: unmodelled %if expression; refusing"
+        ))
+    };
+    // The definedness shape prjconf writes for project
+    // identity macros: `0%{?name}` expands to 0 when the
+    // macro is undefined and to 0<value> when it is defined,
+    // so a numeric value selects the branch. A non-numeric
+    // value is not this shape and refuses.
+    if let Some(name) = expression
+        .strip_prefix("0%{?")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        if name.is_empty()
+            || name.starts_with(|c: char| c.is_ascii_digit())
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(unsupported());
+        }
+        // A defined macro whose value is not modelled
+        // (continued definition) refuses instead of
+        // reading as undefined.
+        let value = match macros.get(name) {
+            Some(value) => value,
+            None if macros.is_defined(name) => {
+                return Err(unsupported());
+            }
+            None => "",
+        };
+        return format!("0{value}")
+            .parse::<i64>()
+            .map(|number| number != 0)
+            .map_err(|_| unsupported());
+    }
     // The prjconf conditional shape: quoted comparisons joined
     // by || or &&. Anything else refuses instead of guessing.
     for or_part in expression.split("||") {
@@ -250,9 +285,7 @@ fn eval_if(expression: &str, macros: &MacroSet, line_number: usize) -> Result<bo
             } else if let Some((lhs, rhs)) = comparison.split_once("!=") {
                 (lhs.trim_matches(rpm_ws), rhs.trim_matches(rpm_ws), false)
             } else {
-                return Err(BackendError::Unsupported(format!(
-                    "buildconfig line {line_number}: unmodelled %if expression; refusing"
-                )));
+                return Err(unsupported());
             };
             let lhs = expand_condition_operand(lhs, macros, line_number)?;
             let rhs = expand_condition_operand(rhs, macros, line_number)?;
@@ -529,7 +562,37 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
             }
             "release" | "binarytype" | "type" => {
                 let tokens = tokens(directive, value, line_number)?;
-                if tokens.len() != 1 {
+                // Release also carries the spec: qualifier
+                // Leap writes beside the template
+                // (`Release: <CI_CNT>.<B_CNT> spec:lp160...`);
+                // the pair is stored joined so render and
+                // settings keep both. Any other second token
+                // refuses.
+                // Both halves are release templates: counter
+                // placeholders, digits, dots and a distro
+                // prefix; anything else (empty spec: part,
+                // path shapes) refuses.
+                let template = |part: &str| {
+                    !part.is_empty()
+                        && part.chars().all(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, '.' | '<' | '>' | '_' | '-')
+                        })
+                };
+                let release_pair = directive.eq_ignore_ascii_case("release")
+                    && tokens.len() == 2
+                    && template(&tokens[0])
+                    && tokens[1].strip_prefix("spec:").is_some_and(template);
+                if tokens.len() != 1 && !release_pair {
+                    // Release alone admits the optional
+                    // spec: qualifier beside the template;
+                    // name that form instead of the
+                    // single-value message Type/Binarytype
+                    // keep.
+                    if directive.eq_ignore_ascii_case("release") {
+                        return Err(BackendError::InvalidRecipe(format!(
+                            "buildconfig line {line_number}: {directive}: takes one value, optionally followed by a spec:<template> qualifier"
+                        )));
+                    }
                     return Err(BackendError::InvalidRecipe(format!(
                         "buildconfig line {line_number}: {directive}: takes one value"
                     )));
@@ -544,7 +607,7 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
                         "buildconfig line {line_number}: duplicate {directive}: directive"
                     )));
                 }
-                *slot = tokens.into_iter().next();
+                *slot = Some(tokens.join(" "));
             }
             "patterntype" => {
                 if config.pattern_type.is_some() {
@@ -843,6 +906,65 @@ RegistryURL: https://registry.opensuse.org\n\
             config.registry_url.as_deref(),
             Some("https://registry.opensuse.org")
         );
+        // The definedness shape selects on the identity
+        // macro the worker spelling defines, and the Leap
+        // Release pair keeps its spec: qualifier.
+        let leap = parse_buildconfig_for_arch(
+            "%define _is_in_project 1\n\
+             %if 0%{?is_stage_project}\n\
+             Release: <CI_CNT>.<B_CNT> spec:lp160.999999.<CI_CNT>.<B_CNT>\n\
+             %else\n\
+             Release: <CI_CNT>.<B_CNT> spec:lp160.<CI_CNT>.<B_CNT>\n\
+             %endif\n\
+             %if 0%{?_is_in_project}\n\
+             Prefer: dummy-release\n\
+             %endif\n",
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(
+            leap.release.as_deref(),
+            Some("<CI_CNT>.<B_CNT> spec:lp160.<CI_CNT>.<B_CNT>")
+        );
+        assert_eq!(leap.prefer, ["dummy-release"]);
+        assert!(
+            leap.render()
+                .contains("Release: <CI_CNT>.<B_CNT> spec:lp160.<CI_CNT>.<B_CNT>")
+        );
+        // A non-numeric definedness value and a second
+        // Release token without the qualifier refuse.
+        assert!(
+            parse_buildconfig_for_arch(
+                "%define stage yes\n%if 0%{?stage}\nPrefer: x\n%endif\n",
+                "x86_64"
+            )
+            .is_err()
+        );
+        assert!(parse_buildconfig_for_arch("Release: 1.<CI_CNT> extra\n", "x86_64").is_err());
+        // Malformed Release pairs name the optional spec:
+        // form; Type/Binarytype keep the single-value
+        // message.
+        for text in [
+            "Release: 1.<CI_CNT> extra\n",
+            "Release: 1.<CI_CNT> spec:\n",
+            "Release: 1.<CI_CNT> spec:lp160.<CI_CNT> extra\n",
+            "Release: a/b spec:lp160.1\n",
+        ] {
+            let error = parse_buildconfig_for_arch(text, "x86_64")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("spec:<template> qualifier"),
+                "{text:?}: {error}"
+            );
+        }
+        for text in ["Type: rpm extra\n", "Binarytype: rpm extra\n"] {
+            let error = parse_buildconfig_for_arch(text, "x86_64")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("takes one value"), "{text:?}: {error}");
+            assert!(!error.contains("spec:"), "{text:?}: {error}");
+        }
         // An unmodelled conditional refuses instead of guessing.
         assert!(parse_buildconfig_for_arch("%if 1 > 0\nPrefer: x\n%endif\n", "x86_64").is_err());
         assert!(parse_buildconfig_for_arch("%ifarch x86_64\nPrefer: x\n", "x86_64").is_err());

@@ -31,10 +31,21 @@ the engine at init; its dual-run is local prep evidence
 under the same assertions, never proof, and it has no CI
 leg until claimed.
 
+The rpm corpus dual-runs on the `FIXTURE_VARIANT`
+dimension: `tumbleweed`, `leap`, and `factory-aarch64`
+select the OBS project, download repository, project
+config, and fixture arch as one identity; the corpus
+packages and assertions are the same. The aarch64 leg
+runs the worker with `--arch aarch64` and executes the
+build root through the host `qemu-aarch64` binfmt (or a
+native aarch64 host).
+
 Backends: rpm (the original corpus), deb, arch, and flatpak,
 selected as `run-harness.sh <tier> <backend>` and provisioned
-into one OBS project each (`buildcrab:stage2` for rpm,
-`buildcrab:stage2-<backend>` for the rest) with the same
+into one OBS project each (`buildcrab:stage2` for rpm
+Tumbleweed, `buildcrab:stage2-rpm-<variant>` for the other
+rpm variants, `buildcrab:stage2-<backend>` for the rest)
+with the same
 package names. The corpus, tiers, projects, recipes, and
 upload files are single-sourced in `corpus.sh`. Apk is
 unparked and its engine parity is #61, but it has no harness
@@ -97,11 +108,12 @@ result and binaries per package). CI never dual-runs:
 parity against stock obs-build is the local dual-run proof
 that claims an entry, and a claimed entry does not re-run
 the stock arm on every change to re-prove it. Only claimed
-backends have a leg (the claimed entries are the
-top-level README status line); claiming a backend adds
-its leg in the claiming change, with the local full-tier
-dual-run report as the evidence. The job runs weekly
-and on manual dispatch. Artifacts carry
+entries have a leg (rpm, rpm-leap, rpm-aarch64, and arch
+today; the claimed entries are the top-level README
+status line); claiming a backend adds its leg in the
+claiming change, with the local full-tier dual-run report
+as the evidence. The job runs weekly and on manual
+dispatch, and never runs the full corpus. Artifacts carry
 the engine-only report with the captures either way.
 
 The full corpus dual-run is local promotion evidence: run it

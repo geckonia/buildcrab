@@ -11,6 +11,10 @@ on x86_64 baselibs generation is the stock no-op, and the
 generation shape is compared once a baselibs architecture
 joins the corpus.
 
+%prep
+
+%build
+
 %install
 mkdir -p %{buildroot}%{_libdir}/buildcrab-baselibs
 mkdir -p %{buildroot}%{_libdir}/pkgconfig
@@ -20,6 +24,7 @@ ln -s /etc/alternatives/libbuildcrab-baselibs.so.1 %{buildroot}%{_libdir}/libbui
 echo pc > %{buildroot}%{_libdir}/pkgconfig/buildcrab-baselibs.pc
 
 %files
+%dir %{_libdir}/buildcrab-baselibs
 %{_libdir}/buildcrab-baselibs/libbuildcrab-baselibs.so.1.0
 %{_libdir}/buildcrab-baselibs/libbuildcrab-baselibs.so.1
 %ghost %{_libdir}/libbuildcrab-baselibs.so.1

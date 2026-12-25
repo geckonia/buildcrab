@@ -5448,6 +5448,19 @@ def source_tarball_rows(path):
             # conflicting evidence, never clean rows.
             member_paths = {}
             member_ancestors = set()
+            # Hardlink targets resolve only at the end of
+            # the stream: a forward reference or a chain
+            # through other hardlinks to a regular-file
+            # member is clean, while a target that is a
+            # directory (explicit or implied), another
+            # kind, itself or cyclic, or missing is
+            # extraction-conflicting evidence. Symlink
+            # targets are not resolved: the row carries
+            # them verbatim and extraction creates them
+            # as written, dangling, absolute, traversal,
+            # or directory-pointing included.
+            regular_paths = set()
+            hardlink_rows = []
             # Deferred to the end of the stream: bound
             # and readability problems name themselves
             # first, as they did before path conflicts
@@ -5685,6 +5698,7 @@ def source_tarball_rows(path):
                             rows.append(
                                 (name, "file", read, digest.hexdigest())
                             )
+                            regular_paths.add(name)
                         elif member.issym():
                             rows.append((name, "symlink", member.linkname))
                         elif member.islnk():
@@ -5701,10 +5715,13 @@ def source_tarball_rows(path):
                                     f"{member.linkname!r} is not "
                                     "below the top directory"
                                 )
+                            target = "/".join(link_parts[1:])
                             rows.append(
-                                (name, "hardlink",
-                                 "/".join(link_parts[1:]))
+                                (name, "hardlink", target)
                             )
+                            hardlink_rows.append(
+                                (member.name, member.linkname,
+                                 name, target))
                         elif member.isdir():
                             # The top directory is the waived entry
                             # prefix; nested dirs compare.
@@ -5726,6 +5743,50 @@ def source_tarball_rows(path):
                 bounded.drain()
                 if conflict_problem is not None:
                     return None, conflict_problem
+                # Judge hardlink targets now every member
+                # is known. Each name resolves once
+                # (memoized), so a long chain stays linear
+                # at the member bound; a cycle, a trailing
+                # slash naming the target as a directory,
+                # or a chain ending anywhere but a
+                # regular-file member refuses.
+                hardlink_targets = {}
+                for _, _, link_name, target in hardlink_rows:
+                    hardlink_targets.setdefault(link_name, target)
+                resolves = {}
+                for member_name, linkname, link_name, _ \
+                        in hardlink_rows:
+                    if linkname.endswith("/"):
+                        return None, (
+                            "source tarball hardlink "
+                            f"{member_name!r} target "
+                            f"{linkname!r} does not resolve "
+                            "to a regular-file member")
+                    chain = []
+                    chain_set = set()
+                    current = link_name
+                    while True:
+                        if current in regular_paths:
+                            outcome = True
+                            break
+                        if current in resolves:
+                            outcome = resolves[current]
+                            break
+                        if current not in hardlink_targets \
+                                or current in chain_set:
+                            outcome = False
+                            break
+                        chain.append(current)
+                        chain_set.add(current)
+                        current = hardlink_targets[current]
+                    for node in chain:
+                        resolves[node] = outcome
+                    if not outcome:
+                        return None, (
+                            "source tarball hardlink "
+                            f"{member_name!r} target "
+                            f"{linkname!r} does not resolve "
+                            "to a regular-file member")
                 if not payload_rows:
                     return None, (
                         "source tarball carries no payload "

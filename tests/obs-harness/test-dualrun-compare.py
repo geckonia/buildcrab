@@ -6291,6 +6291,96 @@ try:
     ):
         rows, problem = tar_of(members)
         assert rows is None and problem, (members, rows, problem)
+    # A hardlink target is judged at the end of the
+    # stream: it must resolve to a regular-file member.
+    # A directory (explicit or implied), another kind,
+    # itself, a cycle, a chain ending in any of those,
+    # a missing member, and a trailing slash naming
+    # the target as a directory are extraction-
+    # conflicting shapes, never clean rows.
+    for members in (
+            [("top/d", tarfile.DIRTYPE, {}),
+             ("top/h", tarfile.LNKTYPE,
+              {"linkname": "top/d"})],
+            [("top/a/b", tarfile.REGTYPE, {}),
+             ("top/h", tarfile.LNKTYPE,
+              {"linkname": "top/a"})],
+            [("top/h", tarfile.LNKTYPE,
+              {"linkname": "top/h"})],
+            [("top/h", tarfile.LNKTYPE,
+              {"linkname": "top/nope"})],
+            [("top/h1", tarfile.LNKTYPE,
+              {"linkname": "top/h2"}),
+             ("top/h2", tarfile.LNKTYPE,
+              {"linkname": "top/h1"})],
+            [("top/h2", tarfile.LNKTYPE,
+              {"linkname": "top/h1"}),
+             ("top/h1", tarfile.LNKTYPE,
+              {"linkname": "top/nope"})],
+            [("top/h2", tarfile.LNKTYPE,
+              {"linkname": "top/h1"}),
+             ("top/h1", tarfile.LNKTYPE,
+              {"linkname": "top/d"}),
+             ("top/d", tarfile.DIRTYPE, {})],
+            [("top/s", tarfile.SYMTYPE, {"linkname": "f"}),
+             ("top/f", tarfile.REGTYPE, {}),
+             ("top/h", tarfile.LNKTYPE,
+              {"linkname": "top/s"})],
+            [("top/p", tarfile.FIFOTYPE, {}),
+             ("top/h", tarfile.LNKTYPE,
+              {"linkname": "top/p"})],
+            [("top/c", tarfile.CHRTYPE,
+              {"devmajor": 1, "devminor": 3}),
+             ("top/h", tarfile.LNKTYPE,
+              {"linkname": "top/c"})],
+            [("top/b", tarfile.BLKTYPE,
+              {"devmajor": 8, "devminor": 0}),
+             ("top/h", tarfile.LNKTYPE,
+              {"linkname": "top/b"})],
+            [("top/f", tarfile.REGTYPE, {}),
+             ("top/h", tarfile.LNKTYPE,
+              {"linkname": "top/f/"})],
+    ):
+        rows, problem = tar_of(members)
+        assert rows is None and problem and (
+            "does not resolve to a regular-file member"
+            in problem), (members, rows, problem)
+    # Forward references and hardlink chains to a
+    # regular file stay clean, nested below implied
+    # ancestors and in the old AREGTYPE spelling too.
+    # Symlink targets are not resolved: dangling,
+    # absolute, traversal, and directory-pointing
+    # symlinks encode verbatim and extract as written.
+    for members in (
+            [("top/f", tarfile.REGTYPE, {}),
+             ("top/h", tarfile.LNKTYPE,
+              {"linkname": "top/f"})],
+            [("top/h", tarfile.LNKTYPE,
+              {"linkname": "top/f"}),
+             ("top/f", tarfile.REGTYPE, {})],
+            [("top/h2", tarfile.LNKTYPE,
+              {"linkname": "top/h1"}),
+             ("top/h1", tarfile.LNKTYPE,
+              {"linkname": "top/f"}),
+             ("top/f", tarfile.REGTYPE, {})],
+            [("top/h", tarfile.LNKTYPE,
+              {"linkname": "top/a/b"}),
+             ("top/a/b", tarfile.REGTYPE, {})],
+            [("top/h", tarfile.LNKTYPE,
+              {"linkname": "top/f"}),
+             ("top/f", tarfile.AREGTYPE, {})],
+            [("top/s", tarfile.SYMTYPE,
+              {"linkname": "nope"})],
+            [("top/s", tarfile.SYMTYPE,
+              {"linkname": "/etc/hosts"})],
+            [("top/s", tarfile.SYMTYPE,
+              {"linkname": "../outside"})],
+            [("top/d", tarfile.DIRTYPE, {}),
+             ("top/s", tarfile.SYMTYPE,
+              {"linkname": "d/"})],
+    ):
+        rows, problem = tar_of(members)
+        assert problem is None and rows, (members, rows, problem)
     # Device members encode rdev fully: differing device
     # numbers are differing rows.
     dev_rows = []

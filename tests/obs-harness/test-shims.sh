@@ -4599,10 +4599,19 @@ for _row in _rows:
 # corpus.sh on every backend/variant/arch decision, and
 # the modelled binary arch domain agrees with
 # fixture_model: a variant or arch added on one side
-# only fails here.
+# only fails here. The sweep is driven by the mirror
+# table itself (every modelled variant and backend, plus
+# an unmodelled one of each), so a future variant's
+# backend set, default arch, allowed-arch set, and
+# fixture project are drift-checked as soon as its mirror
+# row lands, with no sweep edit beside it.
 import fixture_model as _fm
-for _backend in ("rpm", "deb", "arch", "flatpak", "apk"):
-    for _variant in ("tumbleweed", "banana"):
+_backends = sorted(compare.BACKEND_DESCRIPTORS) + ["apk", "banana"]
+_variants = sorted(compare.FIXTURE_VARIANTS) + ["banana"]
+_arches = sorted(_fm.MODELLED_ARCHES) + ["src", "banana", ""]
+for _backend in _backends:
+    _projects = {}
+    for _variant in _variants:
         _status = subprocess.run(
             ["bash", "-c",
              '. "$1/corpus.sh"; fixture_variant_status "$2" "$3"',
@@ -4614,6 +4623,22 @@ for _backend in ("rpm", "deb", "arch", "flatpak", "apk"):
             and _backend in
             compare.FIXTURE_VARIANTS[_variant]["backends"])
         assert (_status == "ok") == _mirror, (_backend, _variant)
+        # fixture_project succeeds exactly for a modelled
+        # backend/variant pair, and no two variants of one
+        # backend share a project: a variant's run never
+        # reuses another variant's evidence.
+        _project = subprocess.run(
+            ["bash", "-c",
+             '. "$1/corpus.sh"; fixture_project "$2" "$3"',
+             "drift", str(harness), _backend, _variant],
+            capture_output=True, text=True)
+        assert (_project.returncode == 0) == _mirror, (
+            _backend, _variant, _project.stdout, _project.stderr)
+        if _mirror:
+            _name = _project.stdout.strip()
+            assert _name and _name not in _projects, (
+                _backend, _variant, _name, _projects)
+            _projects[_name] = _variant
 for _variant, _row in compare.FIXTURE_VARIANTS.items():
     _default = subprocess.run(
         ["bash", "-c",
@@ -4622,18 +4647,43 @@ for _variant, _row in compare.FIXTURE_VARIANTS.items():
         capture_output=True, text=True, check=True,
     ).stdout.strip()
     assert _default == _row["default_arch"], _variant
-for _arch in sorted(_fm.MODELLED_ARCHES) + ["src", "banana", ""]:
-    _shell = subprocess.run(
-        ["bash", "-c",
-         '. "$1/corpus.sh"; '
-         'validate_fixture_identity deb tumbleweed "$2"',
-         "drift", str(harness), _arch],
-        capture_output=True, text=True)
-    _resolved, _refusal = compare.resolve_fixture_arch(
-        "deb", "tumbleweed", _arch)
-    assert (_shell.returncode == 0) == (_refusal is None), _arch
-    if _refusal is None:
-        assert _shell.stdout.strip() == _resolved, _arch
+    # The allowed-arch set: variant_arch_allowed agrees
+    # with the mirror row (None: every modelled binary
+    # arch) over the whole arch domain.
+    for _arch in _arches:
+        _allowed = subprocess.run(
+            ["bash", "-c",
+             '. "$1/corpus.sh"; variant_arch_allowed "$2" "$3"',
+             "drift", str(harness), _variant, _arch],
+            capture_output=True, text=True)
+        _mirror = (
+            _arch in _fm.MODELLED_ARCHES
+            and _arch not in ("noarch", "src")
+            and (_row["arches"] is None
+                 or _arch in _row["arches"]))
+        assert (_allowed.returncode == 0) == _mirror, (
+            _variant, _arch)
+# The whole identity decision, every modelled
+# backend/variant pair over the arch domain, plus an
+# unmodelled variant and backend: shell and mirror
+# resolve or refuse together, to the same arch.
+for _backend in _backends:
+    for _variant in _variants:
+        for _arch in _arches:
+            _shell = subprocess.run(
+                ["bash", "-c",
+                 '. "$1/corpus.sh"; '
+                 'validate_fixture_identity "$2" "$3" "$4"',
+                 "drift", str(harness), _backend, _variant,
+                 _arch],
+                capture_output=True, text=True)
+            _resolved, _refusal = compare.resolve_fixture_arch(
+                _backend, _variant, _arch)
+            assert (_shell.returncode == 0) == (
+                _refusal is None), (_backend, _variant, _arch)
+            if _refusal is None:
+                assert _shell.stdout.strip() == _resolved, (
+                    _backend, _variant, _arch)
 # Every identity caller routes through the validator and
 # the resolved identity propagates: no caller re-defaults
 # variant or arch, and none reads the backend project

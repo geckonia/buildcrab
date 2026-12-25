@@ -3141,6 +3141,145 @@ fn copy_plain_file_relative(
     }
 }
 
+/// Verify `base/rel` in place under the same discipline
+/// `copy_plain_file_relative` applies to a copied source:
+/// the parent is opened component by component with no
+/// symlink traversal and pinned as a directory descriptor,
+/// the file is opened relative to it with `O_NOFOLLOW`,
+/// the opened descriptor is verified a regular file of
+/// the expected size when one is recorded, and its bytes
+/// are verified against the manifest SHA-256 when one is
+/// recorded. An artifact already at its collection
+/// destination stages through this instead of a copy onto
+/// itself, so already-placed never means unverified: a
+/// missing, symlinked, non-regular, resized, or
+/// digest-mismatched artifact refuses naming it, exactly
+/// as a copied row refuses, and a refusal leaves the
+/// placed bytes untouched. Special mode bits are stripped
+/// on the verified descriptor, the state a copied row
+/// publishes (source mode masked to 0o777), so they never
+/// reach the collection either way.
+fn verify_plain_file_relative(
+    base: &Path,
+    rel: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    use std::io::Read;
+    #[cfg(unix)]
+    let (mut file, metadata) = {
+        use rustix::fs::{Mode, OFlags};
+        let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+        let name = rel
+            .file_name()
+            .ok_or_else(|| format!("artifact {} is not a plain relative path", rel.display()))?;
+        let Some(dir) = open_dir_relative(base, parent)? else {
+            return Err(format!(
+                "artifact {} is missing; refusing to stage an incomplete collection",
+                rel.display()
+            ));
+        };
+        let fd = match rustix::fs::openat(
+            &dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => {
+                return Err(format!(
+                    "artifact {} is missing; refusing to stage an incomplete collection",
+                    rel.display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "artifact {} is not a regular file; refusing to stage it ({error})",
+                    rel.display()
+                ));
+            }
+        };
+        let file = fs::File::from(fd);
+        let metadata = file
+            .metadata()
+            .map_err(|error| format!("cannot stat artifact {}: {error}", rel.display()))?;
+        (file, metadata)
+    };
+    #[cfg(not(unix))]
+    let (mut file, metadata) = {
+        let path = base.join(rel);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "artifact {} is missing; refusing to stage an incomplete collection",
+                    rel.display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!("cannot stat artifact {}: {error}", rel.display()));
+            }
+        };
+        // `is_file` on symlink metadata is false for a
+        // symlink, so a link at the destination refuses
+        // here instead of being read through, like the
+        // no-follow open above.
+        if !metadata.is_file() {
+            return Err(format!(
+                "artifact {} is not a regular file; refusing to stage it",
+                rel.display()
+            ));
+        }
+        let file = fs::File::open(&path)
+            .map_err(|error| format!("cannot stage artifact {}: {error}", rel.display()))?;
+        (file, metadata)
+    };
+    if !metadata.is_file() {
+        return Err(format!(
+            "artifact {} is not a regular file; refusing to stage it",
+            rel.display()
+        ));
+    }
+    if let Some(expected) = expected_size
+        && metadata.len() != expected
+    {
+        return Err(format!(
+            "artifact {} is {} bytes, manifest records {expected}; refusing to stage it",
+            rel.display(),
+            metadata.len()
+        ));
+    }
+    let mut limited = Read::by_ref(&mut file).take(metadata.len() + 1);
+    let (read, digest) =
+        buildcrab_core::artifacts::copy_hashing_sha256(&mut limited, &mut std::io::sink())
+            .map_err(|error| format!("cannot stage artifact {}: {error}", rel.display()))?;
+    if read != metadata.len() {
+        return Err(format!(
+            "artifact {} changed size while staging; refusing to stage it",
+            rel.display()
+        ));
+    }
+    if let Some(expected) = expected_sha256
+        && digest != expected
+    {
+        return Err(format!(
+            "artifact {} digest {digest} does not match manifest sha256 \
+             {expected}; refusing to stage it",
+            rel.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode();
+        if mode & 0o7000 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(mode & 0o777))
+                .map_err(|error| format!("cannot stage artifact {}: {error}", rel.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Remove `base/rel` relative to a trusted directory
 /// descriptor (`unlinkat` in the opened parent), so a
 /// swapped parent symlink cannot redirect the delete. A
@@ -6315,7 +6454,9 @@ fn write_layout(
 /// whose artifacts stage flat adds a `Flat` row; the copy
 /// discipline (directory-relative, no-follow, digest- and
 /// size-checked, missing source errors naming it) is the
-/// shared `stage_artifact_copy` every row uses.
+/// shared `stage_artifact_copy` every row uses,
+/// already-placed artifacts included: they verify in
+/// place under it instead of copying onto themselves.
 enum ArtifactStage {
     /// Preserve the suffix below `from` under TOPDIR (rpm:
     /// the stock rpmbuild topdir's RPMS/SRPMS/OTHER shape).
@@ -6338,10 +6479,11 @@ enum FlatCollision {
     /// A different source for one destination refuses
     /// naming it.
     RefuseDifferentSource,
-    /// An artifact already at its destination is left in
-    /// place (still recorded for chown); other collisions
-    /// copy over in manifest order.
-    SkipAlreadyPlaced,
+    /// An artifact already at its destination is verified
+    /// in place under the shared copy discipline and
+    /// recorded for chown; a different source for the same
+    /// destination copies over in manifest order.
+    VerifyAlreadyPlaced,
 }
 
 /// The staging rows, in dispatch order.
@@ -6363,7 +6505,7 @@ const ARTIFACT_STAGES: &[ArtifactStage] = &[
         label: "apk",
         kinds: &["apk", "apk-index", "apk-public-key"],
         dest: "APKS",
-        collision: FlatCollision::SkipAlreadyPlaced,
+        collision: FlatCollision::VerifyAlreadyPlaced,
     },
 ];
 
@@ -6436,18 +6578,13 @@ fn stage_flat_artifacts(
                 }
                 seen.push(dest_rel.clone());
             }
-            FlatCollision::SkipAlreadyPlaced => {
-                if dest_rel == artifact.path() {
-                    // Already placed: no copy, but the
-                    // destination and its parent are still
-                    // recorded for chown like a copied
-                    // artifact.
-                    if let Some(parent) = dest_rel.parent() {
-                        ensure_dir_recorded(root, parent, chown)?;
-                    }
-                    chown.push(root.join(&dest_rel));
-                    continue;
-                }
+            FlatCollision::VerifyAlreadyPlaced => {
+                // No seen-destination refusal: an artifact
+                // already at its destination is verified in
+                // place by `stage_artifact_copy` under the
+                // same discipline as a copied row, and a
+                // different source for the same name copies
+                // over in manifest order.
             }
         }
         stage_artifact_copy(root, artifact, &dest_rel, chown)?;
@@ -6455,14 +6592,19 @@ fn stage_flat_artifacts(
     Ok(())
 }
 
-/// Copy one artifact to its collection destination: the
-/// parent is ensured and recorded, the copy itself is
-/// directory-relative and no-follow on both sides (see
-/// `copy_plain_file_relative`), because the build user
-/// owns both trees, and a source that disappears between
-/// collection and staging errors naming it instead of
-/// silently leaving the collection incomplete (or an older
-/// destination in place).
+/// Stage one artifact at its collection destination: the
+/// parent is ensured and recorded, and the artifact is
+/// copied directory-relative and no-follow on both sides
+/// (see `copy_plain_file_relative`), because the build
+/// user owns both trees. An artifact already at its
+/// destination -- any row, either collision policy --
+/// verifies in place under the same discipline instead
+/// (see `verify_plain_file_relative`): already-placed is
+/// never a skip past the existence, regular-file,
+/// size, and digest checks. A source that disappears
+/// between collection and staging errors naming it
+/// instead of silently leaving the collection incomplete
+/// (or an older destination in place).
 fn stage_artifact_copy(
     root: &Path,
     artifact: &buildcrab_core::contract::ArtifactRef,
@@ -6472,13 +6614,17 @@ fn stage_artifact_copy(
     if let Some(parent) = dest_rel.parent() {
         ensure_dir_recorded(root, parent, chown)?;
     }
-    copy_plain_file_relative(
-        root,
-        artifact.path(),
-        dest_rel,
-        artifact.size_bytes(),
-        artifact.sha256(),
-    )?;
+    if dest_rel == artifact.path() {
+        verify_plain_file_relative(root, dest_rel, artifact.size_bytes(), artifact.sha256())?;
+    } else {
+        copy_plain_file_relative(
+            root,
+            artifact.path(),
+            dest_rel,
+            artifact.size_bytes(),
+            artifact.sha256(),
+        )?;
+    }
     chown.push(root.join(dest_rel));
     Ok(())
 }
@@ -8809,23 +8955,22 @@ mod tests {
     }
 
     #[test]
-    fn stage_flat_apk_skip_already_placed_records_chown() {
-        // An apk artifact already at APKS/<name> is left in
-        // place -- no copy, so even bytes the manifest
-        // digest would refuse stay -- but it and its parent
-        // are recorded for chown. A different source for
-        // the same name
-        // copies over in manifest order.
+    fn stage_flat_apk_already_placed_verified_and_recorded() {
+        // An apk artifact already at APKS/<name> is verified
+        // in place under the same discipline as a copied row
+        // (see the refusal cases below) and, when its bytes
+        // match the manifest, left in place with it and its
+        // parent recorded for chown. A different source for
+        // the same name copies over in manifest order.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         let placed = format!("{TOPDIR}/APKS/demo-1.0-r0.apk");
-        let full = root.join(&placed);
-        fs::create_dir_all(full.parent().unwrap()).unwrap();
-        fs::write(&full, b"placed!!").unwrap();
+        write_artifact(&root, &placed);
         let verdict = verdict_with_artifacts(&[("apk", &placed)]);
         let mut chown = Vec::new();
         stage_artifacts(&root, &verdict, &mut chown).unwrap();
-        assert_eq!(fs::read(&full).unwrap(), b"placed!!");
+        let full = root.join(&placed);
+        assert_eq!(fs::read(&full).unwrap(), b"artifact");
         assert_eq!(chown.iter().filter(|path| *path == &full).count(), 1);
         assert!(
             chown.contains(&root.join(TOPDIR).join("APKS")),
@@ -8846,6 +8991,121 @@ mod tests {
             fs::read(root.join(TOPDIR).join("APKS/demo.apk")).unwrap(),
             b"artifact"
         );
+    }
+
+    #[test]
+    fn stage_flat_already_placed_refuses_unverified() {
+        // Already-placed is not unverified: every flat row,
+        // both collision policies, refuses an artifact at
+        // its destination that is missing, the wrong size,
+        // or digest-mismatched against the manifest, naming
+        // it -- the same refusal a copied row gives. A
+        // refusal neither rewrites nor removes the placed
+        // bytes and records no chown for the destination.
+        let apk = format!("{TOPDIR}/APKS/demo-1.0-r0.apk");
+        let deb = format!("{TOPDIR}/DEBS/demo_1.0_amd64.deb");
+        // (kind, placed path, bytes at destination, refusal)
+        let cases: &[(&str, &str, Option<&[u8]>, &str)] = &[
+            ("apk", &apk, Some(b"placed!!"), "digest"),
+            ("apk", &apk, Some(b"short"), "manifest records"),
+            ("apk", &apk, None, "missing"),
+            ("deb", &deb, Some(b"placed!!"), "digest"),
+            ("deb", &deb, Some(b"short"), "manifest records"),
+            ("deb", &deb, None, "missing"),
+        ];
+        for (kind, placed, bytes, refusal) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            let full = root.join(placed);
+            if let Some(bytes) = bytes {
+                fs::create_dir_all(full.parent().unwrap()).unwrap();
+                fs::write(&full, bytes).unwrap();
+            }
+            let verdict = verdict_with_artifacts(&[(kind, placed)]);
+            let mut chown = Vec::new();
+            let error = stage_artifacts(&root, &verdict, &mut chown).unwrap_err();
+            // The refusal names the join-built destination, whose
+            // display uses backslash separators on Windows; compare
+            // separator-normalised against the manifest path.
+            assert!(
+                error.replace('\\', "/").contains(placed),
+                "{kind} {refusal}: {error}"
+            );
+            assert!(error.contains(refusal), "{kind} {refusal}: {error}");
+            assert!(!chown.contains(&full), "{kind} {refusal}: {chown:?}");
+            if let Some(bytes) = bytes {
+                assert_eq!(fs::read(&full).unwrap(), *bytes, "{kind} {refusal}");
+            }
+        }
+        // A directory at the destination is not a regular
+        // file, on either row.
+        for (kind, placed) in [("apk", &apk), ("deb", &deb)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            fs::create_dir_all(root.join(placed)).unwrap();
+            let verdict = verdict_with_artifacts(&[(kind, placed)]);
+            let mut chown = Vec::new();
+            let error = stage_artifacts(&root, &verdict, &mut chown).unwrap_err();
+            assert!(error.contains("not a regular file"), "{kind}: {error}");
+            assert!(root.join(placed).is_dir(), "{kind}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_flat_already_placed_symlink_refuses() {
+        // A symlink at the destination stays a refusal, not
+        // a collected symlink, even when its target holds
+        // the manifest bytes: copied rows open the source
+        // no-follow, and already-placed rows do the same.
+        let apk = format!("{TOPDIR}/APKS/demo-1.0-r0.apk");
+        let deb = format!("{TOPDIR}/DEBS/demo_1.0_amd64.deb");
+        for (kind, placed) in [("apk", &apk), ("deb", &deb)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            write_artifact(&root, "usr/src/packages/OTHER/target.bin");
+            let full = root.join(placed);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(root.join("usr/src/packages/OTHER/target.bin"), &full)
+                .unwrap();
+            let verdict = verdict_with_artifacts(&[(kind, placed)]);
+            let mut chown = Vec::new();
+            let error = stage_artifacts(&root, &verdict, &mut chown).unwrap_err();
+            assert!(error.contains("not a regular file"), "{kind}: {error}");
+            assert!(
+                fs::symlink_metadata(&full)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{kind}"
+            );
+            assert!(!chown.contains(&full), "{kind}: {chown:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_flat_already_placed_special_bits_stripped() {
+        // A copied row publishes the source mode masked to
+        // 0o777, so special bits never reach the collection;
+        // a verified already-placed artifact ends in the
+        // same state instead of keeping a setuid bit into
+        // the bs_worker collection.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let placed = format!("{TOPDIR}/APKS/demo-1.0-r0.apk");
+        write_artifact(&root, &placed);
+        let full = root.join(&placed);
+        fs::set_permissions(&full, fs::Permissions::from_mode(0o4755)).unwrap();
+        let verdict = verdict_with_artifacts(&[("apk", &placed)]);
+        let mut chown = Vec::new();
+        stage_artifacts(&root, &verdict, &mut chown).unwrap();
+        assert_eq!(
+            fs::metadata(&full).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(fs::read(&full).unwrap(), b"artifact");
     }
 
     #[test]

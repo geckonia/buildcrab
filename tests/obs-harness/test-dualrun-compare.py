@@ -6196,6 +6196,9 @@ try:
                 if member_type == tarfile.REGTYPE:
                     info.size = 2
                     archive.addfile(info, io.BytesIO(b"hi"))
+                elif info.size:
+                    archive.addfile(
+                        info, io.BytesIO(b"x" * info.size))
                 else:
                     archive.addfile(info)
         path = tmp / "shape.tar.xz"
@@ -6222,6 +6225,26 @@ try:
         assert problem is None, problem
         dev_rows.append(rows)
     assert dev_rows[0] != dev_rows[1], dev_rows
+    # Partial-row shapes refuse fail-closed, as the
+    # central tar_model validation refuses them in
+    # payload evidence: unsupported types carrying
+    # payload, stray link/device fields, data on a
+    # non-file member, unmodelled pax keywords.
+    for members in (
+            [("top/vol", b"V", {"size": 4})],
+            [("top/unknown", b"Z", {"size": 4})],
+            [("top/file", tarfile.REGTYPE,
+              {"linkname": "elsewhere"})],
+            [("top/dir", tarfile.DIRTYPE, {"size": 4})],
+            [("top/link", tarfile.SYMTYPE,
+              {"linkname": "target", "size": 4})],
+            [("top/fifo", tarfile.FIFOTYPE,
+              {"linkname": "elsewhere"})],
+            [("top/file", tarfile.REGTYPE,
+              {"pax_headers": {"comment": "hidden"}})],
+    ):
+        rows, problem = tar_of(members)
+        assert rows is None and problem, (members, rows, problem)
     truncated = tmp / "truncated.tar.xz"
     data = good.read_bytes()
     truncated.write_bytes(data[: len(data) // 2])
@@ -6260,7 +6283,7 @@ try:
     # bound: an 8192-byte PAX comment on a one-byte file
     # expands over a 4096 bound even though names plus
     # payload are tiny; under the real bound the same
-    # archive is ordinary evidence.
+    # archive refuses on the unmodelled comment keyword.
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:xz",
                       format=tarfile.PAX_FORMAT) as archive:
@@ -6271,7 +6294,7 @@ try:
     pax = tmp / "pax.tar.xz"
     pax.write_bytes(buf.getvalue())
     rows, problem = compare_mod.source_tarball_rows(pax)
-    assert problem is None and rows, (rows, problem)
+    assert rows is None and "pax keyword" in problem, problem
     saved = compare_mod.MAX_SOURCE_TARBALL_EXPANDED_BYTES
     compare_mod.MAX_SOURCE_TARBALL_EXPANDED_BYTES = 4096
     try:
@@ -6402,7 +6425,12 @@ try:
     applied = tmp / "global-applied.tar"
     applied.write_bytes(raw + members.getvalue())
     rows, problem = compare_mod.source_tarball_rows(applied)
-    assert rows is None and "metadata" in problem, problem
+    # The unmodelled global keywords refuse on the first
+    # member they fold into, before the cumulative
+    # metadata bound is reached; either way a named
+    # problem, never retained whole.
+    assert rows is None and (
+        "metadata" in problem or "pax keyword" in problem), problem
     # A bad-checksum header after a valid member is not
     # the end of archive: it hides whatever follows and
     # is unreadable evidence.
@@ -6587,7 +6615,7 @@ try:
         sparse_path.write_bytes(data)
         rows, problem = compare_mod.source_tarball_rows(
             sparse_path)
-        assert rows is None and "sparse-encoded" in problem, (
+        assert rows is None and ("sparse-encoded" in problem or "carries data" in problem), (
             name, rows, problem)
     # Chained extended/longname headers under a pending
     # pax size refuse fail-closed (tarfile recalculates
@@ -6632,12 +6660,12 @@ try:
              + b"x" * 1024, "chained extended"),
             ("sparse-after-aregtype-dir.tar",
              raw_header("top/", 512, tarfile.AREGTYPE)
-             + sparse_raw, "sparse-encoded"),
+             + sparse_raw, "carries data"),
             ("sparse-after-comment-size.tar",
              comment_raw
              + raw_header("top/file", 4, tarfile.REGTYPE)
              + b"data" + b"\x00" * 508
-             + sparse_raw, "sparse-encoded")):
+             + sparse_raw, "pax keyword")):
         sparse_path = tmp / name
         sparse_path.write_bytes(data)
         rows, problem = compare_mod.source_tarball_rows(
@@ -6651,7 +6679,7 @@ try:
         + b"data" + b"\x00" * 508 + b"\x00" * 1024)
     rows, problem = compare_mod.source_tarball_rows(
         clean_path)
-    assert problem is None and rows, (rows, problem)
+    assert rows is None and "pax keyword" in problem, (rows, problem)
     # A global size record is inherited by the next
     # extended header in tarfile and recalculates that
     # member's extent, and a non-ASCII size value parses
@@ -6791,7 +6819,7 @@ try:
             + b"x" * 1024 + sparse_raw)
         rows, problem = compare_mod.source_tarball_rows(
             sparse_path)
-        assert rows is None and "sparse-encoded" in problem, (
+        assert rows is None and ("sparse-encoded" in problem or "malformed" in problem), (
             name, rows, problem)
     # _ccache.tar extended-header metadata is capped
     # before materialization, longlink included: a

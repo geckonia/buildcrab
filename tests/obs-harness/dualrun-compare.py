@@ -5453,6 +5453,66 @@ def source_tarball_rows(path):
                         name = "/".join(parts[1:])
                         if name:
                             payload_rows += 1
+                        # The row model is the central
+                        # tar_model validation, streaming:
+                        # unsupported types, unmodelled pax
+                        # keywords, stray link/device fields,
+                        # and data on a non-file member are
+                        # content the rows do not carry, so
+                        # they refuse instead of comparing
+                        # clean on a partial row.
+                        if member.type not in tar_model.TAR_TYPES:
+                            return None, (
+                                "source tarball member "
+                                f"{member.name!r} has unsupported "
+                                f"tar type {member.type!r}")
+                        try:
+                            tar_model.validate_pax_keywords(
+                                "source tarball",
+                                member.pax_headers,
+                                tar_model.PAX_MEMBER_KEYWORDS,
+                                f"member {member.name!r}")
+                        except tar_model.TarError as error:
+                            return None, str(error)
+                        if member.mode & ~0o7777:
+                            return None, (
+                                "source tarball member "
+                                f"{member.name!r} mode out of "
+                                f"range: {member.mode!r}")
+                        if not (0 <= member.devmajor
+                                <= 2**32 - 1) or not (
+                                0 <= member.devminor
+                                <= 2**32 - 1):
+                            return None, (
+                                "source tarball member "
+                                f"{member.name!r} device numbers "
+                                "out of range: "
+                                f"{member.devmajor!r},"
+                                f"{member.devminor!r}")
+                        if member.type not in (
+                                tarfile.CHRTYPE,
+                                tarfile.BLKTYPE) and (
+                                member.devmajor
+                                or member.devminor):
+                            return None, (
+                                "source tarball member "
+                                f"{member.name!r} carries device "
+                                "numbers but is not a device")
+                        if member.type not in (
+                                tarfile.SYMTYPE,
+                                tarfile.LNKTYPE) \
+                                and member.linkname:
+                            return None, (
+                                "source tarball member "
+                                f"{member.name!r} carries a link "
+                                "target but is not a link")
+                        if member.size < 0 or (
+                                member.size
+                                and not member.isfile()):
+                            return None, (
+                                "source tarball member "
+                                f"{member.name!r} is not a "
+                                "regular file but carries data")
                         if member.isfile():
                             if member.size < 0:
                                 return None, (
@@ -5520,13 +5580,14 @@ def source_tarball_rows(path):
                             if "/" in member.name.rstrip("/"):
                                 rows.append((name, "dir"))
                         else:
-                            # Types not otherwise modelled
-                            # encode fully (size and device
-                            # numbers), never a partial row
-                            # two different members share.
+                            # Fifo/device members encode
+                            # fully (type and device numbers;
+                            # size is zero by the validation
+                            # above), never a partial row two
+                            # different members share.
                             rows.append(
                                 (name, "other", member.type,
-                                 member.size, member.devmajor,
+                                 member.devmajor,
                                  member.devminor))
                 if bounded.last_block != b"\x00" * 512:
                     raise ValueError(

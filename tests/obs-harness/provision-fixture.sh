@@ -188,6 +188,170 @@ if ! tier_packages "$FIXTURE_BACKEND" "$FIXTURE_TIER"; then
     echo "FIXTURE_TIER must be smoke or full: got '$FIXTURE_TIER'" >&2
     exit 1
 fi
+require_fixture_file() {
+    # $1 = path, $2 = owner label. Content is required,
+    # not just presence: an empty or whitespace-only
+    # file uploads and fails only downstream, after
+    # partial provisioning.
+    if [ ! -f "$1" ] || [ ! -r "$1" ] || [ ! -s "$1" ] \
+        || ! budget_run_bounded 30 grep -qa '[^[:space:]]' "$1"; then
+        echo "required fixture file for $2 is not a" \
+            "readable regular file with content: $1" >&2
+        exit 1
+    fi
+}
+# ARCH already resolved and validated through
+# validate_fixture_identity above; the arch guard below
+# narrows the claimed arch entry to x86_64 on top of it.
+# The claimed arch entry is x86_64 only, and its download
+# URL and effective config must name that same identity: a
+# foreign FIXTURE_ARCH, a DOD_URL for another arch, or a
+# FIXTURE_CONF override carrying another backend's
+# Type/Binarytype would provision a project advertising one arch backed by
+# another arch's index and config.
+if [ "$FIXTURE_BACKEND" = arch ]; then
+    if [ "$ARCH" != x86_64 ]; then
+        echo "FIXTURE_ARCH $ARCH is not the claimed arch entry arch x86_64; refusing" >&2
+        exit 1
+    fi
+    case "$DOD_URL" in
+        */x86_64/|*/x86_64) ;;
+        *)
+            echo "DOD_URL does not name the x86_64 arch repository: $DOD_URL; refusing" >&2
+            exit 1
+            ;;
+    esac
+    # The identity rules live in the config validator
+    # (fixture_model.arch_identity_problems), read once:
+    # an unreadable config is its own refusal, distinct
+    # from a config the validator judges and refuses, as
+    # in validate_config_file. The bounded read needs a
+    # deadline before budget_init below runs. This guard
+    # runs before the fixture-model self-check below, so
+    # the model is required and its arch-identity helper
+    # probed both ways before first use: a missing or
+    # stub model refuses naming the model, never as an
+    # import traceback or a FIXTURE_CONF failure.
+    if [ -z "${HARNESS_DEADLINE_EPOCH:-}" ]; then
+        budget_init "$(tier_budget_seconds "$FIXTURE_TIER")" \
+            || exit 1
+    fi
+    if ! budget_bound_seconds 30 > /dev/null; then
+        echo "arch identity validation could not run" \
+            "within the harness budget; refusing" >&2
+        exit 1
+    fi
+    require_fixture_file "$SCRIPT_DIR/fixture_model.py" \
+        "the fixture model"
+    # The model preflight is bounded separately from the
+    # config read: a stall importing or probing the model
+    # refuses naming fixture_model.py, never as a config
+    # that was never opened. The valid probe must return
+    # the empty list exactly; a helper falling through
+    # (None) on success is a malformed model, not a pass,
+    # and the actual result is validated the same way
+    # before it is iterated.
+    if ! budget_run_bounded 30 python3 /dev/fd/3 \
+        "$SCRIPT_DIR" 3<<'PYEOF'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+try:
+    import fixture_model
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/fixture_model.py: could not "
+          f"import fixture model: {error!r}",
+          file=sys.stderr)
+    sys.exit(4)
+
+
+def problems_list(result):
+    return type(result) is list and all(
+        type(problem) is str for problem in result)
+
+
+try:
+    valid = fixture_model.arch_identity_problems(
+        "Type: arch\n")
+    conditional = fixture_model.arch_identity_problems(
+        "%ifarch x86_64\nType: arch\n%endif\n")
+    missing = fixture_model.arch_identity_problems(
+        "Prefer: pkg\n")
+    modelled = (
+        problems_list(valid) and not valid
+        and problems_list(conditional) and conditional
+        and any("not unconditional" in problem
+                for problem in conditional)
+        and not any("carries no" in problem
+                    for problem in conditional)
+        and problems_list(missing) and missing
+        and any("carries no" in problem
+                for problem in missing))
+except Exception:  # noqa: BLE001 - a raising model refuses
+    modelled = False
+if not modelled:
+    sys.exit(4)
+PYEOF
+    then
+        echo "fixture model does not model arch identity" \
+            "whole: $SCRIPT_DIR/fixture_model.py; refusing" >&2
+        exit 1
+    fi
+    arch_code=0
+    budget_run_bounded 30 python3 /dev/fd/3 \
+        "$SCRIPT_DIR" "$FIXTURE_CONF" 3<<'PYEOF' || arch_code=$?
+import sys
+
+try:
+    with open(sys.argv[2], encoding="utf-8") as handle:
+        text = handle.read()
+except (OSError, UnicodeDecodeError) as error:
+    print(f"{sys.argv[2]}: could not read config: "
+          f"{error!r}", file=sys.stderr)
+    sys.exit(2)
+sys.path.insert(0, sys.argv[1])
+try:
+    import fixture_model
+    problems = fixture_model.arch_identity_problems(text)
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/fixture_model.py: arch identity "
+          f"judgement failed: {error!r}", file=sys.stderr)
+    sys.exit(4)
+if type(problems) is not list or not all(
+        type(problem) is str for problem in problems):
+    print(f"{sys.argv[1]}/fixture_model.py: arch identity "
+          f"problems are not a list of strings: "
+          f"{problems!r}", file=sys.stderr)
+    sys.exit(4)
+for problem in problems:
+    print(f"{sys.argv[2]}: {problem}", file=sys.stderr)
+sys.exit(3 if problems else 0)
+PYEOF
+    case "$arch_code" in
+        0) ;;
+        2)
+            echo "FIXTURE_CONF could not be read:" \
+                "$FIXTURE_CONF; refusing" >&2
+            exit 1
+            ;;
+        3)
+            echo "FIXTURE_CONF $FIXTURE_CONF carries no clean Type/Binarytype: arch proof; refusing" >&2
+            exit 1
+            ;;
+        4)
+            echo "fixture model does not model arch identity" \
+                "whole: $SCRIPT_DIR/fixture_model.py; refusing" >&2
+            exit 1
+            ;;
+        *)
+            echo "arch identity validation failed" \
+                "(exit $arch_code) for $FIXTURE_CONF with" \
+                "fixture model" \
+                "$SCRIPT_DIR/fixture_model.py; refusing" >&2
+            exit 1
+            ;;
+    esac
+fi
 # Provision waits are tier-bounded and draw from the run's
 # aggregate budget (budget.sh): smoke caps each at 300s, the
 # full local tier keeps the cold-cache bounds. Overrides are
@@ -274,18 +438,6 @@ fixture_package_dir() {
 # with its path; it never uploads the base package and
 # continues toward a build identity it never declared,
 # and never partially provisions first.
-require_fixture_file() {
-    # $1 = path, $2 = owner label. Content is required,
-    # not just presence: an empty or whitespace-only
-    # file uploads and fails only downstream, after
-    # partial provisioning.
-    if [ ! -f "$1" ] || [ ! -r "$1" ] || [ ! -s "$1" ] \
-        || ! budget_run_bounded 30 grep -qa '[^[:space:]]' "$1"; then
-        echo "required fixture file for $2 is not a" \
-            "readable regular file with content: $1" >&2
-        exit 1
-    fi
-}
 # Every corpus file the upload loop would send is a
 # required fixture file before the project is created,
 # on every backend: a missing, empty, or unreadable
@@ -373,6 +525,23 @@ import types
 sys.path.insert(0, sys.argv[1])
 import fixture_model as fm
 
+
+# The problems contract is a list of strings, empty for
+# valid and non-empty for invalid, exactly: truthiness
+# would accept a helper falling through (None) on
+# success, which then raises TypeError where the actual
+# result is iterated. Every probe below judges the
+# exact shape, never truthiness.
+def modelled_valid(result):
+    return type(result) is list and not result
+
+
+def modelled_invalid(result):
+    return (type(result) is list and bool(result)
+            and all(type(problem) is str
+                    for problem in result))
+
+
 # Spec identity is judged by rpmspec, which only the
 # rpm and flatpak (runtime specs) backends upload
 # specs for; deb/arch provision no spec and need no
@@ -382,7 +551,8 @@ if sys.argv[2] in ("rpm", "flatpak"):
         "Name: pkg\nVersion: 1.0\nRelease: 1\nSummary: x\n"
         "License: MIT\n"
         "\n%description\nx\n")
-    if fm.spec_problems(valid_spec, "pkg"):
+    if not modelled_valid(
+            fm.spec_problems(valid_spec, "pkg")):
         sys.exit(1)
     for good_spec in (
             "%define flavor @BUILD_FLAVOR@\n" + valid_spec,
@@ -422,7 +592,8 @@ if sys.argv[2] in ("rpm", "flatpak"):
             + "%changelog\n"
             "* Wed Dec 17 2025 Harness - 1.0-1\n"
             "- flavor %{flavor} here\n"):
-        if fm.spec_problems(good_spec, "pkg"):
+        if not modelled_valid(
+                fm.spec_problems(good_spec, "pkg")):
             sys.exit(1)
     for bad_spec in (
             "%if 0\nName: pkg\n%endif\nName: other\n"
@@ -718,7 +889,8 @@ if sys.argv[2] in ("rpm", "flatpak"):
             valid_spec.replace(
                 "Summary: x", "Summary: x %description"),
             "Name: pkg\n"):
-        if not fm.spec_problems(bad_spec, "pkg"):
+        if not modelled_invalid(
+                fm.spec_problems(bad_spec, "pkg")):
             sys.exit(1)
     # Literal substitution tokens refuse in the same
     # metadata positions as the flavor macro, for both
@@ -742,7 +914,8 @@ if sys.argv[2] in ("rpm", "flatpak"):
                 + "%changelog\n"
                 "* Wed Dec 17 2025 Harness - 1.0-1\n"
                 "- token " + token + " here\n"):
-            if fm.spec_problems(good_spec, "pkg"):
+            if not modelled_valid(
+                fm.spec_problems(good_spec, "pkg")):
                 sys.exit(1)
         for bad_spec in (
                 "%define flavor @BUILD_FLAVOR@\n"
@@ -793,30 +966,34 @@ if sys.argv[2] in ("rpm", "flatpak"):
                 + "%files\n%doc " + token + "\n",
                 "%define flavor @BUILD_FLAVOR@\n" + valid_spec
                 + "%build " + token + "\necho hi\n"):
-            if not fm.spec_problems(bad_spec, "pkg"):
+            if not modelled_invalid(
+                fm.spec_problems(bad_spec, "pkg")):
                 sys.exit(1)
     for bad_spec in (
             "%define flavor @OBS_PACKAGE@\n" + valid_spec,
             "%define flavor x@BUILD_FLAVOR@\n" + valid_spec,
             "%define flavor @BUILD_FLAVOR@-extra\n" + valid_spec,
             "%define flavor @OBS_PACKAGE@-extra\n" + valid_spec):
-        if not fm.spec_problems(bad_spec, "pkg"):
+        if not modelled_invalid(
+                fm.spec_problems(bad_spec, "pkg")):
             sys.exit(1)
 valid_changes = (
     "---\nWed Dec 17 12:00:00 UTC 2025 - Harness\n"
     "\n- corpus package\n")
-if fm.changes_problems(valid_changes):
+if not modelled_valid(fm.changes_problems(valid_changes)):
     sys.exit(1)
-if not fm.changes_problems(
-        "---\nWed Feb 99 99:99:99 UTC 2025 - Nobody\n"):
+if not modelled_invalid(fm.changes_problems(
+        "---\nWed Feb 99 99:99:99 UTC 2025 - Nobody\n")):
     sys.exit(1)
-if not fm.changes_problems(
+if not modelled_invalid(fm.changes_problems(
         "---\nWed Dec 17 12:00:00 BANANA 2025 - Harness\n"
-        "\n- corpus package\n"):
+        "\n- corpus package\n")):
     sys.exit(1)
-if fm.config_problems("Macros:\n%define _x 1\n:Macros\n"):
+if not modelled_valid(fm.config_problems(
+        "Macros:\n%define _x 1\n:Macros\n")):
     sys.exit(1)
-if fm.config_problems("Prefer: pkg\n"):
+if not modelled_valid(
+        fm.config_problems("Prefer: pkg\n")):
     sys.exit(1)
 for bad_config in ("garbage!!! not a directive\n",
                    "# only a comment\n",
@@ -826,7 +1003,7 @@ for bad_config in ("garbage!!! not a directive\n",
                    "%if\nPrefer: pkg\n%endif\n",
                    "%if 1\nPrefer: a\n%else\nPrefer: b\n"
                    "%else\nPrefer: c\n%endif\n"):
-    if not fm.config_problems(bad_config):
+    if not modelled_invalid(fm.config_problems(bad_config)):
         sys.exit(1)
 if fm.validated_arches(fm.MODELLED_ARCHES) is None:
     sys.exit(1)
@@ -844,7 +1021,8 @@ accept_all = types.SimpleNamespace(
     dod_waiting=lambda root, packages, expect,
     allowed=(): [],
     buildinfo_modelled=lambda root, expect: True)
-if not fm.model_problems(accept_all, "x86_64"):
+if not modelled_invalid(
+        fm.model_problems(accept_all, "x86_64")):
     sys.exit(1)
 inverse = types.SimpleNamespace(
     ARCHES=set(fm.MODELLED_ARCHES),
@@ -854,7 +1032,8 @@ inverse = types.SimpleNamespace(
     dod_waiting=lambda root, packages, expect,
     allowed=(): ["always waiting"],
     buildinfo_modelled=lambda root, expect: False)
-if not fm.model_problems(inverse, "x86_64"):
+if not modelled_invalid(
+        fm.model_problems(inverse, "x86_64")):
     sys.exit(1)
 PYEOF
 then
@@ -883,9 +1062,6 @@ validate_config_file() {
         "$SCRIPT_DIR" "$1" 3<<'PYEOF' || config_code=$?
 import sys
 
-sys.path.insert(0, sys.argv[1])
-import fixture_model
-
 try:
     with open(sys.argv[2], encoding="utf-8") as handle:
         text = handle.read()
@@ -893,7 +1069,20 @@ except (OSError, UnicodeDecodeError) as error:
     print(f"{sys.argv[2]}: could not read config: "
           f"{error!r}", file=sys.stderr)
     sys.exit(2)
-problems = fixture_model.config_problems(text)
+sys.path.insert(0, sys.argv[1])
+try:
+    import fixture_model
+    problems = fixture_model.config_problems(text)
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/fixture_model.py: config "
+          f"judgement failed: {error!r}", file=sys.stderr)
+    sys.exit(4)
+if type(problems) is not list or not all(
+        type(problem) is str for problem in problems):
+    print(f"{sys.argv[1]}/fixture_model.py: config "
+          f"problems are not a list of strings: "
+          f"{problems!r}", file=sys.stderr)
+    sys.exit(4)
 for problem in problems:
     print(f"{sys.argv[2]}: {problem}", file=sys.stderr)
 sys.exit(1 if problems else 0)
@@ -908,8 +1097,16 @@ PYEOF
             echo "$2 is not a modelled project config: $1" >&2
             exit 1
             ;;
+        4)
+            echo "fixture model does not model config" \
+                "problems whole:" \
+                "$SCRIPT_DIR/fixture_model.py; refusing" >&2
+            exit 1
+            ;;
         *)
-            echo "$2 validation failed (exit $config_code): $1" >&2
+            echo "$2 validation failed (exit $config_code)" \
+                "for $1 with fixture model" \
+                "$SCRIPT_DIR/fixture_model.py; refusing" >&2
             exit 1
             ;;
     esac
@@ -933,9 +1130,6 @@ if [ "$FIXTURE_BACKEND" = flatpak ]; then
             3<<'PYEOF' || runtime_code=$?
 import sys
 
-sys.path.insert(0, sys.argv[1])
-import fixture_model
-
 try:
     with open(sys.argv[3], encoding="utf-8") as handle:
         text = handle.read()
@@ -943,7 +1137,20 @@ except (OSError, UnicodeDecodeError) as error:
     print(f"{sys.argv[3]}: could not read spec: "
           f"{error!r}", file=sys.stderr)
     sys.exit(2)
-problems = fixture_model.spec_problems(text, sys.argv[2])
+sys.path.insert(0, sys.argv[1])
+try:
+    import fixture_model
+    problems = fixture_model.spec_problems(text, sys.argv[2])
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/fixture_model.py: spec "
+          f"judgement failed: {error!r}", file=sys.stderr)
+    sys.exit(4)
+if type(problems) is not list or not all(
+        type(problem) is str for problem in problems):
+    print(f"{sys.argv[1]}/fixture_model.py: spec "
+          f"problems are not a list of strings: "
+          f"{problems!r}", file=sys.stderr)
+    sys.exit(4)
 for problem in problems:
     print(f"{sys.argv[3]}: {problem}", file=sys.stderr)
 sys.exit(1 if problems else 0)
@@ -959,9 +1166,17 @@ PYEOF
                     "whole-document: $runtime_spec" >&2
                 exit 1
                 ;;
+            4)
+                echo "fixture model does not model spec" \
+                    "problems whole:" \
+                    "$SCRIPT_DIR/fixture_model.py; refusing" >&2
+                exit 1
+                ;;
             *)
                 echo "runtime spec validation failed" \
-                    "(exit $runtime_code): $runtime_spec" >&2
+                    "(exit $runtime_code) for $runtime_spec" \
+                    "with fixture model" \
+                    "$SCRIPT_DIR/fixture_model.py; refusing" >&2
                 exit 1
                 ;;
         esac
@@ -975,26 +1190,65 @@ require_fixture_file "$SCRIPT_DIR/obs_model.py" "the harness model"
 # accepted and ready, an unmodelled or waiting one
 # refused -- or a wrong-content model (accept-all or
 # inverse) fails only after every PUT.
-if ! budget_run_bounded 30 python3 /dev/fd/3 \
+obs_model_code=0
+budget_run_bounded 30 python3 /dev/fd/3 \
     "$SCRIPT_DIR" "$ARCH" "$SCRIPT_DIR/obs_model.py" \
-    3<<'PYEOF'
+    3<<'PYEOF' || obs_model_code=$?
 import sys
 
 sys.path.insert(0, sys.argv[1])
-import fixture_model
-import obs_model
-
-problems = fixture_model.model_problems(obs_model, sys.argv[2])
+try:
+    import fixture_model
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/fixture_model.py: could not "
+          f"import fixture model: {error!r}",
+          file=sys.stderr)
+    sys.exit(2)
+try:
+    import obs_model
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[3]}: could not import harness "
+          f"model: {error!r}", file=sys.stderr)
+    sys.exit(1)
+try:
+    problems = fixture_model.model_problems(
+        obs_model, sys.argv[2])
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/fixture_model.py: model "
+          f"judgement failed: {error!r}", file=sys.stderr)
+    sys.exit(2)
+if type(problems) is not list or not all(
+        type(problem) is str for problem in problems):
+    print(f"{sys.argv[1]}/fixture_model.py: model "
+          f"problems are not a list of strings: "
+          f"{problems!r}", file=sys.stderr)
+    sys.exit(2)
 for problem in problems:
     print(f"{sys.argv[3]}: {problem}", file=sys.stderr)
 sys.exit(1 if problems else 0)
 PYEOF
-then
-    echo "harness model does not provide the modelled" \
-        "evidence parsers for arch $ARCH:" \
-        "$SCRIPT_DIR/obs_model.py" >&2
-    exit 1
-fi
+case "$obs_model_code" in
+    0) ;;
+    2)
+        echo "fixture model does not model evidence-model" \
+            "problems whole:" \
+            "$SCRIPT_DIR/fixture_model.py; refusing" >&2
+        exit 1
+        ;;
+    124)
+        echo "harness model validation timed out for" \
+            "arch $ARCH with fixture model" \
+            "$SCRIPT_DIR/fixture_model.py and harness" \
+            "model $SCRIPT_DIR/obs_model.py; refusing" >&2
+        exit 1
+        ;;
+    *)
+        echo "harness model does not provide the modelled" \
+            "evidence parsers for arch $ARCH:" \
+            "$SCRIPT_DIR/obs_model.py" >&2
+        exit 1
+        ;;
+esac
 # Spec/changes/_multibuild identity is the rpm corpus
 # shape; the other backends' corpus files are
 # readable-with-content checked whole above and
@@ -1024,9 +1278,6 @@ if [ "$FIXTURE_BACKEND" = rpm ]; then
             "$pkg_dir/$base.changes" 3<<'PYEOF' || identity_code=$?
 import sys
 
-sys.path.insert(0, sys.argv[1])
-import fixture_model
-
 base, spec_path, changes_path = sys.argv[2:5]
 try:
     with open(spec_path, encoding="utf-8") as handle:
@@ -1035,7 +1286,20 @@ except (OSError, UnicodeDecodeError) as error:
     print(f"{spec_path}: could not read spec: "
           f"{error!r}", file=sys.stderr)
     sys.exit(4)
-problems = fixture_model.spec_problems(spec, base)
+sys.path.insert(0, sys.argv[1])
+try:
+    import fixture_model
+    problems = fixture_model.spec_problems(spec, base)
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/fixture_model.py: spec "
+          f"judgement failed: {error!r}", file=sys.stderr)
+    sys.exit(6)
+if type(problems) is not list or not all(
+        type(problem) is str for problem in problems):
+    print(f"{sys.argv[1]}/fixture_model.py: spec "
+          f"problems are not a list of strings: "
+          f"{problems!r}", file=sys.stderr)
+    sys.exit(6)
 if problems:
     for problem in problems:
         print(f"{spec_path}: {problem}", file=sys.stderr)
@@ -1047,7 +1311,18 @@ except (OSError, UnicodeDecodeError) as error:
     print(f"{changes_path}: could not read changes: "
           f"{error!r}", file=sys.stderr)
     sys.exit(5)
-problems = fixture_model.changes_problems(changes)
+try:
+    problems = fixture_model.changes_problems(changes)
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/fixture_model.py: changes "
+          f"judgement failed: {error!r}", file=sys.stderr)
+    sys.exit(6)
+if type(problems) is not list or not all(
+        type(problem) is str for problem in problems):
+    print(f"{sys.argv[1]}/fixture_model.py: changes "
+          f"problems are not a list of strings: "
+          f"{problems!r}", file=sys.stderr)
+    sys.exit(6)
 if problems:
     for problem in problems:
         print(f"{changes_path}: {problem}", file=sys.stderr)
@@ -1077,8 +1352,16 @@ PYEOF
                     "$pkg_dir/$base.changes" >&2
                 exit 1
                 ;;
+            6)
+                echo "fixture model does not model fixture" \
+                    "identity problems whole:" \
+                    "$SCRIPT_DIR/fixture_model.py; refusing" >&2
+                exit 1
+                ;;
             *)
-                echo "fixture identity check failed for $base" >&2
+                echo "fixture identity check failed for $base" \
+                    "(exit $identity_code) with fixture model" \
+                    "$SCRIPT_DIR/fixture_model.py; refusing" >&2
                 exit 1
                 ;;
         esac
@@ -1105,10 +1388,6 @@ PYEOF
             3<<'PYEOF' || multibuild_code=$?
 import sys
 
-sys.path.insert(0, sys.argv[1])
-import fixture_model
-import obs_model
-
 try:
     with open(sys.argv[2], "rb") as handle:
         data = handle.read()
@@ -1116,9 +1395,34 @@ except OSError as error:
     print(f"{sys.argv[2]}: could not read _multibuild: "
           f"{error!r}", file=sys.stderr)
     sys.exit(2)
-problems = fixture_model.multibuild_problems(
-    data, sys.argv[3].split(),
-    obs_model.parse_xml_document)
+sys.path.insert(0, sys.argv[1])
+try:
+    import fixture_model
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/fixture_model.py: could not "
+          f"import fixture model: {error!r}",
+          file=sys.stderr)
+    sys.exit(4)
+try:
+    import obs_model
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/obs_model.py: could not import "
+          f"harness model: {error!r}", file=sys.stderr)
+    sys.exit(5)
+try:
+    problems = fixture_model.multibuild_problems(
+        data, sys.argv[3].split(),
+        obs_model.parse_xml_document)
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/fixture_model.py: _multibuild "
+          f"judgement failed: {error!r}", file=sys.stderr)
+    sys.exit(4)
+if type(problems) is not list or not all(
+        type(problem) is str for problem in problems):
+    print(f"{sys.argv[1]}/fixture_model.py: _multibuild "
+          f"problems are not a list of strings: "
+          f"{problems!r}", file=sys.stderr)
+    sys.exit(4)
 for problem in problems:
     print(f"{sys.argv[2]}: {problem}", file=sys.stderr)
 sys.exit(1 if problems else 0)
@@ -1136,9 +1440,22 @@ PYEOF
                     "$multibuild_file" >&2
                 exit 1
                 ;;
+            4)
+                echo "fixture model does not model _multibuild" \
+                    "problems whole:" \
+                    "$SCRIPT_DIR/fixture_model.py; refusing" >&2
+                exit 1
+                ;;
+            5)
+                echo "harness model could not be imported:" \
+                    "$SCRIPT_DIR/obs_model.py; refusing" >&2
+                exit 1
+                ;;
             *)
                 echo "_multibuild validation failed" \
-                    "(exit $multibuild_code): $multibuild_file" >&2
+                    "(exit $multibuild_code) for" \
+                    "$multibuild_file with fixture model" \
+                    "$SCRIPT_DIR/fixture_model.py; refusing" >&2
                 exit 1
                 ;;
         esac
@@ -1247,16 +1564,23 @@ data = sys.stdin.buffer.read()
 # DOCTYPE, comment, processing instruction, CDATA, markup
 # declaration or namespace construct is modelled evidence.
 root, problem = obs_model.parse_xml_document(data)
-if problem:
-    if "DOCTYPE" in problem:
+if problem is not None:
+    if type(problem) is str and "DOCTYPE" in problem:
         print("result lookup returned a DOCTYPE document")
-    elif problem.startswith("is not valid XML"):
+    elif type(problem) is str and problem.startswith(
+            "is not valid XML"):
         print("result lookup returned unparsable XML")
     else:
         print("result lookup returned an unmodelled document")
     sys.exit(1)
+if root is None:
+    print("result lookup returned an unmodelled document")
+    sys.exit(1)
 waiting = obs_model.dod_waiting(root, packages, expect, allowed)
-if waiting is None:
+# Exact shape, never truthiness: a malformed falsy
+# non-None result is not payload-ready proof.
+if type(waiting) is not list or not all(
+        type(reason) is str for reason in waiting):
     print("result lookup returned an unmodelled document")
     sys.exit(1)
 if waiting:
@@ -1292,11 +1616,17 @@ expect = dict(
 packages = sys.argv[5:]
 data = sys.stdin.buffer.read()
 root, problem = obs_model.parse_xml_document(data)
-if problem:
+if problem is not None or root is None:
     print("result lookup returned an unmodelled document")
     sys.exit(1)
 results = obs_model.result_modelled(root, expect)
-if results is None or not packages \
+if type(results) is not list or not results or not all(
+        type(entry) is tuple and len(entry) == 2
+        and type(entry[1]) is dict
+        and all(type(status) is tuple and len(status) == 2
+                and type(status[0]) is str
+                for status in entry[1].values())
+        for entry in results) or not packages \
         or len(set(packages)) != len(packages):
     print("result lookup returned an unmodelled document")
     sys.exit(1)
@@ -1688,7 +2018,7 @@ with open(sys.argv[2], "rb") as body:
 # DOCTYPE, comment, processing instruction, CDATA, markup
 # declaration or namespace construct is modelled evidence.
 root, problem = obs_model.parse_xml_document(data)
-if problem:
+if problem is not None or root is None:
     sys.exit(1)
 # A document for another project, repository, arch, or
 # package (or naming none of them), an error anywhere in
@@ -1699,7 +2029,7 @@ expect = dict(
     project=sys.argv[3], repository=sys.argv[4],
     arch=sys.argv[5], package=sys.argv[6],
     backend=sys.argv[7])
-if not obs_model.buildinfo_modelled(root, expect):
+if obs_model.buildinfo_modelled(root, expect) is not True:
     sys.exit(1)
 if any(child.tag == "error" for child in root):
     sys.exit(1)

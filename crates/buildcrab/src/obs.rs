@@ -1463,6 +1463,25 @@ fn copy_tree_stripped(from: &Path, to: &Path, top_level: bool) -> Result<(), Str
     Ok(())
 }
 
+/// The distro identity macro family: every identity branch
+/// (continuation refusal, presence, apk/arch conflict, and
+/// the non-spec scheduler-macro consumption below) judges
+/// this one list, so a new identity marker cannot be
+/// silently missed by one branch. `distribution` is judged
+/// beside it where its value names a distro; the arch
+/// branch excepts `arch_linux`, which agrees with the arch
+/// proof.
+const IDENTITY_MACROS: &[&str] = &[
+    "suse_version",
+    "is_opensuse",
+    "leap_version",
+    "_vendor",
+    "sle_version",
+    "fedora",
+    "rhel",
+    "arch_linux",
+];
+
 /// Distros whose file-name stem alone proves nothing: the
 /// identity needs the Type/Binarytype proof in
 /// `distro_from_buildconfig_identity`, as with the Factory
@@ -1472,19 +1491,26 @@ const STEM_ONLY_DISTROS: &[&str] = &["arch", "archlinux", "alpine"];
 
 /// The distro a simple Type/Binarytype identity proof
 /// names: the file-name stem must agree with one of
-/// `aliases` (or name no modelled distro), and the result
-/// is always the `canonical` distro. A stem naming another
-/// modelled distro contradicts the proof.
+/// `aliases`, or be the exact worker spelling
+/// `.build.config` carrying no identity in its name, and
+/// the result is always the `canonical` distro. A stem
+/// naming another modelled distro, and any other
+/// unmodelled stem, contradicts the proof.
 fn simple_identity_distro(
     id: &str,
     canonical: &str,
     aliases: &[&str],
+    worker_spelling: bool,
     disagree: &dyn Fn() -> String,
 ) -> Result<DistroConfig, String> {
-    match DistroConfig::new(id).ok() {
-        Some(named) if !aliases.contains(&named.id()) => Err(disagree()),
-        _ => DistroConfig::new(canonical).map_err(|error| error.to_string()),
+    let stem_agrees = match DistroConfig::new(id).ok() {
+        Some(named) => aliases.contains(&named.id()),
+        None => worker_spelling,
+    };
+    if !stem_agrees {
+        return Err(disagree());
     }
+    DistroConfig::new(canonical).map_err(|error| error.to_string())
 }
 
 /// The distro a buildconfig names, from its file stem (`id`)
@@ -1523,21 +1549,20 @@ fn distro_from_buildconfig_identity(
     config: &buildcrab_backends::rpm::buildconfig::BuildConfig,
 ) -> Result<DistroConfig, String> {
     let macros = &config.macros;
+    // The exact worker filename, stem included, is the only
+    // noncanonical stem a proof may name a distro for; any
+    // other invalid stem is a named config whose name
+    // disagrees, never the worker spelling by default.
+    let worker_spelling =
+        id == ".build" && file.file_name().is_some_and(|name| name == ".build.config");
     // A continued identity definition has no single-line
     // value; it is present, not absent, and proves nothing
     // either way.
-    if [
-        "suse_version",
-        "is_opensuse",
-        "leap_version",
-        "_vendor",
-        "sle_version",
-        "fedora",
-        "rhel",
-        "distribution",
-    ]
-    .iter()
-    .any(|name| macros.is_defined(name) && macros.get(name).is_none())
+    if IDENTITY_MACROS
+        .iter()
+        .copied()
+        .chain(["distribution"])
+        .any(|name| macros.is_defined(name) && macros.get(name).is_none())
     {
         return Err(format!(
             "buildconfig {} macro identity disagrees with the distro \
@@ -1578,13 +1603,15 @@ fn distro_from_buildconfig_identity(
         || distribution.starts_with("openSUSE Leap ")
         || distribution.starts_with("openSUSE:Leap:");
     let distribution_other = [
-        "openSUSE", "SUSE", "Fedora", "Red Hat", "CentOS", "Debian", "Ubuntu", "Arch",
+        "openSUSE", "SUSE", "SLE", "Fedora", "Red Hat", "CentOS", "Debian", "Ubuntu", "Arch",
+        "Alpine",
     ]
     .iter()
     .any(|name| distribution.starts_with(name))
         && !distribution_tumbleweed
         && !distribution_leap;
     let distribution_arch = distribution.starts_with("Arch");
+    let distribution_alpine = distribution.starts_with("Alpine");
     let other_family = macros.is_defined("arch_linux")
         || plain_nonzero("sle_version")
         || plain_nonzero("fedora")
@@ -1697,18 +1724,7 @@ fn distro_from_buildconfig_identity(
         && (!distribution_leap
             || matches!(distribution, "openSUSE Leap" | "openSUSE:Leap")
             || distribution_leap_release.is_some());
-    let identity_macros_present = [
-        "suse_version",
-        "is_opensuse",
-        "leap_version",
-        "_vendor",
-        "sle_version",
-        "fedora",
-        "rhel",
-        "arch_linux",
-    ]
-    .iter()
-    .any(|name| macros.is_defined(name))
+    let identity_macros_present = IDENTITY_MACROS.iter().any(|name| macros.is_defined(name))
         || distribution_tumbleweed
         || distribution_leap
         || distribution_other;
@@ -1731,10 +1747,17 @@ fn distro_from_buildconfig_identity(
     let alpine = config.binary_type.as_deref() == Some("apk")
         || config.recipe_type.as_deref() == Some("apk");
     if alpine {
-        if identity_macros_present {
+        // Alpine distribution naming agrees with the apk
+        // proof; any other identity macro beside it
+        // contradicts, as in the arch branch below.
+        let alpine_conflict = IDENTITY_MACROS.iter().any(|name| macros.is_defined(name))
+            || distribution_tumbleweed
+            || distribution_leap
+            || (distribution_other && !distribution_alpine);
+        if alpine_conflict {
             return Err(disagree());
         }
-        return simple_identity_distro(id, "alpine", &["alpine"], &disagree);
+        return simple_identity_distro(id, "alpine", &["alpine"], worker_spelling, &disagree);
     }
     let archlinux = config.binary_type.as_deref() == Some("arch")
         || config.recipe_type.as_deref() == Some("arch");
@@ -1742,24 +1765,23 @@ fn distro_from_buildconfig_identity(
         // The arch_linux define and Arch distribution
         // naming agree with the arch proof; any other
         // identity macro beside it contradicts.
-        let arch_conflict = [
-            "suse_version",
-            "is_opensuse",
-            "leap_version",
-            "_vendor",
-            "sle_version",
-            "fedora",
-            "rhel",
-        ]
-        .iter()
-        .any(|name| macros.is_defined(name))
+        let arch_conflict = IDENTITY_MACROS
+            .iter()
+            .filter(|name| **name != "arch_linux")
+            .any(|name| macros.is_defined(name))
             || distribution_tumbleweed
             || distribution_leap
             || (distribution_other && !distribution_arch);
         if arch_conflict {
             return Err(disagree());
         }
-        return simple_identity_distro(id, "archlinux", &["arch", "archlinux"], &disagree);
+        return simple_identity_distro(
+            id,
+            "archlinux",
+            &["arch", "archlinux"],
+            worker_spelling,
+            &disagree,
+        );
     }
     let leap_distro = |release: Option<String>| {
         let distro = DistroConfig::new("openSUSE:Leap").map_err(|error| error.to_string())?;
@@ -1771,11 +1793,18 @@ fn distro_from_buildconfig_identity(
         }
     };
     let Some(named) = DistroConfig::new(id).ok() else {
-        if tumbleweed {
+        if worker_spelling && tumbleweed {
             return DistroConfig::new("openSUSE:Factory").map_err(|error| error.to_string());
         }
-        if leap {
+        if worker_spelling && leap {
             return leap_distro(leap_release);
+        }
+        if tumbleweed || leap {
+            // A complete tuple beside an unmodelled stem
+            // disagrees with that stem, as in the apk and
+            // arch branches; only absent proof is missing
+            // identity.
+            return Err(disagree());
         }
         return Err(format!(
             "buildconfig {} carries no modelled distro identity; refusing",
@@ -1815,7 +1844,10 @@ fn distro_from_buildconfig_identity(
         }
         return leap_distro(leap_release.or_else(|| stem_release.map(str::to_owned)));
     }
-    if tumbleweed || distribution_tumbleweed {
+    if tumbleweed || distribution_tumbleweed || leap {
+        // A claimed tuple beside a stem naming another
+        // distro disagrees, Leap included: the tuple names
+        // its own distro, never the stem's.
         return Err(disagree());
     }
     if !identity_macros_present || not_tumbleweed {
@@ -1972,10 +2004,18 @@ fn resolve_distro(
             BuildType::Arch => &["release"],
             _ => &[],
         };
-        if build_type != BuildType::Spec && settings.iter().any(|(key, _)| !applied.contains(key)) {
+        let unapplied: Vec<&str> = settings
+            .iter()
+            .map(|(key, _)| *key)
+            .filter(|key| !applied.contains(key))
+            .collect();
+        if build_type != BuildType::Spec && !unapplied.is_empty() {
+            // Name the setting keys, never their values: a
+            // buildflag value is untrusted config text.
             return Err(format!(
-                "buildconfig {} carries settings the {} backend does not understand; refusing",
+                "buildconfig {} carries settings ({}) the {} backend does not understand; refusing",
                 file.display(),
+                unapplied.join(", "),
                 build_type.name()
             ));
         }
@@ -2020,28 +2060,6 @@ fn macro_line_name(line: &str) -> Option<&str> {
     (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         .then_some(name)
 }
-
-/// Scheduler project/identity macros a non-spec buildconfig
-/// may carry: consumed by the identity proof, never
-/// travelling to a backend with no macro environment. A
-/// format whose scheduler config carries another such macro
-/// adds it here, not a branch in `buildconfig_settings`.
-const SCHEDULER_IDENTITY_MACROS: &[&str] = &[
-    "_project",
-    "_repository",
-    "_is_this_project",
-    "_is_in_project",
-    "arch_linux",
-    "vendor",
-    "_vendor",
-    "distribution",
-    "suse_version",
-    "is_opensuse",
-    "leap_version",
-    "sle_version",
-    "fedora",
-    "rhel",
-];
 
 /// Buildconfig directives as distro settings: only what the
 /// engine consumes travels. Solver and publishing directives
@@ -2205,6 +2223,17 @@ fn buildconfig_settings(
             // non-spec backend has no macro environment to
             // apply them to. Any other macro definition
             // refuses naming it, never dropped unverified.
+            // Scheduler extras beside the shared identity
+            // family: project/repository stamps and the
+            // unprefixed vendor/distribution naming.
+            const SCHEDULER_MACROS: &[&str] = &[
+                "_project",
+                "_repository",
+                "_is_this_project",
+                "_is_in_project",
+                "vendor",
+                "distribution",
+            ];
             for value in &values {
                 let trimmed = value.trim_start();
                 let dnl = trimmed.strip_prefix("%dnl").is_some_and(|rest| {
@@ -2217,7 +2246,8 @@ fn buildconfig_settings(
                 }
                 let name = macro_line_name(trimmed);
                 match name {
-                    Some(name) if SCHEDULER_IDENTITY_MACROS.contains(&name) => {}
+                    Some(name)
+                        if IDENTITY_MACROS.contains(&name) || SCHEDULER_MACROS.contains(&name) => {}
                     Some(name) => {
                         return Err(format!(
                             "buildconfig macro {name} is not modelled for the {} backend; refusing",
@@ -10747,6 +10777,33 @@ mod tests {
         let error =
             resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
         assert!(error.contains("identity"), "{error}");
+        // Alpine distribution naming agrees with the apk
+        // proof; Arch naming beside it refuses.
+        fs::write(
+            &dist,
+            "Binarytype: apk\nMacros:\n%distribution Alpine\n:Macros\n",
+        )
+        .unwrap();
+        let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+        let (distro, _) =
+            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap();
+        assert_eq!(distro.id(), "alpine");
+        fs::write(
+            &dist,
+            "Binarytype: apk\nMacros:\n%distribution Arch Linux\n:Macros\n",
+        )
+        .unwrap();
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        // A noncanonical stem beside the proof refuses: only
+        // the exact .build.config spelling is the worker.
+        let odd = dir.path().join("Ubuntu 24.04.conf");
+        fs::write(&odd, "Binarytype: apk\n").unwrap();
+        let args = parse_ok(&["--dist", odd.to_str().unwrap()]);
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
         // A Leap-naming distribution alone beside the apk
         // proof is rpm identity too and refuses, like
         // Tumbleweed/other distribution naming.
@@ -10842,6 +10899,34 @@ mod tests {
         let error =
             resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
         assert!(error.contains("identity"), "{error}");
+        // Alpine distribution naming beside the arch proof
+        // refuses, and a noncanonical stem is never the
+        // worker spelling.
+        fs::write(
+            &dist,
+            "Binarytype: arch\nMacros:\n%distribution Alpine\n:Macros\n",
+        )
+        .unwrap();
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        let odd = dir.path().join("Ubuntu 24.04.conf");
+        fs::write(&odd, "Binarytype: arch\n").unwrap();
+        let odd_args = parse_ok(&["--dist", odd.to_str().unwrap()]);
+        let error = resolve_distro(&odd_args, &env(dir.path()), BuildType::Arch, None, "x86_64")
+            .unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        // Settings the arch backend does not apply refuse
+        // naming the setting keys, never their values.
+        // (BuildFlags are judged by the shared validator
+        // before this check and refuse naming the flag,
+        // never its value: pinned in
+        // buildconfig_buildflags_validated_for_non_spec_backends.)
+        fs::write(&dist, "Type: arch\nOptflags: x86_64 -O2\n").unwrap();
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
+        assert!(error.contains("settings (optflags)"), "{error}");
+        assert!(!error.contains("-O2"), "{error}");
         fs::write(&dist, "Binarytype: arch\n%define demo_macro 1\n").unwrap();
         let error =
             resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
@@ -10970,7 +11055,8 @@ mod tests {
                 "Macros:\n%sle_version 150700\n:Macros\n",
                 false,
             ),
-            ("example", leap, true),
+            // A Leap tuple beside another stem disagrees.
+            ("example", leap, false),
             // The worker spelling carries no identity in its
             // stem: only a modelled tuple names a distro.
             (".build", tumbleweed, true),
@@ -11130,6 +11216,30 @@ mod tests {
                 "Macros:\n%suse_version 1600\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
                 false,
             ),
+            // Alpine/SLE distribution naming beside a claimed
+            // tuple is contradictory identity, and a
+            // noncanonical stem beside a proof is a named
+            // config, never the worker spelling.
+            (
+                "openSUSE:Factory",
+                "Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%distribution Alpine 3.20\n:Macros\n",
+                false,
+            ),
+            (
+                "openSUSE:Leap:16.0",
+                "Macros:\n%suse_version 1600\n%is_opensuse 1\n%leap_version 1600\n%_vendor suse\n%distribution SLE 15\n:Macros\n",
+                false,
+            ),
+            ("Ubuntu 24.04", tumbleweed, false),
+            ("Ubuntu 24.04", leap, false),
+            // A continued arch_linux definition proves
+            // nothing beside the arch proof, unlike the
+            // plain define that agrees with it.
+            (
+                "archlinux",
+                "Binarytype: arch\nMacros:\n%arch_linux 1 \\\n2\n:Macros\n",
+                false,
+            ),
             // Partial identity macros prove nothing either way:
             // a Tumbleweed version alone under a Leap stem, a
             // Leap version alone under a Leap stem, a lone
@@ -11153,11 +11263,41 @@ mod tests {
             ),
         ] {
             let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
-            let result = distro_from_buildconfig_identity(stem, Path::new("dist.conf"), &config);
+            let file = if stem == ".build" {
+                ".build.config"
+            } else {
+                "dist.conf"
+            };
+            let result = distro_from_buildconfig_identity(stem, Path::new(file), &config);
             assert_eq!(result.is_ok(), ok, "{stem} {text:?}: {result:?}");
             if !ok {
-                assert!(result.unwrap_err().contains("identity"));
+                let error = result.unwrap_err();
+                assert!(error.contains("identity"), "{error}");
+                if stem == "Ubuntu 24.04" {
+                    // A complete tuple beside an unmodelled
+                    // stem disagrees; it is not absent proof.
+                    assert!(error.contains("disagrees"), "{error}");
+                    assert!(!error.contains("no modelled"), "{error}");
+                }
             }
+        }
+        // The worker spelling is the exact `.build.config`
+        // filename: the same `.build` stem under `.build.conf`
+        // is a named config, so a complete tuple or an
+        // apk/arch proof beside it disagrees instead of
+        // naming a distro. `.build.config` is the positive
+        // control.
+        for text in [tumbleweed, leap, "Binarytype: apk\n", "Binarytype: arch\n"] {
+            let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
+            let error =
+                distro_from_buildconfig_identity(".build", Path::new(".build.conf"), &config)
+                    .unwrap_err();
+            assert!(error.contains("disagrees"), "{text:?}: {error}");
+            assert!(
+                distro_from_buildconfig_identity(".build", Path::new(".build.config"), &config,)
+                    .is_ok(),
+                "{text:?}"
+            );
         }
         // The Leap tuple names the distro, with the release
         // only where proven: leap_version or a Leap-naming
@@ -11194,21 +11334,26 @@ mod tests {
             ),
         ] {
             let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
-            let distro =
-                distro_from_buildconfig_identity(stem, Path::new("dist.conf"), &config).unwrap();
+            let file = if stem == ".build" {
+                ".build.config"
+            } else {
+                "dist.conf"
+            };
+            let distro = distro_from_buildconfig_identity(stem, Path::new(file), &config).unwrap();
             assert_eq!(distro.id(), "openSUSE:Leap", "{stem} {text:?}");
             assert_eq!(distro.release(), release, "{stem} {text:?}");
         }
         // The file path still feeds the stem through: a
-        // colon-free name with Leap macros resolves, and the
+        // colon-free name beside the Leap tuple disagrees
+        // (the tuple names Leap, never the stem), and the
         // same name with partial identity macros refuses.
         let dir = tempfile::tempdir().unwrap();
         let dist = dir.path().join("example.conf");
         fs::write(&dist, leap).unwrap();
         let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
-        let (distro, _) =
-            resolve_distro(&args, &env(dir.path()), BuildType::Spec, None, "x86_64").unwrap();
-        assert_eq!(distro.id(), "example");
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Spec, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
         fs::write(&dist, "Macros:\n%_vendor suse\n:Macros\n").unwrap();
         let error =
             resolve_distro(&args, &env(dir.path()), BuildType::Spec, None, "x86_64").unwrap_err();

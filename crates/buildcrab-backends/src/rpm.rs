@@ -3518,6 +3518,17 @@ mod tests {
         // named like this package does not apply, and this
         // package with a flavor does.
         assert!(plan(&named("useccache:other:demo")).is_ok());
+        // excludebuild is package[:flavor] too, flavor-scoped
+        // under the rpm policy: naming this package bare
+        // excludes it, naming it with a flavor does not,
+        // empty segments are malformed, another package
+        // does not apply.
+        assert!(plan(&named("excludebuild:other")).is_ok());
+        assert!(plan(&named("excludebuild:other:demo")).is_ok());
+        assert!(plan(&named("excludebuild:demo")).is_err());
+        assert!(plan(&named("excludebuild:demo:flavor")).is_ok());
+        assert!(plan(&named("excludebuild:demo:")).is_err());
+        assert!(plan(&named("excludebuild::flavor")).is_err());
         assert!(plan(&named("useccache:demo:other")).is_err());
         // A known flag name with a malformed value refuses
         // naming the flag instead of passing on the name alone:

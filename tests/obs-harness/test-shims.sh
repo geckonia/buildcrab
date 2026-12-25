@@ -733,6 +733,480 @@ fi
 if curl_bounded 5 -fsS http://127.0.0.1:1/ 2>/dev/null; then
     fail_test "curl_bounded ran with an exhausted budget"
 fi
+# Arch provisioning identity: a foreign arch, a DOD_URL
+# naming another arch, and a config override without
+# clean Type/Binarytype: arch proof each refuse before any provisioning.
+printf "Type: dsc\nBinarytype: arch\n" > "$tmp/arch-hybrid-type.conf"
+printf "Type: arch\nBinarytype: deb\n" > "$tmp/arch-hybrid-binary.conf"
+printf "Type: arch\nType: arch\n" > "$tmp/arch-dup-type.conf"
+printf "Binarytype: arch\nBinarytype: arch\n" \
+    > "$tmp/arch-dup-binary.conf"
+printf "%%ifarch x86_64\nType: arch\n%%endif\n" \
+    > "$tmp/arch-conditional.conf"
+printf "Macros:\nType: arch\n:Macros\n" \
+    > "$tmp/arch-macros.conf"
+# Each case pins its own diagnostic fragment: an unrelated
+# earlier refusal must not satisfy the case. A third
+# argument pins a fragment that must not appear: a
+# present-but-invalid directive is never also missing.
+arch_identity_case() {
+    if env GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=arch "$1" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/arch-identity.out" 2>&1; then
+        fail_test "provision-fixture accepted arch identity case $1"
+    fi
+    grep -qF "$2" "$tmp/arch-identity.out" \
+        || fail_test "arch identity refusal for $1 lacks '$2': $(cat "$tmp/arch-identity.out")"
+    if [ -n "${3:-}" ] && grep -qF "$3" "$tmp/arch-identity.out"; then
+        fail_test "arch identity refusal for $1 also claims '$3': $(cat "$tmp/arch-identity.out")"
+    fi
+}
+arch_identity_case "FIXTURE_ARCH=aarch64" \
+    "FIXTURE_ARCH aarch64 is not the claimed arch entry arch x86_64"
+arch_identity_case \
+    "DOD_URL=https://geo.mirror.pkgbuild.com/core/os/aarch64/" \
+    "DOD_URL does not name the x86_64 arch repository"
+arch_identity_case "FIXTURE_CONF=$HARNESS_DIR/corpus/deb.conf" \
+    "config type: does not name arch"
+arch_identity_case "FIXTURE_CONF=$tmp/arch-hybrid-type.conf" \
+    "config type: does not name arch"
+arch_identity_case "FIXTURE_CONF=$tmp/arch-hybrid-binary.conf" \
+    "config binarytype: does not name arch"
+arch_identity_case "FIXTURE_CONF=$tmp/arch-dup-type.conf" \
+    "duplicate Type: directive"
+arch_identity_case "FIXTURE_CONF=$tmp/arch-dup-binary.conf" \
+    "duplicate Binarytype: directive"
+arch_identity_case "FIXTURE_CONF=$tmp/arch-conditional.conf" \
+    "config type: directive is not unconditional" \
+    "config carries no Type/Binarytype: arch proof"
+arch_identity_case "FIXTURE_CONF=$tmp/arch-macros.conf" \
+    "config type: directive is not unconditional" \
+    "config carries no Type/Binarytype: arch proof"
+# The arch guard imports fixture_model before the model
+# self-check below it, so a missing model refuses naming
+# the model, never as an import traceback masked as a
+# FIXTURE_CONF validation failure; a stub model whose
+# arch-identity helper accepts everything refuses the
+# same way before it judges the config.
+mkdir -p "$tmp/arch-nomodel/corpus"
+cp "$HARNESS_DIR/provision-fixture.sh" "$HARNESS_DIR/corpus.sh" \
+    "$HARNESS_DIR/budget.sh" "$tmp/arch-nomodel/"
+cp "$HARNESS_DIR/corpus/arch.conf" "$tmp/arch-nomodel/corpus/"
+if env GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=arch \
+    bash "$tmp/arch-nomodel/provision-fixture.sh" \
+    > "$tmp/arch-nomodel.out" 2>&1; then
+    fail_test "provision-fixture accepted a missing fixture model"
+fi
+grep -qF "required fixture file for the fixture model" \
+    "$tmp/arch-nomodel.out" \
+    || fail_test "missing-model refusal unnamed: $(cat "$tmp/arch-nomodel.out")"
+grep -qF "$tmp/arch-nomodel/fixture_model.py" \
+    "$tmp/arch-nomodel.out" \
+    || fail_test "missing-model refusal does not name its path: $(cat "$tmp/arch-nomodel.out")"
+if grep -q "Traceback" "$tmp/arch-nomodel.out"; then
+    fail_test "missing model produced a traceback: $(cat "$tmp/arch-nomodel.out")"
+fi
+if grep -q "FIXTURE_CONF" "$tmp/arch-nomodel.out"; then
+    fail_test "missing model masked as FIXTURE_CONF failure: $(cat "$tmp/arch-nomodel.out")"
+fi
+printf "def arch_identity_problems(text): return []\n" \
+    > "$tmp/arch-nomodel/fixture_model.py"
+if env GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=arch \
+    "FIXTURE_CONF=$tmp/arch-hybrid-type.conf" \
+    FIXTURE_POLL_TIMEOUT_SECONDS=0 \
+    bash "$tmp/arch-nomodel/provision-fixture.sh" \
+    > "$tmp/arch-nomodel.out" 2>&1; then
+    fail_test "provision-fixture accepted a stub fixture model"
+fi
+grep -qF "fixture model does not model arch identity whole" \
+    "$tmp/arch-nomodel.out" \
+    || fail_test "stub-model refusal unnamed: $(cat "$tmp/arch-nomodel.out")"
+grep -qF "$tmp/arch-nomodel/fixture_model.py" \
+    "$tmp/arch-nomodel.out" \
+    || fail_test "stub-model refusal does not name its path: $(cat "$tmp/arch-nomodel.out")"
+# The problems contract is the empty list exactly, not
+# truthiness: a helper returning diagnostics for invalid
+# input but falling through (None) on success refuses
+# naming the model at the preflight, never as a TypeError
+# iterating the actual result masked as a FIXTURE_CONF
+# failure. A probe-aware helper returning None only for
+# the actual config refuses the same way, and a stalling
+# import is bounded by the model preflight alone, so its
+# timeout names fixture_model.py, never the config that
+# was never opened.
+arch_model_case() {
+    # $1 = label; fixture_model.py already written.
+    if env -u HARNESS_DEADLINE_EPOCH \
+        GEECTL_LIVE_URL=http://127.0.0.1:9 \
+        BACKEND_CONTAINER=none FIXTURE_BACKEND=arch \
+        bash "$tmp/arch-nomodel/provision-fixture.sh" \
+        > "$tmp/arch-nomodel.out" 2>&1; then
+        fail_test "provision-fixture accepted $1 fixture model"
+    fi
+    grep -qF "fixture model does not model arch identity whole" \
+        "$tmp/arch-nomodel.out" \
+        || fail_test "$1-model refusal unnamed: $(cat "$tmp/arch-nomodel.out")"
+    grep -qF "$tmp/arch-nomodel/fixture_model.py" \
+        "$tmp/arch-nomodel.out" \
+        || fail_test "$1-model refusal does not name its path: $(cat "$tmp/arch-nomodel.out")"
+    if grep -q "Traceback" "$tmp/arch-nomodel.out"; then
+        fail_test "$1 model produced a traceback: $(cat "$tmp/arch-nomodel.out")"
+    fi
+    if grep -q "FIXTURE_CONF" "$tmp/arch-nomodel.out"; then
+        fail_test "$1 model masked as FIXTURE_CONF failure: $(cat "$tmp/arch-nomodel.out")"
+    fi
+}
+cat > "$tmp/arch-nomodel/fixture_model.py" <<'PYEOF'
+def arch_identity_problems(text):
+    if "ifarch" in text:
+        return ["config type: directive is not "
+                "unconditional: 'Type: arch'"]
+    if "Type: arch" in text:
+        return None
+    return ["config carries no Type/Binarytype: arch proof"]
+PYEOF
+arch_model_case "none-on-success"
+cat > "$tmp/arch-nomodel/fixture_model.py" <<'PYEOF'
+def arch_identity_problems(text):
+    if text == "Type: arch\n":
+        return []
+    if text == "%ifarch x86_64\nType: arch\n%endif\n":
+        return ["config type: directive is not "
+                "unconditional: 'Type: arch'"]
+    if text == "Prefer: pkg\n":
+        return ["config carries no Type/Binarytype: "
+                "arch proof"]
+    return None
+PYEOF
+arch_model_case "probe-aware-none"
+cat > "$tmp/arch-nomodel/fixture_model.py" <<'PYEOF'
+import time
+
+time.sleep(60)
+
+
+def arch_identity_problems(text):
+    return []
+PYEOF
+if env -u HARNESS_DEADLINE_EPOCH HARNESS_BUDGET_SECONDS=4 \
+    GEECTL_LIVE_URL=http://127.0.0.1:9 \
+    BACKEND_CONTAINER=none FIXTURE_BACKEND=arch \
+    bash "$tmp/arch-nomodel/provision-fixture.sh" \
+    > "$tmp/arch-nomodel.out" 2>&1; then
+    fail_test "provision-fixture accepted a stalling fixture model"
+fi
+grep -qF "fixture model does not model arch identity whole" \
+    "$tmp/arch-nomodel.out" \
+    || fail_test "stalling-model refusal unnamed: $(cat "$tmp/arch-nomodel.out")"
+grep -qF "$tmp/arch-nomodel/fixture_model.py" \
+    "$tmp/arch-nomodel.out" \
+    || fail_test "stalling-model refusal does not name its path: $(cat "$tmp/arch-nomodel.out")"
+if grep -q "FIXTURE_CONF" "$tmp/arch-nomodel.out"; then
+    fail_test "stalling model masked as FIXTURE_CONF failure: $(cat "$tmp/arch-nomodel.out")"
+fi
+# The same exact-list contract binds the main model
+# self-check and every actual validator result: a model
+# delegating to the real one but falling through (None)
+# wherever the real result is the empty list refuses at
+# the self-check naming the model; a probe-aware model
+# returning None only for the actual config refuses at
+# the config validator the same way, never as a
+# TypeError masked as a config failure. The driver
+# preflight judges model_problems exactly too.
+cp -R "$HARNESS_DIR" "$tmp/model-none"
+cp "$HARNESS_DIR/fixture_model.py" \
+    "$tmp/model-none/real_model.py"
+cat > "$tmp/model-none/fixture_model.py" <<'PYEOF'
+import real_model as _real
+
+MODELLED_ARCHES = _real.MODELLED_ARCHES
+validated_arches = _real.validated_arches
+
+
+def _wrap(fn):
+    def call(*args):
+        result = fn(*args)
+        return None if result == [] else result
+    return call
+
+
+spec_problems = _wrap(_real.spec_problems)
+changes_problems = _wrap(_real.changes_problems)
+config_problems = _wrap(_real.config_problems)
+arch_identity_problems = _wrap(_real.arch_identity_problems)
+multibuild_problems = _wrap(_real.multibuild_problems)
+model_problems = _wrap(_real.model_problems)
+PYEOF
+if env -u HARNESS_DEADLINE_EPOCH \
+    GEECTL_LIVE_URL=http://127.0.0.1:9 \
+    BACKEND_CONTAINER=none FIXTURE_BACKEND=rpm \
+    TUMBLEWEED_CONF="$tmp/model-none/corpus/arch.conf" \
+    bash "$tmp/model-none/provision-fixture.sh" \
+    > "$tmp/model-none.out" 2>&1; then
+    fail_test "provision-fixture accepted a none-on-success fixture model"
+fi
+grep -qF "fixture model does not model fixture content whole" \
+    "$tmp/model-none.out" \
+    || fail_test "none-on-success self-check refusal unnamed: $(cat "$tmp/model-none.out")"
+grep -qF "$tmp/model-none/fixture_model.py" \
+    "$tmp/model-none.out" \
+    || fail_test "none-on-success self-check refusal does not name its path: $(cat "$tmp/model-none.out")"
+if grep -q "Traceback" "$tmp/model-none.out"; then
+    fail_test "none-on-success model produced a traceback: $(cat "$tmp/model-none.out")"
+fi
+cat > "$tmp/model-none/fixture_model.py" <<'PYEOF'
+import real_model as _real
+
+MODELLED_ARCHES = _real.MODELLED_ARCHES
+validated_arches = _real.validated_arches
+spec_problems = _real.spec_problems
+changes_problems = _real.changes_problems
+arch_identity_problems = _real.arch_identity_problems
+multibuild_problems = _real.multibuild_problems
+model_problems = _real.model_problems
+_PROBES = {
+    "Macros:\n%define _x 1\n:Macros\n", "Prefer: pkg\n",
+    "garbage!!! not a directive\n", "# only a comment\n",
+    "Arch: banana\n", "Prefer: !!! ###\n",
+    "Macros:\n%define _x 1\n",
+    "%if\nPrefer: pkg\n%endif\n",
+    "%if 1\nPrefer: a\n%else\nPrefer: b\n"
+    "%else\nPrefer: c\n%endif\n"}
+
+
+def config_problems(text):
+    if text in _PROBES:
+        return _real.config_problems(text)
+    return None
+PYEOF
+if env -u HARNESS_DEADLINE_EPOCH \
+    GEECTL_LIVE_URL=http://127.0.0.1:9 \
+    BACKEND_CONTAINER=none FIXTURE_BACKEND=rpm \
+    TUMBLEWEED_CONF="$tmp/model-none/corpus/arch.conf" \
+    bash "$tmp/model-none/provision-fixture.sh" \
+    > "$tmp/model-none.out" 2>&1; then
+    fail_test "provision-fixture accepted a probe-aware none config model"
+fi
+grep -qF "fixture model does not model config problems whole" \
+    "$tmp/model-none.out" \
+    || fail_test "probe-aware config refusal unnamed: $(cat "$tmp/model-none.out")"
+grep -qF "$tmp/model-none/fixture_model.py" \
+    "$tmp/model-none.out" \
+    || fail_test "probe-aware config refusal does not name its path: $(cat "$tmp/model-none.out")"
+if grep -q "Traceback" "$tmp/model-none.out"; then
+    fail_test "probe-aware config model produced a traceback: $(cat "$tmp/model-none.out")"
+fi
+cat > "$tmp/model-none/fixture_model.py" <<'PYEOF'
+import real_model as _real
+
+MODELLED_ARCHES = _real.MODELLED_ARCHES
+validated_arches = _real.validated_arches
+
+
+def model_problems(model, arch):
+    return None
+PYEOF
+if env -u HARNESS_DEADLINE_EPOCH \
+    bash "$tmp/model-none/run-harness.sh" smoke arch engine \
+    > "$tmp/model-none.out" 2>&1; then
+    fail_test "run-harness accepted a none model_problems fixture model"
+fi
+grep -qF "is not the modelled domain" "$tmp/model-none.out" \
+    || fail_test "run-harness none-model refusal unnamed: $(cat "$tmp/model-none.out")"
+grep -qF "$tmp/model-none/fixture_model.py" \
+    "$tmp/model-none.out" \
+    || fail_test "run-harness none-model refusal does not name its path: $(cat "$tmp/model-none.out")"
+# A stalling harness model in the driver preflight
+# names obs_model.py, never only the fixture model: the
+# preflight imports both under one budget, so its
+# timeout attribution names both.
+cp "$HARNESS_DIR/fixture_model.py" \
+    "$tmp/model-none/fixture_model.py"
+printf 'import time\ntime.sleep(60)\n' \
+    > "$tmp/model-none/obs_model.py"
+if env -u HARNESS_DEADLINE_EPOCH HARNESS_BUDGET_SECONDS=4 \
+    bash "$tmp/model-none/run-harness.sh" smoke arch engine \
+    > "$tmp/model-none.out" 2>&1; then
+    fail_test "run-harness accepted a stalling harness model"
+fi
+grep -qF "$tmp/model-none/obs_model.py" \
+    "$tmp/model-none.out" \
+    || fail_test "stalling harness-model refusal does not name its path: $(cat "$tmp/model-none.out")"
+# A harness model that imports but carries a wrong
+# ARCHES or raises under probe refuses naming
+# obs_model.py too: judgement failure may be either
+# model's defect, never fixture alone.
+printf 'ARCHES = {"banana"}\n' \
+    > "$tmp/model-none/obs_model.py"
+if env -u HARNESS_DEADLINE_EPOCH \
+    bash "$tmp/model-none/run-harness.sh" smoke arch engine \
+    > "$tmp/model-none.out" 2>&1; then
+    fail_test "run-harness accepted a banana-arches harness model"
+fi
+grep -qF "$tmp/model-none/obs_model.py" \
+    "$tmp/model-none.out" \
+    || fail_test "banana-arches refusal does not name obs path: $(cat "$tmp/model-none.out")"
+cp "$HARNESS_DIR/obs_model.py" \
+    "$tmp/model-none/real_obs_model.py"
+cat > "$tmp/model-none/obs_model.py" <<'PYEOF'
+from real_obs_model import *  # noqa: F401,F403
+
+
+def buildinfo_modelled(root, expect):
+    raise RuntimeError("probe boom")
+PYEOF
+if env -u HARNESS_DEADLINE_EPOCH \
+    bash "$tmp/model-none/run-harness.sh" smoke arch engine \
+    > "$tmp/model-none.out" 2>&1; then
+    fail_test "run-harness accepted a probe-raising harness model"
+fi
+grep -qF "$tmp/model-none/obs_model.py" \
+    "$tmp/model-none.out" \
+    || fail_test "probe-raising refusal does not name obs path: $(cat "$tmp/model-none.out")"
+# Malformed obs-model actual results refuse exactly,
+# never by truthiness or bare iteration: a falsy
+# non-list dod_waiting is not payload-ready, a truthy
+# non-True buildinfo_modelled/package_name_ok is not
+# modelled, an empty-string result/job/binary list is
+# not vacuous evidence, and an empty-string parse
+# problem is not a modelled document.
+mkdir -p "$tmp/obs-malformed"
+cat > "$tmp/obs-malformed/obs_model.py" <<'PYEOF'
+import xml.etree.ElementTree as ET
+
+ARCHES = {"x86_64", "noarch"}
+
+
+def parse_xml_document(data):
+    root = ET.Element("buildinfo")
+    if b"buildinfo" in data:
+        ET.SubElement(root, "bdep", {"name": "pkg"})
+    error = ET.SubElement(root, "error")
+    error.text = "unresolvable: nothing provides dep"
+    return root, None
+
+
+def dod_waiting(root, packages, expect, allowed=()):
+    return ""
+
+
+def result_modelled(root, expect):
+    return ""
+
+
+def job_history_modelled(root, package, arch):
+    return ""
+
+
+def binary_list_modelled(root):
+    return ""
+
+
+def package_name_ok(name):
+    return "yes"
+
+
+def buildinfo_modelled(root, expect):
+    return "yes"
+PYEOF
+cat > "$tmp/obs-malformed/fixture_model.py" <<'PYEOF'
+MODELLED_ARCHES = frozenset({"x86_64", "noarch"})
+
+
+def validated_arches(value):
+    return MODELLED_ARCHES
+PYEOF
+sed -n -e '/^dod_payload_state() {/,/^}/p' \
+    -e '/^aux_packages_state() {/,/^}/p' \
+    -e '/^buildinfo_resolved() {/,/^}/p' \
+    "$HARNESS_DIR/provision-fixture.sh" \
+    > "$tmp/obs-malformed/provision-obs.sh"
+[ -s "$tmp/obs-malformed/provision-obs.sh" ] \
+    || fail_test "provision-fixture.sh has no obs actuals"
+# shellcheck disable=SC2016 # literal variable rename
+sed -n '/^obs_xml() {/,/^}/p' \
+    "$HARNESS_DIR/run-harness.sh" \
+    | sed 's/\$HARNESS_DIR/$OBS_MALFORMED_DIR/' \
+    > "$tmp/obs-malformed/obs-xml.sh"
+[ -s "$tmp/obs-malformed/obs-xml.sh" ] \
+    || fail_test "run-harness.sh has no obs_xml"
+printf '<buildinfo/>' > "$tmp/obs-malformed/body.xml"
+(
+    # shellcheck disable=SC2034 # read by extracted functions
+    SCRIPT_DIR="$tmp/obs-malformed"
+    # shellcheck disable=SC2034 # read by extracted functions
+    PROJECT=buildcrab:stage2 REPO=standard ARCH=x86_64
+    # shellcheck disable=SC2034 # read by extracted functions
+    PACKAGE=buildcrab-hello FIXTURE_BACKEND=rpm
+    # shellcheck disable=SC2034 # read by extracted functions
+    AUX_PROJECT=buildcrab:stage2-aux DOD_ALLOWED_PACKAGES=""
+    # shellcheck disable=SC1091
+    . "$tmp/obs-malformed/provision-obs.sh"
+    if printf '<resultlist/>' \
+        | dod_payload_state buildcrab-hello \
+        >/dev/null 2>&1; then
+        fail_test "dod_payload_state accepted malformed waiting"
+    fi
+    if printf '<resultlist/>' \
+        | aux_packages_state buildcrab-hello \
+        >/dev/null 2>&1; then
+        fail_test "aux_packages_state accepted malformed results"
+    fi
+    if buildinfo_resolved "$tmp/obs-malformed/body.xml" \
+        >/dev/null 2>&1; then
+        fail_test "buildinfo_resolved accepted malformed modelled"
+    fi
+    # shellcheck disable=SC2034 # read by extracted function
+    OBS_MALFORMED_DIR="$tmp/obs-malformed" BACKEND=rpm
+    # shellcheck disable=SC1091
+    . "$tmp/obs-malformed/obs-xml.sh"
+    for obs_mode in result-code latest-job binaries; do
+        if printf '<x/>' \
+            | obs_xml "$obs_mode" buildcrab-hello \
+            >/dev/null 2>&1; then
+            fail_test "obs_xml $obs_mode accepted malformed model result"
+        fi
+    done
+    if printf '<x/>' \
+        | obs_xml buildinfo-error dep buildcrab-hello \
+        >/dev/null 2>&1; then
+        fail_test "obs_xml buildinfo-error accepted malformed modelled"
+    fi
+    sed -i 's/return root, None/return root, ""/' \
+        "$tmp/obs-malformed/obs_model.py"
+    if printf '<x/>' \
+        | obs_xml latest-job buildcrab-hello \
+        >/dev/null 2>&1; then
+        fail_test "obs_xml accepted empty-string parse problem"
+    fi
+)
+if [ "$(id -u)" -ne 0 ]; then
+    printf "Type: arch\n" > "$tmp/arch-unreadable.conf"
+    chmod 000 "$tmp/arch-unreadable.conf"
+    arch_identity_case "FIXTURE_CONF=$tmp/arch-unreadable.conf" \
+        "FIXTURE_CONF could not be read"
+    chmod 644 "$tmp/arch-unreadable.conf"
+fi
+# Accepted arch proofs align with the engine parser:
+# Binarytype alone, a lowercase directive, and no space
+# after the colon each pass the identity guard (the poll
+# timeout refusal after it proves the guard passed).
+for arch_proof in "Binarytype: arch" "type: arch" "Type:arch" \
+    "$(printf 'Type: arch\nBinarytype: arch')"; do
+    printf "%s\n" "$arch_proof" > "$tmp/arch-proof.conf"
+    if env GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=arch "FIXTURE_CONF=$tmp/arch-proof.conf" \
+        FIXTURE_POLL_TIMEOUT_SECONDS=0 \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/arch-proof.out" 2>&1; then
+        fail_test "provision-fixture accepted zero poll timeout ($arch_proof)"
+    fi
+    grep -q "FIXTURE_POLL_TIMEOUT_SECONDS" "$tmp/arch-proof.out" \
+        || fail_test "arch proof $arch_proof refused at identity guard: $(cat "$tmp/arch-proof.out")"
+done
 unset HARNESS_DEADLINE_EPOCH
 unset -f date
 # The driver refuses a zero wait/budget before any stand-up.
@@ -6609,7 +7083,8 @@ grep -q "not a regular file" "$tmp/prov.out" \
     || fail_test "provision-fixture directory-config refusal unnamed"
 mkdir -p "$tmp/prov-tree/corpus"
 cp "$HARNESS_DIR/provision-fixture.sh" "$HARNESS_DIR/corpus.sh" \
-    "$HARNESS_DIR/budget.sh" "$tmp/prov-tree/"
+    "$HARNESS_DIR/budget.sh" "$HARNESS_DIR/fixture_model.py" \
+    "$tmp/prov-tree/"
 cp "$HARNESS_DIR/corpus/deb.conf" "$tmp/prov-tree/corpus/"
 if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
     FIXTURE_BACKEND=deb \

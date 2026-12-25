@@ -160,41 +160,101 @@ esac
 default_budget="$(tier_budget_seconds "$TIER")"
 WAIT_TIMEOUT_SECONDS="${WAIT_TIMEOUT_SECONDS:-$default_wait}"
 WAIT_POLL_SECONDS="${WAIT_POLL_SECONDS:-$default_poll}"
-# The shared fixture validator and the fixture arch are
-# probed before any evidence is judged, standalone too:
-# a stub validated_arches widening the domain (src,
-# banana) or a FIXTURE_ARCH outside the modelled binary
-# arches fails here, never widens a check downstream.
-if ! python3 /dev/fd/3 "$HARNESS_DIR" "$ARCH" 3<<'PYEOF'
-import sys
-
-sys.path.insert(0, sys.argv[1])
-import fixture_model as fm
-import obs_model
-
-arches = fm.validated_arches(obs_model.ARCHES)
-if arches is None or sys.argv[2] not in arches \
-        or sys.argv[2] in ("noarch", "src"):
-    sys.exit(1)
-for bad in ("x86_64", set(fm.MODELLED_ARCHES) | {"src"},
-            set(fm.MODELLED_ARCHES) | {"banana"},
-            set(fm.MODELLED_ARCHES) - {"noarch"}):
-    if fm.validated_arches(bad) is not None:
-        sys.exit(1)
-if fm.model_problems(obs_model, sys.argv[2]):
-    sys.exit(1)
-PYEOF
-then
-    echo "run-harness: fixture model or arch $ARCH is not" \
-        "the modelled domain: $HARNESS_DIR/fixture_model.py" >&2
-    exit 1
-fi
 budget_positive_int WAIT_TIMEOUT_SECONDS "$WAIT_TIMEOUT_SECONDS" 86400 || exit 1
 budget_positive_int WAIT_POLL_SECONDS "$WAIT_POLL_SECONDS" 86400 || exit 1
 # The aggregate deadline every wait draws from; exported so
 # stand-up.sh and provision-fixture.sh share the same budget.
 unset HARNESS_DEADLINE_EPOCH
 budget_init "$default_budget" || exit 1
+# The shared fixture validator and the fixture arch are
+# probed before any evidence is judged, standalone too,
+# under the same aggregate budget: a stub
+# validated_arches widening the domain (src, banana), a
+# FIXTURE_ARCH outside the modelled binary arches, or a
+# model_problems falling through (None) instead of
+# returning the empty list fails here naming the model,
+# never widens a check downstream or stalls unbounded.
+preflight_code=0
+budget_run_bounded 30 python3 /dev/fd/3 \
+    "$HARNESS_DIR" "$ARCH" 3<<'PYEOF' || preflight_code=$?
+import sys
+
+sys.path.insert(0, sys.argv[1])
+try:
+    import fixture_model as fm
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/fixture_model.py: could not "
+          f"import fixture model: {error!r}",
+          file=sys.stderr)
+    sys.exit(1)
+try:
+    import obs_model
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/obs_model.py: could not import "
+          f"harness model: {error!r}", file=sys.stderr)
+    sys.exit(2)
+
+# Judgement failure exits 3: it may be either model's
+# defect (a wrong obs ARCHES or a raising obs parser
+# under probe, or a fixture validator misjudging), so
+# the refusal names both models, never fixture alone.
+try:
+    arches = fm.validated_arches(obs_model.ARCHES)
+    if arches is None or sys.argv[2] not in arches \
+            or sys.argv[2] in ("noarch", "src"):
+        sys.exit(3)
+    for bad in ("x86_64", set(fm.MODELLED_ARCHES) | {"src"},
+                set(fm.MODELLED_ARCHES) | {"banana"},
+                set(fm.MODELLED_ARCHES) - {"noarch"}):
+        if fm.validated_arches(bad) is not None:
+            sys.exit(3)
+    problems = fm.model_problems(obs_model, sys.argv[2])
+except SystemExit:
+    raise
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/fixture_model.py "
+          f"{sys.argv[1]}/obs_model.py: model judgement "
+          f"failed: {error!r}", file=sys.stderr)
+    sys.exit(3)
+if type(problems) is not list or not all(
+        type(problem) is str for problem in problems):
+    print(f"{sys.argv[1]}/fixture_model.py: model "
+          f"problems are not a list of strings: "
+          f"{problems!r}", file=sys.stderr)
+    sys.exit(3)
+if problems:
+    for problem in problems:
+        print(f"{sys.argv[1]}/obs_model.py: {problem}",
+              file=sys.stderr)
+    sys.exit(3)
+PYEOF
+case "$preflight_code" in
+    0) ;;
+    2)
+        echo "run-harness: harness model is not the" \
+            "modelled domain: $HARNESS_DIR/obs_model.py" >&2
+        exit 1
+        ;;
+    3)
+        echo "run-harness: fixture model, harness model," \
+            "or arch $ARCH is not the modelled domain:" \
+            "$HARNESS_DIR/fixture_model.py" \
+            "$HARNESS_DIR/obs_model.py" >&2
+        exit 1
+        ;;
+    124)
+        echo "run-harness: model preflight timed out" \
+            "with fixture model" \
+            "$HARNESS_DIR/fixture_model.py and harness" \
+            "model $HARNESS_DIR/obs_model.py; refusing" >&2
+        exit 1
+        ;;
+    *)
+        echo "run-harness: fixture model or arch $ARCH is not" \
+            "the modelled domain: $HARNESS_DIR/fixture_model.py" >&2
+        exit 1
+        ;;
+esac
 echo "run-harness: $TIER tier, aggregate budget ${HARNESS_BUDGET_SECONDS:-$default_budget}s, per-wait cap ${WAIT_TIMEOUT_SECONDS}s"
 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-buildcrab-stage2}"
 COMPOSE="${COMPOSE:-podman compose}"
@@ -276,14 +336,24 @@ data = sys.stdin.buffer.read()
 # DOCTYPE, comment, processing instruction, CDATA, markup
 # declaration or namespace construct is modelled evidence.
 root, problem = obs_model.parse_xml_document(data)
-if problem:
+if problem is not None or root is None:
     sys.exit(1)
 
+# Exact model-result shapes, never truthiness or bare
+# iteration: a malformed empty-string result iterates
+# empty and would baseline/record vacuous evidence.
 if mode == "result-code":
-    if not obs_model.package_name_ok(package):
+    if obs_model.package_name_ok(package) is not True:
         sys.exit(1)
     results = obs_model.result_modelled(root, expect)
-    if results is None:
+    if type(results) is not list or not results or not all(
+            type(entry) is tuple and len(entry) == 2
+            and type(entry[1]) is dict
+            and all(type(status) is tuple
+                    and len(status) == 2
+                    and type(status[0]) is str
+                    for status in entry[1].values())
+            for entry in results):
         sys.exit(1)
     for _attrs, statuses in results:
         if package in statuses:
@@ -292,14 +362,20 @@ if mode == "result-code":
 elif mode == "latest-job":
     jobs = obs_model.job_history_modelled(
         root, package, expect["arch"])
-    if jobs is None:
+    if type(jobs) is not list or not all(
+            type(job) is tuple and len(job) == 2
+            and type(job[0]) is int
+            and type(job[1]) is str for job in jobs):
         sys.exit(1)
     if jobs:
         endtime, code = max(jobs)
         print(f"{endtime} {code}")
 elif mode == "binaries":
     rows = obs_model.binary_list_modelled(root)
-    if rows is None:
+    if type(rows) is not list or not all(
+            type(row) is tuple and len(row) == 3
+            and all(type(field) is str for field in row)
+            for row in rows):
         sys.exit(1)
     print("\n".join(f"{name}\t{size}\t{mtime}"
                     for name, size, mtime in rows))
@@ -335,9 +411,9 @@ elif mode == "buildinfo-error":
     # unresolvable shape.
     errors = [child for child in root if child.tag == "error"]
     if (
-        not obs_model.buildinfo_modelled(
+        obs_model.buildinfo_modelled(
             root, dict(expect, package=dependent,
-                       backend=backend))
+                       backend=backend)) is not True
         or len(errors) != 1
         or any(child.tag in ("bdep", "dep", "pdep",
                              "preinstallimage")

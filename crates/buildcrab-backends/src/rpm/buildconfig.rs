@@ -910,6 +910,90 @@ RegistryURL: https://registry.opensuse.org\n\
     }
 
     #[test]
+    fn ifarch_macro_families_select_and_unknown_refuses() {
+        // %ix86/%arm are arch families, not literal arch
+        // names: every member selects, non-members take the
+        // else branch, and the negated form inverts.
+        let prefer = |text: &str, arch: &str| {
+            parse_buildconfig_for_arch(text, arch).map(|config| config.prefer)
+        };
+        for arch in ["i386", "i486", "i586", "i686"] {
+            assert_eq!(
+                prefer("%ifarch %ix86\nPrefer: a\n%else\nPrefer: b\n%endif\n", arch).unwrap(),
+                ["a"],
+                "%ix86 {arch}"
+            );
+            assert_eq!(
+                prefer(
+                    "%ifnarch %ix86\nPrefer: a\n%else\nPrefer: b\n%endif\n",
+                    arch
+                )
+                .unwrap(),
+                ["b"],
+                "%ifnarch %ix86 {arch}"
+            );
+        }
+        for arch in ["armv6l", "armv6hl", "armv7l", "armv7hl"] {
+            assert_eq!(
+                prefer("%ifarch %arm\nPrefer: a\n%else\nPrefer: b\n%endif\n", arch).unwrap(),
+                ["a"],
+                "%arm {arch}"
+            );
+            assert_eq!(
+                prefer("%ifnarch %arm\nPrefer: a\n%else\nPrefer: b\n%endif\n", arch).unwrap(),
+                ["b"],
+                "%ifnarch %arm {arch}"
+            );
+        }
+        for (text, arch, expected) in [
+            (
+                "%ifarch %ix86\nPrefer: a\n%else\nPrefer: b\n%endif\n",
+                "x86_64",
+                "b",
+            ),
+            (
+                "%ifarch %arm\nPrefer: a\n%else\nPrefer: b\n%endif\n",
+                "aarch64",
+                "b",
+            ),
+            // A family token in a longer list still selects.
+            (
+                "%ifarch aarch64 %ix86\nPrefer: a\n%else\nPrefer: b\n%endif\n",
+                "i686",
+                "a",
+            ),
+            (
+                "%ifarch %arm x86_64\nPrefer: a\n%else\nPrefer: b\n%endif\n",
+                "armv7hl",
+                "a",
+            ),
+            (
+                "%ifarch aarch64\nPrefer: a\n%elifarch %ix86\nPrefer: b\n%else\nPrefer: c\n%endif\n",
+                "i586",
+                "b",
+            ),
+        ] {
+            assert_eq!(prefer(text, arch).unwrap(), [expected], "{arch} {text:?}");
+        }
+        // An unmodelled %macro token refuses in every arch
+        // conditional form instead of reading as a literal
+        // arch name that never matches; the OS form is the
+        // same.
+        for text in [
+            "%ifarch %unknown\nPrefer: a\n%endif\n",
+            "%ifnarch %unknown\nPrefer: a\n%endif\n",
+            "%ifarch aarch64\nPrefer: a\n%elifarch %unknown\nPrefer: b\n%endif\n",
+            "%ifos %unknown\nPrefer: a\n%endif\n",
+        ] {
+            let error = prefer(text, "x86_64").unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{text:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn errors_never_echo_the_line() {
         for text in ["s3cr3tvalue\n", "S3cr3tvalue: x\n"] {
             let error = parse_buildconfig(text).unwrap_err();

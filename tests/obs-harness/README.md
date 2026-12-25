@@ -61,7 +61,12 @@ repository carries the Tumbleweed download element and
 builds the corpus runtime packages
 (`corpus/flatpak/runtime`, against the reduced Tumbleweed
 config), which then enter the main repository as
-aggregates. The aux project names are single-sourced in
+aggregates. The arch project config carries the
+`Release: <CI_CNT>.<B_CNT>` template: the engine stamps
+pkgrel with the scheduler incarnation while stock leaves
+the recipe pkgrel (openSUSE/obs-build#984), a named waived
+difference the comparator pins on the engine arm. The aux
+project names are single-sourced in
 `corpus.sh` (`backend_aux_project`). Project configs are
 `corpus/<backend>.conf` (`Type: dsc`/`arch`/`flatpak`;
 flatpak's is only the type/support lines, the Tumbleweed
@@ -396,7 +401,12 @@ is pinned per arm against the `_buildenv`
 release/bcnt/versrel the scheduler assigned, and only
 that verified stamp (rpm/arch release, flatpak suffix,
 deb `+stamp`) drops out of the comparison, so an engine
-rendering a stamp of its own choosing still diffs. The
+rendering a stamp of its own choosing still diffs. On
+arch the plain recipe pkgrel stock leaves in place of
+the stamp drops the same way (the parity-compat
+divergence), and the worker hostname in the collected
+`makepkg.conf` PACKAGER normalizes, since the worker
+container is recreated between arms. The
 `_statistics` download subtree is worker cache state
 between the arms, domain-checked per arm but not
 shape-compared. Meta and payload pair across arms by

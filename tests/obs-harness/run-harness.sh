@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Drive the OBS harness dual-run and compare the arms: the CI
-# entry point, usable locally with the same tiers.
+# Drive the OBS harness: CI runs the claimed entries
+# engine-only; locally the dual-run compares the arms and
+# is the proof that claims an entry. Same tiers both ways.
 #
 #   bash run-harness.sh smoke        # rpm, 3 tiny packages
 #   bash run-harness.sh full         # rpm whole corpus
@@ -31,7 +32,8 @@
 # box (parallel cargo build, warm download-on-demand and
 # container caches), never in CI. Neither tier is opt-in: a
 # tier that cannot run fails, it never skips. Both write
-# dualrun/dualrun-report.txt, the diff report artifact.
+# dualrun/dualrun-report.txt (the diff report in dual
+# mode, the engine shape report in engine mode).
 #
 # The same corpus runs sequentially on the same instance at the
 # same source revision: first the stock arm (capture shim
@@ -1700,8 +1702,9 @@ run_arm stock /usr/lib/build/build
 run_arm engine /harness/buildcrab
 
 echo "=== dual-run comparison ($BACKEND $TIER tier) ==="
-# The diff report artifact: promotion evidence for the full
-# tier, CI artifact for smoke. One section per package with
+# The diff report artifact: local dual-run evidence
+# (promotion evidence at the full tier). One section per
+# package with
 # the comparator verdict verbatim.
 REPORT="$HARNESS_DIR/dualrun/dualrun-report.txt"
 {

@@ -460,6 +460,13 @@ BACKEND_AUX_PROJECTS = {
     backend: descriptor["aux_project"]
     for backend, descriptor in BACKEND_DESCRIPTORS.items()
 }
+# Rpm variant projects (corpus.sh fixture_project): the
+# variant selects the corpus project identity, nothing else.
+VARIANT_PROJECTS = {
+    "tumbleweed": None,
+    "leap": "buildcrab:stage2-rpm-leap",
+    "factory-aarch64": "buildcrab:stage2-rpm-aarch64",
+}
 EXPECTED_REPOSITORY = "standard"
 EXPECTED_ARCH = "x86_64"
 # The fixture-variant identity table, mirroring corpus.sh
@@ -475,6 +482,18 @@ FIXTURE_VARIANTS = {
         "backends": frozenset(BACKEND_DESCRIPTORS),
         "default_arch": "x86_64",
         "arches": None,
+    },
+    # The rpm Leap 16.0 and Factory aarch64 claims (#62):
+    # rpm-only, each fixed to its claimed arch.
+    "leap": {
+        "backends": frozenset({"rpm"}),
+        "default_arch": "x86_64",
+        "arches": frozenset({"x86_64"}),
+    },
+    "factory-aarch64": {
+        "backends": frozenset({"rpm"}),
+        "default_arch": "aarch64",
+        "arches": frozenset({"aarch64"}),
     },
 }
 
@@ -892,10 +911,22 @@ def release_incarnation(release):
     a canonical int in range is unmodelled scheduler
     shape with counter None and compares exact.
     """
-    head, dot, rest = release.partition(".")
-    if dot and canonical_int(head, 1, 10**6) is not None \
-            and canonical_int(rest, 1, 10**6) is not None:
-        return int(head), rest
+    # Leap stamps a distro prefix before the counters
+    # (`lp160.<counter>.<bcnt>` from the spec: Release
+    # qualifier); the prefix is distro identity, the
+    # counters remain scheduler state.
+    parts = release.split(".")
+    if len(parts) == 3 and re.fullmatch(r"[a-z]+[0-9]+", parts[0]):
+        # The prefix is distro identity: only the Leap
+        # 16.0 stamp the corpus claims is modelled; any
+        # other prefix compares exact.
+        if parts[0] != "lp160":
+            return None, release
+        parts = parts[1:]
+    if len(parts) == 2 \
+            and canonical_int(parts[0], 1, 10**6) is not None \
+            and canonical_int(parts[1], 1, 10**6) is not None:
+        return int(parts[0]), parts[1]
     return None, release
 
 
@@ -915,11 +946,28 @@ def verified_stamp(release, stamp):
     )
 
 
-def normalized_rpm_name(name, stamp=None):
-    """Rpm filename with the verified stamp dropped."""
+def normalized_rpm_name(name, stamp=None,
+                        wrote_marker=False):
+    """Rpm filename with the verified stamp dropped.
+
+    A failed arm carries no _buildenv stamp to verify
+    against; a distro-prefixed scheduler incarnation
+    (lp160.counter.bcnt) is still scheduler state in a
+    Wrote marker, so it drops the same way -- but only
+    there: the caller names that surface explicitly
+    (wrote_marker, with no verified stamp), because a binary list must keep
+    requiring the verified stamp or two distinct
+    unstamped binaries collapse to one identity. A plain
+    counter.bcnt release without a stamp compares exact:
+    it is indistinguishable from a spec release.
+    """
     parsed = parse_rpm_filename(name)
-    if parsed is None or not verified_stamp(
-            parsed["release"], stamp):
+    if parsed is None or not (
+            verified_stamp(parsed["release"], stamp)
+            or (wrote_marker and stamp is None
+                and parsed["release"].startswith("lp160.")
+                and release_incarnation(parsed["release"])[0]
+                is not None)):
         return name
     return (
         f"{parsed['name']}-{parsed['version']}-incarnation"
@@ -1929,7 +1977,7 @@ RPMLINT_TIME_COLUMNS = (
     "   Fraction (in %)  Checked files"
 )
 RPMLINT_TIME_ROW_RE = re.compile(
-    r"    ([A-Za-z][A-Za-z0-9]*Check|TOTAL) +"
+    r"    ([A-Za-z][A-Za-z0-9]*|TOTAL) +"
     r"([0-9]+\.[0-9]) +([0-9]+\.[0-9])(?: +([0-9]+))? *"
 )
 
@@ -2525,6 +2573,10 @@ def url_ok(text):
 def vendor_ok(text):
     if text == "(none)":
         return True
+    # Leap stamps the plain vendor name; Factory stamps
+    # the obs:// project URL below.
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9 .'-]*", text):
+        return True
     parsed = parsed_url(text)
     return (
         parsed is not None
@@ -2663,13 +2715,21 @@ def meta_problems(text, filename, package, main_name=None):
         field("VENDOR", vendor_ok)
         field(
             "DISTRIBUTION",
-            lambda v: v == "(none)" or project_path_ok(v),
+            # Factory stamps the project path; Leap stamps
+            # the distro name with its release.
+            lambda v: v == "(none)"
+            or project_path_ok(v)
+            or bool(re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9 .'-]* [0-9]+(\.[0-9]+)*", v
+            )),
         )
         field(
             "PACKAGER",
+            # Leap stamps the bug-tracker URL.
             lambda v: v == "(none)"
             or author_ok(v)
-            or bool(re.fullmatch(r"[A-Za-z][A-Za-z .'-]*", v)),
+            or bool(re.fullmatch(r"[A-Za-z][A-Za-z .'-]*", v))
+            or url_ok(v),
         )
         field("PAYLOADFORMAT", lambda v: v == "cpio")
         field(
@@ -3323,7 +3383,21 @@ def normalized_rpmlint(text):
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
 
-def canonical_markers(markers, stamp=None):
+# The stock dynamic-buildrequires stage repeats this
+# section prefix before the full build repeats it (Leap
+# rpm logs both passes). Validation (rpm_log_markers,
+# as LOG_SECTIONS indices) and normalization
+# (canonical_markers, as marker strings) both derive
+# from this one ordered tuple, so they cannot disagree
+# about which repeated prefix is waived.
+STOCK_TWO_PASS_SECTIONS = (
+    "%mkbuilddir",
+    "%prep",
+    "%generate_buildrequires",
+)
+
+
+def canonical_markers(markers, stamp=None, arm="engine"):
     """Log markers for cross-arm comparison.
 
     Wrote names normalize by incarnation and the Wrote set
@@ -3332,9 +3406,28 @@ def canonical_markers(markers, stamp=None):
     """
     wrote = sorted(
         "wrote " + normalized_rpm_name(
-            name.split(" ", 1)[1], stamp)
+            name.split(" ", 1)[1], stamp,
+            wrote_marker=True)
         for name in markers if name.startswith("wrote ")
     )
+    # Collapse the stock two-stage dynamic-buildrequires
+    # prefix (see log_markers) so the stage sequence
+    # compares against the engine's single pass.
+    gen_prefix = [
+        f"section {name}" for name in STOCK_TWO_PASS_SECTIONS
+    ]
+    sections = [name for name in markers
+                if name.startswith("section ")]
+    if arm == "stock" and sections[:2 * len(gen_prefix)] \
+            == gen_prefix * 2:
+        seen = 0
+        kept = []
+        for name in markers:
+            if name in gen_prefix and seen < len(gen_prefix):
+                seen += 1
+                continue
+            kept.append(name)
+        markers = kept
     out = []
     inserted = False
     for name in markers:
@@ -4119,7 +4212,7 @@ LOG_SECTIONS = {
 }
 
 
-def rpm_log_markers(text, package):
+def rpm_log_markers(text, package, arm="engine"):
     """(canonical stage markers, shape problems) for one log.
 
     Markers compare across arms; the sequence itself must
@@ -4177,7 +4270,19 @@ def rpm_log_markers(text, package):
                     )
             elif wrote:
                 basename = Path(wrote.group(1)).name
-                if binary_name_ok(basename, package) and basename.endswith(
+                if arm == "stock" and \
+                        basename.endswith(".buildreqs.nosrc.rpm") and \
+                        binary_name_ok(
+                            basename.replace(
+                                ".buildreqs.nosrc.rpm", ".src.rpm"
+                            ),
+                            package,
+                        ):
+                    # The stock dynamic-buildrequires stage
+                    # writes this intermediate, then removes
+                    # it; it is not a produced binary.
+                    pass
+                elif binary_name_ok(basename, package) and basename.endswith(
                     ".rpm"
                 ):
                     marker(f"wrote {basename}")
@@ -4207,7 +4312,19 @@ def rpm_log_markers(text, package):
             for name in markers
             if name.startswith("section ")
         ]
-        if section_order != sorted(set(section_order)):
+        # That one repeated stock two-pass prefix is the
+        # modelled two-stage shape; anything else
+        # duplicated or out of order refuses.
+        gen_prefix = [
+            LOG_SECTIONS[name]
+            for name in STOCK_TWO_PASS_SECTIONS
+        ]
+        collapsed = section_order
+        if arm == "stock" and \
+                section_order[:2 * len(gen_prefix)] \
+                == gen_prefix * 2:
+            collapsed = section_order[len(gen_prefix):]
+        if collapsed != sorted(set(collapsed)):
             problems.append("log section markers are duplicated or "
                             "out of order")
         wrote = [name for name in markers if name.startswith("wrote ")]
@@ -4353,9 +4470,9 @@ def format_log_markers(text, package, backend):
     return markers, problems
 
 
-def log_markers(text, package, backend="rpm"):
+def log_markers(text, package, backend="rpm", arm="engine"):
     if backend == "rpm":
-        return rpm_log_markers(text, package)
+        return rpm_log_markers(text, package, arm)
     return format_log_markers(text, package, backend)
 
 
@@ -5268,7 +5385,8 @@ def compare(
             f"{sorted(ekeys) if ekeys is not None else None!r}"
         )
 
-    smarkers, s_log_problems = log_markers(stock["log.txt"], package, backend)
+    smarkers, s_log_problems = log_markers(
+        stock["log.txt"], package, backend, "stock")
     emarkers, e_log_problems = log_markers(engine["log.txt"], package, backend)
     for problem in s_log_problems:
         diffs.append(f"stock {problem}")
@@ -5287,7 +5405,7 @@ def compare(
     if eres.get("result_code") != "unresolvable" and not emarkers:
         diffs.append("engine log has no stage markers")
     stock_markers = canonical_markers(
-        smarkers, buildenv_by_label["stock"][1])
+        smarkers, buildenv_by_label["stock"][1], "stock")
     engine_markers = canonical_markers(
         emarkers, buildenv_by_label["engine"][1])
     if stock_markers != engine_markers:
@@ -5574,7 +5692,29 @@ def compare(
             diffs.append(
                 f"{label} succeeded but log lacks a Wrote binary rpm"
             )
-        if sorted(wrote) != sorted(rpms):
+        # 50-check-debuginfo deletes empty debuginfo and
+        # debugsource packages after rpmbuild wrote them;
+        # a wrote-only debug package is that deletion, in
+        # either arm. Every other wrote/listed mismatch
+        # diffs.
+        def wrote_only_debug(name):
+            # The 50-check-debuginfo deletion removes binary
+            # debug packages only; a wrote-only debug source
+            # rpm is not that deletion and still diffs.
+            parsed = parse_rpm_filename(name)
+            return (
+                parsed is not None
+                and not parsed["src"]
+                and parsed["name"].endswith(
+                    ("-debuginfo", "-debugsource")
+                )
+            )
+
+        wrote_kept = [
+            name for name in wrote
+            if name in rpms or not wrote_only_debug(name)
+        ]
+        if sorted(wrote_kept) != sorted(rpms):
             diffs.append(
                 f"{label} succeeded but log Wrote rpms {sorted(wrote)!r} "
                 f"do not match listed rpms {sorted(rpms)!r}"
@@ -5617,7 +5757,11 @@ def main(argv):
         return 1
     try:
         package, diffs = compare(
-            argv[1], argv[2], arch=arch, backend=backend
+            argv[1],
+            argv[2],
+            project=VARIANT_PROJECTS[variant],
+            arch=arch,
+            backend=backend,
         )
     except Exception as error:  # noqa: BLE001 - verdict, never a crash
         # Total validation should make this unreachable; if an

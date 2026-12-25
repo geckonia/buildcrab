@@ -84,6 +84,7 @@ if ! ARCH="$(validate_fixture_identity "$FIXTURE_BACKEND" \
     exit 1
 fi
 export FIXTURE_VARIANT FIXTURE_ARCH="$ARCH"
+fixture_arch=""
 PROJECT="$(fixture_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT")"
 : "${GEECTL_DIR:?GEECTL_DIR must point at a geectl checkout}"
 HARNESS_STATE="${HARNESS_STATE:-$HOME/scratch/buildcrab-obs-harness}"
@@ -121,6 +122,15 @@ BASE_URL="http://127.0.0.1:$FRONTEND_PORT"
 BACKEND_CONTAINER="$COMPOSE_PROJECT_NAME-backend-1"
 WORKER_CONTAINER="$COMPOSE_PROJECT_NAME-worker-1"
 
+worker_binfmt_overlay() {
+    # $1 = fixture arch, $2 = host arch; prints the overlay
+    # path only for the emulated leg (aarch64 fixture on a
+    # non-aarch64 host), nothing for native legs.
+    if [ "$1" = aarch64 ] && [ "$2" != aarch64 ]; then
+        echo "$HARNESS_DIR/docker-compose.worker-binfmt.yml"
+    fi
+}
+
 compose() {
     # The podman override carries keep-id user mapping, which
     # docker rejects; it loads only under podman, matching
@@ -130,12 +140,78 @@ compose() {
         files+=(-f "$GEECTL_DIR/tests/live/docker-compose.podman.yml")
     fi
     files+=(-f "$HARNESS_DIR/docker-compose.worker.yml")
+    local binfmt_overlay
+    binfmt_overlay="$(worker_binfmt_overlay "$fixture_arch" "$(uname -m)")"
+    if [ -n "$binfmt_overlay" ]; then
+        files+=(-f "$binfmt_overlay")
+    fi
     # COMPOSE is a word list (e.g. `docker compose`), split on purpose.
     # Every compose call is bounded by the remaining budget: a
     # hung pull or recreate fails inside the tier, not at the
     # step timeout.
     # shellcheck disable=SC2086
     budget_run_bounded "$BUDGET_MAX_SECONDS" $COMPOSE "${files[@]}" "$@"
+}
+
+# daemon_args_match <program> [arch]: stdin is
+# `ps -eo args=` output; true when the program runs in
+# program position -- argv[0], or behind a perl
+# interpreter with only flags between -- and, when an
+# arch is given, carries it as an exact argument token
+# after the program, wherever options sit between them.
+# A line merely mentioning the program (grep, a shell
+# wrapper that has not execed), longer tokens that
+# contain the arch, and other programs never match.
+daemon_args_match() {
+    local program="$1" arch="${2:-}" line index
+    local -a tokens
+    while IFS= read -r line; do
+        read -r -a tokens <<<"$line"
+        [ "${#tokens[@]}" -ge 1 ] || continue
+        index=-1
+        case "${tokens[0]##*/}" in
+            "$program") index=0 ;;
+            perl)
+                local i
+                for ((i = 1; i < ${#tokens[@]}; i++)); do
+                    case "${tokens[i]}" in
+                        # Flags taking a separate argument
+                        # consume the next token too.
+                        -I|-M|-m) i=$((i + 1)) ;;
+                        -*) ;;
+                        *)
+                            [ "${tokens[i]##*/}" = "$program" ] \
+                                && index=$i
+                            break
+                            ;;
+                    esac
+                done
+                ;;
+        esac
+        [ "$index" -ge 0 ] || continue
+        [ -n "$arch" ] || return 0
+        local j
+        for ((j = index + 1; j < ${#tokens[@]}; j++)); do
+            [ "${tokens[j]}" = "$arch" ] && return 0
+        done
+    done
+    return 1
+}
+
+daemon_running() {
+    # $1 program, $2 arch (optional). Exit 0 running, 1
+    # not running, 2 the process-table probe itself
+    # failed (transient; callers retry bounded). The
+    # read is bounded like every other engine call.
+    local program="$1" arch="${2:-}" args
+    args="$(budget_run_bounded 30 "$ENGINE" exec \
+        "$BACKEND_CONTAINER" ps -eo args= 2>/dev/null)" \
+        || return 2
+    if printf '%s\n' "$args" \
+        | daemon_args_match "$program" "$arch"; then
+        return 0
+    fi
+    return 1
 }
 
 wait_backend_restart() {
@@ -150,8 +226,7 @@ wait_backend_restart() {
     echo "waiting for the backend to come back after restart (cap ${cap}s, budget remaining $(budget_remaining)s) ..."
     while [ "$SECONDS" -lt "$deadline" ]; do
         if curl_bounded 10 -fsS -o /dev/null "$BASE_URL/about" 2>/dev/null \
-            && budget_run_bounded 10 "$ENGINE" exec "$BACKEND_CONTAINER" \
-                sh -c 'ps aux | grep -q "[b]s_srcserver"'; then
+            && daemon_running bs_srcserver; then
             echo "Backend is back after $((SECONDS - started))s."
             return 0
         fi
@@ -165,6 +240,135 @@ wait_backend_restart() {
     budget_run_bounded 30 "$ENGINE" logs --tail 40 \
         "$BACKEND_CONTAINER" >&2 2>&1 || true
     return 1
+}
+
+# daemon_absent <program> [arch]: the initial-start
+# check. Exit 0 only on a probe that positively shows
+# the daemon absent; 1 when running; 2 when the probe
+# keeps failing inside the bound -- a transient probe
+# failure must never read as absence and start a
+# duplicate daemon.
+daemon_absent() {
+    local program="$1" arch="${2:-}" deadline rc
+    deadline="$(budget_deadline 30)" || return 2
+    while :; do
+        daemon_running "$program" "$arch" && rc=0 || rc=$?
+        [ "$rc" -eq 0 ] && return 1
+        [ "$rc" -eq 1 ] && return 0
+        [ "$SECONDS" -ge "$deadline" ] && return 2
+        budget_poll_sleep "$deadline" 1 || return 2
+    done
+}
+
+daemon_log_tail() {
+    # $1 log path inside the backend container, empty
+    # when the daemon is backend-managed and its log is
+    # not ours to name.
+    [ -n "$1" ] || return 0
+    echo "stand-up: log tail ($1):" >&2
+    budget_run_bounded 30 "$ENGINE" exec \
+        "$BACKEND_CONTAINER" \
+        sh -c "tail -40 $1" >&2 2>&1 || true
+}
+
+# wait_daemon <label> <log> <program> [arch]: bounded
+# startup liveness. A detached exec succeeds even when
+# the daemon exits immediately, and a backend-managed
+# daemon may still be starting, so require three
+# sightings inside one bounded startup deadline: first
+# appearance gets the whole deadline (a slow probe
+# alone must not read as an exit), a positive absence
+# after a sighting is a disappearance, and probe
+# failures retry inside the bound and are reported as
+# probe failures, never as an exit. The deadline is
+# the earlier of the 30s cap and the aggregate budget;
+# the failure message names which bound, the sightings,
+# and the probe errors, so an exhausted budget does
+# not read as a daemon that never appeared.
+wait_daemon() {
+    local label="$1" log="$2" program="$3" arch="${4:-}"
+    local cap=30 deadline started seen=0 absent=0
+    local probe_errors=0 rc remaining budget_clamped=0
+    remaining="$(budget_remaining 2>/dev/null)" || remaining=""
+    if [ -n "$remaining" ] && [ "$remaining" -lt "$cap" ]; then
+        budget_clamped=1
+    fi
+    if ! deadline="$(budget_deadline "$cap")"; then
+        echo "stand-up: $label startup wait has no usable budget deadline; refusing" >&2
+        return 1
+    fi
+    started=$SECONDS
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        daemon_running "$program" "$arch" && rc=0 || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            seen=$((seen + 1))
+            [ "$seen" -ge 3 ] && return 0
+        elif [ "$rc" -eq 1 ]; then
+            absent=$((absent + 1))
+            if [ "$seen" -gt 0 ]; then
+                echo "stand-up: $label exited during startup after $seen sighting(s) in $((SECONDS - started))s" >&2
+                daemon_log_tail "$log"
+                return 1
+            fi
+        else
+            probe_errors=$((probe_errors + 1))
+        fi
+        budget_poll_sleep "$deadline" 1 || true
+    done
+    if [ "$budget_clamped" -eq 1 ]; then
+        echo "stand-up: $label not confirmed running: aggregate harness budget exhausted (budget remaining $(budget_remaining 2>/dev/null || echo unknown)s, $seen sighting(s), $absent absent probe(s), $probe_errors probe error(s) in $((SECONDS - started))s, cap ${cap}s)" >&2
+    elif [ "$seen" -eq 0 ] && [ "$absent" -eq 0 ]; then
+        echo "stand-up: $label could not be probed: $probe_errors probe error(s), never sighted in $((SECONDS - started))s (cap ${cap}s)" >&2
+    elif [ "$seen" -eq 0 ]; then
+        echo "stand-up: $label did not appear within $((SECONDS - started))s (cap ${cap}s, $absent absent probe(s), $probe_errors probe error(s))" >&2
+    else
+        echo "stand-up: $label not confirmed running: $seen sighting(s), $absent absent probe(s), $probe_errors probe error(s) in $((SECONDS - started))s (cap ${cap}s)" >&2
+    fi
+    daemon_log_tail "$log"
+    return 1
+}
+
+# ensure_bs_sched <arch>: the fixture backend starts
+# its own i586/x86_64 schedulers, so those are waited
+# for, never started detached beside the backend's own
+# while it is still starting. Only the additional
+# architecture (aarch64) gets a detached scheduler,
+# and only on a probe that positively shows it absent.
+ensure_bs_sched() {
+    local arch="$1" sched_absent sched_log
+    case "$arch" in
+        x86_64|i586)
+            wait_daemon "bs_sched $arch (backend-managed)" \
+                "" bs_sched "$arch"
+            return
+            ;;
+        aarch64) ;;
+        *)
+            echo "stand-up: no scheduler start mode for arch $arch; refusing" >&2
+            return 1
+            ;;
+    esac
+    daemon_absent bs_sched "$arch" \
+        && sched_absent=0 || sched_absent=$?
+    if [ "$sched_absent" -eq 2 ]; then
+        echo "stand-up: cannot probe bs_sched $arch; refusing to start a duplicate" >&2
+        return 1
+    fi
+    if [ "$sched_absent" -eq 0 ]; then
+        echo "Starting bs_sched $arch ..."
+        # Capture the scheduler output: bs_sched has no
+        # logfile option, and a detached exec succeeds
+        # even when it exits immediately, so wait_daemon
+        # verifies liveness bounded and tails this log
+        # on failure.
+        sched_log="/srv/obs/log/bs_sched-$arch.log"
+        budget_run_bounded 30 "$ENGINE" exec -d \
+            "$BACKEND_CONTAINER" \
+            sh -c "exec /obs/src/backend/bs_sched $arch >>$sched_log 2>&1" \
+            || return 1
+        wait_daemon "bs_sched $arch" "$sched_log" \
+            bs_sched "$arch"
+    fi
 }
 
 mkdir -p "$HARNESS_STATE" "$HARNESS_DIR/captures"
@@ -196,14 +400,35 @@ if ! budget_run_bounded 30 grep -q '^\$BSConfig::sign = undef;' "$bsconfig"; the
     wait_backend_restart 150 || exit 1
 fi
 
-if ! budget_run_bounded 30 "$ENGINE" exec "$BACKEND_CONTAINER" sh -c 'ps aux | grep -q "[b]s_dodup"'; then
+daemon_absent bs_dodup && dodup_absent=0 || dodup_absent=$?
+if [ "$dodup_absent" -eq 2 ]; then
+    echo "stand-up: cannot probe bs_dodup; refusing to start a duplicate" >&2
+    exit 1
+fi
+if [ "$dodup_absent" -eq 0 ]; then
     echo "Starting bs_dodup ..."
     budget_run_bounded 30 "$ENGINE" exec -d "$BACKEND_CONTAINER" \
         /obs/src/backend/bs_dodup --logfile /srv/obs/log/bs_dodup.log
+    wait_daemon bs_dodup /srv/obs/log/bs_dodup.log bs_dodup \
+        || exit 1
 fi
+
+# The fixture backend starts only i586/x86_64
+# schedulers; ensure_bs_sched waits for the
+# backend-managed x86_64 scheduler and starts a
+# detached one only for the additional architecture,
+# or its repository never resolves or dispatches.
+ensure_bs_sched "$fixture_arch" || exit 1
 
 echo "Starting worker (engine: ${BUILD_ENGINE:-stock}, target: ${ENGINE_TARGET:-stock}) ..."
 export FIXTURE_BACKEND
+export FIXTURE_VARIANT
+# The worker compose file interpolates the arm engine from
+# the environment; export explicitly so the recreated
+# worker always carries this arm's target.
+export BUILD_ENGINE="${BUILD_ENGINE:-}"
+export ENGINE_TARGET="${ENGINE_TARGET:-}"
+export FIXTURE_ARCH="$fixture_arch"
 compose up -d --force-recreate worker
 if [ "$(budget_run_bounded 30 "$ENGINE" container inspect -f '{{.State.Running}}' "$WORKER_CONTAINER" 2>/dev/null)" != "true" ]; then
     echo "stand-up: worker container $WORKER_CONTAINER is not running after start" >&2
@@ -215,6 +440,8 @@ echo "Creating fixture project ..."
 budget_run_bounded "$BUDGET_MAX_SECONDS" env \
     ENGINE="$ENGINE" \
     FIXTURE_BACKEND="$FIXTURE_BACKEND" \
+    FIXTURE_VARIANT="$FIXTURE_VARIANT" \
+    FIXTURE_ARCH="$FIXTURE_ARCH" \
     FIXTURE_TIER="$FIXTURE_TIER" \
     FIXTURE_VARIANT="$FIXTURE_VARIANT" \
     FIXTURE_ARCH="$ARCH" \

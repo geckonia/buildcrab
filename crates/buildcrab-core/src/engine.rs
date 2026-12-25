@@ -867,7 +867,8 @@ fn classify_step_error(
             }
             let failure = match stage {
                 Stage::Build => {
-                    let classification = backend.classify_failure(stage, exit_code, &output);
+                    let classification =
+                        backend.classify_failure(stage, &step_id, exit_code, &output);
                     Failure::new(
                         classification.kind,
                         format!("step {step_id:?}: {}", classification.detail),
@@ -2664,6 +2665,7 @@ mod tests {
         fn classify_failure(
             &self,
             _stage: Stage,
+            _step_id: &str,
             _exit_code: Option<i32>,
             _output: &str,
         ) -> FailureClassification {

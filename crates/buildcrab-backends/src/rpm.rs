@@ -60,6 +60,17 @@ pub use failure::{FailureKind, RpmbuildFailure, RpmbuildOutcome, classify_rpmbui
 pub use plan::{StagedInput, StagedKind, StagedReport, StagingPlan, TopdirLayout, staging_plan};
 pub use spec::{SpecInput, SpecPackage, SpecSummary, parse_spec};
 
+/// Whether installing a `target` root on a `host` engine
+/// needs rpm's `--ignorearch`: only the supported
+/// emulation pair, an aarch64 root under qemu binfmt on
+/// x86_64, as stock init_buildsystem passes it. Rust
+/// target names and RPM arches differ even natively
+/// (i586/i686 vs x86, ppc64le vs powerpc64); those native
+/// installs keep RPM's architecture check.
+fn ignorearch_needed(host: &str, target: &str) -> bool {
+    matches!((host, target), ("x86_64", "aarch64"))
+}
+
 /// The rpm/spec backend.
 #[derive(Debug)]
 pub struct RpmBackend {
@@ -651,6 +662,9 @@ impl RpmBackend {
                 StepText::literal("--install"),
                 StepText::literal("--nodeps"),
             ];
+            if ignorearch_needed(std::env::consts::ARCH, request.arch()) {
+                args.push(StepText::literal("--ignorearch"));
+            }
             if id == "preinstall" {
                 args.push(StepText::literal("--noscripts"));
             } else {
@@ -966,11 +980,7 @@ impl RpmBackend {
                 )
             };
             let srpms = layout.srpms.clone();
-            let srpms_text = if srpms.is_absolute() {
-                srpms.to_string_lossy().into_owned()
-            } else {
-                format!("/{}", buildcrab_core::backend::posix_path(&srpms)?)
-            };
+            let (srpms_text, srpms_absolute) = build::executor_path_text(&srpms)?;
             // Static baseline command: rpmspec with the probe
             // invocation's target, defines, features, and
             // recipe, -br replaced by the requires query.
@@ -1023,7 +1033,7 @@ impl RpmBackend {
                 StepText::literal(genbuildreqs::PROBE_SCRIPT),
                 StepText::literal("buildcrab-genbuildreqs"),
                 step_path(&generated, other.is_absolute())?,
-                step_path(&srpms_text, srpms.is_absolute())?,
+                step_path(&srpms_text, srpms_absolute)?,
                 StepText::literal((static_args.len() + 1).to_string()),
                 StepText::literal((probe.command.args().len() + 1).to_string()),
                 StepText::literal("rpmspec"),
@@ -1057,25 +1067,15 @@ impl RpmBackend {
         // fidelity rules). Paths travel as argv values the
         // executor resolves, as with the rpmlint step.
         if !baselibs_packages.is_empty() {
-            let topdir = layout.topdir.clone();
-            // The same component conversion the main build
-            // applies to a root-relative topdir: a layout
-            // spelled a//b renders /a/b, never the raw
-            // spelling PosixPath rejects for empty
-            // components. An absolute topdir is literal and
-            // the dot topdir is the root itself.
-            let topdir_text = if topdir.is_absolute() {
-                topdir.to_string_lossy().into_owned()
-            } else if topdir.as_os_str() == "." {
-                "/".to_owned()
-            } else {
-                format!("/{}", buildcrab_core::backend::posix_path(&topdir)?)
-            };
+            // The shared executor-path conversion: the
+            // same text the rpmbuild _topdir define and
+            // the post-build checks receive.
+            let (topdir_text, topdir_absolute) = build::executor_path_text(&layout.topdir)?;
             let mut args = vec![
                 StepText::literal("-c"),
                 StepText::literal(baselibs::BASELIBS_GENERATION_SCRIPT),
                 StepText::literal("buildcrab-baselibs"),
-                step_path(&topdir_text, topdir.is_absolute())?,
+                step_path(&topdir_text, topdir_absolute)?,
             ];
             for package in baselibs_packages {
                 let source = artifacts
@@ -1113,6 +1113,66 @@ impl RpmBackend {
             }
             build_steps.push(baselibs_step);
         }
+        // Post-build checks, as stock obs-build runs them:
+        // the finalize-system root setup first (stock runs
+        // it before the build; here it only sets the root
+        // state the checks read, e.g. the secure permission
+        // level), then every executable in
+        // /usr/lib/build/checks and
+        // /usr/lib/build/post-build-checks in the root, in
+        // name order, failing the build on the first
+        // failure. Leap installs the 50-check-* set whose
+        // filelist check fails builds stock fails; without
+        // this step the engine succeeded where stock
+        // refused. Absent directories are no checks, as
+        // stock's glob over an absent directory runs none.
+        // The check scripts read the stock build
+        // environment: TOPDIR (argv, executor-resolved),
+        // BUILD_ROOT=/ and HOME=/root as stock exports
+        // them into the chroot.
+        let checks_script = "TOPDIR=$1; PNAME=$2; export TOPDIR PNAME; \
+            if [ -d /usr/lib/build/finalize-system ] || \
+            [ -d /usr/lib/build/checks ] || \
+            [ -d /usr/lib/build/post-build-checks ]; then \
+            rm -f /.build.packages; \
+            ln -s \"${TOPDIR#/}\" /.build.packages || \
+            ln -s . /.build.packages || exit 1; \
+            fi; \
+            for dir in /usr/lib/build/finalize-system \
+            /usr/lib/build/checks \
+            /usr/lib/build/post-build-checks; do \
+            [ -d \"$dir\" ] || continue; \
+            for script in \"$dir\"/*; do \
+            [ -x \"$script\" ] || continue; \
+            case \"$dir\" in */finalize-system) ;; \
+            *) echo \"... running ${script##*/}\";; esac; \
+            BUILD_ROOT=/ HOME=/root \"$script\" || exit 1; \
+            done; done";
+        let (checks_topdir_text, checks_topdir_absolute) =
+            build::executor_path_text(&layout.topdir)?;
+        // Stock runs the checks as root in the chroot;
+        // several (00-check-install-rpms) chroot and
+        // install, which the build user cannot.
+        build_steps.push(
+            Step::build(
+                "post-build-checks",
+                BuildCommand::new_typed(
+                    "/bin/sh",
+                    vec![
+                        StepText::literal("-c"),
+                        StepText::literal(checks_script),
+                        StepText::literal("buildcrab-post-build-checks"),
+                        step_path(&checks_topdir_text, checks_topdir_absolute)?,
+                        StepText::literal(
+                            summary
+                                .expanded_package_name(&summary.name)
+                                .unwrap_or_else(|_| summary.name.clone()),
+                        ),
+                    ],
+                )?,
+            )
+            .with_run_as(buildcrab_core::runner::RunAs::Root),
+        );
         build_steps.push(rpmlint_step);
 
         let directories = TopdirLayout::from_config(&config).directories();
@@ -1195,8 +1255,15 @@ fn apply_request_values(
                     // the scheduler-substituted concrete
                     // request release it must match, never
                     // stamped or defined as-is.
+                    // The Leap form carries a spec: qualifier
+                    // beside the template; the scheduler
+                    // substitutes that part as the concrete
+                    // release (`lp160.<CI_CNT>.<B_CNT>`).
+                    let template = setting
+                        .split_once(" spec:")
+                        .map_or(setting.as_str(), |(_, spec)| spec);
                     match request.release() {
-                        Some(release) if release_template_matches(setting, release) => {}
+                        Some(release) if release_template_matches(template, release) => {}
                         Some(_) => {
                             return Err(BackendError::Unsupported(
                                 "request release does not match the distro release \
@@ -1749,62 +1816,108 @@ impl RecipeBackend for RpmBackend {
     }
 
     fn claimed(&self) -> &'static [Claimed] {
-        // First claimed entry: rpm on Tumbleweed
-        // (openSUSE:Factory) x86_64, proven by the full
-        // dual-run corpus against stock obs-build. The
-        // evidence tuple is the entry tuple; a corpus
-        // difference or contract change unclaims it until
-        // re-proven.
-        static EVIDENCE: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-2026-12-23",
+        // Claimed entries: rpm on Tumbleweed
+        // (openSUSE:Factory) x86_64 and aarch64, and on
+        // Leap 16.0 x86_64, proven by the full dual-run
+        // corpus against stock obs-build. The evidence
+        // tuple is the entry tuple; a corpus difference or
+        // contract change unclaims it until re-proven.
+        // Comparator normalizations on these runs that are
+        // not engine behaviour, named in full: the
+        // scheduler release incarnation, counter and bcnt,
+        // and everything it stamps, the worker timing/cache
+        // evidence compared by shape or presence, and the
+        // build-time fields the comparison drops.
+        // Everything else -- result, job, exit, binary
+        // list, metadata, payload digests, rpmlint
+        // findings, log markers -- compared exact.
+        static WAIVED: &[&str] = &[
+            "scheduler release incarnation (counter and bcnt) in binary names, log Wrote markers, and modelled meta fields",
+            "SRPM spec payload digest and size stamped with the scheduler incarnation",
+            "_statistics values and download subtree, shape compared and domain-checked per arm",
+            "_buildenv content beyond presence and per-arm identity checks",
+            "_ccache.tar presence only if snapshotted, tar shape and marker checked per arm, absent in this run",
+            "build log text beyond canonical stage markers, and Wrote packaging order",
+            "payload mtimes",
+            "rpm buildhost and buildtime",
+            "rpmlint run timing",
+        ];
+        static PACKAGES: &[&str] = &[
+            "buildcrab-hello",
+            "buildcrab-c",
+            "buildcrab-python",
+            "buildcrab-flavor:extra",
+            "buildcrab-sccache",
+            "buildcrab-baselibs",
+            "buildcrab-failing",
+            "buildcrab-unresolvable",
+            "buildcrab-genbuildreqs",
+        ];
+        static FACTORY_X86_64: ClaimEvidence = ClaimEvidence {
+            corpus_run: "obs-harness-full-rpm-tumbleweed-2026-12-25",
             verdict: ClaimVerdict::Clean,
-            packages: &[
-                "buildcrab-hello",
-                "buildcrab-c",
-                "buildcrab-python",
-                "buildcrab-flavor:extra",
-                "buildcrab-sccache",
-                "buildcrab-failing",
-                "buildcrab-unresolvable",
-            ],
-            date: "2026-12-23",
+            packages: PACKAGES,
+            date: "2026-12-25",
             contract_version: 1,
             format: "rpm",
             distro: "openSUSE:Factory",
             release: None,
             arches: &["x86_64"],
             mode: ExecutionMode::EngineRoot,
-            // Comparator normalizations on this run that
-            // are not engine behaviour, named in full: the
-            // scheduler release incarnation, counter and
-            // bcnt (fresh instance: stock 2.2, engine 4.1),
-            // and everything it stamps, the
-            // worker timing/cache evidence compared by shape
-            // or presence, and the build-time fields the
-            // comparison drops. Everything else -- result,
-            // job, exit, binary list, metadata, payload
-            // digests, rpmlint findings, log markers --
-            // compared exact.
-            waived_differences: &[
-                "scheduler release incarnation (counter and bcnt) in binary names, log Wrote markers, and modelled meta fields",
-                "SRPM spec payload digest and size stamped with the scheduler incarnation",
-                "_statistics values and download subtree, shape compared and domain-checked per arm",
-                "_buildenv content beyond presence and per-arm identity checks",
-                "_ccache.tar presence only if snapshotted, tar shape and marker checked per arm, absent in this run",
-                "build log text beyond canonical stage markers, and Wrote packaging order",
-                "payload mtimes",
-                "rpm buildhost and buildtime",
-                "rpmlint run timing",
-            ],
+            waived_differences: WAIVED,
         };
-        static CLAIMED: &[Claimed] = &[Claimed {
+        static LEAP_X86_64: ClaimEvidence = ClaimEvidence {
+            corpus_run: "obs-harness-full-rpm-leap-2026-12-24",
+            verdict: ClaimVerdict::Clean,
+            packages: PACKAGES,
+            date: "2026-12-24",
+            contract_version: 1,
+            format: "rpm",
+            distro: "openSUSE:Leap",
+            release: Some("16.0"),
+            arches: &["x86_64"],
+            mode: ExecutionMode::EngineRoot,
+            waived_differences: WAIVED,
+        };
+        static FACTORY_AARCH64: ClaimEvidence = ClaimEvidence {
+            corpus_run: "obs-harness-full-rpm-factory-aarch64-2026-12-24",
+            verdict: ClaimVerdict::Clean,
+            packages: PACKAGES,
+            date: "2026-12-24",
+            contract_version: 1,
             format: "rpm",
             distro: "openSUSE:Factory",
             release: None,
-            arches: &["x86_64"],
+            arches: &["aarch64"],
             mode: ExecutionMode::EngineRoot,
-            evidence: &EVIDENCE,
-        }];
+            waived_differences: WAIVED,
+        };
+        static CLAIMED: &[Claimed] = &[
+            Claimed {
+                format: "rpm",
+                distro: "openSUSE:Factory",
+                release: None,
+                arches: &["x86_64"],
+                mode: ExecutionMode::EngineRoot,
+                evidence: &FACTORY_X86_64,
+            },
+            Claimed {
+                format: "rpm",
+                distro: "openSUSE:Leap",
+                release: Some("16.0"),
+                arches: &["x86_64"],
+                mode: ExecutionMode::EngineRoot,
+                evidence: &LEAP_X86_64,
+            },
+            Claimed {
+                format: "rpm",
+                distro: "openSUSE:Factory",
+                release: None,
+                arches: &["aarch64"],
+                mode: ExecutionMode::EngineRoot,
+                evidence: &FACTORY_AARCH64,
+            },
+        ];
         CLAIMED
     }
 
@@ -1868,9 +1981,32 @@ impl RecipeBackend for RpmBackend {
     fn classify_failure(
         &self,
         _stage: ContractStage,
+        step_id: &str,
         exit_code: Option<i32>,
         output: &str,
     ) -> FailureClassification {
+        // Only the steps that run rpmbuild itself carry
+        // rpmbuild markers: the rpmbuild step, the
+        // genbuildreqs probe (rpmbuild -br), and baselibs
+        // generation (rpmbuild on the generated spec). The
+        // post-build-checks and rpmlint shell steps can
+        // print the same marker text -- a check emitting
+        // `error: Failed build dependencies:` is a check
+        // failure, not an engine dependency failure -- so
+        // their failures classify by step, never by
+        // rpmbuild signatures.
+        if !matches!(step_id, "rpmbuild" | "genbuildreqs" | "baselibs") {
+            return FailureClassification {
+                kind: ErrorKind::Recipe,
+                detail: format!(
+                    "{step_id} failure: {}",
+                    match exit_code {
+                        Some(code) => format!("exit code {code}"),
+                        None => "killed by a signal".into(),
+                    }
+                ),
+            };
+        }
         let failure = match classify_rpmbuild(exit_code, output) {
             RpmbuildOutcome::Failed(failure) => failure,
             RpmbuildOutcome::Success => {
@@ -1925,6 +2061,7 @@ mod tests {
         let backend = RpmBackend::new();
         let contract = backend.classify_failure(
             ContractStage::Build,
+            "genbuildreqs",
             Some(1),
             "error: buildcrab genbuildreqs probe contract failure: rpmbuild -br exited 11 without writing a buildreqs.nosrc.rpm\n",
         );
@@ -1934,8 +2071,34 @@ mod tests {
             "{}",
             contract.detail
         );
-        let unknown = backend.classify_failure(ContractStage::Build, Some(1), "");
+        let unknown = backend.classify_failure(ContractStage::Build, "rpmbuild", Some(1), "");
         assert_eq!(unknown.kind, ErrorKind::Recipe);
+        // A post-build check emitting an rpmbuild marker
+        // is a check failure (recipe), never the engine
+        // dependency verdict the same line earns from
+        // rpmbuild itself; rpmlint likewise.
+        for step in ["post-build-checks", "rpmlint"] {
+            let check = backend.classify_failure(
+                ContractStage::Build,
+                step,
+                Some(1),
+                "error: Failed build dependencies:\n\tgcc is needed\n",
+            );
+            assert_eq!(check.kind, ErrorKind::Recipe, "{step}");
+            assert!(check.detail.contains(step), "{step}: {}", check.detail);
+            assert!(
+                !check.detail.contains("missing-build-dependencies"),
+                "{step}: {}",
+                check.detail
+            );
+        }
+        let deps = backend.classify_failure(
+            ContractStage::Build,
+            "rpmbuild",
+            Some(1),
+            "error: Failed build dependencies:\n\tgcc is needed\n",
+        );
+        assert_eq!(deps.kind, ErrorKind::Engine);
     }
 
     #[test]
@@ -1964,7 +2127,10 @@ mod tests {
             .iter()
             .map(|step| step.id.as_str())
             .collect();
-        assert_eq!(step_ids, ["rpmbuild", "baselibs", "rpmlint"]);
+        assert_eq!(
+            step_ids,
+            ["rpmbuild", "baselibs", "post-build-checks", "rpmlint"]
+        );
         // No epoch declared: neither rpmbuild step invents one.
         for step in &plan.build_steps()[..2] {
             assert!(!step.env.contains_key("SOURCE_DATE_EPOCH"), "{}", step.id);
@@ -2745,28 +2911,27 @@ mod tests {
             .unwrap();
         let steps = plan.install().steps();
         assert_eq!(steps.len(), 2);
-        let expected: [&[&str]; 2] = [
-            &[
-                "--root",
-                "/",
-                "--install",
-                "--nodeps",
-                "--noscripts",
-                "/deps/0-gcc.rpm",
-            ],
-            &[
-                "--root",
-                "/",
-                "--install",
-                "--nodeps",
-                "--replacepkgs",
-                "/deps/0-gcc.rpm",
-                "/deps/1-glibc.rpm",
-            ],
+        // Only the supported emulation pair installs with
+        // --ignorearch; this x86_64 request never does,
+        // whatever the host.
+        let ignorearch: &[&str] = &[];
+        let expected: [Vec<&str>; 2] = [
+            [
+                &["--root", "/", "--install", "--nodeps"][..],
+                ignorearch,
+                &["--noscripts", "/deps/0-gcc.rpm"][..],
+            ]
+            .concat(),
+            [
+                &["--root", "/", "--install", "--nodeps"][..],
+                ignorearch,
+                &["--replacepkgs", "/deps/0-gcc.rpm", "/deps/1-glibc.rpm"][..],
+            ]
+            .concat(),
         ];
         for (step, args) in steps.iter().zip(expected) {
             assert_eq!(step.command.program(), "rpm");
-            assert_eq!(step.command.args(), args);
+            assert_eq!(step.command.args(), args.as_slice());
             // `--root /` and `/deps/...` are root-relative
             // paths the executor resolves against the root.
             assert_eq!(step.workdir, None);
@@ -2776,6 +2941,24 @@ mod tests {
         assert_eq!(plan.build_steps()[0].workdir, None);
         assert_eq!(plan.build_steps()[0].effective_workdir().as_str(), "/");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignorearch_only_for_the_emulation_pair() {
+        assert!(ignorearch_needed("x86_64", "aarch64"));
+        // Native aliases keep RPM's architecture check.
+        for (host, target) in [
+            ("x86_64", "x86_64"),
+            ("x86", "i586"),
+            ("x86", "i686"),
+            ("powerpc64", "ppc64le"),
+            ("powerpc64", "ppc64"),
+            ("aarch64", "aarch64"),
+            // The reverse pair is not a supported emulation.
+            ("aarch64", "x86_64"),
+        ] {
+            assert!(!ignorearch_needed(host, target), "{host} {target}");
+        }
     }
 
     #[test]
@@ -3399,14 +3582,14 @@ mod tests {
             .find(|spec| spec.kind() == "rpmlint")
             .expect("rpmlint spec");
         assert!(lint.required(), "rpmlint.log must be required: {lint:?}");
-        let script = format!("{:?}", built.build_steps()[1].command.args());
+        let script = format!("{:?}", built.build_steps()[2].command.args());
         assert!(script.contains("rpmlint not installed"), "{script}");
         assert!(script.contains("rpmlint.log"), "{script}");
         // The log path travels as a root-relative argv value
         // the executor resolves, never a literal /OTHER path
         // baked into the script.
         assert!(
-            built.build_steps()[1]
+            built.build_steps()[2]
                 .command
                 .args()
                 .iter()
@@ -3432,6 +3615,29 @@ mod tests {
             backend
                 .plan(&PlanContext::new(
                     &templated(Some("3.2")),
+                    ExecutionMode::EngineRoot
+                ))
+                .is_ok()
+        );
+        // The Leap spec: qualifier form matches the
+        // scheduler release substituted from that part.
+        let leap_templated = request
+            .clone()
+            .with_distro(
+                DistroConfig::new("example")
+                    .unwrap()
+                    .with_setting(
+                        "release",
+                        vec!["<CI_CNT>.<B_CNT> spec:lp160.<CI_CNT>.<B_CNT>".into()],
+                    )
+                    .unwrap(),
+            )
+            .with_release("lp160.4.1")
+            .unwrap();
+        assert!(
+            backend
+                .plan(&PlanContext::new(
+                    &leap_templated,
                     ExecutionMode::EngineRoot
                 ))
                 .is_ok()
@@ -3484,9 +3690,12 @@ mod tests {
         assert!(plan(&flagged(vec!["sbom:spdx"])).is_ok());
         assert!(plan(&flagged(vec!["sbom:cyclonedx"])).is_ok());
         assert!(plan(&flagged(vec!["productcompose-onlydirectrepos"])).is_ok());
+        // bs_worker generates the SLSA provenance files.
+        assert!(plan(&flagged(vec!["slsaprovenance"])).is_ok());
         for flag in [
             "sbom:banana",
             "productcompose-onlydirectrepos:x",
+            "slsaprovenance:x",
             "frobnicate:1",
             "cumulaterpms",
         ] {

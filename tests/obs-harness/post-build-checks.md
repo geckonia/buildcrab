@@ -102,8 +102,9 @@ opt-out finding: clean in a succeeded arm, and brp opt-out
 sets must match across arms because brp runs in both.
 `IGNORE_BUILDID_MISMATCH` likewise prints the mismatch
 before `Ignoring BuildID mismatch` at
-`50-check-kernel-build-id:173`; that opt-out is stock-only
-postcheck evidence and never diffs on its own. Mutation
+`50-check-kernel-build-id:173`; that opt-out is postcheck
+evidence in both arms (both run post-build-checks) and
+its set must match across arms like the brp opt-out. Mutation
 opt-outs (`NO_BRP_PERMISSIONS`, `NO_BRP_STRIP_DEBUG`,
 `NO_BRP_AR`) carry no finding; the payload comparison
 judges their effect.
@@ -159,8 +160,8 @@ be a silent pass; there are none left in the judge class.
   incarnation. A matched failure in two failed arms is
   parity; a failure in one arm only diffs naming the check.
 - Opt-out evidence is not a succeeded-arm failure. Brp
-  opt-out sets must match across arms; a post-build-checks
-  opt-out is stock-only evidence.
+  and post-build-checks opt-out sets must match across
+  arms: both check sets run in both arms.
 - Scriptlet warnings judge only inside the postcheck
   section, where the built rpms install and remove.
   Dependency-install scriptlet warnings in the base system
@@ -182,14 +183,15 @@ be a silent pass; there are none left in the judge class.
   header) judge under that check; a detail line without
   its header is itself evidence, never waived.
 - Presence is judged where the arm runs the checks by
-  definition: a succeeded stock arm must carry the
-  post-build-checks bracket (`00-check-install-rpms` and
-  `99-check-remove-rpms` running) and a succeeded arm in
-  either role must carry the judged brp calls
-  (`brp-25-symlink`, `brp-50-generate-fips-hmac`). Silent
-  absence is Unknown. A failed arm may have failed before
-  either section, and the engine arm does not run
-  post-build-checks, so neither absence diffs.
+  definition: both arms run post-build-checks (the
+  engine as its post-build-checks step), so a succeeded
+  arm in either role must carry the post-build-checks
+  bracket (`00-check-install-rpms` and
+  `99-check-remove-rpms` running) and the judged brp
+  calls (`brp-25-symlink`, `brp-50-generate-fips-hmac`).
+  Silent absence is Unknown. A failed arm may have
+  failed before either section, so absence there does
+  not diff.
 
 ## Upstream quality: consume where pinned, replace where not
 

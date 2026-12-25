@@ -5,3 +5,5 @@ completions/buildcrab.fish
 man/buildcrab-info.1
 man/buildcrab.1
 man/buildcrab-run.1
+# Carried copy of the Leap 16.0 project config; comments are upstream.
+tests/obs-harness/corpus/leap.conf

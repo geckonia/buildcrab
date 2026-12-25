@@ -1,0 +1,13 @@
+# Emulated-leg overlay for the worker service: loaded only
+# when an aarch64 fixture runs on a non-aarch64 host, whose
+# build root executes through the host qemu-aarch64 binfmt
+# registration. The container /proc masks binfmt_misc by
+# default, so the host registration directory binds in
+# read-only for worker-entry to check. Native legs never
+# load this file: a host without binfmt_misc cannot create
+# the bind under /proc, and native workers must not fail
+# on a prerequisite they do not use.
+services:
+  worker:
+    volumes:
+      - /proc/sys/fs/binfmt_misc:/host-binfmt-misc:ro

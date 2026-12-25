@@ -110,9 +110,13 @@ case "$FIXTURE_BACKEND" in
         ;;
 esac
 case "$FIXTURE_BACKEND" in
-    rpm|flatpak)
+    rpm)
         REPOTYPE="rpmmd"
-        DOD_URL="${DOD_URL:-https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/}"
+        DOD_URL="${DOD_URL:-$(variant_dod_url "$FIXTURE_VARIANT")}"
+        ;;
+    flatpak)
+        REPOTYPE="rpmmd"
+        DOD_URL="${DOD_URL:-$(variant_dod_url tumbleweed)}"
         ;;
     deb)
         REPOTYPE="deb"
@@ -134,10 +138,26 @@ esac
 # expanded buildconfig. FIXTURE_CONF overrides; a missing
 # config fails closed naming the piece instead of
 # provisioning a project the scheduler cannot build.
+FIXTURE_CONF_ADDITIONS=""
 case "$FIXTURE_BACKEND" in
     rpm)
-        : "${TUMBLEWEED_CONF:?TUMBLEWEED_CONF must be set for the rpm backend}"
-        FIXTURE_CONF="${FIXTURE_CONF:-$TUMBLEWEED_CONF}"
+        if [ "$FIXTURE_VARIANT" = leap ]; then
+            # The Leap 16.0 project config, carried in-tree
+            # (corpus/leap.conf): Leap has no maintained
+            # fixture copy beside the Tumbleweed one. The
+            # local additions ride in corpus/leap-local.conf,
+            # appended at upload, so project-authored
+            # commentary stays scanned while the upstream
+            # copy is excluded; an explicit FIXTURE_CONF
+            # override is the whole config, no additions.
+            if [ -z "${FIXTURE_CONF:-}" ]; then
+                FIXTURE_CONF="$SCRIPT_DIR/corpus/leap.conf"
+                FIXTURE_CONF_ADDITIONS="$SCRIPT_DIR/corpus/leap-local.conf"
+            fi
+        else
+            : "${TUMBLEWEED_CONF:?TUMBLEWEED_CONF must be set for the rpm backend}"
+            FIXTURE_CONF="${FIXTURE_CONF:-$TUMBLEWEED_CONF}"
+        fi
         ;;
     flatpak)
         : "${TUMBLEWEED_CONF:?TUMBLEWEED_CONF must be set for the flatpak backend}"
@@ -149,6 +169,12 @@ case "$FIXTURE_BACKEND" in
 esac
 if [ ! -f "$FIXTURE_CONF" ] || [ ! -s "$FIXTURE_CONF" ]; then
     echo "fixture config for backend $FIXTURE_BACKEND not found or empty or not a regular file: $FIXTURE_CONF" >&2
+    exit 1
+fi
+if [ -n "$FIXTURE_CONF_ADDITIONS" ] \
+    && { [ ! -f "$FIXTURE_CONF_ADDITIONS" ] \
+        || [ ! -s "$FIXTURE_CONF_ADDITIONS" ]; }; then
+    echo "fixture config additions not found or empty or not a regular file: $FIXTURE_CONF_ADDITIONS" >&2
     exit 1
 fi
 # validate_repository_url <label> <url>: every operator
@@ -1291,6 +1317,10 @@ PYEOF
     esac
 }
 validate_config_file "$FIXTURE_CONF" "the project config"
+if [ -n "$FIXTURE_CONF_ADDITIONS" ]; then
+    validate_config_file "$FIXTURE_CONF_ADDITIONS" \
+        "the project config additions"
+fi
 # Config/repository identity validates after the model
 # self-check and config judgement above, so a broken
 # fixture model refuses as itself and is never masked
@@ -2037,32 +2067,52 @@ curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: appli
 XML
 
 echo "Uploading fixture project config ..."
-# The sccache corpus package is provisioned the way a real
-# project enables it: the project config selects the sccache
-# type and scopes useccache to that package, so the scheduler
-# adds the sccache dependency and the worker dispatch carries
-# the cache flags. Scoped to tiers carrying the package, so
+# Local config additions (the Leap variant) append to the
+# carried config. The sccache corpus package is
+# provisioned the way a real project enables it: the
+# project config selects the sccache type and scopes
+# useccache to that package, so the scheduler adds the
+# sccache dependency and the worker dispatch carries the
+# cache flags. Scoped to tiers carrying the package, so
 # the smoke config stays the plain Tumbleweed config.
 config_file="$FIXTURE_CONF"
+config_sccache=""
 case " ${PACKAGES[*]} " in
-    *" buildcrab-sccache "*)
-        config_tmp="$(mktemp)"
-        budget_run_bounded 30 cat "$FIXTURE_CONF" > "$config_tmp"
-        # Bounded like every provision read, and a read
-        # failure propagates instead of looking like a
-        # trailing newline (command substitution strips a
-        # trailing newline, so empty means the config
-        # already ends with one, or is empty).
-        config_last_byte="$(budget_run_bounded 30 tail -c 1 "$config_tmp")" || exit 1
-        if [ -n "$config_last_byte" ]; then
+    *" buildcrab-sccache "*) config_sccache=1 ;;
+esac
+if [ -n "$FIXTURE_CONF_ADDITIONS" ] || [ -n "$config_sccache" ]; then
+    config_tmp="$(mktemp)"
+    budget_run_bounded 30 cat "$FIXTURE_CONF" > "$config_tmp"
+    # Bounded like every provision read, and a read
+    # failure propagates instead of looking like a
+    # trailing newline (command substitution strips a
+    # trailing newline, so empty means the config
+    # already ends with one, or is empty).
+    append_config_part() {
+        # $1 = file to append, or empty for the sccache
+        # build flags.
+        local last_byte
+        last_byte="$(budget_run_bounded 30 tail -c 1 "$config_tmp")" || exit 1
+        if [ -n "$last_byte" ]; then
             printf '\n' >> "$config_tmp"
         fi
-        printf '%s\n' \
-            'BuildFlags: ccachetype:sccache' \
-            'BuildFlags: useccache:buildcrab-sccache' >> "$config_tmp"
-        config_file="$config_tmp"
-        ;;
-esac
+        if [ -n "$1" ]; then
+            budget_run_bounded 30 cat "$1" >> "$config_tmp"
+        else
+            printf '%s\n' \
+                'BuildFlags: ccachetype:sccache' \
+                'BuildFlags: useccache:buildcrab-sccache' \
+                >> "$config_tmp"
+        fi
+    }
+    if [ -n "$FIXTURE_CONF_ADDITIONS" ]; then
+        append_config_part "$FIXTURE_CONF_ADDITIONS"
+    fi
+    if [ -n "$config_sccache" ]; then
+        append_config_part ""
+    fi
+    config_file="$config_tmp"
+fi
 curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \
     --data-binary @"$config_file" "$BASE_URL/source/$PROJECT/_config"
 if [ -n "$config_tmp" ]; then

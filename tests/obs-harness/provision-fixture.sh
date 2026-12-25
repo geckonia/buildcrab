@@ -10,11 +10,9 @@
 # baselibs, and genbuildreqs).
 # Apk has no harness dimension yet (#60) and is refused by
 # name. The deb/arch/flatpak repository and config shapes
-# follow the OBS user guide. Arch and flatpak are claimed
-# and gate; on the deb smoke tier the stock arm builds
-# clean and the engine arm refuses the unclaimed backend
-# at init, and the deb full-tier corpus is local promotion
-# evidence only. A wrong
+# follow the OBS user guide. Arch, deb and flatpak are
+# claimed and gate; the deb full-tier corpus is local
+# promotion evidence only. A wrong
 # shape fails as a stock baseline failure, never as a
 # silent pass. Shape follows
 # geectl's tests/local_build_e2e/provision-fixture.sh; the
@@ -2153,12 +2151,31 @@ if [ -n "$AUX_PROJECT" ]; then
                 }
                 identity[++count] = line
             }
+            # A trailing-backslash line carries its
+            # continuation body with it (the fixture
+            # model reading): body lines are never
+            # re-read as identity, conditionals or section
+            # markers, whatever they spell. Collected
+            # identity keeps its body verbatim; a dropped
+            # line drops its body; a top-level line emits
+            # its body verbatim. Blank and # lines do not
+            # continue.
+            body {
+                if (inmacro && collecting)
+                    collect($0)
+                else if (!inmacro && depth == 0)
+                    emit($0)
+                body = ($0 ~ /\\$/)
+                if (!body) collecting = 0
+                next
+            }
             /^[[:space:]]*Macros:/ {
                 inmacro = 1
                 macro_outer = depth
                 macro_depth = 0
                 count = 0
                 collecting = 0
+                body = ($0 ~ /\\$/)
                 next
             }
             inmacro && /^[[:space:]]*:Macros/ {
@@ -2170,14 +2187,12 @@ if [ -n "$AUX_PROJECT" ]; then
                     emit(":Macros")
                     count = 0
                 }
+                body = ($0 ~ /\\$/)
                 next
             }
             inmacro {
-                if (collecting) {
-                    collect($0)
-                    if ($0 !~ /\\$/) collecting = 0
-                    next
-                }
+                body = ($0 ~ /\\$/ && \
+                    $0 !~ /^[[:space:]]*(#|$)/)
                 if ($0 ~ /^[[:space:]]*%(if|ifarch|ifnarch)([[:space:]]|\()/) {
                     macro_depth++
                     next
@@ -2189,14 +2204,30 @@ if [ -n "$AUX_PROJECT" ]; then
                 if (macro_outer == 0 && macro_depth == 0 && \
                     $0 ~ /^[[:space:]]*%((define|global|undefine|undef)[[:space:]]+)?(arch_linux|suse_version|is_opensuse|leap_version|_vendor|sle_version|fedora|rhel|distribution)([[:space:](]|$)/) {
                     collect($0)
-                    collecting = ($0 ~ /\\$/)
+                    collecting = body
                 }
                 next
             }
-            /^[[:space:]]*%(if|ifarch|ifnarch)([[:space:]]|\()/ { depth++; next }
-            /^[[:space:]]*%endif/ { if (depth > 0) depth--; next }
-            depth > 0 { next }
-            { emit($0) }
+            /^[[:space:]]*%(if|ifarch|ifnarch)([[:space:]]|\()/ {
+                depth++
+                body = ($0 ~ /\\$/)
+                next
+            }
+            /^[[:space:]]*%endif/ {
+                if (depth > 0) depth--
+                body = ($0 ~ /\\$/)
+                next
+            }
+            depth > 0 {
+                body = ($0 ~ /\\$/ && \
+                    $0 !~ /^[[:space:]]*(#|$)/)
+                next
+            }
+            {
+                emit($0)
+                body = ($0 ~ /\\$/ && \
+                    $0 !~ /^[[:space:]]*(#|$)/)
+            }
             END { if (failed) exit 1 }
         ' "$TUMBLEWEED_CONF" > "$aux_conf"
         printf '%s\n' \
@@ -2220,8 +2251,19 @@ if [ -n "$AUX_PROJECT" ]; then
         # here, naming the source, before any PUT. Names
         # only: the engine judges the values.
         for identity_macro in suse_version is_opensuse _vendor; do
-            if ! grep -Eq "^[[:space:]]*%((define|global)[[:space:]]+)?$identity_macro([[:space:]]|$)" \
-                    "$aux_conf"; then
+            # Continuation bodies do not count: an identity
+            # spelling inside another macro's body defines
+            # nothing, in the reduced config as in the
+            # source.
+            if ! awk -v name="$identity_macro" '
+                body { body = ($0 ~ /\\$/); next }
+                /^[[:space:]]*(#|$)/ { next }
+                { body = ($0 ~ /\\$/) }
+                $0 ~ "^[[:space:]]*%((define|global)[[:space:]]+)?" name "([[:space:]]|$)" {
+                    found = 1
+                }
+                END { exit !found }
+            ' "$aux_conf"; then
                 echo "auxiliary config carries no $identity_macro identity from $TUMBLEWEED_CONF; refusing" >&2
                 exit 1
             fi

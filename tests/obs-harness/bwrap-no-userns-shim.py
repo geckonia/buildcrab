@@ -663,12 +663,22 @@ def main():
                     os.close(handle)
                 bind = (b"--ro-bind"
                         if arg.startswith(b"--ro-")
+                        or arg == b"--file"
                         else b"--bind")
                 # --perms only applies to the file-creating
                 # option it precedes; a bind is not one, so
                 # carry the mode on the materialised file.
+                # A --file payload is sandbox-local in
+                # stock bwrap: binding the materialised
+                # file writable would leak sandbox writes
+                # into the root TMPDIR file, so --file
+                # binds read-only with the mode's write
+                # bits stripped, --perms or not.
                 if mode is not None:
-                    os.chmod(path, mode)
+                    os.chmod(
+                        path,
+                        mode & ~0o222
+                        if arg == b"--file" else mode)
                     del materialised[-2:]
                 elif arg != b"--bind-data":
                     # A --file/--ro-bind payload must not

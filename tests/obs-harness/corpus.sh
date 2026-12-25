@@ -7,6 +7,14 @@
 #
 # Backends: rpm, deb, arch, flatpak, and apk.
 #
+# Cost shape: the dev loop is fixture validation only
+# (scripts/dev-validate.sh, 5-minute bound); smoke is CI;
+# full corpus and stock reference run scheduled or
+# on-demand. Distro variants share this one
+# package/recipe/assertion set parameterised by variant
+# identity: adding a distro version adds one scheduled
+# cell, never a per-change multiplier.
+#
 # Smoke: success, failure, no-dispatch per backend.
 # Full adds one richer package per backend (rpm:
 # multibuild flavor and genbuildreqs; deb: debtransform

@@ -1475,9 +1475,11 @@ fi
 grep -q "multiple RepoURL" "$tmp/apk-multi.out" \
     || fail_test "multi-RepoURL refusal unnamed: $(cat "$tmp/apk-multi.out")"
 # Apk provisioning identity: the effective FIXTURE_CONF
-# RepoURL is the pin (an override naming another release
-# diverges from the default DOD_URL), and a foreign arch
-# refuses before any provisioning.
+# RepoURL must name the claimed v3.20 entry (an override
+# naming another release diverges from an explicit
+# DOD_URL here; a config-only override refuses against
+# the v3.20 identity pin in the stubbed case below), and
+# a foreign arch refuses before any provisioning.
 sed 's|/alpine/v3.20/|/alpine/v3.19/|' "$HARNESS_DIR/corpus/apk.conf" \
     > "$tmp/apk-319.conf"
 for apk_case in "FIXTURE_ARCH=aarch64" \
@@ -3099,8 +3101,9 @@ grep -qxF 'touch /srv/obs/dods/.changed' \
 # _config name the same Alpine release and arch, from the
 # effective config. A matching single RepoURL provisions;
 # a divergent DOD_URL, an override config naming another
-# release, and a fixture arch the RepoURL does not end in
-# each refuse or pair consistently, never silently mix.
+# release than the claimed v3.20 entry, and a fixture
+# arch the RepoURL does not end in each refuse, never
+# silently mix or provision another release's evidence.
 apk_result="<resultlist><result project='buildcrab:stage2-apk' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
 unset DOD_URL FIXTURE_CONF
 set +e
@@ -3154,8 +3157,11 @@ grep -q "DOD_URL diverges" "$tmp/prov-apk-divergent.out" \
     || fail_test "divergent DOD_URL refusal unnamed: $(cat "$tmp/prov-apk-divergent.out")"
 [ ! -e "$tmp/prov-apk-divergent/count" ] \
     || fail_test "divergent DOD_URL provision sent requests before failing"
-# An override config naming another release pairs its
-# RepoURL with its own upload, not the default download.
+# An override config naming another release refuses
+# before any request: the claimed apk entry pins Alpine
+# v3.20 (validate_fixture_config_identity), so pairing
+# the v3.21 RepoURL with its own upload would provision
+# another release's evidence under the claimed entry.
 sed 's|/v3.20/|/v3.21/|' "$HARNESS_DIR/corpus/apk.conf" \
     > "$tmp/apk-v321.conf"
 export FIXTURE_CONF="$tmp/apk-v321.conf"
@@ -3166,19 +3172,13 @@ run_provision_stub_raw smoke "$apk_result" \
 apk_code=$?
 set -e
 unset FIXTURE_CONF
-[ "$apk_code" -eq 0 ] \
-    || fail_test "stubbed apk override-conf provision failed: $(cat "$tmp/prov-apk-conf.out")"
-apk_meta_body="$(provision_body "$tmp/prov-apk-conf" \
-    /source/buildcrab:stage2-apk/_meta)" \
-    || fail_test "apk override-conf provision sent no project _meta"
-grep -qF 'url="https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/"' \
-    "$apk_meta_body" \
-    || fail_test "apk override config did not drive the download URL: $(cat "$apk_meta_body")"
-apk_config_body="$(provision_body "$tmp/prov-apk-conf" \
-    /source/buildcrab:stage2-apk/_config)" \
-    || fail_test "apk override-conf provision sent no _config"
-cmp "$tmp/apk-v321.conf" "$apk_config_body" \
-    || fail_test "apk override _config is not the effective config"
+[ "$apk_code" -ne 0 ] \
+    || fail_test "apk provision accepted an override config naming another release"
+grep -qF 'DOD_URL does not name the apk fixture repository (/v3.20/main/x86_64/)' \
+    "$tmp/prov-apk-conf.out" \
+    || fail_test "apk override-conf refusal unnamed: $(cat "$tmp/prov-apk-conf.out")"
+[ ! -e "$tmp/prov-apk-conf/count" ] \
+    || fail_test "apk override-conf provision sent requests before failing"
 # A fixture arch the RepoURL does not end in refuses
 # before any request, for apk and for the arch sibling.
 set +e

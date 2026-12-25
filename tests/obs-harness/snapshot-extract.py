@@ -1132,8 +1132,20 @@ def _refuse_sparse_tar(name, data):
     # enforces the modelled keyword allowlists and a
     # record count per header, and charges global keys
     # against the members they fold into.
-    global_keys = 0
-    global_members = 0
+    global_key_union = set()
+    global_charged = 0
+
+    def charge_global_member():
+        # tarfile retains the accumulated global dict in
+        # every following member; charge the active key
+        # union per member, cumulatively, so consecutive
+        # or interleaved global headers cannot reset it.
+        nonlocal global_charged
+        global_charged += len(global_key_union)
+        if global_charged > 200000:
+            raise ExtractError(
+                f"{name!r} tar global pax header folds "
+                "into too many members")
     while offset + 512 <= len(data):
         block = data[offset:offset + 512]
         if not any(block):
@@ -1258,9 +1270,8 @@ def _refuse_sparse_tar(name, data):
                                 f"{keyword!r} is not "
                                 "modelled evidence")
                     if typeflag == b"g":
-                        global_keys = len({
-                            keyword for keyword, _ in records})
-                        global_members = 0
+                        global_key_union.update(
+                            keyword for keyword, _ in records)
                 if typeflag in b"xX" \
                         and pending_size is None:
                     pending_size = pending
@@ -1278,17 +1289,9 @@ def _refuse_sparse_tar(name, data):
             offset += 512
             pending_size = None
             prev_extended = False
-            global_members += 1
-            if global_keys * global_members > 200000:
-                raise ExtractError(
-                    f"{name!r} tar global pax header folds "
-                    "into too many members")
+            charge_global_member()
         else:
-            global_members += 1
-            if global_keys * global_members > 200000:
-                raise ExtractError(
-                    f"{name!r} tar global pax header folds "
-                    "into too many members")
+            charge_global_member()
             effective = pending_size \
                 if pending_size is not None else size
             offset += 512 + -(-effective // 512) * 512

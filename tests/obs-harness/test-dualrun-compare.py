@@ -926,7 +926,7 @@ for src_name, src_row in (
          "zdev 0 1766000000 " + "0" * 64
          + " 020644 root root 0 0 259 X\n"),
         ("payload-src-symlink-row",
-         "zlink 11 1766000000 " + "0" * 64
+         "zlink 10 1766000000 " + "0" * 64
          + " 0120777 root root 0 0 0 /etc/hosts\n"),
         ("payload-src-config-row",
          "z.conf 6 1766000000 " + "d" * 64

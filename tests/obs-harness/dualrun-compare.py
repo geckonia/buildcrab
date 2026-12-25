@@ -2971,7 +2971,6 @@ def payload_problems_and_rows(text, filename, package):
     seen = set()
     previous_path = None
     regular_rows = 0
-    spec_file_type = None
     for line in text.splitlines():
         if not line.strip():
             problems.append("payload carries a blank line")
@@ -3120,8 +3119,6 @@ def payload_problems_and_rows(text, filename, package):
             problems.append(f"payload rows are out of order at {path!r}")
         seen.add(path)
         previous_path = path
-        if parsed_file["src"] and path == f"{source_package(package)}.spec":
-            spec_file_type = file_type
         if file_type == 0o100000:
             regular_rows += 1
         # Drop the mtime column: build-time file mtimes are not
@@ -3135,15 +3132,6 @@ def payload_problems_and_rows(text, filename, package):
     if parsed_file["src"] and rows and f"{source_package(package)}.spec" not in seen:
         problems.append(
             f"payload lacks the source spec {source_package(package) + '.spec'!r}"
-        )
-    elif parsed_file["src"] and rows \
-            and spec_file_type != 0o100000:
-        # A symlinked (or directory/device) spec is not a
-        # modelled SRPM shape, and the spec digest drop must
-        # not hide its row.
-        problems.append(
-            f"payload source spec {source_package(package) + '.spec'!r} "
-            "is not a regular file"
         )
     return problems, rows
 

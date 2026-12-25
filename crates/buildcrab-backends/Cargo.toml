@@ -14,6 +14,10 @@ workspace = true
 buildcrab-core = { version = "0.1.0", path = "../buildcrab-core" }
 alpm-srcinfo = "0.7"
 alpm-types = "0.14"
+# alpm-srcinfo 0.7 still depends on alpm-types 0.13; the alias names
+# that side of the boundary in arch.rs until a srcinfo release
+# targets alpm-types 0.14, then both lines collapse to one.
+alpm-types-srcinfo = { package = "alpm-types", version = "0.13" }
 deb822-lossless = { version = "0.5", default-features = false }
 debversion = { version = "0.5", default-features = false }
 rpm-spec = { version = "0.4.1", default-features = false, features = ["parser"] }

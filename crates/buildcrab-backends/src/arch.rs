@@ -246,7 +246,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use alpm_srcinfo::SourceInfoV1;
-use alpm_types::{PackageRelease, Source, SystemArchitecture};
+use alpm_types::{PackageRelease, SystemArchitecture};
+use alpm_types_srcinfo::Source as SrcinfoSource;
 use std::collections::BTreeMap;
 
 use buildcrab_core::artifacts::ArtifactSpec;
@@ -9504,58 +9505,77 @@ fn srcinfo_packages(
     for package in &source_info.packages {
         check_unique(&mut seen, ".SRCINFO pkgname", package.name.as_ref())?;
     }
+    // alpm-srcinfo 0.7 speaks alpm-types 0.13 while this crate
+    // validates with 0.14; convert at the boundary by string so a
+    // value one side accepts and the other refuses fails closed.
+    let srcinfo_arch = alpm_types_srcinfo::SystemArchitecture::from_str(&arch.to_string())
+        .map_err(|_| {
+            BackendError::Unsupported(format!(
+                "architecture {arch} is not modelled by alpm-srcinfo; refusing"
+            ))
+        })?;
     let packages: Vec<DeclaredPackage> = source_info
-        .packages_for_architecture(arch)
-        .map(|package| DeclaredPackage {
-            name: package.name.to_string(),
-            architecture: package.architecture.to_string(),
-            epoch: package.version.epoch.as_ref().map(ToString::to_string),
-            pkgver: package.version.pkgver.to_string(),
-            pkgrel: package.version.pkgrel.clone(),
-            dependencies: package
-                .dependencies
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-            make_dependencies: package
-                .make_dependencies
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-            check_dependencies: package
-                .check_dependencies
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-            sources: package
-                .sources
-                .iter()
-                .map(|merged| match &merged.source {
-                    Source::File { filename, location } => DeclaredSource::File {
-                        filename: filename
-                            .as_ref()
-                            .map(|name| name.to_string_lossy().into_owned()),
-                        location: location.to_string_lossy().into_owned(),
+        .packages_for_architecture(srcinfo_arch)
+        .map(|package| {
+            Ok::<DeclaredPackage, BackendError>(DeclaredPackage {
+                name: package.name.to_string(),
+                architecture: package.architecture.to_string(),
+                epoch: package.version.epoch.as_ref().map(ToString::to_string),
+                pkgver: package.version.pkgver.to_string(),
+                pkgrel: PackageRelease::from_str(&package.version.pkgrel.to_string()).map_err(
+                    |_| {
+                        BackendError::Unsupported(format!(
+                            ".SRCINFO pkgrel {} is not a valid package release; refusing",
+                            package.version.pkgrel
+                        ))
                     },
-                    Source::SourceUrl {
-                        filename,
-                        source_url,
-                    } => DeclaredSource::Url {
-                        filename: filename
-                            .as_ref()
-                            .map(|name| name.to_string_lossy().into_owned()),
-                        url: if source_url.vcs_info.is_some() {
-                            // Judged downstream: a VCS source is
-                            // unsupported, never guessed.
-                            format!("vcs:{}", source_url.url)
-                        } else {
-                            source_url.url.to_string()
+                )?,
+
+                dependencies: package
+                    .dependencies
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                make_dependencies: package
+                    .make_dependencies
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                check_dependencies: package
+                    .check_dependencies
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                sources: package
+                    .sources
+                    .iter()
+                    .map(|merged| match &merged.source {
+                        SrcinfoSource::File { filename, location } => DeclaredSource::File {
+                            filename: filename
+                                .as_ref()
+                                .map(|name| name.to_string_lossy().into_owned()),
+                            location: location.to_string_lossy().into_owned(),
                         },
-                    },
-                })
-                .collect(),
+                        SrcinfoSource::SourceUrl {
+                            filename,
+                            source_url,
+                        } => DeclaredSource::Url {
+                            filename: filename
+                                .as_ref()
+                                .map(|name| name.to_string_lossy().into_owned()),
+                            url: if source_url.vcs_info.is_some() {
+                                // Judged downstream: a VCS source is
+                                // unsupported, never guessed.
+                                format!("vcs:{}", source_url.url)
+                            } else {
+                                source_url.url.to_string()
+                            },
+                        },
+                    })
+                    .collect(),
+            })
         })
-        .collect();
+        .collect::<Result<Vec<DeclaredPackage>, BackendError>>()?;
     if packages.is_empty() {
         return Err(BackendError::Unsupported(
             "no package in .SRCINFO builds for the target architecture".into(),

@@ -1957,6 +1957,14 @@ fn macro_line_name(line: &str) -> Option<&str> {
         None => (rest, ""),
     };
     let name = match head {
+        // Conditional and other verbatim directives define
+        // no macro, exactly as classify_verbatim judges
+        // them in the rpm config parser: `%ifarch x86_64`
+        // names no macro `ifarch`.
+        "dnl" | "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "elif" | "elifarch"
+        | "elifnarch" | "elifos" | "elifnos" | "else" | "endif" | "include" | "load" => {
+            return None;
+        }
         "define" | "global" | "undefine" => tail
             .split(|c: char| c.is_ascii_whitespace() || c == '(')
             .next()
@@ -5457,6 +5465,81 @@ fn changelog_from_changes(
     Ok(Some((converted, epoch, changes_name)))
 }
 
+/// Directories a non-RPM trigger check covers: the sources
+/// root and, when the recipe sits below it (`debian/control`
+/// is the case), the recipe directory. Stock reads
+/// `baselibs.conf` in both places (read_confs), and a
+/// `.changes` at the sources root triggers the same refusal
+/// as one beside the recipe, so neither check may look at
+/// only one of them.
+fn trigger_dirs(view: &SourceView, recipe: &Recipe) -> Vec<PathBuf> {
+    let recipe_path = view.path.join(&recipe.relative);
+    let recipe_dir = recipe_path.parent().unwrap_or(&view.path);
+    let mut dirs = vec![view.path.clone()];
+    if recipe_dir != view.path {
+        dirs.push(recipe_dir.to_owned());
+    }
+    dirs
+}
+
+/// Whether a `.changes` trigger sits in any trigger
+/// directory. Fail closed: a directory that cannot be read,
+/// or an entry that cannot be read, refuses naming the
+/// directory instead of reading as no trigger, which would
+/// silently turn `--changelog` into a no-op.
+fn changes_trigger_present(dirs: &[PathBuf]) -> Result<bool, String> {
+    for dir in dirs {
+        let entries = fs::read_dir(dir).map_err(|error| {
+            format!(
+                "cannot read {} to check for a .changes trigger: {error}; refusing",
+                dir.display()
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!(
+                    "cannot read {} to check for a .changes trigger: {error}; refusing",
+                    dir.display()
+                )
+            })?;
+            if entry.file_name().to_string_lossy().ends_with(".changes") {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a `baselibs.conf` trigger sits in any trigger
+/// directory, judged as read_confs judges the locations
+/// stock reads: only NotFound is absence; a present entry
+/// that is not a regular file, and any other stat failure,
+/// refuse naming it instead of reading as no trigger.
+fn baselibs_trigger_present(dirs: &[PathBuf]) -> Result<bool, String> {
+    for dir in dirs {
+        let conf = dir.join("baselibs.conf");
+        match fs::symlink_metadata(&conf) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                return Ok(true);
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "baselibs.conf {} is not a regular file; refusing",
+                    conf.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot stat baselibs.conf {}: {error}; refusing",
+                    conf.display()
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn build_request(
     args: &ObsArgs,
     env: &Env,
@@ -5592,25 +5675,16 @@ fn build_request(
     // honours changelog stamping and baselibs generation only
     // on the rpm path, and debuginfo on rpm/arch. On other
     // backends the flags are scheduler-generic no-ops unless a
-    // triggering file sits beside the recipe, which refuses
+    // triggering file sits in the sources, which refuses
     // naming the unmodelled shape instead of dropping it.
     let mut capabilities: Vec<String> = Vec::new();
     if args.changelog && backend == "rpm" && changelog_text.is_some() {
         capabilities.push("changelog".to_owned());
     }
-    if args.changelog && backend != "rpm" {
-        let recipe_path = view.path.join(&recipe.relative);
-        let recipe_dir = recipe_path.parent().unwrap_or(&view.path);
-        let changes = fs::read_dir(recipe_dir).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .any(|entry| entry.file_name().to_string_lossy().ends_with(".changes"))
-        });
-        if changes {
-            return Err(format!(
-                "--changelog with a .changes file beside a {backend} recipe is not modelled; refusing"
-            ));
-        }
+    if args.changelog && backend != "rpm" && changes_trigger_present(&trigger_dirs(view, recipe))? {
+        return Err(format!(
+            "--changelog with a .changes file in the sources of a {backend} recipe is not modelled; refusing"
+        ));
     }
     if (args.debuginfo || env.build_debug()?) && matches!(backend, "rpm" | "arch") {
         capabilities.push("debuginfo".to_owned());
@@ -5622,13 +5696,11 @@ fn build_request(
         // capability alone and refuses naming it, as no
         // backend declares it. On a non-rpm recipe
         // baselibs-internal is the scheduler-generic no-op
-        // unless a baselibs.conf sits beside the recipe.
+        // unless a baselibs.conf sits in the sources.
         if baselibs == "baselibs-internal" && backend != "rpm" {
-            let recipe_path = view.path.join(&recipe.relative);
-            let recipe_dir = recipe_path.parent().unwrap_or(&view.path);
-            if recipe_dir.join("baselibs.conf").is_file() {
+            if baselibs_trigger_present(&trigger_dirs(view, recipe))? {
                 return Err(format!(
-                    "--baselibs-internal with a baselibs.conf beside a {backend} recipe is not modelled; refusing"
+                    "--baselibs-internal with a baselibs.conf in the sources of a {backend} recipe is not modelled; refusing"
                 ));
             }
         } else {
@@ -5687,20 +5759,20 @@ fn build_request(
         // Unmodelled generation-triggering baselibs.conf
         // refuses here, before the root is adopted, laid out,
         // or marked; the backend plan re-checks the same rule
-        // for the JSON surface. Other backends refuse the
-        // field and the capability at init validation.
-        if backend == "rpm" {
-            validate_baselibs_internal_recipe(
-                &view.path,
-                &recipe.relative,
-                &context.arch,
-                request
-                    .required_capabilities()
-                    .iter()
-                    .any(|capability| capability == "debuginfo"),
-            )
-            .map_err(|error| error.to_string())?;
-        }
+        // for the JSON surface. On other backends the adapter
+        // omits baselibs-internal when there is no trigger
+        // (the scheduler-generic no-op above), rather than
+        // forwarding it to refuse at init.
+        validate_baselibs_internal_recipe(
+            &view.path,
+            &recipe.relative,
+            &context.arch,
+            request
+                .required_capabilities()
+                .iter()
+                .any(|capability| capability == "debuginfo"),
+        )
+        .map_err(|error| error.to_string())?;
     }
     if args.sccache {
         let store = match args.sccache_store() {
@@ -7719,6 +7791,131 @@ mod tests {
             !log.contains("does not claim"),
             "refusal masked by unclaimed-target diagnostic: {log}"
         );
+    }
+
+    #[test]
+    fn clean_invalid_host_arch_refuses_at_init_and_deletes_nothing() {
+        // HOST travels as the arch packager setting; a quote
+        // in it passes with_setting but the plan's packager
+        // check refuses it. That refusal is an init refusal
+        // now, before --clean adoption can delete the
+        // unmarked root: the sentinel stays intact.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "keep").unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        let recipe = sources.join("PKGBUILD");
+        fs::write(
+            &recipe,
+            "pkgname=hello\npkgver=1\npkgrel=1\narch=(x86_64)\n",
+        )
+        .unwrap();
+        let mut test_env = env(dir.path());
+        test_env
+            .vars
+            .insert("HOST".to_owned(), "bad\"host".to_owned());
+        let args: Vec<String> = [
+            "--clean",
+            "--arch",
+            "x86_64",
+            "--root",
+            root.to_str().unwrap(),
+            recipe.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+        assert_eq!(run_with_env(&args, &registry().unwrap(), &test_env), 1);
+        assert_eq!(
+            fs::read_to_string(root.join("keep")).unwrap(),
+            "keep",
+            "--clean deleted the root before refusing the packager"
+        );
+        assert!(!root.join(ENGINE_MARKER).exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(
+            log.contains("packager"),
+            "log does not name packager: {log}"
+        );
+    }
+
+    #[test]
+    fn clean_root_baselibs_trigger_refuses_and_deletes_nothing() {
+        // debian/control sits in debian/, so the recipe
+        // directory is not the sources root; stock reads
+        // baselibs.conf at the root too, and a root-level
+        // trigger refuses before --clean adoption deletes
+        // the unmarked root.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "keep").unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(sources.join("debian")).unwrap();
+        let recipe = sources.join("debian/control");
+        fs::write(&recipe, "Source: hello\n").unwrap();
+        fs::write(sources.join("baselibs.conf"), "targettype 32bit\n").unwrap();
+        let args = [
+            "--clean",
+            "--baselibs-internal",
+            "--root",
+            root.to_str().unwrap(),
+            recipe.to_str().unwrap(),
+        ];
+        assert_eq!(run_args(&args, dir.path()), 1);
+        assert_eq!(
+            fs::read_to_string(root.join("keep")).unwrap(),
+            "keep",
+            "--clean deleted the root before refusing the trigger"
+        );
+        assert!(!root.join(ENGINE_MARKER).exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(
+            log.contains("baselibs.conf"),
+            "log does not name the trigger: {log}"
+        );
+    }
+
+    #[test]
+    fn trigger_checks_fail_closed() {
+        // An unreadable trigger directory and a non-regular
+        // baselibs.conf refuse instead of reading as no
+        // trigger; only NotFound is absence.
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let error = changes_trigger_present(std::slice::from_ref(&missing)).unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+        assert!(!baselibs_trigger_present(std::slice::from_ref(&missing)).unwrap());
+        fs::create_dir_all(dir.path().join("baselibs.conf")).unwrap();
+        let error = baselibs_trigger_present(&[dir.path().to_owned()]).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(!changes_trigger_present(&[dir.path().to_owned()]).unwrap());
+        fs::write(dir.path().join("hello.changes"), "entry\n").unwrap();
+        assert!(changes_trigger_present(&[dir.path().to_owned()]).unwrap());
+    }
+
+    #[test]
+    fn macro_line_name_skips_verbatim_directives() {
+        // Conditional and other verbatim directives define
+        // no macro; the diagnostic must not name one.
+        for line in [
+            "%ifarch x86_64",
+            "%if 0%{?suse_version}",
+            "%elifarch aarch64",
+            "%else",
+            "%endif",
+            "%include /etc/rpm/macros",
+            "%load /usr/lib/rpm/macros",
+            "%dnl a comment",
+        ] {
+            assert_eq!(macro_line_name(line), None, "{line}");
+        }
+        assert_eq!(macro_line_name("%vendor suse"), Some("vendor"));
+        assert_eq!(macro_line_name("%define demo_macro 1"), Some("demo_macro"));
+        assert_eq!(macro_line_name("%global demo_macro 1"), Some("demo_macro"));
+        assert_eq!(macro_line_name("%undefine demo_macro"), Some("demo_macro"));
     }
 
     #[test]

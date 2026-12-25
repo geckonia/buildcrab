@@ -3395,7 +3395,7 @@ run_driver_case() {
     local mode="$1" want_exit="$2" want_text="$3" tier="${4:-smoke}"
     local dir="$tmp/driver-$mode"
     mkdir -p "$dir/harness/captures" "$dir/bin" "$dir/state"
-    cp "$HARNESS_DIR/run-harness.sh" "$HARNESS_DIR/dualrun-compare.py" \
+    cp "$HARNESS_DIR/run-harness.sh" "$HARNESS_DIR/dualrun-compare.py" "$HARNESS_DIR/snapshot-extract.py" \
         "$HARNESS_DIR/obs_model.py" "$HARNESS_DIR/fixture_model.py" \
         "$HARNESS_DIR/postcheck_model.py" \
         "$HARNESS_DIR/engine-grammar.sh" \
@@ -3487,10 +3487,11 @@ fi
 exit 0
 EOF
     chmod +x "$dir/bin/buildcrab-stub"
-    # rpm stub: metadata is a valid query-format head whose
-    # DESCRIPTION body is the file content, so identical
-    # downloads compare clean and a content change diffs as
-    # metadata; payload is one valid --dump row. Broken-shaped
+    # rpm stub: metadata is a valid query-format head;
+    # downloads are minimal real rpms whose payload content
+    # hashes to the stub --dump digest, so the driver's
+    # digest check and payload verification judge them.
+    # Payload is one valid --dump row. Broken-shaped
     # evidence is a comparator shape error, so the stub must
     # emit the declared shapes, not the raw content: identity
     # (NAME/VERSION/RELEASE/ARCH/SOURCERPM) derives from the
@@ -3506,6 +3507,14 @@ EOF
 if [ "\$(cat "$dir/state/mode")" = "metadata-query-fail" ]; then
     for arg in "\$@"; do
         if [ "\$arg" = "--queryformat" ]; then
+            exit 1
+        fi
+    done
+fi
+# A failed digest check (rpm -K) must record no metadata.
+if [ "\$(cat "$dir/state/mode")" = "checksig-fail" ]; then
+    for arg in "\$@"; do
+        if [ "\$arg" = "-K" ]; then
             exit 1
         fi
     done
@@ -3549,9 +3558,9 @@ for arg in "\$@"; do
     case "\$arg" in
         --dump)
             if [ "\$arch" = src ]; then
-                echo "\$specname.spec 24 1766000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0100644 root root 0 0 0 X"
+                echo "\$specname.spec 24 1766000000 a649dbb05965890c0ba745a26fd6d7a451de29dabc6cf5f2ba0704892fef9dee 0100644 root root 0 0 0 X"
             else
-                echo "/usr/share/doc/\$name/README 24 1766000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0100644 root root 0 0 0 X"
+                echo "/usr/share/doc/\$name/README 24 1766000000 a649dbb05965890c0ba745a26fd6d7a451de29dabc6cf5f2ba0704892fef9dee 0100644 root root 0 0 0 X"
             fi
             exit 0
             ;;
@@ -3565,7 +3574,8 @@ ARCH \$metaarch
 SOURCERPM \$sourcerpm
 SUMMARY Tiny corpus package
 DESCRIPTION
-\$(cat "\$last")
+Tiny corpus package
+\$(if [ "\$(cat "$dir/state/mode")" = metadata-diff ] && [ "\$(cat "$dir/state/arm")" = engine ]; then echo 'engine difference'; fi)
 LICENSE MIT
 GROUP Development/Tools
 URL (none)
@@ -3724,10 +3734,61 @@ PYEOF
                 ' 2 packages and 0 specfiles checked; 0 errors, 0 warnings, 0 filtered, 0 badness; has taken 0.0 s'
             ;;
         *.rpm)
-            printf 'rpm content %s\n' "\$2"
-            if [ "$mode" = "metadata-diff" ] && [ "\$arm" = engine ]; then
-                printf 'engine difference\n'
+            # A minimal real rpm (lead, headers, gzip cpio
+            # payload) so the driver's rpm -K seam and
+            # payload digest verification judge the same
+            # shape as a corpus rpm; the payload content
+            # hashes to the stub --dump digest. The
+            # payload-digest-lie mode serves different
+            # content in the engine arm under the same
+            # dump digest.
+            lie=0
+            if [ "$mode" = "payload-digest-lie" ] && [ "\$arm" = engine ]; then
+                lie=1
             fi
+            python3 - "\$2" "\$lie" <<'PYEOF'
+import gzip, sys
+name, lie = sys.argv[1], sys.argv[2] == "1"
+stem = name[:-4]
+arch = stem.rsplit(".", 1)[1]
+rest = stem.rsplit(".", 1)[0]
+pkg = rest.rsplit("-", 2)[0]
+if pkg.startswith("buildcrab-c-"):
+    srcname = "buildcrab-c"
+elif pkg.startswith("buildcrab-sccache-"):
+    srcname = "buildcrab-sccache"
+else:
+    srcname = pkg
+specname = "buildcrab-flavor" if srcname == "buildcrab-flavor-extra" else srcname
+path = "./" + specname + ".spec" if arch == "src" else "./usr/share/doc/" + pkg + "/README"
+content = (b"y" if lie else b"x") * 24
+def cpio(entry, data, mode=0o100644, ino=1):
+    name_bytes = entry.encode() + b"\0"
+    fields = [ino, mode, 0, 0, 1, 1766000000, len(data),
+              0, 0, 0, 0, len(name_bytes), 0]
+    blob = b"070701" + b"".join(b"%08x" % f for f in fields)
+    blob += name_bytes
+    blob += b"\0" * (-len(blob) % 4)
+    blob += data + b"\0" * (-len(data) % 4)
+    return blob
+payload = cpio(path, content) + cpio("TRAILER!!!", b"", 0, 0)
+def header(tags):
+    store = b""
+    index = b""
+    for tag, value in tags:
+        index += b"".join(part.to_bytes(4, "big")
+                           for part in (tag, 6, len(store), 1))
+        store += value + b"\0"
+    return (b"\x8e\xad\xe8\x01" + b"\0" * 4
+            + len(tags).to_bytes(4, "big")
+            + len(store).to_bytes(4, "big") + index + store)
+sig = header([])
+sig += b"\0" * (-len(sig) % 8)
+rpm = (b"\xed\xab\xee\xdb" + b"\0" * 92 + sig
+       + header([(1124, b"cpio"), (1125, b"gzip")])
+       + gzip.compress(payload, mtime=0))
+sys.stdout.buffer.write(rpm)
+PYEOF
             ;;
         *)
             printf 'content %s %s\n' "\$1" "\$2"
@@ -4204,6 +4265,8 @@ done
 run_driver_case unresolvable-dispatched fail "dispatched in this arm" full
 run_driver_case unresolvable-early-dispatch fail "dispatched in this arm"
 run_driver_case metadata-query-fail fail "rpm meta missing"
+run_driver_case checksig-fail fail "rpm meta missing"
+run_driver_case payload-digest-lie fail "rpm payload missing"
 # Only the first two cases depend on permission denial
 # (chmod 000 evidence root can still read); the rest --
 # dangling links, hidden captures, malformed argv, lifecycle

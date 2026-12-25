@@ -1627,6 +1627,78 @@ try:
     assert proc.returncode == 1
     assert "unsupported binary format" in proc.stderr, proc.stderr
     assert not (tmp / "m").exists() and not (tmp / "p").exists()
+    # Rpm payload verification: dump digests are header
+    # claims, verified against the cpio content under the
+    # evidence cap. A lying digest, a missing payload
+    # path, and a truncated payload refuse by name.
+    def cpio_entry(name, content, mode=0o100644, ino=1,
+                   nlink=1, rdev=(0, 0)):
+        name_bytes = name.encode() + b"\0"
+        fields = [ino, mode, 0, 0, nlink, 1766000000,
+                  len(content), 0, 0, rdev[0], rdev[1],
+                  len(name_bytes), 0]
+        header = b"070701" + b"".join(
+            b"%08x" % field for field in fields)
+        blob = header + name_bytes
+        blob += b"\0" * (-len(blob) % 4)
+        blob += content + b"\0" * (-len(content) % 4)
+        return blob
+
+    def rpm_bytes(payload, compressor=b"gzip"):
+        def header(tags):
+            store = b""
+            index = b""
+            for tag, value in tags:
+                index += b"".join(
+                    part.to_bytes(4, "big")
+                    for part in (tag, 6, len(store), 1))
+                store += value + b"\0"
+            return b"\x8e\xad\xe8\x01" + b"\0" * 4 \
+                + len(tags).to_bytes(4, "big") \
+                + len(store).to_bytes(4, "big") + index + store
+        lead = b"\xed\xab\xee\xdb" + b"\0" * 92
+        sig = header([])
+        sig += b"\0" * (-len(sig) % 8)
+        main = header([(1124, b"cpio"),
+                       (1125, compressor)])
+        return lead + sig + main + gzip.compress(payload)
+
+    hello = b"hello world\n"
+    payload = cpio_entry("./usr/share/hello/hello.txt", hello) \
+        + cpio_entry("./usr/share/hello/link", b"hello.txt",
+                     mode=0o120777, ino=2) \
+        + cpio_entry("TRAILER!!!", b"", mode=0, ino=0, nlink=1)
+    dump = (
+        "/usr/share/hello/hello.txt 12 1766000000 "
+        + hashlib.sha256(hello).hexdigest()
+        + " 0100644 root root 0 0 0 X\n"
+        "/usr/share/hello/link 9 1766000000 " + "0" * 64
+        + " 0120777 root root 0 0 0 hello.txt\n"
+    )
+    rpm_path = tmp / "hello-1.0-1.noarch.rpm"
+    rpm_path.write_bytes(rpm_bytes(payload))
+    extract_mod.verify_rpm_payload(rpm_path, dump)
+    for bad_dump, want in (
+            (dump.replace(hashlib.sha256(hello).hexdigest(),
+                          "b" * 64), "digest"),
+            (dump.splitlines()[0] + "\n", "do not match"),
+            (dump.replace("hello.txt\n", "other.txt\n"),
+             "symlink target"),
+    ):
+        try:
+            extract_mod.verify_rpm_payload(rpm_path, bad_dump)
+        except extract_mod.ExtractError as error:
+            assert want in str(error), (want, error)
+        else:
+            raise AssertionError(f"lying dump accepted: {want}")
+    rpm_path.write_bytes(rpm_bytes(payload[:100]))
+    try:
+        extract_mod.verify_rpm_payload(rpm_path, dump)
+    except extract_mod.ExtractError as error:
+        assert "truncated" in str(error), error
+    else:
+        raise AssertionError("truncated payload accepted")
+
 finally:
     shutil.rmtree(tmp)
 

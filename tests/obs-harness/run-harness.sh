@@ -1145,8 +1145,16 @@ snapshot_package() {
                 # aggregate budget: a crafted downloaded rpm
                 # hanging rpm -qp is missing evidence for this
                 # package, never a wait past the tier budget.
+                # rpm -K --nosignature verifies the header and
+                # payload digests (signing is disabled in the
+                # fixture, so no signature verifies); the
+                # payload dump below is verified against the
+                # cpio content, because dump digests are
+                # header claims no query checks.
                 if ! {
-                    budget_run_bounded 60 rpm -qp \
+                    budget_run_bounded 60 rpm -K --nosignature \
+                        "$dir/files/$name" >/dev/null \
+                        && budget_run_bounded 60 rpm -qp \
                         --queryformat "$RPM_QUERYFORMAT" \
                         "$dir/files/$name" \
                         && echo "SCRIPTS" \
@@ -1163,9 +1171,13 @@ snapshot_package() {
                     echo "$arm/$pkg: rpm metadata query failed for $name" >&2
                 fi
                 if ! budget_run_bounded 60 rpm -qp --dump "$dir/files/$name" \
-                    > "$dir/rpm/$name.payload" 2>/dev/null; then
+                    > "$dir/rpm/$name.payload" 2>/dev/null \
+                    || ! budget_run_bounded 60 python3 \
+                        "$HARNESS_DIR/snapshot-extract.py" \
+                        --verify-rpm "$dir/files/$name" \
+                        "$dir/rpm/$name.payload"; then
                     rm -f "$dir/rpm/$name.payload"
-                    echo "$arm/$pkg: rpm payload query failed for $name" >&2
+                    echo "$arm/$pkg: rpm payload query or digest verification failed for $name" >&2
                 fi
                 ;;
             *.deb|*.pkg.tar.zst|*.pkg.tar.xz|*.pkg.tar.gz|*.flatpak)

@@ -13,12 +13,17 @@ dualrun-compare.py applies to the snapshot layout:
                      ar member, payload rows from the data tar
     .pkg.tar.zst     meta is the framed .PKGINFO plus a
     .pkg.tar.xz      mode/digest line for .INSTALL when
-    .pkg.tar.gz      present and a mode line per skipped
-                     .MTREE/.BUILDINFO member, payload rows
-                     from the tar minus the metadata members
-                     (.MTREE carries mtimes, .BUILDINFO the
-                     build directory and date, so their
-                     content is not evidence; their mode is)
+    .pkg.tar.gz      present and a mode/digest line per
+                     .MTREE/.BUILDINFO member over its
+                     normalized content (mtree mtimes and
+                     uid/gid dropped, the .PKGINFO/.BUILDINFO
+                     rows whose digests carry build-specific
+                     lines dropped; buildinfo build date,
+                     directories, packager, and installed
+                     list dropped, pkgver incarnation
+                     normalized), payload rows from the tar
+                     minus the metadata members. Both
+                     members are required makepkg output.
     .flatpak         bundle imported into a throwaway ostree
                      repository; meta is the ref plus the app
                      metadata file, payload rows from
@@ -1573,6 +1578,122 @@ def extract_deb(path):
     return meta, rows
 
 
+
+def normalized_mtree_digest(content, context):
+    """Digest of .MTREE with build-specific fields dropped.
+
+    makepkg gzips the mtree; plain text is the same shape
+    uncompressed. Mtimes and uid/gid name the build, and
+    the .PKGINFO/.BUILDINFO rows digest files carrying
+    build-specific lines, so those fields and rows drop.
+    Every other row -- path, type, mode, size, sha256,
+    link target -- is checksum evidence and compares.
+    Garbage, an empty member, or a row shape this does
+    not model refuses instead of waiving by mode alone.
+    """
+    if content.startswith(b"\x1f\x8b"):
+        content = decompress_capped(".MTREE.gz", content)
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ExtractError(
+            f"{context} .MTREE is not valid UTF-8: {error!r}"
+        ) from error
+    lines = []
+    rows = 0
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if line == "#mtree":
+            lines.append(line)
+            continue
+        tokens = line.split()
+        if tokens[0] in ("/set", "/unset"):
+            kept = [token for token in tokens
+                    if not token.startswith(("uid=", "gid="))]
+            lines.append(" ".join(kept))
+            continue
+        if not tokens[0].startswith("./"):
+            raise ExtractError(
+                f"{context} .MTREE row is not modelled: {line!r}"
+            )
+        if tokens[0] in ("./.PKGINFO", "./.BUILDINFO",
+                         "./.MTREE"):
+            continue
+        kept = [token for token in tokens
+                if not token.startswith(
+                    ("time=", "uid=", "gid="))]
+        for token in kept[1:]:
+            key, equals, value = token.partition("=")
+            if equals != "=" or key not in (
+                    "type", "mode", "size", "sha256digest",
+                    "link", "flags", "nlink"):
+                raise ExtractError(
+                    f"{context} .MTREE row is not modelled: "
+                    f"{line!r}"
+                )
+            if key == "sha256digest" and not re.fullmatch(
+                    r"[0-9a-f]{64}", value):
+                raise ExtractError(
+                    f"{context} .MTREE sha256digest is "
+                    f"malformed: {line!r}"
+                )
+        rows += 1
+        lines.append(" ".join(kept))
+    if not lines or lines[0] != "#mtree" or not rows:
+        raise ExtractError(
+            f"{context} .MTREE carries no modelled rows"
+        )
+    return hashlib.sha256(
+        ("\n".join(lines) + "\n").encode()).hexdigest()
+
+
+def normalized_buildinfo_digest(content, context):
+    """Digest of .BUILDINFO with build-specific lines dropped.
+
+    Build date, build/start directories, and packager name
+    the build; the installed list is the build
+    environment closure, which the arms legitimately
+    resolve differently. Format, package identity (pkgver
+    with its incarnation slot normalized), architecture,
+    build tool, and buildenv/options are evidence and
+    compare. A malformed or identity-less member refuses
+    instead of waiving by mode alone.
+    """
+    text = decode_meta(content, f"{context} .BUILDINFO")
+    drop = {"builddate", "builddir", "startdir", "packager",
+            "installed"}
+    repeatable = {"buildenv", "options", "installed"}
+    seen = set()
+    lines = []
+    for line in text.splitlines():
+        match = re.fullmatch(r"([a-z][a-z0-9_]*) = (.*)", line)
+        if match is None:
+            raise ExtractError(
+                f"{context} .BUILDINFO line is not "
+                f"modelled: {line!r}"
+            )
+        key, value = match.groups()
+        if key in seen and key not in repeatable:
+            raise ExtractError(
+                f"{context} .BUILDINFO repeats {key!r}"
+            )
+        seen.add(key)
+        if key in drop:
+            continue
+        if key == "pkgver" and "-" in value:
+            value = value.rpartition("-")[0] + "-incarnation"
+            line = f"pkgver = {value}"
+        lines.append(line)
+    if not {"format", "pkgname", "pkgver", "pkgarch"} <= seen:
+        raise ExtractError(
+            f"{context} .BUILDINFO lacks format/pkgname/"
+            "pkgver/pkgarch identity"
+        )
+    return hashlib.sha256(
+        ("\n".join(lines) + "\n").encode()).hexdigest()
+
+
 def extract_arch(path):
     context = f"{path.name!r}"
     members = tar_members(
@@ -1591,19 +1712,26 @@ def extract_arch(path):
             f"install-script = {mode_text(install_info)} {digest}"
         )
     payload = []
+    seen_metadata = set()
     for name, info, content in members:
         if name in (".PKGINFO", ".INSTALL"):
             continue
         if name in (".MTREE", ".BUILDINFO"):
-            # Content names mtimes and the build directory,
-            # so it is not evidence; the member must still be
-            # a unique regular file (tar_members read it) and
-            # its mode is evidence.
             if not info.isfile():
                 raise ExtractError(
                     f"{context} member {name!r} is not a regular file"
                 )
-            extra.append(f"skipped-member = {name} {mode_text(info)}")
+            seen_metadata.add(name)
+            if name == ".MTREE":
+                digest = normalized_mtree_digest(
+                    content or b"", context)
+                extra.append(
+                    f"mtree = {mode_text(info)} {digest}")
+            else:
+                digest = normalized_buildinfo_digest(
+                    content or b"", context)
+                extra.append(
+                    f"buildinfo = {mode_text(info)} {digest}")
             continue
         if name.startswith(".") and name != ".":
             # Any other dotfile member (.CHANGELOG, a second
@@ -1615,6 +1743,11 @@ def extract_arch(path):
                 f"{path.name!r} carries unmodelled metadata member: {name!r}"
             )
         payload.append((name, info, content))
+    if seen_metadata != {".MTREE", ".BUILDINFO"}:
+        raise ExtractError(
+            f"{path.name!r} lacks .MTREE/.BUILDINFO members: "
+            f"{sorted(seen_metadata)!r}"
+        )
     header = (
         f"pkginfo = {len(pkginfo_bytes)} {mode_text(pkginfo_info)} "
         f"{hashlib.sha256(pkginfo_bytes).hexdigest()}"

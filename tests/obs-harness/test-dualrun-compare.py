@@ -4451,7 +4451,7 @@ FORMAT_CASES = {
         "# using fakeroot version 1.34\n"
         "pkgname = buildcrab-hello\npkgver = 1.0-r0\n"
         "arch = noarch\nbuilddate = {size}\n"
-        "packager = Builder {size}\ndatahash = {size}\n",
+        "packager = Builder {size}\ndatahash = {size:064d}\n",
         "APKBUILD",
         ">>> buildcrab-hello*: Create buildcrab-hello-1.0-r0.apk",
     ),

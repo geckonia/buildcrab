@@ -3098,9 +3098,12 @@ def payload_problems_and_rows(text, filename, package):
                                            or digest != "0" * 64))
             # A real SRPM dump carries only regular
             # spec/source rows (a symlinked Source0
-            # dereferences); any other type is broken
-            # source evidence, never parity.
-            or (parsed_file["src"] and file_type != 0o100000)
+            # dereferences) with isconfig/isdoc 0; any
+            # other type or flag is broken source
+            # evidence, never parity.
+            or (parsed_file["src"]
+                and (file_type != 0o100000
+                     or isconfig == "1" or isdoc == "1"))
         )
         if bad:
             problems.append(f"payload row does not parse: {line!r}")

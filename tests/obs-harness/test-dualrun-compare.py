@@ -928,6 +928,12 @@ for src_name, src_row in (
         ("payload-src-symlink-row",
          "zlink 11 1766000000 " + "0" * 64
          + " 0120777 root root 0 0 0 /etc/hosts\n"),
+        ("payload-src-config-row",
+         "z.conf 6 1766000000 " + "d" * 64
+         + " 0100644 root root 1 0 0 X\n"),
+        ("payload-src-doc-row",
+         "z.txt 6 1766000000 " + "d" * 64
+         + " 0100644 root root 0 1 0 X\n"),
 ):
     src_payload = {
         "buildcrab-hello-1.0-1.src.rpm": (

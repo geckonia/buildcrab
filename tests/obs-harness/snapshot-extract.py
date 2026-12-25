@@ -162,6 +162,11 @@ MAX_OSTREE_IMPORT_BYTES = 512 * 1024 * 1024
 # unconsumed tail (unused_data) every time, which is
 # quadratic in the input size.
 DECOMPRESS_CHUNK_BYTES = 4096
+# Flatpak bundle import expansion bound: the
+# bundle and tool output are evidence-capped,
+# the imported ostree repo is watched and the
+# tool killed past this expanded bound.
+MAX_OSTREE_IMPORT_BYTES = 512 * 1024 * 1024
 
 
 # One named-failure type across the evidence readers:
@@ -266,7 +271,7 @@ def read_binary(path):
             os.close(fd)
 
 
-def run_tool(argv, data=None):
+def run_tool(argv, data=None, watch_dir=None, watch_cap=None):
     """Tool stdout, capped like every other evidence read.
 
     Stdout past the evidence cap kills the tool and refuses
@@ -279,7 +284,11 @@ def run_tool(argv, data=None):
     a grandchild holding a pipe open, or hangs with one, is
     a named timeout at the bound, not a hang past it. The
     threads are daemons so that refusal can actually exit
-    while a pipe stays held.
+    while a pipe stays held. With watch_dir/watch_cap the
+    tool's on-disk expansion under watch_dir is polled and
+    the tool is killed past the cap, so an import that
+    expands far past its evidence refuses by name instead
+    of filling the temporary filesystem until the deadline.
     """
     deadline = time.monotonic() + TIMEOUT_SECONDS
     if _EXTRACTION_DEADLINE is not None:
@@ -342,6 +351,35 @@ def run_tool(argv, data=None):
             # not pass with partial evidence.
             io_errors.append(error)
 
+    watch_exceeded = []
+
+    def watch_total():
+        total = 0
+        stack = [watch_dir]
+        while stack and total <= watch_cap:
+            try:
+                entries = list(os.scandir(stack.pop()))
+            except OSError:
+                continue
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                    else:
+                        total += entry.stat(
+                            follow_symlinks=False).st_size
+                except OSError:
+                    continue
+        return total
+
+    def watcher():
+        while proc.poll() is None:
+            if watch_total() > watch_cap:
+                watch_exceeded.append(True)
+                proc.kill()
+                return
+            time.sleep(0.1)
+
     threads = [
         threading.Thread(
             target=reader,
@@ -354,6 +392,9 @@ def run_tool(argv, data=None):
         ),
         threading.Thread(target=writer, daemon=True),
     ]
+    if watch_dir is not None:
+        threads.append(
+            threading.Thread(target=watcher, daemon=True))
     for thread in threads:
         thread.start()
 
@@ -387,6 +428,17 @@ def run_tool(argv, data=None):
         raise ExtractError(
             f"tool {argv[0]!r} output exceeds "
             f"{MAX_EVIDENCE_BYTES} bytes"
+        )
+    # Retained expansion is judged after exit too: a tool
+    # that crosses the cap and finishes between polls (or
+    # before the first) must not pass on timing.
+    if watch_dir is not None and not watch_exceeded \
+            and watch_total() > watch_cap:
+        watch_exceeded.append(True)
+    if watch_exceeded:
+        raise ExtractError(
+            f"tool {argv[0]!r} expansion under {watch_dir!r} "
+            f"exceeds {watch_cap} bytes"
         )
     if returncode != 0:
         detail = b"".join(chunks["stderr"]).decode(
@@ -857,7 +909,7 @@ def normalized_mtree_digest(content, context):
                     f"{context} .MTREE row is not modelled: "
                     f"{line!r}"
                 )
-        if tokens[0] == "/set":
+        if tokens[0] in ("/set", "/unset"):
             kept = [token for token in tokens
                     if not token.startswith(
                         ("uid=", "gid=", "uname=", "gname="))]
@@ -989,19 +1041,26 @@ def extract_arch(path):
             f"install-script = {mode_text(install_info)} {digest}"
         )
     payload = []
+    seen_metadata = set()
     for name, info, content in members:
         if name in (".PKGINFO", ".INSTALL"):
             continue
         if name in (".MTREE", ".BUILDINFO"):
-            # Content names mtimes and the build directory,
-            # so it is not evidence; the member must still be
-            # a unique regular file (tar_members read it) and
-            # its mode is evidence.
             if not info.isfile():
                 raise ExtractError(
                     f"{context} member {name!r} is not a regular file"
                 )
-            extra.append(f"skipped-member = {name} {mode_text(info)}")
+            seen_metadata.add(name)
+            if name == ".MTREE":
+                digest = normalized_mtree_digest(
+                    content or b"", context)
+                extra.append(
+                    f"mtree = {mode_text(info)} {digest}")
+            else:
+                digest = normalized_buildinfo_digest(
+                    content or b"", context)
+                extra.append(
+                    f"buildinfo = {mode_text(info)} {digest}")
             continue
         if name.startswith(".") and name != ".":
             # Any other dotfile member (.CHANGELOG, a second
@@ -1013,6 +1072,10 @@ def extract_arch(path):
                 f"{path.name!r} carries unmodelled metadata member: {name!r}"
             )
         payload.append((name, info, content))
+    if seen_metadata != {".MTREE", ".BUILDINFO"}:
+        raise ExtractError(
+            f"{context} lacks .MTREE/.BUILDINFO metadata members"
+        )
     header = (
         f"pkginfo = {len(pkginfo_bytes)} {mode_text(pkginfo_info)} "
         f"{hashlib.sha256(pkginfo_bytes).hexdigest()}"
@@ -1073,9 +1136,10 @@ def extract_apk(path):
             # the comparator. Presence and mode are
             # evidence; a second signature member is not
             # the modelled shape.
-            if not info.isfile():
+            if not info.isfile() or not content:
                 raise ExtractError(
-                    f"{context} member {name!r} is not a regular file"
+                    f"{context} member {name!r} is not a "
+                    "non-empty regular file"
                 )
             signatures += 1
             extra.append(f"signature = {mode_text(info)}")
@@ -1419,7 +1483,11 @@ def extract_flatpak(path):
     with tempfile.TemporaryDirectory(prefix="dualrun-flatpak-") as tmp:
         repo = str(Path(tmp) / "repo")
         run_tool(["ostree", f"--repo={repo}", "init", "--mode=archive-z2"])
-        run_tool(["flatpak", "build-import-bundle", repo, str(path)])
+        run_tool(
+            ["flatpak", "build-import-bundle", repo, str(path)],
+            watch_dir=repo,
+            watch_cap=MAX_OSTREE_IMPORT_BYTES,
+        )
         # Strict UTF-8 throughout: replacement decoding would
         # collapse distinct invalid bytes in the ref, the
         # metadata, or a payload path into identical meta.
@@ -2154,6 +2222,17 @@ def _lstat(path):
 
 
 def main(argv):
+    if len(argv) == 4 and argv[1] == "--verify-rpm":
+        binary, dump_out = Path(argv[2]), Path(argv[3])
+        try:
+            dump_text = decode_meta(
+                read_binary(dump_out),
+                f"{dump_out.name!r} rpm dump")
+            verify_rpm_payload(binary, dump_text)
+        except ExtractError as error:
+            print(f"snapshot-extract: {error}", file=sys.stderr)
+            return 1
+        return 0
     if len(argv) != 4:
         print(
             "usage: snapshot-extract.py <binary> <meta-out> <payload-out>",

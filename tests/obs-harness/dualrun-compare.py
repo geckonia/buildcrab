@@ -4307,8 +4307,7 @@ def normalized_format_meta(fmt, text, stamp=None, own_names=None):
             # makepkg/abuild emit at most one of each
             # generated-by line; a duplicate compares as
             # written.
-            generated = line.split()[2] \
-                if line.startswith("# Generated") else "fakeroot"
+            generated = " ".join(line.split()[:3])
             if ("generated", generated) not in dropped:
                 dropped.add(("generated", generated))
                 continue

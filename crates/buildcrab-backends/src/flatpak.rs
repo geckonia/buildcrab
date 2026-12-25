@@ -50,7 +50,10 @@
 //! installs it cumulated like the rpm backend, and unpacks
 //! the runtime/SDK tarballs into `var/lib/flatpak/runtime`,
 //! the stock `call-flatpak-builder` shape. The staged-bundle
-//! pair shape stays for callers that resolve only the pair.
+//! pair shape stays for callers that resolve only the pair;
+//! it and the no-dependency shape are not corpus-proven by
+//! the claimed entry's evidence, whose scope is the OBS
+//! rpm-closure shape alone.
 
 pub mod manifest;
 
@@ -107,6 +110,19 @@ const NAME_MAX: usize = 255;
 /// In-root path of the bwrap wrapper the closure shape
 /// points `FLATPAK_BWRAP` at; see the builder step.
 const BWRAP_SHIM_PATH: &str = "/usr/lib/buildcrab/bwrap-no-userns.py";
+/// Dependency flags the OBS rpm-closure shape honours: they
+/// select the cumulated install phases exactly as on the
+/// rpm backend. Advertised as supported, but only the
+/// closure shape gives them semantics; the staged-bundle
+/// pair refuses every one (see
+/// `validate_dependency_shape_flags`).
+const CLOSURE_DEPENDENCY_FLAGS: &[&str] = &[
+    "preinstall",
+    "runscripts",
+    "noinstall",
+    "vminstall",
+    "installonly",
+];
 /// The wrapper script, written into the root as a config
 /// file in the closure shape only.
 const BWRAP_NO_USERNS_SHIM: &str = r##"#!/usr/bin/env python3
@@ -891,16 +907,7 @@ impl FlatpakBackend {
         }
         super::validate_metadata(request)?;
         validate_request_fields(request, self.supported_request_fields())?;
-        validate_dependency_flags(
-            request,
-            &[
-                "preinstall",
-                "runscripts",
-                "noinstall",
-                "vminstall",
-                "installonly",
-            ],
-        )?;
+        validate_dependency_flags(request, CLOSURE_DEPENDENCY_FLAGS)?;
         validate_distro_settings(request, &[])?;
         let manifest = load_manifest(request)?;
         let declaration = declaration(&manifest, request)?;
@@ -1050,20 +1057,29 @@ impl RecipeBackend for FlatpakBackend {
         // only then refuse in declare/plan. The bundle name
         // re-checks through the same helper.
         validate_release_suffix(request.release())?;
-        super::validate_metadata(request)
+        super::validate_metadata(request)?;
+        // The five closure flags are advertised, so the
+        // shared init check passes them on any shape; the
+        // shape check refuses a flagged staged pair and a
+        // mixed shape here, before root adoption, through
+        // the same helper plan uses. A noinstall declared
+        // pair in the closure refuses here too: the manifest
+        // names the pair, and it is read only when the
+        // closure carries a noinstall member.
+        if validate_dependency_shape_flags(request)? == DependencyShape::RpmClosure
+            && request
+                .dependencies()
+                .iter()
+                .any(|dependency| dependency.is_noinstall())
+        {
+            let manifest = load_manifest(request)?;
+            validate_closure_pair_noinstall(&manifest, request)?;
+        }
+        Ok(())
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
-        // The OBS closure shape carries the rpmlist flag
-        // lists; they select the cumulated install phases
-        // exactly as on the rpm backend.
-        &[
-            "preinstall",
-            "runscripts",
-            "noinstall",
-            "vminstall",
-            "installonly",
-        ]
+        CLOSURE_DEPENDENCY_FLAGS
     }
 
     fn claimed(&self) -> &'static [Claimed] {
@@ -1073,7 +1089,13 @@ impl RecipeBackend for FlatpakBackend {
         // (hello/extra/failing/unresolvable over the
         // Tumbleweed base closure). The evidence tuple is
         // the entry tuple; a corpus difference or contract
-        // change unclaims it until re-proven.
+        // change unclaims it until re-proven. The evidence
+        // scope is the OBS rpm-closure shape: the
+        // staged-bundle and no-dependency shapes are a
+        // scope limitation of this claim, not a comparator
+        // normalization, so they stay out of
+        // `waived_differences` and are not corpus-proven by
+        // this entry.
         static EVIDENCE: ClaimEvidence = ClaimEvidence {
             corpus_run: "obs-harness-full-flatpak-2026-12-24",
             verdict: ClaimVerdict::Clean,
@@ -1097,7 +1119,6 @@ impl RecipeBackend for FlatpakBackend {
                 "build log text beyond canonical stage markers",
                 "bundle payload mtimes and ostree commit timestamps",
                 "manifest.json source-date-epoch (each arm build time), rest of manifest compared",
-                "evidence covers the OBS rpm-closure shape; staged-bundle and no-dependency shapes are unproven by this corpus",
             ],
         };
         static CLAIMED: &[Claimed] = &[Claimed {
@@ -1748,6 +1769,82 @@ struct RuntimeInstall {
     bundle_pair: bool,
 }
 
+/// The resolved-dependency shape a request carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DependencyShape {
+    /// No resolved dependencies: the prepared root must
+    /// already hold the refs.
+    None,
+    /// Every dependency an `.rpm`: the OBS base closure.
+    RpmClosure,
+    /// No `.rpm` dependency: the staged-bundle pair.
+    StagedBundle,
+}
+
+/// Dependency shape and flag validation, shared by
+/// `validate_init` and plan so a refusal plan would make
+/// lands before an adapter adopts the root. A mixed shape
+/// refuses naming it. Closure flags select install phases;
+/// the staged-bundle pair has no phase semantics, so a
+/// flag there refuses instead of being silently ignored
+/// (a noinstall pair would still install).
+fn validate_dependency_shape_flags(
+    request: &BuildRequest,
+) -> Result<DependencyShape, BackendError> {
+    if request.dependencies().is_empty() {
+        return Ok(DependencyShape::None);
+    }
+    let suffix = |dependency: &buildcrab_core::contract::DependencyRef| {
+        dependency
+            .location()
+            .and_then(|location| location.file_name())
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.rsplit_once('.').map(|(_, suffix)| suffix.to_owned()))
+    };
+    let rpm = request
+        .dependencies()
+        .iter()
+        .filter(|dependency| suffix(dependency).as_deref() == Some("rpm"))
+        .count();
+    if rpm == request.dependencies().len() {
+        validate_dependency_flags(request, CLOSURE_DEPENDENCY_FLAGS)?;
+        Ok(DependencyShape::RpmClosure)
+    } else if rpm > 0 {
+        Err(BackendError::Unsupported(
+            "flatpak dependencies mix the rpm closure and staged-bundle shapes; \
+             resolve one shape or the other"
+                .into(),
+        ))
+    } else {
+        validate_dependency_flags(request, &[])?;
+        Ok(DependencyShape::StagedBundle)
+    }
+}
+
+/// A `noinstall` declared runtime/SDK pair in the closure
+/// refuses: its tarball would never reach the root, so the
+/// builder would run without refs. Shared by
+/// `validate_init` and the closure install plan.
+fn validate_closure_pair_noinstall(
+    manifest: &Manifest,
+    request: &BuildRequest,
+) -> Result<(), BackendError> {
+    for (what, id) in [("runtime", &manifest.runtime), ("SDK", &manifest.sdk)] {
+        let name = format!("{id}-v{}", manifest.runtime_version);
+        if request
+            .dependencies()
+            .iter()
+            .any(|dependency| dependency.name() == name && dependency.is_noinstall())
+        {
+            return Err(BackendError::Unsupported(format!(
+                "flatpak {what} dependency {name:?} is noinstall; its \
+                 tarball would never reach the root"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Install plan for the resolved dependencies, or `None`
 /// when none are resolved and the prepared root must already
 /// hold the refs. Two resolved shapes install: the OBS rpm
@@ -1785,36 +1882,9 @@ fn runtime_install_plan(
         return Ok(None);
     }
     validate_pinned_overlap(request, paths)?;
-    let suffix = |dependency: &buildcrab_core::contract::DependencyRef| {
-        dependency
-            .location()
-            .and_then(|location| location.file_name())
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.rsplit_once('.').map(|(_, suffix)| suffix.to_owned()))
-    };
-    if request
-        .dependencies()
-        .iter()
-        .all(|dependency| suffix(dependency).as_deref() == Some("rpm"))
-    {
+    if validate_dependency_shape_flags(request)? == DependencyShape::RpmClosure {
         return rpm_closure_install_plan(manifest, request).map(Some);
     }
-    if request
-        .dependencies()
-        .iter()
-        .any(|dependency| suffix(dependency).as_deref() == Some("rpm"))
-    {
-        return Err(BackendError::Unsupported(
-            "flatpak dependencies mix the rpm closure and staged-bundle shapes; \
-             resolve one shape or the other"
-                .into(),
-        ));
-    }
-    // Dependency flags select closure install phases; the
-    // staged-bundle pair has no phase semantics, so a flag
-    // there refuses instead of being silently ignored (a
-    // noinstall pair would still install).
-    validate_dependency_flags(request, &[])?;
     let expected = [
         (
             "install-runtime",
@@ -1963,6 +2033,7 @@ fn rpm_closure_install_plan(
     manifest: &Manifest,
     request: &BuildRequest,
 ) -> Result<RuntimeInstall, BackendError> {
+    validate_closure_pair_noinstall(manifest, request)?;
     for (what, id) in [("runtime", &manifest.runtime), ("SDK", &manifest.sdk)] {
         let name = format!("{id}-v{}", manifest.runtime_version);
         let resolved: Vec<_> = request
@@ -1975,12 +2046,6 @@ fn rpm_closure_install_plan(
                 return Err(BackendError::Unsupported(format!(
                     "flatpak {what} dependency {name:?} is not resolved in the \
                      rpm closure; the tarball package must be in the closure"
-                )));
-            }
-            [dependency] if dependency.is_noinstall() => {
-                return Err(BackendError::Unsupported(format!(
-                    "flatpak {what} dependency {name:?} is noinstall; its \
-                     tarball would never reach the root"
                 )));
             }
             [_] => {}
@@ -3740,6 +3805,97 @@ modules:
             .collect(),
         );
         let error = plan(&backend, &request).unwrap_err();
+        assert!(error.to_string().contains("noinstall"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_init_refuses_flagged_bundle_and_mixed_shapes() {
+        // The five closure flags are advertised, so the
+        // shared init check passes a flagged staged pair;
+        // the shape check must refuse it at init, before an
+        // adapter adopts (--clean deletes) the root. Mixed
+        // shapes refuse at init too. The closure shape keeps
+        // its flags, except a noinstall declared pair.
+        let backend = FlatpakBackend::default();
+        let (dir, base) = write_manifest("init-shape", LOCAL_YAML, bound_request());
+        let pair = |flagged: buildcrab_core::contract::DependencyRef| {
+            base.clone().with_dependencies(
+                [
+                    flagged,
+                    dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+                ]
+                .into_iter()
+                .collect(),
+            )
+        };
+        for (flag, flagged) in [
+            (
+                "preinstall",
+                dependency("org.example.Platform-v1", Some("platform.flatpak"))
+                    .with_preinstall(true),
+            ),
+            (
+                "runscripts",
+                dependency("org.example.Platform-v1", Some("platform.flatpak"))
+                    .with_runscripts(true),
+            ),
+            (
+                "noinstall",
+                dependency("org.example.Platform-v1", Some("platform.flatpak"))
+                    .with_noinstall(true),
+            ),
+            (
+                "vminstall",
+                dependency("org.example.Platform-v1", Some("platform.flatpak"))
+                    .with_vminstall(true),
+            ),
+            (
+                "installonly",
+                dependency("org.example.Platform-v1", Some("platform.flatpak"))
+                    .with_installonly(true),
+            ),
+        ] {
+            let error = backend.validate_init(&pair(flagged)).unwrap_err();
+            assert!(error.to_string().contains(flag), "{flag}: {error}");
+        }
+        let unflagged = pair(dependency(
+            "org.example.Platform-v1",
+            Some("platform.flatpak"),
+        ));
+        assert!(backend.validate_init(&unflagged).is_ok());
+        let mixed = base.clone().with_dependencies(
+            [
+                dependency("org.example.Platform-v1", Some("platform.rpm")),
+                dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let error = backend.validate_init(&mixed).unwrap_err();
+        assert!(error.to_string().contains("mix"), "{error}");
+        let closure = base.clone().with_dependencies(
+            [
+                dependency("bash", Some("bash.rpm"))
+                    .with_preinstall(true)
+                    .with_runscripts(true),
+                dependency("docs", Some("docs.rpm")).with_noinstall(true),
+                dependency("org.example.Platform-v1", Some("platform.rpm")),
+                dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert!(backend.validate_init(&closure).is_ok());
+        let closure_noinstall_pair = base.with_dependencies(
+            [
+                dependency("org.example.Platform-v1", Some("platform.rpm")).with_noinstall(true),
+                dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let error = backend.validate_init(&closure_noinstall_pair).unwrap_err();
         assert!(error.to_string().contains("noinstall"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

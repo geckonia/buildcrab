@@ -2901,7 +2901,7 @@ for continuation_case in non-identity dnl top-level; do
             printf '%s\n' \
                 'Prefer: pkg' \
                 'Macros:' \
-                '%not_identity foo \' \
+                "%not_identity foo \\" \
                 '%suse_version 1699' \
                 '%is_opensuse 1' \
                 '%_vendor suse' \
@@ -2911,7 +2911,7 @@ for continuation_case in non-identity dnl top-level; do
             printf '%s\n' \
                 'Prefer: pkg' \
                 'Macros:' \
-                '%dnl comment \' \
+                "%dnl comment \\" \
                 '%suse_version 1699' \
                 '%is_opensuse 1' \
                 '%_vendor suse' \
@@ -2920,7 +2920,7 @@ for continuation_case in non-identity dnl top-level; do
         top-level)
             printf '%s\n' \
                 'Prefer: pkg' \
-                '%define foo bar \' \
+                "%define foo bar \\" \
                 '%suse_version 1699' \
                 'Macros:' \
                 '%is_opensuse 1' \
@@ -2947,7 +2947,7 @@ done
 printf '%s\n' \
     'Prefer: pkg' \
     'Macros:' \
-    '%not_identity foo \' \
+    "%not_identity foo \\" \
     'body-spelling-nothing' \
     '%suse_version 1699' \
     '%is_opensuse 1' \
@@ -7647,7 +7647,8 @@ def recording_execv(path, argv):
     child_report.write_text(repr(names))
     os._exit(0)
 saved_child = {signum: signal.getsignal(signum) for signum in
-               (signal.SIGINT, signal.SIGTERM, signal.SIGCHLD)}
+               (signal.SIGINT, signal.SIGTERM, signal.SIGCHLD,
+                signal.SIGHUP, signal.SIGQUIT)}
 saved_armed = shim.ARMED_TERMINATION
 payload_copy = tmp / "bwrap-child-payload"
 payload_copy.write_bytes(b"data")

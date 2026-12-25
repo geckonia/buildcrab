@@ -2244,7 +2244,7 @@ def _rpm_header_files(tags, store, context):
             raise ExtractError(
                 f"{context} rpm header file list is malformed")
         files[key] = {
-            name: values[index] if values is not None else None
+            name: values[index]
             for name, values in arrays.items()
         }
     return files

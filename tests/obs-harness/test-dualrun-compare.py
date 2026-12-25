@@ -888,6 +888,22 @@ run_case(
     True,
     stock_overrides={"payload_by_name": ghost_payload},
 )
+zero_perms_payload = {
+    "buildcrab-hello-1.0-1.noarch.rpm": (
+        PAYLOAD
+        + "/var/log/empty-000 0 1766000000 "
+        + "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        + " 0100000 root root 0 0 0 X\n"
+        + "/var/log/full-000 6 1766000000 " + "d" * 64
+        + " 0100000 root root 0 0 0 X\n"
+    )
+}
+run_case(
+    "payload-zero-perms-rows",
+    {"payload_by_name": zero_perms_payload},
+    True,
+    stock_overrides={"payload_by_name": zero_perms_payload},
+)
 run_case(
     "payload-mtime",
     {"payload": PAYLOAD.replace("1766000000", "1766000999")},

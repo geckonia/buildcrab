@@ -177,14 +177,17 @@ Exit 0 when clean, 1 with one `dualrun: <package>: ...` line per
 difference otherwise.
 """
 
+import bz2
 import errno
 import hashlib
 import json
+import lzma
 import os
 import re
 import stat
 import sys
 import tarfile
+import zlib
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -197,6 +200,7 @@ import fixture_model
 import obs_model
 import postcheck_model
 import tar_model
+from tar_model import _pax_pending_size, _pax_records
 
 # Binaries whose content is compared by shape or presence only.
 SHAPE_ONLY = {"_statistics", "_ccache.tar"}
@@ -254,6 +258,14 @@ ARCH_GENERATED_RE = re.compile(
 # whole into memory.
 MAX_SIZE = tar_model.MAX_SIZE
 MAX_EVIDENCE_BYTES = tar_model.MAX_EVIDENCE_BYTES
+# A regenerated source tarball compares by payload; bound
+# its compressed size, member count, and expanded bytes
+# while streaming (hashing in chunks), so malformed
+# evidence cannot retain the whole index or one expanded
+# file in memory. Exceeding a bound is a difference.
+MAX_SOURCE_TARBALL_BYTES = MAX_EVIDENCE_BYTES
+MAX_SOURCE_TARBALL_MEMBERS = 100_000
+MAX_SOURCE_TARBALL_EXPANDED_BYTES = 512 * 1024 * 1024
 PAYLOAD_TYPES = {"f", "d", "l", "h", "p", "c", "b", "s"}
 
 
@@ -4855,6 +4867,623 @@ def normalized_makepkg_conf(text):
     return "\n".join(lines) + "\n"
 
 
+# Deb822 checksum fields and their digest hex lengths:
+# Files carries md5 rows, Checksums-* its named digest.
+CHECKSUM_FIELD_HEX = {
+    "Files": 32,
+    "Checksums-Md5": 32,
+    "Checksums-Sha1": 40,
+    "Checksums-Sha224": 56,
+    "Checksums-Sha256": 64,
+    "Checksums-Sha384": 96,
+    "Checksums-Sha512": 128,
+}
+# A source tarball name ends in a real compression suffix;
+# a .tar. lookalike is ordinary evidence.
+SOURCE_TARBALL_RE = re.compile(r"\.tar\.(gz|xz|bz2|zst|lzma)$")
+
+
+def _checksum_row_waived(field, line):
+    """A correctly shaped checksum row naming a waived file.
+
+    Files rows are digest, size, section, priority, name
+    in a .changes and digest, size, name in a .dsc;
+    Checksums-* rows are digest, size, name. Only a row
+    naming the .buildinfo, the .dsc, or a source tarball
+    waives: those bytes regenerate per arm. Anything else
+    -- a .deb row, a malformed row, folded text -- is
+    evidence and compares as written.
+    """
+    parts = line.split()
+    if field == "Files" and len(parts) == 5:
+        digest, size, section, priority, name = parts
+        if section != "-" and not re.fullmatch(
+                r"[a-z0-9][a-z0-9+._/-]*", section):
+            return False
+        if priority not in ("required", "important", "standard",
+                            "optional", "extra", "-"):
+            return False
+    else:
+        if len(parts) != 3:
+            return False
+        digest, size, name = parts
+    if len(digest) != CHECKSUM_FIELD_HEX[field] or any(
+            char not in "0123456789abcdefABCDEF" for char in digest):
+        return False
+    if not size.isascii() or not size.isdigit():
+        return False
+    # A waived name is a plain artifact basename: the
+    # .buildinfo, the .dsc, or a source tarball with a real
+    # compression suffix, never a path or a .tar. lookalike.
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+._~-]*", name):
+        return False
+    return name.endswith((".buildinfo", ".dsc")) or \
+        SOURCE_TARBALL_RE.search(name) is not None
+
+
+def normalized_deb_bookkeeping(text):
+    """Debian bookkeeping text with per-arm lines dropped.
+
+    Build-Date is wall-clock run state; checksum rows
+    naming the .buildinfo carry it transitively, and rows
+    naming the source tarball or .dsc carry the
+    regenerated tarball bytes (the tarball itself compares
+    by payload). The waiver is scoped to correctly shaped
+    rows in the deb822 checksum fields: folded text under
+    Changes or any other field compares exact, however it
+    ends. Everything else exact.
+    """
+    lines = []
+    field = None
+    build_date_dropped = False
+    for line in text.splitlines():
+        if line[:1] in (" ", "\t"):
+            if field in CHECKSUM_FIELD_HEX and \
+                    _checksum_row_waived(field, line):
+                continue
+        elif line.startswith("Build-Date:"):
+            field = "Build-Date"
+            # Only the first correctly shaped (RFC 2822)
+            # Build-Date drops; malformed or duplicate
+            # lines compare as written.
+            if not build_date_dropped and re.fullmatch(
+                    r"Build-Date: (Mon|Tue|Wed|Thu|Fri|Sat|Sun), "
+                    r"[0-9]{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|"
+                    r"Sep|Oct|Nov|Dec) [0-9]{4} "
+                    r"[0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}",
+                    line):
+                build_date_dropped = True
+                continue
+        elif ":" in line:
+            field = line.split(":", 1)[0]
+        else:
+            # A blank paragraph break or a malformed line
+            # ends the field: a checksum-shaped continuation
+            # after either is not a checksum row.
+            field = None
+        lines.append(line)
+    return "\n".join(lines)
+
+
+class _SourceTarballExpandedTooLarge(Exception):
+    """The decompressed source-tarball stream passed its bound."""
+
+
+class _BoundedDecompressedReader:
+    """Counting reader over a decompressed tar stream.
+
+    tarfile parses extended (PAX/GNU longname) headers
+    before yielding a member, so counting member names
+    and sizes after the fact misses metadata expansion.
+    Counting every byte the decompressor hands tarfile
+    bounds headers, metadata, padding, and payload alike,
+    and capping each read at the remaining bound plus one
+    keeps a single decompression step from materializing
+    more than the bound. Exceeding it raises
+    _SourceTarballExpandedTooLarge instead of returning
+    the over-bound bytes.
+    """
+
+    # One extended header legitimately carries a name
+    # (<=1024), linkpath, and scalar fields; 1MiB is
+    # orders past that and bounds record-count parse
+    # amplification to a small transient, as in the
+    # ccache reader.
+    MAX_HEADER_BYTES = 1024 * 1024
+
+    def __init__(self, stream, limit):
+        self._stream = stream
+        self._limit = limit
+        self._total = 0
+        self.last_block = b""
+        # Next true header offset, walked by declared
+        # sizes so member payload blocks are never
+        # mistaken for headers; extended-header payload
+        # still in flight, accumulated for the sparse
+        # record refusal below.
+        self._next_header = 0
+        self._payload_remaining = 0
+        self._payload = bytearray()
+        self._payload_typeflag = b""
+        # PAX size record pending for the next member:
+        # tarfile recalculates the next-header offset
+        # from it (outermost extended header wins), so
+        # the walk must too or it desyncs past a sparse
+        # member. A global size record refuses
+        # (_pax_pending_size).
+        self._pending_size = None
+        self._prev_extended = False
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = 65536
+        if size == 0:
+            return b""
+        remaining = self._limit - self._total
+        # Reads cap at one tar block so every header
+        # block crosses this reader whole at a block
+        # boundary, where an extended header over the
+        # per-header cap refuses before tarfile reads
+        # (and parse-amplifies) its payload.
+        offset = self._total
+        data = self._stream.read(min(size, remaining + 1, 512))
+        self._total += len(data)
+        if offset % 512 == 0 and size >= 512:
+            # Short and empty reads included: a partial
+            # garbage block or a missing terminator is
+            # judged against the zero-block end below.
+            self.last_block = data
+        if self._total > self._limit:
+            raise _SourceTarballExpandedTooLarge
+        if self._payload_remaining:
+            chunk = data[:self._payload_remaining]
+            self._payload_remaining -= len(chunk)
+            self._payload += chunk
+            if not self._payload_remaining:
+                # GNU sparse records refuse as the
+                # extended header payload completes,
+                # before tarfile parses the sparse map
+                # in the member data area: that map
+                # builds integer/tuple lists no retained
+                # or metadata count bounds, as in the
+                # ccache reader.
+                records = _pax_records(bytes(self._payload))
+                name = _sparse_record_name(records)
+                if name is not None:
+                    raise ValueError(
+                        "source tarball entry is "
+                        f"sparse-encoded: {name!r}")
+                try:
+                    pending = _pax_pending_size(
+                        records,
+                        self._payload_typeflag == b"g")
+                except ValueError as error:
+                    raise ValueError(
+                        f"source tarball {error}") from error
+                if self._payload_typeflag in b"xX" \
+                        and self._pending_size is None:
+                    self._pending_size = pending
+                self._payload = bytearray()
+            return data
+        if len(data) == 512 and offset == self._next_header \
+                and _looks_like_tar_block(data):
+            if not any(data):
+                self._next_header = offset + 512
+                self._pending_size = None
+                self._prev_extended = False
+                return data
+            try:
+                header_size = tarfile.nti(data[124:136])
+            except Exception:
+                header_size = -1
+            if header_size < 0:
+                # tarfile refuses the malformed size;
+                # the next block is judged on its own.
+                self._next_header = offset + 512
+                self._pending_size = None
+                self._prev_extended = False
+                return data
+            typeflag = data[156:157]
+            if typeflag == b"S":
+                name = data[:100].split(b"\x00")[0].decode(
+                    "utf-8", "surrogateescape")
+                raise ValueError(
+                    "source tarball entry is "
+                    f"sparse-encoded: {name!r}")
+            if typeflag in b"xgLKX":
+                if typeflag in b"xLKX" \
+                        and self._pending_size is not None:
+                    # Chained extended/longname header
+                    # under a pending pax size: tarfile
+                    # recalculates from the inner header
+                    # offset, landing inside the declared
+                    # member data. Refuse fail-closed
+                    # rather than mirror that landing.
+                    raise ValueError(
+                        "source tarball chained extended "
+                        "header under a pax size")
+                # Extended/longname headers carry their
+                # payload whatever the pending size; the
+                # pending size survives to the member.
+                self._prev_extended = True
+                self._next_header = offset + 512 \
+                    + -(-header_size // 512) * 512
+                if header_size > self.MAX_HEADER_BYTES:
+                    raise ValueError(
+                        "extended header over "
+                        f"{self.MAX_HEADER_BYTES} bytes")
+                if typeflag in b"xgX":
+                    self._payload_remaining = \
+                        -(-header_size // 512) * 512
+                    self._payload = bytearray()
+                    self._payload_typeflag = typeflag
+            elif typeflag in b"123456" or (
+                    typeflag == b"\x00"
+                    and not self._prev_extended
+                    and data[:100].split(b"\x00")[0]
+                    .endswith(b"/")):
+                # Supported non-regular types carry no
+                # data blocks in tarfile's offset logic,
+                # whatever their size field or a pending
+                # pax size says: the next header follows
+                # this block. A top-level AREGTYPE name
+                # ending in / is transformed to a
+                # directory the same way; after an
+                # extended header tarfile does not
+                # transform it.
+                self._next_header = offset + 512
+                self._pending_size = None
+                self._prev_extended = False
+            else:
+                # Regular, contiguous, and unknown types
+                # skip their data blocks, sized by the
+                # pending pax size when one is in force.
+                effective = self._pending_size \
+                    if self._pending_size is not None \
+                    else header_size
+                self._next_header = offset + 512 \
+                    + -(-effective // 512) * 512
+                self._pending_size = None
+                self._prev_extended = False
+        return data
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return False
+
+    def drain(self):
+        """Count and judge the rest of the stream.
+
+        tarfile stops at the end-of-archive blocks; the
+        bound and the decoder verdict (truncation, CRC)
+        cover the whole decompressed stream. What
+        follows the end blocks is record padding only:
+        any non-zero byte is trailing garbage or a
+        concatenated second archive, unreadable
+        evidence like a compressed tail no stream
+        claims.
+        """
+        while True:
+            data = self.read(65536)
+            if not data:
+                return
+            if data.strip(b"\x00"):
+                raise ValueError(
+                    "trailing garbage after tar archive")
+
+
+class _DecompressorStream:
+    """Incremental decompression with whole-stream verdicts.
+
+    Concatenated streams are read whole (a fresh
+    decompressor per stream); xz stream padding (a
+    multiple of four zero bytes between or after streams)
+    is format padding, and any other trailing bytes no
+    stream claims, or a stream ending before its
+    end-of-stream marker, raise instead of silently
+    dropping what follows. Output is produced only as
+    read() asks for it (max_length), so the bounded
+    reader above it caps expansion before tarfile sees
+    a byte. Same verdicts as snapshot-extract's
+    decompress_capped, streaming instead of whole.
+    """
+
+    def __init__(self, archive_file, make_decompressor,
+                 xz_padding=False):
+        self._file = archive_file
+        self._make = make_decompressor
+        self._xz_padding = xz_padding
+        self._decompressor = None
+        self._pending = b""
+        self._buffer = bytearray()
+        self._input_eof = False
+        self._finished = False
+        self._padding = None
+        self._more_output = False
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = 65536
+        while len(self._buffer) < size and not self._finished:
+            self._fill(size - len(self._buffer))
+        data = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return data
+
+    def _next_input(self):
+        if self._pending:
+            data, self._pending = self._pending, b""
+            return data
+        if self._input_eof:
+            return b""
+        data = self._file.read(65536)
+        if not data:
+            self._input_eof = True
+        return data
+
+    def _fill(self, want):
+        if self._padding is not None:
+            self._consume_padding()
+            return
+        if self._decompressor is None:
+            data = self._next_input()
+            if not data:
+                self._finished = True
+                return
+            self._pending = data
+            self._decompressor = self._make()
+            return
+        if self._more_output:
+            # bz2/lzma decompressors hold unconsumed input
+            # internally (needs_input False) instead of
+            # zlib's unconsumed_tail; empty input drains
+            # the next output chunk.
+            data = b""
+        else:
+            data = self._next_input()
+            if not data:
+                raise EOFError(
+                    "compressed stream ended before its "
+                    "end-of-stream marker")
+        chunk = self._decompressor.decompress(data, want)
+        self._buffer += chunk
+        if self._decompressor.eof:
+            self._pending = self._decompressor.unused_data
+            self._decompressor = None
+            self._more_output = False
+            if self._xz_padding:
+                self._padding = 0
+        elif hasattr(self._decompressor, "unconsumed_tail"):
+            self._pending = self._decompressor.unconsumed_tail
+        else:
+            self._pending = b""
+            self._more_output = \
+                not self._decompressor.needs_input
+
+    def _consume_padding(self):
+        data = self._next_input()
+        if not data:
+            if self._padding % 4:
+                raise ValueError(
+                    "xz stream padding is not a multiple "
+                    "of four bytes")
+            self._padding = None
+            self._finished = True
+            return
+        stripped = data.lstrip(b"\x00")
+        self._padding += len(data) - len(stripped)
+        if stripped:
+            if self._padding % 4:
+                raise ValueError(
+                    "trailing garbage after xz stream")
+            self._padding = None
+            self._pending = stripped
+
+
+def _decompressed_source_stream(archive_file):
+    """Decompressed stream for a source tarball.
+
+    Format is chosen by which decoder yields a tar
+    first block, the same set tarfile r:* opened
+    (gzip, bzip2, xz, lzma-alone, plain tar): magic
+    alone would force a plain tar whose first entry
+    starts BZh into the bzip2 decoder and miss
+    lzma-alone, which has no magic. Anything else
+    (zstd) yields no tar block under any decoder and
+    falls through as plain, which tarfile refuses as
+    unreadable evidence, as before. Decompression is
+    ours so the expanded bound wraps the stream
+    tarfile parses instead of the members it yields.
+    """
+    # A raw first block that is itself a tar block is
+    # plain tar: a decoder yielding a zero block from
+    # plain bytes (lzma-alone on a leading @LongLink
+    # header) must not steal the selection.
+    archive_file.seek(0)
+    if _looks_like_tar_block(archive_file.read(512)):
+        archive_file.seek(0)
+        return archive_file
+    candidates = (
+        (lambda: zlib.decompressobj(31), False),
+        (bz2.BZ2Decompressor, False),
+        (lambda: lzma.LZMADecompressor(
+            format=lzma.FORMAT_XZ), True),
+        (lambda: lzma.LZMADecompressor(
+            format=lzma.FORMAT_ALONE), False),
+    )
+    for make_decompressor, xz_padding in candidates:
+        archive_file.seek(0)
+        stream = _DecompressorStream(
+            archive_file, make_decompressor, xz_padding)
+        try:
+            block = stream.read(512)
+        except (OSError, EOFError, ValueError, OverflowError,
+                lzma.LZMAError, zlib.error):
+            continue
+        if _looks_like_tar_block(block):
+            archive_file.seek(0)
+            return _DecompressorStream(
+                archive_file, make_decompressor, xz_padding)
+    archive_file.seek(0)
+    return archive_file
+
+def source_tarball_rows(path):
+    """(payload rows, problem) for a regenerated tarball.
+
+    Rows are (path below the top directory, kind, ...)
+    with file digests hashed in chunks; entry prefix,
+    modes, and mtimes do not compare. Compressed size,
+    member count, and expanded bytes are bounded while
+    streaming -- the expanded bound counts the whole
+    decompressed stream, extended headers included, not
+    just member names and payload; a bound exceeded, a
+    truncated stream, or a
+    decoder error is unreadable evidence with the problem
+    named, never an abort and never retained whole.
+    """
+    try:
+        with os.fdopen(_open_regular(path), "rb") as archive_file:
+            if os.fstat(archive_file.fileno()).st_size \
+                    > MAX_SOURCE_TARBALL_BYTES:
+                return None, (
+                    "source tarball exceeds "
+                    f"{MAX_SOURCE_TARBALL_BYTES} compressed bytes"
+                )
+            rows = []
+            count = 0
+            # Cumulative declared file payload, bounded
+            # apart from the stream: a sparse member's
+            # payload expands past its encoded stream
+            # bytes, so the stream bound alone would not
+            # bound hashing it.
+            payload = 0
+            # Cumulative retained member names/linknames,
+            # bounded apart from the stream: a PAX global
+            # path/linkpath is counted once in the stream
+            # but tarfile applies it to every member and
+            # the rows retain a copy per member.
+            retained = 0
+            metadata = 0
+            bounded = _BoundedDecompressedReader(
+                _decompressed_source_stream(archive_file),
+                MAX_SOURCE_TARBALL_EXPANDED_BYTES,
+            )
+            try:
+                with tarfile.open(fileobj=bounded,
+                                  mode="r|") as archive:
+                    for member in archive:
+                        count += 1
+                        if count > MAX_SOURCE_TARBALL_MEMBERS:
+                            return None, (
+                                "source tarball carries over "
+                                f"{MAX_SOURCE_TARBALL_MEMBERS} "
+                                "members"
+                            )
+                        retained += len(member.name.encode(
+                            "utf-8", "surrogatepass")) + len(
+                            member.linkname.encode(
+                                "utf-8", "surrogatepass"))
+                        # Applied extended-header metadata is
+                        # retained per member too: a global
+                        # header counts once in the stream
+                        # but tarfile copies it into every
+                        # member it retains, so it bounds
+                        # cumulatively at the evidence bound,
+                        # as in the ccache reader.
+                        metadata += sum(
+                            512
+                            + len(key.encode(
+                                "utf-8", "surrogatepass"))
+                            + len(value.encode(
+                                "utf-8", "surrogatepass"))
+                            for key, value
+                            in member.pax_headers.items())
+                        if metadata > MAX_EVIDENCE_BYTES:
+                            return None, (
+                                "source tarball metadata is over "
+                                "the evidence byte bound")
+                        if retained > \
+                                MAX_SOURCE_TARBALL_EXPANDED_BYTES:
+                            return None, (
+                                "source tarball expands over "
+                                f"{MAX_SOURCE_TARBALL_EXPANDED_BYTES} "
+                                "bytes"
+                            )
+                        name = member.name.split("/", 1)[-1]
+                        if member.isfile():
+                            if member.size < 0:
+                                return None, (
+                                    "source tarball member "
+                                    f"{member.name!r} size is "
+                                    "negative"
+                                )
+                            payload += member.size
+                            if payload > \
+                                    MAX_SOURCE_TARBALL_EXPANDED_BYTES:
+                                return None, (
+                                    "source tarball expands over "
+                                    f"{MAX_SOURCE_TARBALL_EXPANDED_BYTES} "
+                                    "bytes"
+                                )
+                            handle = archive.extractfile(member)
+                            if handle is None:
+                                return None, (
+                                    "source tarball member "
+                                    f"{member.name!r} is unreadable"
+                                )
+                            digest = hashlib.sha256()
+                            read = 0
+                            for chunk in iter(
+                                    lambda: handle.read(65536), b""):
+                                read += len(chunk)
+                                if read > member.size:
+                                    return None, (
+                                        "source tarball member "
+                                        f"{member.name!r} expands past "
+                                        "its declared size"
+                                    )
+                                digest.update(chunk)
+                            if read != member.size:
+                                return None, (
+                                    "source tarball member "
+                                    f"{member.name!r} is truncated"
+                                )
+                            rows.append(
+                                (name, "file", read, digest.hexdigest())
+                            )
+                        elif member.issym():
+                            rows.append((name, "symlink", member.linkname))
+                        elif member.islnk():
+                            rows.append(
+                                (name, "hardlink",
+                                 member.linkname.split("/", 1)[-1])
+                            )
+                        elif member.isdir():
+                            # The top directory is the waived entry
+                            # prefix; nested dirs compare.
+                            if "/" in member.name.rstrip("/"):
+                                rows.append((name, "dir"))
+                        else:
+                            rows.append((name, "other", member.type))
+                if bounded.last_block != b"\x00" * 512:
+                    raise ValueError(
+                        "archive ends at an invalid header block")
+                bounded.drain()
+                return sorted(rows), None
+            except _SourceTarballExpandedTooLarge:
+                return None, (
+                    "source tarball expands over "
+                    f"{MAX_SOURCE_TARBALL_EXPANDED_BYTES} "
+                    "bytes"
+                )
+    except (OSError, ValueError, OverflowError, RecursionError,
+            EOFError, tarfile.TarError, lzma.LZMAError,
+            zlib.error) as error:
+        return None, f"source tarball is not readable evidence: {error!r}"
+
+
 def compare(
     stock_dir,
     engine_dir,
@@ -5325,6 +5954,7 @@ def compare(
                     diffs.append(f"{fmt} {kind} differs for {identity!r}")
         else:
             contents = {}
+            reported = set()
             for label, snap in (("stock", stock), ("engine", engine)):
                 raw = raw_names[label]
                 if raw is None:
@@ -5335,7 +5965,25 @@ def compare(
                 if error is not None or not stat.S_ISREG(info.st_mode):
                     contents[label] = None
                     continue
-                if identity == "rpmlint.log":
+                if identity.endswith((".buildinfo", ".changes", ".dsc")):
+                    try:
+                        contents[label] = normalized_deb_bookkeeping(
+                            read_regular_text(path)
+                        )
+                    except (OSError, ValueError):
+                        contents[label] = None
+                elif SOURCE_TARBALL_RE.search(identity):
+                    # Regenerated source tarball: payload rows
+                    # within the evidence bounds, or the
+                    # named problem as the difference.
+                    rows, problem = source_tarball_rows(path)
+                    contents[label] = rows
+                    if problem is not None:
+                        diffs.append(
+                            f"{label} binary {raw!r} {problem}"
+                        )
+                        reported.add(label)
+                elif identity == "rpmlint.log":
                     try:
                         contents[label] = normalized_rpmlint(
                             read_regular_text(path)
@@ -5351,7 +5999,7 @@ def compare(
                         contents[label] = None
                 else:
                     contents[label] = file_digest(path)
-                if contents[label] is None:
+                if contents[label] is None and label not in reported:
                     diffs.append(
                         f"{label} binary {raw!r} listed but unreadable"
                     )

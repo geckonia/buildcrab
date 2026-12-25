@@ -225,14 +225,6 @@ FORMAT_SUFFIXES = (
     (".flatpak", "flatpak"),
 )
 FORMATS = ("rpm", "deb", "arch", "flatpak")
-# Metadata lines naming the build, not the package, dropped
-# before comparison per format.
-META_DROP_PREFIXES = {
-    "rpm": (),
-    "deb": ("Installed-Size:",),
-    "arch": ("builddate =", "packager ="),
-    "flatpak": (),
-}
 # The .PKGINFO comments makepkg writes, naming its own
 # version: build-specific like builddate/packager. Any
 # other #-line is package meta and compares (and must
@@ -3797,6 +3789,48 @@ def meta_identity_problems(fmt, name, text):
     return problems
 
 
+
+def _meta_drop_key(fmt, line):
+    """Waiver key for a correctly shaped build-specific line.
+
+    The meta-drop waiver is scoped to the modelled shape,
+    like the deb checksum-row waiver: a builddate that is
+    not a number, an empty packager, a datahash that is
+    not a sha256, or an Installed-Size that is not a size
+    is evidence and compares as written, never drops by
+    prefix alone. None when the line is not waived.
+    """
+    if fmt == "deb":
+        match = re.fullmatch(
+            r"([A-Za-z][A-Za-z0-9-]*): ?([0-9]{1,19})", line)
+        if match is not None and canonical_deb_field(
+                match.group(1)) == "Installed-Size":
+            return "installed-size"
+        return None
+    if fmt in ("arch", "apk"):
+        match = re.fullmatch(
+            r"(builddate|packager|datahash) = (.+)", line)
+        if match is None:
+            return None
+        key, value = match.groups()
+        if key == "datahash" and fmt != "apk":
+            return None
+        if key == "builddate" and not re.fullmatch(
+                r"[0-9]{1,19}", value):
+            return None
+        if key == "datahash" and not re.fullmatch(
+                r"[0-9a-f]{64}", value):
+            return None
+        if key == "packager" and (
+                len(value) > 128
+                or value != value.strip()
+                or any(ord(char) < 0x20 or ord(char) == 0x7F
+                       for char in value)):
+            return None
+        return key
+    return None
+
+
 def normalized_format_meta(fmt, text, stamp=None, own_names=None):
     """Meta text minus build-specific lines and stamp.
 
@@ -3825,22 +3859,24 @@ def normalized_format_meta(fmt, text, stamp=None, own_names=None):
         match = re.fullmatch(header_re[0], first)
         if match is not None and separator:
             text = header_re[1].format(match.group(1)) + "\n" + rest
-    drop = META_DROP_PREFIXES[fmt]
-    lines = [
-        line
-        for line in text.splitlines()
-        if not any(line.startswith(prefix) for prefix in drop)
-        and not (
-            fmt == "deb"
-            and canonical_deb_field(
-                line.split(":", 1)[0]) == "Installed-Size"
-            and ":" in line
-        )
-        and not (
-            fmt == "arch" and ARCH_GENERATED_RE.fullmatch(line)
-        )
-        and (fmt != "arch" or line.strip())
-    ]
+    # Only the first correctly shaped line per waived key
+    # drops: a duplicate is unmodelled evidence and
+    # compares as written.
+    dropped = set()
+    lines = []
+    for line in text.splitlines():
+        key = _meta_drop_key(fmt, line)
+        if key is not None and key not in dropped:
+            dropped.add(key)
+            continue
+        if fmt == "arch" and ARCH_GENERATED_RE.fullmatch(line):
+            continue
+        if fmt == "apk" and "APK_GENERATED_RE" in globals() \
+                and APK_GENERATED_RE.fullmatch(line):
+            continue
+        if fmt in ("arch", "apk") and not line.strip():
+            continue
+        lines.append(line)
     if stamp is None or release_incarnation(stamp)[0] is None:
         return "\n".join(lines)
     if fmt == "arch":

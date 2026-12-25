@@ -4043,6 +4043,28 @@ for arch_case, mutation in (
 # sizes/modes/digests, and the log markers may not. Malformed
 # meta/payload evidence diffs in either arm or both, never
 # passes and never crashes or hangs.
+# The meta-drop waiver is shape-scoped: a correctly
+# shaped builddate/packager/Installed-Size drops, a
+# malformed or duplicate one compares as written.
+assert compare_mod.normalized_format_meta(
+    "arch",
+    "pkgname = x\nbuilddate = 1766000000\n"
+    "packager = Builder <b@example.invalid>\n",
+) == "pkgname = x"
+assert "builddate = garbage" in compare_mod.normalized_format_meta(
+    "arch", "pkgname = x\nbuilddate = garbage\n")
+assert compare_mod.normalized_format_meta(
+    "arch",
+    "pkgname = x\nbuilddate = 1\nbuilddate = 2\n",
+) == "pkgname = x\nbuilddate = 2"
+assert "packager =" in compare_mod.normalized_format_meta(
+    "arch", "pkgname = x\npackager = \n")
+assert compare_mod.normalized_format_meta(
+    "deb", "Package: x\nInstalled-Size: 42\n") == "Package: x"
+assert "Installed-Size: many" in \
+    compare_mod.normalized_format_meta(
+        "deb", "Package: x\nInstalled-Size: many\n")
+
 FORMAT_CASES = {
     "deb": (
         "buildcrab-hello_1.0_all.deb",

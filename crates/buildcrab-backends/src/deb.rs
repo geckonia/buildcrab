@@ -37,9 +37,9 @@ use std::path::{Path, PathBuf};
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
-    PlanContext, RecipeBackend, inside_sources, recipe_inside_sources, staged_dependencies,
-    validate_dependency_flags, validate_request_fields,
+    BackendError, BuildCommand, BuildPlan, ClaimEvidence, ClaimVerdict, Claimed, Declaration,
+    Dependency, Input, InputSource, Output, PlanContext, RecipeBackend, inside_sources,
+    recipe_inside_sources, staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
@@ -1072,9 +1072,15 @@ impl RecipeBackend for DebBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
+        // metadata travels for the OBS adapter (.buildenv
+        // incarnation/disturl/buildtime), as bs_worker
+        // passes --disturl for every backend; a host_arch
+        // differing from the target refuses in
+        // validate_metadata, never silently native.
         &[
             "checks",
             "release",
+            "metadata",
             buildcrab_core::sccache::FIELD_STORE,
             buildcrab_core::sccache::FIELD_CREATE_ARCHIVE,
         ]
@@ -1085,15 +1091,21 @@ impl RecipeBackend for DebBackend {
         // unmodelled stamp shape refuses at init, before an
         // adapter touches the build root. Declare and plan
         // re-check through the same helper.
-        validate_scheduler_release(request.release(), "deb")
+        validate_scheduler_release(request.release(), "deb")?;
+        super::validate_metadata(request)
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
-        &["preinstall", "noinstall"]
+        // dpkg runs maintainer scripts for every package it
+        // installs, so `runscripts` is honoured by the
+        // install itself; `vminstall` packages install into
+        // the same engine root in the bulk phase.
+        &["preinstall", "noinstall", "runscripts", "vminstall"]
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         validate_request(request)?;
+        super::validate_metadata(request)?;
         let mut declaration = match recipe_form(request)? {
             RecipeForm::Control => declare_control(request),
             RecipeForm::Dsc => declare_dsc(request).map(|(declaration, _stamp)| declaration),
@@ -1108,6 +1120,46 @@ impl RecipeBackend for DebBackend {
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
         &[ExecutionMode::EngineRoot]
+    }
+
+    fn claimed(&self) -> &'static [Claimed] {
+        // Claimed entry: deb on Debian 13 x86_64, proven by
+        // the full dual-run corpus against stock obs-build.
+        // The evidence tuple is the entry tuple; a corpus
+        // difference or contract change unclaims it until
+        // re-proven.
+        static EVIDENCE: ClaimEvidence = ClaimEvidence {
+            corpus_run: "obs-harness-full-deb-2026-12-24",
+            verdict: ClaimVerdict::Clean,
+            packages: &[
+                "buildcrab-hello",
+                "buildcrab-extra",
+                "buildcrab-failing",
+                "buildcrab-unresolvable",
+            ],
+            date: "2026-12-24",
+            contract_version: 1,
+            format: "deb",
+            distro: "debian",
+            release: Some("13"),
+            arches: &["x86_64"],
+            mode: ExecutionMode::EngineRoot,
+            waived_differences: &[
+                "scheduler release incarnation in binary names and modelled meta fields",
+                "buildinfo Build-Date wall-clock and the changes checksums carrying it",
+                "regenerated source tarball compared by payload entries, not entry prefix, modes, or mtimes",
+                "dsc, changes and buildinfo checksum lines naming the source tarball, dsc, or buildinfo",
+            ],
+        };
+        static CLAIMED: &[Claimed] = &[Claimed {
+            format: "deb",
+            distro: "debian",
+            release: Some("13"),
+            arches: &["x86_64"],
+            mode: ExecutionMode::EngineRoot,
+            evidence: &EVIDENCE,
+        }];
+        CLAIMED
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
@@ -1125,11 +1177,9 @@ impl RecipeBackend for DebBackend {
             ));
         }
         validate_request(request)?;
+        super::validate_metadata(request)?;
         validate_request_fields(request, self.supported_request_fields())?;
-        // apt/dpkg run maintainer scripts for every installed
-        // package; there is no scriptlet pass to defer to, so
-        // `runscripts` is refused rather than claimed.
-        validate_dependency_flags(request, &["preinstall", "noinstall"])?;
+        validate_dependency_flags(request, self.supported_dependency_flags())?;
         validate_distro_settings(request, &[])?;
         let form = recipe_form(request)?;
         let (mut declaration, stamp) = match form {
@@ -1138,47 +1188,118 @@ impl RecipeBackend for DebBackend {
         };
         buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
 
-        // apt installs the resolved local packages; preinstall
-        // dependencies go first. Signing stays outside the root.
+        // Install mirrors stock obs-build's deb shape and
+        // the rpm backend's: the preinstall set extracts
+        // payload-only into the empty root (dpkg --unpack
+        // would run preinst scripts before a shell exists
+        // there), then one host dpkg transaction
+        // installs every dependency into the root, maintainer
+        // scripts running chrooted by dpkg itself. apt is
+        // not assumed on the worker host or in the root.
+        // --force-depends matches stock configuring packages
+        // whose dependencies the cumulated set satisfies in
+        // scheduler order rather than dpkg's own.
         let staged = staged_dependencies(request)?;
         let mut install_steps = Vec::new();
-        for (id, preinstall) in [("preinstall", true), ("install", false)] {
-            let files: Vec<String> = staged
-                .iter()
-                .filter(|(_, dependency, _)| {
-                    dependency.is_preinstall() == preinstall && !dependency.is_noinstall()
+        // Preinstall payload extraction, one step per
+        // package: dpkg-deb --extract runs no maintainer
+        // scripts.
+        for (index, (_, _dependency, path)) in
+            staged.iter().enumerate().filter(|(_, (_, dependency, _))| {
+                !dependency.is_noinstall()
+                    && (dependency.is_preinstall() || dependency.is_vminstall())
+            })
+        {
+            let file = buildcrab_core::backend::posix_path(path).and_then(|path| {
+                buildcrab_core::runner::PosixPath::new(format!("/{path}"))
+                    .map(buildcrab_core::runner::StepText::root_path)
+                    .map_err(|error| BackendError::Unsupported(error.to_string()))
+            })?;
+            install_steps.push(Step::install(
+                format!("preinstall-{index}"),
+                InstallPhase::Bulk,
+                BuildCommand::new_typed(
+                    "dpkg-deb",
+                    vec![
+                        buildcrab_core::runner::StepText::literal("--extract"),
+                        file,
+                        buildcrab_core::runner::StepText::root_path(
+                            buildcrab_core::runner::PosixPath::new("/").unwrap(),
+                        ),
+                    ],
+                )?,
+            ));
+        }
+        let files: Vec<buildcrab_core::runner::StepText> = staged
+            .iter()
+            .filter(|(_, dependency, _)| !dependency.is_noinstall())
+            .map(|(_, _, path)| {
+                buildcrab_core::backend::posix_path(path).and_then(|path| {
+                    buildcrab_core::runner::PosixPath::new(format!("/{path}"))
+                        .map(buildcrab_core::runner::StepText::root_path)
+                        .map_err(|error| BackendError::Unsupported(error.to_string()))
                 })
-                .map(|(_, _, path)| {
-                    buildcrab_core::backend::posix_path(path).map(|path| format!("./{path}"))
-                })
-                .collect::<Result<_, _>>()?;
-            if !files.is_empty() {
-                let mut args = vec![
-                    "install".into(),
-                    "-y".into(),
-                    "--no-install-recommends".into(),
-                ];
-                args.extend(files);
-                install_steps.push(
-                    Step::install(id, InstallPhase::Bulk, BuildCommand::new("apt-get", args)?)
-                        .with_env(BTreeMap::from([(
-                            "DEBIAN_FRONTEND".into(),
-                            "noninteractive".into(),
-                        )])),
-                );
-            }
+            })
+            .collect::<Result<_, _>>()?;
+        if !files.is_empty() {
+            let mut args = vec![
+                buildcrab_core::runner::StepText::literal("--root"),
+                buildcrab_core::runner::StepText::root_path(
+                    buildcrab_core::runner::PosixPath::new("/").unwrap(),
+                ),
+                buildcrab_core::runner::StepText::literal("--force-depends"),
+                buildcrab_core::runner::StepText::literal("--install"),
+            ];
+            args.extend(files);
+            install_steps.push(
+                Step::install(
+                    "install",
+                    InstallPhase::Bulk,
+                    BuildCommand::new_typed("dpkg", args)?,
+                )
+                .with_env(BTreeMap::from([(
+                    "DEBIAN_FRONTEND".into(),
+                    "noninteractive".into(),
+                )])),
+            );
+        }
+        if !install_steps.is_empty() {
+            // Configure anything the install transaction left
+            // unpacked (dependency loops dpkg defers), as
+            // stock's per-package configure pass does.
+            install_steps.push(
+                Step::install(
+                    "configure",
+                    InstallPhase::Finalize,
+                    BuildCommand::new_typed(
+                        "dpkg",
+                        vec![
+                            buildcrab_core::runner::StepText::literal("--root"),
+                            buildcrab_core::runner::StepText::root_path(
+                                buildcrab_core::runner::PosixPath::new("/").unwrap(),
+                            ),
+                            buildcrab_core::runner::StepText::literal("--force-depends"),
+                            buildcrab_core::runner::StepText::literal("--configure"),
+                            buildcrab_core::runner::StepText::literal("-a"),
+                        ],
+                    )?,
+                )
+                .with_env(BTreeMap::from([(
+                    "DEBIAN_FRONTEND".into(),
+                    "noninteractive".into(),
+                )])),
+            );
         }
         let install = InstallPlan::new(install_steps)
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
 
-        // A stamped build rebuilds the source package at the
-        // stamped version and lists it: no binary-only
-        // --build restriction, and -sa forces the source
-        // tarball into .changes even when the previous
-        // changelog entry shares the upstream version, as
-        // stock does under OBS-DCH-RELEASE. An unstamped
-        // build stays binary-only.
-        let mut args = if stamp.is_some() {
+        // The .dsc form builds source-inclusive, as stock
+        // build-recipe-dsc does: no binary-only --build
+        // restriction, and -sa forces the source tarball
+        // into .changes even when the previous changelog
+        // entry shares the upstream version. The
+        // debian/control form stays binary-only.
+        let mut args = if stamp.is_some() || form == RecipeForm::Dsc {
             vec![
                 "--unsigned-source".into(),
                 "--unsigned-changes".into(),
@@ -1232,12 +1353,13 @@ impl RecipeBackend for DebBackend {
             }
             RecipeForm::Dsc => {
                 // dpkg-source extracts the staged .dsc (tarball
-                // beside it, checksums verified by dpkg) into a
-                // fresh directory under the layout build
+                // beside it, checksums verified by dpkg) into
+                // a fresh directory under the layout build
                 // directory, which the plan declares so the
                 // extraction parent exists; the target itself
                 // must not pre-exist. Extraction argv carries
-                // root-relative paths, resolved by the executor.
+                // root-relative paths, resolved by the
+                // executor.
                 let layout = request.root_layout();
                 let extracted = layout.build().join("deb-source");
                 if extracted == layout.sources()
@@ -1271,11 +1393,8 @@ impl RecipeBackend for DebBackend {
                     steps.push(stamp_step(stamp, &extracted)?);
                 }
                 steps.push(buildpackage(&extracted)?);
-                (
-                    steps,
-                    layout.build().to_owned(),
-                    vec![layout.build().to_owned()],
-                )
+                let artifact_dir = extracted.parent().map(PathBuf::from).unwrap_or_default();
+                (steps, artifact_dir, vec![layout.build().to_owned()])
             }
         };
         // Lintian after the build, unless post-build checks
@@ -1325,13 +1444,25 @@ impl RecipeBackend for DebBackend {
                     "source-tarball",
                     &format!("{}_{version}.tar.*", stamp.source),
                 )?);
+                specs.push(spec(&artifact_dir, "buildinfo", "*.buildinfo")?.optional());
                 specs
             }
-            None => vec![
-                spec(&artifact_dir, "deb", "*.deb")?,
-                spec(&artifact_dir, "changes", "*.changes")?.optional(),
-                spec(&artifact_dir, "dsc", "*.dsc")?.optional(),
-            ],
+            None => {
+                // Stock collects the .deb, .changes, and
+                // .buildinfo dpkg-buildpackage writes beside
+                // the source root, plus the rebuilt source
+                // .dsc and tarball for the .dsc form.
+                let mut specs = vec![
+                    spec(&artifact_dir, "deb", "*.deb")?,
+                    spec(&artifact_dir, "changes", "*.changes")?.optional(),
+                    spec(&artifact_dir, "buildinfo", "*.buildinfo")?.optional(),
+                    spec(&artifact_dir, "dsc", "*.dsc")?.optional(),
+                ];
+                if form == RecipeForm::Dsc {
+                    specs.push(spec(&artifact_dir, "source-tarball", "*.tar.*")?.optional());
+                }
+                specs
+            }
         };
         let plan = BuildPlan::new(declaration, context.mode())
             .with_install(install)
@@ -1453,14 +1584,31 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         let steps = plan.install().steps();
-        assert_eq!(steps.len(), 2);
-        for (step, file) in steps.iter().zip(["./deps/0-libc6.deb", "./deps/1-gcc.deb"]) {
-            assert_eq!(step.command.program(), "apt-get");
-            assert_eq!(
-                step.command.args(),
-                ["install", "-y", "--no-install-recommends", file]
-            );
-            // `./deps/...` only resolves from the root.
+        // Preinstall unpack, one install transaction over
+        // every dependency, then configure: host dpkg with
+        // an absolute --root, root-relative file argv.
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].command.program(), "dpkg-deb");
+        assert_eq!(
+            steps[0].command.args(),
+            ["--extract", "/deps/0-libc6.deb", "/"]
+        );
+        assert_eq!(
+            steps[1].command.args(),
+            [
+                "--root",
+                "/",
+                "--force-depends",
+                "--install",
+                "/deps/0-libc6.deb",
+                "/deps/1-gcc.deb"
+            ]
+        );
+        assert_eq!(
+            steps[2].command.args(),
+            ["--root", "/", "--force-depends", "--configure", "-a"]
+        );
+        for step in steps {
             assert_eq!(step.workdir, None);
             assert_eq!(step.effective_workdir().as_str(), "/");
         }
@@ -1520,19 +1668,22 @@ mod tests {
     }
 
     #[test]
-    fn runscripts_dependency_refused() {
+    fn runscripts_and_vminstall_dependencies_plan() {
         use buildcrab_core::contract::DependencyRef;
         let (dir, request) = fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\n");
+        // dpkg runs maintainer scripts on install, so a
+        // runscripts/vminstall dependency plans instead of
+        // refusing (the stock Debian prjconf shape).
         let dependency = DependencyRef::new("libc6")
             .unwrap()
             .with_runscripts(true)
+            .with_vminstall(true)
             .with_location("libc6.deb")
             .unwrap();
         let request = request.with_dependencies([dependency].into_iter().collect());
-        let error = DebBackend::new()
+        DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
-            .unwrap_err();
-        assert!(error.to_string().contains("runscripts"), "{error}");
+            .unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2109,7 +2260,7 @@ mod tests {
         );
         for name in [
             "-hello.deb",
-            "*.deb",
+            "BUILD/*.deb",
             "hello?.deb",
             "hello[1].deb",
             "hello{a,b}.deb",
@@ -2167,6 +2318,7 @@ mod tests {
                 ("changes", "BUILD/hello_1.0+6.1_amd64.changes", true),
                 ("dsc", "BUILD/hello_1.0+6.1.dsc", true),
                 ("source-tarball", "BUILD/hello_1.0+6.1.tar.*", true),
+                ("buildinfo", "BUILD/*.buildinfo", false),
             ]
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -2186,8 +2338,8 @@ mod tests {
         assert_eq!(plan.build_steps().len(), 3);
         assert_eq!(plan.build_steps()[2].id, "lintian");
         let build_args = format!("{:?}", plan.build_steps()[1].command.args());
-        assert!(build_args.contains("--build=any,all"), "{build_args}");
-        assert!(!build_args.contains("-sa"), "{build_args}");
+        assert!(!build_args.contains("--build=any,all"), "{build_args}");
+        assert!(build_args.contains("-sa"), "{build_args}");
         assert_eq!(plan.artifact_specs()[0].pattern(), "BUILD/*.deb");
         let _ = std::fs::remove_dir_all(dir);
 
@@ -2303,6 +2455,23 @@ mod tests {
             patterns.contains(&"BUILD/hello_1.0-3+6.1.dsc"),
             "{patterns:?}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn validate_init_refuses_cross_host_arch() {
+        // metadata is supported, so a host arch differing
+        // from the target refuses at init naming the field
+        // instead of silently building native.
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        let cross = request.with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_host_arch("aarch64")
+                .unwrap(),
+        );
+        let error = DebBackend::new().validate_init(&cross).unwrap_err();
+        assert!(error.to_string().contains("host_arch"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

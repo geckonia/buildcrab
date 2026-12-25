@@ -48,6 +48,11 @@ jobs:
             label: rpm-aarch64
             unit: false
             evidence: rpm zstd
+          - backend: deb
+            variant: tumbleweed
+            label: deb
+            unit: false
+            evidence: zstd
           - backend: arch
             variant: tumbleweed
             label: arch

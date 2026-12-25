@@ -9782,6 +9782,11 @@ impl RecipeBackend for ArchBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
+        // metadata travels for the OBS adapter (.buildenv
+        // incarnation/disturl/buildtime), as bs_worker
+        // passes --disturl for every backend; a host_arch
+        // differing from the target refuses in
+        // validate_metadata, never silently native.
         &[
             "checks",
             "release",

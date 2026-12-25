@@ -69,7 +69,12 @@ impl RecipeBackend for ApkBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
-        &["checks"]
+        // metadata travels for the OBS adapter (.buildenv
+        // incarnation/disturl/buildtime), as bs_worker
+        // passes --disturl for every backend; a host_arch
+        // differing from the target refuses in
+        // validate_metadata, never silently native.
+        &["checks", "metadata"]
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
@@ -87,6 +92,7 @@ impl RecipeBackend for ApkBackend {
         // Refuse rather than emit argv that changes directory
         // or silently checks. `plan` re-checks through this
         // same hook, so the two cannot drift.
+        super::validate_metadata(request)?;
         if request.checks() == Some(false) {
             return Err(BackendError::Unsupported(
                 "checks=false cannot be honoured for apk: abuild has no \
@@ -511,6 +517,18 @@ mod tests {
                 .is_ok()
         );
         assert!(ApkBackend::new().validate_init(&request()).is_ok());
+    }
+
+    #[test]
+    fn validate_init_refuses_cross_host_arch() {
+        let cross = request().with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_host_arch("aarch64")
+                .unwrap(),
+        );
+        let error = ApkBackend::new().validate_init(&cross).unwrap_err();
+        assert!(error.to_string().contains("host_arch"), "{error}");
+        assert!(plan(&cross).is_err());
     }
 
     #[test]

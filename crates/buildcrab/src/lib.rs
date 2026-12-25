@@ -243,6 +243,7 @@ pub(crate) type ClaimedRow = (&'static str, Option<&'static str>, &'static [&'st
 #[cfg(test)]
 pub(crate) const CLAIMED_ENTRIES: &[(&str, &[ClaimedRow])] = &[
     ("arch", &[("archlinux", None, &["x86_64"])]),
+    ("deb", &[("debian", Some("13"), &["x86_64"])]),
     (
         "rpm",
         &[

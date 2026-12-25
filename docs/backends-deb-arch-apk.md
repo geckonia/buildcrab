@@ -22,7 +22,7 @@ top level and package bodies, naming the variable.
 
 | | Declaration | Build in prepared root | Artifacts |
 |---|---|---|---|
-| deb | `debian/control` or `.dsc` via `deb822-lossless` crate (Apache-2.0), Debian versions via `debversion` crate (Apache-2.0) | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes`; `.dsc` first extracts with `dpkg-source --extract`; a stamped `.dsc` builds source-inclusive with `-sa` | `*.deb` required, `*.changes`/`*.dsc` optional beside the source root; a stamped build declares the exact stamped `.deb`/`.changes`/`.dsc`/source-tarball names, all required |
+| deb | `debian/control` or `.dsc` via `deb822-lossless` crate (Apache-2.0), Debian versions via `debversion` crate (Apache-2.0) | `debian/control` builds binary-only (`dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes`); `.dsc` first extracts with `dpkg-source --extract` and builds source-inclusive with `-sa`, stamped or not | `*.deb` required, `*.changes`/`*.buildinfo`/`*.dsc` optional beside the source root (`.dsc` form also optional source tarball); a stamped build declares the exact stamped `.deb`/`.changes`/`.dsc`/source-tarball names, all required, `*.buildinfo` optional |
 | arch | literal PKGBUILD assignments via `tree-sitter-bash`, or `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) when present | stock shape: tar-extract preinstall, one chroot `pacman -U` transaction, then `makepkg --config ../makepkg.conf --skippgpcheck` prepare/build/allsource, plus `-p PKGBUILD.buildcrab-stamped` when a release stamp applies | `ARCHPKGS/*.pkg.tar.zst`; exact stamped names plus an exact optional debug-package name when a release stamp applies |
 | apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | engine installs the caller-resolved closure as root (`apk --root <root> add --allow-untrusted --no-network --no-progress ./deps/...`, preinstall first; install steps run on the host, not chrooted, so `--root` names the prepared root as the executor sees it), then `abuild-keygen -a -n` and `abuild -m` (sources recipe, builds, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
 
@@ -407,9 +407,9 @@ refused rather than resolved first-wins, and the target
 architecture must be a concrete arch/distro token, not
 `any`/`all`/`noarch`. Step cwd: a step with no workdir runs at
 the root in every executor, and install argv is root-relative
-(deb `./deps/...`, Arch `deps/...`, rpm and apk
-`--root <root>` naming the prepared root, since install steps
-run on the host, not chrooted); build cwd
+(deb host `dpkg --root /` over `/deps/...` payloads, Arch
+`deps/...`, rpm and apk `--root <root>` naming the prepared
+root, since install steps run on the host, not chrooted); build cwd
 is the source root for deb (the extracted tree for the
 `.dsc` form; `.changes` lands in its parent) and
 the recipe directory for Arch/apk. Step argv and environment
@@ -443,7 +443,7 @@ a target-architecture root; cross-building is unsupported.
 Install steps run as root; builds run as a non-root builder
 user (makepkg/abuild refuse root).
 
-Executor deployment for deb/apk is an open blocker, not
+Executor deployment for apk is an open blocker, not
 decided here: the binary runs steps in-root, the per-step
 container executor is library-only, and a root engine
 refuses build-user steps because it cannot clear

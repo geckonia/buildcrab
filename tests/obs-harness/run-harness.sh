@@ -770,7 +770,7 @@ classify_argv() {
         fi
     elif [ "$EG_HAS_ROOT" -eq 1 ] && [ "$EG_RECIPES" -eq 1 ]; then
         case "$RECIPE" in
-            *.spec|*.dsc|PKGBUILD|*/PKGBUILD|flatpak.yaml|*/flatpak.yaml)
+            *.spec|*.dsc|PKGBUILD|*/PKGBUILD|APKBUILD|*/APKBUILD|flatpak.yaml|*/flatpak.yaml)
                 CLASS=build
                 ;;
             *) CLASS=bad ;;
@@ -963,7 +963,7 @@ $quoted
             # refusal also returns 1 and must not read as
             # another package.
             case "$BACKEND" in
-                arch|flatpak)
+                arch|flatpak|apk)
                     if [ -L "$d/inputs/$want_recipe" ] \
                         || [ ! -f "$d/inputs/$want_recipe" ] \
                         || [ ! -r "$d/inputs/$want_recipe" ] \
@@ -1089,7 +1089,7 @@ $quoted
         case "$recipe" in
             */"$want_recipe"|"$want_recipe")
                 case "$BACKEND" in
-                    arch|flatpak)
+                    arch|flatpak|apk)
                         # The recorded recipe content names
                         # the package. A symlinked inputs
                         # directory, or a missing, symlinked,
@@ -1442,6 +1442,11 @@ PYEOF
                     budget_run_bounded 30 grep -q '\.flatpak$' \
                         "$dir/binaries.txt" \
                         || stock_shape_fail "$arm $pkg binaries lack a .flatpak bundle"
+                    ;;
+                apk)
+                    budget_run_bounded 30 grep -q '\.apk$' \
+                        "$dir/binaries.txt" \
+                        || stock_shape_fail "$arm $pkg binaries lack an .apk"
                     ;;
             esac
             [ -s "$dir/log.txt" ] \

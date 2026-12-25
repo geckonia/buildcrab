@@ -2983,6 +2983,7 @@ mod tests {
         ];
         for (step, args) in steps.iter().zip(expected) {
             assert_eq!(step.command.program(), "rpm");
+            assert!(step.sys_chroot);
             assert_eq!(step.command.args(), args.as_slice());
             // `--root /` and `/deps/...` are root-relative
             // paths the executor resolves against the root.

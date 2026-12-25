@@ -524,6 +524,147 @@ try:
                   b"a" * 64, b"b" * 64))] + payload))
     assert meta_c != meta_a, (meta_a, meta_c)
 
+    # Apk: concatenated signature/control/data gzip tars.
+    # The ephemeral signature member is mode evidence only
+    # (key name/content waived); install scripts carry
+    # mode/digest; a missing or second signature refuses.
+    apk_pkginfo = (
+        b"pkgname = buildcrab-hello\npkgver = 1.0-r0\n"
+        b"arch = noarch\n"
+    )
+
+    def apk(signatures=1, scripts=()):
+        parts = []
+        for index in range(signatures):
+            parts.append(tar_bytes(
+                [member(f".SIGN.RSA.key{index}.rsa.pub", b"sig")],
+                mode="w:gz"))
+        parts.append(tar_bytes(
+            [member(".PKGINFO", apk_pkginfo)]
+            + [member(name, b"#!/bin/sh\n") for name in scripts],
+            mode="w:gz"))
+        parts.append(tar_bytes(payload, mode="w:gz"))
+        return b"".join(parts)
+
+    meta, rows = extract_bytes(
+        "buildcrab-hello-1.0-r0.apk",
+        apk(scripts=(".pre-install",)),
+    )
+    assert "pkgname = buildcrab-hello" in meta, meta
+    assert "signature = 0644" in meta, meta
+    script_digest = hashlib.sha256(b"#!/bin/sh\n").hexdigest()
+    assert f"script = .pre-install 0644 {script_digest}" in meta, meta
+    assert rows and rows[0].split()[1] == "f", rows
+    # apk-tools per-file SHA1 pax keyword: verified against
+    # content, a mismatch refuses.
+    def apk_checksum(checksum):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz",
+                          format=tarfile.PAX_FORMAT) as tar:
+            info = tarfile.TarInfo(
+                "usr/share/buildcrab-hello/hello.txt")
+            info.size = 3
+            info.pax_headers = {
+                "APK-TOOLS.checksum.SHA1": checksum}
+            tar.addfile(info, io.BytesIO(b"hi\n"))
+        return (
+            tar_bytes([member(".SIGN.RSA.key.rsa.pub", b"sig")],
+                      mode="w:gz")
+            + tar_bytes([member(".PKGINFO", apk_pkginfo)],
+                        mode="w:gz")
+            + buf.getvalue()
+        )
+
+    extract_bytes(
+        "x.apk",
+        apk_checksum(hashlib.sha1(b"hi\n").hexdigest()),
+    )
+    refuses("x.apk", apk_checksum("0" * 40),
+            "checksum does not match")
+    refuses("x.apk", apk(signatures=0), "signature members")
+    refuses("x.apk", apk(signatures=2), "signature members")
+    # The checksum keyword is verified on control members
+    # too, not only payload: a script, .PKGINFO, or
+    # signature carrying a wrong digest refuses, as do
+    # malformed checksum syntax, a checksum on a
+    # nonregular member, an unknown control member, and
+    # a nonregular install script.
+    def apk_member(name, data, checksum=None,
+                   typ=tarfile.REGTYPE, link=""):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz",
+                          format=tarfile.PAX_FORMAT) as tar:
+            info = tarfile.TarInfo(name)
+            info.type = typ
+            info.linkname = link
+            if checksum is not None:
+                info.pax_headers = {
+                    "APK-TOOLS.checksum.SHA1": checksum}
+            if typ == tarfile.REGTYPE:
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+            else:
+                tar.addfile(info)
+        segment = buf.getvalue()
+        signature = tar_bytes(
+            [member(".SIGN.RSA.key.rsa.pub", b"sig")],
+            mode="w:gz")
+        pkginfo = tar_bytes(
+            [member(".PKGINFO", apk_pkginfo)], mode="w:gz")
+        payload_seg = tar_bytes(payload, mode="w:gz")
+        if name.startswith(".SIGN."):
+            return segment + pkginfo + payload_seg
+        if name == ".PKGINFO":
+            return signature + segment + payload_seg
+        return signature + pkginfo + segment + payload_seg
+
+    zero = "0" * 40
+    for name, data in (
+        (".pre-install", b"#!/bin/sh\n"),
+        (".PKGINFO", apk_pkginfo),
+        (".SIGN.RSA.key.rsa.pub", b"sig"),
+    ):
+        refuses("x.apk", apk_member(name, data, zero),
+                "checksum does not match")
+    # A correct control checksum is accepted evidence.
+    extract_bytes(
+        "x.apk",
+        apk_member(
+            ".pre-install", b"#!/bin/sh\n",
+            hashlib.sha1(b"#!/bin/sh\n").hexdigest()),
+    )
+    for bad in ("xyz", "0" * 39, "A" * 40):
+        refuses(
+            "x.apk",
+            apk_member("usr/share/x", b"hi\n", bad),
+            "is malformed",
+        )
+        refuses(
+            "x.apk",
+            apk_member(".pre-install", b"#!/bin/sh\n", bad),
+            "is malformed",
+        )
+    refuses(
+        "x.apk",
+        apk_member("usr/share/x", b"", zero,
+                   tarfile.SYMTYPE, "/bin/evil"),
+        "checksum but is not a regular file",
+    )
+    refuses(
+        "x.apk",
+        apk_member(".pre-install", b"", zero,
+                   tarfile.SYMTYPE, "/bin/evil"),
+        "checksum but is not a regular file",
+    )
+    refuses("x.apk", apk_member(".bogus", b"evil"),
+            "unmodelled metadata member")
+    refuses(
+        "x.apk",
+        apk_member(".pre-install", b"", None,
+                   tarfile.SYMTYPE, "/bin/evil"),
+        "is not a regular file",
+    )
+
     # Concatenated streams and archives are read whole: a
     # second gzip/xz/bz2/zstd stream, a tar split across
     # stream members, and a second tar archive after the
@@ -1918,7 +2059,7 @@ try:
     junk_apk.write_bytes(b"junk")
     proc = run_extract([str(junk_apk), str(tmp / "m"), str(tmp / "p")])
     assert proc.returncode == 1
-    assert "unsupported binary format" in proc.stderr, proc.stderr
+    assert "not a readable tar" in proc.stderr, proc.stderr
     assert not (tmp / "m").exists() and not (tmp / "p").exists()
     # Flatpak ostree import expansion bound: a tool
     # expanding past the watch cap is killed and refused

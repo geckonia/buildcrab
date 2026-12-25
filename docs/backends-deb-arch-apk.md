@@ -24,7 +24,7 @@ top level and package bodies, naming the variable.
 |---|---|---|---|
 | deb | `debian/control` or `.dsc` via `deb822-lossless` crate (Apache-2.0), Debian versions via `debversion` crate (Apache-2.0) | `debian/control` builds binary-only (`dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes`); `.dsc` first extracts with `dpkg-source --extract` and builds source-inclusive with `-sa`, stamped or not | `*.deb` required, `*.changes`/`*.buildinfo`/`*.dsc` optional beside the source root (`.dsc` form also optional source tarball); a stamped build declares the exact stamped `.deb`/`.changes`/`.dsc`/source-tarball names, all required, `*.buildinfo` optional |
 | arch | literal PKGBUILD assignments via `tree-sitter-bash`, or `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) when present | stock shape: tar-extract preinstall, one chroot `pacman -U` transaction, then `makepkg --config ../makepkg.conf --skippgpcheck` prepare/build/allsource, plus `-p PKGBUILD.buildcrab-stamped` when a release stamp applies | `ARCHPKGS/*.pkg.tar.zst`; exact stamped names plus an exact optional debug-package name when a release stamp applies |
-| apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | engine installs the caller-resolved closure as root (`apk --root <root> add --allow-untrusted --no-network --no-progress ./deps/...`, preinstall first; install steps run on the host, not chrooted, so `--root` names the prepared root as the executor sees it), then `abuild-keygen -a -n` and `abuild -m` (sources recipe, builds, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
+| apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | engine unpacks the bootstrap set (preinstall and vminstall) into the root with host tar (the host has no apk), initialises the apk database, and installs the caller-resolved closure in one chroot `apk add --allow-untrusted --no-network --no-progress /deps/...` transaction, then `abuild-keygen -a -n` and `abuild -m` (sources recipe, builds, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
 
 Arch honours the `release` request field as a pkgrel stamp:
 only the concrete `<CI_CNT>.<B_CNT>` form OBS substitutes from
@@ -341,9 +341,10 @@ Alpine distro identity from the buildconfig `Type: apk` or
 `Binarytype: apk` proof (stock alpine.conf carries the
 Binarytype and no Type); the alpine name alone proves
 nothing, and a Type or Binarytype naming another format
-refuses naming the mismatch. Claiming apk takes a clean
-dual-run corpus against stock obs-build, like every entry
-(the README status line is the canonical claimed list).
+refuses naming the mismatch. Apk on Alpine 3.20 x86_64
+(declaration-less) is claimed on the dual-run corpus
+against stock obs-build; the engine-only index and
+ephemeral public key are named waived differences.
 
 ## Official clean-room wrappers
 
@@ -445,7 +446,7 @@ a target-architecture root; cross-building is unsupported.
 Install steps run as root; builds run as a non-root builder
 user (makepkg/abuild refuse root).
 
-Executor deployment for apk is an open blocker, not
+Executor deployment for a claimed backend is an open blocker, not
 decided here: the binary runs steps in-root, the per-step
 container executor is library-only, and a root engine
 refuses build-user steps because it cannot clear

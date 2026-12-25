@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
 # Create the buildcrab stage 2 fixture on the local OBS instance:
 # one project per backend (FIXTURE_BACKEND=rpm, the default, is
-# buildcrab:stage2; deb/arch/flatpak are buildcrab:stage2-<backend>)
+# buildcrab:stage2; deb/arch/flatpak/apk are buildcrab:stage2-<backend>)
 # with a download-on-demand repository for that backend, the
 # backend build config as _config, and the corpus packages for
 # the tier (FIXTURE_TIER=smoke, the default, is
 # hello/failing/unresolvable; full adds the richer corpus
 # packages -- rpm C, Python, multibuild-flavor, sccache,
 # baselibs, and genbuildreqs).
-# Apk has no harness dimension yet (#60) and is refused by
-# name. The deb/arch/flatpak repository and config shapes
-# follow the OBS user guide. Arch, deb and flatpak are
-# claimed and gate; the deb full-tier corpus is local
-# promotion evidence only. A wrong
+# The deb/arch/flatpak/apk repository and config shapes
+# follow the OBS user guide. Claimed entries (the README
+# status line) compare clean on their smoke legs; the
+# full-tier corpus is local promotion evidence only. A wrong
 # shape fails as a stock baseline failure, never as a
 # silent pass. Shape follows
 # geectl's tests/local_build_e2e/provision-fixture.sh; the
@@ -41,7 +40,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/corpus.sh"
 FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
 require_backend provision-fixture "$FIXTURE_BACKEND" \
-    "FIXTURE_BACKEND must be rpm, deb, arch, or flatpak: got '$FIXTURE_BACKEND'" \
+    "FIXTURE_BACKEND must be rpm, deb, arch, flatpak, or apk: got '$FIXTURE_BACKEND'" \
     || exit 1
 # The fixture identity validates through corpus.sh like
 # every caller: an unknown FIXTURE_VARIANT or an arch the
@@ -68,7 +67,8 @@ esac
 # default URL. Rpm and flatpak build against Tumbleweed; deb
 # against Debian trixie main in the <baseurl>/<dist>/
 # <components> form the OBS guide documents for repotype
-# deb; arch against the Arch core repository. The rpm/
+# deb; arch against the Arch core repository; apk against
+# Alpine v3.20 main. The rpm/
 # flatpak default is the content CDN serving the Tumbleweed
 # repository directly: the public redirector picks mirrors
 # whose connections time out or trickle (GitHub runner
@@ -125,7 +125,11 @@ case "$FIXTURE_BACKEND" in
         REPOTYPE="arch"
         DOD_URL="${DOD_URL:-https://geo.mirror.pkgbuild.com/core/os/$ARCH/}"
         ;;
+    apk)
+        REPOTYPE="apk"
+        ;;
 esac
+
 # The project _config: the maintained Tumbleweed config for
 # rpm, the in-tree config for the other backends. Flatpak's
 # is only the Type/BinaryType/Support lines: the Tumbleweed
@@ -176,6 +180,50 @@ if [ -n "$FIXTURE_CONF_ADDITIONS" ] \
     echo "fixture config additions not found or empty or not a regular file: $FIXTURE_CONF_ADDITIONS" >&2
     exit 1
 fi
+if [ "$FIXTURE_BACKEND" = apk ]; then
+    # Single source for the Alpine pin: the RepoURL in
+    # the effective config (FIXTURE_CONF, resolved
+    # above). An override diverging from it would
+    # provision a download element at one Alpine
+    # release and a _config naming another.
+    APK_REPO_URL="$(sed -n 's/^RepoURL: //p' \
+        "$FIXTURE_CONF")"
+    case "$APK_REPO_URL" in
+        "")
+            echo "$FIXTURE_CONF carries no RepoURL" >&2
+            exit 1
+            ;;
+        *"
+"*)
+            echo "$FIXTURE_CONF carries multiple RepoURL lines; DOD provisioning is single-repo" >&2
+            exit 1
+            ;;
+    esac
+    if [ -n "${DOD_URL:-}" ] && [ "$DOD_URL" != "$APK_REPO_URL" ]; then
+        echo "DOD_URL diverges from $FIXTURE_CONF RepoURL: $DOD_URL" >&2
+        exit 1
+    fi
+    DOD_URL="$APK_REPO_URL"
+fi
+# A repository URL ending in an architecture segment
+# (apk RepoURL, arch core/extra) must name the fixture
+# arch: FIXTURE_ARCH=aarch64 against the default x86_64
+# download would advertise an aarch64 repository backed
+# by the wrong index.
+case "$FIXTURE_BACKEND" in
+    apk|arch)
+        for repo_url in "$DOD_URL" "$AUX_DOD_URL"; do
+            [ -n "$repo_url" ] || continue
+            case "$repo_url" in
+                */"$ARCH"/|*/"$ARCH") ;;
+                *)
+                    echo "repository URL $repo_url does not end in the fixture arch $ARCH" >&2
+                    exit 1
+                    ;;
+            esac
+        done
+        ;;
+esac
 # validate_repository_url <label> <url>: every operator
 # repository URL interpolated into project XML (DOD_URL
 # and the arch AUX_DOD_URL alike) passes the same guard:
@@ -835,7 +883,7 @@ def modelled_invalid(result):
 
 # Spec identity is judged by rpmspec, which only the
 # rpm and flatpak (runtime specs) backends upload
-# specs for; deb/arch provision no spec and need no
+# specs for; deb/arch/apk provision no spec and need no
 # rpm installation to judge their fixture.
 if sys.argv[2] in ("rpm", "flatpak"):
     valid_spec = (

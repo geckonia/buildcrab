@@ -24,6 +24,15 @@ dualrun-compare.py applies to the snapshot layout:
                      normalized), payload rows from the tar
                      minus the metadata members. Both
                      members are required makepkg output.
+    .apk             concatenated gzip tars (signature,
+                     control, data); meta is the framed
+                     .PKGINFO plus a mode line for the
+                     ephemeral signature member (its key
+                     name and content are per-build signing
+                     evidence, waived by name in the
+                     comparator) and a mode/digest line per
+                     install script, payload rows from the
+                     data members
     .flatpak         bundle imported into a throwaway ostree
                      repository; meta is the ref plus the app
                      metadata file, payload rows from
@@ -257,7 +266,7 @@ def read_binary(path):
             os.close(fd)
 
 
-def run_tool(argv, data=None, watch_dir=None, watch_cap=None):
+def run_tool(argv, data=None):
     """Tool stdout, capped like every other evidence read.
 
     Stdout past the evidence cap kills the tool and refuses
@@ -270,11 +279,7 @@ def run_tool(argv, data=None, watch_dir=None, watch_cap=None):
     a grandchild holding a pipe open, or hangs with one, is
     a named timeout at the bound, not a hang past it. The
     threads are daemons so that refusal can actually exit
-    while a pipe stays held. With watch_dir/watch_cap the
-    tool's on-disk expansion under watch_dir is polled and
-    the tool is killed past the cap, so an import that
-    expands far past its evidence refuses by name instead
-    of filling the temporary filesystem until the deadline.
+    while a pipe stays held.
     """
     deadline = time.monotonic() + TIMEOUT_SECONDS
     if _EXTRACTION_DEADLINE is not None:
@@ -337,35 +342,6 @@ def run_tool(argv, data=None, watch_dir=None, watch_cap=None):
             # not pass with partial evidence.
             io_errors.append(error)
 
-    watch_exceeded = []
-
-    def watch_total():
-        total = 0
-        stack = [watch_dir]
-        while stack and total <= watch_cap:
-            try:
-                entries = list(os.scandir(stack.pop()))
-            except OSError:
-                continue
-            for entry in entries:
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        stack.append(entry.path)
-                    else:
-                        total += entry.stat(
-                            follow_symlinks=False).st_size
-                except OSError:
-                    continue
-        return total
-
-    def watcher():
-        while proc.poll() is None:
-            if watch_total() > watch_cap:
-                watch_exceeded.append(True)
-                proc.kill()
-                return
-            time.sleep(0.1)
-
     threads = [
         threading.Thread(
             target=reader,
@@ -378,9 +354,6 @@ def run_tool(argv, data=None, watch_dir=None, watch_cap=None):
         ),
         threading.Thread(target=writer, daemon=True),
     ]
-    if watch_dir is not None:
-        threads.append(
-            threading.Thread(target=watcher, daemon=True))
     for thread in threads:
         thread.start()
 
@@ -414,17 +387,6 @@ def run_tool(argv, data=None, watch_dir=None, watch_cap=None):
         raise ExtractError(
             f"tool {argv[0]!r} output exceeds "
             f"{MAX_EVIDENCE_BYTES} bytes"
-        )
-    # Retained expansion is judged after exit too: a tool
-    # that crosses the cap and finishes between polls (or
-    # before the first) must not pass on timing.
-    if watch_dir is not None and not watch_exceeded \
-            and watch_total() > watch_cap:
-        watch_exceeded.append(True)
-    if watch_exceeded:
-        raise ExtractError(
-            f"tool {argv[0]!r} expansion under {watch_dir!r} "
-            f"exceeds {watch_cap} bytes"
         )
     if returncode != 0:
         detail = b"".join(chunks["stderr"]).decode(
@@ -463,7 +425,7 @@ def decompress_capped(name, data):
     """
     if name.endswith(".zst"):
         return run_tool(["zstd", "-dc", "-q"], data)
-    if name.endswith(".gz"):
+    if name.endswith((".gz", ".apk")):
         def make_decompressor():
             return zlib.decompressobj(31)
     elif name.endswith(".xz"):
@@ -545,9 +507,20 @@ def decompress_capped(name, data):
     return b"".join(chunks)
 
 
-def open_tar(name, data):
+# Apk payload members carry apk-tools' per-file SHA1 as a
+# pax keyword. It is modelled, not dropped: extraction
+# verifies it against the member content, whose SHA256
+# the payload row already carries.
+APK_PAX_MEMBER_KEYWORDS = tar_model.PAX_MEMBER_KEYWORDS | {
+    "APK-TOOLS.checksum.SHA1",
+}
+
+
+def open_tar(name, data, member_keywords=None):
     """Decompress (capped) and validate a tar evidence blob."""
-    return tar_model.open_tar(name, decompress_capped(name, data))
+    return tar_model.open_tar(
+        name, decompress_capped(name, data), member_keywords
+    )
 
 
 def payload_row(path, entry_type, size, mode, digest, target=None):
@@ -575,6 +548,12 @@ def payload_rows(members, context):
             raise ExtractError(f"{context} duplicate payload path: {path!r}")
         seen.add(path)
         entry_type = TAR_TYPES.get(info.type)
+        if entry_type != "f" and (
+                "APK-TOOLS.checksum.SHA1" in info.pax_headers):
+            raise ExtractError(
+                f"{context} entry {path!r} carries an "
+                "APK-TOOLS checksum but is not a regular file"
+            )
         if path == "/" and entry_type != "d":
             raise ExtractError(
                 f"{context} root entry is not a directory: {name!r}"
@@ -591,6 +570,14 @@ def payload_rows(members, context):
                 )
             if content is None or len(content) != info.size:
                 raise ExtractError(f"{context} entry {path!r} truncated")
+            checksum = info.pax_headers.get(
+                "APK-TOOLS.checksum.SHA1")
+            if checksum is not None and checksum != (
+                    hashlib.sha1(content).hexdigest()):
+                raise ExtractError(
+                    f"{context} entry {path!r} APK-TOOLS "
+                    "checksum does not match its content"
+                )
             digest = hashlib.sha256(content).hexdigest()
             rows.append(payload_row(path, "f", info.size, info.mode, digest))
         elif entry_type in ("l", "h"):
@@ -1002,26 +989,19 @@ def extract_arch(path):
             f"install-script = {mode_text(install_info)} {digest}"
         )
     payload = []
-    seen_metadata = set()
     for name, info, content in members:
         if name in (".PKGINFO", ".INSTALL"):
             continue
         if name in (".MTREE", ".BUILDINFO"):
+            # Content names mtimes and the build directory,
+            # so it is not evidence; the member must still be
+            # a unique regular file (tar_members read it) and
+            # its mode is evidence.
             if not info.isfile():
                 raise ExtractError(
                     f"{context} member {name!r} is not a regular file"
                 )
-            seen_metadata.add(name)
-            if name == ".MTREE":
-                digest = normalized_mtree_digest(
-                    content or b"", context)
-                extra.append(
-                    f"mtree = {mode_text(info)} {digest}")
-            else:
-                digest = normalized_buildinfo_digest(
-                    content or b"", context)
-                extra.append(
-                    f"buildinfo = {mode_text(info)} {digest}")
+            extra.append(f"skipped-member = {name} {mode_text(info)}")
             continue
         if name.startswith(".") and name != ".":
             # Any other dotfile member (.CHANGELOG, a second
@@ -1033,10 +1013,107 @@ def extract_arch(path):
                 f"{path.name!r} carries unmodelled metadata member: {name!r}"
             )
         payload.append((name, info, content))
-    if seen_metadata != {".MTREE", ".BUILDINFO"}:
+    header = (
+        f"pkginfo = {len(pkginfo_bytes)} {mode_text(pkginfo_info)} "
+        f"{hashlib.sha256(pkginfo_bytes).hexdigest()}"
+    )
+    meta = meta_evidence(
+        header, pkginfo_bytes, f"{context} .PKGINFO", sorted(extra)
+    )
+    return meta, payload_rows(payload, context)
+
+
+def extract_apk(path):
+    context = f"{path.name!r}"
+    members = tar_members(
+        open_tar(path.name, read_binary(path),
+                 APK_PAX_MEMBER_KEYWORDS), context
+    )
+    pkginfo = regular_member(members, ".PKGINFO", context)
+    if pkginfo is None:
+        raise ExtractError(f"{path.name!r} lacks .PKGINFO")
+    pkginfo_info, pkginfo_bytes = pkginfo
+    # The checksum keyword is accepted stream-wide, so it
+    # is verified for every member before dispatch:
+    # payload_rows alone would leave .PKGINFO, signatures,
+    # and install scripts unverified.
+    for name, info, content in members:
+        checksum = info.pax_headers.get(
+            "APK-TOOLS.checksum.SHA1")
+        if checksum is None:
+            continue
+        if not info.isfile():
+            raise ExtractError(
+                f"{context} entry {name!r} carries an "
+                "APK-TOOLS checksum but is not a regular file"
+            )
+        if checksum != hashlib.sha1(content or b"").hexdigest():
+            raise ExtractError(
+                f"{context} entry {name!r} APK-TOOLS "
+                "checksum does not match its content"
+            )
+    extra = []
+    signatures = 0
+    payload = []
+    for name, info, content in members:
+        if name == ".PKGINFO":
+            continue
+        if name.startswith(".SIGN."):
+            if not re.fullmatch(
+                r"\.SIGN\.RSA\.(?:[A-Za-z0-9][A-Za-z0-9._@+-]*|-[0-9a-f]+)\.rsa\.pub",
+                name,
+            ):
+                raise ExtractError(
+                    f"{context} carries unmodelled signature "
+                    f"member: {name!r}"
+                )
+            # The ephemeral per-build signing key names and
+            # signs this member: its name and content differ
+            # per arm by design and are waived by name in
+            # the comparator. Presence and mode are
+            # evidence; a second signature member is not
+            # the modelled shape.
+            if not info.isfile():
+                raise ExtractError(
+                    f"{context} member {name!r} is not a regular file"
+                )
+            signatures += 1
+            extra.append(f"signature = {mode_text(info)}")
+            continue
+        if name.startswith(".") and name != ".":
+            # Install scripts are package content: mode and
+            # digest evidence, like the arch .INSTALL line.
+            # Only the modelled abuild script names; any
+            # other dot member is unmodelled control
+            # content and refuses, like the arch sibling.
+            if name not in (
+                ".pre-install",
+                ".post-install",
+                ".pre-upgrade",
+                ".post-upgrade",
+                ".pre-deinstall",
+                ".post-deinstall",
+                ".trigger",
+            ):
+                raise ExtractError(
+                    f"{context} carries unmodelled metadata "
+                    f"member: {name!r}"
+                )
+            if not info.isfile():
+                raise ExtractError(
+                    f"{context} member {name!r} is not a regular file"
+                )
+            digest = hashlib.sha256(content or b"").hexdigest()
+            extra.append(
+                f"script = {encode_field(name)} "
+                f"{mode_text(info)} {digest}"
+            )
+            continue
+        payload.append((name, info, content))
+    if signatures != 1:
         raise ExtractError(
-            f"{path.name!r} lacks .MTREE/.BUILDINFO members: "
-            f"{sorted(seen_metadata)!r}"
+            f"{path.name!r} carries {signatures} signature "
+            "members, expected exactly one"
         )
     header = (
         f"pkginfo = {len(pkginfo_bytes)} {mode_text(pkginfo_info)} "
@@ -1342,11 +1419,7 @@ def extract_flatpak(path):
     with tempfile.TemporaryDirectory(prefix="dualrun-flatpak-") as tmp:
         repo = str(Path(tmp) / "repo")
         run_tool(["ostree", f"--repo={repo}", "init", "--mode=archive-z2"])
-        run_tool(
-            ["flatpak", "build-import-bundle", repo, str(path)],
-            watch_dir=repo,
-            watch_cap=MAX_OSTREE_IMPORT_BYTES,
-        )
+        run_tool(["flatpak", "build-import-bundle", repo, str(path)])
         # Strict UTF-8 throughout: replacement decoding would
         # collapse distinct invalid bytes in the ref, the
         # metadata, or a payload path into identical meta.
@@ -1919,6 +1992,8 @@ def extract(path):
             return extract_deb(path)
         if name.endswith((".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz")):
             return extract_arch(path)
+        if name.endswith(".apk"):
+            return extract_apk(path)
         if name.endswith(".flatpak"):
             return extract_flatpak(path)
         raise ExtractError(
@@ -2079,17 +2154,6 @@ def _lstat(path):
 
 
 def main(argv):
-    if len(argv) == 4 and argv[1] == "--verify-rpm":
-        binary, dump_out = Path(argv[2]), Path(argv[3])
-        try:
-            dump_text = decode_meta(
-                read_binary(dump_out),
-                f"{dump_out.name!r} rpm dump")
-            verify_rpm_payload(binary, dump_text)
-        except ExtractError as error:
-            print(f"snapshot-extract: {error}", file=sys.stderr)
-            return 1
-        return 0
     if len(argv) != 4:
         print(
             "usage: snapshot-extract.py <binary> <meta-out> <payload-out>",

@@ -242,6 +242,7 @@ pub fn run_cli(args: &[String]) -> i32 {
 pub(crate) type ClaimedRow = (&'static str, Option<&'static str>, &'static [&'static str]);
 #[cfg(test)]
 pub(crate) const CLAIMED_ENTRIES: &[(&str, &[ClaimedRow])] = &[
+    ("apk", &[("alpine", Some("3.20"), &["x86_64"])]),
     ("arch", &[("archlinux", None, &["x86_64"])]),
     ("deb", &[("debian", Some("13"), &["x86_64"])]),
     (

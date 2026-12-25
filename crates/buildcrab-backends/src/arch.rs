@@ -9989,11 +9989,14 @@ impl RecipeBackend for ArchBackend {
                 StepText::literal("--noconfirm"),
             ];
             args.extend(files);
-            install_steps.push(Step::install(
-                "install",
-                InstallPhase::Bulk,
-                BuildCommand::new_typed("chroot", args)?,
-            ));
+            install_steps.push(
+                Step::install(
+                    "install",
+                    InstallPhase::Bulk,
+                    BuildCommand::new_typed("chroot", args)?,
+                )
+                .with_sys_chroot(true),
+            );
         }
         let install = InstallPlan::new(install_steps)
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
@@ -10380,6 +10383,8 @@ mod tests {
         assert_eq!(steps[0].command.program(), "tar");
         assert_eq!(steps[1].command.program(), "sed");
         assert_eq!(steps[2].command.program(), "chroot");
+        assert!(!steps[0].sys_chroot && !steps[1].sys_chroot);
+        assert!(steps[2].sys_chroot);
         let rendered: Vec<String> = steps
             .iter()
             .flat_map(|step| step.command.args().iter().map(ToString::to_string))

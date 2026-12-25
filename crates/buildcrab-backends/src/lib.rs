@@ -118,11 +118,11 @@ pub(crate) fn rpm_closure_install_steps(request: &BuildRequest) -> Result<Vec<St
             args.push(StepText::literal("--replacepkgs"));
         }
         args.extend(files);
-        install_steps.push(Step::install(
-            id,
-            phase,
-            BuildCommand::new_typed("rpm", args)?,
-        ));
+        // rpm --root chroots into the root for the
+        // transaction and its scriptlets.
+        install_steps.push(
+            Step::install(id, phase, BuildCommand::new_typed("rpm", args)?).with_sys_chroot(true),
+        );
     }
     Ok(install_steps)
 }

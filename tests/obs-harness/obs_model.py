@@ -34,7 +34,8 @@ from fixture_model import MODELLED_ARCHES
 ARCHES = MODELLED_ARCHES
 # Bdep arch spellings are a wider domain than the OBS host
 # arch: a deb bdep carries amd64/all, an arch bdep
-# x86_64/any. They widen only the bdep arch attribute,
+# x86_64/any, an apk bdep x86_64/noarch. They widen only
+# the bdep arch attribute,
 # never ARCHES itself.
 BDEP_ARCHES = ARCHES | {"amd64", "arm64", "all", "any"}
 # Package status codes (status code in a result list): the
@@ -68,7 +69,7 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+:/@%~-]*")
 _MD5_RE = re.compile(r"[0-9a-f]{32}")
 # A version component never carries a hyphen: rpm forbids
 # it, and evr_ok's one hyphen is the version/release
-# separator. The exception is a deb/arch bdep version or
+# separator. The exception is a deb/arch/apk bdep version or
 # release, where the scheduler prints the Debian upstream
 # spelling (4.16.0-2+really2.41.5) beside the separate
 # release; that scope is the bdep domain in
@@ -77,7 +78,7 @@ _VERSION_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._+~^]*[A-Za-z0-9]|[A-Za-z0-9]")
 _BDEP_VERSION_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._+~^-]*[A-Za-z0-9]|[A-Za-z0-9]")
-BACKENDS = {"rpm", "deb", "arch", "flatpak"}
+BACKENDS = {"rpm", "deb", "arch", "flatpak", "apk"}
 _FILE_COMPONENT_RE = re.compile(r"[A-Za-z0-9._+-]+")
 
 
@@ -99,7 +100,7 @@ def canonical_int(text, low, high):
 def version_ok(text, allow_hyphen=False):
     """A version or release: alnum-led, digit-bearing.
 
-    allow_hyphen is the deb/arch bdep scope only (see
+    allow_hyphen is the deb/arch/apk bdep scope only (see
     _BDEP_VERSION_RE); every rpm-shaped caller stays strict.
     """
     pattern = _BDEP_VERSION_RE if allow_hyphen else _VERSION_RE
@@ -552,7 +553,7 @@ def buildinfo_modelled(root, expect):
                 return False
             if not _attrs_modelled(
                     child, _BI_BDEP_ATTRS, {"name"},
-                    allow_hyphen=expect["backend"] in ("deb", "arch")):
+                    allow_hyphen=expect["backend"] in ("deb", "arch", "apk")):
                 return False
             key = (tag, child.get("name"), child.get("arch"),
                    child.get("project"), child.get("repository"))

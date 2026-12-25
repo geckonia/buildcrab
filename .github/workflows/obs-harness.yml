@@ -63,6 +63,11 @@ jobs:
             label: flatpak
             unit: false
             evidence: flatpak ostree rpm
+          - backend: apk
+            variant: tumbleweed
+            label: apk
+            unit: false
+            evidence: ""
     name: obs-harness (${{ matrix.label }})
     runs-on: ubuntu-latest
     # Quick smoke budget: provision, download-on-demand fetch,
@@ -233,14 +238,14 @@ jobs:
         timeout-minutes: 5
         with:
           toolchain: stable
-      # The live fixture is geectl's; pin the commit so the stack
-      # cannot move under this job. Bump deliberately, the same
-      # way action pins move.
+      # The live fixture is geectl's; pin the commit so the
+      # stack cannot move under this job. Bump deliberately
+      # to a released commit, the same way action pins move.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
         with:
           repository: geckonia/geectl
-          ref: e394fe84282c7f6031f10b4985a20cbd89e2bb2a
+          ref: 25fdb6f4eb0acf8377d191f2c02fdd7efbca07be # v0.5.0
           path: geectl
           persist-credentials: false
       # Buildx with a docker-container builder so the frontend

@@ -34,9 +34,7 @@
 #     (whole corpus; the default smoke tier is
 #     hello/failing/unresolvable)
 #   FIXTURE_BACKEND=deb bash stand-up.sh
-#     (deb/arch/flatpak corpus project instead of rpm; apk has
-#     no harness dimension yet (#60) and is refused here,
-#     before any provisioning)
+#     (deb/arch/flatpak/apk corpus project instead of rpm)
 #   FIXTURE_VARIANT=<variant> FIXTURE_ARCH=<arch> bash stand-up.sh
 #     (fixture identity, validated through corpus.sh; the
 #     default variant is tumbleweed, its default arch
@@ -53,10 +51,8 @@ set -euo pipefail
 
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Backend and tier validate before anything is provisioned,
-# edited, or recreated: apk has no harness dimension yet
-# (#60) and is refused by name everywhere a backend is
-# taken, and a direct stand-up run must not mutate the
-# stack before refusing. corpus.sh is
+# edited, or recreated: a direct stand-up run must not
+# mutate the stack before refusing. corpus.sh is
 # the single source run-harness.sh and provision-fixture.sh
 # validate against too.
 # shellcheck disable=SC1091 # corpus.sh beside this script
@@ -64,7 +60,7 @@ HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
 FIXTURE_TIER="${FIXTURE_TIER:-smoke}"
 require_backend stand-up "$FIXTURE_BACKEND" \
-    "stand-up: FIXTURE_BACKEND must be rpm, deb, arch, or flatpak: got '$FIXTURE_BACKEND'" \
+    "stand-up: FIXTURE_BACKEND must be rpm, deb, arch, flatpak, or apk: got '$FIXTURE_BACKEND'" \
     || exit 1
 # shellcheck disable=SC2034 # tier_packages output; validation only here
 PACKAGES=()

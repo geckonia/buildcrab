@@ -1887,7 +1887,49 @@ fn distro_from_buildconfig_identity(
         if alpine_conflict {
             return Err(disagree());
         }
-        return simple_identity_distro(id, "alpine", &["alpine"], worker_spelling, &disagree);
+        simple_identity_distro(id, "alpine", &["alpine"], worker_spelling, &disagree)?;
+        // The Alpine release proof is the RepoURL version
+        // segment (`.../alpine/v3.20/...`): every RepoURL
+        // must agree on one modelled release, otherwise
+        // the identity carries no release and no claimed
+        // entry matches. latest-stable proves no release.
+        let modelled = |url: &str| {
+            url.split("/alpine/v").nth(1).and_then(|rest| {
+                let version = rest.split('/').next()?;
+                let (major, minor) = version.split_once('.')?;
+                (major.chars().all(|c| c.is_ascii_digit())
+                    && !major.is_empty()
+                    && minor.chars().all(|c| c.is_ascii_digit())
+                    && !minor.is_empty())
+                .then(|| version.to_owned())
+            })
+        };
+        // Any RepoURL without the modelled segment, or
+        // modelled releases disagreeing, drops the release:
+        // part of the closure is outside the proven scope.
+        let mut releases = config.repo_urls.iter().map(|url| modelled(url));
+        let release = releases
+            .next()
+            .flatten()
+            .filter(|release| releases.all(|other| other.as_deref() == Some(release.as_str())));
+        // Alpine distribution naming carrying a release
+        // cross-checks against the RepoURL proof, as Debian
+        // naming does beside its tuple.
+        let distribution_release = distribution
+            .strip_prefix("Alpine ")
+            .or_else(|| distribution.strip_prefix("Alpine:"));
+        if let Some(named) = distribution_release
+            && release.as_deref() != Some(named)
+        {
+            return Err(disagree());
+        }
+        let distro = DistroConfig::new("alpine").map_err(|error| error.to_string())?;
+        return match release {
+            Some(release) => distro
+                .with_release(release)
+                .map_err(|error| error.to_string()),
+            None => Ok(distro),
+        };
     }
     let archlinux = config.binary_type.as_deref() == Some("arch")
         || config.recipe_type.as_deref() == Some("arch");
@@ -2386,11 +2428,24 @@ fn buildconfig_settings(
             "Binarytype: {binary_type} is not {expected}; refusing"
         ));
     }
+    // BuildFlags and Optflags are rpm build configuration:
+    // they travel only for spec builds; apk validates its
+    // buildflags in resolve_distro instead of dropping
+    // them, and the other non-spec backends refuse the
+    // settings by key there. The Release
+    // template travels for spec and for arch (the claimed
+    // arch entry stamps pkgrel from it); other backends
+    // ignore it. The Macros block still validates below
+    // for every backend: identity macros are consumed by
+    // the identity proof, any other definition refuses
+    // naming it instead of dropping unverified.
     let mut settings: Vec<(&'static str, Vec<String>)> = Vec::new();
-    if let Some(release) = &config.release {
+    if let Some(release) = &config.release
+        && matches!(build_type, BuildType::Spec | BuildType::Arch)
+    {
         settings.push(("release", vec![release.clone()]));
     }
-    if !config.build_flags.is_empty() {
+    if build_type == BuildType::Spec && !config.build_flags.is_empty() {
         settings.push(("buildflags", config.build_flags.clone()));
     }
     // Optflags in stock queryconfig form: the arch entry,
@@ -2421,7 +2476,7 @@ fn buildconfig_settings(
             optflags.push(all);
         }
     }
-    if !optflags.is_empty() {
+    if build_type == BuildType::Spec && !optflags.is_empty() {
         // Optflags travel as rpmrc text, not a %optflags
         // macro define: rpmbuild reloads the platform
         // macros for --target after argv defines, so a
@@ -6085,11 +6140,17 @@ fn baselibs_trigger_present(dirs: &[PathBuf]) -> Result<bool, String> {
 /// `--changelog` is modelled (rpm stamps it) or stock
 /// ignores it outright, so the trigger check does not
 /// refuse. Every other backend refuses naming the shape.
-const CHANGELOG_TRIGGER_EXEMPT_BACKENDS: &[&str] = &["rpm"];
+const CHANGELOG_TRIGGER_EXEMPT_BACKENDS: &[&str] = &["rpm", "apk"];
 
 /// Backends declaring the debuginfo capability the
 /// scheduler-generic `--debug` flag requests.
 const DEBUGINFO_BACKENDS: &[&str] = &["rpm", "arch"];
+
+/// Backends where stock drops `--baselibs-internal`
+/// entirely, trigger file or not, so the adapter omits it
+/// instead of forwarding it to refuse at init. Other
+/// non-rpm backends keep the trigger check below.
+const BASELIBS_INTERNAL_DROPPED_BACKENDS: &[&str] = &["apk"];
 
 fn build_request(
     args: &ObsArgs,
@@ -6230,10 +6291,10 @@ fn build_request(
     // baselibs.conf), which refuses naming the unmodelled
     // shape instead of dropping it -- flatpak included: its
     // corpus carries no trigger file, so trigger-present is
-    // unproven, not proven-ignored. Without a trigger the
-    // flatpak drop warns, since the bundle has no changelog,
-    // baselibs generation or debuginfo split. Explicit
-    // --baselibs is not a worker flag and refuses everywhere.
+    // unproven, not proven-ignored. On apk they are stock
+    // no-ops outright: abuild stamps no changelog and
+    // generates no baselibs, so even a triggering file is
+    // inert there. With
     let mut capabilities: Vec<String> = Vec::new();
     let flatpak_worker_flags = backend == "flatpak"
         && (args.changelog
@@ -8444,11 +8505,12 @@ mod tests {
     }
 
     #[test]
-    fn alpine_buildconfig_apk_refuses_only_as_unclaimed() {
+    fn alpine_buildconfig_apk_dispatches_claimed() {
         // APKBUILD dispatch with the stock Alpine worker
-        // config: identity and format agreement pass, and
-        // the build refuses only because apk carries no
-        // claimed entry yet. The apk TOPDIR shape (APKS
+        // config: identity, format agreement, and the
+        // claimed entry pass; the build then fails on the
+        // empty root missing tools, never as unclaimed.
+        // The apk TOPDIR shape (APKS
         // beside OTHER) is created for collection.
         let dir = tempfile::tempdir().unwrap();
         let sources = dir.path().join("sources");
@@ -8458,7 +8520,7 @@ mod tests {
         let dist = dir.path().join(".build.config");
         fs::write(
             &dist,
-            "Binarytype: apk\nRequired: build-base\nSupport: abuild>0 abuild-sudo\n",
+            "Binarytype: apk\nRequired: build-base\nSupport: abuild>0 abuild-sudo\nRepoURL: https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/\n",
         )
         .unwrap();
         let root = dir.path().join("root");
@@ -8473,8 +8535,9 @@ mod tests {
         ];
         assert_eq!(run_args(&args, dir.path()), 1);
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
-        assert!(log.contains("does not claim"), "{log}");
-        assert!(!log.contains("identity"), "{log}");
+        assert!(!log.contains("does not claim"), "{log}");
+        assert!(!log.contains("identity disagrees"), "{log}");
+        assert!(!log.contains("distro identity"), "{log}");
         assert!(!log.contains("Binarytype"), "{log}");
         for dir_name in ["OTHER", "SOURCES", "APKS", "BUILD"] {
             assert!(root.join(TOPDIR).join(dir_name).is_dir(), "{dir_name}");
@@ -9170,6 +9233,70 @@ mod tests {
     }
 
     #[test]
+    fn stage_apk_artifacts_flat_into_apks() {
+        // abuild writes under OTHER/packages/<arch>/ and the
+        // key under the abuild home; bs_worker collects APKS
+        // flat. Index and public key stage too (waived
+        // engine-only differences).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let paths = [
+            (
+                "apk",
+                "usr/src/packages/OTHER/packages/x86_64/demo-1.0-r0.apk",
+            ),
+            (
+                "apk-index",
+                "usr/src/packages/OTHER/packages/x86_64/APKINDEX.tar.gz",
+            ),
+            ("apk-public-key", "home/abuild/.config/abuild/key.rsa.pub"),
+        ];
+        for (_, path) in paths {
+            let full = root.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, b"artifact").unwrap();
+        }
+        let manifest = ArtifactManifest::new(
+            paths
+                .iter()
+                .map(|(kind, path)| {
+                    ArtifactRef::new(*kind, *path)
+                        .unwrap()
+                        .with_size_bytes(8)
+                        .with_sha256(
+                            "c7c5c1d70c5dec4416ab6158afd0b223ef40c29b1dc1f97ed9428b94d4cadb1c",
+                        )
+                        .unwrap()
+                })
+                .collect(),
+            true,
+        )
+        .unwrap();
+        let stages = [Stage::Init, Stage::Build, Stage::Artifacts]
+            .into_iter()
+            .map(|stage| StageResult::succeeded(stage, std::time::Duration::ZERO))
+            .collect();
+        let verdict = Verdict::success(
+            "0.1.0",
+            Some("apk".to_owned()),
+            manifest,
+            stages,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let mut chown = Vec::new();
+        stage_artifacts(&root, &verdict, &mut chown).unwrap();
+        for name in ["demo-1.0-r0.apk", "APKINDEX.tar.gz", "key.rsa.pub"] {
+            assert_eq!(
+                fs::read(root.join(TOPDIR).join("APKS").join(name)).unwrap(),
+                b"artifact",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn stage_rpm_artifacts_missing_source_errors_naming_it() {
         // Collected into the manifest, then removed before
         // staging: an error naming the artifact, never a
@@ -9821,6 +9948,53 @@ Source: demo
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(!log.contains("not supported"), "{log}");
         assert!(!log.contains("capability"), "{log}");
+    }
+
+    #[test]
+    fn changelog_and_baselibs_triggers_are_inert_for_apk() {
+        // abuild stamps no changelog and generates no
+        // baselibs: on apk the scheduler-generic flags are
+        // stock no-ops even beside triggering files, unlike
+        // deb where the same trigger refuses (above). The
+        // run may still refuse later (no distro identity
+        // here); it must not refuse naming either trigger.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        let recipe = sources.join("APKBUILD");
+        fs::write(&recipe, "pkgname=demo\npkgver=1\npkgrel=0\n").unwrap();
+        fs::write(sources.join("demo.changes"), "demo (1) unstable\n").unwrap();
+        fs::write(sources.join("baselibs.conf"), "demo\n").unwrap();
+        run_args(
+            &[
+                "--clean",
+                "--changelog",
+                "--baselibs-internal",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(!log.contains("--changelog with"), "{log}");
+        assert!(!log.contains("--baselibs-internal with"), "{log}");
+        // Explicit --baselibs is not the scheduler-generic
+        // flag: it refuses naming the capability, apk too.
+        run_args(
+            &[
+                "--clean",
+                "--baselibs",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("baselibs"), "{log}");
     }
 
     #[test]
@@ -11239,6 +11413,65 @@ Source: demo
         )
         .unwrap();
         let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
+        assert_eq!(distro.id(), "alpine");
+        // latest-stable proves no release: unclaimed.
+        assert_eq!(distro.release(), None);
+        assert!(distro.settings().is_empty(), "{distro:?}");
+        // The RepoURL version segment is the release proof.
+        fs::write(
+            &dist,
+            "Binarytype: apk\n\
+             RepoURL: https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/\n",
+        )
+        .unwrap();
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
+        assert_eq!(distro.id(), "alpine");
+        assert_eq!(distro.release(), Some("3.20"));
+        // A second RepoURL outside the modelled release
+        // drops it: part of the closure is unproven.
+        fs::write(
+            &dist,
+            "Binarytype: apk\n\
+             RepoURL: https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/\n\
+             RepoURL: https://dl-cdn.alpinelinux.org/alpine/latest-stable/community/x86_64/\n",
+        )
+        .unwrap();
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
+        assert_eq!(distro.release(), None);
+        // The worker-generated Macros block naming the
+        // project rides every prjconf and is rpm config
+        // stock apk builds ignore: it neither refuses nor
+        // travels as a setting.
+        fs::write(
+            &dist,
+            "Type: apk\nBinaryType: apk\nMacros:\n%vendor obs://build.some.where/buildcrab:stage2-apk\n%_project buildcrab:stage2-apk\n%distribution buildcrab:stage2-apk\n:Macros\n",
+        )
+        .unwrap();
         let (distro, _) = resolve_distro(
             &args,
             &env(dir.path()),
@@ -12926,6 +13159,28 @@ Source: demo
                 ok,
                 "{text} {build_type:?}"
             );
+        }
+        // Release/BuildFlags/Optflags are rpm build
+        // configuration: they travel for spec, Release also
+        // for arch (pkgrel stamp), and drop for the other
+        // backends whose stock tools ignore them -- pinned
+        // here so the drop is judged, not silent drift.
+        let config = parse_buildconfig_for_arch(
+            "Release: <CI_CNT>.<B_CNT>\nBuildFlags: vminstall\nOptflags: x86_64 -O2\n",
+            "x86_64",
+        )
+        .unwrap();
+        let keys = |build_type| {
+            buildconfig_settings(&config, "x86_64", build_type)
+                .unwrap()
+                .iter()
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(BuildType::Spec), ["release", "buildflags", "optflags"]);
+        assert_eq!(keys(BuildType::Arch), ["release"]);
+        for build_type in [BuildType::Dsc, BuildType::Apk, BuildType::Flatpak] {
+            assert!(keys(build_type).is_empty(), "{build_type:?}");
         }
         // A backslash-continued macro stays continued through
         // transport: joining it single-line changes expansion.

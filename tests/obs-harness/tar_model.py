@@ -114,6 +114,11 @@ def validate_pax_keywords(name, records, allowed, context):
                 len(value) <= 32
                 and _PAX_TIME.fullmatch(value) is not None
             )
+        elif keyword == "APK-TOOLS.checksum.SHA1":
+            valid = (
+                len(value) == 40
+                and all(char in "0123456789abcdef" for char in value)
+            )
         elif keyword in ("uname", "gname"):
             valid = not any(
                 ord(char) < 0x20 or ord(char) == 0x7F
@@ -262,7 +267,7 @@ def pax_pending_size(records, global_header):
     return pending
 
 
-def _validate_tar_member_prefix(name, data, info):
+def _validate_tar_member_prefix(name, data, info, member_keywords=None):
     """Folded headers before a member, raw-framed, or refusal.
 
     tarfile folds a pax extended header (x, Solaris X) and
@@ -338,7 +343,8 @@ def _validate_tar_member_prefix(name, data, info):
                 name, payload, context
             )
             validate_pax_keywords(
-                name, pax_records, PAX_MEMBER_KEYWORDS,
+                name, pax_records,
+                member_keywords or PAX_MEMBER_KEYWORDS,
                 f"member {info.name!r}",
             )
         elif header.type == tarfile.XGLTYPE:
@@ -569,14 +575,15 @@ def validate_tar_coverage(name, data, members):
                 "sparse tar member; sparse members are not "
                 "modelled evidence"
             )
-        _validate_tar_member_prefix(name, data, info)
+        _validate_tar_member_prefix(name, data, info, member_keywords)
         if info.type not in TAR_TYPES:
             raise TarError(
                 f"{name!r} tar member {info.name!r} has "
                 f"unsupported tar type {info.type!r}"
             )
         validate_pax_keywords(
-            name, info.pax_headers, PAX_MEMBER_KEYWORDS,
+            name, info.pax_headers,
+            member_keywords or PAX_MEMBER_KEYWORDS,
             f"member {info.name!r}",
         )
         if info.mode & ~0o7777:

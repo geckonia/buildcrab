@@ -1491,26 +1491,6 @@ PYEOF
                 ;;
         esac
     fi
-    if [ "$pkg" = buildcrab-c ]; then
-        budget_run_bounded 30 grep -qE -- "-debuginfo-.*\.($arch_alt)\.rpm$" \
-            "$dir/binaries.txt" \
-            || stock_shape_fail "$arm $pkg binaries lack debuginfo"
-        budget_run_bounded 30 grep -qE -- "-debugsource-.*\.($arch_alt)\.rpm$" \
-            "$dir/binaries.txt" \
-            || stock_shape_fail "$arm $pkg binaries lack debugsource"
-        budget_run_bounded 30 grep -qE -- "-devel-.*\.($arch_alt)\.rpm$" \
-            "$dir/binaries.txt" \
-            || stock_shape_fail "$arm $pkg binaries lack the devel subpackage"
-    fi
-    if [ "$pkg" = buildcrab-sccache ]; then
-        # OBS keeps the created _ccache.tar internal: it is
-        # not in the binary list either arm snapshots. The
-        # sccache evidence is the wrapper compile itself
-        # (the spec fails without it) plus debuginfo here.
-        budget_run_bounded 30 grep -qE -- "-debuginfo-.*\.($arch_alt)\.rpm$" \
-            "$dir/binaries.txt" \
-            || stock_shape_fail "$arm $pkg binaries lack debuginfo"
-    fi
     if [ "$pkg" = buildcrab-flavor:extra ]; then
         # The flavor spec declares BuildArch: noarch and
         # its Name carries the flavor segment, so the

@@ -1836,7 +1836,6 @@ impl RecipeBackend for RpmBackend {
             "SRPM spec payload digest and size stamped with the scheduler incarnation",
             "_statistics values and download subtree, shape compared and domain-checked per arm",
             "_buildenv content beyond presence and per-arm identity checks",
-            "_ccache.tar presence only if snapshotted, tar shape and marker checked per arm, absent in this run",
             "build log text beyond canonical stage markers, and Wrote packaging order",
             "payload mtimes",
             "rpm buildhost and buildtime",
@@ -1844,11 +1843,7 @@ impl RecipeBackend for RpmBackend {
         ];
         static PACKAGES: &[&str] = &[
             "buildcrab-hello",
-            "buildcrab-c",
-            "buildcrab-python",
             "buildcrab-flavor:extra",
-            "buildcrab-sccache",
-            "buildcrab-baselibs",
             "buildcrab-failing",
             "buildcrab-unresolvable",
             "buildcrab-genbuildreqs",

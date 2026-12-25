@@ -327,26 +327,21 @@ wait_daemon() {
     return 1
 }
 
-# ensure_bs_sched <arch>: the fixture backend starts
-# its own i586/x86_64 schedulers, so those are waited
-# for, never started detached beside the backend's own
-# while it is still starting. Only the additional
-# architecture (aarch64) gets a detached scheduler,
-# and only on a probe that positively shows it absent.
+# ensure_bs_sched <arch>: the start mode is the
+# corpus.sh scheduler_start_mode decision. A detached
+# scheduler starts only on a probe that positively
+# shows it absent.
 ensure_bs_sched() {
-    local arch="$1" sched_absent sched_log
-    case "$arch" in
-        x86_64|i586)
-            wait_daemon "bs_sched $arch (backend-managed)" \
-                "" bs_sched "$arch"
-            return
-            ;;
-        aarch64) ;;
-        *)
-            echo "stand-up: no scheduler start mode for arch $arch; refusing" >&2
-            return 1
-            ;;
-    esac
+    local arch="$1" sched_absent sched_log mode
+    mode="$(scheduler_start_mode "$arch")" || {
+        echo "stand-up: no scheduler start mode for arch $arch; refusing" >&2
+        return 1
+    }
+    if [ "$mode" = backend-managed ]; then
+        wait_daemon "bs_sched $arch (backend-managed)" \
+            "" bs_sched "$arch"
+        return
+    fi
     daemon_absent bs_sched "$arch" \
         && sched_absent=0 || sched_absent=$?
     if [ "$sched_absent" -eq 2 ]; then

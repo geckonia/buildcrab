@@ -1252,10 +1252,15 @@ done
 # carrying the tumbleweed suse_version, not a bare
 # macro line the config validator would refuse first.
 printf 'Macros:\n%%define _x 1\n%%suse_version 1699\n%%is_opensuse 1\n%%leap_version 0\n%%_vendor suse\n:Macros' > "$tmp/tw.conf"
+# A second differing suse_version beside the wanted one
+# is another identity: the effective value is the last.
+cp "$HARNESS_DIR/corpus/leap.conf" "$tmp/leap-tw.conf"
+printf '%%define suse_version 1699\n' >> "$tmp/leap-tw.conf"
 for rpm_case in \
     "FIXTURE_VARIANT=leap DOD_URL=https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/" \
     "FIXTURE_VARIANT=tumbleweed DOD_URL=https://downloadcontentcdn.opensuse.org/ports/aarch64/tumbleweed/repo/oss/" \
     "FIXTURE_VARIANT=leap FIXTURE_CONF=$tmp/tw.conf" \
+    "FIXTURE_VARIANT=leap FIXTURE_CONF=$tmp/leap-tw.conf" \
     "FIXTURE_VARIANT=factory-aarch64 FIXTURE_CONF=$HARNESS_DIR/corpus/leap.conf"; do
     # shellcheck disable=SC2086 # rpm_case is env assignments
     if env -u HARNESS_DEADLINE_EPOCH \
@@ -2240,12 +2245,12 @@ set -e
 # stubbed provision run can catch dropped build flags or a
 # missing _multibuild upload. Fake curl records every
 # request URL and body; fake podman answers the container
-# date/cookie probes. Full must scope useccache to the
-# sccache package, provision the flavor under its base
-# package (the result list carries the base beside the
-# flavor identity, allowed corpus), and upload _multibuild
-# to the base package; smoke config stays byte-identical
-# to the Tumbleweed config and carries none of it.
+# date/cookie probes. Full must provision the flavor
+# under its base package (the result list carries the
+# base beside the flavor identity, allowed corpus) and
+# upload _multibuild to the base package; smoke config
+# stays byte-identical to the Tumbleweed config and
+# carries none of it.
 mkdir -p "$tmp/provbin"
 cat > "$tmp/provbin/curl" <<'EOF'
 #!/usr/bin/env bash
@@ -5150,6 +5155,16 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         modelled_binary_arch "$arch" || exit 1
         variant_arch_allowed tumbleweed "$arch" || exit 1
     done
+    # The scheduler start mode is the corpus.sh table
+    # stand-up consumes: backend-managed i586/x86_64,
+    # detached aarch64, no mode for other modelled
+    # arches (stand-up refuses those by name).
+    [ "$(scheduler_start_mode x86_64)" = backend-managed ] || exit 1
+    [ "$(scheduler_start_mode i586)" = backend-managed ] || exit 1
+    [ "$(scheduler_start_mode aarch64)" = detached ] || exit 1
+    for arch in armv7l ppc64le s390x riscv64 loongarch64 banana; do
+        ! scheduler_start_mode "$arch" || exit 1
+    done
     variant_arch_allowed leap x86_64 || exit 1
     ! variant_arch_allowed leap aarch64 || exit 1
     variant_arch_allowed factory-aarch64 aarch64 || exit 1
@@ -5415,8 +5430,7 @@ assert 'FIXTURE_ARCH="$ARCH"' in _standup
 # worker export all consume $ARCH, the provision env
 # carries the identity pair exactly once, and no
 # fixture_arch placeholder survives to be consumed
-# empty (extracted-function tests passed while that
-# wiring was dead and every stand-up failed).
+# empty.
 assert "fixture_arch" not in _standup
 assert 'worker_binfmt_overlay "$ARCH"' in _standup
 assert 'ensure_bs_sched "$ARCH"' in _standup
@@ -7368,8 +7382,8 @@ fi
 daemon_absent_case "2 2 1" \
     || fail_test "daemon_absent did not recover from probe failures"
 # wait_daemon: three sightings confirm; first appearance
-# gets the whole bounded deadline (absence past the old
-# five-second grace is not an exit); a disappearance
+# gets the whole bounded deadline (absence within the
+# deadline is not an exit); a disappearance
 # after a sighting, persistent probe errors, a daemon
 # that never appears, and an exhausted aggregate budget
 # each fail with their own diagnostic. daemon_running
@@ -7377,6 +7391,8 @@ daemon_absent_case "2 2 1" \
 # SECONDS by one, so the deadline is exact.
 sed -n '/^daemon_log_tail() {/,/^}/p; /^wait_daemon() {/,/^}/p; /^ensure_bs_sched() {/,/^}/p; /^ensure_bs_dodup() {/,/^}/p' \
     "$HARNESS_DIR/stand-up.sh" > "$tmp/wait-daemon.sh"
+sed -n '/^scheduler_start_mode() {/,/^}/p' \
+    "$HARNESS_DIR/corpus.sh" >> "$tmp/wait-daemon.sh"
 [ -s "$tmp/wait-daemon.sh" ] \
     || fail_test "wait_daemon not found in stand-up.sh"
 wait_daemon_case() {
@@ -7571,6 +7587,11 @@ ensure_sched_case banana 0
     || fail_test "ensure_bs_sched accepted an unmodelled arch"
 grep -q "no scheduler start mode" "$tmp/sched.out" \
     || fail_test "ensure_bs_sched unmodelled refusal unnamed"
+ensure_sched_case ppc64le 0
+[ "$sched_code" -ne 0 ] \
+    || fail_test "ensure_bs_sched accepted a modelled arch with no start mode"
+grep -q "no scheduler start mode for arch ppc64le" "$tmp/sched.out" \
+    || fail_test "ensure_bs_sched ppc64le refusal unnamed"
 # Binfmt guard: enabled plus a usable interpreter --
 # regular executable in-container, or F-pinned. A
 # directory or nonexistent interpreter without F

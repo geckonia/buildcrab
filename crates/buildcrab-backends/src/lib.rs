@@ -408,7 +408,7 @@ pub fn validate_buildflags(
 /// template, a hyphen, an underscore) refuses naming the
 /// release, at init and again in declare/plan. Shared by
 /// the backends stamping or accepting the counter
-/// unstamped (deb, apk); `label` names the backend in the
+/// unstamped (currently deb); `label` names the backend in the
 /// refusal.
 pub fn validate_scheduler_release(release: Option<&str>, label: &str) -> Result<(), BackendError> {
     match release {
@@ -900,7 +900,7 @@ mod tests {
         assert_eq!(package_identity(None, None), None);
         // Scheduler release counter shape, labelled.
         assert!(validate_scheduler_release(None, "deb").is_ok());
-        assert!(validate_scheduler_release(Some("1.2"), "apk").is_ok());
+        assert!(validate_scheduler_release(Some("1.2"), "deb").is_ok());
         let error = validate_scheduler_release(Some("1-2"), "deb").unwrap_err();
         assert!(error.to_string().contains("deb release stamp"), "{error}");
     }

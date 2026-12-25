@@ -143,12 +143,13 @@ engine turns the pin red and the workaround comes out.
   the system directory already held) and refuses any other
   resolved dependency, RPM/tarball runtime unpack included;
   apk unpacks the bootstrap set (preinstall and
-  vminstall) with host tar, initialises the apk database, and installs the caller-resolved closure
-  in one chroot `apk add --allow-untrusted --no-network
-  --no-progress /deps/...` transaction as root, and
-  `abuild -m` builds as the
-  build user. Corpus images preinstall the declared
-  dependencies for the build cases; the isolated
+  vminstall) with host tar, initialises the apk
+  database, and installs the caller-resolved closure
+  in one chroot `apk add --allow-untrusted
+  --no-network --no-progress /deps/...` transaction
+  as root, and `abuild -m` builds as the build user.
+  Corpus images preinstall the declared dependencies
+  for the build cases; the isolated
   `apk_install_plan_targets_prepared_root` case
   stages local makedepends absent from the initial root,
   executes the apk install steps as root, and verifies

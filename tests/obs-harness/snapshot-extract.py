@@ -162,11 +162,6 @@ MAX_OSTREE_IMPORT_BYTES = 512 * 1024 * 1024
 # unconsumed tail (unused_data) every time, which is
 # quadratic in the input size.
 DECOMPRESS_CHUNK_BYTES = 4096
-# Flatpak bundle import expansion bound: the
-# bundle and tool output are evidence-capped,
-# the imported ostree repo is watched and the
-# tool killed past this expanded bound.
-MAX_OSTREE_IMPORT_BYTES = 512 * 1024 * 1024
 
 
 # One named-failure type across the evidence readers:

@@ -512,8 +512,7 @@ pub fn validate_buildflags(
 /// template, a hyphen, an underscore) refuses naming the
 /// release, at init and again in declare/plan. Shared by
 /// the backends stamping or accepting the counter
-/// unstamped (currently deb); `label` names the backend in the
-/// refusal.
+/// unstamped; `label` names the backend in the refusal.
 pub fn validate_scheduler_release(release: Option<&str>, label: &str) -> Result<(), BackendError> {
     match release {
         None => Ok(()),

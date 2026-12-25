@@ -129,7 +129,6 @@ case "$FIXTURE_BACKEND" in
         REPOTYPE="apk"
         ;;
 esac
-
 # The project _config: the maintained Tumbleweed config for
 # rpm, the in-tree config for the other backends. Flatpak's
 # is only the Type/BinaryType/Support lines: the Tumbleweed

@@ -101,7 +101,6 @@ replace rolls the first target back to its prior state.
 import bz2
 import errno
 import hashlib
-import io
 import json
 import lzma
 import os

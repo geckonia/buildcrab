@@ -410,8 +410,15 @@ validate_fixture_config_identity() {
             $1 == "%suse_version" {
                 print (NF == 2 && $2 ~ /^[0-9]+$/) ? $2 : "invalid"
             }
-            $1 == "%define" && $2 == "suse_version" {
+            ($1 == "%define" || $1 == "%global") \
+                && $2 == "suse_version" {
                 print (NF == 3 && $3 ~ /^[0-9]+$/) ? $3 : "invalid"
+            }
+            ($1 == "%define" || $1 == "%global" \
+                || $1 == "%undefine") \
+                && $2 ~ /^suse_version\(/ { print "invalid" }
+            $1 == "%undefine" && $2 == "suse_version" {
+                print "invalid"
             }
         ' "$FIXTURE_CONF")" || suse_status=$?
         if [ "$suse_status" -ne 0 ]; then

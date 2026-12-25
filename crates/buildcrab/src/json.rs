@@ -157,14 +157,21 @@ mod tests {
         for backend in value["backends"].as_array().unwrap() {
             let empty = Vec::new();
             let claimed = backend["claimed"].as_array().unwrap_or(&empty);
-            if backend["id"] == "rpm" {
-                assert_eq!(claimed.len(), 1);
-                assert_eq!(claimed[0]["distro"], "openSUSE:Factory");
-            } else if backend["id"] == "arch" {
-                assert_eq!(claimed.len(), 1);
-                assert_eq!(claimed[0]["distro"], "archlinux");
-            } else {
-                assert!(claimed.is_empty(), "{}", backend["id"]);
+            let expected: &[crate::ClaimedRow] = crate::CLAIMED_ENTRIES
+                .iter()
+                .find(|(id, _)| Some(*id) == backend["id"].as_str())
+                .map_or(&[], |(_, entries)| *entries);
+            assert_eq!(claimed.len(), expected.len(), "{}", backend["id"]);
+            for (entry, (distro, release, arches)) in claimed.iter().zip(expected) {
+                assert_eq!(entry["distro"], *distro, "{}", backend["id"]);
+                assert_eq!(entry["release"].as_str(), *release, "{}", backend["id"]);
+                let actual: Vec<&str> = entry["arches"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|arch| arch.as_str().unwrap())
+                    .collect();
+                assert_eq!(actual, *arches, "{}", backend["id"]);
             }
         }
     }

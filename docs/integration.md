@@ -4,9 +4,8 @@ Status: logical core and caller surface adapters implemented.
 Typed contract types, verdict and info output, and the engine
 orchestrator exist in `buildcrab-core`; the standalone binary
 carries both caller surfaces below. Recorded fixtures are not
-implemented. rpm on Tumbleweed (openSUSE:Factory) x86_64
-and arch on Arch Linux (archlinux) x86_64 are the claimed
-entries, gated on their dual-run evidence; every other
+implemented. The claimed entries are the README status
+line, gated on their dual-run evidence; every other
 format/distro/arch refuses fail-closed. Scope is in
 [`design.md`](design.md). This document specifies the logical
 contract between the engine and its callers; field-level schema

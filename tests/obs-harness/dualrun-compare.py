@@ -3098,12 +3098,17 @@ def payload_problems_and_rows(text, filename, package):
                                            or digest != "0" * 64))
             # A real SRPM dump carries only regular
             # spec/source rows (a symlinked Source0
-            # dereferences) with isconfig/isdoc 0; any
-            # other type or flag is broken source
-            # evidence, never parity.
+            # dereferences) with isconfig/isdoc 0 and
+            # owner/group root/root (modes preserved,
+            # ownership forced), and a non-empty spec;
+            # anything else is broken source evidence,
+            # never parity.
             or (parsed_file["src"]
                 and (file_type != 0o100000
-                     or isconfig == "1" or isdoc == "1"))
+                     or isconfig == "1" or isdoc == "1"
+                     or owner != "root" or group != "root"
+                     or (path == f"{source_package(package)}.spec"
+                         and size_value == 0)))
         )
         if bad:
             problems.append(f"payload row does not parse: {line!r}")

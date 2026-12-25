@@ -1797,6 +1797,9 @@ try:
                     [row[4] for row in files]), len(files)),
                 (1035, 8, strings(
                     [row[5] for row in files]), len(files)),
+                (1033, 3, ints(
+                    [row[6] if len(row) > 6 else 0
+                     for row in files], 2), len(files)),
             ]
         lead = b"\xed\xab\xee\xdb" + b"\0" * 92
         sig = header([])
@@ -1855,6 +1858,8 @@ try:
         + " 0100644 root root 0 0 0 X\n"
         "/usr/share/hello/ghost-attr 0 1766000000 " + "0" * 64
         + " 0100000 root root 0 0 0 X\n"
+        "/usr/share/hello/ghost-dev 0 1766000000 " + "0" * 64
+        + " 020000 root root 0 0 261 X\n"
         "/usr/share/hello/ghost-fifo 0 1766000000 " + "0" * 64
         + " 010644 root root 0 0 0 X\n"
         f"/usr/lib/hello.so.1 {len(ghost_target)} 1766000000 "
@@ -1869,6 +1874,8 @@ try:
         ("/usr/share/hello/ghost", 64, 0o100644, 11, "", ""),
         ("/usr/share/hello/ghost-attr", 64, 0o100000, 0,
          "", ""),
+        ("/usr/share/hello/ghost-dev", 64, 0o020000, 0,
+         "", "", 261),
         ("/usr/share/hello/ghost-fifo", 64, 0o010644, 0,
          "", ""),
         ("/usr/lib/hello.so.1", 64, 0o120777,

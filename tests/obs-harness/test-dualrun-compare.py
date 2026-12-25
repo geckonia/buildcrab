@@ -887,6 +887,10 @@ ghost_payload = {
         + " 0100644 root root 0 0 0 X\n"
         + "/var/log/ghostdir 0 1766000000 " + "0" * 64
         + " 040000 root root 0 0 0 X\n"
+        + "/var/log/ghostfifo 0 1766000000 " + "0" * 64
+        + " 010000 root root 0 0 0 X\n"
+        + "/var/log/xnull 0 1766000000 " + "0" * 64
+        + " 020000 root root 0 0 259 X\n"
     )
 }
 run_case(
@@ -912,6 +916,18 @@ for src_name, src_row in (
         ("payload-src-zero-perms-row",
          "z.log 6 1766000000 " + "d" * 64
          + " 0100000 root root 0 0 0 X\n"),
+        ("payload-src-dir-row",
+         "zdir 0 1766000000 " + "0" * 64
+         + " 040755 root root 0 0 0 X\n"),
+        ("payload-src-fifo-row",
+         "z.fifo 0 1766000000 " + "0" * 64
+         + " 010644 root root 0 0 0 X\n"),
+        ("payload-src-device-row",
+         "zdev 0 1766000000 " + "0" * 64
+         + " 020644 root root 0 0 259 X\n"),
+        ("payload-src-symlink-row",
+         "zlink 11 1766000000 " + "0" * 64
+         + " 0120777 root root 0 0 0 /etc/hosts\n"),
 ):
     src_payload = {
         "buildcrab-hello-1.0-1.src.rpm": (
@@ -2065,7 +2081,7 @@ for name, spec_row in (
         name,
         overrides,
         False,
-        "is not a regular file",
+        "payload row does not parse",
         stock_overrides=overrides,
     )
 # Every real dimension diffs.

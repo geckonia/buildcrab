@@ -3076,12 +3076,12 @@ def payload_problems_and_rows(text, filename, package):
                     symlink != "X"
                     or size_value != 0
                     or digest != "0" * 64
-                    # An absent %ghost directory keeps type
-                    # dir with perms 0 (binary only); other
-                    # types with no perms are shaped garbage.
-                    or (perms == 0
-                        and (file_type != 0o040000
-                             or parsed_file["src"]))
+                    # Perms 0 is a real binary shape for
+                    # every type here: absent %ghost dir,
+                    # bare %dev, %attr(000) fifo/device.
+                    # Source rows are regular files only
+                    # (below), so perms 0 there is garbage.
+                    or (perms == 0 and parsed_file["src"])
                 )
             )
             or (file_type == 0o040000 and perms != 0
@@ -3096,6 +3096,11 @@ def payload_problems_and_rows(text, filename, package):
             )
             or (file_type == 0o120000 and (perms != 0o777 or rdev != "0"
                                            or digest != "0" * 64))
+            # A real SRPM dump carries only regular
+            # spec/source rows (a symlinked Source0
+            # dereferences); any other type is broken
+            # source evidence, never parity.
+            or (parsed_file["src"] and file_type != 0o100000)
         )
         if bad:
             problems.append(f"payload row does not parse: {line!r}")

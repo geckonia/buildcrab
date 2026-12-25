@@ -3832,7 +3832,9 @@ tags = [(1124, 6, b"cpio\0", 1),
         (1030, 3, ints([f[2] for f in files], 2), len(files)),
         (1028, 4, ints([f[3] for f in files], 4), len(files)),
         (1036, 8, strings([f[4] for f in files]), len(files)),
-        (1035, 8, strings([f[5] for f in files]), len(files))]
+        (1035, 8, strings([f[5] for f in files]), len(files)),
+        (1033, 3, ints([f[6] if len(f) > 6 else 0
+                        for f in files], 2), len(files))]
 sig = header([])
 sig += b"\0" * (-len(sig) % 8)
 if arch == "src":

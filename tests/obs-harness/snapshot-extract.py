@@ -2230,6 +2230,7 @@ def _rpm_header_files(tags, store, context):
         "size": _rpm_tag_ints(tags, store, 1028, context, (4,)),
         "link": _rpm_tag_strings(tags, store, 1036, context),
         "digest": _rpm_tag_strings(tags, store, 1035, context),
+        "rdev": _rpm_tag_ints(tags, store, 1033, context, (3,)),
     }
     for values in arrays.values():
         if values is None or len(values) != len(paths):
@@ -2513,12 +2514,10 @@ def verify_rpm_payload(path, dump_text):
                 problems.append("size/link")
         else:
             problems.append(f"file type {file_type:o}")
-        if digest != "0" * 64 or (
-                file_type not in (0o020000, 0o060000)
-                and dump_rdev != 0) or (
-                file_type in (0o020000, 0o060000)
-                and dump_rdev <= 0):
-            problems.append("digest/rdev")
+        if digest != "0" * 64:
+            problems.append("digest")
+        if info["rdev"] != dump_rdev:
+            problems.append("header rdev")
         if info["mode"] != dump_mode:
             problems.append("header mode")
         if info["size"] != dump_size:

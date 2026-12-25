@@ -114,6 +114,10 @@ def deb(control=None, data=None, version=b"2.0\n", extra=(),
 
 MTREE = (
     b"#mtree\n/set type=file uid=0 gid=0 mode=644\n"
+    b"./.PKGINFO time=1766000000 size=10 sha256digest="
+    + b"b" * 64 + b"\n"
+    b"./.BUILDINFO time=1766000000 size=10 sha256digest="
+    + b"c" * 64 + b"\n"
     b"./usr/share/buildcrab-hello/hello.txt time=1766000000 "
     b"size=3 sha256digest=" + b"a" * 64 + b"\n"
 )
@@ -929,7 +933,7 @@ try:
                              b"9" * 5000 + b" size=1\n", b"x")
                 + raw_member("usr/a", b"a\n")
                 + b"\0" * 1024),
-            "trailing garbage")
+            "malformed pax")
     # Record-shaped comment text does not false-refuse
     # as sparse; coverage refuses the comment keyword
     # itself as unmodelled.
@@ -1666,14 +1670,22 @@ try:
     # Dropped .MTREE rows/fields and .BUILDINFO keys are
     # shape-validated before dropping.
     good_mtree = (
-        b"#mtree\n./usr/a type=file mode=0644 size=2 "
+        b"#mtree\n./.PKGINFO type=file mode=0644 size=2 "
+        b"sha256digest=" + b"b" * 64 + b"\n"
+        b"./.BUILDINFO type=file mode=0644 size=2 "
+        b"sha256digest=" + b"c" * 64 + b"\n"
+        b"./usr/a type=file mode=0644 size=2 "
         b"sha256digest=" + b"a" * 64 + b" time=1.5\n")
     extract_mod.normalized_mtree_digest(good_mtree, "t")
     for bad in (
             good_mtree.replace(b"time=1.5", b"time=garbage"),
             good_mtree + b"./.PKGINFO GARBAGE TOKENS\n",
-            good_mtree + b"./.PKGINFO type=file "
-            b"sha256digest=nothex\n"):
+            good_mtree.replace(
+                b"./.PKGINFO type=file mode=0644",
+                b"./.PKGINFO type=banana mode=garbage"),
+            good_mtree.replace(b"time=1.5", b"uid=1.5"),
+            good_mtree.split(b"./.BUILDINFO")[0]
+            + b"./usr/a type=file\n"):
         try:
             extract_mod.normalized_mtree_digest(bad, "t")
         except extract_mod.ExtractError:
@@ -1693,7 +1705,9 @@ try:
             good_buildinfo.replace(
                 b"packager = Builder", b"packager = "),
             good_buildinfo.replace(
-                b"builddir = /build", b"builddir = relative")):
+                b"builddir = /build", b"builddir = relative"),
+            good_buildinfo + b"installed = \n",
+            good_buildinfo + b"installed = \x01garbage\n"):
         try:
             extract_mod.normalized_buildinfo_digest(bad, "t")
         except extract_mod.ExtractError:

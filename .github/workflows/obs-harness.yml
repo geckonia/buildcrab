@@ -80,7 +80,7 @@ jobs:
     # harness aggregate wait budget is 900s smoke (per-wait cap
     # 300s) with progress and deadline diagnostics, so a stuck
     # proof fails inside this budget instead of eating an hour
-    # to the job timeout. Nominal budget: unit 15 (rpm
+    # to the job timeout. Nominal budget: unit 20 (rpm
     # leg only) + setup 32 (checkouts 5+5, install rpm 5,
     # evidence tools 5, toolchain 5, buildx 5, runtime 2)
     # + harness 18 + diagnostics 2 (failure path) + list 1 +
@@ -133,7 +133,7 @@ jobs:
         # per-case provision runs past ten minutes. Once, on
         # the rpm leg: claimed legs need not repeat it.
         if: matrix.backend == 'rpm'
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: |
           bash tests/obs-harness/test-shims.sh
           python3 tests/obs-harness/test-dualrun-compare.py

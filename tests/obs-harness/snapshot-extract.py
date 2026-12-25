@@ -376,25 +376,28 @@ def run_tool(argv, data=None, watch_dir=None, watch_cap=None):
 
     watch_exceeded = []
 
-    def watcher():
-        while proc.poll() is None:
-            total = 0
-            stack = [watch_dir]
-            while stack and total <= watch_cap:
+    def watch_total():
+        total = 0
+        stack = [watch_dir]
+        while stack and total <= watch_cap:
+            try:
+                entries = list(os.scandir(stack.pop()))
+            except OSError:
+                continue
+            for entry in entries:
                 try:
-                    entries = list(os.scandir(stack.pop()))
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                    else:
+                        total += entry.stat(
+                            follow_symlinks=False).st_size
                 except OSError:
                     continue
-                for entry in entries:
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(entry.path)
-                        else:
-                            total += entry.stat(
-                                follow_symlinks=False).st_size
-                    except OSError:
-                        continue
-            if total > watch_cap:
+        return total
+
+    def watcher():
+        while proc.poll() is None:
+            if watch_total() > watch_cap:
                 watch_exceeded.append(True)
                 proc.kill()
                 return
@@ -449,6 +452,12 @@ def run_tool(argv, data=None, watch_dir=None, watch_cap=None):
             f"tool {argv[0]!r} output exceeds "
             f"{MAX_EVIDENCE_BYTES} bytes"
         )
+    # Retained expansion is judged after exit too: a tool
+    # that crosses the cap and finishes between polls (or
+    # before the first) must not pass on timing.
+    if watch_dir is not None and not watch_exceeded \
+            and watch_total() > watch_cap:
+        watch_exceeded.append(True)
     if watch_exceeded:
         raise ExtractError(
             f"tool {argv[0]!r} expansion under {watch_dir!r} "
@@ -1116,6 +1125,15 @@ def _refuse_sparse_tar(name, data):
     # keeps the walk synced to the sparse member.
     pending_size = None
     prev_extended = False
+    # tarfile copies the global pax dict into every
+    # following member and getmembers() retains them all,
+    # so global records amplify quadratically before the
+    # post-parse keyword validation runs. The walk
+    # enforces the modelled keyword allowlists and a
+    # record count per header, and charges global keys
+    # against the members they fold into.
+    global_keys = 0
+    global_members = 0
     while offset + 512 <= len(data):
         block = data[offset:offset + 512]
         if not any(block):
@@ -1207,6 +1225,31 @@ def _refuse_sparse_tar(name, data):
                     raise ExtractError(
                         f"{name!r} tar {error}"
                     ) from error
+                if records is not None:
+                    allowed = PAX_GLOBAL_KEYWORDS \
+                        if typeflag == b"g" \
+                        else PAX_MEMBER_KEYWORDS
+                    if len(records) > 64:
+                        raise ExtractError(
+                            f"{name!r} tar extended header "
+                            f"carries {len(records)} pax "
+                            "records; modelled headers carry "
+                            "a handful")
+                    for keyword, _value in records:
+                        try:
+                            keyword_text = keyword.decode(
+                                "ascii")
+                        except UnicodeDecodeError:
+                            keyword_text = None
+                        if keyword_text not in allowed:
+                            raise ExtractError(
+                                f"{name!r} tar pax keyword "
+                                f"{keyword!r} is not "
+                                "modelled evidence")
+                    if typeflag == b"g":
+                        global_keys = len({
+                            keyword for keyword, _ in records})
+                        global_members = 0
                 if typeflag in b"xX" \
                         and pending_size is None:
                     pending_size = pending
@@ -1224,7 +1267,17 @@ def _refuse_sparse_tar(name, data):
             offset += 512
             pending_size = None
             prev_extended = False
+            global_members += 1
+            if global_keys * global_members > 200000:
+                raise ExtractError(
+                    f"{name!r} tar global pax header folds "
+                    "into too many members")
         else:
+            global_members += 1
+            if global_keys * global_members > 200000:
+                raise ExtractError(
+                    f"{name!r} tar global pax header folds "
+                    "into too many members")
             effective = pending_size \
                 if pending_size is not None else size
             offset += 512 + -(-effective // 512) * 512
@@ -1656,6 +1709,31 @@ def normalized_mtree_digest(content, context):
             lines.append(line)
             continue
         tokens = line.split()
+        # Dropped fields/rows are shape-validated before
+        # dropping, like every other waiver: a garbage
+        # time=/uid= value or a malformed dropped row is
+        # unmodelled evidence, not build-specific state.
+        for token in tokens[1:]:
+            key, equals, value = token.partition("=")
+            if key in ("time", "uid", "gid"):
+                if equals != "=" or not re.fullmatch(
+                        r"[0-9]{1,19}(\.[0-9]+)?", value):
+                    raise ExtractError(
+                        f"{context} .MTREE {key}= value is "
+                        f"malformed: {line!r}")
+            elif equals != "=" or key not in (
+                    "type", "mode", "size", "sha256digest",
+                    "link", "flags", "nlink"):
+                raise ExtractError(
+                    f"{context} .MTREE row is not modelled: "
+                    f"{line!r}"
+                )
+            elif key == "sha256digest" and not re.fullmatch(
+                    r"[0-9a-f]{64}", value):
+                raise ExtractError(
+                    f"{context} .MTREE sha256digest is "
+                    f"malformed: {line!r}"
+                )
         if tokens[0] in ("/set", "/unset"):
             kept = [token for token in tokens
                     if not token.startswith(("uid=", "gid="))]
@@ -1671,21 +1749,6 @@ def normalized_mtree_digest(content, context):
         kept = [token for token in tokens
                 if not token.startswith(
                     ("time=", "uid=", "gid="))]
-        for token in kept[1:]:
-            key, equals, value = token.partition("=")
-            if equals != "=" or key not in (
-                    "type", "mode", "size", "sha256digest",
-                    "link", "flags", "nlink"):
-                raise ExtractError(
-                    f"{context} .MTREE row is not modelled: "
-                    f"{line!r}"
-                )
-            if key == "sha256digest" and not re.fullmatch(
-                    r"[0-9a-f]{64}", value):
-                raise ExtractError(
-                    f"{context} .MTREE sha256digest is "
-                    f"malformed: {line!r}"
-                )
         rows += 1
         lines.append(" ".join(kept))
     if not lines or lines[0] != "#mtree" or not rows:
@@ -1728,6 +1791,30 @@ def normalized_buildinfo_digest(content, context):
             )
         seen.add(key)
         if key in drop:
+            # Dropped by shape, not by name alone, mirroring
+            # the comparator's meta-drop waiver.
+            if key == "builddate" and not re.fullmatch(
+                    r"[0-9]{1,19}", value):
+                raise ExtractError(
+                    f"{context} .BUILDINFO builddate is "
+                    f"malformed: {line!r}")
+            if key == "packager" and (
+                    not value or len(value) > 128
+                    or value != value.strip()
+                    or any(ord(char) < 0x20
+                           or ord(char) == 0x7F
+                           for char in value)):
+                raise ExtractError(
+                    f"{context} .BUILDINFO packager is "
+                    f"malformed: {line!r}")
+            if key in ("builddir", "startdir") and (
+                    not value.startswith("/")
+                    or any(ord(char) < 0x20
+                           or ord(char) == 0x7F
+                           for char in value)):
+                raise ExtractError(
+                    f"{context} .BUILDINFO {key} is "
+                    f"malformed: {line!r}")
             continue
         if key == "pkgver" and "-" in value:
             value = value.rpartition("-")[0] + "-incarnation"
@@ -2080,7 +2167,25 @@ def _cpio_entries(data, context):
         while name.startswith("./"):
             name = name[2:]
         if name in ("", "."):
+            # The payload root entry: only a size-0
+            # directory is modelled; data riding it is
+            # hidden content.
+            if mode & 0o170000 != 0o040000 or size:
+                raise ExtractError(
+                    f"{context} rpm payload cpio root entry "
+                    "is not a size-0 directory")
             continue
+        file_type = mode & 0o170000
+        if file_type not in (0o100000, 0o120000) and size:
+            raise ExtractError(
+                f"{context} rpm payload cpio entry {name!r} "
+                "is not a regular file or symlink but "
+                "carries data")
+        if file_type not in (0o020000, 0o060000) and \
+                (rdevmajor or rdevminor):
+            raise ExtractError(
+                f"{context} rpm payload cpio entry {name!r} "
+                "carries device numbers but is not a device")
         if any(ord(char) < 0x20 or ord(char) == 0x7F
                for char in name):
             raise ExtractError(
@@ -2178,7 +2283,12 @@ def verify_rpm_payload(path, dump_text):
     # either way.
     expected = {}
     for dump_path, fields in rows.items():
-        expected[dump_path.lstrip("/")] = (dump_path, fields)
+        key = dump_path.lstrip("/")
+        if key in expected:
+            raise ExtractError(
+                f"{context} rpm dump paths collide after "
+                f"normalization: {dump_path!r}")
+        expected[key] = (dump_path, fields)
     if set(expected) != set(entries):
         raise ExtractError(
             f"{context} rpm dump paths do not match the "

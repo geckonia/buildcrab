@@ -791,7 +791,7 @@ try:
                             [("comment",
                               "x\n99 size=1024")]), b"x")
              + raw_member("usr/file", b"data"),
-             "sparse tar member"),
+             "pax keyword"),
     ):
         refuses("v.pkg.tar.gz",
                 gzip.compress(pkginfo_raw + prefix
@@ -964,23 +964,23 @@ try:
     )
     refuses("v.pkg.tar.gz",
             gzip.compress(xgl_arbitrary + base_raw),
-            "pax global header")
+            "pax")
     refuses("v.pkg.tar.gz",
             gzip.compress(pkginfo_raw + b"\0" * 1024
                           + xgl_arbitrary + b"\0" * 1024),
-            "pax global header")
+            "pax")
     refuses("v.pkg.tar.gz",
             gzip.compress(
                 raw_member("global",
                            pax_records([("comment", "hidden")]), b"g")
                 + base_raw),
-            "pax global header")
+            "pax keyword")
     refuses("v.pkg.tar.gz",
             gzip.compress(
                 raw_member("global",
                            pax_records([("path", "evil")]), b"g")
                 + base_raw),
-            "pax global header")
+            "pax keyword")
     meta, rows = extract_bytes(
         "ok.pkg.tar.gz",
         gzip.compress(
@@ -1125,7 +1125,7 @@ try:
                     b"g")),
     ):
         refuses("v.pkg.tar.gz", raw_chain(*parts),
-                "pax global header")
+                "pax")
     long_name = "usr/" + "a" * 120
     meta, rows = extract_bytes(
         "ok.pkg.tar.gz",
@@ -1650,6 +1650,57 @@ try:
         [sys.executable, "-c", "print('ok')"],
         watch_dir=str(watch_dir), watch_cap=1024 * 1024)
     assert out == b"ok\n", out
+    # Retained expansion past the cap refuses even when
+    # the tool finishes before the first poll.
+    fast_dir = tmp / "watch-fast"
+    fast_dir.mkdir()
+    try:
+        extract_mod.run_tool(
+            [sys.executable, "-c", script.replace(
+                "; time.sleep(30)", ""), str(fast_dir)],
+            watch_dir=str(fast_dir), watch_cap=1024)
+    except extract_mod.ExtractError as error:
+        assert "expansion" in str(error), error
+    else:
+        raise AssertionError("fast watch expansion accepted")
+    # Dropped .MTREE rows/fields and .BUILDINFO keys are
+    # shape-validated before dropping.
+    good_mtree = (
+        b"#mtree\n./usr/a type=file mode=0644 size=2 "
+        b"sha256digest=" + b"a" * 64 + b" time=1.5\n")
+    extract_mod.normalized_mtree_digest(good_mtree, "t")
+    for bad in (
+            good_mtree.replace(b"time=1.5", b"time=garbage"),
+            good_mtree + b"./.PKGINFO GARBAGE TOKENS\n",
+            good_mtree + b"./.PKGINFO type=file "
+            b"sha256digest=nothex\n"):
+        try:
+            extract_mod.normalized_mtree_digest(bad, "t")
+        except extract_mod.ExtractError:
+            pass
+        else:
+            raise AssertionError(f"bad mtree accepted: {bad!r}")
+    good_buildinfo = (
+        b"format = 2\npkgname = x\npkgver = 1-1\n"
+        b"pkgarch = x86_64\nbuilddate = 1766000000\n"
+        b"packager = Builder\nbuilddir = /build\n")
+    extract_mod.normalized_buildinfo_digest(
+        good_buildinfo, "t")
+    for bad in (
+            good_buildinfo.replace(
+                b"builddate = 1766000000",
+                b"builddate = garbage"),
+            good_buildinfo.replace(
+                b"packager = Builder", b"packager = "),
+            good_buildinfo.replace(
+                b"builddir = /build", b"builddir = relative")):
+        try:
+            extract_mod.normalized_buildinfo_digest(bad, "t")
+        except extract_mod.ExtractError:
+            pass
+        else:
+            raise AssertionError(
+                f"bad buildinfo accepted: {bad!r}")
     # Rpm payload verification: dump digests are header
     # claims, verified against the cpio content under the
     # evidence cap. A lying digest, a missing payload

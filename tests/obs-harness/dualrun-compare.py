@@ -3873,10 +3873,18 @@ def normalized_format_meta(fmt, text, stamp=None, own_names=None):
             dropped.add(key)
             continue
         if fmt == "arch" and ARCH_GENERATED_RE.fullmatch(line):
-            continue
+            # makepkg emits at most one of each generated-by
+            # line; a duplicate compares as written.
+            generated = line.split()[2] \
+                if line.startswith("# Generated") else "fakeroot"
+            if ("generated", generated) not in dropped:
+                dropped.add(("generated", generated))
+                continue
         if fmt == "apk" and "APK_GENERATED_RE" in globals() \
                 and APK_GENERATED_RE.fullmatch(line):
-            continue
+            if ("generated", "apk") not in dropped:
+                dropped.add(("generated", "apk"))
+                continue
         if fmt in ("arch", "apk") and not line.strip():
             continue
         lines.append(line)

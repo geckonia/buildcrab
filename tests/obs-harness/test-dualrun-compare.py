@@ -5389,6 +5389,27 @@ try:
     )
     assert proc.returncode == 1 and "no harness dimension" \
         in proc.stdout, proc
+    # An unknown fixture variant refuses in main(), never
+    # comparing against the tumbleweed identity; the
+    # modelled variant with an aarch64 fixture arch (the
+    # pre-variant FIXTURE_ARCH knob) resolves.
+    env = dict(os.environ, FIXTURE_BACKEND="deb",
+               FIXTURE_VARIANT="banana")
+    proc = subprocess.run(
+        [sys.executable, str(HERE / "dualrun-compare.py"),
+         str(stock), str(engine)],
+        capture_output=True, text=True, env=env, timeout=30,
+    )
+    assert proc.returncode == 1 and "FIXTURE_VARIANT" \
+        in proc.stdout and "banana" in proc.stdout, proc
+    assert compare_mod.resolve_fixture_arch(
+        "deb", "tumbleweed", "aarch64") == ("aarch64", None)
+    assert compare_mod.resolve_fixture_arch(
+        "deb", "tumbleweed", "") == ("x86_64", None)
+    assert compare_mod.resolve_fixture_arch(
+        "deb", "banana", "")[0] is None
+    assert compare_mod.resolve_fixture_arch(
+        "deb", "tumbleweed", "noarch")[0] is None
     _package, diffs = compare_mod.compare(stock, engine, backend="rpm")
     assert any("not modelled evidence" in d for d in diffs), diffs
     _package, diffs = compare_mod.compare(stock, engine, backend="apk")

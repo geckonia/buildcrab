@@ -2,10 +2,10 @@
 
 Contract for the deb, Arch, and apk backends in
 `crates/buildcrab-backends/`. Declaration and build plans are
-implemented and registered with the engine orchestrator. Arch
-on Arch Linux x86_64 is claimed on its dual-run corpus; deb
-and apk claimed entries are empty, so their real builds
-refuse at init until a dual-run corpus is clean.
+implemented and registered with the engine orchestrator. The
+claimed entries are the README status line (canonical, not
+restated here); an entry not claimed there refuses at init
+until its dual-run corpus is clean.
 
 One shape, mirroring rpm: narrow declaration through a
 dedicated parser where a static declaration format exists, and
@@ -341,8 +341,9 @@ Alpine distro identity from the buildconfig `Type: apk` or
 `Binarytype: apk` proof (stock alpine.conf carries the
 Binarytype and no Type); the alpine name alone proves
 nothing, and a Type or Binarytype naming another format
-refuses naming the mismatch. Apk remains unclaimed until
-a dual-run corpus against stock obs-build is clean.
+refuses naming the mismatch. Claiming apk takes a clean
+dual-run corpus against stock obs-build, like every entry
+(the README status line is the canonical claimed list).
 
 ## Official clean-room wrappers
 
@@ -447,10 +448,10 @@ decided here: the binary runs steps in-root, the per-step
 container executor is library-only, and a root engine
 refuses build-user steps because it cannot clear
 supplementary groups (`setgroups`) before dropping
-identity. The claimed Arch build proves the shape end to
-end on the OBS surface — root install steps, then
-build-user build steps, in one plan; a claimed deb/apk
-build needs the same proof.
+identity. A claimed build proves the shape end to end on
+the OBS surface — root install steps, then build-user
+build steps, in one plan; each backend needs the same
+proof for its claimed entry.
 
 The parser crates pull a large transitive tree (alpm-srcinfo
 includes its PKGBUILD bridge, unused here); that is the price

@@ -9,7 +9,10 @@ validated here against the raw blocks so content the
 evidence does not carry refuses by name instead of
 comparing clean. Reads are bounded by the comparator's
 evidence cap. A format reader that needs tar members or
-pax records uses this module, never a second parser.
+pax records uses this module's public seams
+(parse_pax_records, pax_record_list, pax_pending_size,
+validate_pax_keywords, validate_tar_coverage), never a
+second parser.
 """
 
 import io
@@ -48,7 +51,9 @@ TAR_TYPES = {
     tarfile.BLKTYPE: "b",
 }
 
-_ZERO_RUN = re.compile(rb"\0+")
+# A run of NUL bytes: tar zero padding here, xz stream
+# padding in snapshot-extract.py -- one spelling.
+ZERO_RUN = re.compile(rb"\0+")
 _PAX_LENGTH_PREFIX = re.compile(rb"([0-9]+) ")
 _PAX_INTEGER = re.compile(r"[0-9]+")
 _PAX_TIME = re.compile(r"-?[0-9]+(\.[0-9]+)?")
@@ -77,7 +82,7 @@ PAX_GLOBAL_KEYWORDS = {
 
 
 
-def _validate_pax_keywords(name, records, allowed, context):
+def validate_pax_keywords(name, records, allowed, context):
     """Pax records carry only modelled or excluded fields.
 
     A keyword outside the allowed set, or a malformed
@@ -118,7 +123,7 @@ def _validate_pax_keywords(name, records, allowed, context):
             )
 
 
-def _parse_pax_records(name, data, context="pax global header"):
+def parse_pax_records(name, data, context="pax global header"):
     """Pax records, strictly framed, or refusal.
 
     tarfile's ignore_zeros scan skips a global header whose
@@ -176,6 +181,79 @@ def _parse_pax_records(name, data, context="pax global header"):
         records[keyword] = value.decode("utf-8", "surrogateescape")
         pos += length
     return records
+
+
+def pax_record_list(payload):
+    """PAX records by length framing, exact keywords.
+
+    The streaming-reader shape of parse_pax_records: a
+    list of (keyword, value) byte pairs in record order,
+    duplicates kept (the last size record wins, as tarfile
+    applies it), or None on malformed framing -- tarfile
+    refuses that before any sparse map parse, so a reader
+    scanning raw header blocks mirrors it instead of
+    raising. A regex over the payload would read
+    record-shaped text inside a comment/path value as a
+    record tarfile never applies, desyncing the header
+    walk or false-refusing a clean archive as sparse, so
+    records are walked by their declared lengths exactly
+    as tarfile frames them.
+    """
+    records = []
+    pos = 0
+    while pos < len(payload) and payload[pos] != 0:
+        space = payload.find(b" ", pos)
+        if space < 0 or space - pos > 20 \
+                or not payload[pos:space].isdigit():
+            # tarfile caps the length token at 20
+            # digits; an unbounded int() here would
+            # raise on a crafted token instead of
+            # refusing as malformed framing.
+            return None
+        length = int(payload[pos:space])
+        if length < 5 or pos + length > len(payload) \
+                or payload[pos + length - 1] != 0x0A:
+            return None
+        keyword, equals, value = payload[
+            space + 1:pos + length - 1].partition(b"=")
+        if not keyword or equals != b"=":
+            return None
+        records.append((keyword, value))
+        pos += length
+    return records
+
+
+def pax_pending_size(records, global_header):
+    """Pending pax size from extended-header records.
+
+    `records` is a pax_record_list result. Returns the
+    last size record's value (None when absent), parsed
+    as tarfile parses it: malformed ASCII recalculates
+    as 0, negative refuses. A size record in a global
+    header refuses outright: tarfile copies it into the
+    next extended header and recalculates that member's
+    extent from it, whatever placement or later override,
+    so no pending value here can mirror it. A non-ASCII
+    size value refuses too: tarfile int()s the decoded
+    string (Arabic-Indic digits parse), int(bytes) here
+    would read 0 and desync.
+    """
+    sizes = [value for keyword, value in records or ()
+             if keyword == b"size"]
+    if not sizes:
+        return None
+    if global_header:
+        raise ValueError(
+            "pax global header carries a size record")
+    if not sizes[-1].isascii():
+        raise ValueError("pax size is not ASCII")
+    try:
+        pending = int(sizes[-1])
+    except ValueError:
+        pending = 0
+    if pending < 0:
+        raise ValueError("pax size is negative")
+    return pending
 
 
 def _validate_tar_member_prefix(name, data, info):
@@ -250,17 +328,17 @@ def _validate_tar_member_prefix(name, data, info):
                     f"{name!r} tar member {info.name!r} "
                     "repeats pax extended header"
                 )
-            pax_records = _parse_pax_records(
+            pax_records = parse_pax_records(
                 name, payload, context
             )
-            _validate_pax_keywords(
+            validate_pax_keywords(
                 name, pax_records, PAX_MEMBER_KEYWORDS,
                 f"member {info.name!r}",
             )
         elif header.type == tarfile.XGLTYPE:
             context = "pax global header"
-            records = _parse_pax_records(name, payload)
-            _validate_pax_keywords(
+            records = parse_pax_records(name, payload)
+            validate_pax_keywords(
                 name, records, PAX_GLOBAL_KEYWORDS, context
             )
         else:
@@ -413,16 +491,16 @@ def _validate_tar_gap(name, gap):
                 f"{name!r} tar has trailing garbage "
                 f"({len(gap) - offset} bytes)"
             )
-        records = _parse_pax_records(
+        records = parse_pax_records(
             name, gap[offset + 512:offset + 512 + header.size]
         )
-        _validate_pax_keywords(
+        validate_pax_keywords(
             name, records, PAX_GLOBAL_KEYWORDS, "pax global header"
         )
         offset = end
 
 
-def _validate_tar_coverage(name, data, members):
+def validate_tar_coverage(name, data, members):
     """Every decompressed byte is member, padding, or refused.
 
     tarfile with ignore_zeros reads concatenated archives
@@ -468,7 +546,7 @@ def _validate_tar_coverage(name, data, members):
                 f"{name!r} tar member {info.name!r} has "
                 f"unsupported tar type {info.type!r}"
             )
-        _validate_pax_keywords(
+        validate_pax_keywords(
             name, info.pax_headers, PAX_MEMBER_KEYWORDS,
             f"member {info.name!r}",
         )
@@ -533,73 +611,6 @@ def _validate_tar_coverage(name, data, members):
 MAX_TAR_HEADER_BYTES = 1024 * 1024
 
 
-def _pax_records(payload):
-    """PAX records by length framing, exact keywords.
-
-    A regex over the payload reads record-shaped text
-    inside a comment/path value as a record tarfile
-    never applies (desyncing the header walk, or
-    false-refusing a clean archive as sparse), so
-    records are walked by their declared lengths
-    exactly as tarfile frames them. Malformed framing
-    returns None: tarfile refuses it before any
-    sparse map parse.
-    """
-    records = []
-    pos = 0
-    while pos < len(payload) and payload[pos] != 0:
-        space = payload.find(b" ", pos)
-        if space < 0 or space - pos > 20 \
-                or not payload[pos:space].isdigit():
-            # tarfile caps the length token at 20
-            # digits; an unbounded int() here would
-            # raise on a crafted token instead of
-            # refusing as malformed framing.
-            return None
-        length = int(payload[pos:space])
-        if length < 5 or pos + length > len(payload) \
-                or payload[pos + length - 1] != 0x0A:
-            return None
-        keyword, equals, value = payload[
-            space + 1:pos + length - 1].partition(b"=")
-        if not keyword or equals != b"=":
-            return None
-        records.append((keyword, value))
-        pos += length
-    return records
-
-def _pax_pending_size(records, global_header):
-    """Pending pax size from extended-header records.
-
-    Returns the last size record's value (None when
-    absent), parsed as tarfile parses it: malformed
-    ASCII recalculates as 0, negative refuses. A size
-    record in a global header refuses outright:
-    tarfile copies it into the next extended header
-    and recalculates that member's extent from it,
-    whatever placement or later override, so no
-    pending value here can mirror it. A non-ASCII
-    size value refuses too: tarfile int()s the
-    decoded string (Arabic-Indic digits parse),
-    int(bytes) here would read 0 and desync.
-    """
-    sizes = [value for keyword, value in records or ()
-             if keyword == b"size"]
-    if not sizes:
-        return None
-    if global_header:
-        raise ValueError(
-            "pax global header carries a size record")
-    if not sizes[-1].isascii():
-        raise ValueError("pax size is not ASCII")
-    try:
-        pending = int(sizes[-1])
-    except ValueError:
-        pending = 0
-    if pending < 0:
-        raise ValueError("pax size is negative")
-    return pending
-
 def _refuse_sparse_tar(name, data):
     """Refuse sparse encoding before tarfile parses it.
 
@@ -619,7 +630,7 @@ def _refuse_sparse_tar(name, data):
     # in the source-tarball walk: tarfile recalculates
     # the next-header offset from it (outermost
     # extended header wins; a global size record
-    # refuses, _pax_pending_size), and supported
+    # refuses, pax_pending_size), and supported
     # non-regular types carry no data blocks
     # whatever their size
     # field says. Mirroring that offset logic is what
@@ -715,7 +726,7 @@ def _refuse_sparse_tar(name, data):
                 payload = data[offset + 512:
                                offset + 512
                                + -(-size // 512) * 512]
-                records = _pax_records(payload)
+                records = pax_record_list(payload)
                 if records is None:
                     # tarfile rescans past a malformed pax
                     # header with ignore_zeros, landing on
@@ -743,7 +754,7 @@ def _refuse_sparse_tar(name, data):
                         "members are not modelled evidence"
                     )
                 try:
-                    pending = _pax_pending_size(
+                    pending = pax_pending_size(
                         records, typeflag == b"g")
                 except ValueError as error:
                     raise TarError(
@@ -821,7 +832,7 @@ def open_tar(name, data):
         # RecursionError; both are the same named refusal as
         # any unreadable tar.
         raise TarError(f"{name!r} is not a readable tar: {error!r}") from error
-    _validate_tar_coverage(name, data, members)
+    validate_tar_coverage(name, data, members)
     return tar
 
 
@@ -953,13 +964,3 @@ def regular_member(members, name, context):
             )
         found = (info, content or b"")
     return found
-
-
-
-
-# Public seams: a format reader validating its own archive
-# framing (source tarballs, ccache archives) reuses these
-# instead of growing a second pax/tar parser.
-parse_pax_records = _parse_pax_records
-validate_pax_keywords = _validate_pax_keywords
-validate_tar_coverage = _validate_tar_coverage

@@ -171,6 +171,10 @@ jobs:
         timeout-minutes: 5
         run: |
           pkgs="${{ matrix.evidence }}"
+          if [ -z "$pkgs" ]; then
+            echo "matrix.evidence is empty for this leg; refusing" >&2
+            exit 1
+          fi
           missing=()
           for pkg in $pkgs; do
             command -v "$pkg" >/dev/null || missing+=("$pkg")

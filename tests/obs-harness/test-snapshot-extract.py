@@ -1982,5 +1982,78 @@ try:
 finally:
     shutil.rmtree(tmp)
 
+# The tar_model public pax seams: strict records for
+# framed headers, the streaming record list (duplicates
+# kept, malformed framing is None), and pending size
+# judged as tarfile judges it.
+sys.path.insert(0, str(HERE))
+import tar_model
+
+
+def _pax_record(keyword, value):
+    body = keyword + b"=" + value + b"\n"
+    length = len(body) + 2
+    while len(str(length)) + 1 + len(body) != length:
+        length = len(str(length)) + 1 + len(body)
+    return str(length).encode() + b" " + body
+
+
+_payload = (_pax_record(b"path", b"usr/bin/x")
+            + _pax_record(b"size", b"42")
+            + _pax_record(b"size", b"7"))
+assert tar_model.pax_record_list(_payload) == [
+    (b"path", b"usr/bin/x"), (b"size", b"42"),
+    (b"size", b"7")]
+assert tar_model.pax_record_list(_payload + b"\0" * 8) == \
+    tar_model.pax_record_list(_payload)
+assert tar_model.pax_record_list(b"") == []
+for _bad in (b"9 path=x", b"99 path=x\n", b"x path=x\n",
+             b"8 =x\n", b"7 pathx\n",
+             b"2" * 21 + b" path=x\n"):
+    assert tar_model.pax_record_list(_bad) is None, _bad
+# Record-shaped text inside a value is not a record.
+_comment = _pax_record(b"comment", b"30 size=999\n")
+assert tar_model.pax_record_list(_comment) == [
+    (b"comment", b"30 size=999\n")]
+assert tar_model.pax_pending_size(
+    tar_model.pax_record_list(_payload), False) == 7
+assert tar_model.pax_pending_size(
+    tar_model.pax_record_list(_comment), False) is None
+assert tar_model.pax_pending_size(None, False) is None
+assert tar_model.pax_pending_size(
+    [(b"size", b"bogus")], False) == 0
+for _records, _global in (
+        ([(b"size", b"7")], True),
+        ([(b"size", "-1".encode())], False),
+        ([(b"size", "٧".encode())], False)):
+    try:
+        tar_model.pax_pending_size(_records, _global)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(
+            f"pax_pending_size accepted {_records} {_global}")
+# Strict seam: duplicates and trailing bytes refuse.
+assert tar_model.parse_pax_records(
+    "x", _pax_record(b"path", b"a")) == {"path": "a"}
+for _bad in (_payload, _pax_record(b"path", b"a") + b"junk"):
+    try:
+        tar_model.parse_pax_records("x", _bad)
+    except tar_model.TarError:
+        pass
+    else:
+        raise AssertionError(f"parse_pax_records accepted {_bad!r}")
+tar_model.validate_pax_keywords(
+    "x", {"path": "a"}, tar_model.PAX_MEMBER_KEYWORDS, "member")
+try:
+    tar_model.validate_pax_keywords(
+        "x", {"comment": "c"}, tar_model.PAX_MEMBER_KEYWORDS,
+        "member")
+except tar_model.TarError:
+    pass
+else:
+    raise AssertionError("validate_pax_keywords accepted comment")
+assert tar_model.ZERO_RUN.match(b"\0\0x").end() == 2
+
 print("snapshot extract tests passed")
 sys.exit(0)

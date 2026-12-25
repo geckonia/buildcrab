@@ -37,6 +37,10 @@
 #     (deb/arch/flatpak corpus project instead of rpm; apk has
 #     no harness dimension yet (#60) and is refused here,
 #     before any provisioning)
+#   FIXTURE_VARIANT=<variant> FIXTURE_ARCH=<arch> bash stand-up.sh
+#     (fixture identity, validated through corpus.sh; the
+#     default variant is tumbleweed, its default arch
+#     x86_64, and an unknown variant refuses here)
 #
 # State (OBS checkout, captures) lives under HARNESS_STATE.
 # The instance is loopback-only on FRONTEND_PORT (default 3000)
@@ -76,7 +80,19 @@ if ! tier_packages "$FIXTURE_BACKEND" "$FIXTURE_TIER"; then
     echo "stand-up: FIXTURE_TIER must be smoke or full: got '$FIXTURE_TIER'" >&2
     exit 1
 fi
-PROJECT="$(backend_project "$FIXTURE_BACKEND")"
+# The fixture identity validates through corpus.sh like
+# every caller, before anything is provisioned: an
+# unknown FIXTURE_VARIANT refuses by name instead of
+# silently provisioning the tumbleweed identity, and the
+# resolved arch propagates to provision-fixture.sh.
+FIXTURE_VARIANT="${FIXTURE_VARIANT:-tumbleweed}"
+if ! ARCH="$(validate_fixture_identity "$FIXTURE_BACKEND" \
+        "$FIXTURE_VARIANT" "${FIXTURE_ARCH:-}")"; then
+    echo "stand-up: refusing the fixture identity above" >&2
+    exit 1
+fi
+export FIXTURE_VARIANT FIXTURE_ARCH="$ARCH"
+PROJECT="$(fixture_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT")"
 : "${GEECTL_DIR:?GEECTL_DIR must point at a geectl checkout}"
 HARNESS_STATE="${HARNESS_STATE:-$HOME/scratch/buildcrab-obs-harness}"
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-buildcrab-stage2}"
@@ -208,6 +224,8 @@ budget_run_bounded "$BUDGET_MAX_SECONDS" env \
     ENGINE="$ENGINE" \
     FIXTURE_BACKEND="$FIXTURE_BACKEND" \
     FIXTURE_TIER="$FIXTURE_TIER" \
+    FIXTURE_VARIANT="$FIXTURE_VARIANT" \
+    FIXTURE_ARCH="$ARCH" \
     GEECTL_LIVE_URL="$BASE_URL" \
     BACKEND_CONTAINER="$BACKEND_CONTAINER" \
     TUMBLEWEED_CONF="${TUMBLEWEED_CONF:-$GEECTL_DIR/tests/local_build_e2e/tumbleweed.conf}" \

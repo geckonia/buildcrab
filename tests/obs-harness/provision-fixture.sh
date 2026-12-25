@@ -52,7 +52,17 @@ case "$(backend_status "$FIXTURE_BACKEND")" in
         exit 1
         ;;
 esac
-PROJECT="$(backend_project "$FIXTURE_BACKEND")"
+# The fixture identity validates through corpus.sh like
+# every caller: an unknown FIXTURE_VARIANT or an arch the
+# variant does not allow refuses before anything is
+# provisioned, never silently the tumbleweed identity.
+FIXTURE_VARIANT="${FIXTURE_VARIANT:-tumbleweed}"
+if ! ARCH="$(validate_fixture_identity "$FIXTURE_BACKEND" \
+        "$FIXTURE_VARIANT" "${FIXTURE_ARCH:-}")"; then
+    exit 1
+fi
+export FIXTURE_VARIANT FIXTURE_ARCH="$ARCH"
+PROJECT="$(fixture_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT")"
 REPO="standard"
 PACKAGE="buildcrab-hello"
 ENGINE="${ENGINE:-podman}"
@@ -178,13 +188,6 @@ if ! tier_packages "$FIXTURE_BACKEND" "$FIXTURE_TIER"; then
     echo "FIXTURE_TIER must be smoke or full: got '$FIXTURE_TIER'" >&2
     exit 1
 fi
-ARCH="${FIXTURE_ARCH:-x86_64}"
-case "$ARCH" in
-    ''|*[!A-Za-z0-9_]*)
-        echo "ARCH must match ^[A-Za-z0-9_]+$: got '$ARCH'" >&2
-        exit 1
-        ;;
-esac
 # Provision waits are tier-bounded and draw from the run's
 # aggregate budget (budget.sh): smoke caps each at 300s, the
 # full local tier keeps the cold-cache bounds. Overrides are

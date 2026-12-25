@@ -1670,13 +1670,18 @@ try:
     # Dropped .MTREE rows/fields and .BUILDINFO keys are
     # shape-validated before dropping.
     good_mtree = (
-        b"#mtree\n./.PKGINFO type=file mode=0644 size=2 "
+        b"#mtree\n/set uid=0 gid=0 uname=root gname=root\n"
+        b"/unset uid gid uname gname\n"
+        b"./.PKGINFO type=file mode=0644 size=2 "
         b"sha256digest=" + b"b" * 64 + b"\n"
         b"./.BUILDINFO type=file mode=0644 size=2 "
         b"sha256digest=" + b"c" * 64 + b"\n"
         b"./usr/a type=file mode=0644 size=2 "
         b"sha256digest=" + b"a" * 64 + b" time=1.5\n")
     extract_mod.normalized_mtree_digest(good_mtree, "t")
+    extract_mod.normalized_mtree_digest(
+        good_mtree.replace(b"/unset uid gid uname gname",
+                           b"/unset all"), "t")
     for bad in (
             good_mtree.replace(b"time=1.5", b"time=garbage"),
             good_mtree + b"./.PKGINFO GARBAGE TOKENS\n",
@@ -1684,6 +1689,14 @@ try:
                 b"./.PKGINFO type=file mode=0644",
                 b"./.PKGINFO type=banana mode=garbage"),
             good_mtree.replace(b"time=1.5", b"uid=1.5"),
+            good_mtree.replace(b"/unset uid gid uname gname",
+                               b"/unset uid=1"),
+            good_mtree.replace(b"/unset uid gid uname gname",
+                               b"/unset garbage"),
+            good_mtree.replace(b"/unset uid gid uname gname",
+                               b"/unset uid uid"),
+            good_mtree.replace(b"/unset uid gid uname gname",
+                               b"/unset"),
             good_mtree.split(b"./.BUILDINFO")[0]
             + b"./usr/a type=file\n"):
         try:
@@ -1732,24 +1745,70 @@ try:
         blob += content + b"\0" * (-len(content) % 4)
         return blob
 
-    def rpm_bytes(payload, compressor=b"gzip"):
+    def rpm_bytes(payload, compressor=b"gzip", files=None):
+        # files: (path, flags, mode, size, link, digest)
+        # header rows, emitted as the compressed-name
+        # file list a real rpm carries.
         def header(tags):
             store = b""
             index = b""
-            for tag, value in tags:
+            for tag, kind, value, count in tags:
                 index += b"".join(
                     part.to_bytes(4, "big")
-                    for part in (tag, 6, len(store), 1))
-                store += value + b"\0"
+                    for part in (tag, kind, len(store), count))
+                store += value
             return b"\x8e\xad\xe8\x01" + b"\0" * 4 \
                 + len(tags).to_bytes(4, "big") \
                 + len(store).to_bytes(4, "big") + index + store
+
+        def strings(values):
+            return b"".join(
+                value.encode() + b"\0" for value in values)
+
+        def ints(values, width):
+            return b"".join(
+                value.to_bytes(width, "big") for value in values)
+
+        tags = [(1124, 6, b"cpio\0", 1),
+                (1125, 6, compressor + b"\0", 1)]
+        if files is not None:
+            dirs = []
+            for file_path, *_rest in files:
+                directory = file_path.rsplit("/", 1)[0] + "/"
+                if directory not in dirs:
+                    dirs.append(directory)
+            tags += [
+                (1117, 8, strings([
+                    file_path.rsplit("/", 1)[1]
+                    for file_path, *_rest in files]), len(files)),
+                (1118, 8, strings(dirs), len(dirs)),
+                (1116, 4, ints([
+                    dirs.index(
+                        file_path.rsplit("/", 1)[0] + "/")
+                    for file_path, *_rest in files], 4),
+                 len(files)),
+                (1037, 4, ints(
+                    [row[1] for row in files], 4), len(files)),
+                (1030, 3, ints(
+                    [row[2] for row in files], 2), len(files)),
+                (1028, 4, ints(
+                    [row[3] for row in files], 4), len(files)),
+                (1036, 8, strings(
+                    [row[4] for row in files]), len(files)),
+                (1035, 8, strings(
+                    [row[5] for row in files]), len(files)),
+            ]
         lead = b"\xed\xab\xee\xdb" + b"\0" * 92
         sig = header([])
         sig += b"\0" * (-len(sig) % 8)
-        main = header([(1124, b"cpio"),
-                       (1125, compressor)])
-        return lead + sig + main + gzip.compress(payload)
+        main = header(tags)
+        if compressor == b"zstd":
+            body = subprocess.run(
+                ["zstd", "-c", "-q"], input=payload,
+                capture_output=True, check=True).stdout
+        else:
+            body = gzip.compress(payload)
+        return lead + sig + main + body
 
     hello = b"hello world\n"
     payload = cpio_entry("./usr/share/hello/hello.txt", hello) \
@@ -1786,6 +1845,84 @@ try:
         assert "truncated" in str(error), error
     else:
         raise AssertionError("truncated payload accepted")
+    # %ghost paths ride the dump and header file list but
+    # not the payload (the baselibs corpus shape is a
+    # ghost symlink); a missing non-ghost, a lying ghost
+    # row, and a ghost shipped in the payload refuse.
+    ghost_target = "/etc/alternatives/hello.so.1"
+    ghost_dump = dump + (
+        "/usr/share/hello/ghost 0 1766000000 " + "0" * 64
+        + " 0100000 root root 0 0 0 X\n"
+        f"/usr/lib/hello.so.1 {len(ghost_target)} 1766000000 "
+        + "0" * 64
+        + f" 0120777 root root 0 0 0 {ghost_target}\n"
+    )
+    ghost_files = [
+        ("/usr/share/hello/hello.txt", 0, 0o100644, 12, "",
+         hashlib.sha256(hello).hexdigest()),
+        ("/usr/share/hello/link", 0, 0o120777, 9,
+         "hello.txt", ""),
+        ("/usr/share/hello/ghost", 64, 0o100000, 0, "", ""),
+        ("/usr/lib/hello.so.1", 64, 0o120777,
+         len(ghost_target), ghost_target, ""),
+    ]
+    rpm_path.write_bytes(rpm_bytes(payload, files=ghost_files))
+    extract_mod.verify_rpm_payload(rpm_path, ghost_dump)
+    if shutil.which("zstd"):
+        # The actual binary compressor path, not gzip
+        # bytes under a zstd header claim.
+        rpm_path.write_bytes(rpm_bytes(
+            payload, compressor=b"zstd", files=ghost_files))
+        extract_mod.verify_rpm_payload(rpm_path, ghost_dump)
+    missing_files = ghost_files + [
+        ("/usr/share/hello/missing", 0, 0o100644, 3, "",
+         "c" * 64)]
+    missing_dump = ghost_dump + (
+        "/usr/share/hello/missing 3 1766000000 " + "c" * 64
+        + " 0100644 root root 0 0 0 X\n")
+    rpm_path.write_bytes(
+        rpm_bytes(payload, files=missing_files))
+    try:
+        extract_mod.verify_rpm_payload(rpm_path, missing_dump)
+    except extract_mod.ExtractError as error:
+        assert "dump-only ['usr/share/hello/missing']" \
+            in str(error), error
+    else:
+        raise AssertionError("missing non-ghost accepted")
+    rpm_path.write_bytes(rpm_bytes(payload, files=ghost_files))
+    for bad_ghost, want in (
+            (ghost_dump.replace(
+                "/usr/share/hello/ghost 0 ",
+                "/usr/share/hello/ghost 3 "), "ghost"),
+            (ghost_dump.replace(
+                "0100000 root", "0100644 root"), "ghost"),
+            (ghost_dump.replace(
+                ghost_target, "/etc/alternatives/other.so.1"),
+             "ghost"),
+    ):
+        try:
+            extract_mod.verify_rpm_payload(rpm_path, bad_ghost)
+        except extract_mod.ExtractError as error:
+            assert want in str(error), (want, error)
+        else:
+            raise AssertionError("lying ghost row accepted")
+    ghost_payload = cpio_entry(
+        "./usr/share/hello/hello.txt", hello) \
+        + cpio_entry("./usr/share/hello/link", b"hello.txt",
+                     mode=0o120777, ino=2) \
+        + cpio_entry("./usr/share/hello/ghost", b"",
+                     mode=0o100000, ino=3) \
+        + cpio_entry("TRAILER!!!", b"", mode=0, ino=0,
+                     nlink=1)
+    rpm_path.write_bytes(
+        rpm_bytes(ghost_payload, files=ghost_files))
+    try:
+        extract_mod.verify_rpm_payload(rpm_path, ghost_dump)
+    except extract_mod.ExtractError as error:
+        assert "payload-only ['usr/share/hello/ghost']" \
+            in str(error), error
+    else:
+        raise AssertionError("ghost in payload accepted")
 
 finally:
     shutil.rmtree(tmp)

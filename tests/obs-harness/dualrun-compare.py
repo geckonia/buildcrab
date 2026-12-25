@@ -3880,11 +3880,6 @@ def normalized_format_meta(fmt, text, stamp=None, own_names=None):
             if ("generated", generated) not in dropped:
                 dropped.add(("generated", generated))
                 continue
-        if fmt == "apk" and "APK_GENERATED_RE" in globals() \
-                and APK_GENERATED_RE.fullmatch(line):
-            if ("generated", "apk") not in dropped:
-                dropped.add(("generated", "apk"))
-                continue
         if fmt in ("arch", "apk") and not line.strip():
             continue
         lines.append(line)
@@ -4333,39 +4328,6 @@ def _pax_records(payload):
         records.append((keyword, value))
         pos += length
     return records
-
-
-def _pax_pending_size(records, global_header):
-    """Pending pax size from extended-header records.
-
-    Returns the last size record's value (None when
-    absent), parsed as tarfile parses it: malformed
-    ASCII recalculates as 0, negative refuses. A size
-    record in a global header refuses outright:
-    tarfile copies it into the next extended header
-    and recalculates that member's extent from it,
-    whatever placement or later override, so no
-    pending value here can mirror it. A non-ASCII
-    size value refuses too: tarfile int()s the
-    decoded string (Arabic-Indic digits parse),
-    int(bytes) here would read 0 and desync.
-    """
-    sizes = [value for keyword, value in records or ()
-             if keyword == b"size"]
-    if not sizes:
-        return None
-    if global_header:
-        raise ValueError(
-            "pax global header carries a size record")
-    if not sizes[-1].isascii():
-        raise ValueError("pax size is not ASCII")
-    try:
-        pending = int(sizes[-1])
-    except ValueError:
-        pending = 0
-    if pending < 0:
-        raise ValueError("pax size is negative")
-    return pending
 
 
 def _sparse_record_name(records):

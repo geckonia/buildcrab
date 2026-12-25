@@ -12,7 +12,6 @@ the obs-harness CI job before the stack stand-up; no OBS
 needed.
 """
 
-import gzip
 import hashlib
 import importlib.util
 import io

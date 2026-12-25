@@ -1662,6 +1662,12 @@ case "$BACKEND" in
             || fail "rpm not found; snapshot metadata queries need it"
         command -v rpmspec >/dev/null \
             || fail "rpmspec not found; fixture spec validation needs it"
+        # Binary rpm payloads are zstd-compressed and the
+        # payload digest verification shells to zstd: a
+        # missing tool aborts before the build instead of
+        # discarding payload evidence afterwards.
+        command -v zstd >/dev/null \
+            || fail "zstd not found; zstd-compressed rpm payload verification needs it"
         ;;
     deb|arch)
         # Deb evidence shells to zstd for .tar.zst control/data

@@ -3560,6 +3560,13 @@ for arg in "\$@"; do
             if [ "\$arch" = src ]; then
                 echo "\$specname.spec 24 1766000000 a649dbb05965890c0ba745a26fd6d7a451de29dabc6cf5f2ba0704892fef9dee 0100644 root root 0 0 0 X"
             else
+                # The baselibs corpus shape carries a %ghost
+                # alternatives symlink: dump/header metadata
+                # only, never payload content. Dump rows
+                # stay path-sorted, so the ghost row leads.
+                if [ "\$name" = buildcrab-baselibs ]; then
+                    echo "/usr/lib64/libbuildcrab-baselibs.so.1 44 1766000000 0000000000000000000000000000000000000000000000000000000000000000 0120777 root root 0 0 0 /etc/alternatives/libbuildcrab-baselibs.so.1"
+                fi
                 echo "/usr/share/doc/\$name/README 24 1766000000 a649dbb05965890c0ba745a26fd6d7a451de29dabc6cf5f2ba0704892fef9dee 0100644 root root 0 0 0 X"
             fi
             exit 0
@@ -3734,8 +3741,9 @@ PYEOF
                 ' 2 packages and 0 specfiles checked; 0 errors, 0 warnings, 0 filtered, 0 badness; has taken 0.0 s'
             ;;
         *.rpm)
-            # A minimal real rpm (lead, headers, gzip cpio
-            # payload) so the driver's rpm -K seam and
+            # A minimal real rpm (lead, headers, cpio
+            # payload: gzip source, zstd binary) so the
+            # driver's rpm -K seam and
             # payload digest verification judge the same
             # shape as a corpus rpm; the payload content
             # hashes to the stub --dump digest. The
@@ -3746,9 +3754,14 @@ PYEOF
             if [ "$mode" = "payload-digest-lie" ] && [ "\$arm" = engine ]; then
                 lie=1
             fi
-            python3 - "\$2" "\$lie" <<'PYEOF'
-import gzip, sys
+            missing=0
+            if [ "$mode" = "payload-missing-file" ] && [ "\$arm" = engine ]; then
+                missing=1
+            fi
+            python3 - "\$2" "\$lie" "\$missing" <<'PYEOF'
+import gzip, subprocess, sys
 name, lie = sys.argv[1], sys.argv[2] == "1"
+missing = sys.argv[3] == "1"
 stem = name[:-4]
 arch = stem.rsplit(".", 1)[1]
 rest = stem.rsplit(".", 1)[0]
@@ -3771,22 +3784,65 @@ def cpio(entry, data, mode=0o100644, ino=1):
     blob += b"\0" * (-len(blob) % 4)
     blob += data + b"\0" * (-len(data) % 4)
     return blob
-payload = cpio(path, content) + cpio("TRAILER!!!", b"", 0, 0)
+payload = cpio("TRAILER!!!", b"", 0, 0) if missing else \
+    cpio(path, content) + cpio("TRAILER!!!", b"", 0, 0)
+# Header file list matching the stub --dump rows: the
+# payload file, plus the baselibs %ghost symlink (flags
+# 64, header/dump metadata only) on the binary.
+digest = "a649dbb05965890c0ba745a26fd6d7a451de29dabc6cf5f2ba0704892fef9dee"
+dump_path = path[1:] if arch == "src" else path[1:]
+files = [(dump_path, 0, 0o100644, 24, "", digest)]
+if arch != "src" and pkg == "buildcrab-baselibs":
+    target = "/etc/alternatives/libbuildcrab-baselibs.so.1"
+    files.append(("/usr/lib64/libbuildcrab-baselibs.so.1",
+                  64, 0o120777, len(target), target, ""))
 def header(tags):
     store = b""
     index = b""
-    for tag, value in tags:
+    for tag, kind, value, count in tags:
         index += b"".join(part.to_bytes(4, "big")
-                           for part in (tag, 6, len(store), 1))
-        store += value + b"\0"
+                           for part in (tag, kind,
+                                        len(store), count))
+        store += value
     return (b"\x8e\xad\xe8\x01" + b"\0" * 4
             + len(tags).to_bytes(4, "big")
             + len(store).to_bytes(4, "big") + index + store)
+def strings(values):
+    return b"".join(v.encode() + b"\0" for v in values)
+def ints(values, width):
+    return b"".join(v.to_bytes(width, "big") for v in values)
+dirs = []
+for file_path, *_rest in files:
+    directory = file_path.rsplit("/", 1)[0] + "/"
+    if directory not in dirs:
+        dirs.append(directory)
+# Binary packages declare and carry zstd (the rpmlib
+# PayloadIsZstd shape above); source packages gzip.
+# The driver verification must exercise the real
+# decompression path each header names.
+compressor = b"gzip" if arch == "src" else b"zstd"
+tags = [(1124, 6, b"cpio\0", 1),
+        (1125, 6, compressor + b"\0", 1),
+        (1117, 8, strings([f[0].rsplit("/", 1)[1]
+                           for f in files]), len(files)),
+        (1118, 8, strings(dirs), len(dirs)),
+        (1116, 4, ints([dirs.index(f[0].rsplit("/", 1)[0] + "/")
+                        for f in files], 4), len(files)),
+        (1037, 4, ints([f[1] for f in files], 4), len(files)),
+        (1030, 3, ints([f[2] for f in files], 2), len(files)),
+        (1028, 4, ints([f[3] for f in files], 4), len(files)),
+        (1036, 8, strings([f[4] for f in files]), len(files)),
+        (1035, 8, strings([f[5] for f in files]), len(files))]
 sig = header([])
 sig += b"\0" * (-len(sig) % 8)
+if arch == "src":
+    body = gzip.compress(payload, mtime=0)
+else:
+    body = subprocess.run(["zstd", "-c", "-q"], input=payload,
+                          capture_output=True,
+                          check=True).stdout
 rpm = (b"\xed\xab\xee\xdb" + b"\0" * 92 + sig
-       + header([(1124, b"cpio"), (1125, b"gzip")])
-       + gzip.compress(payload, mtime=0))
+       + header(tags) + body)
 sys.stdout.buffer.write(rpm)
 PYEOF
             ;;
@@ -4267,6 +4323,7 @@ run_driver_case unresolvable-early-dispatch fail "dispatched in this arm"
 run_driver_case metadata-query-fail fail "rpm meta missing"
 run_driver_case checksig-fail fail "rpm meta missing"
 run_driver_case payload-digest-lie fail "rpm payload missing"
+run_driver_case payload-missing-file fail "rpm payload missing"
 # Only the first two cases depend on permission denial
 # (chmod 000 evidence root can still read); the rest --
 # dangling links, hidden captures, malformed argv, lifecycle
@@ -6127,8 +6184,9 @@ for spec in "apk harness" "bogus FIXTURE_BACKEND" "rpm FIXTURE_TIER"; do
     [ ! -e "$tmp/standup-state" ] \
         || fail_test "stand-up provisioned state before refusing $1"
 done
-# Driver tool preflight: a deb run without zstd aborts as
-# tooling before package evidence, like arch. PATH carries
+# Driver tool preflight: a deb or rpm run without zstd
+# aborts as tooling before package evidence, like arch.
+# PATH carries
 # every system tool except zstd, plus the active python3
 # directory (run-harness requires python3 before zstd, so
 # a python3 outside /usr/bin and /bin must survive the
@@ -6143,12 +6201,14 @@ if command -v zstd >/dev/null; then
         ln -sf "$tool" "$tmp/no-zstd-bin/$(basename "$tool")" 2>/dev/null || true
     done
     rm -f "$tmp/no-zstd-bin/zstd"
-    if PATH="$tmp/no-zstd-bin" bash "$HARNESS_DIR/run-harness.sh" \
-        smoke deb >"$tmp/deb-zstd.out" 2>&1; then
-        fail_test "run-harness deb accepted a PATH without zstd"
-    fi
-    grep -q "zstd not found" "$tmp/deb-zstd.out" \
-        || fail_test "run-harness deb zstd preflight missing: $(cat "$tmp/deb-zstd.out")"
+    for backend in deb rpm; do
+        if PATH="$tmp/no-zstd-bin" bash "$HARNESS_DIR/run-harness.sh" \
+            smoke "$backend" >"$tmp/$backend-zstd.out" 2>&1; then
+            fail_test "run-harness $backend accepted a PATH without zstd"
+        fi
+        grep -q "zstd not found" "$tmp/$backend-zstd.out" \
+            || fail_test "run-harness $backend zstd preflight missing: $(cat "$tmp/$backend-zstd.out")"
+    done
 fi
 # Flatpak provisioning validates runtime specs through
 # rpmspec, so a flatpak run without it aborts as tooling

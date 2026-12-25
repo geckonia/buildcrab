@@ -4040,7 +4040,7 @@ enum WordForm {
 struct ArgWord<'t> {
     raw: String,
     form: WordForm,
-    kind: &'static str,
+    kind: &'t str,
     node: Option<tree_sitter::Node<'t>>,
 }
 
@@ -5419,7 +5419,7 @@ impl Scan<'_> {
         &self,
         raw: String,
         form: WordForm,
-        kind: &'static str,
+        kind: &'t str,
         node: Option<tree_sitter::Node<'t>>,
     ) -> Vec<ArgWord<'t>> {
         // An ANSI-C, translated, or literal default,
@@ -8972,7 +8972,7 @@ fn literal_declaration(source: &str) -> Result<LiteralDeclaration, BackendError>
         let mut arguments = Vec::new();
         for index in 0..node.named_child_count() {
             if node.field_name_for_named_child(index as u32) == Some("argument")
-                && let Some(child) = node.named_child(index)
+                && let Some(child) = node.named_child(index as u32)
             {
                 arguments.push(decode(&source[child.byte_range()]));
             }

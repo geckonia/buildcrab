@@ -1087,9 +1087,9 @@ job_timeout = int(job[0])
 steps = re.split(r"^      - ", text, flags=re.M)[1:]
 assert steps, "no steps parsed"
 # Matrix descriptor rows: one leg per include row, named
-# by its label; a step condition on matrix.unit or
-# matrix.backend selects the matching legs, anything else
-# matrix-shaped is unmodelled and fails here.
+# by its label; a step condition on matrix.unit and/or
+# matrix.backend selects the union of the matching legs,
+# anything else matrix-shaped is unmodelled and fails here.
 matrix_rows = []
 for row in re.findall(
         r"^          - backend: (\S+)\n"
@@ -1121,12 +1121,20 @@ for step in steps:
     cap = int(caps[0])
     cond_match = re.search(r"^        if: (.+)$", step, re.M)
     cond = cond_match.group(1) if cond_match else ""
-    backend_cond = re.search(r"matrix\.backend == '(\w+)'", cond)
-    if cond.strip() == "matrix.unit":
-        legs = unit_legs
-    elif backend_cond:
-        legs = tuple(backend_legs.get(backend_cond.group(1), ()))
-        assert legs, f"step {name}: no leg for {cond!r}"
+    backend_cond = re.fullmatch(
+        r"(matrix\.unit \|\| )?matrix\.backend == '(\w+)'",
+        cond.strip())
+    if cond.strip() == "matrix.unit" or backend_cond:
+        selected = set(unit_legs) if (
+            cond.strip() == "matrix.unit"
+            or backend_cond.group(1)) else set()
+        if backend_cond:
+            backend_selected = backend_legs.get(
+                backend_cond.group(2), ())
+            assert backend_selected, \
+                f"step {name}: no leg for {cond!r}"
+            selected.update(backend_selected)
+        legs = tuple(leg for leg in legs_all if leg in selected)
     elif "!matrix.gating" in cond:
         raise AssertionError(
             f"step {name}: report-only leg condition {cond!r}")
@@ -4536,7 +4544,7 @@ workflow = (
     harness / "../../.github/workflows/obs-harness.yml"
 ).read_text()
 install_rpm = workflow.split("- name: Install rpm", 1)[1]
-assert "if: matrix.backend == 'rpm'" in \
+assert "if: matrix.unit || matrix.backend == 'rpm'" in \
     install_rpm.split("- name:", 1)[0]
 assert 'pkgs="${{ matrix.evidence }}"' in workflow
 # The install step itself fails closed on empty evidence:
@@ -4607,7 +4615,11 @@ for _row in _rows:
 # row lands, with no sweep edit beside it.
 import fixture_model as _fm
 _backends = sorted(compare.BACKEND_DESCRIPTORS) + ["apk", "banana"]
-_variants = sorted(compare.FIXTURE_VARIANTS) + ["banana"]
+# x:tumbleweed: a colon-carrying variant is not the
+# tumbleweed variant; status, project, and identity
+# must all refuse it (no wildcard consumes the colon).
+_variants = sorted(compare.FIXTURE_VARIANTS) + \
+    ["banana", "x:tumbleweed"]
 _arches = sorted(_fm.MODELLED_ARCHES) + ["src", "banana", ""]
 for _backend in _backends:
     _projects = {}

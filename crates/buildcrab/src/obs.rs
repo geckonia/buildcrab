@@ -8861,14 +8861,23 @@ mod tests {
     }
 
     fn verdict_with_artifacts(artifacts: &[(&str, &str)]) -> Verdict {
+        verdict_with_artifact_metadata(
+            &artifacts
+                .iter()
+                .map(|(kind, path)| (*kind, *path, 8, ARTIFACT_SHA256))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn verdict_with_artifact_metadata(artifacts: &[(&str, &str, u64, &str)]) -> Verdict {
         let manifest = ArtifactManifest::new(
             artifacts
                 .iter()
-                .map(|(kind, path)| {
+                .map(|(kind, path, size, sha256)| {
                     ArtifactRef::new(*kind, *path)
                         .unwrap()
-                        .with_size_bytes(8)
-                        .with_sha256(ARTIFACT_SHA256)
+                        .with_size_bytes(*size)
+                        .with_sha256(*sha256)
                         .unwrap()
                 })
                 .collect(),
@@ -8933,7 +8942,14 @@ mod tests {
             chown.contains(&root.join(TOPDIR).join("APKS")),
             "APKS dir not recorded: {chown:?}"
         );
-        assert!(!root.join(TOPDIR).join("demo.log").exists());
+        // The unclaimed kind stays where it was collected:
+        // neither flat row (DEBS/APKS) claims it.
+        assert_eq!(
+            fs::read(root.join("usr/src/packages/OTHER/demo.log")).unwrap(),
+            b"artifact"
+        );
+        assert!(!root.join(TOPDIR).join("DEBS/demo.log").exists());
+        assert!(!root.join(TOPDIR).join("APKS/demo.log").exists());
     }
 
     #[test]
@@ -8977,19 +8993,34 @@ mod tests {
             "APKS dir not recorded: {chown:?}"
         );
         // Copy-over collision: last in manifest order wins.
+        // Distinct contents (each with its own manifest
+        // size/digest), so a skipped second copy or a
+        // first-wins collision leaves "artifact" behind
+        // and fails here.
         write_artifact(&root, "usr/src/packages/OTHER/a/demo.apk");
         let second = root.join("usr/src/packages/OTHER/b/demo.apk");
         fs::create_dir_all(second.parent().unwrap()).unwrap();
-        fs::write(&second, b"artifact").unwrap();
-        let verdict = verdict_with_artifacts(&[
-            ("apk", "usr/src/packages/OTHER/a/demo.apk"),
-            ("apk", "usr/src/packages/OTHER/b/demo.apk"),
+        fs::write(&second, b"second!!").unwrap();
+        let verdict = verdict_with_artifact_metadata(&[
+            (
+                "apk",
+                "usr/src/packages/OTHER/a/demo.apk",
+                8,
+                ARTIFACT_SHA256,
+            ),
+            (
+                "apk",
+                "usr/src/packages/OTHER/b/demo.apk",
+                8,
+                // sha256 of "second!!"
+                "6268b3e1917fa52e4dcd9aa74f266dc9a1f82123aa24e400c418d35eccbedbf4",
+            ),
         ]);
         let mut chown = Vec::new();
         stage_artifacts(&root, &verdict, &mut chown).unwrap();
         assert_eq!(
             fs::read(root.join(TOPDIR).join("APKS/demo.apk")).unwrap(),
-            b"artifact"
+            b"second!!"
         );
     }
 

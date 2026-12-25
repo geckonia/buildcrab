@@ -8,10 +8,6 @@
 # before the stack stand-up.
 set -euo pipefail
 
-# The binary rpm stub compresses with zstd unconditionally.
-command -v zstd >/dev/null 2>&1 \
-    || { echo "test-shims: zstd is required but not installed" >&2; exit 1; }
-
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
@@ -20,6 +16,10 @@ fail_test() {
     echo "test-shims: $*" >&2
     exit 1
 }
+
+# The binary rpm stub compresses with zstd unconditionally.
+command -v zstd >/dev/null 2>&1 \
+    || fail_test "zstd is required but not installed"
 
 # Fake stock engine: echoes argv, exits 7.
 cat > "$tmp/stock" <<'EOF'
@@ -6199,29 +6199,27 @@ done
 # restriction or the test fails the wrong prerequisite),
 # as the rpmspec restriction below does. The basename
 # skip and the rm still remove zstd wherever it lives.
-if command -v zstd >/dev/null; then
-    mkdir -p "$tmp/no-zstd-bin"
-    for tool in /usr/bin/* /bin/* \
-            "$(dirname "$(command -v python3)")"/*; do
-        [ "$(basename "$tool")" = zstd ] && continue
-        ln -sf "$tool" "$tmp/no-zstd-bin/$(basename "$tool")" 2>/dev/null || true
-    done
-    rm -f "$tmp/no-zstd-bin/zstd"
-    for backend in deb rpm; do
-        # The rpm preflight checks rpm/rpmspec before zstd:
-        # without them the run fails the wrong prerequisite.
-        if [ "$backend" = rpm ] && ! { command -v rpm >/dev/null \
-                && command -v rpmspec >/dev/null; }; then
-            continue
-        fi
-        if PATH="$tmp/no-zstd-bin" bash "$HARNESS_DIR/run-harness.sh" \
-            smoke "$backend" >"$tmp/$backend-zstd.out" 2>&1; then
-            fail_test "run-harness $backend accepted a PATH without zstd"
-        fi
-        grep -q "zstd not found" "$tmp/$backend-zstd.out" \
-            || fail_test "run-harness $backend zstd preflight missing: $(cat "$tmp/$backend-zstd.out")"
-    done
-fi
+mkdir -p "$tmp/no-zstd-bin"
+for tool in /usr/bin/* /bin/* \
+        "$(dirname "$(command -v python3)")"/*; do
+    [ "$(basename "$tool")" = zstd ] && continue
+    ln -sf "$tool" "$tmp/no-zstd-bin/$(basename "$tool")" 2>/dev/null || true
+done
+rm -f "$tmp/no-zstd-bin/zstd"
+for backend in deb rpm; do
+    # The rpm preflight checks rpm/rpmspec before zstd:
+    # without them the run fails the wrong prerequisite.
+    if [ "$backend" = rpm ] && ! { command -v rpm >/dev/null \
+            && command -v rpmspec >/dev/null; }; then
+        continue
+    fi
+    if PATH="$tmp/no-zstd-bin" bash "$HARNESS_DIR/run-harness.sh" \
+        smoke "$backend" >"$tmp/$backend-zstd.out" 2>&1; then
+        fail_test "run-harness $backend accepted a PATH without zstd"
+    fi
+    grep -q "zstd not found" "$tmp/$backend-zstd.out" \
+        || fail_test "run-harness $backend zstd preflight missing: $(cat "$tmp/$backend-zstd.out")"
+done
 # Flatpak provisioning validates runtime specs through
 # rpmspec, so a flatpak run without it aborts as tooling
 # before stack setup, like the zstd preflight.

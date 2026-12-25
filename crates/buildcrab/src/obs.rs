@@ -2539,6 +2539,22 @@ fn buildconfig_settings(
             vec![format!("{arch} {}", optflags.join(" ").replace("%%", "%"))],
         ));
     }
+    if build_type == BuildType::Flatpak {
+        // The flatpak base is the Tumbleweed rpm config:
+        // its macros are base-closure solver data with no
+        // flatpak consumer, and the identity proof reads
+        // the modelled tuple in
+        // flatpak_distro_from_buildconfig. The rpmmacros
+        // staging validation and the flattening/refusal
+        // checks below guard settings a backend applies;
+        // flatpak applies none, so ordinary base macros
+        // (image_package_conflicts, lua_pref,
+        // primary_python, continued definitions, ...)
+        // neither travel nor refuse.
+        // Target/Type/Binarytype agreement above still
+        // refuses.
+        return Ok(settings);
+    }
     config
         .macros
         .validate_rpmmacros()
@@ -11812,7 +11828,7 @@ Source: demo
         fs::write(
             &dist,
             "Type: flatpak\nBinaryType: rpm\nSupport: flatpak flatpak-builder\n\
-             Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%gcc_version 16\n%distribution buildcrab:stage2-flatpak\n:Macros\n",
+             Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%gcc_version 16\n%distribution buildcrab:stage2-flatpak\n%global image_package_conflicts !cmake-mini !systemd-mini\n%define lua_pref lua54\n%define primary_python python313\n%define modern_python %{primary_python} \\\ncontinued\n%_buildcrab_corpus 1\n:Macros\n",
         )
         .unwrap();
         let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
@@ -11983,10 +11999,6 @@ Source: demo
             (
                 "continued-arch-identity",
                 "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%arch_linux 1 \\\ncontinued\n:Macros\n",
-            ),
-            (
-                "continued-gcc-version",
-                "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%gcc_version 16 \\\ncontinued\n:Macros\n",
             ),
             (
                 "ccachetype-malformed",

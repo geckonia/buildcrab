@@ -2889,6 +2889,92 @@ done
 if grep -qxF '%_vendor arch-vendor' "$aux_config_body"; then
     fail_test "indented %endif auxiliary _config carries arch identity: $(cat "$aux_config_body")"
 fi
+# Identity inside a continuation body defines nothing:
+# a non-identity macro (or %dnl) whose body spells the
+# identity does not launder it into the auxiliary
+# config, and a top-level continuation body does not
+# satisfy the identity guard. Each refuses before any
+# PUT. Identity after a dropped body still travels.
+for continuation_case in non-identity dnl top-level; do
+    case "$continuation_case" in
+        non-identity)
+            printf '%s\n' \
+                'Prefer: pkg' \
+                'Macros:' \
+                '%not_identity foo \' \
+                '%suse_version 1699' \
+                '%is_opensuse 1' \
+                '%_vendor suse' \
+                ':Macros' > "$tmp/continuation.conf"
+            ;;
+        dnl)
+            printf '%s\n' \
+                'Prefer: pkg' \
+                'Macros:' \
+                '%dnl comment \' \
+                '%suse_version 1699' \
+                '%is_opensuse 1' \
+                '%_vendor suse' \
+                ':Macros' > "$tmp/continuation.conf"
+            ;;
+        top-level)
+            printf '%s\n' \
+                'Prefer: pkg' \
+                '%define foo bar \' \
+                '%suse_version 1699' \
+                'Macros:' \
+                '%is_opensuse 1' \
+                '%_vendor suse' \
+                ':Macros' > "$tmp/continuation.conf"
+            ;;
+    esac
+    export PROVISION_AUX_RESULT="$tmp/prov-aux-result"
+    set +e
+    run_provision_stub_raw smoke "$flatpak_result" \
+        "$tmp/prov-flatpak-continuation-$continuation_case" \
+        "$HARNESS_DIR" "$tmp/continuation.conf" x86_64 flatpak
+    bad_code=$?
+    set -e
+    unset PROVISION_AUX_RESULT
+    [ "$bad_code" -ne 0 ] \
+        || fail_test "$continuation_case continuation identity provision succeeded"
+    grep -qF 'carries no suse_version identity' \
+        "$tmp/prov-flatpak-continuation-$continuation_case.out" \
+        || fail_test "$continuation_case continuation failure is not the identity guard: $(cat "$tmp/prov-flatpak-continuation-$continuation_case.out")"
+    [ ! -e "$tmp/prov-flatpak-continuation-$continuation_case/count" ] \
+        || fail_test "$continuation_case continuation provision sent requests before failing"
+done
+printf '%s\n' \
+    'Prefer: pkg' \
+    'Macros:' \
+    '%not_identity foo \' \
+    'body-spelling-nothing' \
+    '%suse_version 1699' \
+    '%is_opensuse 1' \
+    '%_vendor suse' \
+    ':Macros' > "$tmp/continuation-after.conf"
+export PROVISION_AUX_RESULT="$tmp/prov-aux-result"
+set +e
+run_provision_stub_raw smoke "$flatpak_result" \
+    "$tmp/prov-flatpak-continuation-after" "$HARNESS_DIR" \
+    "$tmp/continuation-after.conf" x86_64 flatpak
+flatpak_code=$?
+set -e
+unset PROVISION_AUX_RESULT
+[ "$flatpak_code" -eq 0 ] \
+    || fail_test "identity after continuation provision failed: $(cat "$tmp/prov-flatpak-continuation-after.out")"
+aux_config_body="$(provision_body "$tmp/prov-flatpak-continuation-after" /source/buildcrab:stage2-flatpak-runtime/_config)" \
+    || fail_test "identity after continuation sent no auxiliary _config"
+for identity_line in \
+    '%suse_version 1699' \
+    '%is_opensuse 1' \
+    '%_vendor suse'; do
+    grep -qxF "$identity_line" "$aux_config_body" \
+        || fail_test "auxiliary _config drops identity $identity_line after continuation: $(cat "$aux_config_body")"
+done
+if grep -qxF 'body-spelling-nothing' "$aux_config_body"; then
+    fail_test "auxiliary _config carries continuation body: $(cat "$aux_config_body")"
+fi
 # A retained flatpak fixture whose auxiliary download
 # failed transiently recovers inside the auxiliary
 # wait: the wait requests the auxiliary recheck (and
@@ -7493,11 +7579,13 @@ proc = subprocess.run(
 assert proc.returncode != 0, proc
 assert "multiple --args" in proc.stderr, proc.stderr
 # A successful --file/--ro-bind-data rewrite with --perms
-# materialises the payload bytes at the mode, binds the
-# materialised path, and drops the --perms pair.
-for option, bind, mode in (
-    (b"--file", b"--bind", b"0640"),
-    (b"--ro-bind-data", b"--ro-bind", b"0600"),
+# materialises the payload bytes, binds the materialised
+# path read-only, and drops the --perms pair. --file
+# strips the mode's write bits: a writable bind would
+# leak sandbox writes into the materialised TMPDIR file.
+for option, bind, mode, want_mode in (
+    (b"--file", b"--ro-bind", b"0640", 0o440),
+    (b"--ro-bind-data", b"--ro-bind", b"0600", 0o600),
 ):
     payload_fd = os.open(payload, os.O_RDONLY)
     try:
@@ -7517,7 +7605,7 @@ for option, bind, mode in (
     try:
         assert materialised.read_bytes() == b"data"
         assert materialised.stat().st_mode & 0o7777 == \
-            int(mode, 8), oct(materialised.stat().st_mode)
+            want_mode, oct(materialised.stat().st_mode)
     finally:
         materialised.unlink()
 # A value spelling --perms is not the --perms option:
@@ -7533,7 +7621,7 @@ finally:
 fields = kept["bytes"].split(b"\0")
 assert fields[:3] == [b"--setenv", b"--perms", b"0644"], \
     kept["bytes"]
-assert fields[3] == b"--bind", kept["bytes"]
+assert fields[3] == b"--ro-bind", kept["bytes"]
 materialised = pathlib.Path(os.fsdecode(fields[4]))
 try:
     assert materialised.stat().st_mode & 0o7777 == 0o444, \
@@ -7738,7 +7826,7 @@ try:
     assert proc.returncode == 7, proc
     recorded = record.read_text()
     assert "'--args'" in recorded, recorded
-    assert "--bind" in recorded and "/dest" in recorded, \
+    assert "--ro-bind" in recorded and "/dest" in recorded, \
         recorded
     assert list(leak_dir.iterdir()) == [], \
         list(leak_dir.iterdir())

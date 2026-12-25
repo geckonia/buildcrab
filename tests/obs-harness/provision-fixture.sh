@@ -289,7 +289,7 @@ config_identity_values() {
         }' "$2"
 }
 # validate_config_identity <backend> <conf>: deb, arch,
-# and flatpak configs carry exactly their backend's
+# flatpak, and apk configs carry exactly their backend's
 # Type/BinaryType and no other; a second backend's
 # lines beside the wanted ones are another identity,
 # not a superset. The rpm config is the maintained
@@ -308,6 +308,7 @@ validate_config_identity() {
         deb) want_type=dsc; want_binary=deb ;;
         arch) want_type=arch; want_binary=arch ;;
         flatpak) want_type=flatpak; want_binary=rpm ;;
+        apk) want_type=apk; want_binary=apk ;;
         rpm) ;;
         *)
             echo "fixture config identity for unknown backend $1: $2" >&2
@@ -421,6 +422,7 @@ validate_fixture_config_identity() {
         deb) want_url=/trixie/ ;;
         arch) want_url=/core/os/"$ARCH"/ ;;
         flatpak) want_url=/tumbleweed/ ;;
+        apk) want_url=/v3.20/main/"$ARCH"/ ;;
     esac
     validate_config_identity "$FIXTURE_BACKEND" "$FIXTURE_CONF"
     if [ "$FIXTURE_BACKEND" = rpm ]; then

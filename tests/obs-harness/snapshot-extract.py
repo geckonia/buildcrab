@@ -453,6 +453,9 @@ def decompress_capped(name, data):
         make_decompressor = lzma.LZMADecompressor
     elif name.endswith(".bz2"):
         make_decompressor = bz2.BZ2Decompressor
+    elif name.endswith(".lzma"):
+        def make_decompressor():
+            return lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
     elif name.endswith(".tar"):
         if len(data) > MAX_EVIDENCE_BYTES:
             raise ExtractError(
@@ -1906,6 +1909,285 @@ def extract_flatpak(path):
     return meta, rows
 
 
+
+def _rpm_header_tags(data, offset, context):
+    """(tag -> (type, store offset, count), store, end offset).
+
+    One rpm header structure (signature or main): magic,
+    index count, and store size are bounded and the whole
+    structure must fit the file, or the package refuses
+    instead of slicing a payload out of header bytes.
+    """
+    if offset + 16 > len(data) or \
+            data[offset:offset + 3] != b"\x8e\xad\xe8":
+        raise ExtractError(f"{context} rpm header is malformed")
+    nindex = int.from_bytes(data[offset + 8:offset + 12], "big")
+    hsize = int.from_bytes(data[offset + 12:offset + 16], "big")
+    if nindex > 100000 or hsize > MAX_EVIDENCE_BYTES:
+        raise ExtractError(f"{context} rpm header is over bounds")
+    index_start = offset + 16
+    store_start = index_start + nindex * 16
+    end = store_start + hsize
+    if end > len(data):
+        raise ExtractError(f"{context} rpm header is truncated")
+    tags = {}
+    for index in range(nindex):
+        entry = data[index_start + index * 16:
+                     index_start + index * 16 + 16]
+        tag, kind, store_offset, count = (
+            int.from_bytes(entry[pos:pos + 4], "big")
+            for pos in (0, 4, 8, 12))
+        if tag in tags:
+            raise ExtractError(
+                f"{context} rpm header repeats tag {tag}")
+        tags[tag] = (kind, store_offset, count)
+    return tags, data[store_start:end], end
+
+
+def _rpm_tag_string(tags, store, tag, context):
+    if tag not in tags:
+        return None
+    kind, offset, count = tags[tag]
+    if kind != 6 or count != 1 or offset >= len(store):
+        raise ExtractError(
+            f"{context} rpm header tag {tag} is malformed")
+    end = store.find(b"\0", offset)
+    if end < 0:
+        raise ExtractError(
+            f"{context} rpm header tag {tag} is malformed")
+    try:
+        return store[offset:end].decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ExtractError(
+            f"{context} rpm header tag {tag} is not UTF-8"
+        ) from error
+
+
+def _cpio_entries(data, context):
+    """Payload entries by normalized path, or refusal.
+
+    Newc cpio only, bounded by the decompressed cap the
+    caller applied: entry count and name length are
+    capped, every header/data extent must fit, the
+    trailer must terminate the archive, and only zero
+    padding may follow it. Hardlink data rides one link;
+    the group is resolved by the caller.
+    """
+    entries = {}
+    offset = 0
+    while True:
+        if offset + 110 > len(data):
+            raise ExtractError(
+                f"{context} rpm payload cpio is truncated")
+        header = data[offset:offset + 110]
+        if header[:6] not in (b"070701", b"070702"):
+            raise ExtractError(
+                f"{context} rpm payload is not newc cpio")
+        try:
+            fields = [
+                int(header[6 + index * 8:14 + index * 8], 16)
+                for index in range(13)
+            ]
+        except ValueError as error:
+            raise ExtractError(
+                f"{context} rpm payload cpio header is "
+                "malformed") from error
+        (ino, mode, _uid, _gid, nlink, _mtime, size,
+         _devmajor, _devminor, rdevmajor, rdevminor,
+         namesize, _check) = fields
+        if namesize < 1 or namesize > 4096 or size > MAX_SIZE:
+            raise ExtractError(
+                f"{context} rpm payload cpio entry is over "
+                "bounds")
+        name_start = offset + 110
+        name_end = name_start + namesize
+        data_start = name_start + -(-(110 + namesize) // 4) * 4 \
+            - 110
+        data_end = data_start + size
+        if data_end > len(data):
+            raise ExtractError(
+                f"{context} rpm payload cpio is truncated")
+        raw_name = data[name_start:name_end]
+        if not raw_name.endswith(b"\0") or b"\0" in raw_name[:-1]:
+            raise ExtractError(
+                f"{context} rpm payload cpio name is malformed")
+        try:
+            name = raw_name[:-1].decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ExtractError(
+                f"{context} rpm payload cpio name is not "
+                "UTF-8") from error
+        offset = data_start + -(-size // 4) * 4
+        if name == "TRAILER!!!":
+            if any(data[offset:]):
+                raise ExtractError(
+                    f"{context} rpm payload cpio carries "
+                    "bytes after its trailer")
+            return entries
+        if len(entries) >= 100000:
+            raise ExtractError(
+                f"{context} rpm payload cpio carries too "
+                "many entries")
+        while name.startswith("./"):
+            name = name[2:]
+        if name in ("", "."):
+            continue
+        if any(ord(char) < 0x20 or ord(char) == 0x7F
+               for char in name):
+            raise ExtractError(
+                f"{context} rpm payload cpio name carries "
+                f"control characters: {name!r}")
+        if name in entries:
+            raise ExtractError(
+                f"{context} rpm payload cpio repeats {name!r}")
+        entries[name] = {
+            "ino": ino, "mode": mode, "nlink": nlink,
+            "size": size, "rdev": (rdevmajor, rdevminor),
+            "content": data[data_start:data_end],
+        }
+
+
+def verify_rpm_payload(path, dump_text):
+    """--dump rows verified against the payload content.
+
+    The dump digests are header claims: a crafted header
+    can name the stock digests over different payload
+    bytes and compare clean, unlike the other backends
+    whose payload digests are computed from content at
+    extraction. Decompress the payload under the evidence
+    cap, parse its cpio, and require the dump path set,
+    modes, sizes, symlink targets, device numbers, and
+    regular-file sha256 digests to match the content.
+    Header/payload digest consistency itself is rpm -K's
+    judgement in the driver; this is the file-digest
+    half no rpm query verifies.
+    """
+    context = f"{path.name!r}"
+    data = read_binary(path)
+    if len(data) < 96 or data[:4] != b"\xed\xab\xee\xdb":
+        raise ExtractError(f"{context} is not an rpm package")
+    _tags, _store, sig_end = _rpm_header_tags(data, 96, context)
+    # The signature header pads to an 8-byte boundary.
+    main_start = 96 + -(-(sig_end - 96) // 8) * 8
+    tags, store, payload_start = _rpm_header_tags(
+        data, main_start, context)
+    payload_format = _rpm_tag_string(tags, store, 1124, context)
+    if payload_format not in (None, "cpio"):
+        raise ExtractError(
+            f"{context} rpm payload format is not cpio: "
+            f"{payload_format!r}")
+    compressor = _rpm_tag_string(tags, store, 1125, context)
+    suffix = {
+        None: ".tar", "gzip": ".gz", "xz": ".xz",
+        "bzip2": ".bz2", "zstd": ".zst", "lzma": ".lzma",
+    }.get(compressor)
+    if suffix is None:
+        raise ExtractError(
+            f"{context} rpm payload compressor is not "
+            f"modelled: {compressor!r}")
+    if 5011 in tags:
+        kind, offset, count = tags[5011]
+        if kind != 4 or count != 1 or offset + 4 > len(store) \
+                or int.from_bytes(
+                    store[offset:offset + 4], "big",
+                    signed=True) != 8:
+            raise ExtractError(
+                f"{context} rpm file digest algorithm is "
+                "not sha256")
+    payload = decompress_capped(
+        f"{path.name}{suffix}", data[payload_start:])
+    entries = _cpio_entries(payload, context)
+    # Hardlink groups: data rides one link, every link
+    # carries the group size and digest in the dump.
+    groups = {}
+    for entry in entries.values():
+        if entry["nlink"] > 1 and \
+                entry["mode"] & 0o170000 == 0o100000:
+            groups.setdefault(entry["ino"], []).append(entry)
+    for group in groups.values():
+        bearing = [entry for entry in group if entry["size"]]
+        if len(bearing) > 1:
+            raise ExtractError(
+                f"{context} rpm payload hardlink group "
+                "carries data on multiple links")
+        content = bearing[0]["content"] if bearing else b""
+        for entry in group:
+            entry["content"] = content
+            entry["size"] = len(content)
+    rows = {}
+    for line in dump_text.splitlines():
+        fields = line.split()
+        if len(fields) != 11:
+            raise ExtractError(
+                f"{context} rpm dump row is malformed: "
+                f"{line!r}")
+        rows[fields[0]] = fields
+    if len(rows) != len(dump_text.splitlines()):
+        raise ExtractError(f"{context} rpm dump repeats a path")
+    # Dump paths are absolute for a binary rpm, relative
+    # source names for an SRPM; cpio names are relative
+    # either way.
+    expected = {}
+    for dump_path, fields in rows.items():
+        expected[dump_path.lstrip("/")] = (dump_path, fields)
+    if set(expected) != set(entries):
+        raise ExtractError(
+            f"{context} rpm dump paths do not match the "
+            f"payload: dump-only "
+            f"{sorted(set(expected) - set(entries))!r} "
+            f"payload-only "
+            f"{sorted(set(entries) - set(expected))!r}")
+    for name, entry in entries.items():
+        dump_path, fields = expected[name]
+        _path, size, _mtime, digest, mode, _owner, _group, \
+            _isconfig, _isdoc, rdev, symlink = fields
+        try:
+            dump_size = int(size)
+            dump_mode = int(mode, 8)
+            dump_rdev = int(rdev)
+        except ValueError as error:
+            raise ExtractError(
+                f"{context} rpm dump row is malformed: "
+                f"{dump_path!r}") from error
+        file_type = entry["mode"] & 0o170000
+        problems = []
+        if dump_mode != entry["mode"]:
+            problems.append("mode")
+        if file_type == 0o100000:
+            if dump_size != entry["size"]:
+                problems.append("size")
+            if digest != hashlib.sha256(
+                    entry["content"]).hexdigest():
+                problems.append("digest")
+            if symlink != "X" or dump_rdev != 0:
+                problems.append("link/rdev")
+        elif file_type == 0o120000:
+            try:
+                target = entry["content"].decode("utf-8")
+            except UnicodeDecodeError:
+                target = None
+            if target != symlink or dump_size != entry["size"]:
+                problems.append("symlink target")
+            if digest != "0" * 64:
+                problems.append("digest")
+        elif file_type in (0o020000, 0o060000):
+            major, minor = entry["rdev"]
+            makedev = ((major & 0xFFFFF000) << 32) \
+                | ((major & 0xFFF) << 8) \
+                | ((minor & 0xFFFFFF00) << 12) | (minor & 0xFF)
+            if dump_rdev != makedev or dump_size != 0:
+                problems.append("device")
+        elif file_type in (0o040000, 0o010000, 0o140000):
+            if dump_size != 0 or digest != "0" * 64:
+                problems.append("size/digest")
+        else:
+            problems.append(f"file type {file_type:o}")
+        if problems:
+            raise ExtractError(
+                f"{context} rpm dump row for {dump_path!r} "
+                f"does not match the payload content: "
+                f"{', '.join(problems)}")
+
 def extract(path):
     global _EXTRACTION_DEADLINE
     previous = _EXTRACTION_DEADLINE
@@ -2076,6 +2358,17 @@ def _lstat(path):
 
 
 def main(argv):
+    if len(argv) == 4 and argv[1] == "--verify-rpm":
+        binary, dump_out = Path(argv[2]), Path(argv[3])
+        try:
+            dump_text = decode_meta(
+                read_binary(dump_out),
+                f"{dump_out.name!r} rpm dump")
+            verify_rpm_payload(binary, dump_text)
+        except ExtractError as error:
+            print(f"snapshot-extract: {error}", file=sys.stderr)
+            return 1
+        return 0
     if len(argv) != 4:
         print(
             "usage: snapshot-extract.py <binary> <meta-out> <payload-out>",

@@ -934,6 +934,12 @@ for src_name, src_row in (
         ("payload-src-doc-row",
          "z.txt 6 1766000000 " + "d" * 64
          + " 0100644 root root 0 1 0 X\n"),
+        ("payload-src-owner-row",
+         "z.txt 6 1766000000 " + "d" * 64
+         + " 0100644 alice root 0 0 0 X\n"),
+        ("payload-src-group-row",
+         "z.txt 6 1766000000 " + "d" * 64
+         + " 0100644 root alice 0 0 0 X\n"),
 ):
     src_payload = {
         "buildcrab-hello-1.0-1.src.rpm": (
@@ -948,6 +954,23 @@ for src_name, src_row in (
         "rpm payload shape error",
         stock_overrides={"payload_by_name": src_payload},
     )
+run_case(
+    "payload-src-empty-spec",
+    {"payload_by_name": {
+        "buildcrab-hello-1.0-1.src.rpm": (
+            "buildcrab-hello.spec 0 1766000000 "
+            + "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            + " 0100644 root root 0 0 0 X\n"
+        )}},
+    False,
+    "rpm payload shape error",
+    stock_overrides={"payload_by_name": {
+        "buildcrab-hello-1.0-1.src.rpm": (
+            "buildcrab-hello.spec 0 1766000000 "
+            + "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            + " 0100644 root root 0 0 0 X\n"
+        )}},
+)
 run_case(
     "payload-zero-perms-rows",
     {"payload_by_name": zero_perms_payload},

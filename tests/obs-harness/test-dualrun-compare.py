@@ -4124,7 +4124,8 @@ for arch_case, mutation in (
     with tempfile.TemporaryDirectory() as arch_tmp:
         arch_dir = Path(arch_tmp)
         for name in ("dualrun-compare.py", "obs_model.py",
-                     "fixture_model.py", "postcheck_model.py"):
+                     "fixture_model.py", "postcheck_model.py",
+                     "tar_model.py"):
             shutil.copy(HERE / name, arch_dir / name)
         with open(arch_dir / "obs_model.py", "a",
                   encoding="utf-8") as handle:

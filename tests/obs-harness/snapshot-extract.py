@@ -1721,6 +1721,37 @@ def normalized_mtree_digest(content, context):
             lines.append(line)
             continue
         tokens = line.split()
+        shapes = {
+            "time": r"[0-9]{1,19}(\.[0-9]+)?",
+            "uid": r"[0-9]{1,19}",
+            "gid": r"[0-9]{1,19}",
+            "uname": r"[A-Za-z0-9_.-]+",
+            "gname": r"[A-Za-z0-9_.-]+",
+            "type": r"file|dir|link|char|block|fifo|socket",
+            "mode": r"[0-7]{3,4}",
+            "size": r"[0-9]{1,19}",
+            "sha256digest": r"[0-9a-f]{64}",
+            "nlink": r"[0-9]{1,19}",
+            "flags": r"[A-Za-z0-9_,-]+",
+            "link": r"[^\s\x00-\x1f\x7f]+",
+        }
+        if tokens[0] == "/unset":
+            # /unset names keywords bare (/unset uid gid,
+            # /unset all); key=value there is not the
+            # directive. The waived ownership names carry
+            # no build value, so the line compares as
+            # written; an unmodelled or repeated name
+            # refuses like any other unmodelled row.
+            names = tokens[1:]
+            if not names or len(set(names)) != len(names) \
+                    or any(name not in shapes and name != "all"
+                           for name in names):
+                raise ExtractError(
+                    f"{context} .MTREE row is not modelled: "
+                    f"{line!r}"
+                )
+            lines.append(" ".join(tokens))
+            continue
         # Dropped fields/rows are shape-validated before
         # dropping, like every other waiver: a garbage
         # time=/uid= value or a malformed dropped row is
@@ -1733,27 +1764,16 @@ def normalized_mtree_digest(content, context):
                     f"{context} .MTREE row repeats {key!r}: "
                     f"{line!r}")
             seen_keys.add(key)
-            shapes = {
-                "time": r"[0-9]{1,19}(\.[0-9]+)?",
-                "uid": r"[0-9]{1,19}",
-                "gid": r"[0-9]{1,19}",
-                "type": r"file|dir|link|char|block|fifo|socket",
-                "mode": r"[0-7]{3,4}",
-                "size": r"[0-9]{1,19}",
-                "sha256digest": r"[0-9a-f]{64}",
-                "nlink": r"[0-9]{1,19}",
-                "flags": r"[A-Za-z0-9_,-]+",
-                "link": r"[^\s\x00-\x1f\x7f]+",
-            }
             if equals != "=" or key not in shapes \
                     or not re.fullmatch(shapes[key], value):
                 raise ExtractError(
                     f"{context} .MTREE row is not modelled: "
                     f"{line!r}"
                 )
-        if tokens[0] in ("/set", "/unset"):
+        if tokens[0] == "/set":
             kept = [token for token in tokens
-                    if not token.startswith(("uid=", "gid="))]
+                    if not token.startswith(
+                        ("uid=", "gid=", "uname=", "gname="))]
             lines.append(" ".join(kept))
             continue
         if not tokens[0].startswith("./"):
@@ -1769,7 +1789,8 @@ def normalized_mtree_digest(content, context):
             continue
         kept = [token for token in tokens
                 if not token.startswith(
-                    ("time=", "uid=", "gid="))]
+                    ("time=", "uid=", "gid=", "uname=",
+                     "gname="))]
         rows += 1
         lines.append(" ".join(kept))
     if not lines or lines[0] != "#mtree" or not rows:
@@ -2129,6 +2150,106 @@ def _rpm_tag_string(tags, store, tag, context):
         ) from error
 
 
+def _rpm_tag_strings(tags, store, tag, context):
+    if tag not in tags:
+        return None
+    kind, offset, count = tags[tag]
+    if kind not in (6, 8, 9) or count > 100000 \
+            or offset > len(store):
+        raise ExtractError(
+            f"{context} rpm header tag {tag} is malformed")
+    values = []
+    pos = offset
+    for _index in range(count):
+        end = store.find(b"\0", pos)
+        if end < 0:
+            raise ExtractError(
+                f"{context} rpm header tag {tag} is malformed")
+        try:
+            values.append(store[pos:end].decode("utf-8"))
+        except UnicodeDecodeError as error:
+            raise ExtractError(
+                f"{context} rpm header tag {tag} is not UTF-8"
+            ) from error
+        pos = end + 1
+    return values
+
+
+def _rpm_tag_ints(tags, store, tag, context, kinds):
+    if tag not in tags:
+        return None
+    kind, offset, count = tags[tag]
+    width = {3: 2, 4: 4, 5: 8}.get(kind)
+    if kind not in kinds or width is None or count > 100000 \
+            or offset + count * width > len(store):
+        raise ExtractError(
+            f"{context} rpm header tag {tag} is malformed")
+    return [
+        int.from_bytes(
+            store[offset + index * width:
+                  offset + (index + 1) * width], "big")
+        for index in range(count)
+    ]
+
+
+def _rpm_header_files(tags, store, context):
+    """Header file list by normalized path, or None.
+
+    BASENAMES/DIRNAMES/DIRINDEXES (or the legacy
+    FILENAMES) name every file the header claims,
+    FILEFLAGS marks %ghost paths (flag 64) that ride
+    the dump but not the payload, and the mode/size/
+    link/digest arrays are the ghost metadata evidence
+    the dump row is judged against. A partial or
+    inconsistent list refuses instead of guessing
+    which dump-only paths are ghosts.
+    """
+    basenames = _rpm_tag_strings(tags, store, 1117, context)
+    if basenames is None:
+        paths = _rpm_tag_strings(tags, store, 1027, context)
+        if paths is None:
+            return None
+    else:
+        dirnames = _rpm_tag_strings(tags, store, 1118, context)
+        dirindexes = _rpm_tag_ints(
+            tags, store, 1116, context, (4,))
+        if dirnames is None or dirindexes is None \
+                or len(dirindexes) != len(basenames):
+            raise ExtractError(
+                f"{context} rpm header file list is malformed")
+        paths = []
+        for basename, index in zip(basenames, dirindexes):
+            if index >= len(dirnames):
+                raise ExtractError(
+                    f"{context} rpm header file list is "
+                    "malformed")
+            paths.append(dirnames[index] + basename)
+    arrays = {
+        "flags": _rpm_tag_ints(tags, store, 1037, context, (4,)),
+        "mode": _rpm_tag_ints(tags, store, 1030, context, (3,)),
+        "size": _rpm_tag_ints(tags, store, 1028, context, (4,)),
+        "link": _rpm_tag_strings(tags, store, 1036, context),
+        "digest": _rpm_tag_strings(tags, store, 1035, context),
+    }
+    for values in arrays.values():
+        if values is not None and len(values) != len(paths):
+            raise ExtractError(
+                f"{context} rpm header file list is malformed")
+    files = {}
+    for index, path in enumerate(paths):
+        key = path.lstrip("/")
+        if not key or key in files or any(
+                ord(char) < 0x20 or ord(char) == 0x7F
+                for char in key):
+            raise ExtractError(
+                f"{context} rpm header file list is malformed")
+        files[key] = {
+            name: values[index] if values is not None else None
+            for name, values in arrays.items()
+        }
+    return files
+
+
 def _cpio_entries(data, context):
     """Payload entries by normalized path, or refusal.
 
@@ -2256,6 +2377,10 @@ def verify_rpm_payload(path, dump_text):
     cap, parse its cpio, and require the dump path set,
     modes, sizes, symlink targets, device numbers, and
     regular-file sha256 digests to match the content.
+    %ghost paths (FILEFLAGS 64) ride the dump but not
+    the payload: their dump metadata is judged against
+    the header file list instead, and every non-ghost
+    dump path must still be in the payload.
     Header/payload digest consistency itself is rpm -K's
     judgement in the driver; this is the file-digest
     half no rpm query verifies.
@@ -2333,13 +2458,68 @@ def verify_rpm_payload(path, dump_text):
                 f"{context} rpm dump paths collide after "
                 f"normalization: {dump_path!r}")
         expected[key] = (dump_path, fields)
-    if set(expected) != set(entries):
+    header_files = _rpm_header_files(tags, store, context)
+    if header_files is not None \
+            and set(header_files) != set(expected):
+        raise ExtractError(
+            f"{context} rpm dump paths do not match the "
+            f"header file list: dump-only "
+            f"{sorted(set(expected) - set(header_files))!r} "
+            f"header-only "
+            f"{sorted(set(header_files) - set(expected))!r}")
+    ghosts = {
+        name for name, info in (header_files or {}).items()
+        if info["flags"] is not None and info["flags"] & 64
+    }
+    if set(expected) - ghosts != set(entries):
         raise ExtractError(
             f"{context} rpm dump paths do not match the "
             f"payload: dump-only "
-            f"{sorted(set(expected) - set(entries))!r} "
+            f"{sorted(set(expected) - ghosts - set(entries))!r} "
             f"payload-only "
-            f"{sorted(set(entries) - set(expected))!r}")
+            f"{sorted(set(entries) - (set(expected) - ghosts))!r}")
+    for name in sorted(ghosts):
+        dump_path, fields = expected[name]
+        info = header_files[name]
+        _path, size, _mtime, digest, mode, _owner, _group, \
+            _isconfig, _isdoc, rdev, symlink = fields
+        try:
+            dump_size = int(size)
+            dump_mode = int(mode, 8)
+            dump_rdev = int(rdev)
+        except ValueError as error:
+            raise ExtractError(
+                f"{context} rpm dump row is malformed: "
+                f"{dump_path!r}") from error
+        problems = []
+        file_type = dump_mode & 0o170000
+        if file_type == 0o120000:
+            if symlink == "X" or dump_size != len(
+                    symlink.encode("utf-8")):
+                problems.append("symlink target")
+        elif file_type in (0o100000, 0o040000):
+            if dump_size != 0 or symlink != "X":
+                problems.append("size/link")
+        else:
+            problems.append(f"file type {file_type:o}")
+        if digest != "0" * 64 or dump_rdev != 0:
+            problems.append("digest/rdev")
+        if info["mode"] is not None \
+                and info["mode"] != dump_mode:
+            problems.append("header mode")
+        if info["size"] is not None \
+                and info["size"] != dump_size:
+            problems.append("header size")
+        if info["link"] is not None \
+                and (info["link"] or "X") != symlink:
+            problems.append("header link")
+        if info["digest"] not in (None, "", "0" * 64):
+            problems.append("header digest")
+        if problems:
+            raise ExtractError(
+                f"{context} rpm ghost dump row for "
+                f"{dump_path!r} is not modelled metadata: "
+                f"{', '.join(problems)}")
     for name, entry in entries.items():
         dump_path, fields = expected[name]
         _path, size, _mtime, digest, mode, _owner, _group, \

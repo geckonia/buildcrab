@@ -111,21 +111,28 @@ jobs:
       # forms, driver arm/freshness/capture correlation against
       # stubs, and the dual-run comparator against fabricated
       # snapshots. Fail before the stack stand-up.
-      - name: Install rpm
-        # Unit tests and the rpm leg only: an rpm
+      - name: Install rpm and zstd
+        # Unit tests and the rpm leg only: an rpm/zstd
         # installation failure must not block the
         # unrelated backend legs (flatpak installs rpm
         # with its evidence tools, where its runtime
-        # spec identity is judged by rpmspec).
+        # spec identity is judged by rpmspec). The driver
+        # stub generates zstd binary rpms and the rpm
+        # payload verification shells to zstd.
         if: matrix.backend == 'rpm'
         timeout-minutes: 5
         run: |
-          if ! command -v rpm >/dev/null; then
+          missing=()
+          for pkg in rpm zstd; do
+            command -v "$pkg" >/dev/null || missing+=("$pkg")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
             sudo apt-get -o Acquire::Retries=3 update
-            sudo apt-get -o Acquire::Retries=3 install -y rpm
+            sudo apt-get -o Acquire::Retries=3 install -y "${missing[@]}"
           fi
           rpm --version
           rpmspec --version
+          zstd --version
       - name: Run shim and driver unit tests
         # The driver stub cases run the full arm sequence
         # per case; the suite takes over five minutes on a
@@ -141,14 +148,15 @@ jobs:
           shellcheck tests/obs-harness/*.sh
           python3 tests/obs-harness/corpus/deb/make-dsc.py --check
           python3 tests/obs-harness/corpus/arch/check-srcinfo.py --check
-      # Snapshot evidence tools per backend: rpm queries,
+      # Snapshot evidence tools per backend: rpm queries
+      # plus zstd for binary rpm payload verification,
       # zstd for .pkg.tar.zst (and zstd-compressed .deb
       # members), flatpak+ostree for bundle import.
       - name: Install evidence tools
         timeout-minutes: 5
         run: |
           case "${{ matrix.backend }}" in
-            rpm) pkgs="rpm" ;;
+            rpm) pkgs="rpm zstd" ;;
             deb|arch) pkgs="zstd" ;;
             flatpak) pkgs="flatpak ostree rpm" ;;
           esac

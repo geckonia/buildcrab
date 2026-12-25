@@ -1851,7 +1851,9 @@ try:
     # row, and a ghost shipped in the payload refuse.
     ghost_target = "/etc/alternatives/hello.so.1"
     ghost_dump = dump + (
-        "/usr/share/hello/ghost 0 1766000000 " + "0" * 64
+        "/usr/share/hello/ghost 11 1766000000 " + "0" * 64
+        + " 0100644 root root 0 0 0 X\n"
+        "/usr/share/hello/ghost-attr 0 1766000000 " + "0" * 64
         + " 0100000 root root 0 0 0 X\n"
         f"/usr/lib/hello.so.1 {len(ghost_target)} 1766000000 "
         + "0" * 64
@@ -1862,7 +1864,9 @@ try:
          hashlib.sha256(hello).hexdigest()),
         ("/usr/share/hello/link", 0, 0o120777, 9,
          "hello.txt", ""),
-        ("/usr/share/hello/ghost", 64, 0o100000, 0, "", ""),
+        ("/usr/share/hello/ghost", 64, 0o100644, 11, "", ""),
+        ("/usr/share/hello/ghost-attr", 64, 0o100000, 0,
+         "", ""),
         ("/usr/lib/hello.so.1", 64, 0o120777,
          len(ghost_target), ghost_target, ""),
     ]
@@ -1892,10 +1896,13 @@ try:
     rpm_path.write_bytes(rpm_bytes(payload, files=ghost_files))
     for bad_ghost, want in (
             (ghost_dump.replace(
-                "/usr/share/hello/ghost 0 ",
+                "/usr/share/hello/ghost 11 ",
                 "/usr/share/hello/ghost 3 "), "ghost"),
             (ghost_dump.replace(
-                "0100000 root", "0100644 root"), "ghost"),
+                "/usr/share/hello/ghost-attr 0 1766000000 "
+                + "0" * 64 + " 0100000",
+                "/usr/share/hello/ghost-attr 0 1766000000 "
+                + "0" * 64 + " 0100644"), "ghost"),
             (ghost_dump.replace(
                 ghost_target, "/etc/alternatives/other.so.1"),
              "ghost"),

@@ -3043,11 +3043,22 @@ def payload_problems_and_rows(text, filename, package):
                 and (
                     symlink != "X"
                     or rdev != "0"
-                    or perms == 0
-                    or (size_value == 0 and digest != EMPTY_SHA256)
+                    # A %ghost regular row carries the zero
+                    # digest at any size (buildroot size in
+                    # the dump, no payload content; an
+                    # %attr-only ghost is size 0, mode
+                    # 0100000). The driver's header-FILEFLAGS
+                    # verifier anchors the ghost marking;
+                    # here the zero-digest regular shape is
+                    # modelled evidence, compared as written.
+                    or (perms == 0 and digest != "0" * 64)
+                    or (
+                        size_value == 0
+                        and digest not in (EMPTY_SHA256, "0" * 64)
+                    )
                     or (
                         size_value not in (None, 0)
-                        and digest in ("0" * 64, EMPTY_SHA256)
+                        and digest == EMPTY_SHA256
                     )
                 )
             )

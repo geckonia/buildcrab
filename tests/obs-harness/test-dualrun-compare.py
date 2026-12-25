@@ -12,6 +12,7 @@ the obs-harness CI job before the stack stand-up; no OBS
 needed.
 """
 
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -5288,6 +5289,279 @@ try:
     )
     _package, diffs = compare_mod.compare(stock, engine, backend="deb")
     assert any("wrote markers" in d for d in diffs), diffs
+    def sparse_record(keyword, value):
+        record = f"{keyword}={value}\n".encode()
+        length = len(record) + 2
+        while len(str(length)) + 1 + len(record) != length:
+            length = len(str(length)) + 1 + len(record)
+        return f"{length} ".encode() + record
+    def raw_header(name, size, typeflag):
+        info = tarfile.TarInfo(name)
+        info.size = size
+        info.type = typeflag
+        return info.tobuf(tarfile.USTAR_FORMAT)
+    def pax_raw(records, typeflag):
+        info = tarfile.TarInfo("pax")
+        info.type = typeflag
+        info.size = len(records)
+        return info.tobuf(tarfile.USTAR_FORMAT) + records \
+            + b"\x00" * (-len(records) % 512)
+    sparse_records = b"".join(
+        sparse_record(keyword, value)
+        for keyword, value in (
+            ("GNU.sparse.major", "1"),
+            ("GNU.sparse.minor", "0"),
+            ("GNU.sparse.name", "top/sparse"),
+            ("GNU.sparse.realsize", "1")))
+    comment_records = sparse_record(
+        "comment", "x\n99 size=1024")
+    comment_pax = tarfile.TarInfo("pax")
+    comment_pax.type = tarfile.XHDTYPE
+    comment_pax.size = len(comment_records)
+    comment_raw = comment_pax.tobuf(tarfile.USTAR_FORMAT) \
+        + comment_records \
+        + b"\x00" * (-len(comment_records) % 512)
+    arabic_size = "\u0661\u0660\u0662\u0664"
+    # _ccache.tar extended-header metadata is capped
+    # before materialization, longlink included: a
+    # 70MB GNU longlink is a named problem, not a clean
+    # archive with a huge allocation behind it.
+    snap_dir = tmp / "ccache-snap"
+    (snap_dir / "files").mkdir(parents=True)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w",
+                      format=tarfile.GNU_FORMAT) as archive:
+        info = tarfile.TarInfo(".build.ccache.type")
+        info.size = 8
+        info.mode = 0o644
+        archive.addfile(info, io.BytesIO(b"sccache\n"))
+        link = tarfile.TarInfo("entry-link")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "x" * (70 * 1024 * 1024)
+        link.mode = 0o777
+        archive.addfile(link)
+        info = tarfile.TarInfo("entry")
+        info.size = 1
+        info.mode = 0o644
+        archive.addfile(info, io.BytesIO(b"x"))
+    (snap_dir / "files" / "_ccache.tar").write_bytes(buf.getvalue())
+    problems = compare_mod.ccache_archive_problems(
+        {"binaries": ["_ccache.tar"], "dir": snap_dir})
+    assert any("metadata is over" in problem
+               for problem in problems), problems
+    # Header recognition matches tarfile acceptance: a
+    # base-256 checksum field does not hide a longlink
+    # header from the metadata cap, a sparse entry is
+    # refused at its header, and one extended header
+    # over the per-header cap (tiny-record parse
+    # amplification) is refused before its payload.
+    def ccache_problems(data):
+        (snap_dir / "files" / "_ccache.tar").write_bytes(data)
+        return compare_mod.ccache_archive_problems(
+            {"binaries": ["_ccache.tar"], "dir": snap_dir})
+    raw = bytearray(buf.getvalue())
+    # Re-encode the longlink header checksum base-256:
+    # find its header block by the GNU longlink name.
+    offset = raw.find(b"././@LongLink")
+    assert offset >= 0
+    block = bytearray(raw[offset:offset + 512])
+    block[148:156] = b" " * 8
+    checksum = sum(block)
+    block[148:156] = b"\x80" + checksum.to_bytes(7, "big")
+    raw[offset:offset + 512] = block
+    problems = ccache_problems(bytes(raw))
+    assert any("metadata is over" in problem
+               for problem in problems), problems
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w",
+                      format=tarfile.GNU_FORMAT) as archive:
+        info = tarfile.TarInfo(".build.ccache.type")
+        info.size = 8
+        info.mode = 0o644
+        archive.addfile(info, io.BytesIO(b"sccache\n"))
+        sparse = tarfile.TarInfo("sparse-entry")
+        sparse.type = tarfile.GNUTYPE_SPARSE
+        sparse.size = 1
+        sparse.mode = 0o644
+        archive.addfile(sparse, io.BytesIO(b"x"))
+    # Trailing garbage or a concatenated archive after
+    # the end blocks is broken evidence, as on the
+    # source-tarball path.
+    clean_buf = io.BytesIO()
+    with tarfile.open(fileobj=clean_buf, mode="w") as archive:
+        info = tarfile.TarInfo(".build.ccache.type")
+        info.size = 8
+        info.mode = 0o644
+        archive.addfile(info, io.BytesIO(b"sccache\n"))
+        info = tarfile.TarInfo("entry")
+        info.size = 1
+        info.mode = 0o644
+        archive.addfile(info, io.BytesIO(b"x"))
+    assert ccache_problems(clean_buf.getvalue()) == []
+    for tail in (b"GARBAGE", clean_buf.getvalue()):
+        problems = ccache_problems(clean_buf.getvalue() + tail)
+        assert any("trailing garbage" in problem
+                   for problem in problems), problems
+    # A partial garbage block, or no terminator at all,
+    # is not a clean end either.
+    members = clean_buf.getvalue()[:2048]
+    for tail in (b"G" * 200, b"G" * 511, b"\x00" * 200 + b"G" * 100,
+                 b""):
+        problems = ccache_problems(members + tail)
+        assert any("invalid header" in problem
+                   for problem in problems), (tail[:8], problems)
+    problems = ccache_problems(buf.getvalue())
+    assert any("sparse-encoded" in problem
+               for problem in problems), problems
+    # The ccache reader walks no offsets (tarfile seeks,
+    # every header block crosses it), so a global or
+    # non-ASCII size desyncing the source/snapshot
+    # walks does not hide a sparse member from it.
+    marker = raw_header(
+        ".build.ccache.type", 8, tarfile.REGTYPE) \
+        + b"sccache\n" + b"\x00" * 504
+    sparse_pax_raw = pax_raw(
+        sparse_records, tarfile.XHDTYPE) \
+        + raw_header("top/sparse", 4, tarfile.REGTYPE) \
+        + b"data" + b"\x00" * 508
+    for prefix in (
+            pax_raw(sparse_record("size", "0"),
+                    tarfile.XGLTYPE)
+            + comment_raw
+            + raw_header("entry", 1024, tarfile.REGTYPE),
+            pax_raw(sparse_record("size", arabic_size),
+                    tarfile.XHDTYPE)
+            + raw_header("entry", 0, tarfile.REGTYPE)
+            + b"x" * 1024,
+    ):
+        problems = ccache_problems(
+            marker + prefix + sparse_pax_raw + b"\x00" * 1024)
+        assert any("sparse-encoded" in problem
+                   for problem in problems), problems
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w",
+                      format=tarfile.PAX_FORMAT) as archive:
+        info = tarfile.TarInfo(".build.ccache.type")
+        info.size = 8
+        info.mode = 0o644
+        info.pax_headers = {"comment": "x" * (2 * 1024 * 1024)}
+        archive.addfile(info, io.BytesIO(b"sccache\n"))
+        info = tarfile.TarInfo("entry")
+        info.size = 1
+        info.mode = 0o644
+        archive.addfile(info, io.BytesIO(b"x"))
+    problems = ccache_problems(buf.getvalue())
+    assert any("metadata is over" in problem
+               for problem in problems), problems
+    # A negative signed checksum encoded 0xff base-256
+    # (tarfile nti semantics) does not hide an extended
+    # header from the cap, and GNU.sparse PAX records
+    # are refused as the payload is read, before any
+    # sparse map in the data area is consumed.
+    raw = bytearray(buf.getvalue())
+    offset = next(
+        index for index in range(0, len(raw) - 512, 512)
+        if raw[index + 156:index + 157] == b"x")
+    block = bytearray(raw[offset:offset + 512])
+    block[265:329] = bytes([128]) * 64
+    block[345:500] = bytes([128]) * 155
+    block[148:156] = b" " * 8
+    signed = sum(
+        byte if byte < 128 else byte - 256
+        for byte in block[:148] + block[156:512]) + 8 * 0x20
+    assert signed < 0, signed
+    block[148:156] = b"\xff" + (256 ** 7 + signed).to_bytes(
+        7, "big")
+    raw[offset:offset + 512] = block
+    problems = ccache_problems(bytes(raw))
+    assert any("metadata is over" in problem
+               for problem in problems), problems
+    records = b""
+    for keyword, value in (
+            ("GNU.sparse.major", "1"), ("GNU.sparse.minor", "0"),
+            ("GNU.sparse.name", "sparse-entry"),
+            ("GNU.sparse.realsize", "1")):
+        record = f"{keyword}={value}\n".encode()
+        length = len(record) + 2
+        while len(str(length)) + 1 + len(record) != length:
+            length = len(str(length)) + 1 + len(record)
+        records += f"{length} ".encode() + record
+    sparse_map = b"300000\n" + b"0\n1\n" * 300000
+    pax_info = tarfile.TarInfo("pax")
+    pax_info.type = tarfile.XHDTYPE
+    pax_info.size = len(records)
+    member = tarfile.TarInfo("sparse-entry")
+    member.size = len(sparse_map) + 1
+    member.mode = 0o644
+    raw = pax_info.tobuf(tarfile.USTAR_FORMAT) + records
+    raw += b"\x00" * (-len(records) % 512)
+    raw += member.tobuf(tarfile.USTAR_FORMAT)
+    raw += sparse_map + b"x"
+    raw += b"\x00" * (-(len(sparse_map) + 1) % 512)
+    raw += b"\x00" * 1024
+    problems = ccache_problems(raw)
+    assert any("sparse-encoded" in problem
+               for problem in problems), problems
+    # Payload refusal pins before map consumption: the
+    # same sparse records with no following member or
+    # map still refuse sparse-encoded, where a post-yield
+    # check alone would report an unreadable tar.
+    raw = pax_info.tobuf(tarfile.USTAR_FORMAT) + records
+    raw += b"\x00" * (-len(records) % 512)
+    raw += b"\x00" * 1024
+    problems = ccache_problems(raw)
+    assert any("sparse-encoded" in problem
+               for problem in problems), problems
+    # Whitespace tarfile nti strips (0x1c-0x1f) does not
+    # hide an extended header: checksum and size fields
+    # prefixed with it still refuse over the cap.
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w",
+                      format=tarfile.PAX_FORMAT) as archive:
+        info = tarfile.TarInfo(".build.ccache.type")
+        info.size = 8
+        info.mode = 0o644
+        info.pax_headers = {"comment": "x" * (2 * 1024 * 1024)}
+        archive.addfile(info, io.BytesIO(b"sccache\n"))
+    for field_slice in (slice(148, 156), slice(124, 136)):
+        raw = bytearray(buf.getvalue())
+        offset = next(
+            index for index in range(0, len(raw) - 512, 512)
+            if raw[index + 156:index + 157] == b"x")
+        block = bytearray(raw[offset:offset + 512])
+        field = bytes(block[field_slice]).lstrip(b"0")
+        block[field_slice] = b"\x1c" + field.rjust(
+            field_slice.stop - field_slice.start - 1, b"0")
+        block[148:156] = b" " * 8
+        checksum = sum(block)
+        if field_slice.start != 148:
+            block[148:156] = f"{checksum:06o}\x00 ".encode()
+        else:
+            field = f"{checksum:o}".encode()
+            block[148:156] = b"\x1c" + field.rjust(7, b"0")
+        raw[offset:offset + 512] = block
+        problems = ccache_problems(bytes(raw))
+        assert any("metadata is over" in problem
+                   for problem in problems), (
+            field_slice, problems)
+    # Many small extended headers are legitimate cache
+    # shape: 2100 long-path entries stay clean under
+    # the cumulative metadata bound.
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w",
+                      format=tarfile.PAX_FORMAT) as archive:
+        info = tarfile.TarInfo(".build.ccache.type")
+        info.size = 8
+        info.mode = 0o644
+        archive.addfile(info, io.BytesIO(b"sccache\n"))
+        for index in range(2100):
+            info = tarfile.TarInfo(
+                "cache/" + "d" * 180 + f"/entry{index}")
+            info.size = 1
+            info.mode = 0o644
+            archive.addfile(info, io.BytesIO(b"x"))
+    problems = ccache_problems(buf.getvalue())
+    assert not problems, problems
 finally:
     shutil.rmtree(tmp)
 

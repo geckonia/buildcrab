@@ -20,6 +20,7 @@ buildcrab is the Rust build engine replacing obs-build: prepare a minimal contai
 
 - The core carries no distro assumptions: version constraints, architecture names, distro identifiers, and output kinds are opaque strings the backend owns. Distro-specific environment preparation belongs to the backend, not the core.
 - A format is claimed only when its backend's dual-run corpus is clean; unsupported fails loudly, never silently.
+- Dev validation is fixture/unit, gate at most 5 minutes. Corpus is weekly/on-demand integration evidence, not a per-change gate. Variants are parameterised rows sharing one corpus.
 - Detection returns a backend only for a unique match; ambiguity is surfaced for explicit selection, never resolved by registration or id order.
 - Observability: stages time themselves through `buildcrab-core::metrics`, events count by backend/result; a new stage or backend records counters in the same change.
 

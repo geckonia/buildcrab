@@ -24,11 +24,11 @@
 # <package>/ as before, so run one backend at a time and
 # read its report before the next overwrites it.
 #
-# Smoke is the CI tier (every PR/push, engine mode): three
+# Smoke is the CI tier (weekly, engine mode): three
 # tiny packages covering the success, failure, and
 # no-dispatch shapes, proving harness wiring and the claimed
 # engine in minutes. Full is the local
-# promotion-evidence tier: run on demand or nightly on a local
+# promotion-evidence tier: run on demand or weekly on a local
 # box (parallel cargo build, warm download-on-demand and
 # container caches), never in CI. Neither tier is opt-in: a
 # tier that cannot run fails, it never skips. Both write

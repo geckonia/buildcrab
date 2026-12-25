@@ -1,7 +1,6 @@
 #!/bin/sh
 # Live e2e suite: real recipes, official builders, podman.
-# CI runs this on every pull request (smoke tier) and on a
-# schedule (full corpus). See docs/e2e.md.
+# CI runs this weekly and on demand. See docs/e2e.md.
 # Usage: scripts/e2e-live.sh [exact-test-name...]
 #
 # Named cases are validated against the ignored test list

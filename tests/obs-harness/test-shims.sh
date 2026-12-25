@@ -2085,7 +2085,7 @@ case "$payload_out" in
 esac
 set +e
 # shellcheck disable=SC2086
-payload_out="$(printf '%s' "$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-c' code='succeeded'/><status package='buildcrab-python' code='succeeded'/></result></resultlist>" | DOD_ALLOWED_PACKAGES="buildcrab-c buildcrab-python" dod_payload_state $payload_pkgs)"
+payload_out="$(printf '%s' "$dod_result<status package='buildcrab-hello' code='succeeded'/></result></resultlist>" | DOD_ALLOWED_PACKAGES="buildcrab-c buildcrab-python" dod_payload_state $payload_pkgs)"
 payload_code=$?
 set -e
 [ "$payload_code" -ne 0 ] \
@@ -2283,14 +2283,12 @@ run_provision_stub() {
         fail_test "stubbed $1 provision failed"
     fi
 }
-full_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-c' code='succeeded'/><status package='buildcrab-python' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/><status package='buildcrab-baselibs' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/></result></resultlist>"
+full_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/></result></resultlist>"
 run_provision_stub full "$full_result" "$tmp/prov-full"
 config_body="$(provision_body "$tmp/prov-full" /source/buildcrab:stage2/_config)" \
     || fail_test "full provision sent no _config"
-printf 'Macros:\n%%define _x 1\n:Macros\nBuildFlags: ccachetype:sccache\nBuildFlags: useccache:buildcrab-sccache\n' \
-    > "$tmp/prov-config-want"
-cmp "$tmp/prov-config-want" "$config_body" \
-    || fail_test "full _config lacks the scoped sccache build flags: $(cat "$config_body")"
+cmp "$tmp/tumbleweed.conf" "$config_body" \
+    || fail_test "full _config is not the unmodified Tumbleweed config"
 multibuild_body="$(provision_body "$tmp/prov-full" /source/buildcrab:stage2/buildcrab-flavor/_multibuild)" \
     || fail_test "full provision sent no _multibuild for the flavor base package"
 cmp "$HARNESS_DIR/buildcrab-flavor.multibuild" "$multibuild_body" \
@@ -2299,8 +2297,7 @@ flavor_spec_body="$(provision_body "$tmp/prov-full" /source/buildcrab:stage2/bui
     || fail_test "full provision sent no flavor spec under the base package"
 cmp "$HARNESS_DIR/buildcrab-flavor.spec" "$flavor_spec_body" \
     || fail_test "full flavor spec body differs from the corpus spec"
-for upload in buildcrab-sccache.spec buildcrab-sccache.changes \
-        buildcrab-flavor.changes buildcrab-genbuildreqs.spec \
+for upload in buildcrab-flavor.changes buildcrab-genbuildreqs.spec \
         buildcrab-genbuildreqs.changes; do
     upload_pkg="${upload%.*}"
     upload_body="$(provision_body "$tmp/prov-full" "/source/buildcrab:stage2/$upload_pkg/$upload")" \
@@ -2308,14 +2305,7 @@ for upload in buildcrab-sccache.spec buildcrab-sccache.changes \
     cmp "$HARNESS_DIR/$upload" "$upload_body" \
         || fail_test "full $upload body differs from the corpus file"
 done
-for upload in buildcrab-baselibs.spec buildcrab-baselibs.changes \
-        baselibs.conf; do
-    upload_body="$(provision_body "$tmp/prov-full" "/source/buildcrab:stage2/buildcrab-baselibs/$upload")" \
-        || fail_test "full provision sent no $upload"
-    cmp "$HARNESS_DIR/corpus/baselibs/$upload" "$upload_body" \
-        || fail_test "full $upload body differs from the corpus file"
-done
-for meta_pkg in buildcrab-flavor buildcrab-sccache buildcrab-baselibs buildcrab-genbuildreqs; do
+for meta_pkg in buildcrab-flavor buildcrab-genbuildreqs; do
     provision_body "$tmp/prov-full" \
         "/source/buildcrab:stage2/$meta_pkg/_meta" > /dev/null \
         || fail_test "full provision sent no _meta for $meta_pkg"
@@ -4917,7 +4907,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     tier_packages rpm smoke || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
     tier_packages rpm full || exit 1
-    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-c buildcrab-python buildcrab-flavor:extra buildcrab-sccache buildcrab-baselibs buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs" ] || exit 1
+    [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-flavor:extra buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs" ] || exit 1
     for backend in deb arch flatpak; do
         tier_packages "$backend" smoke || exit 1
         [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
@@ -4981,8 +4971,6 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(corpus_expected_result buildcrab-flavor:evil)" = unknown ] || exit 1
     [ "$(corpus_expected_result buildcrab-flavor:)" = unknown ] || exit 1
     [ "$(corpus_expected_result buildcrab-flavor)" = unknown ] || exit 1
-    [ "$(corpus_expected_result buildcrab-sccache)" = succeeded ] || exit 1
-    [ "$(corpus_expected_result buildcrab-baselibs)" = succeeded ] || exit 1
     [ "$(corpus_expected_result buildcrab-genbuildreqs)" = succeeded ] || exit 1
     [ "$(backend_recipe deb buildcrab-hello)" = "buildcrab-hello_1.0.dsc" ] || exit 1
     [ "$(backend_recipe arch buildcrab-hello)" = "PKGBUILD" ] || exit 1

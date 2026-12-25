@@ -1098,7 +1098,7 @@ for row in re.findall(
 labels = re.findall(r"^            label: (\S+)$", text, re.M)
 units = re.findall(r"^            unit: (\S+)$", text, re.M)
 variants = re.findall(r"^            variant: (\S+)$", text, re.M)
-evidence = re.findall(r"^            evidence: (\S+)$", text, re.M)
+evidence = re.findall(r"^            evidence: (.+)$", text, re.M)
 dod_urls = re.findall(r"^            dod_url: (\S+)$", text, re.M)
 assert len(matrix_rows) == len(labels) == len(units) \
     == len(variants) == len(evidence) == len(dod_urls) >= 1, \
@@ -4581,7 +4581,7 @@ assert [list(_row) for _row in _rows] == [
      "dod_url"]] * len(_rows), _rows
 assert _rows == [
     {"backend": "rpm", "variant": "tumbleweed",
-     "label": "rpm", "unit": "true", "evidence": "rpm",
+     "label": "rpm", "unit": "true", "evidence": "rpm zstd",
      "dod_url":
          "https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/"},
     {"backend": "arch", "variant": "tumbleweed",

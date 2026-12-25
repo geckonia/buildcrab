@@ -807,72 +807,80 @@ fn open_expected_dir(target: &Path, expected: &fs::Metadata) -> io::Result<fs::F
 pub fn sanitize_dir_mode(target: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = match open_plain_dir(target) {
-            Ok(dir) => dir,
-            // O_NOFOLLOW|O_DIRECTORY on a final link is
-            // ELOOP on some systems, ENOTDIR on Linux.
-            Err(error)
-                if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
-                    && named_symlink_metadata(target)
-                        .is_ok_and(|metadata| metadata.file_type().is_symlink()) =>
-            {
-                // Deliberate container link: follow it to
-                // the directory handle, refusing a link to
-                // anything else. The checked target
-                // identity is retained: the opened handle
-                // must be that directory, never a different
-                // one swapped under the link between the
-                // check and the open.
-                let expected = match fs::metadata(named_path(target)) {
-                    Ok(metadata) if metadata.is_dir() => metadata,
-                    Ok(_) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("{} is not a directory", target.display()),
-                        ));
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("{} is not a directory", target.display()),
-                        ));
-                    }
-                    Err(error) => return Err(error),
-                };
-                match open_expected_dir(target, &expected) {
-                    Ok(dir) => dir,
-                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                        let mode = expected.permissions().mode() & 0o7777;
-                        if mode & 0o755 == mode {
-                            return Ok(());
-                        }
-                        return chmod_via_path_handle(target, mode & 0o755, true, true, &expected);
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                let metadata = named_symlink_metadata(target)?;
-                if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                    return Err(error);
-                }
-                let mode = metadata.permissions().mode() & 0o7777;
-                if mode & 0o755 == mode {
-                    return Ok(());
-                }
-                return chmod_via_path_handle(target, mode & 0o755, false, true, &metadata);
-            }
-            Err(error) => return Err(error),
-        };
-        let mode = dir.metadata()?.permissions().mode() & 0o7777;
-        sanitize_open_dir(&dir, target, mode)
+        sanitize_dir_mode_with(target, open_plain_dir)
     }
     #[cfg(not(unix))]
     {
         let _ = target;
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn sanitize_dir_mode_with(
+    target: &Path,
+    open_plain: impl Fn(&Path) -> io::Result<fs::File>,
+) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = match open_plain(target) {
+        Ok(dir) => dir,
+        // O_NOFOLLOW|O_DIRECTORY on a final link is
+        // ELOOP on some systems, ENOTDIR on Linux.
+        Err(error)
+            if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+                && named_symlink_metadata(target)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink()) =>
+        {
+            // Deliberate container link: follow it to
+            // the directory handle, refusing a link to
+            // anything else. The checked target
+            // identity is retained: the opened handle
+            // must be that directory, never a different
+            // one swapped under the link between the
+            // check and the open.
+            let expected = match fs::metadata(named_path(target)) {
+                Ok(metadata) if metadata.is_dir() => metadata,
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} is not a directory", target.display()),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} is not a directory", target.display()),
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            match open_expected_dir(target, &expected) {
+                Ok(dir) => dir,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    let mode = expected.permissions().mode() & 0o7777;
+                    if mode & 0o755 == mode {
+                        return Ok(());
+                    }
+                    return chmod_via_path_handle(target, mode & 0o755, true, true, &expected);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let metadata = named_symlink_metadata(target)?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(error);
+            }
+            let mode = metadata.permissions().mode() & 0o7777;
+            if mode & 0o755 == mode {
+                return Ok(());
+            }
+            return chmod_via_path_handle(target, mode & 0o755, false, true, &metadata);
+        }
+        Err(error) => return Err(error),
+    };
+    let mode = dir.metadata()?.permissions().mode() & 0o7777;
+    sanitize_open_dir(&dir, target, mode)
 }
 
 /// [`sanitize_dir_mode`] for a directory that must be
@@ -1137,35 +1145,7 @@ fn linked_candidate_is_plain(candidate: &Path) -> bool {
 pub fn hard_link_no_replace(source: &Path, target: &Path) -> io::Result<bool> {
     #[cfg(unix)]
     {
-        let parent = target.parent().unwrap_or_else(|| Path::new(""));
-        for _ in 0..64 {
-            let candidate = temp_candidate(parent);
-            match fs::hard_link(source, &candidate) {
-                Ok(()) => {
-                    if !linked_candidate_is_plain(&candidate) {
-                        let _ = fs::remove_file(&candidate);
-                        return Ok(false);
-                    }
-                    let linked = fs::hard_link(&candidate, target);
-                    let _ = fs::remove_file(&candidate);
-                    return match linked {
-                        Ok(()) if linked_candidate_is_plain(target) => Ok(true),
-                        Ok(()) => {
-                            let _ = fs::remove_file(target);
-                            Ok(false)
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
-                        Err(_) => Ok(false),
-                    };
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(_) => return Ok(false),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "copy temp name collision",
-        ))
+        hard_link_no_replace_with(source, target, |from, to| fs::hard_link(from, to))
     }
     #[cfg(not(unix))]
     {
@@ -1189,6 +1169,43 @@ pub fn hard_link_no_replace(source: &Path, target: &Path) -> io::Result<bool> {
             Err(_) => Ok(false),
         }
     }
+}
+
+#[cfg(unix)]
+fn hard_link_no_replace_with(
+    source: &Path,
+    target: &Path,
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<bool> {
+    let parent = target.parent().unwrap_or_else(|| Path::new(""));
+    for _ in 0..64 {
+        let candidate = temp_candidate(parent);
+        match link(source, &candidate) {
+            Ok(()) => {
+                if !linked_candidate_is_plain(&candidate) {
+                    let _ = fs::remove_file(&candidate);
+                    return Ok(false);
+                }
+                let linked = link(&candidate, target);
+                let _ = fs::remove_file(&candidate);
+                return match linked {
+                    Ok(()) if linked_candidate_is_plain(target) => Ok(true),
+                    Ok(()) => {
+                        let _ = fs::remove_file(target);
+                        Ok(false)
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
+                    Err(_) => Ok(false),
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Ok(false),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "copy temp name collision",
+    ))
 }
 
 /// A private temp name beside `parent` for rename publish.
@@ -2295,6 +2312,412 @@ mod tests {
         if search_denied {
             let error = result.unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_no_replace_publishes_only_a_plain_new_name() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let source = dir.path().join("source");
+        fs::write(&source, "payload").unwrap();
+        // Success publishes another name for the source inode.
+        let target = dir.path().join("target");
+        assert!(hard_link_no_replace(&source, &target).unwrap());
+        assert_eq!(
+            fs::metadata(&target).unwrap().ino(),
+            fs::metadata(&source).unwrap().ino()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "payload");
+        // An existing destination refuses with AlreadyExists
+        // and stands byte-identical; the caller must not
+        // fall back to a copy over it.
+        let other = dir.path().join("other");
+        fs::write(&other, "other").unwrap();
+        let error = hard_link_no_replace(&other, &target).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "payload");
+        // A missing source or parent is the copy-fallback
+        // signal, not an error, and creates nothing.
+        let missing_target = dir.path().join("missing-target");
+        assert!(!hard_link_no_replace(&dir.path().join("gone"), &missing_target).unwrap());
+        assert!(!missing_target.exists());
+        assert!(!hard_link_no_replace(&source, &dir.path().join("gone/target")).unwrap());
+        // Special-bit, symlink, FIFO and directory sources
+        // never publish at the target name.
+        let special = dir.path().join("special");
+        fs::write(&special, "special").unwrap();
+        fs::set_permissions(&special, fs::Permissions::from_mode(0o4755)).unwrap();
+        let special_target = dir.path().join("special-target");
+        assert!(!hard_link_no_replace(&special, &special_target).unwrap());
+        assert!(!special_target.exists());
+        assert_eq!(mode_of(&special), 0o4755);
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        let link_target = dir.path().join("link-target");
+        assert!(!hard_link_no_replace(&link, &link_target).unwrap());
+        assert!(!link_target.exists());
+        let fifo = dir.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let fifo_target = dir.path().join("fifo-target");
+        assert!(!hard_link_no_replace(&fifo, &fifo_target).unwrap());
+        assert!(!fifo_target.exists());
+        let subdir = dir.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        let subdir_target = dir.path().join("subdir-target");
+        assert!(!hard_link_no_replace(&subdir, &subdir_target).unwrap());
+        assert!(!subdir_target.exists());
+        // A target name the filesystem refuses for a reason
+        // other than existence is likewise the fallback
+        // signal, not an error.
+        let overlong = dir.path().join("x".repeat(300));
+        assert!(!hard_link_no_replace(&source, &overlong).unwrap());
+        // No temp candidate name leaks on any path.
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 7, "{names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.to_string_lossy().starts_with(".buildcrab-copy-")),
+            "{names:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_no_replace_retries_collisions_and_rechecks_target() {
+        use std::cell::Cell;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::write(&source, "payload").unwrap();
+        let target = dir.path().join("target");
+        // A candidate-name collision retries the next name
+        // and still publishes.
+        let collisions = Cell::new(0);
+        let linked = hard_link_no_replace_with(&source, &target, |from, to| {
+            if to != target.as_path() && collisions.get() == 0 {
+                collisions.set(1);
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "raced"));
+            }
+            fs::hard_link(from, to)
+        })
+        .unwrap();
+        assert!(linked);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "payload");
+        fs::remove_file(&target).unwrap();
+        // A candidate link failure other than a collision
+        // is the fallback signal immediately.
+        let linked = hard_link_no_replace_with(&source, &target, |from, to| {
+            if to == target.as_path() {
+                fs::hard_link(from, to)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "link refused",
+                ))
+            }
+        })
+        .unwrap();
+        assert!(!linked);
+        assert!(!target.exists());
+        // A second-link failure other than AlreadyExists is
+        // the fallback signal; AlreadyExists propagates.
+        let linked = hard_link_no_replace_with(&source, &target, |from, to| {
+            if to == target.as_path() {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "link refused",
+                ))
+            } else {
+                fs::hard_link(from, to)
+            }
+        })
+        .unwrap();
+        assert!(!linked);
+        assert!(!target.exists());
+        let error = hard_link_no_replace_with(&source, &target, |from, to| {
+            if to == target.as_path() {
+                Err(io::Error::new(io::ErrorKind::AlreadyExists, "raced"))
+            } else {
+                fs::hard_link(from, to)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        assert!(!target.exists());
+        // A non-plain name landing at the target between
+        // the candidate check and the second link (a race
+        // swap) is removed and reads as fallback, never as
+        // a published link.
+        let linked = hard_link_no_replace_with(&source, &target, |from, to| {
+            if to == target.as_path() {
+                std::os::unix::fs::symlink(&source, to)
+            } else {
+                fs::hard_link(from, to)
+            }
+        })
+        .unwrap();
+        assert!(!linked, "symlink at target must not publish");
+        assert!(fs::symlink_metadata(&target).is_err());
+        let special = dir.path().join("special");
+        fs::write(&special, "special").unwrap();
+        fs::set_permissions(&special, fs::Permissions::from_mode(0o4755)).unwrap();
+        let linked = hard_link_no_replace_with(&source, &target, |from, to| {
+            if to == target.as_path() {
+                fs::hard_link(&special, to)
+            } else {
+                fs::hard_link(from, to)
+            }
+        })
+        .unwrap();
+        assert!(!linked, "special-bit target must not publish");
+        assert!(!target.exists());
+        // No temp candidate name leaks on any path.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sanitize_dir_mode_refuses_non_directories_and_unreadable_clean() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        // A regular file or FIFO is not a container link:
+        // the open error surfaces as NotADirectory and the
+        // entry is untouched.
+        let file = dir.path().join("file");
+        fs::write(&file, "x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            sanitize_dir_mode(&file).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+        assert_eq!(mode_of(&file), 0o777);
+        let fifo = dir.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            sanitize_dir_mode(&fifo).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            sanitize_dir_mode(&dir.path().join("gone"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        // A container link to a file, or dangling, refuses
+        // as InvalidInput instead of following it.
+        let file_link = dir.path().join("file-link");
+        std::os::unix::fs::symlink(&file, &file_link).unwrap();
+        assert_eq!(
+            sanitize_dir_mode(&file_link).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(mode_of(&file), 0o777);
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &dangling).unwrap();
+        assert_eq!(
+            sanitize_dir_mode(&dangling).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // A link loop surfaces the resolution error itself,
+        // not the dangling-link InvalidInput conversion.
+        let loop_link = dir.path().join("loop");
+        std::os::unix::fs::symlink(&loop_link, &loop_link).unwrap();
+        assert_eq!(
+            sanitize_dir_mode(&loop_link).unwrap_err().raw_os_error(),
+            Some(libc::ELOOP)
+        );
+        // An unreadable already-clean directory is a no-op
+        // success through the permission-denied branch, for
+        // the plain staged variant as well.
+        let clean = dir.path().join("clean-noread");
+        fs::create_dir(&clean).unwrap();
+        fs::set_permissions(&clean, fs::Permissions::from_mode(0o100)).unwrap();
+        sanitize_dir_mode(&clean).unwrap();
+        assert_eq!(mode_of(&clean), 0o100);
+        ensure_staged_dir_mode(&clean, false).unwrap();
+        assert_eq!(mode_of(&clean), 0o100);
+        // An unreadable unclean directory masks where the
+        // inode can be pinned, and fails closed as
+        // explicit unsupported where it cannot.
+        let unclean = dir.path().join("unclean-noread");
+        fs::create_dir(&unclean).unwrap();
+        fs::set_permissions(&unclean, fs::Permissions::from_mode(0o020)).unwrap();
+        let result = sanitize_dir_mode(&unclean);
+        #[cfg(target_os = "linux")]
+        {
+            result.unwrap();
+            assert_eq!(mode_of(&unclean), 0o000);
+        }
+        #[cfg(not(target_os = "linux"))]
+        match result {
+            Ok(()) => assert_eq!(mode_of(&unclean), 0o000),
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+                assert_eq!(mode_of(&unclean), 0o020);
+            }
+        }
+        fs::set_permissions(&unclean, fs::Permissions::from_mode(0o755)).unwrap();
+        // The same through a deliberate container link.
+        let linked_clean = dir.path().join("linked-clean");
+        fs::create_dir(&linked_clean).unwrap();
+        fs::set_permissions(&linked_clean, fs::Permissions::from_mode(0o100)).unwrap();
+        let clean_link = dir.path().join("clean-link");
+        std::os::unix::fs::symlink(&linked_clean, &clean_link).unwrap();
+        sanitize_dir_mode(&clean_link).unwrap();
+        assert_eq!(mode_of(&linked_clean), 0o100);
+        let linked_unclean = dir.path().join("linked-unclean");
+        fs::create_dir(&linked_unclean).unwrap();
+        fs::set_permissions(&linked_unclean, fs::Permissions::from_mode(0o020)).unwrap();
+        let unclean_link = dir.path().join("unclean-link");
+        std::os::unix::fs::symlink(&linked_unclean, &unclean_link).unwrap();
+        let result = sanitize_dir_mode(&unclean_link);
+        #[cfg(target_os = "linux")]
+        {
+            result.unwrap();
+            assert_eq!(mode_of(&linked_unclean), 0o000);
+        }
+        #[cfg(not(target_os = "linux"))]
+        match result {
+            Ok(()) => assert_eq!(mode_of(&linked_unclean), 0o000),
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+                assert_eq!(mode_of(&linked_unclean), 0o020);
+            }
+        }
+        fs::set_permissions(&linked_unclean, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&linked_clean, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&clean, fs::Permissions::from_mode(0o755)).unwrap();
+        // Only a permission-denied open takes the no-op
+        // branch: a resource error on a plain clean
+        // directory propagates instead of reading as a
+        // clean no-op, while permission-denied on the same
+        // directory is the no-op.
+        let plain = dir.path().join("plain");
+        fs::create_dir(&plain).unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).unwrap();
+        let error =
+            sanitize_dir_mode_with(&plain, |_| Err(io::Error::from_raw_os_error(libc::EMFILE)))
+                .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+        sanitize_dir_mode_with(&plain, |_| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "open refused",
+            ))
+        })
+        .unwrap();
+        assert_eq!(mode_of(&plain), 0o755);
+        // Pinning a created directory: an unreadable
+        // exec-only directory pins 0o755 through the
+        // permission-denied path, a restrictive readable
+        // one pins too, and a file or final link refuses.
+        let created = dir.path().join("created-noread");
+        fs::create_dir(&created).unwrap();
+        fs::set_permissions(&created, fs::Permissions::from_mode(0o100)).unwrap();
+        pin_created_dir(&created).unwrap();
+        assert_eq!(mode_of(&created), 0o755);
+        let restrictive = dir.path().join("created-restrictive");
+        fs::create_dir(&restrictive).unwrap();
+        fs::set_permissions(&restrictive, fs::Permissions::from_mode(0o700)).unwrap();
+        pin_created_dir(&restrictive).unwrap();
+        assert_eq!(mode_of(&restrictive), 0o755);
+        assert_eq!(
+            pin_created_dir(&file).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let dir_link = dir.path().join("dir-link");
+        std::os::unix::fs::symlink(&plain, &dir_link).unwrap();
+        assert_eq!(
+            pin_created_dir(&dir_link).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(mode_of(&plain), 0o755);
+        // Setting an unreadable owner directory to the
+        // mode it already carries is a no-op success.
+        let exact = dir.path().join("exact-noread");
+        fs::create_dir(&exact).unwrap();
+        fs::set_permissions(&exact, fs::Permissions::from_mode(0o100)).unwrap();
+        set_dir_mode(&exact, 0o100).unwrap();
+        assert_eq!(mode_of(&exact), 0o100);
+        fs::set_permissions(&exact, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mode_noops_do_not_chmod_non_owner_entries() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // An already-correct or already-clean mode is a
+        // no-op, so a traverser who cannot chmod the entry
+        // is not failed for it. System entries owned by
+        // another user pin that; a privileged process, or
+        // one owning the entry, cannot distinguish a no-op
+        // from a same-mode chmod and skips.
+        // A freshly created directory carries this
+        // process's effective uid as its owner.
+        let probe = tempfile::tempdir().unwrap();
+        let euid = fs::metadata(probe.path()).unwrap().uid();
+        if euid == 0 {
+            return;
+        }
+        if let Ok(metadata) = fs::symlink_metadata("/usr") {
+            let mode = metadata.permissions().mode() & 0o7777;
+            if metadata.is_dir() && !metadata.file_type().is_symlink() && metadata.uid() != euid {
+                set_dir_mode(Path::new("/usr"), mode).unwrap();
+                if mode & 0o755 == mode {
+                    sanitize_dir_mode(Path::new("/usr")).unwrap();
+                    ensure_staged_dir_mode(Path::new("/usr"), false).unwrap();
+                    ensure_root_component_mode(Path::new("home"), Path::new("/usr"), false, None)
+                        .unwrap();
+                }
+                if mode == 0o755 {
+                    pin_dir_mode(Path::new("/usr")).unwrap();
+                    pin_created_dir(Path::new("/usr")).unwrap();
+                }
+            }
+        }
+        if let Ok(metadata) = fs::symlink_metadata("/root") {
+            let mode = metadata.permissions().mode() & 0o7777;
+            // Unreadable to this process: the
+            // permission-denied branch must read the
+            // already-correct / already-clean mode as a
+            // no-op instead of attempting the chmod.
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() != euid
+                && mode & 0o044 == 0
+            {
+                set_dir_mode(Path::new("/root"), mode).unwrap();
+                if mode & 0o755 == mode {
+                    sanitize_dir_mode(Path::new("/root")).unwrap();
+                    ensure_staged_dir_mode(Path::new("/root"), false).unwrap();
+                }
+            }
+        }
+        if let Ok(metadata) = fs::symlink_metadata("/etc/shadow") {
+            let mode = metadata.permissions().mode() & 0o7777;
+            if metadata.is_file() && !metadata.file_type().is_symlink() && metadata.uid() != euid {
+                set_file_mode_no_follow(Path::new("/etc/shadow"), mode).unwrap();
+            }
         }
     }
 

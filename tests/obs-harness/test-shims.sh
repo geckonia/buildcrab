@@ -473,7 +473,7 @@ install_line=$(grep -n 'install -D -m 0755 "$2" "$3"' \
     || fail_test "worker-entry shim install is not in the unbound branch"
 
 # The call-flatpak-builder helper is a flatpak-only
-# startup prerequisite: rpm/deb/arch install nothing
+# startup prerequisite: rpm/deb/arch/apk install nothing
 # (a missing helper cannot abort those workers), the
 # flatpak leg installs and binds, a failing install
 # fails that leg, and an unknown backend refuses.
@@ -489,7 +489,7 @@ flatpak_calls="$tmp/call-flatpak-calls"
 install() { echo "install $*" >> "$flatpak_calls"; }
 # shellcheck disable=SC2329 # invoked by the extracted shim installer
 mount() { echo "mount $*" >> "$flatpak_calls"; }
-for backend in rpm deb arch; do
+for backend in rpm deb arch apk; do
     install_call_flatpak_builder_shim "$backend" \
         "$tmp/missing-call-flatpak-builder" "$tmp/stock-copy" \
         "$tmp/shim" "$tmp/mountinfo-unbound" >"$tmp/flatpak.out" 2>&1 \
@@ -1458,6 +1458,41 @@ for flatpak_case in "FIXTURE_ARCH=aarch64" \
     grep -q "refusing" "$tmp/flatpak-identity.out" \
         || fail_test "flatpak identity refusal unnamed ($flatpak_case): $(cat "$tmp/flatpak-identity.out")"
 done
+# Multi-RepoURL apk.conf refuses provisioning: DOD is
+# single-repo, a second RepoURL must not make the URL
+# multiline and provision a divergent download element.
+mkdir -p "$tmp/apk-multi/corpus"
+cp "$HARNESS_DIR/provision-fixture.sh" "$HARNESS_DIR/corpus.sh" \
+    "$tmp/apk-multi/"
+cp "$HARNESS_DIR/corpus/apk.conf" "$tmp/apk-multi/corpus/"
+printf 'RepoURL: https://dl-cdn.alpinelinux.org/alpine/v3.20/community/x86_64/\n' \
+    >> "$tmp/apk-multi/corpus/apk.conf"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=apk bash "$tmp/apk-multi/provision-fixture.sh" \
+    > "$tmp/apk-multi.out" 2>&1; then
+    fail_test "provision-fixture accepted multiple RepoURL lines"
+fi
+grep -q "multiple RepoURL" "$tmp/apk-multi.out" \
+    || fail_test "multi-RepoURL refusal unnamed: $(cat "$tmp/apk-multi.out")"
+# Apk provisioning identity: the effective FIXTURE_CONF
+# RepoURL is the pin (an override naming another release
+# diverges from the default DOD_URL), and a foreign arch
+# refuses before any provisioning.
+sed 's|/alpine/v3.20/|/alpine/v3.19/|' "$HARNESS_DIR/corpus/apk.conf" \
+    > "$tmp/apk-319.conf"
+for apk_case in "FIXTURE_ARCH=aarch64" \
+    "FIXTURE_CONF=$tmp/apk-319.conf DOD_URL=https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/" \
+    "DOD_URL=https://dl-cdn.alpinelinux.org/alpine/v3.20/main/aarch64/"; do
+    # shellcheck disable=SC2086 # apk_case is one env assignment
+    if env GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=apk $apk_case \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/apk-identity.out" 2>&1; then
+        fail_test "provision-fixture accepted apk identity case $apk_case"
+    fi
+    grep -qE "refusing|diverges|disagrees" "$tmp/apk-identity.out" \
+        || fail_test "apk identity refusal unnamed ($apk_case): $(cat "$tmp/apk-identity.out")"
+done
 unset HARNESS_DEADLINE_EPOCH
 unset -f date
 # The driver refuses a zero wait/budget before any stand-up.
@@ -1985,8 +2020,9 @@ printf '%s' "$real_bi<subpack>buildcrab-unresolvable</subpack><path project=\"bu
 # A resolved deb buildinfo is modelled evidence: bdep
 # arch amd64/all and a Debian upstream version carrying a
 # hyphen are in domain, or provision waits out its cap on
-# a resolved document. Arch bdeps carry any the same way.
-python3 - "$HARNESS_DIR" <<'MODELEOF' || fail_test "deb/arch buildinfo shape refused by obs_model"
+# a resolved document. Arch bdeps carry any the same way,
+# and apk bdeps carry hyphenated/no-release native versions.
+python3 - "$HARNESS_DIR" <<'MODELEOF' || fail_test "deb/arch/apk buildinfo shape refused by obs_model"
 import sys
 sys.path.insert(0, sys.argv[1])
 import obs_model
@@ -2017,7 +2053,7 @@ expect = dict(project="buildcrab:stage2-deb",
               repository="standard", arch="x86_64",
               package="buildcrab-hello", backend="deb")
 assert obs_model.buildinfo_modelled(root, expect)
-# The hyphenated bdep version is deb/arch scope only: the
+# The hyphenated bdep version is deb/arch/apk scope only: the
 # same document judged as rpm (or with no backend) is
 # unmodelled, and a hyphenated versrel component refuses
 # even for deb -- the separator is the one hyphen there.
@@ -2031,6 +2067,11 @@ root, problem = obs_model.parse_xml_document(
     bad_versrel.encode())
 assert problem is None, problem
 assert not obs_model.buildinfo_modelled(root, expect)
+apk_body = body.replace("buildcrab:stage2-deb", "buildcrab:stage2-apk")
+root, problem = obs_model.parse_xml_document(apk_body.encode())
+assert problem is None, problem
+assert obs_model.buildinfo_modelled(
+    root, dict(expect, project="buildcrab:stage2-apk", backend="apk"))
 assert not obs_model.version_ok("1-2")
 assert obs_model.version_ok("1-2", allow_hyphen=True)
 assert not obs_model.evr_ok("1-2-3")
@@ -3054,6 +3095,116 @@ grep -qxF 'tee /srv/obs/dods/buildcrab-stage2-arch.recheck buildcrab:stage2-arch
 grep -qxF 'touch /srv/obs/dods/.changed' \
     "$tmp/prov-arch/podman.log" \
     || fail_test "arch provision touched no .changed"
+# Apk provision: the download element and the uploaded
+# _config name the same Alpine release and arch, from the
+# effective config. A matching single RepoURL provisions;
+# a divergent DOD_URL, an override config naming another
+# release, and a fixture arch the RepoURL does not end in
+# each refuse or pair consistently, never silently mix.
+apk_result="<resultlist><result project='buildcrab:stage2-apk' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+unset DOD_URL FIXTURE_CONF
+set +e
+run_provision_stub_raw smoke "$apk_result" \
+    "$tmp/prov-apk" "$HARNESS_DIR" \
+    "$tmp/tumbleweed.conf" x86_64 apk
+apk_code=$?
+set -e
+[ "$apk_code" -eq 0 ] \
+    || fail_test "stubbed apk provision failed: $(cat "$tmp/prov-apk.out")"
+apk_meta_body="$(provision_body "$tmp/prov-apk" \
+    /source/buildcrab:stage2-apk/_meta)" \
+    || fail_test "apk provision sent no project _meta"
+grep -qF 'url="https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/"' \
+    "$apk_meta_body" \
+    || fail_test "apk download element is not the config RepoURL: $(cat "$apk_meta_body")"
+apk_config_body="$(provision_body "$tmp/prov-apk" \
+    /source/buildcrab:stage2-apk/_config)" \
+    || fail_test "apk provision sent no _config"
+cmp "$HARNESS_DIR/corpus/apk.conf" "$apk_config_body" \
+    || fail_test "apk _config is not the corpus apk.conf"
+# Full tier uploads the extra install hook beside its
+# APKBUILD, so the dual-run evidence exercises scripts.
+apk_full_result="<resultlist><result project='buildcrab:stage2-apk' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/></result></resultlist>"
+set +e
+run_provision_stub_raw full "$apk_full_result" \
+    "$tmp/prov-apk-full" "$HARNESS_DIR" \
+    "$tmp/tumbleweed.conf" x86_64 apk
+apk_code=$?
+set -e
+[ "$apk_code" -eq 0 ] \
+    || fail_test "stubbed apk full provision failed: $(cat "$tmp/prov-apk-full.out")"
+hook_body="$(provision_body "$tmp/prov-apk-full" \
+    /source/buildcrab:stage2-apk/buildcrab-extra/buildcrab-extra.post-install)" \
+    || fail_test "apk full provision sent no extra install hook"
+cmp "$HARNESS_DIR/corpus/apk/buildcrab-extra/buildcrab-extra.post-install" \
+    "$hook_body" \
+    || fail_test "apk extra install hook body differs from the corpus file"
+# A divergent DOD_URL override refuses before any request.
+export DOD_URL="https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/"
+set +e
+run_provision_stub_raw smoke "$apk_result" \
+    "$tmp/prov-apk-divergent" "$HARNESS_DIR" \
+    "$tmp/tumbleweed.conf" x86_64 apk
+apk_code=$?
+set -e
+unset DOD_URL
+[ "$apk_code" -ne 0 ] \
+    || fail_test "apk provision accepted a divergent DOD_URL"
+grep -q "DOD_URL diverges" "$tmp/prov-apk-divergent.out" \
+    || fail_test "divergent DOD_URL refusal unnamed: $(cat "$tmp/prov-apk-divergent.out")"
+[ ! -e "$tmp/prov-apk-divergent/count" ] \
+    || fail_test "divergent DOD_URL provision sent requests before failing"
+# An override config naming another release pairs its
+# RepoURL with its own upload, not the default download.
+sed 's|/v3.20/|/v3.21/|' "$HARNESS_DIR/corpus/apk.conf" \
+    > "$tmp/apk-v321.conf"
+export FIXTURE_CONF="$tmp/apk-v321.conf"
+set +e
+run_provision_stub_raw smoke "$apk_result" \
+    "$tmp/prov-apk-conf" "$HARNESS_DIR" \
+    "$tmp/tumbleweed.conf" x86_64 apk
+apk_code=$?
+set -e
+unset FIXTURE_CONF
+[ "$apk_code" -eq 0 ] \
+    || fail_test "stubbed apk override-conf provision failed: $(cat "$tmp/prov-apk-conf.out")"
+apk_meta_body="$(provision_body "$tmp/prov-apk-conf" \
+    /source/buildcrab:stage2-apk/_meta)" \
+    || fail_test "apk override-conf provision sent no project _meta"
+grep -qF 'url="https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/"' \
+    "$apk_meta_body" \
+    || fail_test "apk override config did not drive the download URL: $(cat "$apk_meta_body")"
+apk_config_body="$(provision_body "$tmp/prov-apk-conf" \
+    /source/buildcrab:stage2-apk/_config)" \
+    || fail_test "apk override-conf provision sent no _config"
+cmp "$tmp/apk-v321.conf" "$apk_config_body" \
+    || fail_test "apk override _config is not the effective config"
+# A fixture arch the RepoURL does not end in refuses
+# before any request, for apk and for the arch sibling.
+set +e
+run_provision_stub_raw smoke "$apk_result" \
+    "$tmp/prov-apk-arch" "$HARNESS_DIR" \
+    "$tmp/tumbleweed.conf" aarch64 apk
+apk_code=$?
+set -e
+[ "$apk_code" -ne 0 ] \
+    || fail_test "apk provision accepted FIXTURE_ARCH=aarch64 against an x86_64 RepoURL"
+grep -qE "does not end in the fixture arch aarch64|disagrees with FIXTURE_VARIANT" \
+    "$tmp/prov-apk-arch.out" \
+    || fail_test "apk arch mismatch refusal unnamed: $(cat "$tmp/prov-apk-arch.out")"
+[ ! -e "$tmp/prov-apk-arch/count" ] \
+    || fail_test "apk arch mismatch provision sent requests before failing"
+set +e
+run_provision_stub_raw smoke "$arch_result" \
+    "$tmp/prov-arch-arch" "$HARNESS_DIR" \
+    "$tmp/tumbleweed.conf" aarch64 arch
+apk_code=$?
+set -e
+[ "$apk_code" -ne 0 ] \
+    || fail_test "arch provision accepted FIXTURE_ARCH=aarch64 against x86_64 repositories"
+grep -qE "does not end in the fixture arch aarch64|disagrees with FIXTURE_VARIANT" \
+    "$tmp/prov-arch-arch.out" \
+    || fail_test "arch arch mismatch refusal unnamed: $(cat "$tmp/prov-arch-arch.out")"
 # A missing runtime spec fails before any PUT, naming
 # its path: the auxiliary project and config must not
 # be written first.
@@ -3943,7 +4094,7 @@ unset has_inline
 if grep -q 'tail -n 1 "$d/argv"' "$HARNESS_DIR/run-harness.sh"; then
     fail_test "assert_no_capture re-reads argv with tail"
 fi
-# assert_no_capture on arch/flatpak, where the recipe name is
+# assert_no_capture on arch/flatpak/apk, where the recipe name is
 # shared across packages: a new build capture whose recorded
 # recipe is missing, empty, or symlinked (the shim's copy
 # failed) cannot disprove the unresolvable control
@@ -3951,7 +4102,7 @@ fi
 # passes; one naming the control is a dispatch.
 sed -n '/^assert_no_capture() {/,/^}/p' "$HARNESS_DIR/run-harness.sh" \
     > "$tmp/assert-no-capture.sh"
-for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml"; do
+for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml" "apk APKBUILD"; do
     read -r backend recipe_name <<<"$backend_recipe"
     rm -rf "$tmp/nocap"
     mkdir -p "$tmp/nocap/captures/cap1"
@@ -4283,7 +4434,7 @@ case "$capture_out" in
     *"waiting for a new buildcrab-hello.spec capture"*"budget remaining"*) ;;
     *) fail_test "find_capture lacks progress/budget: $capture_out" ;;
 esac
-# find_capture on arch/flatpak, where the recipe name is
+# find_capture on arch/flatpak/apk, where the recipe name is
 # shared across packages: an incomplete new capture beside a
 # complete one (recorded recipe missing, empty, or symlinked,
 # inputs symlinked, exit-code or target missing, exit-code
@@ -4292,7 +4443,7 @@ esac
 # is unreadable evidence the caller fails on, never another
 # package's dispatch to skip past; a recorded recipe naming
 # another package is the only clean skip.
-for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml"; do
+for backend_recipe in "arch PKGBUILD" "flatpak flatpak.yaml" "apk APKBUILD"; do
     read -r backend recipe_name <<<"$backend_recipe"
     setup_findcap() {
         # $1 = capture name, $2 = recorded recipe content
@@ -4491,18 +4642,20 @@ echo log > "$tmp/stockshape/dualrun/engine/buildcrab-extra/log.txt"
 echo 'buildcrab harness deliberate failure' \
     > "$tmp/stockshape/dualrun/engine/buildcrab-failing/log.txt"
 run_engine_shape() {
-    # $1 = package, $2 = result, $3 = exit code, $4 = job.
-    # shellcheck disable=SC2016 # $1..$5 are the inner script parameters
+    # $1 = package, $2 = result, $3 = exit code, $4 = job,
+    # $5 = backend (deb default).
+    # shellcheck disable=SC2016 # $1..$7 are the inner script parameters
     bash -c '
         set -euo pipefail
-        HARNESS_DIR="$1"; BACKEND=deb; MODE=engine
+        HARNESS_DIR="$1"; BACKEND="$7"; MODE=engine
         TERM_RESULT="$3"; STOCK_SHAPE_FAILURES=0
         expected_result() { echo "$TERM_RESULT"; }
         budget_run_bounded() { shift; "$@"; }
         . "$2"
         assert_stock_shape "$6" engine "$4" "$5"
         echo "continued failures=$STOCK_SHAPE_FAILURES"
-    ' _ "$tmp/stockshape" "$tmp/stock-shape.sh" "$2" "$3" "$4" "$1" 2>&1
+    ' _ "$tmp/stockshape" "$tmp/stock-shape.sh" "$2" "$3" "$4" "$1" \
+        "${5:-deb}" 2>&1
 }
 for shape_case in \
     'buildcrab-extra succeeded 0 succeeded 0' \
@@ -4524,6 +4677,24 @@ for shape_case in \
         *) fail_test "engine shape $shape_case: $stock_out" ;;
     esac
 done
+# The apk shape failure names the arm that ran: in the
+# engine-only CI apk leg there is no stock arm, so a
+# succeeded package with no .apk is an engine failure,
+# never a stock-baseline one.
+mkdir -p "$tmp/stockshape/dualrun/engine/buildcrab-hello"
+printf '_buildenv\n_statistics\n' \
+    > "$tmp/stockshape/dualrun/engine/buildcrab-hello/binaries.txt"
+echo log > "$tmp/stockshape/dualrun/engine/buildcrab-hello/log.txt"
+stock_out="$(run_engine_shape buildcrab-hello succeeded 0 succeeded apk)" \
+    || fail_test "engine shape apk no-apk exited: $stock_out"
+case "$stock_out" in
+    *"engine buildcrab-hello binaries lack an .apk"*"continued failures=1"*) ;;
+    *) fail_test "engine shape apk no-apk not arm-labelled: $stock_out" ;;
+esac
+case "$stock_out" in
+    *"stock buildcrab-hello"*)
+        fail_test "engine shape apk no-apk mislabelled stock: $stock_out" ;;
+esac
 sed -n '/^wait_backend_restart() {/,/^}/p' "$HARNESS_DIR/stand-up.sh" \
     > "$tmp/wait-backend.sh"
 printf '%s\n' '#!/usr/bin/env bash' 'exit 1' > "$tmp/engine-stub"
@@ -5571,9 +5742,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
 
 
 # Backend dimension: corpus.sh single-sources backend x tier
-# lists, projects, recipes, and upload files; apk has no
-# harness dimension yet (#60) and is refused by name by
-# corpus, driver, and provisioner.
+# lists, projects, recipes, and upload files.
 # Errexit is suppressed inside a compound on the
 # left of ||, so every assertion in this block
 # fails explicitly; a bare [ ] would be skipped
@@ -5586,13 +5755,13 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_status deb)" = ok ] || exit 1
     [ "$(backend_status arch)" = ok ] || exit 1
     [ "$(backend_status flatpak)" = ok ] || exit 1
-    [ "$(backend_status apk)" = no-harness ] || exit 1
+    [ "$(backend_status apk)" = ok ] || exit 1
     [ "$(backend_status bogus)" = unknown ] || exit 1
     tier_packages rpm smoke || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
     tier_packages rpm full || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-flavor:extra buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs" ] || exit 1
-    for backend in deb arch flatpak; do
+    for backend in deb arch flatpak apk; do
         tier_packages "$backend" smoke || exit 1
         [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
         tier_packages "$backend" full || exit 1
@@ -5683,7 +5852,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_aux_project deb)" = "" ] || exit 1
     [ "$(backend_aux_project arch)" = "buildcrab:stage2-arch-extra" ] || exit 1
     [ "$(backend_aux_project flatpak)" = "buildcrab:stage2-flatpak-runtime" ] || exit 1
-    ! backend_aux_project apk || exit 1
+    [ "$(backend_aux_project apk)" = "" ] || exit 1
     ! backend_aux_project bogus || exit 1
     # Fixture identity: tumbleweed is the modelled variant
     # for every backend and arch-orthogonal over the
@@ -5739,7 +5908,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_recipe deb buildcrab-hello)" = "buildcrab-hello_1.0.dsc" ] || exit 1
     [ "$(backend_recipe arch buildcrab-hello)" = "PKGBUILD" ] || exit 1
     [ "$(backend_recipe flatpak buildcrab-hello)" = "flatpak.yaml" ] || exit 1
-    ! tier_packages apk smoke || exit 1
+    [ "$(backend_recipe apk buildcrab-hello)" = "APKBUILD" ] || exit 1
     ! tier_packages rpm bogus || exit 1
     [ "$(corpus_expected_result buildcrab-extra)" = succeeded ] || exit 1
     [ "$(corpus_expected_result buildcrab-unresolvable)" = unresolvable ] || exit 1
@@ -5758,7 +5927,7 @@ spec = importlib.util.spec_from_file_location(
     "dualrun_compare", harness / "dualrun-compare.py")
 compare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(compare)
-for backend in ("rpm", "deb", "arch", "flatpak"):
+for backend in ("rpm", "deb", "arch", "flatpak", "apk"):
     for function, table in (
         ("backend_project", compare.BACKEND_PROJECTS),
         ("backend_aux_project", compare.BACKEND_AUX_PROJECTS),
@@ -6005,6 +6174,31 @@ python3 "$HARNESS_DIR/corpus/deb/make-dsc.py" --check \
 # drifted pair provisions a different corpus than reviewed.
 python3 "$HARNESS_DIR/corpus/arch/check-srcinfo.py" --check \
     || fail_test "arch corpus PKGBUILD/.SRCINFO pairs drifted"
+# The apk APKBUILD sha512sums match the files beside them:
+# a stale digest is caught locally, not by a live build.
+python3 "$HARNESS_DIR/corpus/apk/check-sha512sums.py" --check \
+    || fail_test "apk corpus sha512sums drifted"
+mkdir -p "$tmp/apk-drift"
+cp "$HARNESS_DIR/corpus/apk/check-sha512sums.py" "$tmp/apk-drift/"
+cp -R "$HARNESS_DIR/corpus/apk/buildcrab-extra" "$tmp/apk-drift/"
+printf 'drift\n' >> "$tmp/apk-drift/buildcrab-extra/hello.txt"
+if python3 "$tmp/apk-drift/check-sha512sums.py" \
+    >"$tmp/drift.out" 2>&1; then
+    fail_test "check-sha512sums accepted a stale hello.txt digest"
+fi
+grep -q "hello.txt sha512 drift" "$tmp/drift.out" \
+    || fail_test "check-sha512sums drift does not name the file"
+cp "$HARNESS_DIR/corpus/apk/buildcrab-extra/hello.txt" \
+    "$tmp/apk-drift/buildcrab-extra/hello.txt"
+printf 'drift\n' \
+    >> "$tmp/apk-drift/buildcrab-extra/buildcrab-extra.post-install"
+if python3 "$tmp/apk-drift/check-sha512sums.py" \
+    >"$tmp/drift.out" 2>&1; then
+    fail_test "check-sha512sums accepted a stale install-hook digest"
+fi
+grep -q "buildcrab-extra.post-install sha512 drift" \
+    "$tmp/drift.out" \
+    || fail_test "check-sha512sums hook drift does not name the file"
 # Drift in either direction is caught by name, on a copy.
 mkdir -p "$tmp/arch-drift"
 cp "$HARNESS_DIR/corpus/arch/check-srcinfo.py" "$tmp/arch-drift/"
@@ -8568,13 +8762,13 @@ bash "$tmp/call-flatpak-builder-shim.sh" \
 grep -qx "stock-argv:--root $tmp/flatpak-root --arch x86_64 recipe.yaml" \
     "$tmp/flatpak.out" \
     || fail_test "call-flatpak-builder second run did not forward argv"
-# Apk refusal reaches the driver and provisioner entry points,
+# Bogus-backend refusal reaches the driver entry point,
 # before any OBS or engine work.
-if bash "$HARNESS_DIR/run-harness.sh" smoke apk >"$tmp/apk-driver.out" 2>&1; then
-    fail_test "run-harness accepted the no-harness apk backend"
+if bash "$HARNESS_DIR/run-harness.sh" smoke bogus >"$tmp/bogus-driver.out" 2>&1; then
+    fail_test "run-harness accepted a bogus backend"
 fi
-grep -q "no harness dimension" "$tmp/apk-driver.out" \
-    || fail_test "run-harness apk refusal does not name the missing dimension"
+grep -q "usage: run-harness.sh" "$tmp/bogus-driver.out" \
+    || fail_test "run-harness bogus-backend refusal lacks usage"
 if bash "$HARNESS_DIR/run-harness.sh" smoke deb bogus \
     >"$tmp/extra-arg.out" 2>&1; then
     fail_test "run-harness accepted a bogus mode"
@@ -8588,12 +8782,13 @@ fi
 grep -q "usage: run-harness.sh" "$tmp/extra-arg.out" \
     || fail_test "run-harness fourth-argument refusal lacks usage"
 if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
-    FIXTURE_BACKEND=apk bash "$HARNESS_DIR/provision-fixture.sh" \
-    >"$tmp/apk-provision.out" 2>&1; then
-    fail_test "provision-fixture accepted the no-harness apk backend"
+    FIXTURE_BACKEND=bogus bash "$HARNESS_DIR/provision-fixture.sh" \
+    >"$tmp/bogus-provision.out" 2>&1; then
+    fail_test "provision-fixture accepted a bogus backend"
 fi
-grep -q "no harness dimension" "$tmp/apk-provision.out" \
-    || fail_test "provision-fixture apk refusal does not name the missing dimension"
+grep -q "FIXTURE_BACKEND must be" "$tmp/bogus-provision.out" \
+    || fail_test "provision-fixture bogus-backend refusal does not name the domain"
+# Stand-up refuses a bogus backend and a bogus tier
 # An unknown fixture variant refuses at every entry point
 # before provisioning, never silently the tumbleweed
 # identity; an unmodelled arch refuses the same way.
@@ -8632,10 +8827,9 @@ if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
 fi
 grep -q "unmodelled FIXTURE_ARCH banana" "$tmp/banana-arch.out" \
     || fail_test "provision-fixture banana arch refusal unnamed"
-# Stand-up refuses apk, a bogus backend, and a bogus tier
 # before provisioning anything: no state directory is even
-# created, and the refusal names the missing dimension.
-for spec in "apk harness" "bogus FIXTURE_BACKEND" "rpm FIXTURE_TIER"; do
+# created, and the refusal names the domain.
+for spec in "bogus FIXTURE_BACKEND" "rpm FIXTURE_TIER"; do
     read -r backend want <<<"$spec"
     set -- "$backend" "$want"
     rm -rf "$tmp/standup-state"
@@ -9220,10 +9414,13 @@ worker_identity_case rpm tumbleweed banana
 grep -q unmodelled "$tmp/worker-identity.out" \
     || fail_test "worker-entry unmodelled-arch refusal unnamed"
 worker_identity_case apk tumbleweed x86_64
+[ "$worker_code" -eq 0 ] \
+    || fail_test "worker-entry refused apk/tumbleweed/x86_64"
+worker_identity_case apk leap x86_64
 [ "$worker_code" -ne 0 ] \
-    || fail_test "worker-entry accepted the apk backend"
-grep -q "no harness dimension" "$tmp/worker-identity.out" \
-    || fail_test "worker-entry apk refusal unnamed"
+    || fail_test "worker-entry accepted apk/leap"
+grep -q FIXTURE_VARIANT "$tmp/worker-identity.out" \
+    || fail_test "worker-entry apk/leap refusal unnamed"
 worker_identity_case bogus tumbleweed x86_64
 [ "$worker_code" -ne 0 ] \
     || fail_test "worker-entry accepted a bogus backend"

@@ -6,11 +6,7 @@
 # Sourced, not executed.
 #
 # Backends: rpm (the original corpus, unchanged), deb, arch,
-# and flatpak. Apk is unparked and its engine parity is #61,
-# but it has no harness dimension yet: the dual-run corpus
-# and claimed entry are #60, so apk is refused by name
-# everywhere a backend is taken until that slice lands,
-# never silently mapped to another backend.
+# flatpak, and apk.
 #
 # Smoke: success, failure, no-dispatch per backend.
 # Full adds one richer package per backend (rpm:
@@ -22,12 +18,10 @@
 # project, so the names never collide.
 # shellcheck shell=bash
 
-# backend_status <backend>: echoes ok, no-harness, or
-# unknown. Apk is known but has no harness dimension yet.
+# backend_status <backend>: echoes ok or unknown.
 backend_status() {
     case "$1" in
-        rpm|deb|arch|flatpak) echo ok ;;
-        apk) echo no-harness ;;
+        rpm|deb|arch|flatpak|apk) echo ok ;;
         *) echo unknown ;;
     esac
 }
@@ -73,13 +67,13 @@ tier_budget_seconds() {
 }
 
 # tier_packages <backend> <smoke|full>: sets PACKAGES, or
-# returns nonzero for an unknown or no-harness backend
+# returns nonzero for an unknown backend
 # or an unknown tier.
 # PACKAGES is the output, read by the sourcing script.
 # shellcheck disable=SC2034
 tier_packages() {
     case "$1:$2" in
-        rpm:smoke|deb:smoke|arch:smoke|flatpak:smoke)
+        rpm:smoke|deb:smoke|arch:smoke|flatpak:smoke|apk:smoke)
             PACKAGES=(
                 buildcrab-hello
                 buildcrab-failing
@@ -95,7 +89,7 @@ tier_packages() {
                 buildcrab-genbuildreqs
             )
             ;;
-        deb:full|arch:full|flatpak:full)
+        deb:full|arch:full|flatpak:full|apk:full)
             PACKAGES=(
                 buildcrab-hello
                 buildcrab-extra
@@ -114,7 +108,7 @@ tier_packages() {
 backend_project() {
     case "$1" in
         rpm) echo "buildcrab:stage2" ;;
-        deb|arch|flatpak) echo "buildcrab:stage2-$1" ;;
+        deb|arch|flatpak|apk) echo "buildcrab:stage2-$1" ;;
         *) return 1 ;;
     esac
 }
@@ -128,7 +122,7 @@ backend_project() {
 # test-shims.sh (like BACKEND_PROJECTS/backend_project).
 backend_aux_project() {
     case "$1" in
-        rpm|deb) echo "" ;;
+        rpm|deb|apk) echo "" ;;
         arch) echo "buildcrab:stage2-arch-extra" ;;
         flatpak) echo "buildcrab:stage2-flatpak-runtime" ;;
         *) return 1 ;;
@@ -142,13 +136,15 @@ backend_aux_project() {
 # the package (see run-harness.sh find_capture).
 backend_recipe() {
     # A flavor identity builds from the source package's
-    # spec (package:flavor -> package.spec).
+    # spec (package:flavor -> package.spec). Arch, flatpak,
+    # and apk recipes share one name across packages.
     local base="${2%%:*}"
     case "$1" in
         rpm) echo "$base.spec" ;;
         deb) echo "${base}_1.0.dsc" ;;
         arch) echo "PKGBUILD" ;;
         flatpak) echo "flatpak.yaml" ;;
+        apk) echo "APKBUILD" ;;
         *) return 1 ;;
     esac
 }
@@ -196,6 +192,17 @@ package_files() {
                     ;;
                 *)
                     FILES=(flatpak.yaml hello.sh)
+                    ;;
+            esac
+            ;;
+        apk)
+            case "$base" in
+                buildcrab-extra)
+                    FILES=(APKBUILD hello.txt \
+                        buildcrab-extra.post-install)
+                    ;;
+                *)
+                    FILES=(APKBUILD hello.txt)
                     ;;
             esac
             ;;
@@ -257,7 +264,7 @@ unresolvable_dep() {
 fixture_variant_status() {
     case "$1:$2" in
         rpm:tumbleweed|rpm:leap|rpm:factory-aarch64) echo ok ;;
-        deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed) echo ok ;;
+        deb:tumbleweed|arch:tumbleweed|flatpak:tumbleweed|apk:tumbleweed) echo ok ;;
         *) echo unknown ;;
     esac
 }

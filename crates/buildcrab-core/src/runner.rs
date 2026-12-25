@@ -1905,6 +1905,13 @@ pub struct ContainerSpec {
     /// both. Docker cannot scope the unmask to /proc, so a
     /// nested step on docker refuses.
     pub nested_userns: bool,
+    /// The step chroots into the prepared root. Adds
+    /// CAP_SYS_CHROOT to this root invocation alone; every
+    /// other invocation keeps cap-drop=ALL unamended. A
+    /// non-root spec declaring it refuses: the capability
+    /// is meaningless unprivileged and must not be granted
+    /// silently.
+    pub sys_chroot: bool,
     /// Image-declared `VOLUME` paths are unbounded writable
     /// scratch outside the prepared root. Podman ignores
     /// them by pin; docker has no equivalent, so a docker
@@ -1939,6 +1946,7 @@ impl ContainerSpec {
             read_only_rootfs: true,
             relabel: Relabel::default(),
             nested_userns: false,
+            sys_chroot: false,
             allow_image_volumes: false,
         })
     }
@@ -1965,6 +1973,11 @@ impl ContainerSpec {
 
     pub fn with_nested_userns(mut self, nested: bool) -> Self {
         self.nested_userns = nested;
+        self
+    }
+
+    pub fn with_sys_chroot(mut self, chroot: bool) -> Self {
+        self.sys_chroot = chroot;
         self
     }
 
@@ -2533,6 +2546,16 @@ pub fn build_invocation(spec: &ContainerSpec) -> Result<Invocation, RunnerError>
         "--cap-drop=ALL".to_owned(),
         "--security-opt=no-new-privileges".to_owned(),
     ];
+    if spec.sys_chroot {
+        if spec.run_as != RunAs::Root {
+            return Err(RunnerError::Unsupported(
+                "sys_chroot requires a root invocation; CAP_SYS_CHROOT \
+                 is not granted to build-user steps"
+                    .to_owned(),
+            ));
+        }
+        args.push("--cap-add=SYS_CHROOT".to_owned());
+    }
     if spec.engine == ContainerEngine::Podman {
         if !spec.allow_image_volumes {
             // Image-declared VOLUME paths never become
@@ -3585,6 +3608,7 @@ impl StepExecutor for ContainerExecutor {
         .with_workdir(step.effective_workdir())
         .with_relabel(self.relabel)
         .with_nested_userns(step.nested_userns)
+        .with_sys_chroot(step.sys_chroot)
         .with_limits(self.limits)
         .with_read_only_rootfs(self.read_only_rootfs)
         .with_allow_image_volumes(self.allow_image_volumes)
@@ -4087,6 +4111,53 @@ mod tests {
                 invocation.args
             );
         }
+    }
+
+    #[test]
+    fn sys_chroot_root_step_adds_capability_for_that_invocation() {
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_sys_chroot(true);
+        let invocation = build_invocation(&spec).unwrap();
+        assert!(invocation.args.contains(&"--cap-drop=ALL".to_owned()));
+        assert!(invocation.args.contains(&"--cap-add=SYS_CHROOT".to_owned()));
+        // Undeclared invocations never carry it.
+        let plain = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap();
+        assert!(
+            !build_invocation(&plain)
+                .unwrap()
+                .args
+                .iter()
+                .any(|arg| arg.contains("SYS_CHROOT"))
+        );
+    }
+
+    #[test]
+    fn sys_chroot_build_user_refuses() {
+        let spec = ContainerSpec::new(
+            ContainerEngine::Podman,
+            "example.invalid/build:latest",
+            root_spec("/srv/root"),
+            command(),
+        )
+        .unwrap()
+        .with_run_as(RunAs::BuildUser)
+        .with_sys_chroot(true);
+        assert!(matches!(
+            build_invocation(&spec),
+            Err(RunnerError::Unsupported(reason)) if reason.contains("sys_chroot")
+        ));
     }
 
     #[test]

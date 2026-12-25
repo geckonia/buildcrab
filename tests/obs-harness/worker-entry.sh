@@ -129,7 +129,7 @@ echo "worker-entry: mknod shim: $statedir/build/mknod"
 # $BUILD_DIR/call-flatpak-builder and BUILD_DIR is
 # /usr/lib/build, not this directory, so a symlink here
 # would never be reached. The helper is a flatpak-only
-# prerequisite: rpm/deb/arch workers start without it,
+# prerequisite: rpm/deb/arch/apk workers start without it,
 # and a missing helper fails only the flatpak leg.
 # A second run in the same mount namespace must not copy
 # the already-bound shim over the preserved stock binary
@@ -146,7 +146,7 @@ install_call_flatpak_builder_shim() {
     # $4 = shim, $5 = mountinfo to read.
     case "$1" in
         flatpak) ;;
-        rpm|deb|arch)
+        rpm|deb|arch|apk)
             echo "worker-entry: call-flatpak-builder shim not needed for $1 backend"
             return 0
             ;;

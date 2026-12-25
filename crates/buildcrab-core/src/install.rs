@@ -76,6 +76,14 @@ pub struct Step {
     /// equivalent pod/host policy. Undeclared steps never
     /// get it.
     pub nested_userns: bool,
+    /// The step chroots into the prepared root (apk's
+    /// initdb/install transactions, arch's pacman install,
+    /// rpm's --root transactions; the stock obs-build
+    /// shape). The container executor adds CAP_SYS_CHROOT
+    /// for that root invocation alone -- every other step
+    /// keeps cap-drop=ALL; other executors' caller owns the
+    /// equivalent privilege. Undeclared steps never get it.
+    pub sys_chroot: bool,
     /// The step runs even after an earlier step failed without
     /// `allow_failure` (wrapup semantics: stock obs-build still
     /// packs the compiler-cache archive after a failed build).
@@ -110,6 +118,7 @@ impl Step {
             workdir: None,
             allow_failure: false,
             nested_userns: false,
+            sys_chroot: false,
             always_run: false,
             login_shell: false,
         }
@@ -162,6 +171,11 @@ impl Step {
 
     pub fn with_nested_userns(mut self, nested: bool) -> Self {
         self.nested_userns = nested;
+        self
+    }
+
+    pub fn with_sys_chroot(mut self, chroot: bool) -> Self {
+        self.sys_chroot = chroot;
         self
     }
 

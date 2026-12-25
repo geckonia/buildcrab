@@ -578,6 +578,7 @@ fn run_step_as(
         .with_run_as(run_as)
         .with_env(env)
         .with_nested_userns(step.nested_userns)
+        .with_sys_chroot(step.sys_chroot)
         .with_workdir(PosixPath::new(step.workdir).expect("workdir"));
     run_container(&spec, Stage::Build, executor, metrics).expect("run container")
 }
@@ -589,6 +590,7 @@ impl StepRun {
             env: Vec::new(),
             workdir: workdir.to_owned(),
             nested_userns: false,
+            sys_chroot: false,
         }
     }
 }
@@ -603,6 +605,7 @@ struct StepRun {
     env: Vec<(String, String)>,
     workdir: String,
     nested_userns: bool,
+    sys_chroot: bool,
 }
 
 fn case_env(case: &Case) -> Vec<(String, String)> {
@@ -794,6 +797,7 @@ fn run_case(case: &Case) {
                         None => "/home/abuild/src".into(),
                     },
                     nested_userns: step.nested_userns,
+                    sys_chroot: step.sys_chroot,
                 }
             })
             .collect();
@@ -1056,8 +1060,9 @@ fn apk_broken_fails_closed() {
 /// root, never into the container/host root around it. The
 /// hello corpus case cannot prove this: `build-base` is
 /// already in the image's `alpine-sdk` and the harness runs
-/// only build steps there. Here both install batches
-/// (preinstall, then bulk) execute as root with the plan's
+/// only build steps there. Here the install steps
+/// (preinstall unpack, initdb, install transaction)
+/// execute as root with the plan's
 /// resolved argv, and each package is verified available
 /// inside the build root (payload and apk database) and
 /// absent outside it, in the same container invocation that
@@ -1115,6 +1120,7 @@ fn apk_install_plan_targets_prepared_root() {
             env: prep_env.clone(),
             workdir: "/home/abuild".into(),
             nested_userns: false,
+            sys_chroot: false,
         },
         &mut executor,
         &metrics,
@@ -1135,6 +1141,7 @@ fn apk_install_plan_targets_prepared_root() {
                 env: prep_env.clone(),
                 workdir: format!("/home/abuild/makedepend-src/{name}"),
                 nested_userns: false,
+                sys_chroot: false,
             },
             &mut executor,
             &metrics,
@@ -1192,14 +1199,18 @@ fn apk_install_plan_targets_prepared_root() {
         .plan(&PlanContext::new(&request, backend.default_mode()))
         .expect("apk plan");
     let steps = plan.install().steps();
-    assert_eq!(steps.len(), 2, "preinstall and bulk batches: {steps:?}");
+    assert_eq!(
+        steps.len(),
+        4,
+        "preinstall unpack, cleanup, initdb, install: {steps:?}"
+    );
 
     // The staged source tree is the harness prepared-root
-    // stand-in, as in run_case. Seed the apk database and
-    // package cache a preinstall-image root carries (cache
-    // link relative, so it names the root's cache both in a
-    // chroot and under the stand-in prefix); the staged
-    // makedepends are absent from it.
+    // stand-in, as in run_case. The preinstall unpack in a
+    // real dispatch carries apk-tools/musl; here the staged
+    // preinstall package is a payload-only stand-in, so
+    // seed the root with the image's apk and its loader
+    // before the chroot steps run.
     let root_in_container = "/buildroot/home/abuild/src";
     for (name, _) in packages {
         assert!(
@@ -1214,8 +1225,14 @@ fn apk_install_plan_targets_prepared_root() {
             argv_command(&[
                 "sh",
                 "-c",
-                "apk add --initdb --root \"$1\" --no-network --no-progress && \
-                 mkdir -p \"$1/var/cache/apk\" \"$1/etc/apk\" && \
+                "mkdir -p \"$1/sbin\" \"$1/lib\" \"$1/usr/lib\" \
+                 \"$1/var/cache/apk\" \"$1/etc/apk\" && \
+                 cp /sbin/apk \"$1/sbin/apk\" && \
+                 cp /lib/ld-musl-*.so.1 \"$1/lib/\" && \
+                 for lib in libapk.so.* libz.so.* libcrypto.so.* \
+                 libssl.so.*; do \
+                 cp /lib/$lib \"$1/lib/\" 2>/dev/null || \
+                 cp /usr/lib/$lib \"$1/usr/lib/\"; done && \
                  ln -sfn ../../var/cache/apk \"$1/etc/apk/cache\"",
                 "sh",
                 root_in_container,
@@ -1228,32 +1245,18 @@ fn apk_install_plan_targets_prepared_root() {
     );
     assert!(
         outcome.success(),
-        "prepared-root apk database seed failed:\n{}",
+        "prepared-root apk seed failed:\n{}",
         executor.log
     );
 
-    // Execute each install step as root. The wrapper checks
-    // absence before and presence inside / absence outside
-    // after, in the same container invocation: an install
-    // targeting the container root would be invisible to a
-    // later invocation, whose filesystem starts from the
-    // image again.
-    let wrapper = r#"
-root=$1; pkg=$2; shift 2
-test ! -e "/usr/bin/$pkg" || exit 11
-test ! -e "$root/usr/bin/$pkg" || exit 12
-if apk info -e "$pkg" >/dev/null 2>&1; then exit 13; fi
-if apk --root "$root" info -e "$pkg" >/dev/null 2>&1; then exit 14; fi
-"$@"
-rc=$?
-if [ $rc -ne 0 ]; then exit $rc; fi
-test -x "$root/usr/bin/$pkg" || exit 15
-test ! -e "/usr/bin/$pkg" || exit 16
-apk --root "$root" info -e "$pkg" >/dev/null || exit 17
-if apk info -e "$pkg" >/dev/null 2>&1; then exit 18; fi
-"$root/usr/bin/$pkg"
-"#;
-    for (step, (name, _)) in steps.iter().zip(packages) {
+    // Execute the install steps in order as root, then
+    // verify both packages inside the root (payload and
+    // apk database) and absent outside it, in the same
+    // container invocation that ran the last step: an
+    // install targeting the container root would be
+    // invisible to a later invocation, whose filesystem
+    // starts from the image again.
+    for step in steps {
         assert_eq!(
             step.run_as,
             RunAs::Root,
@@ -1264,36 +1267,49 @@ if apk info -e "$pkg" >/dev/null 2>&1; then exit 18; fi
             .command
             .resolved_args(root_in_container)
             .expect("expansion-safe root prefix");
-        let mut argv: Vec<&str> = vec!["sh", "-c", wrapper, "sh", root_in_container, name];
-        argv.push(step.command.program());
+        let mut argv: Vec<&str> = vec![step.command.program()];
         argv.extend(resolved.iter().map(String::as_str));
-        let outcome = run_step_as(
-            &image,
-            &root,
-            StepRun::plain(argv_command(&argv), "/home/abuild/src"),
-            RunAs::Root,
-            &mut executor,
-            &metrics,
-        );
+        let mut run = StepRun::plain(argv_command(&argv), "/home/abuild/src");
+        run.sys_chroot = step.sys_chroot;
+        run.nested_userns = step.nested_userns;
+        let outcome = run_step_as(&image, &root, run, RunAs::Root, &mut executor, &metrics);
         assert!(
             outcome.success(),
-            "install step {} must install {name} into the prepared root only:\n{}",
+            "install step {} failed:\n{}",
             step.id,
             executor.log
         );
+    }
+    let wrapper = r#"
+root=$1; shift
+for pkg in "$@"; do
+  test -x "$root/usr/bin/$pkg" || exit 15
+  test ! -e "/usr/bin/$pkg" || exit 16
+  apk --root "$root" info -e "$pkg" >/dev/null || exit 17
+  if apk info -e "$pkg" >/dev/null 2>&1; then exit 18; fi
+  "$root/usr/bin/$pkg" || exit 19
+done
+"#;
+    let mut argv: Vec<&str> = vec!["sh", "-c", wrapper, "sh", root_in_container];
+    argv.extend(packages.iter().map(|(name, _)| *name));
+    let outcome = run_step_as(
+        &image,
+        &root,
+        StepRun::plain(argv_command(&argv), "/home/abuild/src"),
+        RunAs::Root,
+        &mut executor,
+        &metrics,
+    );
+    assert!(
+        outcome.success(),
+        "installed packages must live in the prepared root only:\n{}",
+        executor.log
+    );
+    for (name, _) in packages {
         assert!(
             executor.log.contains(&format!("{name}-ok")),
             "installed {name} payload must run from the build root:\n{}",
             executor.log
-        );
-        // The resolved argv targets the prepared root
-        // explicitly, with a non-`/` root.
-        assert!(
-            resolved
-                .windows(2)
-                .any(|pair| pair == ["--root", root_in_container]),
-            "install step {} argv must carry --root {root_in_container}: {resolved:?}",
-            step.id
         );
         assert!(
             staged_src.join("usr/bin").join(name).exists(),

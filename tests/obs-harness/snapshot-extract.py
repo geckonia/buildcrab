@@ -959,8 +959,229 @@ def _validate_tar_coverage(name, data, members):
     _validate_tar_gap(name, data[cursor:])
 
 
+# One extended/longname header legitimately carries a
+# name (<=1024), linkpath, and scalar fields; 1MiB is
+# orders past that and bounds record-count parse
+# amplification (a payload of tiny pax records expands
+# to a dict far larger than the decompressed cap)
+# before tarfile materializes the header.
+MAX_TAR_HEADER_BYTES = 1024 * 1024
+
+
+def _pax_records(payload):
+    """PAX records by length framing, exact keywords.
+
+    A regex over the payload reads record-shaped text
+    inside a comment/path value as a record tarfile
+    never applies (desyncing the header walk, or
+    false-refusing a clean archive as sparse), so
+    records are walked by their declared lengths
+    exactly as tarfile frames them. Malformed framing
+    returns None: tarfile refuses it before any
+    sparse map parse.
+    """
+    records = []
+    pos = 0
+    while pos < len(payload) and payload[pos] != 0:
+        space = payload.find(b" ", pos)
+        if space < 0 or space - pos > 20 \
+                or not payload[pos:space].isdigit():
+            # tarfile caps the length token at 20
+            # digits; an unbounded int() here would
+            # raise on a crafted token instead of
+            # refusing as malformed framing.
+            return None
+        length = int(payload[pos:space])
+        if length < 5 or pos + length > len(payload) \
+                or payload[pos + length - 1] != 0x0A:
+            return None
+        keyword, equals, value = payload[
+            space + 1:pos + length - 1].partition(b"=")
+        if not keyword or equals != b"=":
+            return None
+        records.append((keyword, value))
+        pos += length
+    return records
+
+
+def _pax_pending_size(records, global_header):
+    """Pending pax size from extended-header records.
+
+    Returns the last size record's value (None when
+    absent), parsed as tarfile parses it: malformed
+    ASCII recalculates as 0, negative refuses. A size
+    record in a global header refuses outright:
+    tarfile copies it into the next extended header
+    and recalculates that member's extent from it,
+    whatever placement or later override, so no
+    pending value here can mirror it. A non-ASCII
+    size value refuses too: tarfile int()s the
+    decoded string (Arabic-Indic digits parse),
+    int(bytes) here would read 0 and desync.
+    """
+    sizes = [value for keyword, value in records or ()
+             if keyword == b"size"]
+    if not sizes:
+        return None
+    if global_header:
+        raise ValueError(
+            "pax global header carries a size record")
+    if not sizes[-1].isascii():
+        raise ValueError("pax size is not ASCII")
+    try:
+        pending = int(sizes[-1])
+    except ValueError:
+        pending = 0
+    if pending < 0:
+        raise ValueError("pax size is negative")
+    return pending
+
+
+def _refuse_sparse_tar(name, data):
+    """Refuse sparse encoding before tarfile parses it.
+
+    tarfile builds the GNU sparse map's integer/tuple
+    lists from the member data area before yielding the
+    member, so the post-parse sparse check in coverage
+    validation refuses only after an allocation the
+    decompressed-size cap does not bound (a few bytes
+    per map entry amplify to a tuple of ints). Walk the
+    true headers by declared sizes -- payload blocks
+    are never mistaken for headers -- and refuse a
+    GNU sparse header or GNU.sparse records in an
+    extended header before getmembers() runs.
+    """
+    offset = 0
+    # PAX size record pending for the next member, as
+    # in the source-tarball walk: tarfile recalculates
+    # the next-header offset from it (outermost
+    # extended header wins; a global size record
+    # refuses, _pax_pending_size), and supported
+    # non-regular types carry no data blocks
+    # whatever their size
+    # field says. Mirroring that offset logic is what
+    # keeps the walk synced to the sparse member.
+    pending_size = None
+    prev_extended = False
+    while offset + 512 <= len(data):
+        block = data[offset:offset + 512]
+        if not any(block):
+            offset += 512
+            pending_size = None
+            prev_extended = False
+            continue
+        try:
+            stored = tarfile.nti(block[148:156])
+            size = tarfile.nti(block[124:136])
+        except Exception:
+            offset += 512
+            pending_size = None
+            prev_extended = False
+            continue
+        unsigned = sum(block[:148]) + 8 * 0x20 \
+            + sum(block[156:512])
+        # Signed checksum: each high byte counts 256
+        # less than unsigned.
+        signed = unsigned - 256 * len(re.findall(
+            rb"[\x80-\xff]", block[:148] + block[156:512]))
+        if stored not in (unsigned, signed) or size < 0:
+            # Not a header tarfile accepts at this
+            # offset; ignore_zeros hunts past it for
+            # the next header, so the walk does too
+            # rather than letting a sparse member
+            # after garbage reach the map parse.
+            offset += 512
+            pending_size = None
+            prev_extended = False
+            continue
+        typeflag = block[156:157]
+        if typeflag == b"S":
+            member = block[:100].split(b"\x00")[0].decode(
+                "utf-8", "surrogateescape")
+            raise ExtractError(
+                f"{name!r} tar member {member!r} is a "
+                "sparse tar member; sparse members are not "
+                "modelled evidence"
+            )
+        if typeflag in b"xgLKX":
+            if size > MAX_TAR_HEADER_BYTES:
+                raise ExtractError(
+                    f"{name!r} tar extended header exceeds "
+                    f"{MAX_TAR_HEADER_BYTES} bytes"
+                )
+            if typeflag in b"xLKX" \
+                    and pending_size is not None:
+                # Chained extended/longname header under
+                # a pending pax size: tarfile
+                # recalculates from the inner header
+                # offset, landing inside the declared
+                # member data. Refuse fail-closed rather
+                # than mirror that landing.
+                raise ExtractError(
+                    f"{name!r} tar chained extended "
+                    "header under a pax size"
+                )
+            prev_extended = True
+            if typeflag in b"xgX":
+                # tarfile frames records across the full
+                # padded block, so records hidden in the
+                # padding (or spanning the declared-size
+                # boundary) are judged here too, as the
+                # block-rounded source/ccache readers do.
+                payload = data[offset + 512:
+                               offset + 512
+                               + -(-size // 512) * 512]
+                records = _pax_records(payload)
+                if records and any(
+                        keyword.startswith(b"GNU.sparse.")
+                        for keyword, _ in records):
+                    names = [value for keyword, value
+                             in records
+                             if keyword
+                             == b"GNU.sparse.name"]
+                    member = names[-1].decode(
+                        "utf-8", "surrogateescape") \
+                        if names else ""
+                    raise ExtractError(
+                        f"{name!r} tar member {member!r} "
+                        "is a sparse tar member; sparse "
+                        "members are not modelled evidence"
+                    )
+                try:
+                    pending = _pax_pending_size(
+                        records, typeflag == b"g")
+                except ValueError as error:
+                    raise ExtractError(
+                        f"{name!r} tar {error}"
+                    ) from error
+                if typeflag in b"xX" \
+                        and pending_size is None:
+                    pending_size = pending
+            offset += 512 + -(-size // 512) * 512
+        elif typeflag in b"123456" or (
+                typeflag == b"\x00"
+                and not prev_extended
+                and block[:100].split(b"\x00")[0]
+                .endswith(b"/")):
+            # Supported non-regular types carry no data
+            # blocks in tarfile offset logic; a top-level
+            # AREGTYPE name ending in / transforms to a
+            # directory the same way (after an extended
+            # header tarfile does not transform it).
+            offset += 512
+            pending_size = None
+            prev_extended = False
+        else:
+            effective = pending_size \
+                if pending_size is not None else size
+            offset += 512 + -(-effective // 512) * 512
+            pending_size = None
+            prev_extended = False
+
+
 def open_tar(name, data):
     data = decompress_capped(name, data)
+    _refuse_sparse_tar(name, data)
     try:
         # ignore_zeros reads a concatenated archive's later
         # members instead of stopping at the first end

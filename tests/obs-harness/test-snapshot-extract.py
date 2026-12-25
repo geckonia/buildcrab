@@ -680,12 +680,232 @@ try:
     refuses("v.pkg.tar.gz",
             pax_member([("size", "99999999999999999999")]),
             "not a readable tar")
+    # Sparse records refuse before tarfile parses the
+    # map, malformed realsize included: the refusal
+    # names the sparse member, not a tarfile parse error
+    # after the map allocation.
     refuses("v.pkg.tar.gz",
             pax_member([("GNU.sparse.major", "1"),
                         ("GNU.sparse.minor", "0"),
                         ("GNU.sparse.name", "usr/a"),
                         ("GNU.sparse.realsize", "abc")]),
-            "not a readable tar")
+            "sparse tar member")
+    refuses("v.pkg.tar.gz",
+            gzip.compress(
+                pkginfo_raw
+                + raw_member("./PaxHeaders/s",
+                             pax_records(sparse_records), b"x")
+                + b"\0" * 1024),
+            "sparse tar member")
+    # The sparse walk mirrors tarfile offset logic, or
+    # it desyncs past the sparse member: a supported
+    # non-regular header carrying a size has no data
+    # blocks, and a pax size record overrides the
+    # member header size field in either direction.
+    for prefix in (
+            raw_header("usr/", 512, b"5"),
+            raw_header("usr/link", 512, b"2"),
+            raw_member("./PaxHeaders/s",
+                       pax_records([("size", "1024")]), b"x")
+            + raw_header("usr/file", 0) + b"x" * 1024,
+            raw_member("./PaxHeaders/s",
+                       pax_records([("size", "512")]), b"x")
+            + raw_header("usr/file", 1024) + b"x" * 512,
+    ):
+        refuses("v.pkg.tar.gz",
+                gzip.compress(pkginfo_raw + prefix
+                              + sparse_pax + b"\0" * 1024),
+                "sparse tar member")
+    # Chained extended/longname under a pending pax
+    # size refuses; AREGTYPE directory carries no data
+    # blocks; record-shaped comment text is not a
+    # record (framed parsing).
+    for prefix, want in (
+            (raw_member("./PaxHeaders/s",
+                        pax_records([("size", "1024")]), b"x")
+             + raw_member("./PaxHeaders/t",
+                          pax_records([("comment", "x")]), b"x")
+             + raw_header("usr/file", 0) + b"x" * 1024,
+             "chained extended"),
+            (raw_member("./PaxHeaders/s",
+                        pax_records([("size", "1024")]), b"x")
+             + raw_member("././@LongLink", b"usr/file\0\0", b"L")
+             + raw_header("usr/file", 0) + b"x" * 1024,
+             "chained extended"),
+            (raw_header("usr/", 512, b"\0"),
+             "sparse tar member"),
+            (raw_member("./PaxHeaders/s",
+                        pax_records(
+                            [("comment",
+                              "x\n99 size=1024")]), b"x")
+             + raw_member("usr/file", b"data"),
+             "sparse tar member"),
+    ):
+        refuses("v.pkg.tar.gz",
+                gzip.compress(pkginfo_raw + prefix
+                              + sparse_pax + b"\0" * 1024),
+                want)
+    # A global size record is inherited by the next
+    # extended header in tarfile and recalculates that
+    # member's extent, and a non-ASCII size value parses
+    # in tarfile's decoded int() where int(bytes) here
+    # would read 0: both desync the walk past a sparse
+    # member, so both refuse fail-closed at the record,
+    # in every placement (global size persists across
+    # members and under a pending pax size; malformed
+    # global size recalculates as 0 the same way).
+    arabic_size = "\u0661\u0660\u0662\u0664"  # 1024
+    for prefix, want in (
+            (raw_member("global",
+                        pax_records([("size", "0")]), b"g")
+             + raw_member("./PaxHeaders/a",
+                          pax_records([("comment", "x")]), b"x")
+             + raw_header("usr/file", 1024),
+             "global header carries a size"),
+            (raw_member("global",
+                        pax_records([("size", "abc")]), b"g")
+             + raw_member("./PaxHeaders/a",
+                          pax_records([("comment", "x")]), b"x")
+             + raw_header("usr/file", 1024),
+             "global header carries a size"),
+            (raw_member("global",
+                        pax_records([("size", "1024")]), b"g")
+             + raw_member("usr/a", b"a\n")
+             + raw_member("./PaxHeaders/a",
+                          pax_records([("comment", "x")]), b"x")
+             + raw_header("usr/file", 0) + b"x" * 1024,
+             "global header carries a size"),
+            (raw_member("./PaxHeaders/a",
+                        pax_records([("size", "512")]), b"x")
+             + raw_member("global",
+                          pax_records([("size", "1024")]), b"g")
+             + raw_header("usr/file", 0) + b"x" * 512,
+             "global header carries a size"),
+            (raw_member("./PaxHeaders/a",
+                        pax_records([("size", arabic_size)]),
+                        b"x")
+             + raw_header("usr/file", 0)
+             + raw_header("usr/fake", 2560) + b"x" * 512,
+             "pax size is not ASCII"),
+            (raw_member("./PaxHeaders/a",
+                        pax_records([("size", arabic_size)]),
+                        b"X")
+             + raw_header("usr/file", 0)
+             + raw_header("usr/fake", 2560) + b"x" * 512,
+             "pax size is not ASCII"),
+            (raw_member("./PaxHeaders/a",
+                        pax_records([("size", "512"),
+                                     ("size", arabic_size)]),
+                        b"x")
+             + raw_header("usr/file", 0)
+             + raw_header("usr/fake", 2560) + b"x" * 512,
+             "pax size is not ASCII"),
+    ):
+        refuses("v.pkg.tar.gz",
+                gzip.compress(pkginfo_raw + prefix
+                              + sparse_pax + b"\0" * 1024),
+                want)
+    # A global size record hidden in the header block
+    # padding frames across the padded block as
+    # tarfile parses it, and refuses the same way.
+    comment = pax_records([("comment", "x")])
+    padded_global = comment + pax_records([("size", "0")])
+    padded_global += b"\0" * (-len(padded_global) % 512)
+    refuses("v.pkg.tar.gz",
+            gzip.compress(
+                pkginfo_raw
+                + raw_header("global", len(comment), b"g")
+                + padded_global
+                + raw_member("./PaxHeaders/a",
+                             pax_records(
+                                 [("comment", "x")]), b"x")
+                + raw_header("usr/file", 1024)
+                + sparse_pax + b"\0" * 1024),
+            "global header carries a size")
+    # An overridden non-ASCII size (last record wins in
+    # tarfile and here) and ASCII shapes int() accepts
+    # on both sides stay judged by extent: the sparse
+    # member after them still refuses as sparse.
+    for records in (
+            [("size", arabic_size), ("size", "1024")],
+            [("size", "+1024")],
+            [("size", "1_024")],
+    ):
+        refuses("v.pkg.tar.gz",
+                gzip.compress(
+                    pkginfo_raw
+                    + raw_member("./PaxHeaders/a",
+                                 pax_records(records), b"x")
+                    + raw_header("usr/file", 0) + b"x" * 1024
+                    + sparse_pax + b"\0" * 1024),
+                "sparse tar member")
+    # Sparse records hidden in pax block padding, or
+    # spanning the declared-size boundary, frame across
+    # the padded block as tarfile parses them; a length
+    # token past tarfile's 20-digit cap is malformed
+    # framing, not a crash.
+    comment = pax_records([("comment", "x")])
+    sparse_records = pax_records(
+        [("GNU.sparse.major", "1"),
+         ("GNU.sparse.minor", "0"),
+         ("GNU.sparse.name", "usr/file")])
+    padded = comment + sparse_records
+    padded += b"\0" * (-len(padded) % 512)
+    refuses("v.pkg.tar.gz",
+            gzip.compress(
+                pkginfo_raw
+                + raw_header("./PaxHeaders/s", len(comment), b"x")
+                + padded
+                + raw_member("usr/file", b"data")
+                + b"\0" * 1024),
+            "sparse tar member")
+    spanning = sparse_records
+    spanning += b"\0" * (-len(spanning) % 512)
+    refuses("v.pkg.tar.gz",
+            gzip.compress(
+                pkginfo_raw
+                + raw_header("./PaxHeaders/s",
+                             len(sparse_records) - 5, b"x")
+                + spanning
+                + raw_member("usr/file", b"data")
+                + b"\0" * 1024),
+            "sparse tar member")
+    refuses("v.pkg.tar.gz",
+            gzip.compress(
+                pkginfo_raw
+                + raw_member("./PaxHeaders/s",
+                             b"9" * 5000 + b" size=1\n", b"x")
+                + raw_member("usr/a", b"a\n")
+                + b"\0" * 1024),
+            "trailing garbage")
+    # Record-shaped comment text does not false-refuse
+    # as sparse; coverage refuses the comment keyword
+    # itself as unmodelled.
+    refuses("v.pkg.tar.gz",
+            gzip.compress(
+                pkginfo_raw
+                + raw_member("./PaxHeaders/s",
+                             pax_records(
+                                 [("comment",
+                                   "x\n99 GNU.sparse.major=1")]),
+                             b"x")
+                + raw_member("usr/a", b"a\n")
+                + b"\0" * 1024),
+            "not modelled")
+    # An extended header past the per-header cap refuses
+    # before tarfile materializes its record dict: a
+    # payload of tiny records amplifies far past the
+    # decompressed-size cap.
+    refuses("v.pkg.tar.gz",
+            gzip.compress(
+                pkginfo_raw
+                + raw_member("./PaxHeaders/s",
+                             pax_records(
+                                 [("uname",
+                                   "u" * (1024 * 1024))]), b"x")
+                + raw_member("usr/a", b"a\n")
+                + b"\0" * 1024),
+            "extended header exceeds")
     base_raw = pkginfo_raw + raw_member("usr/a", b"a\n") + b"\0" * 1024
     xgl_arbitrary = raw_member(
         "global", b"ARBITRARY HIDDEN BYTES NOT PAX", b"g"

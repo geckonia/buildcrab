@@ -80,7 +80,7 @@ jobs:
             variant: tumbleweed
             label: rpm
             unit: true
-            evidence: rpm
+            evidence: rpm zstd
             dod_url: https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/
           - backend: arch
             variant: tumbleweed

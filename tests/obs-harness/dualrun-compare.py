@@ -222,18 +222,17 @@ SUCCESS_JOBS = {"succeeded"}
 # name; a binary whose suffix names no format compares by
 # content digest, like any other artifact.
 # One descriptor row per binary format: filename suffixes
-# dispatching to it and metadata lines naming the build,
-# not the package, dropped before comparison. Claiming a
-# format adds its row here; the derived tables below are
-# what the checks read.
+# dispatching to it. Claiming a format adds its row here;
+# the derived tables below are what the checks read. The
+# metadata waiver is shape-scoped in _meta_drop_key, not
+# a descriptor prefix table.
 FORMAT_DESCRIPTORS = {
-    "rpm": {"suffixes": (".rpm",), "meta_drop": ()},
-    "deb": {"suffixes": (".deb",), "meta_drop": ("Installed-Size:",)},
+    "rpm": {"suffixes": (".rpm",)},
+    "deb": {"suffixes": (".deb",)},
     "arch": {
         "suffixes": (".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz"),
-        "meta_drop": ("builddate =", "packager ="),
     },
-    "flatpak": {"suffixes": (".flatpak",), "meta_drop": ()},
+    "flatpak": {"suffixes": (".flatpak",)},
 }
 FORMAT_SUFFIXES = tuple(
     (suffix, fmt)
@@ -241,10 +240,6 @@ FORMAT_SUFFIXES = tuple(
     for suffix in descriptor["suffixes"]
 )
 FORMATS = tuple(FORMAT_DESCRIPTORS)
-META_DROP_PREFIXES = {
-    fmt: descriptor["meta_drop"]
-    for fmt, descriptor in FORMAT_DESCRIPTORS.items()
-}
 # The .PKGINFO comments makepkg writes, naming its own
 # version: build-specific like builddate/packager. Any
 # other #-line is package meta and compares (and must
@@ -4397,42 +4392,6 @@ def _looks_like_tar_block(block):
     return stored in (unsigned, signed)
 
 
-def _pax_records(payload):
-    """PAX records by length framing, exact keywords.
-
-    A regex over the payload reads record-shaped text
-    inside a comment/path value as a record tarfile
-    never applies (desyncing the header walk, or
-    false-refusing a clean archive as sparse), so
-    records are walked by their declared lengths
-    exactly as tarfile frames them. Malformed framing
-    returns None: tarfile refuses it before any
-    sparse map parse.
-    """
-    records = []
-    pos = 0
-    while pos < len(payload) and payload[pos] != 0:
-        space = payload.find(b" ", pos)
-        if space < 0 or space - pos > 20 \
-                or not payload[pos:space].isdigit():
-            # tarfile caps the length token at 20
-            # digits; an unbounded int() here would
-            # raise on a crafted token instead of
-            # refusing as malformed framing.
-            return None
-        length = int(payload[pos:space])
-        if length < 5 or pos + length > len(payload) \
-                or payload[pos + length - 1] != 0x0A:
-            return None
-        keyword, equals, value = payload[
-            space + 1:pos + length - 1].partition(b"=")
-        if not keyword or equals != b"=":
-            return None
-        records.append((keyword, value))
-        pos += length
-    return records
-
-
 def _sparse_record_name(records):
     """GNU.sparse.name value when sparse records present."""
     if not records or not any(
@@ -4482,7 +4441,7 @@ class _CcacheTarReader:
     # (<=1024), linkpath, and scalar fields; 1MiB is
     # orders past that and bounds record-count parse
     # amplification to a small transient.
-    MAX_HEADER_BYTES = 1024 * 1024
+    MAX_HEADER_BYTES = tar_model.MAX_TAR_HEADER_BYTES
 
     def __init__(self, archive_file, limit):
         self._file = archive_file
@@ -4506,7 +4465,7 @@ class _CcacheTarReader:
             self._payload += chunk
             if not self._payload_remaining:
                 name = _sparse_record_name(
-                    _pax_records(bytes(self._payload)))
+                    tar_model.pax_record_list(bytes(self._payload)))
                 self._payload = bytearray()
                 if name is not None:
                     raise _CcacheSparseHeader(name)

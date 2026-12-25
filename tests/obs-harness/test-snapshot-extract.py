@@ -1395,7 +1395,7 @@ try:
     )
     cat_calls = []
 
-    def stub_run_tool(argv, data=None):
+    def stub_run_tool(argv, data=None, **_watch):
         if argv[1].startswith("--repo=") and argv[2] == "init":
             return b""
         if argv[0] == "flatpak":

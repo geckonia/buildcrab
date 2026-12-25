@@ -40,7 +40,8 @@ runs the worker with `--arch aarch64` and executes the
 build root through the host `qemu-aarch64` binfmt (or a
 native aarch64 host).
 
-Backends: rpm (the original corpus), deb, arch, and flatpak,
+Backends: rpm (the original corpus), deb, arch, flatpak,
+and apk,
 selected as `run-harness.sh <tier> <backend>` and provisioned
 into one OBS project each (`buildcrab:stage2` for rpm
 Tumbleweed, `buildcrab:stage2-rpm-leap` and
@@ -48,11 +49,11 @@ Tumbleweed, `buildcrab:stage2-rpm-leap` and
 `buildcrab:stage2-<backend>` for the rest)
 with the same
 package names. The corpus, tiers, projects, recipes, and
-upload files are single-sourced in `corpus.sh`. Apk is
-unparked and its engine parity is #61, but it has no harness
-dimension yet -- the dual-run corpus and claimed entry are
-#60 -- so it is refused by name everywhere a backend is
-taken; it has no corpus and no CI leg until that slice lands.
+upload files are single-sourced in `corpus.sh`. Apk on
+Alpine 3.20 x86_64 is claimed on this corpus like the
+other backends, with its own smoke CI leg; the engine-only
+repository index and ephemeral signing public key are named
+waived differences the comparator shape-checks.
 
 The claimed legs are the claimed entries' gates; an
 unclaimed backend's dual-run is prep, not proof. Their
@@ -81,13 +82,16 @@ the recipe pkgrel (openSUSE/obs-build#984), a named waived
 difference the comparator pins on the engine arm. The aux
 project names are single-sourced in
 `corpus.sh` (`backend_aux_project`). Project configs are
-`corpus/<backend>.conf` (`Type: dsc`/`arch`/`flatpak`;
+`corpus/<backend>.conf` (`Type: dsc`/`arch`/`flatpak`/`apk`;
 flatpak's is only the type/support lines, the Tumbleweed
-closure inherited through the repository path). The arch
+closure inherited through the repository path; apk's
+carries the Alpine 3.20 `RepoURL`, the single source the
+download element must agree with). The arch
 shape is live-proven by the full-tier corpus: hello, extra,
 failing, and unresolvable compare clean, as are the deb
-shape on Debian 13 and the flatpak shape on the
-Freedesktop Platform 24.08 runtime: their full-tier
+shape on Debian 13, the flatpak shape on the
+Freedesktop Platform 24.08 runtime, and the apk shape on
+Alpine 3.20: their full-tier
 dual-runs are clean on a local box and their smoke legs
 gate in CI. A wrong shape fails as a stock baseline
 failure with the evidence in the report, never as a
@@ -107,7 +111,7 @@ parity against stock obs-build is the local dual-run proof
 that claims an entry, and a claimed entry does not re-run
 the stock arm on every change to re-prove it. Only claimed
 entries have a leg (rpm, rpm-leap, rpm-aarch64, deb,
-arch, and flatpak today; the claimed entries are
+arch, flatpak, and apk today; the claimed entries are
 the top-level README status line); claiming a backend adds its leg in the
 claiming change, with the local full-tier dual-run report
 as the evidence. The job runs weekly and on manual
@@ -123,7 +127,7 @@ warm between runs:
 GEECTL_DIR=/path/to/geectl \
 HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
   bash tests/obs-harness/run-harness.sh full rpm
-# deb/arch/flatpak full tiers, one backend at a time:
+# deb/arch/flatpak/apk full tiers, one backend at a time:
 GEECTL_DIR=/path/to/geectl \
 HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
   bash tests/obs-harness/run-harness.sh full deb
@@ -210,7 +214,7 @@ GEECTL_DIR=/path/to/geectl \
 HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
   bash tests/obs-harness/run-harness.sh smoke rpm
 # full dual-run corpus, one backend at a time
-# (rpm|deb|arch|flatpak; read dualrun/dualrun-report.txt
+# (rpm|deb|arch|flatpak|apk; read dualrun/dualrun-report.txt
 # before the next backend overwrites it)
 GEECTL_DIR=/path/to/geectl \
 HARNESS_STATE=$HOME/scratch/buildcrab-obs-harness \
@@ -322,17 +326,19 @@ rpm (`<package>.spec`) and under
    (`buildcrab-flavor%{?flavor:-%{flavor}}`), the build
    only succeeds when the substituted flavor carries the
    dispatched flavor, and the payload records it.
-3. `buildcrab-extra` — deb/arch/flatpak full; the richer
+3. `buildcrab-extra` — deb/arch/flatpak/apk full; the richer
    shape per format (deb split package with postinst and
    conffile, arch split package with install hooks and a
-   backup conffile, flatpak two modules).
+   backup conffile, flatpak two modules, apk post-install
+   script).
 4. `buildcrab-failing` — smoke + full tiers, every backend;
    the build step exits 1, failure shape.
 5. `buildcrab-unresolvable` — smoke + full tiers, every
    backend; scheduler-side control, no dispatch. The missing
    dependency is `buildcrab-nonexistent-dependency` in each
    format's own spelling (spec BuildRequires, .dsc
-   Build-Depends, PKGBUILD makedepends, flatpak runtime).
+   Build-Depends, PKGBUILD makedepends, flatpak runtime,
+   APKBUILD makedepends).
 6. `buildcrab-genbuildreqs` — rpm full;
    `%generate_buildrequires` additional set in
    `OTHER/_generated_buildreqs`, build succeeds.

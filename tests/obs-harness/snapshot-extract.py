@@ -1074,7 +1074,8 @@ def extract_arch(path):
         payload.append((name, info, content))
     if seen_metadata != {".MTREE", ".BUILDINFO"}:
         raise ExtractError(
-            f"{context} lacks .MTREE/.BUILDINFO metadata members"
+            f"{path.name!r} lacks .MTREE/.BUILDINFO members: "
+            f"{sorted(seen_metadata)!r}"
         )
     header = (
         f"pkginfo = {len(pkginfo_bytes)} {mode_text(pkginfo_info)} "

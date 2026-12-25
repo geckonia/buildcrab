@@ -39,34 +39,9 @@ use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::runner::{PosixPath, StepText};
 
 use super::{
-    staged_recipe_dir, validate_distro_settings, validate_recipe_name, validate_request, workdir,
+    staged_recipe_dir, validate_distro_settings, validate_recipe_name, validate_request,
+    validate_scheduler_release, workdir,
 };
-
-/// The modelled scheduler release: the concrete counter
-/// shape OBS substitutes for `<CI_CNT>.<B_CNT>` — digit
-/// segments joined by single dots. Stock apk builds do not
-/// stamp it into the package (pkgver/pkgrel come from the
-/// recipe; the incarnation lives in scheduler metadata), so
-/// a modelled counter is accepted unstamped, like an
-/// untagged .dsc. Anything else refuses naming the release.
-fn validate_release_stamp(release: Option<&str>) -> Result<(), BackendError> {
-    match release {
-        None => Ok(()),
-        Some(release)
-            if !release.is_empty()
-                && release.split('.').all(|segment| {
-                    !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit())
-                }) =>
-        {
-            Ok(())
-        }
-        Some(_) => Err(BackendError::Unsupported(
-            "apk release is not a modelled scheduler counter \
-             (digit segments joined by dots)"
-                .into(),
-        )),
-    }
-}
 
 /// The apk backend.
 #[derive(Debug, Default)]
@@ -175,7 +150,7 @@ impl RecipeBackend for ApkBackend {
         // or silently checks. `plan` re-checks through this
         // same hook, so the two cannot drift.
         super::validate_metadata(request)?;
-        validate_release_stamp(request.release())?;
+        validate_scheduler_release(request.release(), "apk")?;
         if request.checks() == Some(false) {
             return Err(BackendError::Unsupported(
                 "checks=false cannot be honoured for apk: abuild has no \

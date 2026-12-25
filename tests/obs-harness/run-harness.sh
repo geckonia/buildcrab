@@ -5,7 +5,7 @@
 #
 #   bash run-harness.sh smoke        # rpm, 3 tiny packages
 #   bash run-harness.sh full         # rpm whole corpus
-#   bash run-harness.sh smoke deb    # deb/arch/flatpak smoke
+#   bash run-harness.sh smoke deb    # deb/arch/flatpak/apk smoke
 #   bash run-harness.sh full arch    # local promotion tier
 #   bash run-harness.sh smoke rpm engine
 #                                    # CI gate: engine arm only
@@ -17,9 +17,9 @@
 # entries, whose parity the local dual-run already proved,
 # so CI does not re-run the stock arm on every change.
 #
-# The backend argument defaults to rpm. Apk has no harness
-# dimension yet (dual-run corpus is #60) and is refused by
-# name. Each backend builds in its own OBS project with the
+# The backend argument defaults to rpm; deb, arch,
+# flatpak, and apk are the other claimed backends. Each
+# backend builds in its own OBS project with the
 # same package names; snapshots land under dualrun/<arm>/
 # <package>/ as before, so run one backend at a time and
 # read its report before the next overwrites it.
@@ -100,7 +100,7 @@
 set -euo pipefail
 
 if [ "$#" -gt 3 ]; then
-    echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak] [dual|engine]" >&2
+    echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak|apk] [dual|engine]" >&2
     exit 1
 fi
 TIER="${1:-smoke}"
@@ -109,7 +109,7 @@ MODE="${3:-dual}"
 case "$MODE" in
     dual|engine) ;;
     *)
-        echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak] [dual|engine]" >&2
+        echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak|apk] [dual|engine]" >&2
         exit 1
         ;;
 esac
@@ -122,10 +122,10 @@ PACKAGES=()
 # shellcheck disable=SC1091 # engine-grammar.sh beside this script
 . "$HARNESS_DIR/engine-grammar.sh"
 require_backend run-harness "$BACKEND" \
-    "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak] [dual|engine]" \
+    "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak|apk] [dual|engine]" \
     || exit 1
 if ! tier_packages "$BACKEND" "$TIER"; then
-    echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak] [dual|engine]" >&2
+    echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak|apk] [dual|engine]" >&2
     exit 1
 fi
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"

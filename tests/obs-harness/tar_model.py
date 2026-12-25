@@ -534,7 +534,7 @@ def _validate_tar_gap(name, gap, final=False):
         )
 
 
-def validate_tar_coverage(name, data, members):
+def validate_tar_coverage(name, data, members, member_keywords=None):
     """Every decompressed byte is member, padding, or refused.
 
     tarfile with ignore_zeros reads concatenated archives
@@ -647,7 +647,7 @@ def validate_tar_coverage(name, data, members):
 MAX_TAR_HEADER_BYTES = 1024 * 1024
 
 
-def _refuse_sparse_tar(name, data):
+def _refuse_sparse_tar(name, data, member_keywords=None):
     """Refuse sparse encoding before tarfile parses it.
 
     tarfile builds the GNU sparse map's integer/tuple
@@ -799,7 +799,7 @@ def _refuse_sparse_tar(name, data):
                 if records is not None:
                     allowed = PAX_GLOBAL_KEYWORDS \
                         if typeflag == b"g" \
-                        else PAX_MEMBER_KEYWORDS
+                        else member_keywords or PAX_MEMBER_KEYWORDS
                     if len(records) > 64:
                         raise TarError(
                             f"{name!r} tar extended header "
@@ -847,9 +847,9 @@ def _refuse_sparse_tar(name, data):
             prev_extended = False
 
 
-def open_tar(name, data):
+def open_tar(name, data, member_keywords=None):
     """Validated tar over already-decompressed `data`."""
-    _refuse_sparse_tar(name, data)
+    _refuse_sparse_tar(name, data, member_keywords)
     try:
         # ignore_zeros reads a concatenated archive's later
         # members instead of stopping at the first end
@@ -868,7 +868,7 @@ def open_tar(name, data):
         # RecursionError; both are the same named refusal as
         # any unreadable tar.
         raise TarError(f"{name!r} is not a readable tar: {error!r}") from error
-    validate_tar_coverage(name, data, members)
+    validate_tar_coverage(name, data, members, member_keywords)
     return tar
 
 

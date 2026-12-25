@@ -78,6 +78,7 @@ pub struct Step {
     pub nested_userns: bool,
     /// The step chroots into the prepared root (apk's
     /// initdb/install transactions, arch's pacman install,
+    /// deb's dpkg --root install/configure transactions,
     /// rpm's --root transactions; the stock obs-build
     /// shape). The container executor adds CAP_SYS_CHROOT
     /// for that root invocation alone -- every other step

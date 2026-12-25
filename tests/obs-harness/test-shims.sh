@@ -9824,12 +9824,9 @@ grep -q "unsupported FIXTURE_BACKEND 'bogus'" "$tmp/identity.out" \
 if grep -q "FIXTURE_VARIANT must be" "$tmp/identity.out"; then
     fail_test "identity bogus backend conflated with variant"
 fi
-if bash -c '. "$1/corpus.sh"; validate_fixture_identity apk tumbleweed ""' \
-    _ "$HARNESS_DIR" >"$tmp/identity.out" 2>&1; then
-    fail_test "identity accepted apk backend"
-fi
-grep -q "no harness dimension" "$tmp/identity.out" \
-    || fail_test "identity apk backend unnamed"
+[ "$(bash -c '. "$1/corpus.sh"; validate_fixture_identity apk tumbleweed ""' \
+    _ "$HARNESS_DIR")" = x86_64 ] \
+    || fail_test "identity refused apk tumbleweed"
 cat > "$tmp/identity-caller.sh" <<'CALLER'
 #!/usr/bin/env bash
 . "$1/corpus.sh"

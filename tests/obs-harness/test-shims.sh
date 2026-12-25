@@ -1244,6 +1244,24 @@ for arch_proof in "Binarytype: arch" "type: arch" "Type:arch" \
     grep -q "FIXTURE_POLL_TIMEOUT_SECONDS" "$tmp/arch-proof.out" \
         || fail_test "arch proof $arch_proof refused at identity guard: $(cat "$tmp/arch-proof.out")"
 done
+# Rpm variant provisioning identity: a DOD_URL naming
+# another variant and a config override naming another
+# suse_version each refuse before any provisioning.
+printf '%%suse_version 1699\n' > "$tmp/tw.conf"
+for rpm_case in \
+    "FIXTURE_VARIANT=leap DOD_URL=https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/" \
+    "FIXTURE_VARIANT=leap FIXTURE_CONF=$tmp/tw.conf" \
+    "FIXTURE_VARIANT=factory-aarch64 FIXTURE_CONF=$HARNESS_DIR/corpus/leap.conf"; do
+    # shellcheck disable=SC2086 # rpm_case is env assignments
+    if env GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=rpm TUMBLEWEED_CONF="$tmp/tw.conf" $rpm_case \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/rpm-identity.out" 2>&1; then
+        fail_test "provision-fixture accepted rpm identity case $rpm_case"
+    fi
+    grep -q "refusing" "$tmp/rpm-identity.out" \
+        || fail_test "rpm identity refusal unnamed ($rpm_case): $(cat "$tmp/rpm-identity.out")"
+done
 unset HARNESS_DEADLINE_EPOCH
 unset -f date
 # The driver refuses a zero wait/budget before any stand-up.

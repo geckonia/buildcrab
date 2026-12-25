@@ -156,7 +156,12 @@ mod tests {
         assert_eq!(ids, ["apk", "arch", "deb", "flatpak", "rpm"]);
         for backend in value["backends"].as_array().unwrap() {
             let empty = Vec::new();
-            let claimed = backend["claimed"].as_array().unwrap_or(&empty);
+            let claimed = match backend.get("claimed") {
+                None => &empty,
+                Some(claimed) => claimed
+                    .as_array()
+                    .expect("claimed present but not an array"),
+            };
             let expected: &[crate::ClaimedRow] = crate::CLAIMED_ENTRIES
                 .iter()
                 .find(|(id, _)| Some(*id) == backend["id"].as_str())
@@ -164,13 +169,22 @@ mod tests {
             assert_eq!(claimed.len(), expected.len(), "{}", backend["id"]);
             for (entry, (distro, release, arches)) in claimed.iter().zip(expected) {
                 assert_eq!(entry["distro"], *distro, "{}", backend["id"]);
-                assert_eq!(entry["release"].as_str(), *release, "{}", backend["id"]);
-                let actual: Vec<&str> = entry["arches"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|arch| arch.as_str().unwrap())
-                    .collect();
+                let actual_release = entry
+                    .get("release")
+                    .map(|release| release.as_str().expect("release present but not a string"));
+                assert_eq!(actual_release, *release, "{}", backend["id"]);
+                // ClaimedEntry omits arches for an empty
+                // (architecture-wide) row; a present
+                // non-array still fails.
+                let actual: Vec<&str> = match entry.get("arches") {
+                    None => Vec::new(),
+                    Some(arches) => arches
+                        .as_array()
+                        .expect("arches present but not an array")
+                        .iter()
+                        .map(|arch| arch.as_str().unwrap())
+                        .collect(),
+                };
                 assert_eq!(actual, *arches, "{}", backend["id"]);
             }
         }

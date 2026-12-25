@@ -1520,6 +1520,80 @@ fn simple_identity_distro(
     DistroConfig::new(canonical).map_err(|error| error.to_string())
 }
 
+/// Identity macros whose continued definition (defined,
+/// no single-line value) proves nothing either way.
+const CONTINUED_IDENTITY_MACROS: [&str; 9] = [
+    "arch_linux",
+    "suse_version",
+    "is_opensuse",
+    "leap_version",
+    "_vendor",
+    "sle_version",
+    "fedora",
+    "rhel",
+    "distribution",
+];
+
+/// A continued identity definition is present, not absent:
+/// `get` alone reads it as unset.
+fn continued_identity_macro(macros: &buildcrab_backends::rpm::MacroSet) -> bool {
+    CONTINUED_IDENTITY_MACROS
+        .iter()
+        .any(|name| macros.is_defined(name) && macros.get(name).is_none())
+}
+
+/// What a `distribution` value names. It also carries the
+/// worker project name, so only a value naming a distro at
+/// its start counts as identity; a project called
+/// `home:Leap:demo` is not Leap identity. A distro-naming
+/// value outside the modelled forms (Slowroll, Factory
+/// beside Leap macros, Debian, ...) is contradictory
+/// identity, never a project name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DistributionIdentity {
+    WorkerProject,
+    Tumbleweed,
+    Leap,
+    Debian,
+    Other,
+}
+
+fn distribution_identity(distribution: &str) -> DistributionIdentity {
+    // Agreeing distribution forms per tuple, colon project
+    // spellings included: Factory/Tumbleweed naming agrees
+    // only with Tumbleweed, Leap naming only with Leap.
+    if matches!(
+        distribution,
+        "Tumbleweed" | "openSUSE:Factory" | "openSUSE:Tumbleweed"
+    ) || distribution.starts_with("openSUSE Tumbleweed")
+    {
+        return DistributionIdentity::Tumbleweed;
+    }
+    if distribution == "openSUSE Leap"
+        || distribution == "openSUSE:Leap"
+        || distribution.starts_with("openSUSE Leap ")
+        || distribution.starts_with("openSUSE:Leap:")
+    {
+        return DistributionIdentity::Leap;
+    }
+    // Broad prefix detection, exact agreement judged
+    // beside the tuple: a Debian-prefixed value outside
+    // the agreeing spellings (Debian-12) is contradictory
+    // identity, never a project name.
+    if distribution.starts_with("Debian") {
+        return DistributionIdentity::Debian;
+    }
+    if [
+        "openSUSE", "SUSE", "SLE", "Fedora", "Red Hat", "CentOS", "Ubuntu", "Arch", "Alpine",
+    ]
+    .iter()
+    .any(|name| distribution.starts_with(name))
+    {
+        return DistributionIdentity::Other;
+    }
+    DistributionIdentity::WorkerProject
+}
+
 /// The distro a buildconfig names, from its file stem (`id`)
 /// cross-checked against the macro identity proof. The worker
 /// spelling `.build.config` carries no identity in its name,
@@ -1558,20 +1632,11 @@ fn distro_from_buildconfig_identity(
     let macros = &config.macros;
     // The exact worker filename, stem included, is the only
     // noncanonical stem a proof may name a distro for; any
-    // other invalid stem (Ubuntu 24.04.conf) is a named
-    // config whose name disagrees, never the worker spelling
-    // by default.
+    // other invalid stem is a named config whose name
+    // disagrees, never the worker spelling by default.
     let worker_spelling =
         id == ".build" && file.file_name().is_some_and(|name| name == ".build.config");
-    // A continued identity definition has no single-line
-    // value; it is present, not absent, and proves nothing
-    // either way.
-    if IDENTITY_MACROS
-        .iter()
-        .copied()
-        .chain(["distribution"])
-        .any(|name| macros.is_defined(name) && macros.get(name).is_none())
-    {
+    if continued_identity_macro(macros) {
         return Err(format!(
             "buildconfig {} macro identity disagrees with the distro \
              named by its file name; refusing",
@@ -1591,37 +1656,12 @@ fn distro_from_buildconfig_identity(
                 && !value.trim_start_matches('0').is_empty()
         })
     };
-    // `distribution` also carries the project name on the
-    // worker spelling, so only a value naming a distro at
-    // its start counts as identity; a project called
-    // `home:Leap:demo` is not Leap identity. A distro-naming
-    // value outside the modelled forms (Slowroll, Factory
-    // beside Leap macros, Debian, ...) is contradictory
-    // identity, never a project name.
     let distribution = macros.get("distribution").unwrap_or_default();
-    // Agreeing distribution forms per tuple, colon project
-    // spellings included: Factory/Tumbleweed naming agrees
-    // only with Tumbleweed, Leap naming only with Leap.
-    let distribution_tumbleweed = matches!(
-        distribution,
-        "Tumbleweed" | "openSUSE:Factory" | "openSUSE:Tumbleweed"
-    ) || distribution.starts_with("openSUSE Tumbleweed");
-    let distribution_leap = distribution == "openSUSE Leap"
-        || distribution == "openSUSE:Leap"
-        || distribution.starts_with("openSUSE Leap ")
-        || distribution.starts_with("openSUSE:Leap:");
-    // Broad prefix detection, exact agreement judged
-    // beside the tuple below: a Debian-prefixed value
-    // outside the agreeing spellings (Debian-12) is
-    // contradictory identity, never a project name.
-    let distribution_debian = distribution.starts_with("Debian");
-    let distribution_other = [
-        "openSUSE", "SUSE", "SLE", "Fedora", "Red Hat", "CentOS", "Ubuntu", "Arch", "Alpine",
-    ]
-    .iter()
-    .any(|name| distribution.starts_with(name))
-        && !distribution_tumbleweed
-        && !distribution_leap;
+    let distribution_class = distribution_identity(distribution);
+    let distribution_tumbleweed = distribution_class == DistributionIdentity::Tumbleweed;
+    let distribution_leap = distribution_class == DistributionIdentity::Leap;
+    let distribution_debian = distribution_class == DistributionIdentity::Debian;
+    let distribution_other = distribution_class == DistributionIdentity::Other;
     let distribution_arch = distribution.starts_with("Arch");
     let distribution_alpine = distribution.starts_with("Alpine");
     let other_family = macros.is_defined("arch_linux")
@@ -1952,6 +1992,207 @@ fn distro_from_buildconfig_identity(
     ))
 }
 
+/// The manifest runtime id and version a flatpak recipe
+/// names, parsed typed from the recipe file.
+fn flatpak_manifest_runtime(view: &Path, recipe: &Recipe) -> Result<(String, String), String> {
+    // Read from the source view, never the caller tree: the
+    // view refused symlinks and stripped _service: names, so
+    // the identity read cannot escape the tree or miss the
+    // stripped recipe the backend will load.
+    let path = view.join(&recipe.relative);
+    let format = buildcrab_backends::flatpak::ManifestFormat::from_path(&recipe.relative)
+        .map_err(|error| error.to_string())?;
+    let content = fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read flatpak manifest {}: {error}", path.display()))?;
+    let manifest = buildcrab_backends::flatpak::parse_manifest(format, &content)
+        .map_err(|error| error.to_string())?;
+    Ok((manifest.runtime, manifest.runtime_version))
+}
+
+/// Flatpak distro identity: the manifest runtime id and
+/// version, proven against the buildconfig project shape.
+/// `Type: flatpak` must be present (the recipe name alone
+/// does not prove a flatpak project), and the base closure
+/// identity macros must be the modelled Tumbleweed shape
+/// the corpus proved (`suse_version` 1699, `is_opensuse` 1,
+/// no Leap/SLE/Fedora/RHEL identity): another base is a
+/// different, unproven shape and refuses instead of
+/// building claimed against it.
+fn flatpak_distro_from_buildconfig(
+    file: &Path,
+    config: &buildcrab_backends::rpm::buildconfig::BuildConfig,
+    runtime: &str,
+    version: &str,
+) -> Result<DistroConfig, String> {
+    if config.recipe_type.as_deref() != Some("flatpak") {
+        return Err(format!(
+            "buildconfig {} carries no Type: flatpak proof; refusing",
+            file.display()
+        ));
+    }
+    let macros = &config.macros;
+    // The modelled Tumbleweed tuple, the same identity
+    // checks the rpm buildconfig classifier runs: a
+    // continued identity definition is present, not unset,
+    // a contradictory `_vendor` refuses (absent or `suse`
+    // both model the base: the identity proof here is the
+    // version tuple beside Type: flatpak, and the rpm
+    // classifier requires `_vendor` for spec recipes), and
+    // `distribution`
+    // must be the worker project name or Tumbleweed naming
+    // -- Slowroll/Leap/other distro naming beside the tuple
+    // is a different base, not a project name. The
+    // distribution value itself is never echoed.
+    let unset = |name: &str| matches!(macros.get(name), None | Some("" | "0"));
+    let distribution = macros.get("distribution").unwrap_or_default();
+    let base_modelled = !continued_identity_macro(macros)
+        && macros.get("suse_version") == Some("1699")
+        && macros.get("is_opensuse") == Some("1")
+        && matches!(macros.get("_vendor"), None | Some("suse"))
+        && unset("leap_version")
+        && unset("sle_version")
+        && unset("fedora")
+        && unset("rhel")
+        && !macros.is_defined("arch_linux")
+        && matches!(
+            distribution_identity(distribution),
+            DistributionIdentity::WorkerProject | DistributionIdentity::Tumbleweed
+        );
+    if !base_modelled {
+        return Err(format!(
+            "buildconfig {} base closure identity is not the modelled \
+             Tumbleweed shape; refusing",
+            file.display()
+        ));
+    }
+    DistroConfig::new(runtime)
+        .and_then(|distro| distro.with_release(version))
+        .map_err(|error| error.to_string())
+}
+
+/// Buildflags a flatpak build honours: scheduler/publisher
+/// flags already reflected in the dispatch pass, package
+/// exclusion naming this package (or unknown identity)
+/// refuses, and every other flag -- unknown, or honoured
+/// only by another backend's semantics -- refuses naming it
+/// instead of dropping it silently.
+fn validate_flatpak_buildflags(
+    file: &Path,
+    flags: &[String],
+    package: Option<&str>,
+) -> Result<(), String> {
+    let mut ccache_type: Option<&str> = None;
+    for flag in flags {
+        let (name, value) = match flag.split_once(':') {
+            Some((name, value)) => (name, Some(value)),
+            None => (flag.as_str(), None),
+        };
+        let numeric = value
+            .is_some_and(|value| !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()));
+        let argument = value.is_some_and(|value| !value.is_empty());
+        let honoured = match name {
+            "genmetaalgo" | "logidlelimit" => numeric,
+            "vmfstype" | "vmfsoptions" | "signflavor" | "dockerarg" => argument,
+            "obsgendiff" => matches!(value, None | Some("0" | "1")),
+            "sbom" => matches!(value, Some("spdx" | "cyclonedx")),
+            "productcompose-onlydirectrepos" | "setvcs" => value.is_none(),
+            // ccachetype names a cache implementation, not
+            // a package: a well-formed type alone is
+            // scheduler data (useccache naming this package
+            // refuses below whatever the type), and a
+            // malformed one -- a colon form, an empty or
+            // non-identifier value -- refuses, the rpm
+            // backend's shape.
+            "ccachetype" => {
+                // Conflicting duplicate types refuse, as on
+                // the rpm backend: one build, one cache type.
+                let well_formed = argument
+                    && value.is_some_and(|value| {
+                        !value.contains(':')
+                            && value
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    });
+                if well_formed {
+                    match ccache_type {
+                        Some(existing) if Some(existing) != value => {
+                            return Err(format!(
+                                "buildconfig {} buildflag ccachetype is not honoured for a \
+                                 flatpak build; refusing instead of dropping it",
+                                file.display()
+                            ));
+                        }
+                        _ => ccache_type = value,
+                    }
+                }
+                well_formed
+            }
+            // useccache naming another package does not
+            // apply here; bare, or naming this package,
+            // would need a proven ccache path for the
+            // builder, so it refuses. Empty package/flavor
+            // segments are malformed, never another
+            // package. Unknown identity refuses.
+            "useccache" => {
+                let well_formed =
+                    value.is_some_and(|value| value.split(':').all(|segment| !segment.is_empty()));
+                let named = value.and_then(|value| value.split(':').next());
+                well_formed && package.is_some_and(|package| named != Some(package))
+            }
+            "excludebuild" => {
+                // Value is package[:flavor]; naming this
+                // package in any flavor excludes it. Empty
+                // segments are malformed, as above.
+                let well_formed =
+                    value.is_some_and(|value| value.split(':').all(|segment| !segment.is_empty()));
+                let named = value.and_then(|value| value.split(':').next());
+                well_formed && package.is_some_and(|package| named != Some(package))
+            }
+            _ => false,
+        };
+        if !honoured {
+            // The flag name is echoed only in its identifier
+            // form; the untrusted value never is (the rpm
+            // backend's refusal shape).
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(format!(
+                    "buildconfig {} buildflag {name} is not honoured for a \
+                     flatpak build; refusing instead of dropping it",
+                    file.display()
+                ));
+            }
+            return Err(format!(
+                "buildconfig {} a buildflag value is not honoured for a \
+                 flatpak build; refusing instead of dropping it",
+                file.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Package identity for buildflag scoping: `--obs-package`
+/// when dispatched, else the disturl tail
+/// (`<srcmd5>-<package>`), the same identity source the rpm
+/// backend uses. Unknown identity stays `None` and
+/// package-scoped flags refuse.
+fn flatpak_package_identity(args: &ObsArgs) -> Option<String> {
+    if let Some(package) = &args.obs_package {
+        return Some(package.clone());
+    }
+    let tail = args.disturl.as_deref()?.rsplit('/').next()?;
+    let (srcmd5, package) = tail.split_once('-')?;
+    if srcmd5.len() == 32 && srcmd5.chars().all(|c| c.is_ascii_hexdigit()) && !package.is_empty() {
+        Some(package.to_owned())
+    } else {
+        None
+    }
+}
+
 /// Resolve `--dist`: an existing file is a buildconfig parsed
 /// typed; a bare name resolves to `<configdir>/<name>.conf`;
 /// anything else refuses at init naming the dist. A dist that is
@@ -1964,6 +2205,7 @@ fn resolve_distro(
     build_type: BuildType,
     rpmlist_dist: Option<&str>,
     arch: &str,
+    flatpak_runtime: Option<&(String, String)>,
 ) -> Result<(DistroConfig, Vec<String>), String> {
     let mut warnings = Vec::new();
     let explicit = args
@@ -2054,6 +2296,37 @@ fn resolve_distro(
         // refuses it without one.
         let mut settings = buildconfig_settings(&config, arch, build_type)
             .map_err(|message| format!("buildconfig {}: {message}", file.display()))?;
+        if build_type == BuildType::Flatpak {
+            // The buildconfig proves the project shape (Type:
+            // flatpak over the modelled Tumbleweed base
+            // closure); the target identity is the manifest
+            // runtime. Base-closure directives (macros,
+            // optflags, buildflags, release template) are
+            // solver data already reflected in the rpmlist
+            // closure, with no flatpak consumer, so they do
+            // not travel as distro settings.
+            let (runtime, version) = flatpak_runtime.ok_or_else(|| {
+                "flatpak build without a manifest runtime identity; refusing".to_owned()
+            })?;
+            // Only the exact worker spelling may carry a
+            // noncanonical stem beside the flatpak proof.
+            if DistroConfig::new(&id).is_err()
+                && !(id == ".build" && file.file_name().is_some_and(|name| name == ".build.config"))
+            {
+                return Err(format!(
+                    "buildconfig {} macro identity disagrees with the distro \
+                     named by its file name; refusing",
+                    file.display()
+                ));
+            }
+            validate_flatpak_buildflags(
+                &file,
+                &config.build_flags,
+                flatpak_package_identity(args).as_deref(),
+            )?;
+            return flatpak_distro_from_buildconfig(&file, &config, runtime, version)
+                .map(|distro| (distro, warnings));
+        }
         let mut distro = distro_from_buildconfig_identity(&id, &file, &config)?;
         // BuildFlags validate through the shared validator
         // for every non-spec backend (deb, arch, apk,
@@ -2164,6 +2437,31 @@ fn macro_line_name(line: &str) -> Option<&str> {
 /// format other than the recipe's own refuses naming the
 /// mismatch: a buildconfig for another format is not this
 /// build's configuration.
+/// Scheduler project/identity macros a non-spec buildconfig
+/// may carry: consumed by the identity proof, never
+/// travelling to a backend with no macro environment. A
+/// format whose scheduler config carries another such macro
+/// adds it here, not a branch in `buildconfig_settings`.
+const SCHEDULER_IDENTITY_MACROS: &[&str] = &[
+    "_project",
+    "_repository",
+    "_is_this_project",
+    "_is_in_project",
+    "arch_linux",
+    "debian",
+    "debian_version",
+    "vendor",
+    "_vendor",
+    "distribution",
+    "suse_version",
+    "is_opensuse",
+    "leap_version",
+    "sle_version",
+    "fedora",
+    "rhel",
+    "gcc_version",
+];
+
 fn buildconfig_settings(
     config: &buildcrab_backends::rpm::buildconfig::BuildConfig,
     arch: &str,
@@ -2317,23 +2615,12 @@ fn buildconfig_settings(
             // Scheduler project/identity macros are consumed
             // by the identity proof and never travel: a
             // non-spec backend has no macro environment to
-            // apply them to. Any other macro definition
-            // refuses naming it, never dropped unverified.
-            // Scheduler extras beside the shared identity
-            // family: project/repository stamps and the
-            // unprefixed vendor/distribution naming.
-            const SCHEDULER_MACROS: &[&str] = &[
-                "_project",
-                "_repository",
-                "_is_this_project",
-                "_is_in_project",
-                "vendor",
-                "distribution",
-                // Consumed by the Debian identity proof,
-                // never travelling to the deb backend.
-                "debian",
-                "debian_version",
-            ];
+            // apply them to. The scheduler toolchain version
+            // (gcc_version) is the same shape: only a spec
+            // macro environment consumes it, and the stock
+            // non-spec backends ignore it. Any other macro
+            // definition refuses naming it, never dropped
+            // unverified.
             for value in &values {
                 let trimmed = value.trim_start();
                 let dnl = trimmed.strip_prefix("%dnl").is_some_and(|rest| {
@@ -2347,7 +2634,7 @@ fn buildconfig_settings(
                 let name = macro_line_name(trimmed);
                 match name {
                     Some(name)
-                        if IDENTITY_MACROS.contains(&name) || SCHEDULER_MACROS.contains(&name) => {}
+                        if SCHEDULER_IDENTITY_MACROS.contains(&name) => {}
                     Some(name) => {
                         return Err(format!(
                             "buildconfig macro {name} is not modelled for the {} backend; refusing",
@@ -5327,27 +5614,6 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
         },
         None => None,
     };
-    let distro = match resolve_distro(
-        args,
-        env,
-        recipe.build_type,
-        rpmlist.as_ref().and_then(|rpmlist| rpmlist.dist.as_deref()),
-        &context.arch,
-    ) {
-        Ok((distro, warnings)) => {
-            context.extra_warnings.extend(warnings);
-            distro
-        }
-        Err(message) => {
-            return init_failure(
-                args,
-                &context,
-                &recipe.file_name,
-                Some(recipe.build_type),
-                &message,
-            );
-        }
-    };
     // Stage the reserved worker inputs outside the root;
     // every other caller-input/root overlap refuses here,
     // before the root is adopted, laid out, or marked.
@@ -5402,6 +5668,47 @@ fn build(args: &ObsArgs, registry: &Registry, env: &Env) -> i32 {
             }
         }
     }
+    // A flatpak target names its runtime id and version in
+    // the distro fields; the manifest is the identity source
+    // and the buildconfig only proves the project shape.
+    let flatpak_runtime = if recipe.build_type == BuildType::Flatpak {
+        match flatpak_manifest_runtime(&view.path, &recipe) {
+            Ok(runtime) => Some(runtime),
+            Err(message) => {
+                return init_failure(
+                    args,
+                    &context,
+                    &recipe.file_name,
+                    Some(recipe.build_type),
+                    &message,
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let distro = match resolve_distro(
+        args,
+        env,
+        recipe.build_type,
+        rpmlist.as_ref().and_then(|rpmlist| rpmlist.dist.as_deref()),
+        &context.arch,
+        flatpak_runtime.as_ref(),
+    ) {
+        Ok((distro, warnings)) => {
+            context.extra_warnings.extend(warnings);
+            distro
+        }
+        Err(message) => {
+            return init_failure(
+                args,
+                &context,
+                &recipe.file_name,
+                Some(recipe.build_type),
+                &message,
+            );
+        }
+    };
     let (request, _merged_oldpackages) =
         match build_request(args, env, &context, &recipe, &view, distro, rpmlist) {
             Ok((request, merged, warnings)) => {
@@ -6006,9 +6313,27 @@ fn build_request(
     // honours changelog stamping and baselibs generation only
     // on the rpm path, and debuginfo on rpm/arch. On other
     // backends the flags are scheduler-generic no-ops unless a
-    // triggering file sits in the sources, which refuses
-    // naming the unmodelled shape instead of dropping it.
+    // triggering file sits in the sources (.changes,
+    // baselibs.conf), which refuses naming the unmodelled
+    // shape instead of dropping it -- flatpak included: its
+    // corpus carries no trigger file, so trigger-present is
+    // unproven, not proven-ignored. Without a trigger the
+    // flatpak drop warns, since the bundle has no changelog,
+    // baselibs generation or debuginfo split. Explicit
+    // --baselibs is not a worker flag and refuses everywhere.
     let mut capabilities: Vec<String> = Vec::new();
+    let flatpak_worker_flags = backend == "flatpak"
+        && (args.changelog
+            || args.debuginfo
+            || env.build_debug()?
+            || args.baselibs == Some("baselibs-internal"));
+    if flatpak_worker_flags {
+        warnings.push(
+            "worker --changelog/--baselibs-internal/--debug flags do not apply \
+             to a flatpak recipe; ignored as stock"
+                .to_owned(),
+        );
+    }
     if args.changelog && backend == "rpm" && changelog_text.is_some() {
         capabilities.push("changelog".to_owned());
     }
@@ -8420,7 +8745,7 @@ mod tests {
         let cases: Vec<(&str, &str, Vec<&str>, &str)> = vec![
             (
                 "flatpak.yaml",
-                "app-id: org.example.App\n",
+                "app-id: org.example.App\nruntime: org.example.Platform\nsdk: org.example.Sdk\nruntime-version: '1'\ncommand: app\nmodules: []\n",
                 vec!["--release", "1-2"],
                 "release",
             ),
@@ -10204,8 +10529,15 @@ Source: demo
             "--configdir",
             configdir.to_str().unwrap(),
         ]);
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Spec, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Spec,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("--dist"), "{error}");
     }
 
@@ -10838,6 +11170,7 @@ Source: demo
             BuildType::Spec,
             Some("other"),
             "x86_64",
+            None,
         )
         .unwrap();
         assert_eq!(warnings.len(), 1);
@@ -10876,8 +11209,15 @@ Source: demo
         )
         .unwrap();
         let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
-        let (distro, _) =
-            resolve_distro(&args, &env(dir.path()), BuildType::Spec, None, "x86_64").unwrap();
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Spec,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
         assert_eq!(distro.id(), "openSUSE:Factory");
         assert_eq!(distro.release(), None);
         let keys: Vec<&str> = distro.settings().keys().map(String::as_str).collect();
@@ -10888,8 +11228,15 @@ Source: demo
         );
         // An identity the adapter cannot prove refuses.
         fs::write(&dist, "Macros:\n%suse_version 1500\n:Macros\n").unwrap();
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Spec, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Spec,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
     }
 
@@ -10920,41 +11267,83 @@ Source: demo
         )
         .unwrap();
         let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
-        let (distro, _) =
-            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap();
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
         assert_eq!(distro.id(), "alpine");
         assert!(distro.settings().is_empty(), "{distro:?}");
         // Type apk alone is the same proof.
         fs::write(&dist, "Type: apk\nRequired: build-base\n").unwrap();
-        let (distro, _) =
-            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap();
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
         assert_eq!(distro.id(), "alpine");
         // A Binarytype naming another format refuses for an
         // APKBUILD recipe, naming the mismatch.
         fs::write(&dist, "Binarytype: deb\n").unwrap();
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("Binarytype: deb"), "{error}");
         // The alpine stem without the proof refuses; the
         // proof beside another stem refuses.
         let named = dir.path().join("alpine.conf");
         fs::write(&named, "Required: build-base\n").unwrap();
         let args = parse_ok(&["--dist", named.to_str().unwrap()]);
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         let other = dir.path().join("example.conf");
         fs::write(&other, "Binarytype: apk\n").unwrap();
         let args = parse_ok(&["--dist", other.to_str().unwrap()]);
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         // The alpine stem with the proof accepts; the proof
         // beside rpm identity macros refuses.
         fs::write(&named, "Binarytype: apk\nRequired: build-base\n").unwrap();
         let args = parse_ok(&["--dist", named.to_str().unwrap()]);
-        let (distro, _) =
-            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap();
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
         assert_eq!(distro.id(), "alpine");
         fs::write(
             &dist,
@@ -10962,8 +11351,44 @@ Source: demo
         )
         .unwrap();
         let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        // An Alpine-naming distribution agrees with the
+        // apk proof; a conflicting family naming refuses.
+        fs::write(&dist, "Type: apk\nMacros:\n%distribution Alpine\n:Macros\n").unwrap();
+        let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
+        assert_eq!(distro.id(), "alpine");
+        fs::write(
+            &dist,
+            "Type: apk\nMacros:\n%distribution Arch Linux\n:Macros\n",
+        )
+        .unwrap();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         // Alpine distribution naming agrees with the apk
         // proof; Arch naming beside it refuses.
@@ -10973,24 +11398,93 @@ Source: demo
         )
         .unwrap();
         let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
-        let (distro, _) =
-            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap();
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
         assert_eq!(distro.id(), "alpine");
         fs::write(
             &dist,
             "Binarytype: apk\nMacros:\n%distribution Arch Linux\n:Macros\n",
         )
         .unwrap();
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         // A noncanonical stem beside the proof refuses: only
         // the exact .build.config spelling is the worker.
         let odd = dir.path().join("Ubuntu 24.04.conf");
         fs::write(&odd, "Binarytype: apk\n").unwrap();
         let args = parse_ok(&["--dist", odd.to_str().unwrap()]);
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        // Alpine distribution naming agrees with the apk
+        // proof; Arch naming beside it refuses.
+        fs::write(
+            &dist,
+            "Binarytype: apk\nMacros:\n%distribution Alpine\n:Macros\n",
+        )
+        .unwrap();
+        let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
+        assert_eq!(distro.id(), "alpine");
+        fs::write(
+            &dist,
+            "Binarytype: apk\nMacros:\n%distribution Arch Linux\n:Macros\n",
+        )
+        .unwrap();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        // A noncanonical stem beside the proof refuses: only
+        // the exact .build.config spelling is the worker.
+        let odd = dir.path().join("Ubuntu 24.04.conf");
+        fs::write(&odd, "Binarytype: apk\n").unwrap();
+        let args = parse_ok(&["--dist", odd.to_str().unwrap()]);
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         // A Leap-naming distribution alone beside the apk
         // proof is rpm identity too and refuses, like
@@ -11001,8 +11495,15 @@ Source: demo
         )
         .unwrap();
         let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Apk, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Apk,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
     }
 
@@ -11035,8 +11536,15 @@ Source: demo
         )
         .unwrap();
         let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
-        let (distro, _) =
-            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap();
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Arch,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
         assert_eq!(distro.id(), "archlinux");
         assert_eq!(
             distro.setting("release"),
@@ -11045,15 +11553,29 @@ Source: demo
         );
         // Binarytype alone is the same proof.
         fs::write(&dist, "Binarytype: arch\nRequired: gcc\n").unwrap();
-        let (distro, _) =
-            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap();
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Arch,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
         assert_eq!(distro.id(), "archlinux");
         assert!(distro.settings().is_empty(), "{distro:?}");
         // A Binarytype naming another format refuses for a
         // PKGBUILD recipe, naming the mismatch.
         fs::write(&dist, "Binarytype: deb\n").unwrap();
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Arch,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("Binarytype: deb"), "{error}");
         // The arch stem without the proof refuses; the proof
         // beside another stem refuses; the arch stem with the
@@ -11061,19 +11583,40 @@ Source: demo
         let named = dir.path().join("arch.conf");
         fs::write(&named, "Required: gcc\n").unwrap();
         let args = parse_ok(&["--dist", named.to_str().unwrap()]);
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Arch,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         let other = dir.path().join("example.conf");
         fs::write(&other, "Binarytype: arch\n").unwrap();
         let args = parse_ok(&["--dist", other.to_str().unwrap()]);
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Arch,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         fs::write(&named, "Binarytype: arch\nRequired: gcc\n").unwrap();
         let args = parse_ok(&["--dist", named.to_str().unwrap()]);
-        let (distro, _) =
-            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap();
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Arch,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
         assert_eq!(distro.id(), "archlinux");
         // The proof beside rpm identity macros refuses, and an
         // unmodelled macro definition refuses naming it instead
@@ -11084,8 +11627,15 @@ Source: demo
         )
         .unwrap();
         let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Arch,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         // Alpine distribution naming beside the arch proof
         // refuses, and a noncanonical stem is never the
@@ -11095,14 +11645,59 @@ Source: demo
             "Binarytype: arch\nMacros:\n%distribution Alpine\n:Macros\n",
         )
         .unwrap();
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Arch,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         let odd = dir.path().join("Ubuntu 24.04.conf");
         fs::write(&odd, "Binarytype: arch\n").unwrap();
         let odd_args = parse_ok(&["--dist", odd.to_str().unwrap()]);
-        let error = resolve_distro(&odd_args, &env(dir.path()), BuildType::Arch, None, "x86_64")
-            .unwrap_err();
+        let error = resolve_distro(
+            &odd_args,
+            &env(dir.path()),
+            BuildType::Arch,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        // Alpine distribution naming beside the arch proof
+        // refuses, and a noncanonical stem is never the
+        // worker spelling.
+        fs::write(
+            &dist,
+            "Binarytype: arch\nMacros:\n%distribution Alpine\n:Macros\n",
+        )
+        .unwrap();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Arch,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        let odd = dir.path().join("Ubuntu 24.04.conf");
+        fs::write(&odd, "Binarytype: arch\n").unwrap();
+        let odd_args = parse_ok(&["--dist", odd.to_str().unwrap()]);
+        let error = resolve_distro(
+            &odd_args,
+            &env(dir.path()),
+            BuildType::Arch,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         // Settings the arch backend does not apply refuse
         // naming the setting keys, never their values.
@@ -11116,9 +11711,308 @@ Source: demo
         assert!(error.contains("settings (optflags)"), "{error}");
         assert!(!error.contains("-O2"), "{error}");
         fs::write(&dist, "Binarytype: arch\n%define demo_macro 1\n").unwrap();
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Arch,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("demo_macro"), "{error}");
+    }
+
+    // The service recipe name carries colon filenames; the
+    // dispatched shape is a unix property.
+    #[cfg(unix)]
+    #[test]
+    fn flatpak_service_recipe_and_worker_flags_reach_the_claim_check() {
+        // The dispatched shape: only the _service:-named
+        // manifest in the source tree, bs_worker passing
+        // --changelog/--baselibs-internal/--debug
+        // unconditionally. Identity reads the stripped
+        // manifest from the source view and the worker flags
+        // drop as stock, so the build reaches the claim
+        // check (org.example is unclaimed) instead of dying
+        // on a missing manifest or a refused capability.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        let recipe = sources.join("_service:obs_scm:flatpak.yaml");
+        fs::write(
+            &recipe,
+            "app-id: org.example.App\nruntime: org.example.Platform\n\
+             sdk: org.example.Sdk\nruntime-version: '1'\ncommand: app\nmodules: []\n",
+        )
+        .unwrap();
+        let dist = dir.path().join(".build.config");
+        fs::write(
+            &dist,
+            "Type: flatpak\nBinaryType: rpm\nMacros:\n\
+             %suse_version 1699\n%is_opensuse 1\n:Macros\n",
+        )
+        .unwrap();
+        let args = [
+            "--root",
+            root.to_str().unwrap(),
+            "--dist",
+            dist.to_str().unwrap(),
+            "--changelog",
+            "--baselibs-internal",
+            "--debug",
+            recipe.to_str().unwrap(),
+        ];
+        assert_eq!(run_args(&args, dir.path()), 1);
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("does not claim"), "{log}");
+        assert!(log.contains("ignored as stock"), "{log}");
+        assert!(!log.contains("cannot read flatpak manifest"), "{log}");
+        // Trigger files make the worker flags unmodelled
+        // shapes, not proven-ignored drops: a .changes or
+        // baselibs.conf beside the recipe refuses like the
+        // sibling backends, and explicit --baselibs (not a
+        // worker flag) refuses naming the capability.
+        fs::write(sources.join("pkg.changes"), "* Mon Jan 01 2024 - x\n").unwrap();
+        assert_eq!(run_args(&args, dir.path()), 1);
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains(".changes file"), "{log}");
+        fs::remove_file(sources.join("pkg.changes")).unwrap();
+        fs::write(sources.join("baselibs.conf"), "targettype 32bit\n").unwrap();
+        assert_eq!(run_args(&args, dir.path()), 1);
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("baselibs.conf"), "{log}");
+        fs::remove_file(sources.join("baselibs.conf")).unwrap();
+        let baselibs_args = [
+            "--root",
+            root.to_str().unwrap(),
+            "--dist",
+            dist.to_str().unwrap(),
+            "--baselibs",
+            recipe.to_str().unwrap(),
+        ];
+        assert_eq!(run_args(&baselibs_args, dir.path()), 1);
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(log.contains("baselibs"), "{log}");
+        assert!(!log.contains("ignored as stock"), "{log}");
+    }
+
+    #[test]
+    fn flatpak_buildconfig_names_the_manifest_runtime() {
+        // The worker spelling: Tumbleweed base-closure macros
+        // plus Type: flatpak. The target identity is the
+        // manifest runtime id/version; base directives do not
+        // travel as settings. Without the Type proof, or with
+        // another base identity, it refuses.
+        let dir = tempfile::tempdir().unwrap();
+        let dist = dir.path().join(".build.config");
+        let runtime = ("org.freedesktop.Platform".to_owned(), "24.08".to_owned());
+        fs::write(
+            &dist,
+            "Type: flatpak\nBinaryType: rpm\nSupport: flatpak flatpak-builder\n\
+             Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%gcc_version 16\n%distribution buildcrab:stage2-flatpak\n:Macros\n",
+        )
+        .unwrap();
+        let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Flatpak,
+            None,
+            "x86_64",
+            Some(&runtime),
+        )
+        .unwrap();
+        assert_eq!(distro.id(), "org.freedesktop.Platform");
+        assert_eq!(distro.release(), Some("24.08"));
+        assert!(distro.settings().is_empty(), "{distro:?}");
+        // Scheduler-decided flags and excludebuild naming
+        // another package pass; excludebuild naming this
+        // package refuses.
+        fs::write(
+            &dist,
+            "Type: flatpak\nBuildFlags: genmetaalgo:1\nBuildFlags: vmfstype:ext4\n\
+             BuildFlags: excludebuild:installation-images:Slowroll\nBuildFlags: sbom:spdx\n\
+             Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+        )
+        .unwrap();
+        let named = parse_ok(&[
+            "--dist",
+            dist.to_str().unwrap(),
+            "--obs-package",
+            "buildcrab-hello",
+        ]);
+        resolve_distro(
+            &named,
+            &env(dir.path()),
+            BuildType::Flatpak,
+            None,
+            "x86_64",
+            Some(&runtime),
+        )
+        .unwrap();
+        fs::write(
+            &dist,
+            "Type: flatpak\nBuildFlags: excludebuild:buildcrab-hello\n\
+             Macros:\n%suse_version 1699\n%is_opensuse 1\n:Macros\n",
+        )
+        .unwrap();
+        let error = resolve_distro(
+            &named,
+            &env(dir.path()),
+            BuildType::Flatpak,
+            None,
+            "x86_64",
+            Some(&runtime),
+        )
+        .unwrap_err();
+        assert!(error.contains("excludebuild"), "{error}");
+        // ccachetype names a type, not a package: sccache
+        // passes even for a package named sccache, and
+        // useccache naming another package passes beside it.
+        fs::write(
+            &dist,
+            "Type: flatpak\nBuildFlags: ccachetype:sccache\nBuildFlags: useccache:other:flavor\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+        )
+        .unwrap();
+        let sccache_named =
+            parse_ok(&["--dist", dist.to_str().unwrap(), "--obs-package", "sccache"]);
+        resolve_distro(
+            &sccache_named,
+            &env(dir.path()),
+            BuildType::Flatpak,
+            None,
+            "x86_64",
+            Some(&runtime),
+        )
+        .unwrap();
+        // Conflicting duplicate ccachetype values refuse,
+        // as on the rpm backend.
+        fs::write(
+            &dist,
+            "Type: flatpak\nBuildFlags: ccachetype:sccache\nBuildFlags: ccachetype:ccache\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+        )
+        .unwrap();
+        let error = resolve_distro(
+            &named,
+            &env(dir.path()),
+            BuildType::Flatpak,
+            None,
+            "x86_64",
+            Some(&runtime),
+        )
+        .unwrap_err();
+        assert!(error.contains("ccachetype"), "{error}");
+        // A noncanonical stem beside the flatpak proof
+        // refuses: only .build.config is the worker spelling.
+        let odd = dir.path().join("Ubuntu 24.04.conf");
+        fs::write(
+            &odd,
+            "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+        )
+        .unwrap();
+        let odd_args = parse_ok(&["--dist", odd.to_str().unwrap()]);
+        let error = resolve_distro(
+            &odd_args,
+            &env(dir.path()),
+            BuildType::Flatpak,
+            None,
+            "x86_64",
+            Some(&runtime),
+        )
+        .unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        // A malformed flag name refuses without echoing the
+        // untrusted value.
+        fs::write(
+            &dist,
+            "Type: flatpak\nBuildFlags: bad!flag:secret-value\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+        )
+        .unwrap();
+        let error = resolve_distro(
+            &named,
+            &env(dir.path()),
+            BuildType::Flatpak,
+            None,
+            "x86_64",
+            Some(&runtime),
+        )
+        .unwrap_err();
+        assert!(error.contains("a buildflag value"), "{error}");
+        assert!(!error.contains("secret-value"), "{error}");
+        for (label, config) in [
+            (
+                "no-type",
+                "BinaryType: rpm\nMacros:\n%suse_version 1699\n%is_opensuse 1\n:Macros\n",
+            ),
+            (
+                "leap-base",
+                "Type: flatpak\nMacros:\n%suse_version 1600\n%is_opensuse 1\n%leap_version 1600\n:Macros\n",
+            ),
+            ("no-base", "Type: flatpak\nBinaryType: rpm\n"),
+            (
+                "leap-distribution",
+                "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%distribution openSUSE:Leap:16.0\n:Macros\n",
+            ),
+            (
+                "unknown-buildflag",
+                "Type: flatpak\nBuildFlags: unknownflag:1\nMacros:\n%suse_version 1699\n%is_opensuse 1\n:Macros\n",
+            ),
+            (
+                "slowroll-distribution",
+                "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%distribution openSUSE:Slowroll\n:Macros\n",
+            ),
+            (
+                "contradictory-vendor",
+                "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor fedora\n:Macros\n",
+            ),
+            (
+                "continued-sle-version",
+                "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%sle_version 150700 \\\ncontinued\n:Macros\n",
+            ),
+            (
+                "continued-leap-version",
+                "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%leap_version 1600 \\\ncontinued\n:Macros\n",
+            ),
+            (
+                "arch-identity",
+                "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%arch_linux 1\n:Macros\n",
+            ),
+            (
+                "continued-arch-identity",
+                "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%arch_linux 1 \\\ncontinued\n:Macros\n",
+            ),
+            (
+                "continued-gcc-version",
+                "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%gcc_version 16 \\\ncontinued\n:Macros\n",
+            ),
+            (
+                "ccachetype-malformed",
+                "Type: flatpak\nBuildFlags: ccachetype:a:b\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+            ),
+            (
+                "useccache-empty-package",
+                "Type: flatpak\nBuildFlags: useccache::flavor\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+            ),
+            (
+                "excludebuild-unknown-identity",
+                "Type: flatpak\nBuildFlags: excludebuild:buildcrab-hello\nMacros:\n%suse_version 1699\n%is_opensuse 1\n:Macros\n",
+            ),
+        ] {
+            fs::write(&dist, config).unwrap();
+            let error = resolve_distro(
+                &args,
+                &env(dir.path()),
+                BuildType::Flatpak,
+                None,
+                "x86_64",
+                Some(&runtime),
+            )
+            .unwrap_err();
+            assert!(error.contains("refusing"), "{label}: {error}");
+        }
     }
 
     #[test]
@@ -11195,16 +12089,30 @@ Source: demo
         )
         .unwrap();
         let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
-        let (distro, _) =
-            resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap();
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Dsc,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
         assert_eq!(distro.id(), "debian");
         assert_eq!(distro.release(), Some("13"));
         assert!(distro.settings().is_empty(), "{distro:?}");
         // No version macros: a deb derivative shape proves
         // no Debian release and refuses.
         fs::write(&dist, shape).unwrap();
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Dsc,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         // Disagreeing version macros refuse.
         fs::write(
@@ -11212,8 +12120,15 @@ Source: demo
             format!("{shape}%define debian 13\n%define debian_version 1200\n"),
         )
         .unwrap();
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Dsc,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         // Repotype debian:<release> agreeing with the
         // macros passes; another release, a distro name,
@@ -11245,24 +12160,45 @@ Source: demo
             ),
         )
         .unwrap();
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Dsc,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         // The debian stem alone proves nothing; with the
         // tuple it accepts, beside another stem it refuses.
         let named = dir.path().join("debian.conf");
         fs::write(&named, shape).unwrap();
         let args = parse_ok(&["--dist", named.to_str().unwrap()]);
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Dsc,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         fs::write(
             &named,
             format!("{shape}%define debian 13\n%define debian_version 1300\n"),
         )
         .unwrap();
-        let (distro, _) =
-            resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap();
+        let (distro, _) = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Dsc,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap();
         assert_eq!(distro.id(), "debian");
         let other = dir.path().join("example.conf");
         fs::write(
@@ -11271,8 +12207,15 @@ Source: demo
         )
         .unwrap();
         let args = parse_ok(&["--dist", other.to_str().unwrap()]);
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Dsc,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         // %distribution cross-checks beside the tuple:
         // agreeing Debian naming passes, another release
@@ -11296,7 +12239,14 @@ Source: demo
                 format!("{shape}%define debian 13\n%define debian_version 1300\n{extra}"),
             )
             .unwrap();
-            let result = resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64");
+            let result = resolve_distro(
+                &args,
+                &env(dir.path()),
+                BuildType::Dsc,
+                None,
+                "x86_64",
+                None,
+            );
             assert_eq!(result.is_ok(), ok, "{extra}: {result:?}");
         }
         // Ubuntu identity macros refuse earlier, in
@@ -11308,8 +12258,15 @@ Source: demo
                 format!("{shape}%define debian 13\n%define debian_version 1300\n{extra}"),
             )
             .unwrap();
-            let error = resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64")
-                .unwrap_err();
+            let error = resolve_distro(
+                &args,
+                &env(dir.path()),
+                BuildType::Dsc,
+                None,
+                "x86_64",
+                None,
+            )
+            .unwrap_err();
             assert!(error.contains("not modelled"), "{extra}: {error}");
         }
     }
@@ -11716,12 +12673,26 @@ Source: demo
         let dist = dir.path().join("example.conf");
         fs::write(&dist, leap).unwrap();
         let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Spec, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Spec,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
         fs::write(&dist, "Macros:\n%_vendor suse\n:Macros\n").unwrap();
-        let error =
-            resolve_distro(&args, &env(dir.path()), BuildType::Spec, None, "x86_64").unwrap_err();
+        let error = resolve_distro(
+            &args,
+            &env(dir.path()),
+            BuildType::Spec,
+            None,
+            "x86_64",
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("identity"), "{error}");
     }
 

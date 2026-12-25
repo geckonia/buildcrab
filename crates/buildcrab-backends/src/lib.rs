@@ -36,8 +36,96 @@ pub use rpm::RpmBackend;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-use buildcrab_core::backend::{BackendError, recipe_inside_sources};
+use buildcrab_core::backend::{
+    BackendError, BuildCommand, recipe_inside_sources, staged_dependencies,
+};
 use buildcrab_core::contract::BuildRequest;
+use buildcrab_core::install::{InstallPhase, Step};
+use buildcrab_core::runner::{PosixPath, StepText};
+
+/// Whether installing a `target` root on a `host` engine
+/// needs rpm's `--ignorearch`: only the supported
+/// emulation pair, an aarch64 root under qemu binfmt on
+/// x86_64, as stock init_buildsystem passes it. Rust
+/// target names and RPM arches differ even natively
+/// (i586/i686 vs x86, ppc64le vs powerpc64); those native
+/// installs keep RPM's architecture check.
+pub(crate) fn ignorearch_needed(host: &str, target: &str) -> bool {
+    matches!((host, target), ("x86_64", "aarch64"))
+}
+
+/// Install steps for a resolved rpm closure staged under
+/// `deps/`: stock obs-build unpacks the preinstall set, then
+/// installs every cumulated package in one dependency-ordered
+/// transaction with scriptlets running; scriptlet-created
+/// state (alts configs, ldconfig cache, user/group entries,
+/// gcc defaults) is part of the root the build sees. The
+/// preinstall bootstrap therefore installs without scriptlets
+/// (no shell exists in the empty root yet), then one
+/// transaction installs every dependency with scriptlets
+/// running, preinstall packages included via --replacepkgs,
+/// so scriptlets and triggers fire once, in rpm dependency
+/// order, as in the stock cumulated transaction. The
+/// runscripts flag selects nothing in this mode: stock runs
+/// every cumulated package's scriptlets in the chroot
+/// transaction, so the flag is redundant here. Shared by the
+/// rpm backend and the flatpak backend's OBS closure shape,
+/// whose base system is the same cumulated rpm set.
+pub(crate) fn rpm_closure_install_steps(request: &BuildRequest) -> Result<Vec<Step>, BackendError> {
+    let staged = staged_dependencies(request)?;
+    let mut install_steps = Vec::new();
+    for (id, phase, select) in [
+        ("preinstall", InstallPhase::Bulk, 0),
+        ("install", InstallPhase::Bulk, 1),
+    ] {
+        let files: Vec<StepText> = staged
+            .iter()
+            .filter(|(_, dependency, _)| {
+                if dependency.is_noinstall() {
+                    return false;
+                }
+                match select {
+                    0 => dependency.is_preinstall() || dependency.is_vminstall(),
+                    _ => true,
+                }
+            })
+            .map(|(_, _, path)| {
+                buildcrab_core::backend::posix_path(path).and_then(|path| {
+                    PosixPath::new(format!("/{path}"))
+                        .map(StepText::root_path)
+                        .map_err(|error| BackendError::Unsupported(error.to_string()))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        if files.is_empty() {
+            continue;
+        }
+        // rpm requires an absolute --root; the root path
+        // segment resolves to the prepared root as the
+        // executor sees it.
+        let mut args = vec![
+            StepText::literal("--root"),
+            StepText::root_path(PosixPath::new("/").unwrap()),
+            StepText::literal("--install"),
+            StepText::literal("--nodeps"),
+        ];
+        if ignorearch_needed(std::env::consts::ARCH, request.arch()) {
+            args.push(StepText::literal("--ignorearch"));
+        }
+        if id == "preinstall" {
+            args.push(StepText::literal("--noscripts"));
+        } else {
+            args.push(StepText::literal("--replacepkgs"));
+        }
+        args.extend(files);
+        install_steps.push(Step::install(
+            id,
+            phase,
+            BuildCommand::new_typed("rpm", args)?,
+        ));
+    }
+    Ok(install_steps)
+}
 
 /// Recipe path resolved against the source tree.
 pub(crate) fn recipe_path(request: &BuildRequest) -> PathBuf {

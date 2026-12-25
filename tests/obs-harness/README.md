@@ -54,8 +54,9 @@ dimension yet -- the dual-run corpus and claimed entry are
 #60 -- so it is refused by name everywhere a backend is
 taken; it has no corpus and no CI leg until that slice lands.
 
-The flatpak leg is prep, not proof; the arch and deb legs
-are the claimed entries' gates. Their repository shapes, as provisioned by
+The claimed legs are the claimed entries' gates; an
+unclaimed backend's dual-run is prep, not proof. Their
+repository shapes, as provisioned by
 `provision-fixture.sh`: deb is one project
 (`buildcrab:stage2-deb`) whose repository carries a
 download-on-demand element (repotype deb against Debian
@@ -84,20 +85,17 @@ project names are single-sourced in
 flatpak's is only the type/support lines, the Tumbleweed
 closure inherited through the repository path). The arch
 shape is live-proven by the full-tier corpus: hello, extra,
-failing, and unresolvable compare clean, as is the deb
-shape on Debian 13. The engine refuses the dispatched
-flatpak packages at init (flatpak carries no modelled
-distro identity), so its local dual-run diffs exactly the
-two dispatched packages and the unresolvable package
-compares clean. That is prep evidence for the repository
-shapes and the harness wiring, not a backend claim; the
-claimed entries are the top-level README status line. A
-wrong shape fails as a stock baseline failure with the
-evidence in the report, never as a silent pass. Promotion
-per backend is the same gate as rpm: the full-tier
-dual-run clean on a local box, then the claimed entry and
-its CI leg added in the same change that reads the report.
-No claimed entry is added by the harness itself.
+failing, and unresolvable compare clean, as are the deb
+shape on Debian 13 and the flatpak shape on the
+Freedesktop Platform 24.08 runtime: their full-tier
+dual-runs are clean on a local box and their smoke legs
+gate in CI. A wrong shape fails as a stock baseline
+failure with the evidence in the report, never as a
+silent pass. Promotion per backend is the same gate as
+rpm: the full-tier dual-run clean on a local box, then
+the claimed entry and its CI leg added in the same
+change that reads the report. No claimed entry is added
+by the harness itself.
 
 ## CI
 
@@ -108,9 +106,9 @@ result and binaries per package). CI never dual-runs:
 parity against stock obs-build is the local dual-run proof
 that claims an entry, and a claimed entry does not re-run
 the stock arm on every change to re-prove it. Only claimed
-entries have a leg (rpm, rpm-leap, rpm-aarch64, deb, and
-arch today; the claimed entries are the top-level README
-status line); claiming a backend adds its leg in the
+entries have a leg (rpm, rpm-leap, rpm-aarch64, deb,
+arch, and flatpak today; the claimed entries are
+the top-level README status line); claiming a backend adds its leg in the
 claiming change, with the local full-tier dual-run report
 as the evidence. The job runs weekly and on manual
 dispatch, and never runs the full corpus. Artifacts carry

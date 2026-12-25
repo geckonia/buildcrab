@@ -245,6 +245,10 @@ pub(crate) const CLAIMED_ENTRIES: &[(&str, &[ClaimedRow])] = &[
     ("arch", &[("archlinux", None, &["x86_64"])]),
     ("deb", &[("debian", Some("13"), &["x86_64"])]),
     (
+        "flatpak",
+        &[("org.freedesktop.Platform", Some("24.08"), &["x86_64"])],
+    ),
+    (
         "rpm",
         &[
             ("openSUSE:Factory", None, &["x86_64"]),

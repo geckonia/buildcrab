@@ -58,6 +58,11 @@ jobs:
             label: arch
             unit: false
             evidence: zstd
+          - backend: flatpak
+            variant: tumbleweed
+            label: flatpak
+            unit: false
+            evidence: flatpak ostree rpm
     name: obs-harness (${{ matrix.label }})
     runs-on: ubuntu-latest
     # Quick smoke budget: provision, download-on-demand fetch,

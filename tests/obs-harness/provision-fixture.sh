@@ -10,10 +10,11 @@
 # baselibs, and genbuildreqs).
 # Apk has no harness dimension yet (#60) and is refused by
 # name. The deb/arch/flatpak repository and config shapes
-# follow the OBS user guide. On the smoke tier the stock
-# arm builds clean and the engine arm refuses the
-# unclaimed backend at init; the full-tier corpus on
-# those backends is local promotion evidence only. A wrong
+# follow the OBS user guide. Arch and flatpak are claimed
+# and gate; on the deb smoke tier the stock arm builds
+# clean and the engine arm refuses the unclaimed backend
+# at init, and the deb full-tier corpus is local promotion
+# evidence only. A wrong
 # shape fails as a stock baseline failure, never as a
 # silent pass. Shape follows
 # geectl's tests/local_build_e2e/provision-fixture.sh; the
@@ -618,6 +619,30 @@ PYEOF
             exit 1
             ;;
     esac
+fi
+# The claimed flatpak entry is x86_64 only over the
+# Tumbleweed base, and its download URL and effective
+# config must name that same identity: a foreign
+# FIXTURE_ARCH, a DOD_URL for another repository, or a
+# FIXTURE_CONF override without Type: flatpak would
+# provision a project advertising one base backed by
+# another base's index and config.
+if [ "$FIXTURE_BACKEND" = flatpak ]; then
+    if [ "$ARCH" != x86_64 ]; then
+        echo "FIXTURE_ARCH $ARCH is not the claimed flatpak entry arch x86_64; refusing" >&2
+        exit 1
+    fi
+    case "$DOD_URL" in
+        */tumbleweed/repo/oss/|*/tumbleweed/repo/oss) ;;
+        *)
+            echo "DOD_URL does not name the Tumbleweed oss repository: $DOD_URL; refusing" >&2
+            exit 1
+            ;;
+    esac
+    if ! grep -q '^Type: flatpak$' "$FIXTURE_CONF"; then
+        echo "FIXTURE_CONF $FIXTURE_CONF carries no Type: flatpak; refusing" >&2
+        exit 1
+    fi
 fi
 # Provision waits are tier-bounded and draw from the run's
 # aggregate budget (budget.sh): smoke caps each at 300s, the
@@ -2088,6 +2113,18 @@ if [ -n "$AUX_PROJECT" ]; then
         # directives, unclosed Macros block). The choice
         # resolution (Prefer/Conflict/Ignore) is the
         # maintained Tumbleweed set, not a local copy.
+        # The distro identity macros are the exception:
+        # they live in the source Macros sections, and
+        # the runtime specs build with the engine, which
+        # refuses a partial identity (the top-level
+        # %define suse_version/is_opensuse without the
+        # Macros %_vendor/%leap_version). Unconditional
+        # identity assignments travel verbatim, in
+        # section order, so a contradictory source
+        # identity refuses in the engine instead of the
+        # reduction laundering it into the modelled
+        # shape; identity under a conditional, inside
+        # the section or around it, does not travel.
         aux_conf="$(mktemp)"
         # Output is byte-bounded inside awk: the config is
         # a maintained text file far under the cap, and an
@@ -2098,20 +2135,69 @@ if [ -n "$AUX_PROJECT" ]; then
         # the partial file; truncation is never uploaded.
         # shellcheck disable=SC2016 # awk field, no shell expansion
         budget_run_bounded 30 awk '
-            /^Macros:/ { inmacro = 1; next }
-            inmacro && /^:Macros/ { inmacro = 0; next }
-            inmacro { next }
-            /^%(if|ifarch|ifnarch)([[:space:]]|\()/ { depth++; next }
-            /^%endif/ { if (depth > 0) depth--; next }
-            depth > 0 { next }
-            {
-                bytes += length($0) + 1
+            function emit(line) {
+                bytes += length(line) + 1
                 if (bytes > 16777216) {
                     print "auxiliary config exceeds 16777216 bytes" > "/dev/stderr"
+                    failed = 1
                     exit 1
                 }
-                print
+                print line
             }
+            function collect(line) {
+                bytes += length(line) + 1
+                if (bytes > 16777216) {
+                    print "auxiliary config exceeds 16777216 bytes" > "/dev/stderr"
+                    failed = 1
+                    exit 1
+                }
+                identity[++count] = line
+            }
+            /^[[:space:]]*Macros:/ {
+                inmacro = 1
+                macro_outer = depth
+                macro_depth = 0
+                count = 0
+                collecting = 0
+                next
+            }
+            inmacro && /^[[:space:]]*:Macros/ {
+                inmacro = 0
+                if (count > 0) {
+                    emit("Macros:")
+                    for (i = 1; i <= count; i++)
+                        print identity[i]
+                    emit(":Macros")
+                    count = 0
+                }
+                next
+            }
+            inmacro {
+                if (collecting) {
+                    collect($0)
+                    if ($0 !~ /\\$/) collecting = 0
+                    next
+                }
+                if ($0 ~ /^[[:space:]]*%(if|ifarch|ifnarch)([[:space:]]|\()/) {
+                    macro_depth++
+                    next
+                }
+                if ($0 ~ /^[[:space:]]*%endif([[:space:]]|$)/) {
+                    if (macro_depth > 0) macro_depth--
+                    next
+                }
+                if (macro_outer == 0 && macro_depth == 0 && \
+                    $0 ~ /^[[:space:]]*%((define|global|undefine|undef)[[:space:]]+)?(arch_linux|suse_version|is_opensuse|leap_version|_vendor|sle_version|fedora|rhel|distribution)([[:space:](]|$)/) {
+                    collect($0)
+                    collecting = ($0 ~ /\\$/)
+                }
+                next
+            }
+            /^[[:space:]]*%(if|ifarch|ifnarch)([[:space:]]|\()/ { depth++; next }
+            /^[[:space:]]*%endif/ { if (depth > 0) depth--; next }
+            depth > 0 { next }
+            { emit($0) }
+            END { if (failed) exit 1 }
         ' "$TUMBLEWEED_CONF" > "$aux_conf"
         printf '%s\n' \
             'Preinstall: rpm' \
@@ -2126,6 +2212,20 @@ if [ -n "$AUX_PROJECT" ]; then
             ':Macros' >> "$aux_conf"
         validate_config_file "$aux_conf" \
             "the auxiliary config"
+        # The reduced config must still name the modelled
+        # identity whole: a source whose identity moved
+        # under a conditional (or vanished) reduces to a
+        # partial identity the engine refuses at build
+        # time, after the project is written. Refuse
+        # here, naming the source, before any PUT. Names
+        # only: the engine judges the values.
+        for identity_macro in suse_version is_opensuse _vendor; do
+            if ! grep -Eq "^[[:space:]]*%((define|global)[[:space:]]+)?$identity_macro([[:space:]]|$)" \
+                    "$aux_conf"; then
+                echo "auxiliary config carries no $identity_macro identity from $TUMBLEWEED_CONF; refusing" >&2
+                exit 1
+            fi
+        done
     fi
     echo "Creating auxiliary fixture project $AUX_PROJECT ..."
     aux_download=""

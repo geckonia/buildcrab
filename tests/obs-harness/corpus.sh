@@ -311,6 +311,23 @@ variant_arch_allowed() {
     esac
 }
 
+# scheduler_start_mode <arch>: how stand-up ensures the
+# bs_sched for the arch. The fixture backend starts its
+# own i586/x86_64 schedulers (backend-managed: waited
+# for, never started detached beside the backend while
+# it is still starting); aarch64 gets a detached
+# scheduler. Every other modelled arch has no start
+# mode and stand-up refuses it by name. This table is
+# the one decision; stand-up consumes it and test-shims
+# pins it over the modelled arches.
+scheduler_start_mode() {
+    case "$1" in
+        x86_64|i586) echo backend-managed ;;
+        aarch64) echo detached ;;
+        *) return 1 ;;
+    esac
+}
+
 # validate_fixture_identity <backend> <variant> [arch]:
 # the one backend/variant/arch decision every caller
 # (run-harness, stand-up, provision-fixture, worker-entry)

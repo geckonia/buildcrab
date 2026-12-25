@@ -113,15 +113,11 @@ jobs:
           zstd --version
       - name: Run shim and driver unit tests
         # The driver stub cases run the full arm sequence
-        # per case; the suite takes over five minutes on a
-        # hosted runner; the exact-identity cases added
-        # per-case provision runs past ten minutes, and the
-        # corpus cases past fifteen, and the identity and
-        # startup cases past the old twenty-minute cap
-        # (shim, comparator, and snapshot tests passed;
-        # the cap hit during shellcheck).
-        # Once, on the unit leg: the other
-        # claimed legs need not repeat it.
+        # per case, with per-case provision, corpus,
+        # identity, and startup cases; the suite needs the
+        # 25-minute cap on a hosted runner. Once, on the
+        # unit leg: the other claimed legs need not repeat
+        # it.
         if: matrix.unit
         timeout-minutes: 25
         run: |

@@ -397,24 +397,33 @@ validate_fixture_config_identity() {
             leap) variant_suse_version=1600 ;;
             *) variant_suse_version=1699 ;;
         esac
-        # Bounded like the config-identity reads above:
-        # a read failure is its own refusal, never
-        # conflated with a wrong suse_version.
-        local suse_status=0
-        budget_run_bounded 30 grep -Eq \
-            "^%(define )?suse_version $variant_suse_version$" \
-            "$FIXTURE_CONF" || suse_status=$?
-        case "$suse_status" in
-            0) ;;
-            1)
-                echo "FIXTURE_CONF $FIXTURE_CONF carries no suse_version $variant_suse_version for FIXTURE_VARIANT $FIXTURE_VARIANT; refusing" >&2
+        # Every suse_version definition, in either
+        # spelling, must name the variant: a second
+        # differing definition beside the wanted one is
+        # another identity, and the effective value is
+        # the last one. Bounded like the config-identity
+        # reads above: a read failure is its own refusal,
+        # never conflated with a wrong suse_version.
+        local suse_values suse_status=0 suse_value
+        # shellcheck disable=SC2016 # awk program, not shell
+        suse_values="$(budget_run_bounded 30 awk '
+            /^%suse_version [0-9]+$/ { print $2 }
+            /^%define suse_version [0-9]+$/ { print $3 }
+        ' "$FIXTURE_CONF")" || suse_status=$?
+        if [ "$suse_status" -ne 0 ]; then
+            echo "fixture config identity read failed for directive 'suse_version' in $FIXTURE_CONF (status $suse_status); refusing" >&2
+            exit 1
+        fi
+        if [ -z "$suse_values" ]; then
+            echo "FIXTURE_CONF $FIXTURE_CONF carries no suse_version $variant_suse_version for FIXTURE_VARIANT $FIXTURE_VARIANT; refusing" >&2
+            exit 1
+        fi
+        while IFS= read -r suse_value; do
+            if [ "$suse_value" != "$variant_suse_version" ]; then
+                echo "FIXTURE_CONF $FIXTURE_CONF carries suse_version $suse_value beside $variant_suse_version for FIXTURE_VARIANT $FIXTURE_VARIANT; refusing" >&2
                 exit 1
-                ;;
-            *)
-                echo "fixture config identity read failed for directive 'suse_version' in $FIXTURE_CONF (status $suse_status); refusing" >&2
-                exit 1
-                ;;
-        esac
+            fi
+        done <<< "$suse_values"
     else
         validate_dod_identity "$FIXTURE_BACKEND" "$DOD_URL" "$want_url"
     fi
@@ -2109,19 +2118,9 @@ XML
 
 echo "Uploading fixture project config ..."
 # Local config additions (the Leap variant) append to the
-# carried config. The sccache corpus package is
-# provisioned the way a real project enables it: the
-# project config selects the sccache type and scopes
-# useccache to that package, so the scheduler adds the
-# sccache dependency and the worker dispatch carries the
-# cache flags. Scoped to tiers carrying the package, so
-# the smoke config stays the plain Tumbleweed config.
+# carried config.
 config_file="$FIXTURE_CONF"
-config_sccache=""
-case " ${PACKAGES[*]} " in
-    *" buildcrab-sccache "*) config_sccache=1 ;;
-esac
-if [ -n "$FIXTURE_CONF_ADDITIONS" ] || [ -n "$config_sccache" ]; then
+if [ -n "$FIXTURE_CONF_ADDITIONS" ]; then
     config_tmp="$(mktemp)"
     budget_run_bounded 30 cat "$FIXTURE_CONF" > "$config_tmp"
     # Bounded like every provision read, and a read
@@ -2129,29 +2128,11 @@ if [ -n "$FIXTURE_CONF_ADDITIONS" ] || [ -n "$config_sccache" ]; then
     # trailing newline (command substitution strips a
     # trailing newline, so empty means the config
     # already ends with one, or is empty).
-    append_config_part() {
-        # $1 = file to append, or empty for the sccache
-        # build flags.
-        local last_byte
-        last_byte="$(budget_run_bounded 30 tail -c 1 "$config_tmp")" || exit 1
-        if [ -n "$last_byte" ]; then
-            printf '\n' >> "$config_tmp"
-        fi
-        if [ -n "$1" ]; then
-            budget_run_bounded 30 cat "$1" >> "$config_tmp"
-        else
-            printf '%s\n' \
-                'BuildFlags: ccachetype:sccache' \
-                'BuildFlags: useccache:buildcrab-sccache' \
-                >> "$config_tmp"
-        fi
-    }
-    if [ -n "$FIXTURE_CONF_ADDITIONS" ]; then
-        append_config_part "$FIXTURE_CONF_ADDITIONS"
+    last_byte="$(budget_run_bounded 30 tail -c 1 "$config_tmp")" || exit 1
+    if [ -n "$last_byte" ]; then
+        printf '\n' >> "$config_tmp"
     fi
-    if [ -n "$config_sccache" ]; then
-        append_config_part ""
-    fi
+    budget_run_bounded 30 cat "$FIXTURE_CONF_ADDITIONS" >> "$config_tmp"
     config_file="$config_tmp"
 fi
 curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \

@@ -77,9 +77,8 @@ One engine, two caller surfaces:
   directives or filter rules) refuses
   at init naming it, and `--baselibs` and other backends
   refuse naming the capability. Baselibs targets are not
-  claimed: the dual-run corpus carries the baselibs
-  package in its full tier (spec-build/no-op parity on
-  x86_64) but no baselibs architecture yet.
+  claimed: no baselibs architecture is in the dual-run
+  corpus.
   Lifecycle verbs are marker-safe: `--wipe` removes only a
   marked root with no tied processes, no mount under it, and
   the caller standing

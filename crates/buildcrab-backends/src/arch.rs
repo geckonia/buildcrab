@@ -285,6 +285,35 @@ impl ArchBackend {
     }
 }
 
+/// The PACKAGER identity rendered into TOPDIR/makepkg.conf:
+/// the distro `packager` setting when one travels, else the
+/// buildcrab default. One plain value only: it is rendered
+/// inside double quotes in a shell-sourced config, so a
+/// control character, quote, backslash, `$`, or backtick
+/// refuses. Shared by init validation and planning, so a
+/// value the plan would refuse refuses at init, before a
+/// root is adopted, laid out, or marked.
+fn validated_packager(request: &BuildRequest) -> Result<String, BackendError> {
+    match request.distro().settings().get("packager") {
+        None => Ok("buildcrab <abuild@buildcrab>".to_owned()),
+        Some(values) => match values.as_slice() {
+            [value]
+                if !value.is_empty()
+                    && !value.chars().any(|c| {
+                        c.is_control() || c == '"' || c == '\\' || c == '$' || c == '`'
+                    }) =>
+            {
+                Ok(value.clone())
+            }
+            _ => Err(BackendError::Unsupported(
+                "distro setting \"packager\" must carry exactly \
+                 one plain value"
+                    .into(),
+            )),
+        },
+    }
+}
+
 /// The effective pkgrel stamp: the request release, judged
 /// against the distro `release` setting when one travels.
 /// A buildconfig Release template (`<CI_CNT>.<B_CNT>`) is
@@ -9761,7 +9790,11 @@ impl RecipeBackend for ArchBackend {
         // shape the plan cannot apply refuses at init, before
         // a root is touched, not after staging.
         super::validate_metadata(request)?;
-        effective_release_stamp(request).map(|_| ())
+        effective_release_stamp(request)?;
+        // The packager identity is rendered by the plan into
+        // a shell-sourced config; a value the plan would
+        // refuse refuses here, before a root is touched.
+        validated_packager(request).map(|_| ())
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
@@ -9983,26 +10016,7 @@ impl RecipeBackend for ArchBackend {
         // collected with the binaries and read by every
         // makepkg step through --config, climbed from
         // the recipe dir below.
-        let packager = match request.distro().settings().get("packager") {
-            None => "buildcrab <abuild@buildcrab>".to_owned(),
-            Some(values) => match values.as_slice() {
-                [value]
-                    if !value.is_empty()
-                        && !value.chars().any(|c| {
-                            c.is_control() || c == '"' || c == '\\' || c == '$' || c == '`'
-                        }) =>
-                {
-                    value.clone()
-                }
-                _ => {
-                    return Err(BackendError::Unsupported(
-                        "distro setting \"packager\" must carry exactly \
-                         one plain value"
-                            .into(),
-                    ));
-                }
-            },
-        };
+        let packager = validated_packager(request)?;
         // TOPDIR derives from the root layout, never the
         // recipe depth: the sources directory's parent
         // (usr/src/packages under OBS, the root itself
@@ -10670,6 +10684,42 @@ mod tests {
         );
         let error = backend.validate_init(&unapplied).unwrap_err();
         assert!(error.to_string().contains("macros"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn packager_setting_validated_at_init() {
+        // The plan renders PACKAGER inside double quotes in
+        // a shell-sourced makepkg.conf; a value it would
+        // refuse there refuses at init instead, before a
+        // root is adopted, laid out, or marked.
+        use buildcrab_core::contract::DistroConfig;
+        let backend = ArchBackend::new();
+        let (dir, request) = fixture(true);
+        let with_packager = |values: Vec<&str>| {
+            request.clone().with_distro(
+                DistroConfig::new("archlinux")
+                    .unwrap()
+                    .with_setting("packager", values.into_iter().map(str::to_owned).collect())
+                    .unwrap(),
+            )
+        };
+        assert!(
+            backend
+                .validate_init(&with_packager(vec!["worker1 <abuild@worker1>"]))
+                .is_ok()
+        );
+        for bad in [
+            vec!["bad\"host <abuild@bad\"host>"],
+            vec!["host$HOME <abuild@host>"],
+            vec![""],
+            vec!["one <abuild@one>", "two <abuild@two>"],
+        ] {
+            let error = backend
+                .validate_init(&with_packager(bad.clone()))
+                .unwrap_err();
+            assert!(error.to_string().contains("packager"), "{bad:?}: {error}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

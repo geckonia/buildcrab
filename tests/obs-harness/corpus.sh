@@ -37,10 +37,6 @@ backend_status() {
 require_backend() {
     case "$(backend_status "$2")" in
         ok) ;;
-        no-harness)
-            echo "$1: backend $2 has no harness dimension yet (dual-run corpus is #60); refusing" >&2
-            return 1
-            ;;
         *)
             if [ -n "${3:-}" ]; then
                 echo "$3" >&2

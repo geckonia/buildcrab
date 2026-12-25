@@ -852,8 +852,13 @@ def apk_waived_artifact(name):
 
 
 def apk_index_shape(content):
-    """A gzip tar carrying an APKINDEX member.
+    """Exactly the signed modelled index members.
 
+    One non-empty `.SIGN.RSA.<key>.rsa.pub` signature
+    member and one non-empty `APKINDEX` regular file,
+    judged through tar_model: an empty, duplicated, or
+    extra member, a missing or empty signature, or a
+    non-regular member is not the waived engine index.
     Decompression is capped at the evidence cap: a gzip
     bomb is malformed evidence, never an OOM.
     """
@@ -862,10 +867,26 @@ def apk_index_shape(content):
             raw = stream.read(MAX_EVIDENCE_BYTES + 1)
         if len(raw) > MAX_EVIDENCE_BYTES:
             return False
-        with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
-            return "APKINDEX" in tar.getnames()
+        tar = tar_model.open_tar("APKINDEX.tar.gz", raw)
+        members = tar_model.tar_members(tar, "APKINDEX.tar.gz")
     except Exception:
         return False
+    if len(members) != 2:
+        return False
+    index = [m for m in members if m[0] == "APKINDEX"]
+    signature = [
+        m for m in members
+        if re.fullmatch(
+            r"\.SIGN\.RSA\.(?:[A-Za-z0-9][A-Za-z0-9._@+-]*"
+            r"|-[0-9a-f]+)\.rsa\.pub",
+            m[0],
+        )
+    ]
+    return (
+        len(index) == 1
+        and len(signature) == 1
+        and all(info.isfile() and content for _n, info, content in members)
+    )
 
 
 def pem_public_key_shape(content):
@@ -6443,8 +6464,8 @@ def compare(
                 content
             ):
                 diffs.append(
-                    "engine apk APKINDEX.tar.gz is not a "
-                    "gzip tar carrying APKINDEX"
+                    "engine apk APKINDEX.tar.gz is not the "
+                    "signed modelled index shape"
                 )
             elif name.endswith(".rsa.pub") and not pem_public_key_shape(
                 content

@@ -1265,7 +1265,10 @@ impl RecipeBackend for DebBackend {
                 .with_env(BTreeMap::from([(
                     "DEBIAN_FRONTEND".into(),
                     "noninteractive".into(),
-                )])),
+                )]))
+                // dpkg runs maintainer scripts chrooted
+                // into the root itself.
+                .with_sys_chroot(true),
             );
         }
         if !install_steps.is_empty() {
@@ -1292,7 +1295,10 @@ impl RecipeBackend for DebBackend {
                 .with_env(BTreeMap::from([(
                     "DEBIAN_FRONTEND".into(),
                     "noninteractive".into(),
-                )])),
+                )]))
+                // dpkg runs maintainer scripts chrooted
+                // into the root itself.
+                .with_sys_chroot(true),
             );
         }
         let install = InstallPlan::new(install_steps)
@@ -1613,6 +1619,11 @@ mod tests {
             steps[2].command.args(),
             ["--root", "/", "--force-depends", "--configure", "-a"]
         );
+        // dpkg-deb --extract runs no maintainer scripts;
+        // the dpkg --root install/configure transactions
+        // chroot into the root for theirs.
+        assert!(!steps[0].sys_chroot);
+        assert!(steps[1].sys_chroot && steps[2].sys_chroot);
         for step in steps {
             assert_eq!(step.workdir, None);
             assert_eq!(step.effective_workdir().as_str(), "/");

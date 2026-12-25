@@ -4591,10 +4591,13 @@ def add_apk_waived(engine):
 
     _buf = _io.BytesIO()
     with _tarfile.open(fileobj=_buf, mode="w") as _tar:
-        _info = _tarfile.TarInfo("APKINDEX")
-        _data = b"C:Q1waived\n"
-        _info.size = len(_data)
-        _tar.addfile(_info, _io.BytesIO(_data))
+        for _name, _data in [
+            (".SIGN.RSA.buildcrab-1a2b3c4d.rsa.pub", b"waived-signature\n"),
+            ("APKINDEX", b"C:Q1waived\n"),
+        ]:
+            _info = _tarfile.TarInfo(_name)
+            _info.size = len(_data)
+            _tar.addfile(_info, _io.BytesIO(_data))
     (engine / "files" / "APKINDEX.tar.gz").write_bytes(
         _gzip.compress(_buf.getvalue()))
     (engine / "files" / "buildcrab-1a2b3c4d.rsa.pub").write_bytes(
@@ -5911,7 +5914,7 @@ try:
     resize_waived(engine, "APKINDEX.tar.gz")
     _package, diffs = compare_mod.compare(stock, engine, backend="apk")
     assert any(
-        "APKINDEX.tar.gz is not a gzip tar" in d for d in diffs
+        "APKINDEX.tar.gz is not the signed modelled index shape" in d for d in diffs
     ), diffs
     assert not any(
         "waived artifact" in d and "size" in d for d in diffs
@@ -5956,6 +5959,34 @@ try:
     engine = write_format_snapshot(tmp / "apk-missing-engine", "apk")
     _package, diffs = compare_mod.compare(stock, engine, backend="apk")
     assert any("without exactly one" in d for d in diffs), diffs
+    # The waived index shape is exactly the signed
+    # modelled members: empty/duplicate/extra members
+    # and a missing or empty signature all refuse.
+    import gzip as _gzip
+    import io as _io
+    import tarfile as _tarfile
+
+    def _index(members):
+        _buf = _io.BytesIO()
+        with _tarfile.open(fileobj=_buf, mode="w") as _tar:
+            for _name, _data in members:
+                _info = _tarfile.TarInfo(_name)
+                _info.size = len(_data)
+                _tar.addfile(_info, _io.BytesIO(_data))
+        return _gzip.compress(_buf.getvalue())
+
+    _sig = (".SIGN.RSA.-1a2b.rsa.pub", b"sig")
+    _idx = ("APKINDEX", b"idx")
+    assert compare_mod.apk_index_shape(_index([_sig, _idx]))
+    for _members in [
+        [_idx],
+        [_sig, ("APKINDEX", b"")],
+        [(".SIGN.RSA.-1a2b.rsa.pub", b""), _idx],
+        [_sig, _idx, ("extra", b"x")],
+        [_sig, _idx, _idx],
+        [_sig, _sig, _idx],
+    ]:
+        assert not compare_mod.apk_index_shape(_index(_members)), _members
     def sparse_record(keyword, value):
         record = f"{keyword}={value}\n".encode()
         length = len(record) + 2

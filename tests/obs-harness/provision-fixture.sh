@@ -420,6 +420,7 @@ validate_fixture_config_identity() {
             $1 == "%undefine" && $2 == "suse_version" {
                 print "invalid"
             }
+            $1 ~ /^%suse_version\(/ { print "invalid" }
         ' "$FIXTURE_CONF")" || suse_status=$?
         if [ "$suse_status" -ne 0 ]; then
             echo "fixture config identity read failed for directive 'suse_version' in $FIXTURE_CONF (status $suse_status); refusing" >&2

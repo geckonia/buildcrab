@@ -1247,13 +1247,19 @@ done
 # Rpm variant provisioning identity: a DOD_URL naming
 # another variant and a config override naming another
 # suse_version each refuse before any provisioning.
-printf '%%suse_version 1699\n' > "$tmp/tw.conf"
+# Identity validates after config judgement, so the
+# wrong-suse_version config is a modelled config
+# carrying the tumbleweed suse_version, not a bare
+# macro line the config validator would refuse first.
+printf 'Macros:\n%%define _x 1\n%%suse_version 1699\n%%is_opensuse 1\n%%leap_version 0\n%%_vendor suse\n:Macros' > "$tmp/tw.conf"
 for rpm_case in \
     "FIXTURE_VARIANT=leap DOD_URL=https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/" \
+    "FIXTURE_VARIANT=tumbleweed DOD_URL=https://downloadcontentcdn.opensuse.org/ports/aarch64/tumbleweed/repo/oss/" \
     "FIXTURE_VARIANT=leap FIXTURE_CONF=$tmp/tw.conf" \
     "FIXTURE_VARIANT=factory-aarch64 FIXTURE_CONF=$HARNESS_DIR/corpus/leap.conf"; do
     # shellcheck disable=SC2086 # rpm_case is env assignments
-    if env GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    if env -u HARNESS_DEADLINE_EPOCH \
+        GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
         FIXTURE_BACKEND=rpm TUMBLEWEED_CONF="$tmp/tw.conf" $rpm_case \
         bash "$HARNESS_DIR/provision-fixture.sh" \
         > "$tmp/rpm-identity.out" 2>&1; then
@@ -1261,6 +1267,28 @@ for rpm_case in \
     fi
     grep -q "refusing" "$tmp/rpm-identity.out" \
         || fail_test "rpm identity refusal unnamed ($rpm_case): $(cat "$tmp/rpm-identity.out")"
+done
+# Non-rpm provisioning identity is the repository
+# segment: deb pins the trixie release segment
+# (bookworm and trixie-backports are other
+# identities), and flatpak pins the tumbleweed
+# segment (the Leap repository carries none).
+for nonrpm_case in \
+    "deb DOD_URL=https://deb.debian.org/debian/bookworm/main" \
+    "deb DOD_URL=https://deb.debian.org/debian/trixie-backports/main" \
+    "flatpak DOD_URL=https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/"; do
+    read -r backend_case dod_case <<<"$nonrpm_case"
+    if env -u HARNESS_DEADLINE_EPOCH \
+        GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND="$backend_case" \
+        TUMBLEWEED_CONF="$tmp/tw.conf" "$dod_case" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/nonrpm-identity.out" 2>&1; then
+        fail_test "provision-fixture accepted $nonrpm_case"
+    fi
+    grep -q "does not name the $backend_case fixture repository" \
+        "$tmp/nonrpm-identity.out" \
+        || fail_test "non-rpm identity refusal unnamed ($nonrpm_case): $(cat "$tmp/nonrpm-identity.out")"
 done
 unset HARNESS_DEADLINE_EPOCH
 unset -f date
@@ -1628,11 +1656,14 @@ labels = re.findall(r"^            label: (\S+)$", text, re.M)
 units = re.findall(r"^            unit: (\S+)$", text, re.M)
 variants = re.findall(r"^            variant: (\S+)$", text, re.M)
 evidence = re.findall(r"^            evidence: (.+)$", text, re.M)
-dod_urls = re.findall(r"^            dod_url: (\S+)$", text, re.M)
 assert len(matrix_rows) == len(labels) == len(units) \
-    == len(variants) == len(evidence) == len(dod_urls) >= 1, \
+    == len(variants) == len(evidence) >= 1, \
     f"matrix rows {matrix_rows} labels {labels} units {units} " \
-    f"variants {variants} evidence {evidence} dod {dod_urls}"
+    f"variants {variants} evidence {evidence}"
+# No dead duplicate repository source in the matrix: the
+# provisioner selects it per backend/variant.
+assert "dod_url:" not in text
+assert "matrix.dod_url" not in text
 assert len(set(labels)) == len(labels), f"duplicate labels {labels}"
 legs_all = tuple(labels)
 unit_legs = tuple(
@@ -1708,11 +1739,11 @@ grep -q "budget_run_bounded \"\$BUDGET_MAX_SECONDS\" env" \
     "$HARNESS_DIR/run-harness.sh" \
     || fail_test "final comparator is not budget-bounded"
 # shellcheck disable=SC2016 # literal driver text under test
-grep -q 'FIXTURE_VARIANT="$VARIANT" FIXTURE_ARCH="$ARCH"' \
+grep -q 'FIXTURE_VARIANT="$FIXTURE_VARIANT"' \
     "$HARNESS_DIR/run-harness.sh" \
     || fail_test "final comparator does not thread the variant"
 # shellcheck disable=SC2016 # literal driver text under test
-grep -q 'FIXTURE_BACKEND="$BACKEND" python3' \
+grep -q 'FIXTURE_BACKEND="$BACKEND" FIXTURE_VARIANT=' \
     "$HARNESS_DIR/run-harness.sh" \
     || fail_test "final comparator does not thread the backend"
 # shellcheck disable=SC2016 # literal driver text under test
@@ -5061,23 +5092,35 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         2>/dev/null || exit 1
     ! validate_fixture_identity rpm tumbleweed banana \
         2>/dev/null || exit 1
-    # Tumbleweed stays arch-orthogonal (the central
-    # identity); the fixed-arch rpm variants refuse the
-    # other arch.
+    # Tumbleweed stays arch-orthogonal for every backend
+    # (the central claimed-entry identity); only the rpm
+    # leap (x86_64) and factory-aarch64 (aarch64) variants
+    # claim a fixed arch and refuse the other.
     [ "$(validate_fixture_identity rpm tumbleweed aarch64)" \
+        = aarch64 ] || exit 1
+    [ "$(validate_fixture_identity rpm tumbleweed i586)" \
+        = i586 ] || exit 1
+    [ "$(validate_fixture_identity arch tumbleweed aarch64)" \
+        = aarch64 ] || exit 1
+    [ "$(validate_fixture_identity flatpak tumbleweed aarch64)" \
+        = aarch64 ] || exit 1
+    [ "$(validate_fixture_identity deb tumbleweed aarch64)" \
         = aarch64 ] || exit 1
     ! validate_fixture_identity rpm leap aarch64 \
         2>/dev/null || exit 1
     ! validate_fixture_identity rpm factory-aarch64 x86_64 \
         2>/dev/null || exit 1
-    case "$(variant_dod_url leap)" in
-        */distribution/leap/16.0/repo/oss/) ;;
-        *) exit 1 ;;
-    esac
-    case "$(variant_dod_url factory-aarch64)" in
-        */ports/aarch64/tumbleweed/repo/oss/) ;;
-        *) exit 1 ;;
-    esac
+    # The variant repositories are pinned exact, the one
+    # source the provisioner serves from.
+    [ "$(variant_dod_url tumbleweed)" = \
+        "https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/" ] \
+        || exit 1
+    [ "$(variant_dod_url leap)" = \
+        "https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/" ] \
+        || exit 1
+    [ "$(variant_dod_url factory-aarch64)" = \
+        "https://downloadcontentcdn.opensuse.org/ports/aarch64/tumbleweed/repo/oss/" ] \
+        || exit 1
     [ -s "$HARNESS_DIR/corpus/leap.conf" ] || exit 1
     grep -q '^%suse_version 1600$' "$HARNESS_DIR/corpus/leap.conf" || exit 1
     grep -q '^%distribution openSUSE Leap 16.0$' \
@@ -5089,10 +5132,9 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     ! backend_aux_project apk || exit 1
     ! backend_aux_project bogus || exit 1
     # Fixture identity: tumbleweed is the modelled variant
-    # for every backend, arch-orthogonal over the modelled
-    # binary arches (FIXTURE_ARCH=aarch64 was accepted
-    # before variants and stays accepted); an unknown
-    # variant, an unmodelled arch, and noarch/src refuse.
+    # for every backend and arch-orthogonal over the
+    # modelled binary arches. An unknown variant, an
+    # unmodelled arch, and noarch/src refuse.
     for backend in rpm deb arch flatpak; do
         [ "$(fixture_variant_status "$backend" tumbleweed)" = ok ] || exit 1
         [ "$(fixture_variant_status "$backend" banana)" = unknown ] || exit 1
@@ -5108,6 +5150,10 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         modelled_binary_arch "$arch" || exit 1
         variant_arch_allowed tumbleweed "$arch" || exit 1
     done
+    variant_arch_allowed leap x86_64 || exit 1
+    ! variant_arch_allowed leap aarch64 || exit 1
+    variant_arch_allowed factory-aarch64 aarch64 || exit 1
+    ! variant_arch_allowed factory-aarch64 x86_64 || exit 1
     for arch in noarch src banana ""; do
         ! modelled_binary_arch "$arch" || exit 1
         ! variant_arch_allowed tumbleweed "$arch" || exit 1
@@ -5199,11 +5245,15 @@ assert "FIXTURE_VARIANT: ${{ matrix.variant }}" in workflow
 # The matrix rows are modelled whole, values included:
 # exactly the claimed legs, each field exactly once in
 # descriptor order, evidence naming the snapshot tools
-# the leg installs, dod_url the repository it serves
-# (empty: provisioner defaults). Empty or wrong evidence,
-# a wrong variant, or a drifted dod_url fails here, not
-# as missing evidence tools mid-leg. Claiming an entry
-# adds its row here and in the workflow together.
+# the leg installs. There is no dod_url field: the
+# provisioner selects the repository per backend/variant
+# (variant_dod_url), and a dead duplicate in the matrix
+# could drift from the served repository. Empty or wrong
+# evidence or a wrong variant fails here, not as missing
+# evidence tools mid-leg. Claiming an entry adds its row
+# here and in the workflow together.
+assert "dod_url:" not in workflow
+assert "matrix.dod_url" not in workflow
 import re as _re
 _rows = []
 for _chunk in _re.split(r"^          - backend: ", workflow,
@@ -5219,34 +5269,24 @@ for _chunk in _re.split(r"^          - backend: ", workflow,
         _row[_field.group(1)] = "" if _value == '""' else _value
     _rows.append(_row)
 assert [list(_row) for _row in _rows] == [
-    ["backend", "variant", "label", "unit", "evidence",
-     "dod_url"]] * len(_rows), _rows
+    ["backend", "variant", "label", "unit",
+     "evidence"]] * len(_rows), _rows
 assert _rows == [
     {"backend": "rpm", "variant": "tumbleweed",
-     "label": "rpm", "unit": "true", "evidence": "rpm zstd",
-     "dod_url":
-         "https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/"},
+     "label": "rpm", "unit": "true", "evidence": "rpm zstd"},
     {"backend": "rpm", "variant": "leap",
      "label": "rpm-leap", "unit": "false",
-     "evidence": "rpm zstd",
-     "dod_url":
-         "https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/"},
+     "evidence": "rpm zstd"},
     {"backend": "rpm", "variant": "factory-aarch64",
      "label": "rpm-aarch64", "unit": "false",
-     "evidence": "rpm zstd",
-     "dod_url":
-         "https://downloadcontentcdn.opensuse.org/ports/aarch64/tumbleweed/repo/oss/"},
+     "evidence": "rpm zstd"},
     {"backend": "arch", "variant": "tumbleweed",
-     "label": "arch", "unit": "false", "evidence": "zstd",
-     "dod_url": ""},
+     "label": "arch", "unit": "false", "evidence": "zstd"},
 ], _rows
 for _row in _rows:
     assert _row["evidence"].split(), _row
     for _tool in _row["evidence"].split():
         assert _re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", _tool), _row
-    assert _row["dod_url"] == "" or (
-        _row["dod_url"].startswith("https://")
-        and _row["dod_url"].endswith("/")), _row
     _status = subprocess.run(
         ["bash", "-c",
          '. "$1/corpus.sh"; fixture_variant_status "$2" "$3"',
@@ -5313,20 +5353,25 @@ for _variant, _row in compare.FIXTURE_VARIANTS.items():
     assert _default == _row["default_arch"], _variant
     # The allowed-arch set: variant_arch_allowed agrees
     # with the mirror row (None: every modelled binary
-    # arch) over the whole arch domain.
-    for _arch in _arches:
-        _allowed = subprocess.run(
-            ["bash", "-c",
-             '. "$1/corpus.sh"; variant_arch_allowed "$2" "$3"',
-             "drift", str(harness), _variant, _arch],
-            capture_output=True, text=True)
-        _mirror = (
-            _arch in _fm.MODELLED_ARCHES
-            and _arch not in ("noarch", "src")
-            and (_row["arches"] is None
-                 or _arch in _row["arches"]))
-        assert (_allowed.returncode == 0) == _mirror, (
-            _variant, _arch)
+    # arch, the arch-orthogonal tumbleweed shape) over
+    # every backend and the whole arch domain. The shell
+    # decision is per variant; the mirror additionally
+    # requires the backend to model the variant.
+    for _backend in _backends:
+        for _arch in _arches:
+            _allowed = subprocess.run(
+                ["bash", "-c",
+                 '. "$1/corpus.sh"; '
+                 'variant_arch_allowed "$2" "$3"',
+                 "drift", str(harness), _variant, _arch],
+                capture_output=True, text=True)
+            _mirror = (
+                _arch in _fm.MODELLED_ARCHES
+                and _arch not in ("noarch", "src")
+                and (_row["arches"] is None
+                     or _arch in _row["arches"]))
+            assert (_allowed.returncode == 0) == _mirror, (
+                _backend, _variant, _arch)
 # The whole identity decision, every modelled
 # backend/variant pair over the arch domain, plus an
 # unmodelled variant and backend: shell and mirror
@@ -5365,6 +5410,19 @@ assert _driver.count('FIXTURE_ARCH="$ARCH"') >= 3
 _standup = (harness / "stand-up.sh").read_text()
 assert 'FIXTURE_VARIANT="$FIXTURE_VARIANT"' in _standup
 assert 'FIXTURE_ARCH="$ARCH"' in _standup
+# The resolved arch is threaded, not a placeholder: the
+# binfmt overlay selection, the scheduler start, and the
+# worker export all consume $ARCH, the provision env
+# carries the identity pair exactly once, and no
+# fixture_arch placeholder survives to be consumed
+# empty (extracted-function tests passed while that
+# wiring was dead and every stand-up failed).
+assert "fixture_arch" not in _standup
+assert 'worker_binfmt_overlay "$ARCH"' in _standup
+assert 'ensure_bs_sched "$ARCH"' in _standup
+assert 'export FIXTURE_ARCH="$ARCH"' in _standup
+assert _standup.count('FIXTURE_VARIANT="$FIXTURE_VARIANT"') == 1
+assert _standup.count('FIXTURE_ARCH="$ARCH"') == 3
 assert "report-only" not in workflow
 assert "continue-on-error" not in workflow
 assert "fixture_project" in workflow
@@ -7151,6 +7209,17 @@ echo "docker \$* FIXTURE_BACKEND=[\${FIXTURE_BACKEND-<unset>}] FIXTURE_VARIANT=[
 case "\$1 \${2:-}" in
     "container inspect") echo true ;;
 esac
+# Stand-up verifies bs_dodup/bs_sched liveness through
+# the backend process table; the stub backend runs
+# both daemons, so the probe sees them in program
+# position like the real stack.
+case " \$* " in
+    *" ps -eo args="*)
+        printf '%s\n' \
+            "/usr/bin/perl -w /obs/src/backend/bs_dodup --logfile /srv/obs/log/bs_dodup.log" \
+            "/usr/bin/perl -w /obs/src/backend/bs_sched x86_64"
+        ;;
+esac
 exit 0
 EOF
 chmod +x "$tmp/standup-compose/bin/docker"
@@ -7201,6 +7270,8 @@ run_harness_identity_case rpm tumbleweed 'banana!' \
     "FIXTURE_ARCH must match"
 run_harness_identity_case rpm tumbleweed banana unmodelled
 run_harness_identity_case rpm leap aarch64 \
+    "is not an arch of FIXTURE_VARIANT"
+run_harness_identity_case rpm factory-aarch64 x86_64 \
     "is not an arch of FIXTURE_VARIANT"
 run_harness_identity_case deb leap x86_64 FIXTURE_VARIANT
 # Every identity caller uses the corpus.sh decision, so
@@ -7535,8 +7606,8 @@ fi
 # validates through the shared corpus decision before
 # worker setup, so a direct compose invocation with
 # leap/aarch64 refuses instead of silently registering
-# the wrong hostarch; tumbleweed stays arch-orthogonal.
-# An unset arch resolves from the variant.
+# the wrong hostarch. An unset arch resolves from the
+# variant.
 sed -n '/^validate_worker_identity() {/,/^}/p' \
     "$HARNESS_DIR/worker-entry.sh" > "$tmp/worker-identity.sh"
 [ -s "$tmp/worker-identity.sh" ] \
@@ -7897,11 +7968,12 @@ if grep -q "Creating fixture project" "$tmp/prov.out"; then
 fi
 # Cross-corpus fixture identity: tumbleweed is
 # arch-orthogonal (#97), so a modelled arch resolves
-# for every backend; a non-default variant and a
-# malformed or unmodelled arch refuse in corpus.sh
-# and at every caller before stack work, and the
-# effective provision config/repository must name
-# the selected backend and resolved arch.
+# for every backend; the rpm leap/factory-aarch64
+# variants resolve only for rpm, at their fixed arch,
+# and a malformed or unmodelled arch refuses in
+# corpus.sh and at every caller before stack work,
+# and the effective provision config/repository must
+# name the selected backend/variant and resolved arch.
 for identity_backend in rpm deb arch flatpak; do
     [ "$(bash -c '. "$1/corpus.sh"; validate_fixture_identity "$2" tumbleweed ""' \
         _ "$HARNESS_DIR" "$identity_backend")" = x86_64 ] \
@@ -7909,9 +7981,22 @@ for identity_backend in rpm deb arch flatpak; do
     [ "$(bash -c '. "$1/corpus.sh"; validate_fixture_identity "$2" tumbleweed aarch64' \
         _ "$HARNESS_DIR" "$identity_backend")" = aarch64 ] \
         || fail_test "identity refused $identity_backend tumbleweed/aarch64"
-    if bash -c '. "$1/corpus.sh"; validate_fixture_identity "$2" leap ""' \
-        _ "$HARNESS_DIR" "$identity_backend" >"$tmp/identity.out" 2>&1; then
-        fail_test "identity accepted $identity_backend leap variant"
+    if [ "$identity_backend" = rpm ]; then
+        [ "$(bash -c '. "$1/corpus.sh"; validate_fixture_identity rpm leap ""' \
+            _ "$HARNESS_DIR")" = x86_64 ] \
+            || fail_test "identity refused rpm leap"
+        [ "$(bash -c '. "$1/corpus.sh"; validate_fixture_identity rpm factory-aarch64 ""' \
+            _ "$HARNESS_DIR")" = aarch64 ] \
+            || fail_test "identity refused rpm factory-aarch64"
+    else
+        if bash -c '. "$1/corpus.sh"; validate_fixture_identity "$2" leap ""' \
+            _ "$HARNESS_DIR" "$identity_backend" >"$tmp/identity.out" 2>&1; then
+            fail_test "identity accepted $identity_backend leap variant"
+        fi
+        if bash -c '. "$1/corpus.sh"; validate_fixture_identity "$2" factory-aarch64 ""' \
+            _ "$HARNESS_DIR" "$identity_backend" >"$tmp/identity.out" 2>&1; then
+            fail_test "identity accepted $identity_backend factory-aarch64 variant"
+        fi
     fi
 done
 if bash -c '. "$1/corpus.sh"; validate_fixture_identity deb tumbleweed banana' \

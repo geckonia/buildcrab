@@ -243,7 +243,8 @@ unresolvable_dep() {
 # a variant names a default arch and the arches it
 # allows (tumbleweed allows every modelled binary arch,
 # so FIXTURE_ARCH=aarch64 keeps working), and a variant
-# claiming a fixed arch narrows its allowed set here.
+# claiming a fixed arch narrows its allowed set here
+# (rpm leap x86_64, rpm factory-aarch64 aarch64).
 # Every caller (run-harness.sh, stand-up.sh,
 # provision-fixture.sh, dualrun-compare.py's mirrored
 # table, drift-checked in test-shims.sh) validates
@@ -298,9 +299,10 @@ modelled_binary_arch() {
 }
 
 # variant_arch_allowed <variant> <arch>: whether the
-# variant builds that arch. Tumbleweed is arch-orthogonal;
-# the rpm Leap 16.0 variant is x86_64-only and the rpm
-# Factory aarch64 variant is aarch64-only (#62).
+# variant builds that arch. Tumbleweed is
+# arch-orthogonal; the rpm Leap 16.0 variant is
+# x86_64-only and the rpm Factory aarch64 variant is
+# aarch64-only (#62).
 variant_arch_allowed() {
     case "$1:$2" in
         leap:x86_64|factory-aarch64:aarch64) return 0 ;;

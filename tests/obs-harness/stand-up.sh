@@ -84,7 +84,6 @@ if ! ARCH="$(validate_fixture_identity "$FIXTURE_BACKEND" \
     exit 1
 fi
 export FIXTURE_VARIANT FIXTURE_ARCH="$ARCH"
-fixture_arch=""
 PROJECT="$(fixture_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT")"
 : "${GEECTL_DIR:?GEECTL_DIR must point at a geectl checkout}"
 HARNESS_STATE="${HARNESS_STATE:-$HOME/scratch/buildcrab-obs-harness}"
@@ -141,7 +140,7 @@ compose() {
     fi
     files+=(-f "$HARNESS_DIR/docker-compose.worker.yml")
     local binfmt_overlay
-    binfmt_overlay="$(worker_binfmt_overlay "$fixture_arch" "$(uname -m)")"
+    binfmt_overlay="$(worker_binfmt_overlay "$ARCH" "$(uname -m)")"
     if [ -n "$binfmt_overlay" ]; then
         files+=(-f "$binfmt_overlay")
     fi
@@ -438,7 +437,7 @@ ensure_bs_dodup || exit 1
 # backend-managed x86_64 scheduler and starts a
 # detached one only for the additional architecture,
 # or its repository never resolves or dispatches.
-ensure_bs_sched "$fixture_arch" || exit 1
+ensure_bs_sched "$ARCH" || exit 1
 
 echo "Starting worker (engine: ${BUILD_ENGINE:-stock}, target: ${ENGINE_TARGET:-stock}) ..."
 export FIXTURE_BACKEND
@@ -448,7 +447,7 @@ export FIXTURE_VARIANT
 # worker always carries this arm's target.
 export BUILD_ENGINE="${BUILD_ENGINE:-}"
 export ENGINE_TARGET="${ENGINE_TARGET:-}"
-export FIXTURE_ARCH="$fixture_arch"
+export FIXTURE_ARCH="$ARCH"
 compose up -d --force-recreate worker
 if [ "$(budget_run_bounded 30 "$ENGINE" container inspect -f '{{.State.Running}}' "$WORKER_CONTAINER" 2>/dev/null)" != "true" ]; then
     echo "stand-up: worker container $WORKER_CONTAINER is not running after start" >&2
@@ -461,10 +460,8 @@ budget_run_bounded "$BUDGET_MAX_SECONDS" env \
     ENGINE="$ENGINE" \
     FIXTURE_BACKEND="$FIXTURE_BACKEND" \
     FIXTURE_VARIANT="$FIXTURE_VARIANT" \
-    FIXTURE_ARCH="$FIXTURE_ARCH" \
-    FIXTURE_TIER="$FIXTURE_TIER" \
-    FIXTURE_VARIANT="$FIXTURE_VARIANT" \
     FIXTURE_ARCH="$ARCH" \
+    FIXTURE_TIER="$FIXTURE_TIER" \
     GEECTL_LIVE_URL="$BASE_URL" \
     BACKEND_CONTAINER="$BACKEND_CONTAINER" \
     TUMBLEWEED_CONF="${TUMBLEWEED_CONF:-$GEECTL_DIR/tests/local_build_e2e/tumbleweed.conf}" \

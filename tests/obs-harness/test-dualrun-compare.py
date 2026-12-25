@@ -5594,6 +5594,15 @@ try:
         in proc.stdout and "banana" in proc.stdout, proc
     assert compare_mod.resolve_fixture_arch(
         "deb", "tumbleweed", "aarch64") == ("aarch64", None)
+    # Tumbleweed stays arch-orthogonal in the mirror like
+    # corpus.sh; the fixed-arch rpm variants resolve to
+    # their claimed arch.
+    for _backend in ("rpm", "arch", "flatpak"):
+        assert compare_mod.resolve_fixture_arch(
+            _backend, "tumbleweed", "aarch64") == \
+            ("aarch64", None)
+    assert compare_mod.resolve_fixture_arch(
+        "rpm", "factory-aarch64", "") == ("aarch64", None)
     assert compare_mod.resolve_fixture_arch(
         "deb", "tumbleweed", "") == ("x86_64", None)
     assert compare_mod.resolve_fixture_arch(

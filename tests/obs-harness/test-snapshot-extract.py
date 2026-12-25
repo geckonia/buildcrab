@@ -484,6 +484,16 @@ try:
                   member(".CHANGELOG", b"evil")] + payload),
             "unmodelled metadata member")
     refuses("v.pkg.tar.gz", arch(payload), "lacks .PKGINFO")
+    for meta_members in (
+            [member(".BUILDINFO", BUILDINFO)],
+            [member(".MTREE", MTREE)],
+    ):
+        refuses(
+            "v.pkg.tar.gz",
+            tar_bytes([member(".PKGINFO", PKGINFO)]
+                      + meta_members + payload, mode="w:gz"),
+            "lacks .MTREE/.BUILDINFO members",
+        )
     refuses("v.pkg.tar.gz",
             arch([member(".PKGINFO", PKGINFO),
                   member(".MTREE", b"garbage")] + payload),
@@ -992,6 +1002,33 @@ try:
             + base_raw),
     )
     assert [row.split()[0] for row in rows] == ["/usr/a"], rows
+    # Global keys accumulate in tarfile across headers:
+    # six keys then a seventh charge seven copies per
+    # following member, consecutive or interleaved, and
+    # the cumulative charge refuses past 200,000.
+    global_six = raw_member(
+        "global",
+        pax_records([(key, "root" if key == "uname" else "1")
+                     for key in ("mtime", "atime", "ctime",
+                                 "uid", "gid", "uname")]),
+        b"g",
+    )
+    global_seventh = raw_member(
+        "global", pax_records([("gname", "root")]), b"g"
+    )
+    many_files = b"".join(
+        raw_member(f"usr/f{index}", b"") for index in range(28600)
+    )
+    for global_tar in (
+            global_six + global_seventh + many_files,
+            global_six + many_files[:512 * 100]
+            + global_seventh + many_files[512 * 100:],
+    ):
+        refuses(
+            "v.pkg.tar.gz",
+            gzip.compress(global_tar + b"\0" * 1024),
+            "global pax header folds into too many members",
+        )
     # Member pax/GNU longname raw framing: tarfile folds an
     # x/X extended header and L/K longname/longlink into the
     # following member, collapsing duplicate pax keywords

@@ -8,6 +8,10 @@
 # before the stack stand-up.
 set -euo pipefail
 
+# The binary rpm stub compresses with zstd unconditionally.
+command -v zstd >/dev/null 2>&1 \
+    || { echo "test-shims: zstd is required but not installed" >&2; exit 1; }
+
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT

@@ -1463,6 +1463,30 @@ fn copy_tree_stripped(from: &Path, to: &Path, top_level: bool) -> Result<(), Str
     Ok(())
 }
 
+/// Distros whose file-name stem alone proves nothing: the
+/// identity needs the Type/Binarytype proof in
+/// `distro_from_buildconfig_identity`, as with the Factory
+/// stem. A format claiming a simple identity adds its
+/// distro here and a `simple_identity_distro` branch there.
+const STEM_ONLY_DISTROS: &[&str] = &["arch", "archlinux", "alpine"];
+
+/// The distro a simple Type/Binarytype identity proof
+/// names: the file-name stem must agree with one of
+/// `aliases` (or name no modelled distro), and the result
+/// is always the `canonical` distro. A stem naming another
+/// modelled distro contradicts the proof.
+fn simple_identity_distro(
+    id: &str,
+    canonical: &str,
+    aliases: &[&str],
+    disagree: &dyn Fn() -> String,
+) -> Result<DistroConfig, String> {
+    match DistroConfig::new(id).ok() {
+        Some(named) if !aliases.contains(&named.id()) => Err(disagree()),
+        _ => DistroConfig::new(canonical).map_err(|error| error.to_string()),
+    }
+}
+
 /// The distro a buildconfig names, from its file stem (`id`)
 /// cross-checked against the macro identity proof. The worker
 /// spelling `.build.config` carries no identity in its name,
@@ -1710,10 +1734,7 @@ fn distro_from_buildconfig_identity(
         if identity_macros_present {
             return Err(disagree());
         }
-        return match DistroConfig::new(id).ok() {
-            Some(named) if named.id() != "alpine" => Err(disagree()),
-            _ => DistroConfig::new("alpine").map_err(|error| error.to_string()),
-        };
+        return simple_identity_distro(id, "alpine", &["alpine"], &disagree);
     }
     let archlinux = config.binary_type.as_deref() == Some("arch")
         || config.recipe_type.as_deref() == Some("arch");
@@ -1738,10 +1759,7 @@ fn distro_from_buildconfig_identity(
         if arch_conflict {
             return Err(disagree());
         }
-        return match DistroConfig::new(id).ok() {
-            Some(named) if !matches!(named.id(), "arch" | "archlinux") => Err(disagree()),
-            _ => DistroConfig::new("archlinux").map_err(|error| error.to_string()),
-        };
+        return simple_identity_distro(id, "archlinux", &["arch", "archlinux"], &disagree);
     }
     let leap_distro = |release: Option<String>| {
         let distro = DistroConfig::new("openSUSE:Leap").map_err(|error| error.to_string())?;
@@ -1771,14 +1789,9 @@ fn distro_from_buildconfig_identity(
         }
         return Err(disagree());
     }
-    if matches!(named.id(), "arch" | "archlinux") {
-        // No arch Type/Binarytype proof above: the stem
-        // alone proves nothing, as with the Factory stem.
-        return Err(disagree());
-    }
-    if named.id() == "alpine" {
-        // No apk Type/Binarytype proof above: the stem
-        // alone proves nothing, as with the Factory stem.
+    if STEM_ONLY_DISTROS.contains(&named.id()) {
+        // No Type/Binarytype proof above: the stem alone
+        // proves nothing, as with the Factory stem.
         return Err(disagree());
     }
     if named.id() == "openSUSE:Leap" || named.id().starts_with("openSUSE:Leap:") {
@@ -1986,6 +1999,28 @@ fn macro_line_name(line: &str) -> Option<&str> {
 /// format other than the recipe's own refuses naming the
 /// mismatch: a buildconfig for another format is not this
 /// build's configuration.
+/// Scheduler project/identity macros a non-spec buildconfig
+/// may carry: consumed by the identity proof, never
+/// travelling to a backend with no macro environment. A
+/// format whose scheduler config carries another such macro
+/// adds it here, not a branch in `buildconfig_settings`.
+const SCHEDULER_IDENTITY_MACROS: &[&str] = &[
+    "_project",
+    "_repository",
+    "_is_this_project",
+    "_is_in_project",
+    "arch_linux",
+    "vendor",
+    "_vendor",
+    "distribution",
+    "suse_version",
+    "is_opensuse",
+    "leap_version",
+    "sle_version",
+    "fedora",
+    "rhel",
+];
+
 fn buildconfig_settings(
     config: &buildcrab_backends::rpm::buildconfig::BuildConfig,
     arch: &str,
@@ -2137,22 +2172,6 @@ fn buildconfig_settings(
             // non-spec backend has no macro environment to
             // apply them to. Any other macro definition
             // refuses naming it, never dropped unverified.
-            const IDENTITY_MACROS: &[&str] = &[
-                "_project",
-                "_repository",
-                "_is_this_project",
-                "_is_in_project",
-                "arch_linux",
-                "vendor",
-                "_vendor",
-                "distribution",
-                "suse_version",
-                "is_opensuse",
-                "leap_version",
-                "sle_version",
-                "fedora",
-                "rhel",
-            ];
             for value in &values {
                 let trimmed = value.trim_start();
                 let dnl = trimmed.strip_prefix("%dnl").is_some_and(|rest| {
@@ -2165,7 +2184,7 @@ fn buildconfig_settings(
                 }
                 let name = macro_line_name(trimmed);
                 match name {
-                    Some(name) if IDENTITY_MACROS.contains(&name) => {}
+                    Some(name) if SCHEDULER_IDENTITY_MACROS.contains(&name) => {}
                     Some(name) => {
                         return Err(format!(
                             "buildconfig macro {name} is not modelled for the {} backend; refusing",
@@ -5540,6 +5559,22 @@ fn baselibs_trigger_present(dirs: &[PathBuf]) -> Result<bool, String> {
     Ok(false)
 }
 
+/// Backends where a `.changes` trigger beside
+/// `--changelog` is modelled (rpm stamps it) or stock
+/// ignores it outright, so the trigger check does not
+/// refuse. Every other backend refuses naming the shape.
+const CHANGELOG_TRIGGER_EXEMPT_BACKENDS: &[&str] = &["rpm"];
+
+/// Backends declaring the debuginfo capability the
+/// scheduler-generic `--debug` flag requests.
+const DEBUGINFO_BACKENDS: &[&str] = &["rpm", "arch"];
+
+/// Backends where stock drops `--baselibs-internal`
+/// entirely, trigger file or not, so the adapter omits it
+/// instead of forwarding it to refuse at init. Other
+/// non-rpm backends keep the trigger check below.
+const BASELIBS_INTERNAL_DROPPED_BACKENDS: &[&str] = &[];
+
 fn build_request(
     args: &ObsArgs,
     env: &Env,
@@ -5681,15 +5716,20 @@ fn build_request(
     if args.changelog && backend == "rpm" && changelog_text.is_some() {
         capabilities.push("changelog".to_owned());
     }
-    if args.changelog && backend != "rpm" && changes_trigger_present(&trigger_dirs(view, recipe))? {
+    if args.changelog
+        && !CHANGELOG_TRIGGER_EXEMPT_BACKENDS.contains(&backend)
+        && changes_trigger_present(&trigger_dirs(view, recipe))?
+    {
         return Err(format!(
             "--changelog with a .changes file in the sources of a {backend} recipe is not modelled; refusing"
         ));
     }
-    if (args.debuginfo || env.build_debug()?) && matches!(backend, "rpm" | "arch") {
+    if (args.debuginfo || env.build_debug()?) && DEBUGINFO_BACKENDS.contains(&backend) {
         capabilities.push("debuginfo".to_owned());
     }
-    if let Some(baselibs) = args.baselibs {
+    if let Some(baselibs) = args.baselibs.filter(|baselibs| {
+        !(*baselibs == "baselibs-internal" && BASELIBS_INTERNAL_DROPPED_BACKENDS.contains(&backend))
+    }) {
         // `--baselibs-internal` travels as the request field
         // plus the capability, so the rpm backend generates
         // the modelled packages; `--baselibs` carries the
@@ -6236,7 +6276,7 @@ fn write_layout(
     } else {
         clear_result_markers(root)?;
     }
-    stage_rpm_artifacts(root, verdict, &mut chown)?;
+    stage_artifacts(root, verdict, &mut chown)?;
     if args.statistics {
         write_statistics(context, verdict, &mut chown)?;
         chown.push(topdir.join("OTHER/_statistics"));
@@ -6245,39 +6285,184 @@ fn write_layout(
     chown_paths(&chown, uid, gid)
 }
 
-/// Stage rpm artifacts from the stock rpmbuild topdir into
-/// the collection TOPDIR bs_worker reads, preserving the
-/// RPMS/SRPMS/OTHER suffix. Every artifact in the verdict
-/// manifest must stage: a source that disappears between
-/// collection and staging errors naming it instead of
-/// silently leaving the collection incomplete (or an older
-/// destination in place), and the copy itself is
+/// How one backend's verdict artifacts stage into the
+/// collection TOPDIR bs_worker reads. Claiming a backend
+/// whose artifacts stage flat adds a `Flat` row; the copy
+/// discipline (directory-relative, no-follow, digest- and
+/// size-checked, missing source errors naming it) is the
+/// shared `stage_artifact_copy` every row uses.
+enum ArtifactStage {
+    /// Preserve the suffix below `from` under TOPDIR (rpm:
+    /// the stock rpmbuild topdir's RPMS/SRPMS/OTHER shape).
+    Suffix { from: &'static str },
+    /// Stage artifacts of `kinds` flat by file name into
+    /// `TOPDIR/<dest>`. Two artifacts landing on one
+    /// destination follow `collision`.
+    Flat {
+        label: &'static str,
+        kinds: &'static [&'static str],
+        dest: &'static str,
+        collision: FlatCollision,
+    },
+}
+
+/// What a flat staging row does when two artifacts land on
+/// one destination, per the stock collection shape.
+#[derive(Clone, Copy)]
+enum FlatCollision {
+    /// A different source for one destination refuses
+    /// naming it; the same artifact listed twice stages
+    /// once.
+    RefuseDifferentSource,
+    /// An artifact already at its destination is left in
+    /// place; other collisions copy over in manifest order.
+    SkipAlreadyPlaced,
+}
+
+/// The staging rows, in dispatch order.
+const ARTIFACT_STAGES: &[ArtifactStage] = &[
+    ArtifactStage::Suffix { from: RPM_TOPDIR },
+    // deb artifacts stage flat into DEBS, where bs_worker
+    // collects deb results; two sources for one name refuse.
+    ArtifactStage::Flat {
+        label: "deb",
+        kinds: &["deb", "changes", "dsc", "buildinfo", "source-tarball"],
+        dest: "DEBS",
+        collision: FlatCollision::RefuseDifferentSource,
+    },
+    // apk artifacts stage flat into APKS: stock moves
+    // APKS/packages/*/*.apk up into APKS and discards the
+    // index and ephemeral public key; the engine returns
+    // all three, so all three stage flat.
+    ArtifactStage::Flat {
+        label: "apk",
+        kinds: &["apk", "apk-index", "apk-public-key"],
+        dest: "APKS",
+        collision: FlatCollision::SkipAlreadyPlaced,
+    },
+];
+
+/// Stage every verdict artifact its row claims into the
+/// collection TOPDIR. An artifact no row claims stays
+/// where the backend collected it.
+fn stage_artifacts(root: &Path, verdict: &Verdict, chown: &mut Vec<PathBuf>) -> Result<(), String> {
+    for stage in ARTIFACT_STAGES {
+        match stage {
+            ArtifactStage::Suffix { from } => {
+                stage_suffix_artifacts(root, verdict, chown, from)?;
+            }
+            ArtifactStage::Flat {
+                label,
+                kinds,
+                dest,
+                collision,
+            } => {
+                stage_flat_artifacts(root, verdict, chown, label, kinds, dest, *collision)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stage_suffix_artifacts(
+    root: &Path,
+    verdict: &Verdict,
+    chown: &mut Vec<PathBuf>,
+    from: &str,
+) -> Result<(), String> {
+    for artifact in verdict.manifest().artifacts() {
+        let Ok(suffix) = artifact.path().strip_prefix(from) else {
+            continue;
+        };
+        let dest_rel = Path::new(TOPDIR).join(suffix);
+        stage_artifact_copy(root, artifact, &dest_rel, chown)?;
+    }
+    Ok(())
+}
+
+fn stage_flat_artifacts(
+    root: &Path,
+    verdict: &Verdict,
+    chown: &mut Vec<PathBuf>,
+    label: &str,
+    kinds: &[&str],
+    dest: &str,
+    collision: FlatCollision,
+) -> Result<(), String> {
+    let mut seen: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for artifact in verdict.manifest().artifacts() {
+        if !kinds.contains(&artifact.kind()) {
+            continue;
+        }
+        let Some(name) = artifact.path().file_name() else {
+            continue;
+        };
+        let dest_rel = Path::new(TOPDIR).join(dest).join(name);
+        match collision {
+            FlatCollision::RefuseDifferentSource => {
+                if let Some((_, first)) = seen.iter().find(|(seen_dest, _)| *seen_dest == dest_rel)
+                {
+                    if first != artifact.path() {
+                        return Err(format!(
+                            "{label} artifacts collide staging into {}",
+                            dest_rel.display()
+                        ));
+                    }
+                    // Same artifact listed twice: already
+                    // staged and recorded for chown.
+                    continue;
+                }
+                seen.push((dest_rel.clone(), artifact.path().to_owned()));
+            }
+            FlatCollision::SkipAlreadyPlaced => {
+                if dest_rel == artifact.path() {
+                    continue;
+                }
+            }
+        }
+        stage_artifact_copy(root, artifact, &dest_rel, chown)?;
+    }
+    Ok(())
+}
+
+/// Copy one artifact to its collection destination: the
+/// parent is ensured and recorded, the copy itself is
 /// directory-relative and no-follow on both sides (see
 /// `copy_plain_file_relative`), because the build user
-/// owns both trees.
+/// owns both trees, and a source that disappears between
+/// collection and staging errors naming it instead of
+/// silently leaving the collection incomplete (or an older
+/// destination in place).
+fn stage_artifact_copy(
+    root: &Path,
+    artifact: &buildcrab_core::contract::ArtifactRef,
+    dest_rel: &Path,
+    chown: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if let Some(parent) = dest_rel.parent() {
+        ensure_dir_recorded(root, parent, chown)?;
+    }
+    copy_plain_file_relative(
+        root,
+        artifact.path(),
+        dest_rel,
+        artifact.size_bytes(),
+        artifact.sha256(),
+    )?;
+    chown.push(root.join(dest_rel));
+    Ok(())
+}
+
+/// Stage rpm artifacts from the stock rpmbuild topdir into
+/// the collection TOPDIR, preserving the RPMS/SRPMS/OTHER
+/// suffix.
+#[cfg(test)]
 fn stage_rpm_artifacts(
     root: &Path,
     verdict: &Verdict,
     chown: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    for artifact in verdict.manifest().artifacts() {
-        let Ok(suffix) = artifact.path().strip_prefix(RPM_TOPDIR) else {
-            continue;
-        };
-        let dest_rel = Path::new(TOPDIR).join(suffix);
-        if let Some(parent) = dest_rel.parent() {
-            ensure_dir_recorded(root, parent, chown)?;
-        }
-        copy_plain_file_relative(
-            root,
-            artifact.path(),
-            &dest_rel,
-            artifact.size_bytes(),
-            artifact.sha256(),
-        )?;
-        chown.push(root.join(&dest_rel));
-    }
-    Ok(())
+    stage_suffix_artifacts(root, verdict, chown, RPM_TOPDIR)
 }
 
 fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {

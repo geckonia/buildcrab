@@ -121,32 +121,24 @@ PACKAGES=()
 . "$HARNESS_DIR/budget.sh"
 # shellcheck disable=SC1091 # engine-grammar.sh beside this script
 . "$HARNESS_DIR/engine-grammar.sh"
-case "$(backend_status "$BACKEND")" in
-    ok) ;;
-    no-harness)
-        echo "run-harness: backend apk has no harness dimension yet (dual-run corpus is #60); refusing" >&2
-        exit 1
-        ;;
-    *)
-        echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak] [dual|engine]" >&2
-        exit 1
-        ;;
-esac
+require_backend run-harness "$BACKEND" \
+    "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak] [dual|engine]" \
+    || exit 1
 if ! tier_packages "$BACKEND" "$TIER"; then
     echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak] [dual|engine]" >&2
     exit 1
 fi
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 BASE_URL="http://127.0.0.1:$FRONTEND_PORT"
-VARIANT="${FIXTURE_VARIANT:-tumbleweed}"
-if ! ARCH="$(validate_fixture_identity "$BACKEND" "$VARIANT" "${FIXTURE_ARCH:-}")"; then
+FIXTURE_VARIANT="${FIXTURE_VARIANT:-tumbleweed}"
+if ! ARCH="$(validate_fixture_identity "$BACKEND" "$FIXTURE_VARIANT" "${FIXTURE_ARCH:-}")"; then
     exit 1
 fi
-PROJECT="$(fixture_project "$BACKEND" "$VARIANT")"
+PROJECT="$(fixture_project "$BACKEND" "$FIXTURE_VARIANT")"
 # The resolved identity propagates to stand-up, provision,
 # and the comparator, which validate the same triple
 # instead of re-defaulting variant or arch on their own.
-export FIXTURE_VARIANT="$VARIANT" FIXTURE_ARCH="$ARCH"
+export FIXTURE_VARIANT FIXTURE_ARCH="$ARCH"
 REPO="standard"
 # Smoke is the quick CI tier: each wait is bounded in minutes,
 # so a stuck scheduler proof fails fast with diagnostics
@@ -1552,7 +1544,7 @@ run_arm() {
     if ! budget_run_bounded "$BUDGET_MAX_SECONDS" env \
         BUILD_ENGINE=/harness/capture-shim.sh ENGINE_TARGET="$target" \
         FIXTURE_BACKEND="$BACKEND" FIXTURE_TIER="$TIER" \
-        FIXTURE_VARIANT="$VARIANT" FIXTURE_ARCH="$ARCH" \
+        FIXTURE_VARIANT="$FIXTURE_VARIANT" FIXTURE_ARCH="$ARCH" \
         bash "$HARNESS_DIR/stand-up.sh"; then
         # The arm cannot run: record it and still attempt the
         # other arm and the comparison, which diffs every
@@ -1786,6 +1778,8 @@ if [ "$MODE" = engine ]; then
         echo "engine-only report: $BACKEND $TIER tier"
         echo "packages: ${PACKAGES[*]}"
         echo "engine info: dualrun/buildcrab-info.json"
+        echo "variant: $FIXTURE_VARIANT"
+        echo "arch: $ARCH"
         echo "corpus shape failures: $STOCK_SHAPE_FAILURES"
         echo "package step failures: $PACKAGE_FAILURES"
     } > "$REPORT"
@@ -1813,6 +1807,8 @@ REPORT="$HARNESS_DIR/dualrun/dualrun-report.txt"
     echo "dual-run report: $BACKEND $TIER tier"
     echo "packages: ${PACKAGES[*]}"
     echo "engine info: dualrun/buildcrab-info.json"
+    echo "variant: $FIXTURE_VARIANT"
+    echo "arch: $ARCH"
 } > "$REPORT"
 compare_failures=0
 for pkg in "${PACKAGES[@]}"; do
@@ -1822,8 +1818,8 @@ for pkg in "${PACKAGES[@]}"; do
     # the package instead of granting the final evidence
     # read a fresh allowance past the tier.
     if budget_run_bounded "$BUDGET_MAX_SECONDS" env \
-        FIXTURE_VARIANT="$VARIANT" FIXTURE_ARCH="$ARCH" \
-        FIXTURE_BACKEND="$BACKEND" python3 \
+        FIXTURE_BACKEND="$BACKEND" FIXTURE_VARIANT="$FIXTURE_VARIANT" \
+        FIXTURE_ARCH="$ARCH" python3 \
         "$HARNESS_DIR/dualrun-compare.py" \
         "$HARNESS_DIR/dualrun/stock/$pkg" \
         "$HARNESS_DIR/dualrun/engine/$pkg" >> "$REPORT" 2>&1; then

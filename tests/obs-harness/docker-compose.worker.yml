@@ -32,6 +32,13 @@ services:
       # Selected backend: worker-entry installs the
       # call-flatpak-builder shim only on the flatpak leg.
       FIXTURE_BACKEND: ${FIXTURE_BACKEND:-rpm}
+      # Selected variant and fixture arch: worker-entry
+      # validates the pair against corpus.sh before
+      # setup. An unset arch resolves from the variant
+      # in worker-entry, never to a compose-side
+      # default that could disagree with it.
+      FIXTURE_VARIANT: ${FIXTURE_VARIANT:-tumbleweed}
+      FIXTURE_ARCH: ${FIXTURE_ARCH:-}
     depends_on:
       - backend
     command: /bin/bash /harness/worker-entry.sh

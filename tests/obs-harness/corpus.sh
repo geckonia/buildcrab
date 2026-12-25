@@ -37,6 +37,32 @@ backend_status() {
     esac
 }
 
+# require_backend <caller> <backend>: the one backend
+# refusal every entry point shares (driver, stand-up,
+# provision, worker), so enabling another backend
+# updates the decision and its diagnostic in one
+# place instead of leaving conflicting copies.
+# Returns nonzero with the refusal named; callers
+# exit. The unknown-backend usage text stays the
+# caller's, passed as $3 where it has one.
+require_backend() {
+    case "$(backend_status "$2")" in
+        ok) ;;
+        no-harness)
+            echo "$1: backend $2 has no harness dimension yet (dual-run corpus is #60); refusing" >&2
+            return 1
+            ;;
+        *)
+            if [ -n "${3:-}" ]; then
+                echo "$3" >&2
+            else
+                echo "$1: unknown backend $2" >&2
+            fi
+            return 1
+            ;;
+    esac
+}
+
 # The aggregate wait budget default per tier, single-sourced
 # like the packages: the driver, stand-up, and fixture
 # provision must agree, or a standalone full-tier stand-up
@@ -300,6 +326,14 @@ variant_arch_allowed() {
 # the refusal to stderr and returns nonzero.
 validate_fixture_identity() {
     local backend="$1" variant="$2" arch="${3:-}"
+    # BASH_SOURCE[1] is the calling entry point;
+    # BASH_SOURCE[0] would name this file. An
+    # unsupported backend refuses as a backend, never
+    # as a variant.
+    local caller="${BASH_SOURCE[1]:-validate_fixture_identity}"
+    require_backend "${caller##*/}" "$backend" \
+        "unsupported FIXTURE_BACKEND '$backend'; refusing" \
+        || return 1
     if [ "$(fixture_variant_status "$backend" "$variant")" != ok ]; then
         echo "FIXTURE_VARIANT $variant is not a modelled variant for backend $backend; refusing" >&2
         return 1
@@ -312,11 +346,11 @@ validate_fixture_identity() {
             ;;
     esac
     if ! modelled_binary_arch "$arch"; then
-        echo "unmodelled FIXTURE_ARCH $arch; refusing" >&2
+        echo "unmodelled FIXTURE_ARCH $arch ($caller); refusing" >&2
         return 1
     fi
     if ! variant_arch_allowed "$variant" "$arch"; then
-        echo "FIXTURE_ARCH $arch is not an arch of FIXTURE_VARIANT $variant; refusing" >&2
+        echo "FIXTURE_ARCH $arch is not an arch of FIXTURE_VARIANT $variant ($caller); refusing" >&2
         return 1
     fi
     printf '%s\n' "$arch"

@@ -23,6 +23,52 @@
 # remaining arguments mirror start_development_worker -w 1.
 set -euo pipefail
 
+# The backend/variant/arch identity validates before
+# any worker setup: compose passes FIXTURE_ARCH beside
+# FIXTURE_VARIANT, and a direct compose invocation
+# with an unmodelled arch or unknown variant must
+# refuse here, not register the wrong hostarch
+# silently. The decision is corpus.sh's, shared with
+# run-harness, stand-up, and provision-fixture; an
+# unset arch resolves from the variant.
+worker_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091 # corpus.sh beside this script
+. "$worker_dir/corpus.sh"
+validate_worker_identity() {
+    # $1 backend, $2 variant, $3 arch (may be empty);
+    # prints the resolved arch.
+    require_backend worker-entry "$1" || return 1
+    validate_fixture_identity "$1" "$2" "$3"
+}
+FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
+FIXTURE_VARIANT="${FIXTURE_VARIANT:-tumbleweed}"
+FIXTURE_ARCH="$(validate_worker_identity "$FIXTURE_BACKEND" \
+    "$FIXTURE_VARIANT" "${FIXTURE_ARCH:-}")" || exit 1
+
+# WORKER_STATEDIR is supported only under /srv/obs/run:
+# that is the tree the ownership adjustment below
+# chowns to obsrun, and setup_build_dir rm -rf's
+# $statedir/build, so an override elsewhere would run
+# with the wrong ownership and delete outside the
+# worker tree. Refuse before the marker or any setup.
+statedir="${WORKER_STATEDIR:-/srv/obs/run/worker/1}"
+while case "$statedir" in */) true ;; *) false ;; esac; do
+    statedir="${statedir%/}"
+done
+case "/$statedir/" in
+    */../*|*/./*)
+        echo "worker-entry: WORKER_STATEDIR must not contain dot segments: $statedir" >&2
+        exit 1
+        ;;
+esac
+case "$statedir" in
+    /srv/obs/run/*) ;;
+    *)
+        echo "worker-entry: WORKER_STATEDIR must be under /srv/obs/run: $statedir" >&2
+        exit 1
+        ;;
+esac
+
 # obs-build detects a container by /run/.containerenv: podman
 # writes it, docker does not. Only with the marker does
 # init_buildsystem bind-mount the buildroot devices itself
@@ -40,7 +86,7 @@ ensure_container_marker() {
         echo "worker-entry: created container marker $1"
     fi
 }
-ensure_container_marker /run/.containerenv
+ensure_container_marker "${WORKER_CONTAINER_MARKER:-/run/.containerenv}"
 
 setup_build_dir() {
     # $1 = statedir, $2 = stock build dir, $3 = harness dir.
@@ -68,7 +114,6 @@ setup_build_dir() {
         "$statedir/build/init_buildsystem"
 }
 
-statedir=/srv/obs/run/worker/1
 mkdir -p /var/cache/obs/worker/root_1 /var/cache/obs/worker/cache
 setup_build_dir "$statedir" /usr/lib/build /harness
 echo "worker-entry: build engine: $(readlink -f "$statedir/build/build")"
@@ -118,7 +163,7 @@ install_call_flatpak_builder_shim() {
     fi
 }
 install_call_flatpak_builder_shim \
-    "${FIXTURE_BACKEND:-rpm}" \
+    "$FIXTURE_BACKEND" \
     /usr/lib/build/call-flatpak-builder \
     /usr/local/lib/call-flatpak-builder-stock \
     /harness/call-flatpak-builder-shim.sh \

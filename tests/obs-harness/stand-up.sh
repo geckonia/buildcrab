@@ -63,17 +63,9 @@ HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HARNESS_DIR/corpus.sh"
 FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
 FIXTURE_TIER="${FIXTURE_TIER:-smoke}"
-case "$(backend_status "$FIXTURE_BACKEND")" in
-    ok) ;;
-    no-harness)
-        echo "stand-up: backend apk has no harness dimension yet (dual-run corpus is #60); refusing" >&2
-        exit 1
-        ;;
-    *)
-        echo "stand-up: FIXTURE_BACKEND must be rpm, deb, arch, or flatpak: got '$FIXTURE_BACKEND'" >&2
-        exit 1
-        ;;
-esac
+require_backend stand-up "$FIXTURE_BACKEND" \
+    "stand-up: FIXTURE_BACKEND must be rpm, deb, arch, or flatpak: got '$FIXTURE_BACKEND'" \
+    || exit 1
 # shellcheck disable=SC2034 # tier_packages output; validation only here
 PACKAGES=()
 if ! tier_packages "$FIXTURE_BACKEND" "$FIXTURE_TIER"; then

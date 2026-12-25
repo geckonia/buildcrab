@@ -767,6 +767,75 @@ def config_problems(text):
     return problems
 
 
+def arch_identity_problems(text):
+    """Problems with a config's arch identity proof.
+
+    At least one of Type:/Binarytype: names arch, each
+    directive appears at most once (the engine rejects a
+    duplicate Type:/Binarytype:), every one present
+    agrees, and the proof is unconditional: a directive
+    inside a Macros section or a conditional is not the
+    config identity.
+    """
+    if not isinstance(text, str) or not _printable(text):
+        return ["config is not printable text"]
+    problems = []
+    counts = {}
+    present = False
+    in_macros = False
+    conditional = 0
+    continued = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if continued:
+            continued = stripped.endswith("\\")
+            continue
+        if not stripped or stripped.startswith("#"):
+            continue
+        continued = stripped.endswith("\\")
+        if stripped == "Macros:":
+            in_macros = True
+            continue
+        if stripped == ":Macros":
+            in_macros = False
+            continue
+        if _CONFIG_CONDITIONAL_RE.match(stripped):
+            conditional += 1
+            continue
+        if stripped == "%endif":
+            conditional = max(0, conditional - 1)
+            continue
+        directive = _CONFIG_DIRECTIVE_RE.match(stripped)
+        if not directive:
+            continue
+        name = directive.group(1).lower()
+        if name not in ("type", "binarytype"):
+            continue
+        present = True
+        if in_macros or conditional:
+            problems.append(
+                f"config {name}: directive is not "
+                f"unconditional: {stripped!r}")
+            continue
+        counts[name] = counts.get(name, 0) + 1
+        if counts[name] > 1:
+            problems.append(
+                f"duplicate {directive.group(1)}: "
+                "directive in arch config")
+        if directive.group(2).split() != ["arch"]:
+            problems.append(
+                f"config {name}: does not name arch: "
+                f"{stripped!r}")
+    # Missing is its own diagnostic: a directive that is
+    # present but conditional, in Macros, duplicated, or
+    # naming another backend already carries its specific
+    # problem above and is never also reported missing.
+    if not present:
+        problems.append(
+            "config carries no Type/Binarytype: arch proof")
+    return problems
+
+
 def multibuild_problems(data, flavors, parse_xml_document):
     """Problems with a _multibuild document, whole.
 
@@ -778,7 +847,8 @@ def multibuild_problems(data, flavors, parse_xml_document):
         root, problem = parse_xml_document(data)
     except Exception:  # noqa: BLE001 - a raising parser refuses
         return ["_multibuild parser raised"]
-    if problem or root is None or root.tag != "multibuild" \
+    if problem is not None or root is None \
+            or root.tag != "multibuild" \
             or root.attrib or (root.text or "").strip():
         return ["_multibuild is not a modelled document"]
     declared = []
@@ -827,7 +897,7 @@ def model_problems(model, arch):
     try:
         _root, problem = model.parse_xml_document(
             b"<resultlist>")
-        if problem is None:
+        if type(problem) is not str or not problem:
             problems.append("model accepts a malformed "
                             "document")
         ready_root, problem = model.parse_xml_document(
@@ -852,12 +922,15 @@ def model_problems(model, arch):
         else:
             waiting = model.dod_waiting(
                 waiting_root, ["pkg"], expect)
-            if not isinstance(waiting, list) or not waiting:
+            if type(waiting) is not list or not waiting \
+                    or not all(type(reason) is str
+                               for reason in waiting):
                 problems.append("model does not report a "
                                 "waiting payload waiting")
             if model.buildinfo_modelled(
                     waiting_root,
-                    dict(expect, package="pkg", backend="rpm")):
+                    dict(expect, package="pkg",
+                         backend="rpm")) is not False:
                 problems.append("model models a result list "
                                 "as buildinfo")
         bi_root, problem = model.parse_xml_document(
@@ -867,15 +940,15 @@ def model_problems(model, arch):
         if problem is not None or bi_root is None:
             problems.append("model rejects a modelled "
                             "buildinfo document")
-        elif not model.buildinfo_modelled(
+        elif model.buildinfo_modelled(
                 bi_root, dict(expect, package="pkg",
-                              backend="rpm")):
+                              backend="rpm")) is not True:
             problems.append("model does not model a "
                             "buildinfo carrying the "
                             "expected identity")
         elif model.buildinfo_modelled(
                 bi_root, dict(expect, package="other",
-                              backend="rpm")):
+                              backend="rpm")) is not False:
             problems.append("model models a buildinfo for "
                             "another package")
     except Exception:  # noqa: BLE001 - a raising model refuses

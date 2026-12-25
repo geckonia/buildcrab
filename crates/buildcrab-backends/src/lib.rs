@@ -214,6 +214,16 @@ pub struct BuildflagContext<'a> {
     pub changelog_present: bool,
 }
 
+/// The package named by a `package[:flavor]` buildflag
+/// value, when every segment is nonempty; empty segments
+/// are malformed. Bare-flag behaviour differs per flag and
+/// stays in the callers.
+fn package_flavor_package(value: &str) -> Option<&str> {
+    let mut segments = value.split(':');
+    let package = segments.next()?;
+    (!package.is_empty() && segments.all(|segment| !segment.is_empty())).then_some(package)
+}
+
 /// Buildflags the plan honours, shared by every backend
 /// and the OBS adapter: scheduler/publisher-decided flags
 /// (already reflected in the dispatch, the resolved
@@ -267,16 +277,22 @@ pub fn validate_buildflags(
             // package does not apply here; unknown identity
             // refuses rather than guessing.
             "excludebuild" => {
+                // Value is package[:flavor], as useccache:
+                // a bare flag names nothing and empty
+                // segments are malformed, under either
+                // policy. Flavor-scoped (rpm) compares the
+                // whole value, so naming this package with
+                // a flavor does not exclude this build;
+                // otherwise the first segment naming this
+                // package refuses.
+                let named = value.and_then(package_flavor_package);
                 if policy.excludebuild_flavor_scoped {
-                    argument
+                    named.is_some()
                         && context
                             .package
                             .is_some_and(|package| value != Some(package))
                 } else {
-                    let well_formed = value
-                        .is_some_and(|value| value.split(':').all(|segment| !segment.is_empty()));
-                    let named = value.and_then(|value| value.split(':').next());
-                    well_formed
+                    named.is_some()
                         && context
                             .package
                             .is_some_and(|package| named != Some(package))
@@ -323,22 +339,18 @@ pub fn validate_buildflags(
                 well_formed
             }
             "useccache" => {
-                // `useccache:<package>[:<flavor>]`: the package
-                // is the first segment only; a flavor named
-                // like this package does not make another
-                // package's flag apply here.
-                let well_formed = value.is_none_or(|value| {
-                    let mut segments = value.split(':');
-                    segments.next().is_some_and(|package| !package.is_empty())
-                        && segments.all(|segment| !segment.is_empty())
-                });
+                // `useccache[:<package>[:<flavor>]]`: bare
+                // applies to this build; naming a package
+                // applies only when it is this one — the
+                // package is the first segment only, so a
+                // flavor named like this package does not
+                // make another package's flag apply here.
+                let named = value.map(package_flavor_package);
+                let well_formed = named.is_none_or(|named| named.is_some());
                 if policy.useccache_through_sccache {
-                    let applies = match value {
+                    let applies = match named {
                         None => true,
-                        Some(value) => {
-                            let named = value.split(':').next().unwrap_or_default();
-                            context.package.is_none_or(|package| named == package)
-                        }
+                        Some(named) => context.package.is_none_or(|package| named == Some(package)),
                     };
                     if well_formed && applies {
                         useccache_applies = true;
@@ -348,12 +360,12 @@ pub fn validate_buildflags(
                     // No sccache honoured here: the flag
                     // passes only naming another package,
                     // with known identity proving it.
-                    let named = value.and_then(|value| value.split(':').next());
                     well_formed
-                        && value.is_some()
-                        && context
-                            .package
-                            .is_some_and(|package| named != Some(package))
+                        && named.is_some_and(|named| {
+                            context
+                                .package
+                                .is_some_and(|package| named != Some(package))
+                        })
                 }
             }
             "maxjobs" if policy.maxjobs => value
@@ -831,6 +843,10 @@ mod tests {
                 "genmetaalgo:",
                 "excludebuild:demo",
                 "excludebuild:",
+                "excludebuild:demo:",
+                "excludebuild::flavor",
+                "useccache:demo:",
+                "useccache::flavor",
                 "ccachetype:a:b",
             ] {
                 let error = validate_buildflags(&flags(&[flag]), policy, known).unwrap_err();

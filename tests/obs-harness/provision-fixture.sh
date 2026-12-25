@@ -1395,16 +1395,112 @@ fi
 # provisions one identity under another.
 validate_fixture_config_identity
 # The claimed deb entry is Debian 13: the effective
-# config must carry the Debian tuple. Arch is the
-# central arch-orthogonal decision (corpus.sh
-# variant_arch_allowed) and Type/Binarytype/DOD_URL are
-# validate_fixture_config_identity above; what remains
-# here is the release macro, so a FIXTURE_CONF override
-# without it cannot provision a Debian 13 project
-# backed by another release's config.
+# config must carry the Debian tuple whole. Arch is
+# the central arch-orthogonal decision (corpus.sh
+# variant_arch_allowed) and Type/Binarytype/DOD_URL
+# are validate_fixture_config_identity above; what
+# remains here is Repotype and the release macros,
+# enumerated like the rpm suse_version sibling: every
+# debian/debian_version definition must name 13/1300,
+# a second differing definition, an undefine, or a
+# parametric form refuses, and Repotype is exactly
+# debian, once. A FIXTURE_CONF override missing or
+# disagreeing any piece cannot provision a Debian 13
+# project backed by another release's config.
 if [ "$FIXTURE_BACKEND" = deb ]; then
-    if ! grep -Eq '^%(define )?debian 13$' "$FIXTURE_CONF"; then
-        echo "FIXTURE_CONF $FIXTURE_CONF carries no Debian 13 dsc tuple; refusing" >&2
+    deb_tuple_values=""
+    deb_tuple_status=0
+    # shellcheck disable=SC2016 # awk program, not shell
+    deb_tuple_values="$(budget_run_bounded 30 awk '
+        $1 == "%debian" {
+            print "debian", (NF == 2 && $2 ~ /^[0-9]+$/) \
+                ? $2 : "invalid"
+        }
+        ($1 == "%define" || $1 == "%global") \
+            && $2 == "debian" {
+            print "debian", (NF == 3 && $3 ~ /^[0-9]+$/) \
+                ? $3 : "invalid"
+        }
+        ($1 == "%define" || $1 == "%global" \
+            || $1 == "%undefine") \
+            && $2 ~ /^debian\(/ {
+            print "debian", "invalid"
+        }
+        $1 == "%undefine" && $2 == "debian" {
+            print "debian", "invalid"
+        }
+        $1 ~ /^%debian\(/ { print "debian", "invalid" }
+        $1 == "%debian_version" {
+            print "debian_version", \
+                (NF == 2 && $2 ~ /^[0-9]+$/) ? $2 : "invalid"
+        }
+        ($1 == "%define" || $1 == "%global") \
+            && $2 == "debian_version" {
+            print "debian_version", \
+                (NF == 3 && $3 ~ /^[0-9]+$/) ? $3 : "invalid"
+        }
+        ($1 == "%define" || $1 == "%global" \
+            || $1 == "%undefine") \
+            && $2 ~ /^debian_version\(/ {
+            print "debian_version", "invalid"
+        }
+        $1 == "%undefine" && $2 == "debian_version" {
+            print "debian_version", "invalid"
+        }
+        $1 ~ /^%debian_version\(/ {
+            print "debian_version", "invalid"
+        }
+        {
+            trimmed = $0
+            sub(/^[[:space:]]+/, "", trimmed)
+            if (tolower(substr(trimmed, 1, 9)) \
+                    == "repotype:") {
+                value = substr(trimmed, 10)
+                sub(/^[[:space:]]+/, "", value)
+                sub(/[[:space:]]+$/, "", value)
+                print "repotype", value
+            }
+        }
+    ' "$FIXTURE_CONF")" || deb_tuple_status=$?
+    if [ "$deb_tuple_status" -ne 0 ]; then
+        echo "fixture config identity read failed for the Debian tuple in $FIXTURE_CONF (status $deb_tuple_status); refusing" >&2
+        exit 1
+    fi
+    deb_seen=""
+    debian_version_seen=""
+    repotype_seen=""
+    while read -r deb_piece deb_value; do
+        case "$deb_piece" in
+            debian)
+                deb_seen=1
+                if [ "$deb_value" != 13 ]; then
+                    echo "FIXTURE_CONF $FIXTURE_CONF carries debian $deb_value beside 13 for the Debian 13 dsc tuple; refusing" >&2
+                    exit 1
+                fi
+                ;;
+            debian_version)
+                debian_version_seen=1
+                if [ "$deb_value" != 1300 ]; then
+                    echo "FIXTURE_CONF $FIXTURE_CONF carries debian_version $deb_value beside 1300 for the Debian 13 dsc tuple; refusing" >&2
+                    exit 1
+                fi
+                ;;
+            repotype)
+                if [ -n "$repotype_seen" ]; then
+                    echo "FIXTURE_CONF $FIXTURE_CONF carries a second Repotype beside debian for the Debian 13 dsc tuple; refusing" >&2
+                    exit 1
+                fi
+                repotype_seen=1
+                if [ "$deb_value" != debian ]; then
+                    echo "FIXTURE_CONF $FIXTURE_CONF carries Repotype $deb_value beside debian for the Debian 13 dsc tuple; refusing" >&2
+                    exit 1
+                fi
+                ;;
+        esac
+    done <<< "$deb_tuple_values"
+    if [ -z "$deb_seen" ] || [ -z "$debian_version_seen" ] \
+        || [ -z "$repotype_seen" ]; then
+        echo "FIXTURE_CONF $FIXTURE_CONF carries no Debian 13 dsc tuple (Repotype: debian, %debian 13, %debian_version 1300); refusing" >&2
         exit 1
     fi
 fi

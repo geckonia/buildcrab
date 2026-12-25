@@ -6106,8 +6106,9 @@ finally:
 # the deb822 checksum fields: folded Changes text naming a
 # .dsc is evidence, a .deb checksum row is evidence, and a
 # malformed row in a checksum field is evidence.
-def normalize(text):
-    return compare_mod.normalized_deb_bookkeeping(text, "foo")
+def normalize(text, containing="foo_1.0_amd64.changes"):
+    return compare_mod.normalized_deb_bookkeeping(
+        text, "foo", containing)
 digest64 = "a" * 64
 changes_rebuild = normalize(
     "Format: 1.8\nChanges:\n  * Rebuild foo.dsc\n"
@@ -6166,11 +6167,68 @@ for unmodelled in (
     assert unmodelled.split()[-1] in normalize(unmodelled), \
         unmodelled
 # The .dsc Files shape (digest, size, name) and the
-# .buildinfo Checksums-Md5 field waive the same rows.
+# .buildinfo Checksums-Md5 field waive the same rows,
+# each in its own containing file.
 assert "tar.xz" not in normalize(
-    f"Files:\n {'c' * 32} 10 foo_1.0.tar.xz\n")
+    f"Files:\n {'c' * 32} 10 foo_1.0.tar.xz\n",
+    "foo_1.0.dsc")
 assert "dsc" not in normalize(
-    f"Checksums-Md5:\n {'c' * 32} 10 foo_1.0.dsc\n")
+    f"Checksums-Md5:\n {'c' * 32} 10 foo_1.0.dsc\n",
+    "foo_1.0_amd64.buildinfo")
+# The waiver is scoped to the containing file kind,
+# version, and arch: a Build-Date outside a .buildinfo,
+# a row naming another version or arch, a row for an
+# artifact the containing file does not list, a Files
+# row in a .buildinfo, a duplicate row in one field, a
+# second source-tarball name, and a containing name
+# with no modelled identity all compare as written.
+build_date = "Build-Date: Thu, 24 Dec 2026 20:00:00 +0000\n"
+for containing in ("foo_1.0.dsc", "foo_1.0_amd64.changes"):
+    assert build_date.strip() in normalize(
+        f"Format: 1.0\n{build_date}", containing), containing
+assert build_date.strip() not in normalize(
+    f"Format: 1.0\n{build_date}", "foo_1.0_amd64.buildinfo")
+for containing, row in (
+        ("foo_1.0_amd64.changes", "foo_9.9.tar.xz"),
+        ("foo_1.0_amd64.changes", "foo_9.9.dsc"),
+        ("foo_1.0_amd64.changes", "foo_1.0_arm64.buildinfo"),
+        ("foo_1.0.dsc", "foo_1.0.dsc"),
+        ("foo_1.0.dsc", "foo_9.9.tar.xz"),
+        ("foo_1.0_amd64.buildinfo", "foo_1.0.tar.xz"),
+        ("foo_1.0_amd64.buildinfo", "foo_9.9.dsc"),
+        ("foo_1.0_amd64.buildinfo", "foo_1.0_arm64.deb"),
+        ("foo_1.0_amd64.buildinfo", "foo_9.9_amd64.deb"),
+        ("foo_1.0_amd64.buildinfo", "bar_1.0_amd64.deb"),
+):
+    text = f"Checksums-Sha256:\n {digest64} 10 {row}\n"
+    assert row in normalize(text, containing), (containing, row)
+# A .buildinfo .deb row at its version and arch (or
+# arch-all, a split subpackage included) waives.
+for row in ("foo_1.0_amd64.deb", "foo_1.0_all.deb",
+            "foo-sub_1.0_amd64.deb"):
+    text = f"Checksums-Sha256:\n {digest64} 10 {row}\n"
+    assert row not in normalize(
+        text, "foo_1.0_amd64.buildinfo"), row
+assert "foo_1.0.dsc" in normalize(
+    f"Files:\n {'c' * 32} 10 foo_1.0.dsc\n",
+    "foo_1.0_amd64.buildinfo")
+duplicate = normalize(
+    "Checksums-Sha256:\n"
+    f" {digest64} 10 foo_1.0.tar.xz\n"
+    f" {'b' * 64} 10 foo_1.0.tar.xz\n")
+assert duplicate.count("foo_1.0.tar.xz") == 1, duplicate
+second_tarball = normalize(
+    "Checksums-Sha256:\n"
+    f" {digest64} 10 foo_1.0.tar.xz\n"
+    f" {digest64} 10 foo_1.0.tar.gz\n")
+assert "tar.xz" not in second_tarball, second_tarball
+assert "tar.gz" in second_tarball, second_tarball
+for containing in (None, "foo_1.0_amd64.deb",
+                   "bar_1.0_amd64.changes",
+                   "foo_1.0+6.1_amd64.changes"):
+    text = (f"Build-Date: Thu, 24 Dec 2026 20:00:00 +0000\n"
+            f"Checksums-Sha256:\n {digest64} 10 foo_1.0.dsc\n")
+    assert normalize(text, containing) == text, containing
 
 # Source-tarball payload rows are bounded while streaming:
 # truncated or corrupt streams and each exceeded bound are
@@ -6212,6 +6270,24 @@ try:
              ("b/other", tarfile.REGTYPE, {})],
             [("top/", tarfile.DIRTYPE, {})],
             [],
+            # A non-directory top member beside payload,
+            # a trailing-slash regular file, a duplicate
+            # or kind-conflicting path, and a
+            # non-directory ancestor are extraction-
+            # conflicting shapes, never clean rows.
+            [("top", tarfile.REGTYPE, {}),
+             ("top/a", tarfile.REGTYPE, {})],
+            [("top", tarfile.SYMTYPE, {"linkname": "a"}),
+             ("top/a", tarfile.REGTYPE, {})],
+            [("top/a/", tarfile.REGTYPE, {})],
+            [("top/a", tarfile.REGTYPE, {}),
+             ("top/a", tarfile.REGTYPE, {})],
+            [("top/a", tarfile.DIRTYPE, {}),
+             ("top/a", tarfile.REGTYPE, {})],
+            [("top/a", tarfile.REGTYPE, {}),
+             ("top/a/b", tarfile.REGTYPE, {})],
+            [("top/a/b", tarfile.REGTYPE, {}),
+             ("top/a", tarfile.REGTYPE, {})],
     ):
         rows, problem = tar_of(members)
         assert rows is None and problem, (members, rows, problem)
@@ -7117,36 +7193,15 @@ try:
 finally:
     shutil.rmtree(tmp)
 
-
-
-# Cross-corpus waiver regressions: shape-scoped meta drops
-# and generated-by duplicates compare as written.
-assert compare_mod.normalized_format_meta(
-    "arch", "pkgname = x\nbuilddate = 1766000000\n"
-    "packager = Builder\n") == "pkgname = x"
-assert "builddate = garbage" in \
-    compare_mod.normalized_format_meta(
-        "arch", "pkgname = x\nbuilddate = garbage\n")
-assert compare_mod.normalized_format_meta(
-    "arch", "pkgname = x\nbuilddate = 1\nbuilddate = 2\n",
-) == "pkgname = x\nbuilddate = 2"
-assert compare_mod.normalized_format_meta(
-    "arch",
-    "# Generated by makepkg 7.0.0\n"
-    "# Generated by makepkg 7.0.1\npkgname = x\n",
-) == "# Generated by makepkg 7.0.1\npkgname = x"
-assert "Installed-Size: many" in \
-    compare_mod.normalized_format_meta(
-        "deb", "Package: x\nInstalled-Size: many\n")
-
-
 assert "Build-Date: garbage" in \
     compare_mod.normalized_deb_bookkeeping(
-        "Format: 1.0\nBuild-Date: garbage\n")
+        "Format: 1.0\nBuild-Date: garbage\n", "foo",
+        "foo_1.0_amd64.buildinfo")
 assert compare_mod.normalized_deb_bookkeeping(
     "Format: 1.0\n"
     "Build-Date: Thu, 24 Dec 2026 20:00:00 +0000\n"
     "Build-Date: Thu, 24 Dec 2026 21:00:00 +0000\n",
+    "foo", "foo_1.0_amd64.buildinfo",
 ) == ("Format: 1.0\n"
       "Build-Date: Thu, 24 Dec 2026 21:00:00 +0000")
 

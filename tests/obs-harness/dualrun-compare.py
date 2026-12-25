@@ -4883,66 +4883,127 @@ CHECKSUM_FIELD_HEX = {
 SOURCE_TARBALL_RE = re.compile(r"\.tar\.(gz|xz|bz2|zst|lzma)$")
 
 
-def _checksum_row_waived(field, line, package):
-    """A correctly shaped checksum row naming a waived file.
+def _deb_bookkeeping_identity(name, package):
+    """(kind, version, arch) a bookkeeping file name proves.
+
+    The containing file scopes the waiver below: only a
+    modelled .dsc, .buildinfo, or .changes name of this
+    package, unstamped, carries an identity; anything
+    else waives nothing.
+    """
+    if not name or not package or "/" in name:
+        return None
+    if name.endswith(".dsc"):
+        pkg, sep, version = name[:-len(".dsc")].rpartition("_")
+        if sep and pkg == package and deb_version_ok(version) \
+                and deb_stamp_suffix(version) is None:
+            return ("dsc", version, None)
+        return None
+    for suffix, kind in ((".buildinfo", "buildinfo"),
+                         (".changes", "changes")):
+        if name.endswith(suffix):
+            parts = name[:-len(suffix)].rsplit("_", 2)
+            if len(parts) == 3 and parts[0] == package \
+                    and deb_version_ok(parts[1]) \
+                    and deb_stamp_suffix(parts[1]) is None \
+                    and parts[2] in DEB_ARCHES | {"source"}:
+                return (kind, parts[1], parts[2])
+            return None
+    return None
+
+
+def _checksum_row_waived(field, line, package, identity):
+    """The waived name of a correctly shaped checksum row.
 
     Files rows are digest, size, section, priority, name
     in a .changes and digest, size, name in a .dsc;
-    Checksums-* rows are digest, size, name. Only a row
-    naming the .buildinfo, the .dsc, or a source tarball
-    waives: those bytes regenerate per arm. Anything else
-    -- a .deb row, a malformed row, folded text -- is
-    evidence and compares as written.
+    Checksums-* rows are digest, size, name, and a
+    .buildinfo carries no Files field. The named
+    artifact is scoped to the containing file: a .dsc
+    waives only its source tarball, a .buildinfo only
+    its .dsc and .deb rows, a .changes the .dsc, source
+    tarball, and .buildinfo -- each at the containing
+    file's version, and its arch where the name carries
+    one (a .deb row may be arch-all). Those bytes
+    regenerate per arm; anything else -- another
+    version or arch, a malformed row, folded text --
+    is evidence and compares as written.
     """
+    kind, version, arch = identity
     parts = line.split()
-    if field == "Files" and len(parts) == 5:
-        digest, size, section, priority, name = parts
-        if section != "-" and not re.fullmatch(
-                r"[a-z0-9][a-z0-9+._/-]*", section):
-            return False
-        if priority not in ("required", "important", "standard",
-                            "optional", "extra", "-"):
-            return False
+    if field == "Files":
+        if kind == "changes" and len(parts) == 5:
+            digest, size, section, priority, name = parts
+            if section != "-" and not re.fullmatch(
+                    r"[a-z0-9][a-z0-9+._/-]*", section):
+                return None
+            if priority not in ("required", "important",
+                                "standard", "optional",
+                                "extra", "-"):
+                return None
+        elif kind == "dsc" and len(parts) == 3:
+            digest, size, name = parts
+        else:
+            return None
     else:
         if len(parts) != 3:
-            return False
+            return None
         digest, size, name = parts
     if len(digest) != CHECKSUM_FIELD_HEX[field] or any(
             char not in "0123456789abcdefABCDEF" for char in digest):
-        return False
+        return None
     if not size.isascii() or not size.isdigit():
-        return False
-    # A waived name is a modelled regenerated artifact
-    # of this package (binary_name_ok: the .dsc, a
-    # .tar.xz/.tar.gz/.tar.bz2 source tarball, or the
-    # .buildinfo), never another package's artifact, an
-    # unmodelled suffix (.tar.zst/.tar.lzma, orig/debian
-    # infix), a path, or the .changes itself.
+        return None
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+._~-]*", name):
-        return False
-    return name.endswith(
-        (".dsc", ".buildinfo", ".tar.xz", ".tar.gz",
-         ".tar.bz2")) and binary_name_ok(name, package, "deb")
+        return None
+    dsc = f"{package}_{version}.dsc"
+    tarballs = {f"{package}_{version}.tar.{ext}"
+                for ext in ("xz", "gz", "bz2")}
+    if kind == "dsc":
+        return name if name in tarballs else None
+    if kind == "buildinfo":
+        if name == dsc:
+            return name
+        parsed = parse_deb_filename(name)
+        if parsed is not None \
+                and (parsed["name"] == package
+                     or parsed["name"].startswith(
+                         f"{package}-")) \
+                and parsed["version"] == version \
+                and parsed["arch"] in (arch, "all"):
+            return name
+        return None
+    if name == dsc or name in tarballs \
+            or name == f"{package}_{version}_{arch}.buildinfo":
+        return name
+    return None
 
 
-def normalized_deb_bookkeeping(text, package=None):
+def normalized_deb_bookkeeping(text, package=None, containing=None):
     """Debian bookkeeping text with per-arm lines dropped.
 
-    Build-Date is wall-clock run state; checksum rows
-    naming the .buildinfo carry it transitively, and rows
-    naming the source tarball or .dsc carry the
-    regenerated tarball bytes (the tarball itself compares
-    by payload). The waiver is scoped to correctly shaped
-    rows naming a modelled artifact of `package`, in the
-    deb822 checksum fields of the first paragraph only:
-    folded text under Changes, any other field, or a
-    later paragraph compares exact, however it ends.
+    Build-Date is wall-clock run state in a .buildinfo;
+    checksum rows naming a regenerated artifact of the
+    containing file (see _checksum_row_waived) carry it
+    transitively. The waiver is scoped to the containing
+    file's kind, version, and arch, to correctly shaped
+    rows in the deb822 checksum fields of the first
+    paragraph only, one row per field and artifact and
+    one source-tarball name: folded text under Changes,
+    any other field, a later paragraph, or a duplicate
+    row compares exact, however it ends. A containing
+    name with no modelled identity waives nothing.
     Everything else exact.
     """
+    identity = _deb_bookkeeping_identity(containing, package)
+    if identity is None:
+        return text
     lines = []
     field = None
     paragraph = 0
     build_date_dropped = False
+    waived_rows = set()
+    tarball_name = None
     for line in text.splitlines():
         if line == "":
             paragraph += 1
@@ -4950,16 +5011,29 @@ def normalized_deb_bookkeeping(text, package=None):
             lines.append(line)
             continue
         if line[:1] in (" ", "\t"):
-            if paragraph == 0 and \
-                    field in CHECKSUM_FIELD_HEX and \
-                    _checksum_row_waived(field, line, package):
-                continue
+            if paragraph == 0 and field in CHECKSUM_FIELD_HEX:
+                name = _checksum_row_waived(
+                    field, line, package, identity)
+                if name is not None \
+                        and (field, name) not in waived_rows \
+                        and (tarball_name is None
+                             or not name.endswith(
+                                 (".tar.xz", ".tar.gz",
+                                  ".tar.bz2"))
+                             or name == tarball_name):
+                    waived_rows.add((field, name))
+                    if name.endswith(
+                            (".tar.xz", ".tar.gz", ".tar.bz2")):
+                        tarball_name = name
+                    continue
         elif line.startswith("Build-Date:"):
             field = "Build-Date"
             # Only the first correctly shaped (RFC 2822)
-            # Build-Date drops; malformed or duplicate
-            # lines compare as written.
-            if paragraph == 0 and not build_date_dropped \
+            # Build-Date in a .buildinfo drops; malformed,
+            # duplicate, or other-file lines compare as
+            # written.
+            if identity[0] == "buildinfo" and paragraph == 0 \
+                    and not build_date_dropped \
                     and re.fullmatch(
                     r"Build-Date: (Mon|Tue|Wed|Thu|Fri|Sat|Sun), "
                     r"[0-9]{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|"
@@ -5367,6 +5441,18 @@ def source_tarball_rows(path):
                 )
             rows = []
             top = None
+            # Normalized path -> is-directory, plus every
+            # ancestor prefix of a seen path: a duplicate
+            # or kind-conflicting path, and a non-directory
+            # member with payload below it, are extraction-
+            # conflicting evidence, never clean rows.
+            member_paths = {}
+            member_ancestors = set()
+            # Deferred to the end of the stream: bound
+            # and readability problems name themselves
+            # first, as they did before path conflicts
+            # were judged.
+            conflict_problem = None
             payload_rows = 0
             count = 0
             # Cumulative declared file payload, bounded
@@ -5451,6 +5537,51 @@ def source_tarball_rows(path):
                                 f"the top directory {top!r}"
                             )
                         name = "/".join(parts[1:])
+                        if conflict_problem is None and (
+                                member.name.endswith("/")
+                                and not member.isdir()):
+                            conflict_problem = (
+                                "source tarball member "
+                                f"{member.name!r} is not a "
+                                "directory but carries a "
+                                "trailing slash"
+                            )
+                        if conflict_problem is None \
+                                and not name \
+                                and not member.isdir():
+                            conflict_problem = (
+                                "source tarball member "
+                                f"{member.name!r} is not the "
+                                "top directory"
+                            )
+                        if conflict_problem is None \
+                                and name in member_paths \
+                                and not (member_paths[name]
+                                         and member.isdir()):
+                            conflict_problem = (
+                                "source tarball member "
+                                f"{member.name!r} duplicates "
+                                "an earlier member path"
+                            )
+                        ancestors = [
+                            "/".join(parts[1:index])
+                            for index in range(2, len(parts))]
+                        if conflict_problem is None and (
+                                any(ancestor in member_paths
+                                    and not member_paths[ancestor]
+                                    for ancestor in ancestors)
+                                or (not member.isdir()
+                                    and name
+                                    in member_ancestors)):
+                            conflict_problem = (
+                                "source tarball member "
+                                f"{member.name!r} conflicts "
+                                "with a non-directory member "
+                                "on its path"
+                            )
+                        member_paths.setdefault(
+                            name, member.isdir())
+                        member_ancestors.update(ancestors)
                         if name:
                             payload_rows += 1
                         # The row model is the central
@@ -5593,6 +5724,8 @@ def source_tarball_rows(path):
                     raise ValueError(
                         "archive ends at an invalid header block")
                 bounded.drain()
+                if conflict_problem is not None:
+                    return None, conflict_problem
                 if not payload_rows:
                     return None, (
                         "source tarball carries no payload "
@@ -6094,7 +6227,7 @@ def compare(
                 if identity.endswith((".buildinfo", ".changes", ".dsc")):
                     try:
                         contents[label] = normalized_deb_bookkeeping(
-                            read_regular_text(path), package
+                            read_regular_text(path), package, raw
                         )
                     except (OSError, ValueError):
                         contents[label] = None

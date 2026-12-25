@@ -12,6 +12,15 @@
 # everywhere a backend is taken until that slice lands,
 # never silently mapped to another backend.
 #
+# Cost shape (Tom, 2026-12-25): dev loop <=5min fixture
+# validation only (scripts/dev-validate.sh); smoke is CI;
+# full corpus/stock reference scheduled or on-demand.
+# Distro variants share this one package/recipe/assertion
+# set parameterised by variant identity -- adding a distro
+# version adds one scheduled cell, never a per-change
+# multiplier: PR/dev cells are capped at the default
+# variant per backend, extra variants run scheduled only.
+#
 # Smoke is the CI tier: three tiny packages per backend
 # covering the success, failure, and no-dispatch shapes.
 # Full is local promotion evidence only: rpm adds the C,

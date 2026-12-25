@@ -8,6 +8,11 @@
 # before the stack stand-up.
 set -euo pipefail
 
+# Stubbed waits at fixture pace, not live-tier pace:
+# keeps suite inside 5-minute dev bound.
+export WAIT_POLL_SECONDS="${WAIT_POLL_SECONDS:-1}"
+export WAIT_TIMEOUT_SECONDS="${WAIT_TIMEOUT_SECONDS:-10}"
+
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'chmod -R u+rwx "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT

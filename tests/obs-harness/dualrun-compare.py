@@ -3054,6 +3054,12 @@ def payload_problems_and_rows(text, filename, package):
                     # A %attr(000) regular file (mode 0100000,
                     # real or empty digest) is likewise a
                     # real row; size/digest shape bounds it.
+                    # Neither shape rides an SRPM: source rows
+                    # are never %ghost/%attr rows.
+                    or (
+                        parsed_file["src"]
+                        and (digest == "0" * 64 or perms == 0)
+                    )
                     or (
                         size_value == 0
                         and digest not in (EMPTY_SHA256, "0" * 64)

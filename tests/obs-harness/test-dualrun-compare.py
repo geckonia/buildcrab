@@ -905,6 +905,27 @@ zero_perms_payload = {
         + " 0100000 root root 0 0 0 X\n"
     )
 }
+for src_name, src_row in (
+        ("payload-src-ghost-row",
+         "z.log 11 1766000000 " + "0" * 64
+         + " 0100644 root root 0 0 0 X\n"),
+        ("payload-src-zero-perms-row",
+         "z.log 6 1766000000 " + "d" * 64
+         + " 0100000 root root 0 0 0 X\n"),
+):
+    src_payload = {
+        "buildcrab-hello-1.0-1.src.rpm": (
+            "buildcrab-hello.spec 24 1766000000 " + "a" * 64
+            + " 0100644 root root 0 0 0 X\n" + src_row
+        )
+    }
+    run_case(
+        src_name,
+        {"payload_by_name": src_payload},
+        False,
+        "rpm payload shape error",
+        stock_overrides={"payload_by_name": src_payload},
+    )
 run_case(
     "payload-zero-perms-rows",
     {"payload_by_name": zero_perms_payload},

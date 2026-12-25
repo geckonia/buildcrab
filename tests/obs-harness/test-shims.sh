@@ -1257,14 +1257,20 @@ printf 'Macros:\n%%define _x 1\n%%suse_version 1699\n%%is_opensuse 1\n%%leap_ver
 cp "$HARNESS_DIR/corpus/leap.conf" "$tmp/leap-tw.conf"
 printf '%%define suse_version 1699\n' >> "$tmp/leap-tw.conf"
 cp "$HARNESS_DIR/corpus/leap.conf" "$tmp/leap-tw-ws.conf"
-printf '%%suse_version\t1699 \n %%define suse_version 1699 extra\n' \
+printf '%%define\tsuse_version\t1699 \n %%define suse_version 1699 extra\n' \
     >> "$tmp/leap-tw-ws.conf"
+cp "$HARNESS_DIR/corpus/leap.conf" "$tmp/leap-global.conf"
+printf '%%global suse_version 1699\n' >> "$tmp/leap-global.conf"
+cp "$HARNESS_DIR/corpus/leap.conf" "$tmp/leap-undefine.conf"
+printf '%%undefine suse_version\n' >> "$tmp/leap-undefine.conf"
 for rpm_case in \
     "FIXTURE_VARIANT=leap DOD_URL=https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/" \
     "FIXTURE_VARIANT=tumbleweed DOD_URL=https://downloadcontentcdn.opensuse.org/ports/aarch64/tumbleweed/repo/oss/" \
     "FIXTURE_VARIANT=leap FIXTURE_CONF=$tmp/tw.conf" \
     "FIXTURE_VARIANT=leap FIXTURE_CONF=$tmp/leap-tw.conf" \
     "FIXTURE_VARIANT=leap FIXTURE_CONF=$tmp/leap-tw-ws.conf" \
+    "FIXTURE_VARIANT=leap FIXTURE_CONF=$tmp/leap-global.conf" \
+    "FIXTURE_VARIANT=leap FIXTURE_CONF=$tmp/leap-undefine.conf" \
     "FIXTURE_VARIANT=factory-aarch64 FIXTURE_CONF=$HARNESS_DIR/corpus/leap.conf"; do
     # shellcheck disable=SC2086 # rpm_case is env assignments
     if env -u HARNESS_DEADLINE_EPOCH \

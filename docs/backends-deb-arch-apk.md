@@ -428,10 +428,12 @@ in a mount point would name a different tree), so the executor
 refuses an expansion-unsafe mount point, or an
 expansion-unsafe or non-absolute prepared root directory,
 before the step runs.
-Arch and `debian/control` deb steps carry no root-relative
-path (relative argv, typed workdir) and run under any
-otherwise-valid mount point, expansion-unsafe ones included;
-the `.dsc` extraction step carries root-relative paths and
+Arch steps carry no root-relative path (relative argv,
+typed workdir) and run under any otherwise-valid mount
+point, expansion-unsafe ones included; deb install steps
+in both recipe forms carry root-relative `/deps/...`
+payloads under host `dpkg --root /`, and the `.dsc`
+extraction step carries root-relative paths, so deb
 refuses an expansion-unsafe mount point like apk and rpm.
 Flatpak steps run under any otherwise-valid mount point only
 with no resolved runtime/SDK dependency, since a resolved

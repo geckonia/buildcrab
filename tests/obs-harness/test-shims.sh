@@ -1368,6 +1368,44 @@ if env GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
 fi
 grep -q "does not carry .Type: dsc." "$tmp/deb-identity.out" \
     || fail_test "deb identity refusal unnamed: $(cat "$tmp/deb-identity.out")"
+# A deb-shaped config missing or disagreeing any piece
+# of the Debian 13 tuple (Repotype, %debian,
+# %debian_version) refuses at provision time: a second
+# differing definition, an undefine, a parametric form,
+# and a Repotype suffix are enumerated like the rpm
+# suse_version sibling, never existence-grepped.
+cp "$HARNESS_DIR/corpus/deb.conf" "$tmp/deb-second.conf"
+printf '%%define debian 12\n' >> "$tmp/deb-second.conf"
+cp "$HARNESS_DIR/corpus/deb.conf" "$tmp/deb-undefine.conf"
+printf '%%undefine debian\n' >> "$tmp/deb-undefine.conf"
+cp "$HARNESS_DIR/corpus/deb.conf" "$tmp/deb-global.conf"
+printf '%%global debian_version 1200\n' >> "$tmp/deb-global.conf"
+grep -v '^%define debian_version ' \
+    "$HARNESS_DIR/corpus/deb.conf" > "$tmp/deb-no-version.conf"
+grep -v '^%define debian ' \
+    "$HARNESS_DIR/corpus/deb.conf" > "$tmp/deb-no-debian.conf"
+sed 's/^Repotype: debian$/Repotype: debian:12/' \
+    "$HARNESS_DIR/corpus/deb.conf" > "$tmp/deb-repotype-suffix.conf"
+sed 's/^Repotype: debian$/Repotype: ubuntu/' \
+    "$HARNESS_DIR/corpus/deb.conf" > "$tmp/deb-repotype-ubuntu.conf"
+grep -v '^Repotype: ' \
+    "$HARNESS_DIR/corpus/deb.conf" > "$tmp/deb-no-repotype.conf"
+cp "$HARNESS_DIR/corpus/deb.conf" "$tmp/deb-paren.conf"
+printf 'Macros:\n%%debian(x) 13\n:Macros\n' \
+    >> "$tmp/deb-paren.conf"
+for deb_case in deb-second deb-undefine deb-global \
+    deb-no-version deb-no-debian deb-repotype-suffix \
+    deb-repotype-ubuntu deb-no-repotype deb-paren; do
+    if env -u HARNESS_DEADLINE_EPOCH \
+        GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=deb FIXTURE_CONF="$tmp/$deb_case.conf" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/deb-tuple.out" 2>&1; then
+        fail_test "provision-fixture accepted deb tuple case $deb_case"
+    fi
+    grep -q "Debian 13 dsc tuple" "$tmp/deb-tuple.out" \
+        || fail_test "deb tuple refusal unnamed ($deb_case): $(cat "$tmp/deb-tuple.out")"
+done
 unset HARNESS_DEADLINE_EPOCH
 unset -f date
 # The driver refuses a zero wait/budget before any stand-up.

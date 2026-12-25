@@ -1761,12 +1761,6 @@ fn distro_from_buildconfig_identity(
     // and other deb derivatives share the type lines) proves
     // no Debian release and refuses. Partial or disagreeing
     // version macros refuse beside any stem.
-    let debian_shape = config.recipe_type.as_deref() == Some("dsc")
-        && config.binary_type.as_deref() == Some("deb")
-        && config
-            .repo_type
-            .as_deref()
-            .is_some_and(|repo| repo == "debian" || repo.starts_with("debian:"));
     let debian_macro = macros.get("debian");
     let debian_version_macro = macros.get("debian_version");
     let debian_release = match (debian_macro, debian_version_macro) {
@@ -1780,6 +1774,18 @@ fn distro_from_buildconfig_identity(
         }
         _ => None,
     };
+    // Repotype is exact debian, or debian:<release>
+    // agreeing with the macros: a colon suffix naming
+    // another release or distro is contradictory
+    // identity, never an unjudged decoration.
+    let debian_shape = config.recipe_type.as_deref() == Some("dsc")
+        && config.binary_type.as_deref() == Some("deb")
+        && config.repo_type.as_deref().is_some_and(|repo| {
+            repo == "debian"
+                || debian_release
+                    .as_deref()
+                    .is_some_and(|release| repo == format!("debian:{release}"))
+        });
     let debian_macros_present = macros.is_defined("debian") || macros.is_defined("debian_version");
     if debian_shape || debian_macros_present {
         if !debian_shape || debian_release.is_none() || identity_macros_present {
@@ -11202,6 +11208,27 @@ Source: demo
         let error =
             resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap_err();
         assert!(error.contains("identity"), "{error}");
+        // Repotype debian:<release> agreeing with the
+        // macros passes; another release, a distro name,
+        // or an empty suffix refuses.
+        for (repo, ok) in [
+            ("debian:13", true),
+            ("debian:12", false),
+            ("debian:ubuntu", false),
+            ("debian:", false),
+            ("debian:13:extra", false),
+        ] {
+            fs::write(
+                &dist,
+                format!(
+                    "Type: dsc\nBinaryType: deb\nRepotype: {repo}\n\
+                     %define debian 13\n%define debian_version 1300\n"
+                ),
+            )
+            .unwrap();
+            let result = resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64");
+            assert_eq!(result.is_ok(), ok, "{repo}: {result:?}");
+        }
         // Version macros beside rpm identity refuse.
         fs::write(
             &dist,

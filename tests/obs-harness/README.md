@@ -21,15 +21,15 @@ expose them. Lifecycle calls delegate the same way: an engine
 that refuses `--kill` or `--wipe` is recorded refusing, never
 masked by the stock engine.
 
-rpm on Tumbleweed x86_64 and arch on Arch Linux x86_64
-are claimed on this corpus, so their comparisons must stay
-clean: the assertions are the claim gate, they are not
-weakened to pass, and every package is attempted so all
-differences report together. A corpus difference unclaims
-the entry until it is re-proven. No deb/flatpak entry is
-claimed, so the engine refuses those builds at init; their
-dual-run is local prep evidence under the same assertions,
-never proof, and they have no CI leg until claimed.
+The claimed entries (the README status line) are claimed
+on this corpus, so their comparisons must stay clean: the
+assertions are the claim gate, they are not weakened to
+pass, and every package is attempted so all differences
+report together. A corpus difference unclaims the entry
+until it is re-proven. An unclaimed entry is refused by
+the engine at init; its dual-run is local prep evidence
+under the same assertions, never proof, and it has no CI
+leg until claimed.
 
 Backends: rpm (the original corpus), deb, arch, and flatpak,
 selected as `run-harness.sh <tier> <backend>` and provisioned

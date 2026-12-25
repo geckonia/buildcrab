@@ -64,10 +64,10 @@ pub enum Command {
     },
 }
 
-/// Registry with every implemented recipe backend. The rpm
-/// backend carries the claimed Tumbleweed (openSUSE:Factory)
-/// x86_64 entry and the arch backend the claimed Arch Linux
-/// x86_64 entry, each gated on its dual-run evidence; every
+/// Registry with every implemented recipe backend. Claimed
+/// entries are backend data gated on dual-run evidence; the
+/// canonical claimed list is the README status line, pinned
+/// by the claimed-entry table in the tests below. Every
 /// other format/distro/arch refuses real builds fail-closed.
 pub fn registry() -> Result<Registry, BackendError> {
     let mut registry = Registry::new();
@@ -232,6 +232,20 @@ pub fn run_cli(args: &[String]) -> i32 {
     run_cli_os(&args)
 }
 
+/// The claimed entries, one row per backend:
+/// `(backend, [(distro, release, arches)])`. This table is
+/// the single test-side registry every surface test reads;
+/// claiming an entry adds its row here and the README
+/// status line, never a new branch in a surface test. A
+/// backend absent from the table claims nothing.
+#[cfg(test)]
+pub(crate) type ClaimedRow = (&'static str, Option<&'static str>, &'static [&'static str]);
+#[cfg(test)]
+pub(crate) const CLAIMED_ENTRIES: &[(&str, &[ClaimedRow])] = &[
+    ("arch", &[("archlinux", None, &["x86_64"])]),
+    ("rpm", &[("openSUSE:Factory", None, &["x86_64"])]),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,17 +258,30 @@ mod tests {
         let ids: Vec<&str> = info.backends().iter().map(|backend| backend.id()).collect();
         assert_eq!(ids, ["apk", "arch", "deb", "flatpak", "rpm"]);
         for backend in info.backends() {
-            if backend.id() == "rpm" {
-                assert_eq!(backend.claimed().len(), 1);
-                assert_eq!(backend.claimed()[0].distro(), "openSUSE:Factory");
-                assert_eq!(backend.claimed()[0].arches(), ["x86_64"]);
-            } else if backend.id() == "arch" {
-                assert_eq!(backend.claimed().len(), 1);
-                assert_eq!(backend.claimed()[0].distro(), "archlinux");
-                assert_eq!(backend.claimed()[0].arches(), ["x86_64"]);
-            } else {
-                assert!(backend.claimed().is_empty(), "{}", backend.id());
-            }
+            let expected: &[ClaimedRow] = CLAIMED_ENTRIES
+                .iter()
+                .find(|(id, _)| *id == backend.id())
+                .map_or(&[], |(_, entries)| *entries);
+            let actual: Vec<_> = backend
+                .claimed()
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.distro(),
+                        entry.release(),
+                        entry
+                            .arches()
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(distro, release, arches)| (*distro, *release, arches.to_vec()))
+                .collect();
+            assert_eq!(actual, expected, "{}", backend.id());
         }
         assert_eq!(info.contract_range().min(), 1);
         assert_eq!(info.contract_range().max(), 1);

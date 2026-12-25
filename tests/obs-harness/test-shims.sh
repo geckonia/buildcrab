@@ -2285,7 +2285,7 @@ EOF
 chmod +x "$tmp/provbin/curl" "$tmp/provbin/podman"
 # No trailing newline: the separator before the appended
 # build flags is provision's to add, exactly once.
-printf 'Macros:\n%%define _x 1\n:Macros' > "$tmp/tumbleweed.conf"
+printf 'Macros:\n%%define _x 1\n%%suse_version 1699\n%%is_opensuse 1\n%%leap_version 0\n%%_vendor suse\n:Macros' > "$tmp/tumbleweed.conf"
 provision_body() {
     # $1 = request log dir, $2 = URL suffix; prints the
     # recorded body path, nonzero when no request matches.
@@ -7285,7 +7285,7 @@ daemon_absent_case "2 2 1" \
 # each fail with their own diagnostic. daemon_running
 # and the budget clock are stubbed: each poll advances
 # SECONDS by one, so the deadline is exact.
-sed -n '/^daemon_log_tail() {/,/^}/p; /^wait_daemon() {/,/^}/p; /^ensure_bs_sched() {/,/^}/p' \
+sed -n '/^daemon_log_tail() {/,/^}/p; /^wait_daemon() {/,/^}/p; /^ensure_bs_sched() {/,/^}/p; /^ensure_bs_dodup() {/,/^}/p' \
     "$HARNESS_DIR/stand-up.sh" > "$tmp/wait-daemon.sh"
 [ -s "$tmp/wait-daemon.sh" ] \
     || fail_test "wait_daemon not found in stand-up.sh"
@@ -7413,8 +7413,60 @@ grep -q "wait:bs_sched aarch64 /srv/obs/log/bs_sched-aarch64.log bs_sched aarch6
 ensure_sched_case aarch64 1
 [ "$sched_code" -eq 0 ] \
     || fail_test "ensure_bs_sched aarch64 running failed"
-if grep -qE '^(exec|wait):' "$tmp/sched.calls"; then
+if grep -q '^exec:' "$tmp/sched.calls"; then
     fail_test "ensure_bs_sched aarch64 duplicated a running scheduler"
+fi
+grep -q "wait:bs_sched aarch64 /srv/obs/log/bs_sched-aarch64.log bs_sched aarch64" \
+    "$tmp/sched.calls" \
+    || fail_test "ensure_bs_sched aarch64 running did not verify liveness"
+# ensure_bs_dodup: absent starts detached then waits;
+# running waits without duplicating; probe failure
+# refuses without starting.
+ensure_dodup_case() {
+    : > "$tmp/sched.calls"
+    set +e
+    bash -c '
+        absent_code="$1"; calls_file="$2"
+        . "$3"
+        wait_daemon() { echo "wait:$*" >> "$calls_file"; }
+        daemon_absent() {
+            echo "absent:$*" >> "$calls_file"
+            return "$absent_code"
+        }
+        budget_run_bounded() {
+            echo "exec:$*" >> "$calls_file"
+        }
+        ENGINE=stub; BACKEND_CONTAINER=backend
+        ensure_bs_dodup
+    ' _ "$1" "$tmp/sched.calls" "$tmp/wait-daemon.sh" \
+        >"$tmp/sched.out" 2>&1
+    sched_code=$?
+    set -e
+}
+ensure_dodup_case 0
+[ "$sched_code" -eq 0 ] \
+    || fail_test "ensure_bs_dodup absent failed: $(cat "$tmp/sched.out")"
+grep -q "exec:30 stub exec -d backend" "$tmp/sched.calls" \
+    || fail_test "ensure_bs_dodup absent did not start detached"
+grep -q "wait:bs_dodup /srv/obs/log/bs_dodup.log bs_dodup" \
+    "$tmp/sched.calls" \
+    || fail_test "ensure_bs_dodup absent did not verify liveness"
+ensure_dodup_case 1
+[ "$sched_code" -eq 0 ] \
+    || fail_test "ensure_bs_dodup running failed"
+if grep -q '^exec:' "$tmp/sched.calls"; then
+    fail_test "ensure_bs_dodup duplicated a running daemon"
+fi
+grep -q "wait:bs_dodup /srv/obs/log/bs_dodup.log bs_dodup" \
+    "$tmp/sched.calls" \
+    || fail_test "ensure_bs_dodup running did not verify liveness"
+ensure_dodup_case 2
+[ "$sched_code" -ne 0 ] \
+    || fail_test "ensure_bs_dodup accepted a failing probe"
+grep -q "cannot probe bs_dodup" "$tmp/sched.out" \
+    || fail_test "ensure_bs_dodup probe refusal unnamed"
+if grep -qE '^(exec|wait):' "$tmp/sched.calls"; then
+    fail_test "ensure_bs_dodup started on a failing probe"
 fi
 ensure_sched_case aarch64 2
 [ "$sched_code" -ne 0 ] \

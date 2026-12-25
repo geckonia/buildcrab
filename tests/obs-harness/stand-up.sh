@@ -354,6 +354,15 @@ ensure_bs_sched() {
         echo "stand-up: cannot probe bs_sched $arch; refusing to start a duplicate" >&2
         return 1
     fi
+    if [ "$sched_absent" -eq 1 ]; then
+        # Already running is one sighting, not liveness:
+        # a scheduler exiting during startup must fail
+        # here, not after the repository wait.
+        wait_daemon "bs_sched $arch" \
+            "/srv/obs/log/bs_sched-$arch.log" \
+            bs_sched "$arch"
+        return
+    fi
     if [ "$sched_absent" -eq 0 ]; then
         echo "Starting bs_sched $arch ..."
         # Capture the scheduler output: bs_sched has no
@@ -369,6 +378,28 @@ ensure_bs_sched() {
         wait_daemon "bs_sched $arch" "$sched_log" \
             bs_sched "$arch"
     fi
+}
+
+# ensure_bs_dodup: start bs_dodup only on a probe
+# that positively shows it absent, and verify bounded
+# liveness either way -- an already-running daemon is
+# one sighting, and a detached exec succeeds even
+# when the daemon exits immediately.
+ensure_bs_dodup() {
+    local dodup_absent
+    daemon_absent bs_dodup && dodup_absent=0 || dodup_absent=$?
+    if [ "$dodup_absent" -eq 2 ]; then
+        echo "stand-up: cannot probe bs_dodup; refusing to start a duplicate" >&2
+        return 1
+    fi
+    if [ "$dodup_absent" -eq 0 ]; then
+        echo "Starting bs_dodup ..."
+        budget_run_bounded 30 "$ENGINE" exec -d \
+            "$BACKEND_CONTAINER" \
+            /obs/src/backend/bs_dodup \
+            --logfile /srv/obs/log/bs_dodup.log || return 1
+    fi
+    wait_daemon bs_dodup /srv/obs/log/bs_dodup.log bs_dodup
 }
 
 mkdir -p "$HARNESS_STATE" "$HARNESS_DIR/captures"
@@ -400,18 +431,7 @@ if ! budget_run_bounded 30 grep -q '^\$BSConfig::sign = undef;' "$bsconfig"; the
     wait_backend_restart 150 || exit 1
 fi
 
-daemon_absent bs_dodup && dodup_absent=0 || dodup_absent=$?
-if [ "$dodup_absent" -eq 2 ]; then
-    echo "stand-up: cannot probe bs_dodup; refusing to start a duplicate" >&2
-    exit 1
-fi
-if [ "$dodup_absent" -eq 0 ]; then
-    echo "Starting bs_dodup ..."
-    budget_run_bounded 30 "$ENGINE" exec -d "$BACKEND_CONTAINER" \
-        /obs/src/backend/bs_dodup --logfile /srv/obs/log/bs_dodup.log
-    wait_daemon bs_dodup /srv/obs/log/bs_dodup.log bs_dodup \
-        || exit 1
-fi
+ensure_bs_dodup || exit 1
 
 # The fixture backend starts only i586/x86_64
 # schedulers; ensure_bs_sched waits for the

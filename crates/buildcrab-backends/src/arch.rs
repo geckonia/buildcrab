@@ -10624,12 +10624,10 @@ mod tests {
             let request = request.clone().with_release(bad).unwrap();
             let error = backend.validate_init(&request).unwrap_err();
             assert!(error.to_string().contains("release"), "{bad:?}: {error}");
-            assert!(
-                backend
-                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
-                    .is_err(),
-                "{bad:?}"
-            );
+            let error = backend
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap_err();
+            assert!(error.to_string().contains("release"), "{bad:?}: {error}");
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -10654,6 +10652,10 @@ mod tests {
         };
         let template = with_setting(vec!["<CI_CNT>.<B_CNT>"]);
         assert!(backend.validate_init(&template).is_err());
+        let error = backend
+            .plan(&PlanContext::new(&template, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("release"), "{error}");
         let matched = template.clone().with_release("6.1").unwrap();
         assert!(backend.validate_init(&matched).is_ok());
         let plan = backend
@@ -10670,12 +10672,36 @@ mod tests {
             .with_release("6.1")
             .unwrap();
         assert!(backend.validate_init(&mismatched).is_err());
+        let error = backend
+            .plan(&PlanContext::new(&mismatched, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("release"), "{error}");
         let concrete = with_setting(vec!["6.1"]);
         assert!(backend.validate_init(&concrete).is_ok());
+        // A concrete setting stamps itself in the plan,
+        // not only at init validation.
+        let plan = backend
+            .plan(&PlanContext::new(&concrete, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert!(
+            plan.artifact_specs()
+                .iter()
+                .any(|spec| spec.pattern().contains("-6.1-")),
+            "{:?}",
+            plan.artifact_specs()
+        );
         let conflict = concrete.with_release("6.2").unwrap();
         assert!(backend.validate_init(&conflict).is_err());
+        let error = backend
+            .plan(&PlanContext::new(&conflict, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("release"), "{error}");
         let extra = with_setting(vec!["6.1", "6.2"]);
         assert!(backend.validate_init(&extra).is_err());
+        let error = backend
+            .plan(&PlanContext::new(&extra, ExecutionMode::EngineRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("release"), "{error}");
         let unapplied = request.clone().with_distro(
             DistroConfig::new("archlinux")
                 .unwrap()
@@ -10683,6 +10709,10 @@ mod tests {
                 .unwrap(),
         );
         let error = backend.validate_init(&unapplied).unwrap_err();
+        assert!(error.to_string().contains("macros"), "{error}");
+        let error = backend
+            .plan(&PlanContext::new(&unapplied, ExecutionMode::EngineRoot))
+            .unwrap_err();
         assert!(error.to_string().contains("macros"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -10704,10 +10734,26 @@ mod tests {
                     .unwrap(),
             )
         };
+        let valid = with_packager(vec!["worker1 <abuild@worker1>"]);
+        assert!(backend.validate_init(&valid).is_ok());
+        // The plan renders the validated worker identity
+        // into TOPDIR/makepkg.conf, never the default: a
+        // plan that stopped using validated_packager or
+        // rendered the default fails here, not silently.
+        let plan = backend
+            .plan(&PlanContext::new(&valid, ExecutionMode::EngineRoot))
+            .unwrap();
+        let config = plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with("makepkg.conf"))
+            .unwrap();
         assert!(
-            backend
-                .validate_init(&with_packager(vec!["worker1 <abuild@worker1>"]))
-                .is_ok()
+            config
+                .contents
+                .contains("PACKAGER=\"worker1 <abuild@worker1>\"\n"),
+            "{}",
+            config.contents
         );
         for bad in [
             vec!["bad\"host <abuild@bad\"host>"],
@@ -10715,8 +10761,11 @@ mod tests {
             vec![""],
             vec!["one <abuild@one>", "two <abuild@two>"],
         ] {
+            let request = with_packager(bad.clone());
+            let error = backend.validate_init(&request).unwrap_err();
+            assert!(error.to_string().contains("packager"), "{bad:?}: {error}");
             let error = backend
-                .validate_init(&with_packager(bad.clone()))
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
                 .unwrap_err();
             assert!(error.to_string().contains("packager"), "{bad:?}: {error}");
         }

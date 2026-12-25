@@ -431,7 +431,8 @@ ensure_container_marker "$tmp/containerenv" \
     || fail_test "ensure_container_marker failed on existing marker"
 [ "$(cat "$tmp/containerenv")" = runtime-owned ] \
     || fail_test "ensure_container_marker overwrote the runtime marker"
-grep -q '^ensure_container_marker /run/.containerenv$' \
+# shellcheck disable=SC2016 # literal worker-entry line
+grep -q '^ensure_container_marker "${WORKER_CONTAINER_MARKER:-/run/.containerenv}"$' \
     "$HARNESS_DIR/worker-entry.sh" \
     || fail_test "worker-entry does not ensure /run/.containerenv"
 
@@ -527,6 +528,14 @@ grep -q 'FIXTURE_BACKEND: ${FIXTURE_BACKEND:-rpm}' \
     || fail_test "worker compose does not pass FIXTURE_BACKEND"
 grep -q '^export FIXTURE_BACKEND$' "$HARNESS_DIR/stand-up.sh" \
     || fail_test "stand-up does not export FIXTURE_BACKEND to compose"
+# shellcheck disable=SC2016 # literal compose interpolation
+grep -q 'FIXTURE_VARIANT: ${FIXTURE_VARIANT:-tumbleweed}' \
+    "$HARNESS_DIR/docker-compose.worker.yml" \
+    || fail_test "worker compose does not pass FIXTURE_VARIANT"
+# shellcheck disable=SC2016 # literal compose interpolation
+grep -q 'FIXTURE_ARCH: ${FIXTURE_ARCH:-}' \
+    "$HARNESS_DIR/docker-compose.worker.yml" \
+    || fail_test "worker compose does not pass FIXTURE_ARCH"
 
 # Worker setup final targets: the stock symlink loop must
 # not overwrite the shims. Run the extracted setup against
@@ -1653,9 +1662,13 @@ grep -q "budget_run_bounded \"\$BUDGET_MAX_SECONDS\" env" \
     "$HARNESS_DIR/run-harness.sh" \
     || fail_test "final comparator is not budget-bounded"
 # shellcheck disable=SC2016 # literal driver text under test
-grep -q 'FIXTURE_BACKEND="$BACKEND" python3' \
+grep -q 'FIXTURE_BACKEND="$BACKEND" FIXTURE_VARIANT="$FIXTURE_VARIANT"' \
     "$HARNESS_DIR/run-harness.sh" \
     || fail_test "final comparator does not thread the backend"
+# shellcheck disable=SC2016 # literal driver text under test
+grep -q 'FIXTURE_ARCH="$ARCH" python3' \
+    "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "final comparator does not thread the arch"
 
 # Unresolvable buildinfo proof is the exact scheduler
 # diagnostic: prefixed, exact dependency, needed-by tail
@@ -2751,7 +2764,9 @@ for exact_case in extra-flavor duplicate-flavor junk-multibuild \
             exact_conf="$exact_path"
             ;;
         bad-arch)
-            exact_path="$tmp/prov-missing-harness/obs_model.py"
+            # The identity diagnostic names the calling
+            # entry point, not corpus.sh.
+            exact_path="$tmp/prov-missing-harness/provision-fixture.sh"
             exact_arch=banana
             ;;
         stub-model)
@@ -3952,7 +3967,7 @@ run_driver_case() {
     done
     cat > "$dir/harness/stand-up.sh" <<EOF
 #!/usr/bin/env bash
-echo "BUILD_ENGINE=[\${BUILD_ENGINE-<unset>}] ENGINE_TARGET=[\${ENGINE_TARGET-<unset>}]" >> "$dir/engines"
+echo "BUILD_ENGINE=[\${BUILD_ENGINE-<unset>}] ENGINE_TARGET=[\${ENGINE_TARGET-<unset>}] FIXTURE_VARIANT=[\${FIXTURE_VARIANT-<unset>}] FIXTURE_ARCH=[\${FIXTURE_ARCH-<unset>}]" >> "$dir/engines"
 if [ "\${ENGINE_TARGET:-}" = "/harness/buildcrab" ]; then
     echo engine > "$dir/state/arm"
 else
@@ -4768,10 +4783,13 @@ EOF
     # Inherited BUILD_ENGINE/ENGINE_TARGET must not leak into
     # either arm: stock delegates to the stock engine, engine
     # to the copied buildcrab binary, both behind the shim.
-    [ "$(sed -n 1p "$dir/engines")" = "BUILD_ENGINE=[/harness/capture-shim.sh] ENGINE_TARGET=[/usr/lib/build/build]" ] \
+    # The resolved variant/arch pair rides the same
+    # handoff: a dropped FIXTURE_VARIANT/FIXTURE_ARCH
+    # would silently select stand-up defaults.
+    [ "$(sed -n 1p "$dir/engines")" = "BUILD_ENGINE=[/harness/capture-shim.sh] ENGINE_TARGET=[/usr/lib/build/build] FIXTURE_VARIANT=[tumbleweed] FIXTURE_ARCH=[x86_64]" ] \
         || fail_test "driver case $mode stock arm engine: $(sed -n 1p "$dir/engines")"
     if [ "$(wc -l < "$dir/engines")" -ge 2 ]; then
-        [ "$(sed -n 2p "$dir/engines")" = "BUILD_ENGINE=[/harness/capture-shim.sh] ENGINE_TARGET=[/harness/buildcrab]" ] \
+        [ "$(sed -n 2p "$dir/engines")" = "BUILD_ENGINE=[/harness/capture-shim.sh] ENGINE_TARGET=[/harness/buildcrab] FIXTURE_VARIANT=[tumbleweed] FIXTURE_ARCH=[x86_64]" ] \
             || fail_test "driver case $mode engine arm engine: $(sed -n 2p "$dir/engines")"
     fi
 }
@@ -5182,7 +5200,7 @@ for _script in ("run-harness.sh", "stand-up.sh",
     assert 'backend_project "$FIXTURE_BACKEND"' not in _text, _script
     assert 'backend_project "$BACKEND"' not in _text, _script
 _driver = (harness / "run-harness.sh").read_text()
-assert _driver.count('FIXTURE_VARIANT="$VARIANT"') >= 3
+assert _driver.count('FIXTURE_VARIANT="$FIXTURE_VARIANT"') >= 2
 assert _driver.count('FIXTURE_ARCH="$ARCH"') >= 3
 _standup = (harness / "stand-up.sh").read_text()
 assert 'FIXTURE_VARIANT="$FIXTURE_VARIANT"' in _standup
@@ -6942,6 +6960,55 @@ for spec in "apk harness" "bogus FIXTURE_BACKEND" "rpm FIXTURE_TIER"; do
     [ ! -e "$tmp/standup-state" ] \
         || fail_test "stand-up provisioned state before refusing $1"
 done
+# The Compose handoff carries the effective variant
+# and arch: a dropped export would silently select
+# compose defaults. Stand-up runs whole against a
+# stub engine/compose and stub provisioners, and the
+# compose stub records the identity it was handed.
+mkdir -p "$tmp/standup-compose/harness" \
+    "$tmp/standup-compose/geectl/tests/live" \
+    "$tmp/standup-compose/obs/src/backend" \
+    "$tmp/standup-compose/bin"
+cp "$HARNESS_DIR/stand-up.sh" "$HARNESS_DIR/corpus.sh" \
+    "$HARNESS_DIR/budget.sh" \
+    "$HARNESS_DIR/docker-compose.worker.yml" \
+    "$tmp/standup-compose/harness/"
+cat > "$tmp/standup-compose/harness/provision-fixture.sh" <<EOF
+#!/usr/bin/env bash
+echo "provision FIXTURE_BACKEND=[\${FIXTURE_BACKEND-<unset>}] FIXTURE_VARIANT=[\${FIXTURE_VARIANT-<unset>}] FIXTURE_ARCH=[\${FIXTURE_ARCH-<unset>}]" >> "$tmp/standup-compose/calls"
+EOF
+cat > "$tmp/standup-compose/geectl/tests/live/provision.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+: > "$tmp/standup-compose/geectl/tests/live/docker-compose.yml"
+# shellcheck disable=SC2016 # literal Perl config line
+printf '%s\n' '$BSConfig::sign = undef;' \
+    > "$tmp/standup-compose/obs/src/backend/BSConfig.pm"
+cat > "$tmp/standup-compose/bin/docker" <<EOF
+#!/usr/bin/env bash
+echo "docker \$* FIXTURE_BACKEND=[\${FIXTURE_BACKEND-<unset>}] FIXTURE_VARIANT=[\${FIXTURE_VARIANT-<unset>}] FIXTURE_ARCH=[\${FIXTURE_ARCH-<unset>}]" >> "$tmp/standup-compose/calls"
+case "\$1 \${2:-}" in
+    "container inspect") echo true ;;
+esac
+exit 0
+EOF
+chmod +x "$tmp/standup-compose/bin/docker"
+PATH="$tmp/standup-compose/bin:$PATH" \
+    GEECTL_DIR="$tmp/standup-compose/geectl" \
+    HARNESS_STATE="$tmp/standup-compose/state" \
+    OBS_SOURCE_DIR="$tmp/standup-compose/obs" \
+    COMPOSE="docker compose" FRONTEND_PORT=9 \
+    FIXTURE_BACKEND=deb \
+    bash "$tmp/standup-compose/harness/stand-up.sh" \
+    >"$tmp/standup-compose.out" 2>&1 \
+    || fail_test "stand-up compose stub run failed: $(cat "$tmp/standup-compose.out")"
+grep -q 'up -d --force-recreate worker FIXTURE_BACKEND=\[deb\] FIXTURE_VARIANT=\[tumbleweed\] FIXTURE_ARCH=\[x86_64\]' \
+    "$tmp/standup-compose/calls" \
+    || fail_test "stand-up compose handoff lacks effective variant/arch: $(cat "$tmp/standup-compose/calls")"
+grep -qFx 'provision FIXTURE_BACKEND=[deb] FIXTURE_VARIANT=[tumbleweed] FIXTURE_ARCH=[x86_64]' \
+    "$tmp/standup-compose/calls" \
+    || fail_test "stand-up provision handoff lacks effective variant/arch: $(cat "$tmp/standup-compose/calls")"
 # Driver tool preflight: a deb or rpm run without zstd
 # aborts as tooling before package evidence, like arch.
 # PATH carries
@@ -7119,6 +7186,644 @@ grep -q "readable regular file with content" "$tmp/prov.out" \
 if grep -q "Creating fixture project" "$tmp/prov.out"; then
     fail_test "provision-fixture created the project before empty-corpus check"
 fi
+# Cross-corpus fixture identity: tumbleweed is
+# arch-orthogonal (#97), so a modelled arch resolves
+# for every backend; a non-default variant and a
+# malformed or unmodelled arch refuse in corpus.sh
+# and at every caller before stack work, and the
+# effective provision config/repository must name
+# the selected backend and resolved arch.
+for identity_backend in rpm deb arch flatpak; do
+    [ "$(bash -c '. "$1/corpus.sh"; validate_fixture_identity "$2" tumbleweed ""' \
+        _ "$HARNESS_DIR" "$identity_backend")" = x86_64 ] \
+        || fail_test "identity refused $identity_backend tumbleweed"
+    [ "$(bash -c '. "$1/corpus.sh"; validate_fixture_identity "$2" tumbleweed aarch64' \
+        _ "$HARNESS_DIR" "$identity_backend")" = aarch64 ] \
+        || fail_test "identity refused $identity_backend tumbleweed/aarch64"
+    if bash -c '. "$1/corpus.sh"; validate_fixture_identity "$2" leap ""' \
+        _ "$HARNESS_DIR" "$identity_backend" >"$tmp/identity.out" 2>&1; then
+        fail_test "identity accepted $identity_backend leap variant"
+    fi
+done
+if bash -c '. "$1/corpus.sh"; validate_fixture_identity deb tumbleweed banana' \
+    _ "$HARNESS_DIR" >"$tmp/identity.out" 2>&1; then
+    fail_test "identity accepted unmodelled arch banana"
+fi
+grep -q "unmodelled FIXTURE_ARCH banana" "$tmp/identity.out" \
+    || fail_test "identity unmodelled arch unnamed"
+if bash -c '. "$1/corpus.sh"; validate_fixture_identity deb tumbleweed "banana!"' \
+    _ "$HARNESS_DIR" >"$tmp/identity.out" 2>&1; then
+    fail_test "identity accepted malformed arch banana!"
+fi
+grep -q "FIXTURE_ARCH must match" "$tmp/identity.out" \
+    || fail_test "identity malformed arch unnamed"
+# An unsupported backend refuses as a backend, never as
+# a variant; modelled arches beyond x86_64/aarch64
+# resolve under arch-orthogonal tumbleweed, and the
+# unmodelled-arch diagnostic names the calling entry
+# point, not corpus.sh.
+if bash -c '. "$1/corpus.sh"; validate_fixture_identity bogus tumbleweed ""' \
+    _ "$HARNESS_DIR" >"$tmp/identity.out" 2>&1; then
+    fail_test "identity accepted bogus backend"
+fi
+grep -q "unsupported FIXTURE_BACKEND 'bogus'" "$tmp/identity.out" \
+    || fail_test "identity bogus backend unnamed: $(cat "$tmp/identity.out")"
+if grep -q "FIXTURE_VARIANT must be" "$tmp/identity.out"; then
+    fail_test "identity bogus backend conflated with variant"
+fi
+if bash -c '. "$1/corpus.sh"; validate_fixture_identity apk tumbleweed ""' \
+    _ "$HARNESS_DIR" >"$tmp/identity.out" 2>&1; then
+    fail_test "identity accepted apk backend"
+fi
+grep -q "no harness dimension" "$tmp/identity.out" \
+    || fail_test "identity apk backend unnamed"
+cat > "$tmp/identity-caller.sh" <<'CALLER'
+#!/usr/bin/env bash
+. "$1/corpus.sh"
+validate_fixture_identity deb tumbleweed banana
+CALLER
+if bash "$tmp/identity-caller.sh" "$HARNESS_DIR" \
+    >"$tmp/identity.out" 2>&1; then
+    fail_test "identity accepted unmodelled arch banana via caller"
+fi
+grep -q "unmodelled FIXTURE_ARCH banana" \
+    "$tmp/identity.out" \
+    || fail_test "identity banana not unmodelled: $(cat "$tmp/identity.out")"
+grep -qF "($tmp/identity-caller.sh)" "$tmp/identity.out" \
+    || fail_test "identity diagnostic does not name the caller"
+if grep -q "corpus.sh" "$tmp/identity.out"; then
+    fail_test "identity diagnostic names corpus.sh, not the caller"
+fi
+for identity_arch in i686 ppc64le s390x; do
+    [ "$(bash -c '. "$1/corpus.sh"; validate_fixture_identity deb tumbleweed "$2"' \
+        _ "$HARNESS_DIR" "$identity_arch")" = "$identity_arch" ] \
+        || fail_test "identity refused modelled arch $identity_arch"
+done
+if FIXTURE_ARCH=banana bash "$HARNESS_DIR/run-harness.sh" \
+    smoke deb >"$tmp/identity.out" 2>&1; then
+    fail_test "run-harness accepted deb banana arch"
+fi
+grep -q "unmodelled FIXTURE_ARCH banana" "$tmp/identity.out" \
+    || fail_test "run-harness deb arch refusal unnamed"
+if FIXTURE_BACKEND=deb FIXTURE_ARCH=banana \
+    HARNESS_STATE="$tmp/identity-state" \
+    bash "$HARNESS_DIR/stand-up.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "stand-up accepted deb banana arch"
+fi
+grep -q "unmodelled FIXTURE_ARCH banana" "$tmp/identity.out" \
+    || fail_test "stand-up deb arch refusal unnamed"
+[ ! -e "$tmp/identity-state" ] \
+    || fail_test "stand-up provisioned state before identity refusal"
+sed -n '/^validate_worker_identity() {/,/^}/p' \
+    "$HARNESS_DIR/worker-entry.sh" > "$tmp/worker-identity.sh"
+[ -s "$tmp/worker-identity.sh" ] \
+    || fail_test "validate_worker_identity not found in worker-entry.sh"
+[ "$(bash -c '. "$1/corpus.sh"; . "$2"; validate_worker_identity deb tumbleweed aarch64' \
+    _ "$HARNESS_DIR" "$tmp/worker-identity.sh")" = aarch64 ] \
+    || fail_test "worker-entry refused deb tumbleweed/aarch64"
+if bash -c '. "$1/corpus.sh"; . "$2"; validate_worker_identity deb tumbleweed banana' \
+    _ "$HARNESS_DIR" "$tmp/worker-identity.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "worker-entry accepted deb tumbleweed/banana"
+fi
+grep -q "unmodelled FIXTURE_ARCH banana" "$tmp/identity.out" \
+    || fail_test "worker-entry arch refusal unnamed"
+# The whole entry, not just the extracted helper: an
+# inconsistent identity refuses before the container
+# marker or the build directory is created, so
+# removing or reordering the startup call fails here.
+mkdir -p "$tmp/worker-entry-state"
+if FIXTURE_BACKEND=deb FIXTURE_VARIANT=tumbleweed \
+    FIXTURE_ARCH=banana \
+    WORKER_CONTAINER_MARKER="$tmp/worker-entry-marker" \
+    WORKER_STATEDIR="$tmp/worker-entry-state" \
+    bash "$HARNESS_DIR/worker-entry.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "worker-entry accepted deb tumbleweed/banana"
+fi
+grep -q "unmodelled FIXTURE_ARCH banana" "$tmp/identity.out" \
+    || fail_test "worker-entry entry arch refusal unnamed"
+[ ! -e "$tmp/worker-entry-marker" ] \
+    || fail_test "worker-entry created the marker before identity refusal"
+[ ! -e "$tmp/worker-entry-state/build" ] \
+    || fail_test "worker-entry created the build dir before identity refusal"
+# WORKER_STATEDIR outside the chown-covered
+# /srv/obs/run tree refuses before the marker or the
+# build directory, as does a dot-segment walk out of
+# it; identity refusal above still fires first.
+rm -f "$tmp/worker-entry-marker"
+if FIXTURE_BACKEND=rpm \
+    WORKER_CONTAINER_MARKER="$tmp/worker-entry-marker" \
+    WORKER_STATEDIR="$tmp/worker-entry-state" \
+    bash "$HARNESS_DIR/worker-entry.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "worker-entry accepted WORKER_STATEDIR outside /srv/obs/run"
+fi
+grep -q "WORKER_STATEDIR must be under /srv/obs/run" \
+    "$tmp/identity.out" \
+    || fail_test "worker-entry statedir constraint unnamed"
+[ ! -e "$tmp/worker-entry-marker" ] \
+    || fail_test "worker-entry created the marker before statedir refusal"
+[ ! -e "$tmp/worker-entry-state/build" ] \
+    || fail_test "worker-entry created the build dir before statedir refusal"
+if FIXTURE_BACKEND=rpm \
+    WORKER_CONTAINER_MARKER="$tmp/worker-entry-marker" \
+    WORKER_STATEDIR=/srv/obs/run/../etc/worker \
+    bash "$HARNESS_DIR/worker-entry.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "worker-entry accepted dot-segment WORKER_STATEDIR"
+fi
+grep -q "WORKER_STATEDIR must not contain dot segments" \
+    "$tmp/identity.out" \
+    || fail_test "worker-entry statedir dot-segment refusal unnamed"
+[ ! -e "$tmp/worker-entry-marker" ] \
+    || fail_test "worker-entry created the marker before dot-segment refusal"
+if FIXTURE_BACKEND=rpm \
+    WORKER_CONTAINER_MARKER="$tmp/worker-entry-marker" \
+    WORKER_STATEDIR=/srv/obs/run/ \
+    bash "$HARNESS_DIR/worker-entry.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "worker-entry accepted the /srv/obs/run root as statedir"
+fi
+grep -q "WORKER_STATEDIR must be under /srv/obs/run" \
+    "$tmp/identity.out" \
+    || fail_test "worker-entry statedir root refusal unnamed"
+# Report headers stay the stable backend/tier lines;
+# variant and arch ride their own lines in both the
+# dual-run and the engine-only report.
+# shellcheck disable=SC2016 # literal driver text under test
+grep -q 'echo "dual-run report: $BACKEND $TIER tier"' \
+    "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "dual-run report header is not the stable form"
+# shellcheck disable=SC2016 # literal driver text under test
+[ "$(grep -c 'echo "variant: $FIXTURE_VARIANT"' \
+    "$HARNESS_DIR/run-harness.sh")" -eq 2 ] \
+    || fail_test "a report carries no variant line"
+# shellcheck disable=SC2016 # literal driver text under test
+[ "$(grep -c 'echo "arch: $ARCH"' \
+    "$HARNESS_DIR/run-harness.sh")" -eq 2 ] \
+    || fail_test "a report carries no arch line"
+# Effective config/repository identity at provision:
+# another backend's config and another distro's
+# repository refuse before any PUT.
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb \
+    FIXTURE_CONF="$HARNESS_DIR/corpus/arch.conf" \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "provision accepted arch config for deb"
+fi
+grep -q "does not carry 'Type: dsc'" "$tmp/identity.out" \
+    || fail_test "provision deb config mismatch unnamed"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb \
+    DOD_URL=https://deb.debian.org/debian/bookworm/main \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "provision accepted bookworm repository for deb trixie fixture"
+fi
+grep -q "does not name the deb fixture repository" "$tmp/identity.out" \
+    || fail_test "provision deb repository mismatch unnamed"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=arch \
+    DOD_URL=https://geo.mirror.pkgbuild.com/extra/os/x86_64/ \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "provision accepted extra repository as arch core"
+fi
+grep -q "does not name the arch fixture repository" "$tmp/identity.out" \
+    || fail_test "provision arch repository mismatch unnamed"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=arch FIXTURE_ARCH=aarch64 \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "provision accepted arch aarch64 outside the claimed entry"
+fi
+grep -q "is not the claimed arch entry arch x86_64" "$tmp/identity.out" \
+    || fail_test "provision arch claimed-entry refusal unnamed: $(cat "$tmp/identity.out")"
+# The auxiliary repository is identity too: an
+# AUX_DOD_URL override naming another arch refuses,
+# while the derived default follows the resolved arch.
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=arch \
+    AUX_DOD_URL=https://geo.mirror.pkgbuild.com/extra/os/aarch64/ \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "provision accepted arch x86_64 against aarch64 auxiliary repository"
+fi
+grep -q "AUX_DOD_URL does not name the arch fixture repository (/extra/os/x86_64/)" "$tmp/identity.out" \
+    || fail_test "provision arch auxiliary arch mismatch unnamed: $(cat "$tmp/identity.out")"
+# The derived arch defaults follow the resolved arch:
+# the claimed x86_64 entry with no DOD/AUX overrides
+# passes identity and fails only later on the absent
+# container, never on a repository naming another
+# arch. The AUX override passes the same
+# https/character guard as DOD_URL.
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=arch \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "provision arch defaults unexpectedly succeeded"
+fi
+if grep -q "does not name the arch fixture repository" "$tmp/identity.out"; then
+    fail_test "provision arch derived defaults refused identity: $(cat "$tmp/identity.out")"
+fi
+for aux_bad_url in \
+    "http://geo.mirror.pkgbuild.com/extra/os/x86_64/" \
+    'https://geo.mirror.pkgbuild.com/extra/os/x86_64/"><evil'; do
+    if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=arch \
+        AUX_DOD_URL="$aux_bad_url" \
+        bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/identity.out" 2>&1; then
+        fail_test "provision accepted AUX_DOD_URL $aux_bad_url"
+    fi
+    grep -q "AUX_DOD_URL must" "$tmp/identity.out" \
+        || fail_test "provision AUX_DOD_URL guard unnamed for $aux_bad_url: $(cat "$tmp/identity.out")"
+done
+# Another backend's config under rpm, a second
+# backend's Type beside the wanted one, a repository
+# segment carried by the query or walked away by dot
+# segments, and a wrong-backend flatpak auxiliary
+# config all refuse before any PUT.
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=rpm \
+    TUMBLEWEED_CONF="$tmp/tumbleweed.conf" \
+    FIXTURE_CONF="$HARNESS_DIR/corpus/deb.conf" \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "provision accepted deb config for rpm"
+fi
+grep -q "carries another backend's 'Type: dsc'" "$tmp/identity.out" \
+    || fail_test "provision rpm config mismatch unnamed"
+printf 'Type: dsc\nBinaryType: deb\nType: arch\n' \
+    > "$tmp/identity-both.conf"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb FIXTURE_CONF="$tmp/identity-both.conf" \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "provision accepted deb config carrying arch Type"
+fi
+grep -q "does not carry 'Type: dsc' exactly" "$tmp/identity.out" \
+    || fail_test "provision deb both-Type mismatch unnamed"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb \
+    DOD_URL='https://deb.debian.org/debian/bookworm/main?x=/trixie/' \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "provision accepted query-carried trixie segment"
+fi
+grep -q "does not name the deb fixture repository" "$tmp/identity.out" \
+    || fail_test "provision deb query repository mismatch unnamed"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb \
+    DOD_URL='https://deb.debian.org/debian/trixie/../bookworm/main' \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "provision accepted dot-segment trixie path"
+fi
+grep -q "must not contain dot segments" "$tmp/identity.out" \
+    || fail_test "provision deb dot-segment refusal unnamed"
+# A slash carried only by the query or fragment is
+# not a path: both refuse instead of naming the
+# repository from a substring the server never
+# routes on.
+for identity_url in 'https://deb.debian.org?x=/trixie/' \
+    'https://deb.debian.org#x=/trixie/'; do
+    if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=deb DOD_URL="$identity_url" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        >"$tmp/identity.out" 2>&1; then
+        fail_test "provision accepted pathless repository $identity_url"
+    fi
+    grep -q "must be an https URL with a path" "$tmp/identity.out" \
+        || fail_test "provision pathless refusal unnamed for $identity_url"
+done
+# Encoded separators resolve on a decoding server to
+# segments the identity check never saw.
+for identity_url in \
+    'https://deb.debian.org/debian/trixie/..%2fbookworm/main' \
+    'https://deb.debian.org/debian/trixie/..%2Fbookworm/main' \
+    'https://deb.debian.org/debian/trixie/..%5cbookworm/main'; do
+    if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=deb DOD_URL="$identity_url" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        >"$tmp/identity.out" 2>&1; then
+        fail_test "provision accepted encoded-separator path $identity_url"
+    fi
+    grep -q "encoded dots or separators" "$tmp/identity.out" \
+        || fail_test "provision encoded-separator refusal unnamed for $identity_url"
+done
+# An indented conflicting Type is a second identity,
+# not a conditional line: fixture_model strips
+# leading whitespace before reading directives.
+printf 'Type: dsc\nBinaryType: deb\n  Type: arch\n' \
+    > "$tmp/identity-indented.conf"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb FIXTURE_CONF="$tmp/identity-indented.conf" \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "provision accepted indented arch Type beside dsc"
+fi
+grep -q "does not carry 'Type: dsc' exactly" "$tmp/identity.out" \
+    || fail_test "provision indented-Type mismatch unnamed"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=flatpak \
+    TUMBLEWEED_CONF="$HARNESS_DIR/corpus/deb.conf" \
+    bash "$HARNESS_DIR/provision-fixture.sh" >"$tmp/identity.out" 2>&1; then
+    fail_test "provision accepted deb config as flatpak auxiliary"
+fi
+grep -q "carries another backend's 'Type: dsc'" "$tmp/identity.out" \
+    || fail_test "provision flatpak auxiliary mismatch unnamed"
+# A matching Type with a conflicting BinaryType hits
+# the BinaryType-specific refusal, not the Type check.
+printf 'Type: dsc\nBinaryType: arch\n' \
+    > "$tmp/identity-binary.conf"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb FIXTURE_CONF="$tmp/identity-binary.conf" \
+    bash "$HARNESS_DIR/provision-fixture.sh" \
+    >"$tmp/identity.out" 2>&1; then
+    fail_test "provision accepted deb config carrying arch BinaryType"
+fi
+grep -q "does not carry 'BinaryType: deb' exactly" \
+    "$tmp/identity.out" \
+    || fail_test "provision BinaryType mismatch unnamed"
+# The single-dot segment refuses on its own, separate
+# from the /../ cases above.
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb \
+    DOD_URL='https://deb.debian.org/debian/trixie/./main' \
+    bash "$HARNESS_DIR/provision-fixture.sh" \
+    >"$tmp/identity.out" 2>&1; then
+    fail_test "provision accepted single-dot trixie path"
+fi
+grep -q "must not contain dot segments" "$tmp/identity.out" \
+    || fail_test "provision single-dot refusal unnamed"
+# Arch repository identity at the trailing boundary:
+# both slash forms name core/os/x86_64 and pass the
+# identity check (provision then fails later on the
+# absent container), while x86_64-suffix refuses.
+for identity_url in \
+    https://geo.mirror.pkgbuild.com/core/os/x86_64 \
+    https://geo.mirror.pkgbuild.com/core/os/x86_64/; do
+    GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=arch DOD_URL="$identity_url" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        >"$tmp/identity.out" 2>&1 || true
+    if grep -q "does not name the arch fixture repository" \
+        "$tmp/identity.out"; then
+        fail_test "provision refused arch repository $identity_url"
+    fi
+done
+for identity_url in \
+    https://geo.mirror.pkgbuild.com/core/os/x86_64-suffix \
+    https://geo.mirror.pkgbuild.com/core/os/x86_64-suffix/; do
+    if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=arch DOD_URL="$identity_url" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        >"$tmp/identity.out" 2>&1; then
+        fail_test "provision accepted arch repository $identity_url"
+    fi
+    grep -q "does not name the x86_64 arch repository" \
+        "$tmp/identity.out" \
+        || fail_test "provision arch suffix refusal unnamed for $identity_url: $(cat "$tmp/identity.out")"
+done
+# A bounded config read that times out reports the
+# path, directive, and status instead of exiting
+# silently under set -e or conflating with identity.
+sed -n '/^config_identity_values() {/,/^}/p' \
+    "$HARNESS_DIR/provision-fixture.sh" \
+    > "$tmp/config-identity.sh"
+sed -n '/^validate_config_identity() {/,/^}/p' \
+    "$HARNESS_DIR/provision-fixture.sh" \
+    >> "$tmp/config-identity.sh"
+grep -q '^validate_config_identity()' "$tmp/config-identity.sh" \
+    || fail_test "validate_config_identity not found in provision-fixture.sh"
+printf 'Type: dsc\nBinaryType: deb\n' \
+    > "$tmp/identity-read.conf"
+if bash -c 'set -euo pipefail
+    budget_run_bounded() { return 124; }
+    . "$1"; validate_config_identity deb "$2"' \
+    _ "$tmp/config-identity.sh" "$tmp/identity-read.conf" \
+    >"$tmp/identity.out" 2>&1; then
+    fail_test "config identity accepted a timed-out Type read"
+fi
+grep -qF "directive 'Type' in $tmp/identity-read.conf (status 124)" \
+    "$tmp/identity.out" \
+    || fail_test "config Type read timeout unnamed: $(cat "$tmp/identity.out")"
+if grep -q "does not carry" "$tmp/identity.out"; then
+    fail_test "config Type read timeout conflated with identity"
+fi
+if bash -c 'set -euo pipefail
+    budget_run_bounded() {
+        case "$4" in
+            directive=binarytype) return 124 ;;
+            *) echo dsc ;;
+        esac
+    }
+    . "$1"; validate_config_identity deb "$2"' \
+    _ "$tmp/config-identity.sh" "$tmp/identity-read.conf" \
+    >"$tmp/identity.out" 2>&1; then
+    fail_test "config identity accepted a timed-out BinaryType read"
+fi
+grep -qF "directive 'BinaryType' in $tmp/identity-read.conf (status 124)" \
+    "$tmp/identity.out" \
+    || fail_test "config BinaryType read timeout unnamed: $(cat "$tmp/identity.out")"
+# Capture-shim signal forwarding: TERM/INT/HUP/QUIT
+# addressed to the shim alone reach the engine (INT
+# and QUIT dispositions reset at launch, or the async
+# child inherits them ignored), its exit code is
+# recorded verbatim, and the shim exits 128+signal.
+mkdir -p "$tmp/capture-signal/root"
+printf 'recipe\n' > "$tmp/capture-signal/root/pkg.spec"
+cat > "$tmp/capture-signal/engine.sh" <<'ENGINE'
+#!/usr/bin/env bash
+trap 'echo TERM > "$SIGNAL_MARKER"; exit 42' TERM
+trap 'echo INT > "$SIGNAL_MARKER"; exit 43' INT
+trap 'echo HUP > "$SIGNAL_MARKER"; exit 44' HUP
+trap 'echo QUIT > "$SIGNAL_MARKER"; exit 45' QUIT
+echo ready > "$SIGNAL_READY"
+while :; do sleep 0.05; done
+ENGINE
+chmod +x "$tmp/capture-signal/engine.sh"
+for capture_case in TERM:143:42 INT:130:43 HUP:129:44 QUIT:131:45; do
+    capture_signal="${capture_case%%:*}"
+    capture_rest="${capture_case#*:}"
+    capture_want_shim="${capture_rest%%:*}"
+    capture_want_engine="${capture_rest#*:}"
+    rm -rf "$tmp/capture-signal/captures" \
+        "$tmp/capture-signal/marker" "$tmp/capture-signal/ready"
+    # The shim launches with INT/QUIT dispositions reset,
+    # the foreground shape bs_worker execs it in: an
+    # async launch inherits both ignored, and bash
+    # cannot trap a signal ignored on entry.
+    ( trap - INT QUIT
+      SIGNAL_MARKER="$tmp/capture-signal/marker" \
+      SIGNAL_READY="$tmp/capture-signal/ready" \
+      ENGINE_TARGET="$tmp/capture-signal/engine.sh" \
+      CAPTURE_DIR="$tmp/capture-signal/captures" \
+      exec bash "$HARNESS_DIR/capture-shim.sh" \
+          --root "$tmp/capture-signal/root" \
+          "$tmp/capture-signal/root/pkg.spec" ) \
+        >"$tmp/capture-signal.out" 2>&1 &
+    capture_shim_pid=$!
+    for _ in $(seq 1 100); do
+        [ -f "$tmp/capture-signal/ready" ] && break
+        sleep 0.05
+    done
+    [ -f "$tmp/capture-signal/ready" ] \
+        || fail_test "capture-shim $capture_signal engine never started"
+    kill -"$capture_signal" "$capture_shim_pid"
+    # Bounded like the readiness poll: if forwarding
+    # breaks, the engine loops forever and an unbounded
+    # wait hangs the suite instead of failing it.
+    capture_waited=0
+    while kill -0 "$capture_shim_pid" 2>/dev/null \
+        && [ "$capture_waited" -lt 200 ]; do
+        sleep 0.05
+        capture_waited=$((capture_waited + 1))
+    done
+    if kill -0 "$capture_shim_pid" 2>/dev/null; then
+        kill -KILL "$capture_shim_pid" 2>/dev/null || true
+        pkill -KILL -f "$tmp/capture-signal/engine.sh" \
+            2>/dev/null || true
+        wait "$capture_shim_pid" 2>/dev/null || true
+        fail_test "capture-shim $capture_signal did not exit within 10s of the signal"
+    fi
+    set +e
+    wait "$capture_shim_pid"
+    capture_shim_code=$?
+    set -e
+    [ "$capture_shim_code" -eq "$capture_want_shim" ] \
+        || fail_test "capture-shim $capture_signal exit $capture_shim_code, want $capture_want_shim"
+    grep -qx "$capture_signal" "$tmp/capture-signal/marker" \
+        || fail_test "capture-shim did not forward $capture_signal to the engine"
+    grep -qx "$capture_want_engine" \
+        "$tmp"/capture-signal/captures/*/exit-code \
+        || fail_test "capture-shim did not record engine exit $capture_want_engine on $capture_signal"
+done
+# Piped stdin reaches the engine: the async launch
+# would otherwise inherit /dev/null from the
+# job-control-off shell and read EOF.
+cat > "$tmp/capture-signal/stdin-engine.sh" <<'ENGINE'
+#!/usr/bin/env bash
+cat > "$STDIN_MARKER"
+ENGINE
+chmod +x "$tmp/capture-signal/stdin-engine.sh"
+rm -rf "$tmp/capture-signal/captures" "$tmp/capture-signal/stdin"
+printf 'fixture-stdin\n' | \
+    STDIN_MARKER="$tmp/capture-signal/stdin" \
+    ENGINE_TARGET="$tmp/capture-signal/stdin-engine.sh" \
+    CAPTURE_DIR="$tmp/capture-signal/captures" \
+    bash "$HARNESS_DIR/capture-shim.sh" \
+        --root "$tmp/capture-signal/root" \
+        "$tmp/capture-signal/root/pkg.spec" \
+        >"$tmp/capture-signal.out" 2>&1 \
+    || fail_test "capture-shim stdin run failed: $(cat "$tmp/capture-signal.out")"
+grep -qx 'fixture-stdin' "$tmp/capture-signal/stdin" \
+    || fail_test "capture-shim engine did not receive piped stdin"
+# A fast handler exiting with a distinct status: the
+# interrupted wait must not lose the engine status to
+# the shim's 128+signal, and completion is never
+# inferred from PID liveness.
+if grep -Eq '^[[:space:]]*kill -0' "$HARNESS_DIR/capture-shim.sh"; then
+    fail_test "capture-shim infers completion from PID liveness"
+fi
+cat > "$tmp/capture-signal/fast-engine.sh" <<'ENGINE'
+#!/usr/bin/env bash
+trap 'exit 42' TERM
+echo ready > "$SIGNAL_READY"
+sleep 30 &
+wait $!
+ENGINE
+chmod +x "$tmp/capture-signal/fast-engine.sh"
+for _ in 1 2 3; do
+    rm -rf "$tmp/capture-signal/captures" \
+        "$tmp/capture-signal/ready"
+    SIGNAL_READY="$tmp/capture-signal/ready" \
+        ENGINE_TARGET="$tmp/capture-signal/fast-engine.sh" \
+        CAPTURE_DIR="$tmp/capture-signal/captures" \
+        bash "$HARNESS_DIR/capture-shim.sh" \
+            --root "$tmp/capture-signal/root" \
+            "$tmp/capture-signal/root/pkg.spec" \
+            >"$tmp/capture-signal.out" 2>&1 &
+    capture_shim_pid=$!
+    for _ in $(seq 1 100); do
+        [ -f "$tmp/capture-signal/ready" ] && break
+        sleep 0.05
+    done
+    [ -f "$tmp/capture-signal/ready" ] \
+        || fail_test "capture-shim fast engine never started"
+    kill -TERM "$capture_shim_pid"
+    capture_waited=0
+    while kill -0 "$capture_shim_pid" 2>/dev/null \
+        && [ "$capture_waited" -lt 200 ]; do
+        sleep 0.05
+        capture_waited=$((capture_waited + 1))
+    done
+    if kill -0 "$capture_shim_pid" 2>/dev/null; then
+        kill -KILL "$capture_shim_pid" 2>/dev/null || true
+        wait "$capture_shim_pid" 2>/dev/null || true
+        fail_test "capture-shim fast-handler run did not exit within 10s"
+    fi
+    set +e
+    wait "$capture_shim_pid"
+    capture_shim_code=$?
+    set -e
+    [ "$capture_shim_code" -eq 143 ] \
+        || fail_test "capture-shim fast-handler exit $capture_shim_code, want 143"
+    grep -qx 42 "$tmp"/capture-signal/captures/*/exit-code \
+        || fail_test "capture-shim lost fast-handler engine exit 42"
+done
+# Signals during the evidence writes: the engine
+# plants a FIFO as exit-code so the shim blocks in
+# the write; TERM then INT must neither terminate the
+# shim nor replace the first signal, and both
+# evidence files land.
+cat > "$tmp/capture-signal/fifo-engine.sh" <<'ENGINE'
+#!/usr/bin/env bash
+for capture_d in "$CAPTURE_DIR"/*/; do
+    mkfifo "${capture_d}exit-code"
+done
+exit 42
+ENGINE
+chmod +x "$tmp/capture-signal/fifo-engine.sh"
+rm -rf "$tmp/capture-signal/captures"
+( trap - INT QUIT
+  ENGINE_TARGET="$tmp/capture-signal/fifo-engine.sh" \
+  CAPTURE_DIR="$tmp/capture-signal/captures" \
+  exec bash "$HARNESS_DIR/capture-shim.sh" \
+      --root "$tmp/capture-signal/root" \
+      "$tmp/capture-signal/root/pkg.spec" ) \
+    >"$tmp/capture-signal.out" 2>&1 &
+capture_shim_pid=$!
+capture_fifo=
+for _ in $(seq 1 100); do
+    for capture_f in "$tmp"/capture-signal/captures/*/exit-code; do
+        [ -p "$capture_f" ] && capture_fifo="$capture_f"
+    done
+    [ -n "$capture_fifo" ] && break
+    sleep 0.05
+done
+[ -n "$capture_fifo" ] \
+    || fail_test "capture-shim FIFO evidence never planted"
+# Let the shim reach the blocked evidence write.
+sleep 0.3
+kill -TERM "$capture_shim_pid"
+# Let the first handler record before the second
+# signal: back-to-back pending signals may coalesce.
+sleep 0.2
+kill -INT "$capture_shim_pid"
+sleep 0.2
+kill -0 "$capture_shim_pid" 2>/dev/null \
+    || fail_test "signal during evidence writes terminated the shim"
+timeout 10 cat "$capture_fifo" > "$tmp/capture-signal/fifo-content" \
+    || fail_test "capture-shim exit-code evidence never written"
+capture_waited=0
+while kill -0 "$capture_shim_pid" 2>/dev/null \
+    && [ "$capture_waited" -lt 200 ]; do
+    sleep 0.05
+    capture_waited=$((capture_waited + 1))
+done
+if kill -0 "$capture_shim_pid" 2>/dev/null; then
+    kill -KILL "$capture_shim_pid" 2>/dev/null || true
+    wait "$capture_shim_pid" 2>/dev/null || true
+    fail_test "capture-shim evidence-write run did not exit within 10s"
+fi
+set +e
+wait "$capture_shim_pid"
+capture_shim_code=$?
+set -e
+[ "$capture_shim_code" -eq 143 ] \
+    || fail_test "capture-shim evidence-write exit $capture_shim_code, want first signal 143"
+grep -qx 42 "$tmp/capture-signal/fifo-content" \
+    || fail_test "capture-shim evidence-write exit-code is not 42"
+grep -qx '[0-9][0-9]*' \
+    "$tmp"/capture-signal/captures/*/duration-s \
+    || fail_test "capture-shim duration-s missing after evidence-write signals"
 # The evidence extractor fails closed on fabricated
 # binaries: container-member validation, payload type
 # encoding, and the named-error/no-partial-pair contract.

@@ -5410,6 +5410,29 @@ try:
         "deb", "banana", "")[0] is None
     assert compare_mod.resolve_fixture_arch(
         "deb", "tumbleweed", "noarch")[0] is None
+    # Variant/arch identity refuses in main() like the
+    # corpus.sh decision provisioning validates against:
+    # a non-default variant and an unmodelled arch never
+    # reach comparison. Tumbleweed is arch-orthogonal, so
+    # a modelled arch (aarch64) is not a mismatch.
+    for env_extra, text in (
+        ({"FIXTURE_BACKEND": "deb", "FIXTURE_VARIANT": "leap",
+          "FIXTURE_ARCH": "x86_64"},
+         "not a modelled variant"),
+        ({"FIXTURE_BACKEND": "deb", "FIXTURE_VARIANT": "tumbleweed",
+          "FIXTURE_ARCH": "banana"},
+         "not a modelled arch"),
+        ({"FIXTURE_BACKEND": "deb", "FIXTURE_VARIANT": "tumbleweed",
+          "FIXTURE_ARCH": "noarch"},
+         "not a modelled arch"),
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(HERE / "dualrun-compare.py"),
+             str(stock), str(engine)],
+            capture_output=True, text=True,
+            env=dict(os.environ, **env_extra), timeout=30,
+        )
+        assert proc.returncode == 1 and text in proc.stdout, proc
     _package, diffs = compare_mod.compare(stock, engine, backend="rpm")
     assert any("not modelled evidence" in d for d in diffs), diffs
     _package, diffs = compare_mod.compare(stock, engine, backend="apk")

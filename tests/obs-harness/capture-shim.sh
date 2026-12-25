@@ -134,9 +134,76 @@ start=$(date +%s)
 # A searchable directory satisfies -x alone and would yield
 # shell status 126; the documented invalid-target status is
 # the recorded 1, so require a regular executable file.
+received_signal=
+child_pid=
+waiting=0
+wait_interrupted=0
+# shellcheck disable=SC2329 # invoked via trap below
+forward_signal() {
+    # The first signal names the termination; later ones
+    # still forward while the engine runs. Once the
+    # engine is collected child_pid is empty and the
+    # handler only records (first signal preserved), so
+    # a signal during the evidence writes below cannot
+    # terminate the shim before exit-code/duration-s.
+    [ -n "$received_signal" ] || received_signal=$1
+    [ "$waiting" -eq 0 ] || wait_interrupted=1
+    if [ -n "$child_pid" ]; then
+        kill -"$1" "$child_pid" 2>/dev/null || true
+    fi
+}
+# Traps install before delegation and stay installed
+# through the evidence writes; they are never cleared.
+trap 'forward_signal TERM' TERM
+trap 'forward_signal INT' INT
+trap 'forward_signal HUP' HUP
+trap 'forward_signal QUIT' QUIT
 if [ -f "$target" ] && [ -x "$target" ]; then
-    "$target" "$@"
-    code=$?
+    # Delegate under signal forwarding: a TERM/INT/HUP/
+    # QUIT addressed to the shim alone (bs_worker
+    # stopping the job) must reach the engine, not
+    # orphan it with no exit-code recorded. The engine
+    # exit code is recorded verbatim; the shim then
+    # exits 128+signal so its caller sees the
+    # termination. An async child of a non-job-control
+    # shell inherits SIGINT/SIGQUIT ignored, so the
+    # dispositions reset in the launching subshell or a
+    # forwarded INT/QUIT never reaches a
+    # default-disposition engine. A signal ignored on
+    # shim entry cannot be trapped by bash at all; the
+    # worker execs the shim foreground, so entry
+    # dispositions are the caller's, as stock.
+    # Job control is off, so bash would redirect the
+    # async subshell's stdin to /dev/null and the
+    # engine would read EOF whatever the shim was
+    # fed; <&0 hands it the shim's stdin explicitly.
+    ( trap - TERM INT HUP QUIT; exec "$target" "$@" ) <&0 &
+    child_pid=$!
+    # A signal that landed between trap install and
+    # launch recorded itself with no child to forward
+    # to; forward it now instead of running the engine
+    # to completion under a termination.
+    if [ -n "$received_signal" ]; then
+        kill -"$received_signal" "$child_pid" 2>/dev/null || true
+    fi
+    # A trapped signal interrupts wait with 128+signal,
+    # which is the shim's termination, not the engine's
+    # status: track the interruption and wait again to
+    # collect the engine's own status (bash returns the
+    # saved status even if the engine already exited and
+    # was reaped). PID liveness never decides completion:
+    # a fast handler can exit and be reaped between the
+    # interrupted wait and any kill -0 probe.
+    while :; do
+        wait_interrupted=0
+        waiting=1
+        wait "$child_pid"
+        code=$?
+        waiting=0
+        [ "$wait_interrupted" -eq 0 ] && break
+    done
+    # Stop forwarding; keep handling through recording.
+    child_pid=
 else
     echo "capture-shim: engine target $target missing or not executable" >&2
     code=1
@@ -153,4 +220,10 @@ if [ "$rec_fail" -ne 0 ]; then
         exit 1
     fi
 fi
+case "$received_signal" in
+    TERM) exit 143 ;;
+    INT) exit 130 ;;
+    HUP) exit 129 ;;
+    QUIT) exit 131 ;;
+esac
 exit "$code"

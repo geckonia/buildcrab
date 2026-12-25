@@ -41,17 +41,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091 # corpus.sh beside this script
 . "$SCRIPT_DIR/corpus.sh"
 FIXTURE_BACKEND="${FIXTURE_BACKEND:-rpm}"
-case "$(backend_status "$FIXTURE_BACKEND")" in
-    ok) ;;
-    no-harness)
-        echo "FIXTURE_BACKEND=apk has no harness dimension yet (dual-run corpus is #60); refusing" >&2
-        exit 1
-        ;;
-    *)
-        echo "FIXTURE_BACKEND must be rpm, deb, arch, or flatpak: got '$FIXTURE_BACKEND'" >&2
-        exit 1
-        ;;
-esac
+require_backend provision-fixture "$FIXTURE_BACKEND" \
+    "FIXTURE_BACKEND must be rpm, deb, arch, or flatpak: got '$FIXTURE_BACKEND'" \
+    || exit 1
 # The fixture identity validates through corpus.sh like
 # every caller: an unknown FIXTURE_VARIANT or an arch the
 # variant does not allow refuses before anything is
@@ -100,11 +92,15 @@ esac
 # (backend_aux_project); only the per-backend download
 # and package shapes live here.
 AUX_PROJECT="$(backend_aux_project "$FIXTURE_BACKEND")"
+# AUX_DOD_URL overrides only the arch auxiliary
+# repository; other backends have no aux download and
+# ignore it rather than validating a stray value.
+aux_dod_override="${AUX_DOD_URL:-}"
 AUX_DOD_URL=""
 AUX_PACKAGES=()
 case "$FIXTURE_BACKEND" in
     arch)
-        AUX_DOD_URL="https://geo.mirror.pkgbuild.com/extra/os/x86_64/"
+        AUX_DOD_URL="${aux_dod_override:-https://geo.mirror.pkgbuild.com/extra/os/$ARCH/}"
         ;;
     flatpak)
         AUX_PACKAGES=(
@@ -124,7 +120,7 @@ case "$FIXTURE_BACKEND" in
         ;;
     arch)
         REPOTYPE="arch"
-        DOD_URL="${DOD_URL:-https://geo.mirror.pkgbuild.com/core/os/x86_64/}"
+        DOD_URL="${DOD_URL:-https://geo.mirror.pkgbuild.com/core/os/$ARCH/}"
         ;;
 esac
 # The project _config: the maintained Tumbleweed config for
@@ -155,31 +151,214 @@ if [ ! -f "$FIXTURE_CONF" ] || [ ! -s "$FIXTURE_CONF" ]; then
     echo "fixture config for backend $FIXTURE_BACKEND not found or empty or not a regular file: $FIXTURE_CONF" >&2
     exit 1
 fi
-case "$DOD_URL" in
-    https://*/*) ;;
-    *)
-        echo "DOD_URL must be an https URL with a path: got '$DOD_URL'" >&2
-        exit 1
-        ;;
-esac
-# The URL is interpolated into the project XML attribute:
-# quotes, angle brackets, ampersands, spaces, backslashes,
-# and control characters (a newline above all, but every
-# C0/DEL control) would break or forge the document. The
+# validate_repository_url <label> <url>: every operator
+# repository URL interpolated into project XML (DOD_URL
+# and the arch AUX_DOD_URL alike) passes the same guard:
+# https with a path, and no quotes, angle brackets,
+# ampersands, spaces, backslashes, or control
+# characters, which would break or forge the document.
+# Query and fragment carry no path: strip both before
+# requiring one, or https://host?x=/trixie/ passes on
+# the query's slash with an empty actual path. The
 # allowlist is the URL character set a repository URL
-# needs; anything outside it refuses, and the control
-# check is explicit so no control spelling slips a
-# character class.
-case "$DOD_URL" in
-    *[!A-Za-z0-9:/?#@!\$\*+,._~%=-]*)
-        echo "DOD_URL must not contain quotes, angle brackets, ampersands, spaces, or control characters: got '$DOD_URL'" >&2
+# needs; the control check is explicit so no control
+# spelling slips a character class.
+validate_repository_url() {
+    local label="$1" url="$2" url_path
+    url_path="${url%%\?*}"
+    url_path="${url_path%%#*}"
+    case "$url_path" in
+        https://*/*) ;;
+        *)
+            echo "$label must be an https URL with a path: got '$url'" >&2
+            exit 1
+            ;;
+    esac
+    case "$url" in
+        *[!A-Za-z0-9:/?#@!\$\*+,._~%=-]*)
+            echo "$label must not contain quotes, angle brackets, ampersands, spaces, or control characters: got '$url'" >&2
+            exit 1
+            ;;
+    esac
+    if LC_ALL=C grep -q '[[:cntrl:]]' < <(printf '%s' "$url"); then
+        echo "$label must not contain quotes, angle brackets, ampersands, spaces, or control characters: got '$url'" >&2
         exit 1
-        ;;
-esac
-if LC_ALL=C grep -q '[[:cntrl:]]' < <(printf '%s' "$DOD_URL"); then
-    echo "DOD_URL must not contain quotes, angle brackets, ampersands, spaces, or control characters: got '$DOD_URL'" >&2
-    exit 1
+    fi
+}
+validate_repository_url DOD_URL "$DOD_URL"
+if [ -n "$AUX_DOD_URL" ]; then
+    validate_repository_url AUX_DOD_URL "$AUX_DOD_URL"
 fi
+# The effective config and download repository must
+# name the selected backend identity: an override
+# FIXTURE_CONF for another backend, or a DOD_URL for
+# another distro/arch, would provision a fixture
+# whose evidence is not the claimed entry's.
+# config_identity_values <directive> <conf>: the
+# lowercased values of directive lines, one per line.
+# Leading whitespace trims before matching, as
+# fixture_model strips it: an indented conflicting
+# Type beside the expected one is still a second
+# identity, not a conditional line to skip.
+config_identity_values() {
+    # shellcheck disable=SC2016 # awk program, not shell
+    budget_run_bounded 30 awk -v directive="$1" '
+        {
+            trimmed = $0
+            sub(/^[[:space:]]+/, "", trimmed)
+            line = tolower(trimmed)
+            if (index(line, directive ":") == 1) {
+                value = substr(trimmed, length(directive) + 2)
+                sub(/^[[:space:]]+/, "", value)
+                sub(/[[:space:]]+$/, "", value)
+                print tolower(value)
+            }
+        }' "$2"
+}
+# validate_config_identity <backend> <conf>: deb, arch,
+# and flatpak configs carry exactly their backend's
+# Type/BinaryType and no other; a second backend's
+# lines beside the wanted ones are another identity,
+# not a superset. The rpm config is the maintained
+# distro config (its Type lines are conditional or
+# productcompose), so rpm refuses another backend's
+# Type/BinaryType instead of requiring its own. The
+# flatpak auxiliary runtime builds against the rpm
+# config, so it validates under the same rpm rule.
+validate_config_identity() {
+    local want_type="" want_binary="" types binaries value
+    if [ ! -f "$2" ] || [ ! -s "$2" ]; then
+        echo "fixture config for backend $1 not found or empty or not a regular file: $2" >&2
+        exit 1
+    fi
+    case "$1" in
+        deb) want_type=dsc; want_binary=deb ;;
+        arch) want_type=arch; want_binary=arch ;;
+        flatpak) want_type=flatpak; want_binary=rpm ;;
+        rpm) ;;
+        *)
+            echo "fixture config identity for unknown backend $1: $2" >&2
+            exit 1
+            ;;
+    esac
+    # Capture bounded-read failures explicitly: under
+    # set -e a bare assignment exits on a read timeout
+    # with no diagnostic, indistinguishable from a bad
+    # identity. Name the path, directive, and status.
+    local read_status=0
+    types="$(config_identity_values type "$2")" \
+        || read_status=$?
+    if [ "$read_status" -ne 0 ]; then
+        echo "fixture config identity read failed for directive 'Type' in $2 (status $read_status); refusing" >&2
+        exit 1
+    fi
+    read_status=0
+    binaries="$(config_identity_values binarytype "$2")" \
+        || read_status=$?
+    if [ "$read_status" -ne 0 ]; then
+        echo "fixture config identity read failed for directive 'BinaryType' in $2 (status $read_status); refusing" >&2
+        exit 1
+    fi
+    if [ -n "$want_type" ]; then
+        if [ "$types" != "$want_type" ]; then
+            echo "fixture config for backend $1 does not carry 'Type: $want_type' exactly: $2" >&2
+            exit 1
+        fi
+        if [ "$binaries" != "$want_binary" ]; then
+            echo "fixture config for backend $1 does not carry 'BinaryType: $want_binary' exactly: $2" >&2
+            exit 1
+        fi
+        return 0
+    fi
+    while IFS= read -r value; do
+        case "$value" in
+            dsc|arch|flatpak|apk|deb)
+                echo "fixture config for backend $1 carries another backend's 'Type: $value': $2" >&2
+                exit 1
+                ;;
+        esac
+    done <<< "$types"
+    while IFS= read -r value; do
+        case "$value" in
+            deb|arch|apk|flatpak)
+                echo "fixture config for backend $1 carries another backend's 'BinaryType: $value': $2" >&2
+                exit 1
+                ;;
+        esac
+    done <<< "$binaries"
+}
+# validate_dod_identity <backend> <url> <path-segment>
+# [label]: the repository identity is a path segment,
+# never a query/fragment substring, and dot segments
+# (plain or encoded) must not walk the path to
+# another distro under the wanted segment. The host
+# is a mirror choice and carries no identity.
+validate_dod_identity() {
+    local label="${4:-DOD_URL}" url="$2" path
+    # Strip query and fragment before splitting
+    # authority from path: a slash inside either is
+    # not a path separator, and a URL whose only
+    # slash lives there has no path at all.
+    url="${url%%\?*}"
+    url="${url%%#*}"
+    path="${url#https://}"
+    case "$path" in
+        */*) path="/${path#*/}" ;;
+        *)
+            echo "$label must be an https URL with a path: $2" >&2
+            exit 1
+            ;;
+    esac
+    case "/$path/" in
+        */../*|*/./*)
+            echo "$label path must not contain dot segments: $2" >&2
+            exit 1
+            ;;
+    esac
+    # Encoded dots and separators (%2e, %2f, %5c, any
+    # case) resolve on a decoding server to segments
+    # this check never saw: trixie/..%2fbookworm is
+    # another release wearing the wanted segment.
+    case "$path" in
+        *%2[eEfF]*|*%5[cC]*)
+            echo "$label path must not contain encoded dots or separators: $2" >&2
+            exit 1
+            ;;
+    esac
+    # Normalize the trailing path boundary: the wanted
+    # segment ends in a slash, so .../core/os/x86_64
+    # and .../core/os/x86_64/ name the same repository,
+    # while x86_64-suffix still refuses (the appended
+    # slash lands after the suffix, never after x86_64).
+    case "$path" in
+        */) ;;
+        *) path="$path/" ;;
+    esac
+    case "$path" in
+        *"$3"*) ;;
+        *)
+            echo "$label does not name the $1 fixture repository ($3): $2" >&2
+            exit 1
+            ;;
+    esac
+}
+validate_fixture_config_identity() {
+    local want_url=""
+    case "$FIXTURE_BACKEND" in
+        deb) want_url=/trixie/ ;;
+        arch) want_url=/core/os/"$ARCH"/ ;;
+        flatpak|rpm) want_url=/tumbleweed/ ;;
+    esac
+    validate_config_identity "$FIXTURE_BACKEND" "$FIXTURE_CONF"
+    validate_dod_identity "$FIXTURE_BACKEND" "$DOD_URL" "$want_url"
+    if [ "$FIXTURE_BACKEND" = flatpak ]; then
+        validate_config_identity rpm "$TUMBLEWEED_CONF"
+    fi
+    if [ -n "$AUX_DOD_URL" ]; then
+        validate_dod_identity "$FIXTURE_BACKEND" \
+            "$AUX_DOD_URL" "/extra/os/$ARCH/" AUX_DOD_URL
+    fi
+}
 FIXTURE_TIER="${FIXTURE_TIER:-smoke}"
 PACKAGES=()
 # shellcheck disable=SC1091 # budget.sh beside this script
@@ -1112,6 +1291,17 @@ PYEOF
     esac
 }
 validate_config_file "$FIXTURE_CONF" "the project config"
+# Config/repository identity validates after the model
+# self-check and config judgement above, so a broken
+# fixture model refuses as itself and is never masked
+# by an identity refusal on the config it would judge;
+# still before any container or PUT work, with the
+# budget bounding its config reads. The arch in the
+# repository segment is the resolved identity arch:
+# the arch defaults derive from it, and an override
+# naming another arch's repository refuses, never
+# provisions one identity under another.
+validate_fixture_config_identity
 if [ "$FIXTURE_BACKEND" = flatpak ]; then
     # The auxiliary runtime specs and the Tumbleweed
     # config they build against are fixture files like

@@ -124,6 +124,7 @@ impl FlatpakBackend {
                 "flatpak declaration is static; declaration-less mode is not supported".into(),
             ));
         }
+        super::validate_metadata(request)?;
         validate_request_fields(request, self.supported_request_fields())?;
         validate_dependency_flags(request, &[])?;
         validate_distro_settings(request, &[])?;
@@ -209,7 +210,12 @@ impl RecipeBackend for FlatpakBackend {
     }
 
     fn supported_request_fields(&self) -> &'static [&'static str] {
-        &["release"]
+        // metadata travels for the OBS adapter (.buildenv
+        // incarnation/disturl/buildtime), as bs_worker
+        // passes --disturl for every backend; a host_arch
+        // differing from the target refuses in
+        // validate_metadata, never silently native.
+        &["release", "metadata"]
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
@@ -219,7 +225,8 @@ impl RecipeBackend for FlatpakBackend {
         // --release 1-2` must not delete an unmarked root and
         // only then refuse in declare/plan. The bundle name
         // re-checks through the same helper.
-        validate_release_suffix(request.release())
+        validate_release_suffix(request.release())?;
+        super::validate_metadata(request)
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
@@ -227,6 +234,10 @@ impl RecipeBackend for FlatpakBackend {
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
+        if let Err(error) = super::validate_metadata(request) {
+            self.metrics.increment("builds.flatpak.declare.error");
+            return Err(error);
+        }
         let result = load_manifest(request).and_then(|manifest| declaration(&manifest, request));
         self.metrics.increment(match &result {
             Ok(_) => "builds.flatpak.declare.ok",
@@ -1313,6 +1324,17 @@ modules:
             Path::new("BUILD/repo"),
             Path::new("OTHER"),
         )
+    }
+
+    #[test]
+    fn validate_init_refuses_cross_host_arch() {
+        let cross = request().with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_host_arch("aarch64")
+                .unwrap(),
+        );
+        let error = FlatpakBackend::default().validate_init(&cross).unwrap_err();
+        assert!(error.to_string().contains("host_arch"), "{error}");
     }
 
     #[test]
@@ -2987,7 +3009,7 @@ modules:
     fn advertised_flags_capabilities_and_modes_are_exact() {
         let backend = FlatpakBackend::default();
         assert_eq!(backend.supported_dependency_flags(), &[] as &[&str]);
-        assert_eq!(backend.supported_request_fields(), ["release"]);
+        assert_eq!(backend.supported_request_fields(), ["release", "metadata"]);
         assert_eq!(backend.capabilities(), ["flatpak"]);
         assert_eq!(backend.execution_modes(), [ExecutionMode::EngineRoot]);
     }

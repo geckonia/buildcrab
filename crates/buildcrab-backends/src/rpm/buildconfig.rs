@@ -536,12 +536,15 @@ pub fn parse_buildconfig_for_arch(text: &str, arch: &str) -> Result<BuildConfig,
                 .extend(tokens(directive, value, line_number)?),
             "conflict" | "order" | "constraint" => {
                 let mut tokens = tokens(directive, value, line_number)?;
-                // Conflict: also carries the pair colon-joined
-                // in one token (Conflict: pkg:other). The
-                // exception is Conflict-only: a single
-                // Order:/Constraint: token stays one value and
-                // fails the two-value guard below.
-                if directive.eq_ignore_ascii_case("conflict")
+                // Conflict:/Order: also carry the pair
+                // colon-joined in one token (Order:
+                // user-setup:base-files is the stock Debian
+                // prjconf spelling). Constraint: takes a
+                // colon-separated selector plus a string, so a
+                // single token there stays one value and fails
+                // the two-value guard below.
+                if (directive.eq_ignore_ascii_case("conflict")
+                    || directive.eq_ignore_ascii_case("order"))
                     && tokens.len() == 1
                     && let Some((left, right)) = tokens[0].split_once(':')
                     && !left.is_empty()
@@ -1264,10 +1267,11 @@ Macros:
             "Conflict: only\n",
             "Order: only\n",
             "Constraint: only\n",
-            // The colon-pair exception is Conflict-only: a
-            // single colon-joined Order:/Constraint: token is
-            // one value and fails the two-value guard.
-            "Order: pkg:arch\n",
+            // The colon-pair exception covers Conflict: and
+            // Order: (stock Debian prjconf writes
+            // `Order: user-setup:base-files`); a single
+            // colon-joined Constraint: token is one value
+            // and fails the two-value guard.
             "Constraint: pkg:arch\n",
             // Singleton directives take exactly one value, once.
             "Release: 1 2\n",

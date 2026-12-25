@@ -1487,7 +1487,11 @@ const IDENTITY_MACROS: &[&str] = &[
 /// `distro_from_buildconfig_identity`, as with the Factory
 /// stem. A format claiming a simple identity adds its
 /// distro here and a `simple_identity_distro` branch there.
-const STEM_ONLY_DISTROS: &[&str] = &["arch", "archlinux", "alpine"];
+const STEM_ONLY_DISTROS: &[&str] = &["arch", "archlinux", "alpine", "debian", "Debian"];
+
+/// Stem prefixes that likewise prove nothing alone
+/// (`debian:13` without the prjconf tuple proof).
+const STEM_ONLY_PREFIXES: &[&str] = &["debian:", "Debian:"];
 
 /// The distro a simple Type/Binarytype identity proof
 /// names: the file-name stem must agree with one of
@@ -1503,6 +1507,9 @@ fn simple_identity_distro(
     worker_spelling: bool,
     disagree: &dyn Fn() -> String,
 ) -> Result<DistroConfig, String> {
+    // Only an alias stem and the worker .build.config
+    // spelling pass beside the proof; a noncanonical stem
+    // is a named config, never the worker spelling.
     let stem_agrees = match DistroConfig::new(id).ok() {
         Some(named) => aliases.contains(&named.id()),
         None => worker_spelling,
@@ -1517,9 +1524,9 @@ fn simple_identity_distro(
 /// cross-checked against the macro identity proof. The worker
 /// spelling `.build.config` carries no identity in its name,
 /// so only a modelled identity proof names a distro there:
-/// the Tumbleweed or Leap macro tuple, or the Alpine apk
-/// proof below. The Factory stem is the claimed entry, so it
-/// requires the full tuple proof — no identity macros at all
+/// the Tumbleweed or Leap macro tuple, the Debian prjconf
+/// tuple, or the Alpine apk proof below. The Factory stem
+/// is the claimed entry, so it requires the full tuple proof — no identity macros at all
 /// does not pass on the stem alone; a Leap stem likewise
 /// requires the Leap tuple, with any stem release
 /// cross-checked against the tuple major. A non-Factory stem
@@ -1551,8 +1558,9 @@ fn distro_from_buildconfig_identity(
     let macros = &config.macros;
     // The exact worker filename, stem included, is the only
     // noncanonical stem a proof may name a distro for; any
-    // other invalid stem is a named config whose name
-    // disagrees, never the worker spelling by default.
+    // other invalid stem (Ubuntu 24.04.conf) is a named
+    // config whose name disagrees, never the worker spelling
+    // by default.
     let worker_spelling =
         id == ".build" && file.file_name().is_some_and(|name| name == ".build.config");
     // A continued identity definition has no single-line
@@ -1602,8 +1610,11 @@ fn distro_from_buildconfig_identity(
         || distribution == "openSUSE:Leap"
         || distribution.starts_with("openSUSE Leap ")
         || distribution.starts_with("openSUSE:Leap:");
+    let distribution_debian = distribution == "Debian"
+        || distribution.starts_with("Debian ")
+        || distribution.starts_with("Debian:");
     let distribution_other = [
-        "openSUSE", "SUSE", "SLE", "Fedora", "Red Hat", "CentOS", "Debian", "Ubuntu", "Arch",
+        "openSUSE", "SUSE", "SLE", "Fedora", "Red Hat", "CentOS", "Ubuntu", "Arch",
         "Alpine",
     ]
     .iter()
@@ -1744,6 +1755,76 @@ fn distro_from_buildconfig_identity(
     if contradictory {
         return Err(disagree());
     }
+    // Debian identity is the stock prjconf tuple: Type dsc,
+    // Binarytype deb, Repotype debian, and the version macros
+    // (%debian 13 beside %debian_version 1300). The macros
+    // name the release; a dsc/deb config without them (Ubuntu
+    // and other deb derivatives share the type lines) proves
+    // no Debian release and refuses. Partial or disagreeing
+    // version macros refuse beside any stem.
+    let debian_shape = config.recipe_type.as_deref() == Some("dsc")
+        && config.binary_type.as_deref() == Some("deb")
+        && config
+            .repo_type
+            .as_deref()
+            .is_some_and(|repo| repo == "debian" || repo.starts_with("debian:"));
+    let debian_macro = macros.get("debian");
+    let debian_version_macro = macros.get("debian_version");
+    let debian_release = match (debian_macro, debian_version_macro) {
+        (Some(release), Some(version))
+            if !release.is_empty()
+                && release.chars().all(|c| c.is_ascii_digit())
+                && !release.starts_with('0')
+                && version == format!("{release}00") =>
+        {
+            Some(release.to_owned())
+        }
+        _ => None,
+    };
+    let debian_macros_present = macros.is_defined("debian") || macros.is_defined("debian_version");
+    if debian_shape || debian_macros_present {
+        if !debian_shape || debian_release.is_none() || identity_macros_present {
+            return Err(disagree());
+        }
+        let release = debian_release.expect("checked above");
+        // The %distribution macro cross-checks beside the
+        // tuple like every other identity; Ubuntu identity
+        // macros never reach here, buildconfig_settings
+        // refusing them as unmodelled for the dsc backend.
+        // On the worker spelling %distribution
+        // carries the project name, which proves nothing
+        // either way; distro-naming values must agree with
+        // the proven release (other distro naming already
+        // refuses via identity_macros_present). The stem
+        // bound below is the same shape: only debian,
+        // debian:<release>, Debian:<release>, and the
+        // worker .build.config spelling pass; other stems
+        // fail closed.
+        let distribution_agrees = !distribution_debian
+            || distribution == "Debian"
+            || distribution == format!("Debian {release}")
+            || distribution == format!("Debian:{release}");
+        if !distribution_agrees {
+            return Err(disagree());
+        }
+        let stem_agrees = match DistroConfig::new(id).ok() {
+            Some(named) => {
+                named.id() == "debian"
+                    || named.id() == format!("debian:{release}")
+                    || named.id() == format!("Debian:{release}")
+            }
+            None => worker_spelling,
+        };
+        if !stem_agrees {
+            return Err(disagree());
+        }
+        return DistroConfig::new("debian")
+            .and_then(|distro| distro.with_release(release))
+            .map_err(|error| error.to_string());
+    }
+    if distribution_debian {
+        return Err(disagree());
+    }
     let alpine = config.binary_type.as_deref() == Some("apk")
         || config.recipe_type.as_deref() == Some("apk");
     if alpine {
@@ -1818,7 +1899,11 @@ fn distro_from_buildconfig_identity(
         }
         return Err(disagree());
     }
-    if STEM_ONLY_DISTROS.contains(&named.id()) {
+    if STEM_ONLY_DISTROS.contains(&named.id())
+        || STEM_ONLY_PREFIXES
+            .iter()
+            .any(|prefix| named.id().starts_with(prefix))
+    {
         // No Type/Binarytype proof above: the stem alone
         // proves nothing, as with the Factory stem.
         return Err(disagree());
@@ -2072,6 +2157,30 @@ fn macro_line_name(line: &str) -> Option<&str> {
 /// format other than the recipe's own refuses naming the
 /// mismatch: a buildconfig for another format is not this
 /// build's configuration.
+/// Scheduler project/identity macros a non-spec buildconfig
+/// may carry: consumed by the identity proof, never
+/// travelling to a backend with no macro environment. A
+/// format whose scheduler config carries another such macro
+/// adds it here, not a branch in `buildconfig_settings`.
+const SCHEDULER_IDENTITY_MACROS: &[&str] = &[
+    "_project",
+    "_repository",
+    "_is_this_project",
+    "_is_in_project",
+    "arch_linux",
+    "debian",
+    "debian_version",
+    "vendor",
+    "_vendor",
+    "distribution",
+    "suse_version",
+    "is_opensuse",
+    "leap_version",
+    "sle_version",
+    "fedora",
+    "rhel",
+];
+
 fn buildconfig_settings(
     config: &buildcrab_backends::rpm::buildconfig::BuildConfig,
     arch: &str,
@@ -9387,6 +9496,45 @@ mod tests {
     }
 
     #[test]
+    fn changelog_for_deb_is_a_worker_flag_noop() {
+        // bs_worker passes --changelog unconditionally; stock
+        // ignores it for a deb build, so init passes, the
+        // root is adopted under --clean, and the build
+        // refuses only as unclaimed (no distro identity in
+        // this fixture).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        let recipe = sources.join("demo.dsc");
+        fs::write(
+            &recipe,
+            "Format: 3.0 (native)
+Source: demo
+",
+        )
+        .unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--changelog",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert!(root.join(ENGINE_MARKER).is_file());
+        assert!(!root.join("keep").exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(!log.contains("not supported"), "{log}");
+        assert!(!log.contains("capability"), "{log}");
+    }
+
+    #[test]
     fn baselibs_internal_without_naming_conf_adopts_under_clean() {
         // bs_worker passes --clean --changelog
         // --baselibs-internal unconditionally: with no
@@ -9592,6 +9740,45 @@ mod tests {
         assert!(!root.join(ENGINE_MARKER).exists());
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
         assert!(log.contains("baselibs"), "{log}");
+    }
+
+    #[test]
+    fn baselibs_internal_for_deb_is_a_worker_flag_noop() {
+        // bs_worker passes --baselibs-internal unconditionally; stock
+        // ignores it for a deb build, so init passes, the
+        // root is adopted under --clean, and the build
+        // refuses only as unclaimed (no distro identity in
+        // this fixture).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "stock").unwrap();
+        let sources = dir.path().join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        let recipe = sources.join("demo.dsc");
+        fs::write(
+            &recipe,
+            "Format: 3.0 (native)
+Source: demo
+",
+        )
+        .unwrap();
+        let code = run_args(
+            &[
+                "--clean",
+                "--baselibs-internal",
+                "--root",
+                root.to_str().unwrap(),
+                recipe.to_str().unwrap(),
+            ],
+            dir.path(),
+        );
+        assert_eq!(code, 1);
+        assert!(root.join(ENGINE_MARKER).is_file());
+        assert!(!root.join("keep").exists());
+        let log = fs::read_to_string(root.join(".build.log")).unwrap();
+        assert!(!log.contains("not supported"), "{log}");
+        assert!(!log.contains("capability"), "{log}");
     }
 
     #[cfg(target_os = "linux")]
@@ -10993,6 +11180,114 @@ mod tests {
             let error =
                 resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64").unwrap_err();
             assert!(error.contains("excludebuild"), "{build_type:?}: {error}");
+    fn worker_buildconfig_names_debian_for_dsc() {
+        // Stock Debian prjconf shape: Type dsc, Binarytype
+        // deb, Repotype debian, version macros naming the
+        // release, Order colon pair. The worker spelling
+        // carries no identity in its name; the tuple does.
+        // Macros are consumed as identity and do not travel
+        // as settings to the deb backend.
+        let dir = tempfile::tempdir().unwrap();
+        let dist = dir.path().join(".build.config");
+        let shape = "Type: dsc\nBinaryType: deb\nRepotype: debian\n\
+                     Order: user-setup:base-files\n\
+                     Preinstall: base-passwd\nRunscripts: base-passwd\n\
+                     Required: build-essential\n";
+        fs::write(
+            &dist,
+            format!("{shape}%define debian 13\n%define debian_version 1300\n"),
+        )
+        .unwrap();
+        let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+        let (distro, _) =
+            resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap();
+        assert_eq!(distro.id(), "debian");
+        assert_eq!(distro.release(), Some("13"));
+        assert!(distro.settings().is_empty(), "{distro:?}");
+        // No version macros: a deb derivative shape proves
+        // no Debian release and refuses.
+        fs::write(&dist, shape).unwrap();
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        // Disagreeing version macros refuse.
+        fs::write(
+            &dist,
+            format!("{shape}%define debian 13\n%define debian_version 1200\n"),
+        )
+        .unwrap();
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        // Version macros beside rpm identity refuse.
+        fs::write(
+            &dist,
+            format!(
+                "{shape}%define debian 13\n%define debian_version 1300\n\
+                 Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n"
+            ),
+        )
+        .unwrap();
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        // The debian stem alone proves nothing; with the
+        // tuple it accepts, beside another stem it refuses.
+        let named = dir.path().join("debian.conf");
+        fs::write(&named, shape).unwrap();
+        let args = parse_ok(&["--dist", named.to_str().unwrap()]);
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        fs::write(
+            &named,
+            format!("{shape}%define debian 13\n%define debian_version 1300\n"),
+        )
+        .unwrap();
+        let (distro, _) =
+            resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap();
+        assert_eq!(distro.id(), "debian");
+        let other = dir.path().join("example.conf");
+        fs::write(
+            &other,
+            format!("{shape}%define debian 13\n%define debian_version 1300\n"),
+        )
+        .unwrap();
+        let args = parse_ok(&["--dist", other.to_str().unwrap()]);
+        let error =
+            resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64").unwrap_err();
+        assert!(error.contains("identity"), "{error}");
+        // %distribution cross-checks beside the tuple:
+        // agreeing Debian naming passes, another release
+        // refuses.
+        let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+        for (extra, ok) in [
+            ("%distribution buildcrab:stage2-deb\n", true),
+            ("%distribution Debian 13\n", true),
+            ("%distribution Debian:13\n", true),
+            ("%distribution Debian 12\n", false),
+            ("%distribution Debian:12\n", false),
+        ] {
+            fs::write(
+                &dist,
+                format!("{shape}%define debian 13\n%define debian_version 1300\n{extra}"),
+            )
+            .unwrap();
+            let result = resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64");
+            assert_eq!(result.is_ok(), ok, "{extra}: {result:?}");
+        }
+        // Ubuntu identity macros refuse earlier, in
+        // buildconfig_settings, as unmodelled for the dsc
+        // backend; the identity proof never sees them.
+        for extra in ["%define ubuntu 2404\n", "%define ubuntu_version 2404\n"] {
+            fs::write(
+                &dist,
+                format!("{shape}%define debian 13\n%define debian_version 1300\n{extra}"),
+            )
+            .unwrap();
+            let error = resolve_distro(&args, &env(dir.path()), BuildType::Dsc, None, "x86_64")
+                .unwrap_err();
+            assert!(error.contains("not modelled"), "{extra}: {error}");
         }
     }
 
@@ -11028,6 +11323,28 @@ mod tests {
             // macros stays caller-asserted.
             ("openSUSE:Factory", "Release: 1.1\n", false),
             ("example", "Release: 1.1\n", true),
+            // No Debian tuple proof: every Debian stem
+            // spelling refuses, bare Debian included.
+            ("Debian", "Release: 1.1\n", false),
+            ("debian", "Release: 1.1\n", false),
+            ("Debian:13", "Release: 1.1\n", false),
+            // A noncanonical stem is a named config, never
+            // the worker spelling: no proof names a distro
+            // for it, Debian tuple included.
+            ("Ubuntu 24.04", tumbleweed, false),
+            ("Ubuntu 24.04", leap, false),
+            ("Ubuntu 24.04", "Binarytype: apk\n", false),
+            ("Ubuntu 24.04", "Type: arch\nBinaryType: arch\n", false),
+            (
+                "Ubuntu 24.04",
+                "Type: dsc\nBinaryType: deb\nRepotype: debian\n%define debian 13\n%define debian_version 1300\n",
+                false,
+            ),
+            (
+                ".build",
+                "Type: dsc\nBinaryType: deb\nRepotype: debian\n%define debian 13\n%define debian_version 1300\n",
+                true,
+            ),
             // Contradictory identity macros refuse even beside
             // the full Tumbleweed tuple.
             (
@@ -11272,12 +11589,12 @@ mod tests {
             ),
         ] {
             let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
-            let file = if stem == ".build" {
-                ".build.config"
+            let path = if stem == ".build" {
+                Path::new(".build.config")
             } else {
-                "dist.conf"
+                Path::new("dist.conf")
             };
-            let result = distro_from_buildconfig_identity(stem, Path::new(file), &config);
+            let result = distro_from_buildconfig_identity(stem, path, &config);
             assert_eq!(result.is_ok(), ok, "{stem} {text:?}: {result:?}");
             if !ok {
                 let error = result.unwrap_err();
@@ -11343,14 +11660,25 @@ mod tests {
             ),
         ] {
             let config = parse_buildconfig_for_arch(text, "x86_64").unwrap();
-            let file = if stem == ".build" {
-                ".build.config"
+            let path = if stem == ".build" {
+                Path::new(".build.config")
             } else {
-                "dist.conf"
+                Path::new("dist.conf")
             };
-            let distro = distro_from_buildconfig_identity(stem, Path::new(file), &config).unwrap();
+            let distro = distro_from_buildconfig_identity(stem, path, &config).unwrap();
             assert_eq!(distro.id(), "openSUSE:Leap", "{stem} {text:?}");
             assert_eq!(distro.release(), release, "{stem} {text:?}");
+        }
+        // The worker spelling is the exact filename with its
+        // stem: either half alone refuses beside a full proof.
+        for (stem, path) in [(".build", "dist.conf"), ("Ubuntu 24.04", ".build.config")] {
+            let config = parse_buildconfig_for_arch(
+                "Type: dsc\nBinaryType: deb\nRepotype: debian\n%define debian 13\n%define debian_version 1300\n",
+                "x86_64",
+            )
+            .unwrap();
+            let result = distro_from_buildconfig_identity(stem, Path::new(path), &config);
+            assert!(result.is_err(), "{stem} {path}: {result:?}");
         }
         // The file path still feeds the stem through: a
         // colon-free name beside the Leap tuple disagrees

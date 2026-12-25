@@ -4231,6 +4231,214 @@ def file_digest(path):
     return digest.hexdigest()
 
 
+def _looks_like_tar_block(block):
+    """A first tar block: zero block or valid header checksum."""
+    if len(block) < 512:
+        return False
+    if not any(block[:512]):
+        return True
+    # tarfile's own number-field parser: recognition
+    # must match tarfile acceptance exactly (base-256
+    # signs, whitespace set, empty as zero) or a crafted
+    # header is invisible here and parsed there.
+    try:
+        stored = tarfile.nti(block[148:156])
+    except Exception:
+        return False
+    unsigned = sum(block[:148]) + 8 * 0x20 + sum(block[156:512])
+    signed = sum(
+        byte if byte < 128 else byte - 256
+        for byte in block[:148] + block[156:512]) + 8 * 0x20
+    return stored in (unsigned, signed)
+
+
+def _pax_records(payload):
+    """PAX records by length framing, exact keywords.
+
+    A regex over the payload reads record-shaped text
+    inside a comment/path value as a record tarfile
+    never applies (desyncing the header walk, or
+    false-refusing a clean archive as sparse), so
+    records are walked by their declared lengths
+    exactly as tarfile frames them. Malformed framing
+    returns None: tarfile refuses it before any
+    sparse map parse.
+    """
+    records = []
+    pos = 0
+    while pos < len(payload) and payload[pos] != 0:
+        space = payload.find(b" ", pos)
+        if space < 0 or space - pos > 20 \
+                or not payload[pos:space].isdigit():
+            # tarfile caps the length token at 20
+            # digits; an unbounded int() here would
+            # raise on a crafted token instead of
+            # refusing as malformed framing.
+            return None
+        length = int(payload[pos:space])
+        if length < 5 or pos + length > len(payload) \
+                or payload[pos + length - 1] != 0x0A:
+            return None
+        keyword, equals, value = payload[
+            space + 1:pos + length - 1].partition(b"=")
+        if not keyword or equals != b"=":
+            return None
+        records.append((keyword, value))
+        pos += length
+    return records
+
+
+def _pax_pending_size(records, global_header):
+    """Pending pax size from extended-header records.
+
+    Returns the last size record's value (None when
+    absent), parsed as tarfile parses it: malformed
+    ASCII recalculates as 0, negative refuses. A size
+    record in a global header refuses outright:
+    tarfile copies it into the next extended header
+    and recalculates that member's extent from it,
+    whatever placement or later override, so no
+    pending value here can mirror it. A non-ASCII
+    size value refuses too: tarfile int()s the
+    decoded string (Arabic-Indic digits parse),
+    int(bytes) here would read 0 and desync.
+    """
+    sizes = [value for keyword, value in records or ()
+             if keyword == b"size"]
+    if not sizes:
+        return None
+    if global_header:
+        raise ValueError(
+            "pax global header carries a size record")
+    if not sizes[-1].isascii():
+        raise ValueError("pax size is not ASCII")
+    try:
+        pending = int(sizes[-1])
+    except ValueError:
+        pending = 0
+    if pending < 0:
+        raise ValueError("pax size is negative")
+    return pending
+
+
+def _sparse_record_name(records):
+    """GNU.sparse.name value when sparse records present."""
+    if not records or not any(
+            keyword.startswith(b"GNU.sparse.")
+            for keyword, _ in records):
+        return None
+    names = [value for keyword, value in records
+             if keyword == b"GNU.sparse.name"]
+    return names[-1].decode("utf-8", "surrogateescape") \
+        if names else ""
+
+class _CcacheMetadataTooLarge(Exception):
+    """Extended-header metadata passed its bound."""
+
+
+class _CcacheSparseHeader(Exception):
+    """A sparse-encoded entry, refused at its header."""
+
+    def __init__(self, name):
+        super().__init__(name)
+        self.name = name
+
+
+class _CcacheTarReader:
+    """Seekable reader capping extended-header metadata.
+
+    tarfile materializes a whole PAX/GNU longname/
+    longlink payload (and sparse maps/extensions)
+    before yielding the member it describes, so
+    counting pax_headers after the fact refuses only
+    after the allocation (and longname/longlink never
+    appear there). This reader inspects each 512-byte
+    header block tarfile reads and refuses before the
+    payload is read: a sparse entry at its header, an
+    extended header over the per-header cap (record/
+    field-count parse structures amplify payload
+    bytes, so the cumulative bound alone does not
+    bound one header's parse), or cumulative
+    extended-header sizes over the bound. A PAX
+    payload carrying GNU.sparse records is refused as
+    it is read, before tarfile parses a sparse map
+    from the member data area (shape-counting data
+    blocks cannot tell map blocks from headers).
+    """
+
+    # One extended header legitimately carries a name
+    # (<=1024), linkpath, and scalar fields; 1MiB is
+    # orders past that and bounds record-count parse
+    # amplification to a small transient.
+    MAX_HEADER_BYTES = 1024 * 1024
+
+    def __init__(self, archive_file, limit):
+        self._file = archive_file
+        self._limit = limit
+        self._metadata = 0
+        self._payload_remaining = 0
+        self._payload = bytearray()
+        self.last_header = b""
+
+    def read(self, size=-1):
+        offset = self._file.tell()
+        data = self._file.read(size)
+        if size == 512 and offset % 512 == 0:
+            # Short and empty reads included: a partial
+            # garbage block or a missing terminator is
+            # judged against the zero-block end below.
+            self.last_header = data
+        if self._payload_remaining:
+            chunk = data[:self._payload_remaining]
+            self._payload_remaining -= len(chunk)
+            self._payload += chunk
+            if not self._payload_remaining:
+                name = _sparse_record_name(
+                    _pax_records(bytes(self._payload)))
+                self._payload = bytearray()
+                if name is not None:
+                    raise _CcacheSparseHeader(name)
+            return data
+        if size == 512 and offset % 512 == 0 \
+                and _looks_like_tar_block(data) \
+                and data[156:157] == b"S":
+            raise _CcacheSparseHeader(
+                data[:100].split(b"\x00")[0].decode(
+                    "utf-8", "surrogateescape"))
+        if size == 512 and offset % 512 == 0 \
+                and _looks_like_tar_block(data) \
+                and data[156:157] in b"xgLKX":
+            try:
+                header_size = tarfile.nti(data[124:136])
+            except Exception:
+                header_size = 0
+            if header_size < 0 \
+                    or header_size > self.MAX_HEADER_BYTES:
+                raise _CcacheMetadataTooLarge
+            self._metadata += header_size
+            if self._metadata > self._limit:
+                raise _CcacheMetadataTooLarge
+            if data[156:157] in b"xgX":
+                self._payload_remaining = \
+                    -(-header_size // 512) * 512
+                self._payload = bytearray()
+        return data
+
+    def seek(self, offset, whence=0):
+        self._payload_remaining = 0
+        self._payload = bytearray()
+        return self._file.seek(offset, whence)
+
+    def tell(self):
+        return self._file.tell()
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+
 def ccache_archive_problems(snap):
     """Shape errors in files/_ccache.tar; absent is no problem.
 
@@ -4272,12 +4480,37 @@ def ccache_archive_problems(snap):
             cache_entries = 0
             count = 0
             total_size = 0
-            with tarfile.open(fileobj=archive_file,
-                              mode="r:") as archive:
+            metadata = 0
+            ccache_reader = _CcacheTarReader(
+                archive_file, MAX_EVIDENCE_BYTES)
+            with tarfile.open(
+                    fileobj=ccache_reader,
+                    mode="r:") as archive:
                 for member in archive:
                     count += 1
                     if count > max_entries:
                         return ["_ccache.tar carries too many entries"]
+                    # Extended-header metadata applied per
+                    # member is bounded cumulatively in
+                    # encoded bytes (a global header counts
+                    # once on disk but applies to every
+                    # member); the reader cap bounds the
+                    # on-disk payload before materialization.
+                    # Per-entry overhead is charged too:
+                    # retained dict entries cost an order
+                    # more than their counted bytes.
+                    metadata += sum(
+                        512
+                        + len(key.encode(
+                            "utf-8", "surrogatepass"))
+                        + len(value.encode(
+                            "utf-8", "surrogatepass"))
+                        for key, value
+                        in member.pax_headers.items())
+                    if metadata > MAX_EVIDENCE_BYTES:
+                        return [
+                            "_ccache.tar metadata is over the "
+                            "evidence byte bound"]
                     # Plain/sparse/mode shape first, before
                     # the root-entry skip: a symlink named
                     # ./ is not the stock root directory.
@@ -4361,7 +4594,33 @@ def ccache_archive_problems(snap):
                             f"{name!r}"]
                     elif member.isfile():
                         cache_entries += 1
-    except (OSError, ValueError, tarfile.TarError) as error:
+                # tarfile stops at a non-zero header block
+                # with a bad checksum as if it were the end
+                # of archive; that terminator hides whatever
+                # follows and is unreadable evidence, not a
+                # clean end.
+                if ccache_reader.last_header != b"\x00" * 512:
+                    return ["_ccache.tar ends at an invalid "
+                            "header block"]
+                # What follows the end blocks is record
+                # padding only: non-zero tail bytes are
+                # garbage or a concatenated second archive,
+                # broken evidence like the source path.
+                while True:
+                    tail = archive_file.read(65536)
+                    if not tail:
+                        break
+                    if tail.strip(b"\x00"):
+                        return ["_ccache.tar carries trailing "
+                                "garbage after the archive"]
+    except _CcacheSparseHeader as error:
+        return [f"_ccache.tar entry is sparse-encoded: "
+                f"{error.name!r}"]
+    except _CcacheMetadataTooLarge:
+        return ["_ccache.tar metadata is over the "
+                "evidence byte bound"]
+    except (OSError, ValueError, EOFError, OverflowError,
+            RecursionError, tarfile.TarError) as error:
         return [f"_ccache.tar is not a readable tar: {error!r}"]
     problems = []
     if marker not in (b"sccache", b"sccache\n"):

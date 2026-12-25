@@ -171,6 +171,25 @@ if [ ! -f "$FIXTURE_CONF" ] || [ ! -s "$FIXTURE_CONF" ]; then
     echo "fixture config for backend $FIXTURE_BACKEND not found or empty or not a regular file: $FIXTURE_CONF" >&2
     exit 1
 fi
+# The rpm variant is one identity: a DOD_URL override
+# naming another variant's repository, or a FIXTURE_CONF
+# override whose suse_version names another variant,
+# would provision a project advertising one distro backed
+# by another distro's index and config.
+if [ "$FIXTURE_BACKEND" = rpm ]; then
+    if [ "$DOD_URL" != "$(variant_dod_url "$FIXTURE_VARIANT")" ]; then
+        echo "DOD_URL $DOD_URL diverges from FIXTURE_VARIANT $FIXTURE_VARIANT repository; refusing" >&2
+        exit 1
+    fi
+    case "$FIXTURE_VARIANT" in
+        leap) variant_suse_version=1600 ;;
+        *) variant_suse_version=1699 ;;
+    esac
+    if ! grep -Eq "^%(define )?suse_version $variant_suse_version$" "$FIXTURE_CONF"; then
+        echo "FIXTURE_CONF $FIXTURE_CONF carries no suse_version $variant_suse_version for FIXTURE_VARIANT $FIXTURE_VARIANT; refusing" >&2
+        exit 1
+    fi
+fi
 if [ -n "$FIXTURE_CONF_ADDITIONS" ] \
     && { [ ! -f "$FIXTURE_CONF_ADDITIONS" ] \
         || [ ! -s "$FIXTURE_CONF_ADDITIONS" ]; }; then

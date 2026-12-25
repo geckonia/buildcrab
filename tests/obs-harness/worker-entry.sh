@@ -25,12 +25,13 @@ set -euo pipefail
 
 # The backend/variant/arch identity validates before
 # any worker setup: compose passes FIXTURE_ARCH beside
-# FIXTURE_VARIANT, and a direct compose invocation
-# with an unmodelled arch or unknown variant must
-# refuse here, not register the wrong hostarch
-# silently. The decision is corpus.sh's, shared with
-# run-harness, stand-up, and provision-fixture; an
-# unset arch resolves from the variant.
+# FIXTURE_VARIANT, and a direct compose invocation with
+# an unmodelled arch, unknown variant, or inconsistent
+# pair (leap/aarch64) must refuse here, not register
+# the wrong hostarch silently. The decision is
+# corpus.sh's, shared with run-harness, stand-up, and
+# provision-fixture; an unset arch resolves from the
+# variant.
 worker_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091 # corpus.sh beside this script
 . "$worker_dir/corpus.sh"

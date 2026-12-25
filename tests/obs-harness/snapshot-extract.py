@@ -804,6 +804,7 @@ def normalized_mtree_digest(content, context):
     lines = []
     rows = 0
     dropped_rows = set()
+    payload_rows = set()
     for line in text.splitlines():
         if not line.strip():
             continue
@@ -877,6 +878,10 @@ def normalized_mtree_digest(content, context):
                     f"{context} .MTREE repeats {tokens[0]!r}")
             dropped_rows.add(tokens[0])
             continue
+        if tokens[0] in payload_rows:
+            raise ExtractError(
+                f"{context} .MTREE repeats {tokens[0]!r}")
+        payload_rows.add(tokens[0])
         kept = [token for token in tokens
                 if not token.startswith(
                     ("time=", "uid=", "gid=", "uname=",

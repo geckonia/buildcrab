@@ -43,8 +43,9 @@ native aarch64 host).
 Backends: rpm (the original corpus), deb, arch, and flatpak,
 selected as `run-harness.sh <tier> <backend>` and provisioned
 into one OBS project each (`buildcrab:stage2` for rpm
-Tumbleweed, `buildcrab:stage2-rpm-<variant>` for the other
-rpm variants, `buildcrab:stage2-<backend>` for the rest)
+Tumbleweed, `buildcrab:stage2-rpm-leap` and
+`buildcrab:stage2-rpm-aarch64` for the other rpm variants,
+`buildcrab:stage2-<backend>` for the rest)
 with the same
 package names. The corpus, tiers, projects, recipes, and
 upload files are single-sourced in `corpus.sh`. Apk is

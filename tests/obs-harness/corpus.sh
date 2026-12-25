@@ -329,7 +329,7 @@ validate_fixture_identity() {
         "unsupported FIXTURE_BACKEND '$backend'; refusing" \
         || return 1
     if [ "$(fixture_variant_status "$backend" "$variant")" != ok ]; then
-        echo "FIXTURE_VARIANT must be tumbleweed, leap, or factory-aarch64 for rpm and tumbleweed otherwise: got '$variant' for backend $backend; refusing" >&2
+        echo "FIXTURE_VARIANT $variant is not a modelled variant for backend $backend; refusing" >&2
         return 1
     fi
     [ -n "$arch" ] || arch="$(variant_arch "$variant")"

@@ -192,6 +192,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixture_model
 import obs_model
 import postcheck_model
+import tar_model
 
 # Binaries whose content is compared by shape or presence only.
 SHAPE_ONLY = {"_statistics", "_ccache.tar"}
@@ -216,15 +217,30 @@ SUCCESS_JOBS = {"succeeded"}
 # evidence lives under a snapshot subdirectory of the same
 # name; a binary whose suffix names no format compares by
 # content digest, like any other artifact.
-FORMAT_SUFFIXES = (
-    (".rpm", "rpm"),
-    (".deb", "deb"),
-    (".pkg.tar.zst", "arch"),
-    (".pkg.tar.xz", "arch"),
-    (".pkg.tar.gz", "arch"),
-    (".flatpak", "flatpak"),
+# One descriptor row per binary format: filename suffixes
+# dispatching to it and metadata lines naming the build,
+# not the package, dropped before comparison. Claiming a
+# format adds its row here; the derived tables below are
+# what the checks read.
+FORMAT_DESCRIPTORS = {
+    "rpm": {"suffixes": (".rpm",), "meta_drop": ()},
+    "deb": {"suffixes": (".deb",), "meta_drop": ("Installed-Size:",)},
+    "arch": {
+        "suffixes": (".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz"),
+        "meta_drop": ("builddate =", "packager ="),
+    },
+    "flatpak": {"suffixes": (".flatpak",), "meta_drop": ()},
+}
+FORMAT_SUFFIXES = tuple(
+    (suffix, fmt)
+    for fmt, descriptor in FORMAT_DESCRIPTORS.items()
+    for suffix in descriptor["suffixes"]
 )
-FORMATS = ("rpm", "deb", "arch", "flatpak")
+FORMATS = tuple(FORMAT_DESCRIPTORS)
+META_DROP_PREFIXES = {
+    fmt: descriptor["meta_drop"]
+    for fmt, descriptor in FORMAT_DESCRIPTORS.items()
+}
 # The .PKGINFO comments makepkg writes, naming its own
 # version: build-specific like builddate/packager. Any
 # other #-line is package meta and compares (and must
@@ -237,8 +253,8 @@ ARCH_GENERATED_RE = re.compile(
 # past the cap, is malformed evidence a corpus package
 # cannot carry: diff it instead of comparing or reading it
 # whole into memory.
-MAX_SIZE = 2**63 - 1
-MAX_EVIDENCE_BYTES = 64 * 1024 * 1024
+MAX_SIZE = tar_model.MAX_SIZE
+MAX_EVIDENCE_BYTES = tar_model.MAX_EVIDENCE_BYTES
 PAYLOAD_TYPES = {"f", "d", "l", "h", "p", "c", "b", "s"}
 
 
@@ -396,34 +412,54 @@ FLATPAK_APP_IDS = {
 }
 # Recipe file and _statistics buildtype per backend
 # (corpus.sh backend_recipe; corpus/<backend>.conf Type).
+# One descriptor row per backend: recipe file, _statistics
+# buildtype, OBS project, and auxiliary path project (""
+# where the closure is single-source). Single-sourced in
+# corpus.sh (backend_recipe/backend_project/
+# backend_aux_project, which provision-fixture.sh reads);
+# this copy is drift-checked against it in test-shims.sh.
+# Claiming a backend adds its row here.
+BACKEND_DESCRIPTORS = {
+    "rpm": {
+        "recipe": "{package}.spec",
+        "buildtype": "spec",
+        "project": "buildcrab:stage2",
+        "aux_project": "",
+    },
+    "deb": {
+        "recipe": "{package}_1.0.dsc",
+        "buildtype": "dsc",
+        "project": "buildcrab:stage2-deb",
+        "aux_project": "",
+    },
+    "arch": {
+        "recipe": "PKGBUILD",
+        "buildtype": "arch",
+        "project": "buildcrab:stage2-arch",
+        "aux_project": "buildcrab:stage2-arch-extra",
+    },
+    "flatpak": {
+        "recipe": "flatpak.yaml",
+        "buildtype": "flatpak",
+        "project": "buildcrab:stage2-flatpak",
+        "aux_project": "buildcrab:stage2-flatpak-runtime",
+    },
+}
 BACKEND_RECIPES = {
-    "rpm": "{package}.spec",
-    "deb": "{package}_1.0.dsc",
-    "arch": "PKGBUILD",
-    "flatpak": "flatpak.yaml",
+    backend: descriptor["recipe"]
+    for backend, descriptor in BACKEND_DESCRIPTORS.items()
 }
 BACKEND_BUILDTYPES = {
-    "rpm": "spec",
-    "deb": "dsc",
-    "arch": "arch",
-    "flatpak": "flatpak",
+    backend: descriptor["buildtype"]
+    for backend, descriptor in BACKEND_DESCRIPTORS.items()
 }
 BACKEND_PROJECTS = {
-    "rpm": "buildcrab:stage2",
-    "deb": "buildcrab:stage2-deb",
-    "arch": "buildcrab:stage2-arch",
-    "flatpak": "buildcrab:stage2-flatpak",
+    backend: descriptor["project"]
+    for backend, descriptor in BACKEND_DESCRIPTORS.items()
 }
-# Auxiliary path project per backend, or "" where the
-# closure is single-source. Single-sourced in corpus.sh
-# (backend_aux_project, which provision-fixture.sh reads);
-# this copy is drift-checked against it in test-shims.sh,
-# like BACKEND_PROJECTS against backend_project.
 BACKEND_AUX_PROJECTS = {
-    "rpm": "",
-    "deb": "",
-    "arch": "buildcrab:stage2-arch-extra",
-    "flatpak": "buildcrab:stage2-flatpak-runtime",
+    backend: descriptor["aux_project"]
+    for backend, descriptor in BACKEND_DESCRIPTORS.items()
 }
 EXPECTED_REPOSITORY = "standard"
 EXPECTED_ARCH = "x86_64"

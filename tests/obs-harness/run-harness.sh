@@ -60,13 +60,12 @@
 # and the corpus continues; only failures before any package
 # evidence exists (engine binary, tooling) abort the run.
 #
-# rpm on Tumbleweed x86_64 and arch on Arch Linux x86_64
-# are claimed on this corpus, so their comparisons must
-# stay clean. No deb/flatpak entry is claimed, so the
-# engine refuses those builds at init and
-# their legs report differences as prep evidence. The
-# assertions are the claim gate; they are not weakened to
-# pass on an unclaimed format.
+# The claimed entries (the README status line) are
+# claimed on this corpus, so their comparisons must stay
+# clean. An unclaimed entry is refused by the engine at
+# init and its leg reports differences as prep evidence.
+# The assertions are the claim gate; they are not weakened
+# to pass on an unclaimed format.
 #
 # Every dispatched package gates on a job dispatched for that
 # arm, never on a result a previous run left behind: stand-up
@@ -139,9 +138,12 @@ if ! tier_packages "$BACKEND" "$TIER"; then
 fi
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 BASE_URL="http://127.0.0.1:$FRONTEND_PORT"
-PROJECT="$(backend_project "$BACKEND")"
+VARIANT="${FIXTURE_VARIANT:-tumbleweed}"
+if ! ARCH="$(validate_fixture_identity "$BACKEND" "$VARIANT" "${FIXTURE_ARCH:-}")"; then
+    exit 1
+fi
+PROJECT="$(fixture_project "$BACKEND" "$VARIANT")"
 REPO="standard"
-ARCH="${FIXTURE_ARCH:-x86_64}"
 # Smoke is the quick CI tier: each wait is bounded in minutes,
 # so a stuck scheduler proof fails fast with diagnostics
 # instead of eating the job timeout. The full local tier keeps

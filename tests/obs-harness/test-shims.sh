@@ -1086,7 +1086,28 @@ assert len(job) == 1, f"job timeout lines: {job}"
 job_timeout = int(job[0])
 steps = re.split(r"^      - ", text, flags=re.M)[1:]
 assert steps, "no steps parsed"
-totals = {(leg, path): 0 for leg in ("rpm", "claimed")
+# Matrix descriptor rows: one leg per include row, named
+# by its label; a step condition on matrix.unit or
+# matrix.backend selects the matching legs, anything else
+# matrix-shaped is unmodelled and fails here.
+matrix_rows = []
+for row in re.findall(
+        r"^          - backend: (\S+)\n"
+        r"(?:^            \w+: .*\n)+", text, re.M):
+    matrix_rows.append(row)
+labels = re.findall(r"^            label: (\S+)$", text, re.M)
+units = re.findall(r"^            unit: (\S+)$", text, re.M)
+assert len(matrix_rows) == len(labels) == len(units) >= 1, \
+    f"matrix rows {matrix_rows} labels {labels} units {units}"
+assert len(set(labels)) == len(labels), f"duplicate labels {labels}"
+legs_all = tuple(labels)
+unit_legs = tuple(
+    label for label, unit in zip(labels, units) if unit == "true")
+assert len(unit_legs) == 1, f"unit legs {unit_legs}"
+backend_legs = {}
+for backend, label in zip(matrix_rows, labels):
+    backend_legs.setdefault(backend, []).append(label)
+totals = {(leg, path): 0 for leg in legs_all
           for path in ("success", "failure")}
 for step in steps:
     name = re.search(r"^(?:name|uses): (.+)$", step, re.M).group(1)
@@ -1095,8 +1116,12 @@ for step in steps:
     cap = int(caps[0])
     cond_match = re.search(r"^        if: (.+)$", step, re.M)
     cond = cond_match.group(1) if cond_match else ""
-    if "matrix.backend == 'rpm'" in cond:
-        legs = ("rpm",)
+    backend_cond = re.search(r"matrix\.backend == '(\w+)'", cond)
+    if cond.strip() == "matrix.unit":
+        legs = unit_legs
+    elif backend_cond:
+        legs = tuple(backend_legs.get(backend_cond.group(1), ()))
+        assert legs, f"step {name}: no leg for {cond!r}"
     elif "!matrix.gating" in cond:
         raise AssertionError(
             f"step {name}: report-only leg condition {cond!r}")
@@ -1104,7 +1129,7 @@ for step in steps:
         raise AssertionError(
             f"step {name}: unmodelled leg condition {cond!r}")
     else:
-        legs = ("rpm", "claimed")
+        legs = legs_all
     if "failure()" in cond or "harness.outcome == 'failure'" in cond:
         paths = ("failure",)
     else:
@@ -3401,7 +3426,7 @@ run_driver_case() {
     mkdir -p "$dir/harness/captures" "$dir/bin" "$dir/state"
     cp "$HARNESS_DIR/run-harness.sh" "$HARNESS_DIR/dualrun-compare.py" "$HARNESS_DIR/snapshot-extract.py" \
         "$HARNESS_DIR/obs_model.py" "$HARNESS_DIR/fixture_model.py" \
-        "$HARNESS_DIR/postcheck_model.py" \
+        "$HARNESS_DIR/postcheck_model.py" "$HARNESS_DIR/tar_model.py" \
         "$HARNESS_DIR/engine-grammar.sh" \
         "$HARNESS_DIR/corpus.sh" "$HARNESS_DIR/budget.sh" "$dir/harness/"
     echo 0 > "$dir/state/rebuilds"
@@ -4471,11 +4496,12 @@ workflow = (
 install_rpm = workflow.split("- name: Install rpm", 1)[1]
 assert "if: matrix.backend == 'rpm'" in \
     install_rpm.split("- name:", 1)[0]
-assert 'flatpak) pkgs="flatpak ostree rpm"' in workflow
+assert 'evidence:' in workflow
+assert 'pkgs="${{ matrix.evidence }}"' in workflow
 assert "run-harness.sh smoke ${{ matrix.backend }} engine" in workflow
 assert "report-only" not in workflow
 assert "continue-on-error" not in workflow
-assert "backend_project" in workflow
+assert "fixture_project" in workflow
 assert "backend_aux_project" in workflow
 assert "for proj in buildcrab:stage2" not in workflow
 DRIFTEOF

@@ -407,8 +407,12 @@ validate_fixture_config_identity() {
         local suse_values suse_status=0 suse_value
         # shellcheck disable=SC2016 # awk program, not shell
         suse_values="$(budget_run_bounded 30 awk '
-            /^%suse_version [0-9]+$/ { print $2 }
-            /^%define suse_version [0-9]+$/ { print $3 }
+            $1 == "%suse_version" {
+                print (NF == 2 && $2 ~ /^[0-9]+$/) ? $2 : "invalid"
+            }
+            $1 == "%define" && $2 == "suse_version" {
+                print (NF == 3 && $3 ~ /^[0-9]+$/) ? $3 : "invalid"
+            }
         ' "$FIXTURE_CONF")" || suse_status=$?
         if [ "$suse_status" -ne 0 ]; then
             echo "fixture config identity read failed for directive 'suse_version' in $FIXTURE_CONF (status $suse_status); refusing" >&2

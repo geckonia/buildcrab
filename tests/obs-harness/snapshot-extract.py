@@ -1155,7 +1155,7 @@ def normalized_flatpak_manifest(manifest_bytes):
             manifest_bytes.decode("utf-8", "strict"),
             object_pairs_hook=no_duplicates,
         )
-    except (UnicodeDecodeError, ValueError) as error:
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
         raise ExtractError(
             f"flatpak manifest.json malformed: {error}"
         ) from error
@@ -1176,7 +1176,7 @@ def normalized_flatpak_manifest(manifest_bytes):
             manifest, sort_keys=True, separators=(",", ":"),
             ensure_ascii=False,
         ).encode("utf-8", "strict")
-    except UnicodeEncodeError as error:
+    except (UnicodeEncodeError, RecursionError) as error:
         raise ExtractError(
             f"flatpak manifest.json malformed: {error}"
         ) from error

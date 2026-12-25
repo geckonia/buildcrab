@@ -1928,9 +1928,42 @@ fn resolve_distro(
         // `DistroConfig::release`. The rpm plan honours a
         // template against the concrete request release and
         // refuses it without one.
-        let settings = buildconfig_settings(&config, arch, build_type)
+        let mut settings = buildconfig_settings(&config, arch, build_type)
             .map_err(|message| format!("buildconfig {}: {message}", file.display()))?;
         let mut distro = distro_from_buildconfig_identity(&id, &file, &config)?;
+        // BuildFlags validate through the shared validator
+        // for every non-spec backend (deb, arch, apk,
+        // flatpak): scheduler/publisher flags pass and are
+        // consumed here, excludebuild naming this package
+        // and unknown flags refuse naming the flag, never
+        // silently dropped and never travelling to a
+        // backend that would refuse the setting by key.
+        // Spec buildflags travel to the rpm backend, which
+        // validates them under its richer policy. A type
+        // with no backend slot keeps refusing the setting
+        // below like every other unapplied setting.
+        if build_type != BuildType::Spec && build_type.backend().is_some() {
+            let mut retained = Vec::new();
+            for (key, values) in settings {
+                if key == "buildflags" {
+                    buildcrab_backends::validate_buildflags(
+                        &values,
+                        buildcrab_backends::BuildflagPolicy::scheduler_only(),
+                        buildcrab_backends::BuildflagContext {
+                            package: buildcrab_backends::package_identity(
+                                args.obs_package.as_deref(),
+                                args.disturl.as_deref(),
+                            ),
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|error| format!("buildconfig {}: {error}", file.display()))?;
+                } else {
+                    retained.push((key, values));
+                }
+            }
+            settings = retained;
+        }
         // Settings a non-spec backend applies: arch honours
         // the buildconfig Release template as its pkgrel
         // stamp opt-in. Every other setting refuses rather
@@ -1988,17 +2021,6 @@ fn macro_line_name(line: &str) -> Option<&str> {
         .then_some(name)
 }
 
-/// Buildconfig directives as distro settings: only what the
-/// engine consumes travels. Solver and publishing directives
-/// (Substitute, Prefer, Conflict, FileProvides, RepoURL, ...)
-/// are already reflected in the resolved rpmlist and dispatch
-/// the worker hands over; carrying them would refuse every
-/// real prjconf for data no layer here re-decides. Directives
-/// that change what the build produces and are not modelled
-/// (Target) refuse, and a Type or Binarytype naming a
-/// format other than the recipe's own refuses naming the
-/// mismatch: a buildconfig for another format is not this
-/// build's configuration.
 /// Scheduler project/identity macros a non-spec buildconfig
 /// may carry: consumed by the identity proof, never
 /// travelling to a backend with no macro environment. A
@@ -2021,6 +2043,17 @@ const SCHEDULER_IDENTITY_MACROS: &[&str] = &[
     "rhel",
 ];
 
+/// Buildconfig directives as distro settings: only what the
+/// engine consumes travels. Solver and publishing directives
+/// (Substitute, Prefer, Conflict, FileProvides, RepoURL, ...)
+/// are already reflected in the resolved rpmlist and dispatch
+/// the worker hands over; carrying them would refuse every
+/// real prjconf for data no layer here re-decides. Directives
+/// that change what the build produces and are not modelled
+/// (Target) refuse, and a Type or Binarytype naming a
+/// format other than the recipe's own refuses naming the
+/// mismatch: a buildconfig for another format is not this
+/// build's configuration.
 fn buildconfig_settings(
     config: &buildcrab_backends::rpm::buildconfig::BuildConfig,
     arch: &str,
@@ -5569,12 +5602,6 @@ const CHANGELOG_TRIGGER_EXEMPT_BACKENDS: &[&str] = &["rpm"];
 /// scheduler-generic `--debug` flag requests.
 const DEBUGINFO_BACKENDS: &[&str] = &["rpm", "arch"];
 
-/// Backends where stock drops `--baselibs-internal`
-/// entirely, trigger file or not, so the adapter omits it
-/// instead of forwarding it to refuse at init. Other
-/// non-rpm backends keep the trigger check below.
-const BASELIBS_INTERNAL_DROPPED_BACKENDS: &[&str] = &[];
-
 fn build_request(
     args: &ObsArgs,
     env: &Env,
@@ -5727,9 +5754,7 @@ fn build_request(
     if (args.debuginfo || env.build_debug()?) && DEBUGINFO_BACKENDS.contains(&backend) {
         capabilities.push("debuginfo".to_owned());
     }
-    if let Some(baselibs) = args.baselibs.filter(|baselibs| {
-        !(*baselibs == "baselibs-internal" && BASELIBS_INTERNAL_DROPPED_BACKENDS.contains(&backend))
-    }) {
+    if let Some(baselibs) = args.baselibs {
         // `--baselibs-internal` travels as the request field
         // plus the capability, so the rpm backend generates
         // the modelled packages; `--baselibs` carries the
@@ -6311,11 +6336,11 @@ enum ArtifactStage {
 #[derive(Clone, Copy)]
 enum FlatCollision {
     /// A different source for one destination refuses
-    /// naming it; the same artifact listed twice stages
-    /// once.
+    /// naming it.
     RefuseDifferentSource,
     /// An artifact already at its destination is left in
-    /// place; other collisions copy over in manifest order.
+    /// place (still recorded for chown); other collisions
+    /// copy over in manifest order.
     SkipAlreadyPlaced,
 }
 
@@ -6326,7 +6351,7 @@ const ARTIFACT_STAGES: &[ArtifactStage] = &[
     // collects deb results; two sources for one name refuse.
     ArtifactStage::Flat {
         label: "deb",
-        kinds: &["deb", "changes", "dsc", "buildinfo", "source-tarball"],
+        kinds: &["deb", "changes", "dsc", "source-tarball"],
         dest: "DEBS",
         collision: FlatCollision::RefuseDifferentSource,
     },
@@ -6389,7 +6414,7 @@ fn stage_flat_artifacts(
     dest: &str,
     collision: FlatCollision,
 ) -> Result<(), String> {
-    let mut seen: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
     for artifact in verdict.manifest().artifacts() {
         if !kinds.contains(&artifact.kind()) {
             continue;
@@ -6400,22 +6425,27 @@ fn stage_flat_artifacts(
         let dest_rel = Path::new(TOPDIR).join(dest).join(name);
         match collision {
             FlatCollision::RefuseDifferentSource => {
-                if let Some((_, first)) = seen.iter().find(|(seen_dest, _)| *seen_dest == dest_rel)
-                {
-                    if first != artifact.path() {
-                        return Err(format!(
-                            "{label} artifacts collide staging into {}",
-                            dest_rel.display()
-                        ));
-                    }
-                    // Same artifact listed twice: already
-                    // staged and recorded for chown.
-                    continue;
+                // The manifest forbids a repeated artifact
+                // path, so a repeated destination is always
+                // a different source.
+                if seen.contains(&dest_rel) {
+                    return Err(format!(
+                        "{label} artifacts collide staging into {}",
+                        dest_rel.display()
+                    ));
                 }
-                seen.push((dest_rel.clone(), artifact.path().to_owned()));
+                seen.push(dest_rel.clone());
             }
             FlatCollision::SkipAlreadyPlaced => {
                 if dest_rel == artifact.path() {
+                    // Already placed: no copy, but the
+                    // destination and its parent are still
+                    // recorded for chown like a copied
+                    // artifact.
+                    if let Some(parent) = dest_rel.parent() {
+                        ensure_dir_recorded(root, parent, chown)?;
+                    }
+                    chown.push(root.join(&dest_rel));
                     continue;
                 }
             }
@@ -8684,6 +8714,151 @@ mod tests {
         assert!(leftovers.is_empty(), "temp published/left: {leftovers:?}");
     }
 
+    fn verdict_with_artifacts(artifacts: &[(&str, &str)]) -> Verdict {
+        let manifest = ArtifactManifest::new(
+            artifacts
+                .iter()
+                .map(|(kind, path)| {
+                    ArtifactRef::new(*kind, *path)
+                        .unwrap()
+                        .with_size_bytes(8)
+                        .with_sha256(ARTIFACT_SHA256)
+                        .unwrap()
+                })
+                .collect(),
+            true,
+        )
+        .unwrap();
+        let stages = [Stage::Init, Stage::Build, Stage::Artifacts]
+            .into_iter()
+            .map(|stage| StageResult::succeeded(stage, std::time::Duration::ZERO))
+            .collect();
+        Verdict::success("0.1.0", None, manifest, stages, Vec::new(), None).unwrap()
+    }
+
+    fn write_artifact(root: &Path, path: &str) {
+        let full = root.join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, b"artifact").unwrap();
+    }
+
+    #[test]
+    fn stage_flat_artifacts_deb_and_apk_rows() {
+        // The flat rows stage every kind the deb/apk
+        // backends produce flat by name into DEBS/APKS,
+        // recorded for chown; a kind no row claims stays
+        // where the backend collected it.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let artifacts = [
+            ("deb", "usr/src/packages/BUILD/demo_1.0_amd64.deb"),
+            ("changes", "usr/src/packages/BUILD/demo_1.0_amd64.changes"),
+            ("dsc", "usr/src/packages/BUILD/demo_1.0.dsc"),
+            ("source-tarball", "usr/src/packages/BUILD/demo_1.0.tar.xz"),
+            ("apk", "usr/src/packages/OTHER/x86_64/demo-1.0-r0.apk"),
+            ("apk-index", "usr/src/packages/OTHER/x86_64/APKINDEX.tar.gz"),
+            ("apk-public-key", "home/abuild/.config/abuild/demo.rsa.pub"),
+            ("other", "usr/src/packages/OTHER/demo.log"),
+        ];
+        for (_, path) in artifacts {
+            write_artifact(&root, path);
+        }
+        let verdict = verdict_with_artifacts(&artifacts);
+        let mut chown = Vec::new();
+        stage_artifacts(&root, &verdict, &mut chown).unwrap();
+        for dest in [
+            "DEBS/demo_1.0_amd64.deb",
+            "DEBS/demo_1.0_amd64.changes",
+            "DEBS/demo_1.0.dsc",
+            "DEBS/demo_1.0.tar.xz",
+            "APKS/demo-1.0-r0.apk",
+            "APKS/APKINDEX.tar.gz",
+            "APKS/demo.rsa.pub",
+        ] {
+            let staged = root.join(TOPDIR).join(dest);
+            assert_eq!(fs::read(&staged).unwrap(), b"artifact", "{dest}");
+            assert!(chown.contains(&staged), "{dest} not in {chown:?}");
+        }
+        assert!(
+            chown.contains(&root.join(TOPDIR).join("DEBS")),
+            "DEBS dir not recorded: {chown:?}"
+        );
+        assert!(
+            chown.contains(&root.join(TOPDIR).join("APKS")),
+            "APKS dir not recorded: {chown:?}"
+        );
+        assert!(!root.join(TOPDIR).join("demo.log").exists());
+    }
+
+    #[test]
+    fn stage_flat_deb_collision_refuses_different_source() {
+        // Two deb sources for one DEBS name refuse naming
+        // the destination.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        write_artifact(&root, "usr/src/packages/BUILD/a/demo.deb");
+        write_artifact(&root, "usr/src/packages/BUILD/b/demo.deb");
+        let verdict = verdict_with_artifacts(&[
+            ("deb", "usr/src/packages/BUILD/a/demo.deb"),
+            ("deb", "usr/src/packages/BUILD/b/demo.deb"),
+        ]);
+        let mut chown = Vec::new();
+        let error = stage_artifacts(&root, &verdict, &mut chown).unwrap_err();
+        assert!(error.contains("collide"), "{error}");
+        assert!(error.contains("DEBS"), "{error}");
+    }
+
+    #[test]
+    fn stage_flat_apk_skip_already_placed_records_chown() {
+        // An apk artifact already at APKS/<name> is left in
+        // place -- no copy, so even bytes the manifest
+        // digest would refuse stay -- but it and its parent
+        // are recorded for chown. A different source for
+        // the same name
+        // copies over in manifest order.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let placed = format!("{TOPDIR}/APKS/demo-1.0-r0.apk");
+        let full = root.join(&placed);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, b"placed!!").unwrap();
+        let verdict = verdict_with_artifacts(&[("apk", &placed)]);
+        let mut chown = Vec::new();
+        stage_artifacts(&root, &verdict, &mut chown).unwrap();
+        assert_eq!(fs::read(&full).unwrap(), b"placed!!");
+        assert_eq!(chown.iter().filter(|path| *path == &full).count(), 1);
+        assert!(
+            chown.contains(&root.join(TOPDIR).join("APKS")),
+            "APKS dir not recorded: {chown:?}"
+        );
+        // Copy-over collision: last in manifest order wins.
+        write_artifact(&root, "usr/src/packages/OTHER/a/demo.apk");
+        let second = root.join("usr/src/packages/OTHER/b/demo.apk");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        fs::write(&second, b"artifact").unwrap();
+        let verdict = verdict_with_artifacts(&[
+            ("apk", "usr/src/packages/OTHER/a/demo.apk"),
+            ("apk", "usr/src/packages/OTHER/b/demo.apk"),
+        ]);
+        let mut chown = Vec::new();
+        stage_artifacts(&root, &verdict, &mut chown).unwrap();
+        assert_eq!(
+            fs::read(root.join(TOPDIR).join("APKS/demo.apk")).unwrap(),
+            b"artifact"
+        );
+    }
+
+    #[test]
+    fn stage_flat_missing_source_errors_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let verdict = verdict_with_artifacts(&[("deb", "usr/src/packages/BUILD/demo.deb")]);
+        let mut chown = Vec::new();
+        let error = stage_artifacts(&root, &verdict, &mut chown).unwrap_err();
+        assert!(error.contains("demo.deb"), "{error}");
+        assert!(error.contains("missing"), "{error}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn finish_staging_failure_fails_success_verdict_and_logs_it() {
@@ -10373,6 +10548,60 @@ mod tests {
         let error =
             resolve_distro(&args, &env(dir.path()), BuildType::Arch, None, "x86_64").unwrap_err();
         assert!(error.contains("demo_macro"), "{error}");
+    }
+
+    #[test]
+    fn buildconfig_buildflags_validated_for_non_spec_backends() {
+        // BuildFlags are judged by the shared validator for
+        // every non-spec backend, never silently dropped:
+        // scheduler flags pass and are consumed (no setting
+        // travels), excludebuild naming this package and
+        // unknown flags refuse naming the flag. Arch and
+        // apk carry identity proofs in this layer; deb and
+        // flatpak take the same generic path when their
+        // identity proofs land.
+        let dir = tempfile::tempdir().unwrap();
+        let dist = dir.path().join(".build.config");
+        for (build_type, proof) in [
+            (BuildType::Arch, "Binarytype: arch\n"),
+            (BuildType::Apk, "Binarytype: apk\n"),
+        ] {
+            fs::write(
+                &dist,
+                format!(
+                    "{proof}BuildFlags: genmetaalgo:1\n\
+                     BuildFlags: excludebuild:other\n\
+                     BuildFlags: sbom:spdx\n"
+                ),
+            )
+            .unwrap();
+            let args = parse_ok(&["--dist", dist.to_str().unwrap(), "--obs-package", "demo"]);
+            let (distro, _) =
+                resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64").unwrap();
+            assert!(distro.settings().is_empty(), "{build_type:?} {distro:?}");
+            for flags in [
+                "BuildFlags: excludebuild:demo\n",
+                "BuildFlags: excludebuild:demo:flavor\n",
+                "BuildFlags: frobnicate:secret-value\n",
+                "BuildFlags: useccache:demo\n",
+            ] {
+                fs::write(&dist, format!("{proof}{flags}")).unwrap();
+                let error = resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64")
+                    .unwrap_err();
+                assert!(
+                    error.contains("buildflag"),
+                    "{build_type:?} {flags}: {error}"
+                );
+                assert!(!error.contains("secret"), "{error}");
+            }
+            // Unknown identity cannot prove excludebuild
+            // names another package.
+            fs::write(&dist, format!("{proof}BuildFlags: excludebuild:other\n")).unwrap();
+            let args = parse_ok(&["--dist", dist.to_str().unwrap()]);
+            let error =
+                resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64").unwrap_err();
+            assert!(error.contains("excludebuild"), "{build_type:?}: {error}");
+        }
     }
 
     #[test]

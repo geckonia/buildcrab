@@ -1097,8 +1097,13 @@ for row in re.findall(
     matrix_rows.append(row)
 labels = re.findall(r"^            label: (\S+)$", text, re.M)
 units = re.findall(r"^            unit: (\S+)$", text, re.M)
-assert len(matrix_rows) == len(labels) == len(units) >= 1, \
-    f"matrix rows {matrix_rows} labels {labels} units {units}"
+variants = re.findall(r"^            variant: (\S+)$", text, re.M)
+evidence = re.findall(r"^            evidence: (\S+)$", text, re.M)
+dod_urls = re.findall(r"^            dod_url: (\S+)$", text, re.M)
+assert len(matrix_rows) == len(labels) == len(units) \
+    == len(variants) == len(evidence) == len(dod_urls) >= 1, \
+    f"matrix rows {matrix_rows} labels {labels} units {units} " \
+    f"variants {variants} evidence {evidence} dod {dod_urls}"
 assert len(set(labels)) == len(labels), f"duplicate labels {labels}"
 legs_all = tuple(labels)
 unit_legs = tuple(
@@ -2401,8 +2406,16 @@ for exact_case in extra-flavor duplicate-flavor junk-multibuild \
     set -e
     [ "$bad_code" -ne 0 ] \
         || fail_test "$exact_case provision succeeded"
-    grep -qF "$exact_path" "$tmp/prov-exact-$exact_case.out" \
-        || fail_test "$exact_case failure does not name its path: $(cat "$tmp/prov-exact-$exact_case.out")"
+    if [ "$exact_case" = bad-arch ]; then
+        # The fixture identity validator refuses the
+        # unmodelled arch by name before the model probe.
+        grep -qF "unmodelled FIXTURE_ARCH banana" \
+            "$tmp/prov-exact-$exact_case.out" \
+            || fail_test "bad-arch failure does not name the arch: $(cat "$tmp/prov-exact-$exact_case.out")"
+    else
+        grep -qF "$exact_path" "$tmp/prov-exact-$exact_case.out" \
+            || fail_test "$exact_case failure does not name its path: $(cat "$tmp/prov-exact-$exact_case.out")"
+    fi
     [ ! -e "$tmp/prov-exact-$exact_case/count" ] \
         || fail_test "$exact_case provision sent requests before failing"
     [ ! -e "$tmp/lua-marker" ] \
@@ -4431,6 +4444,35 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(backend_aux_project flatpak)" = "buildcrab:stage2-flatpak-runtime" ] || exit 1
     ! backend_aux_project apk || exit 1
     ! backend_aux_project bogus || exit 1
+    # Fixture identity: tumbleweed is the modelled variant
+    # for every backend, arch-orthogonal over the modelled
+    # binary arches (FIXTURE_ARCH=aarch64 was accepted
+    # before variants and stays accepted); an unknown
+    # variant, an unmodelled arch, and noarch/src refuse.
+    for backend in rpm deb arch flatpak; do
+        [ "$(fixture_variant_status "$backend" tumbleweed)" = ok ] || exit 1
+        [ "$(fixture_variant_status "$backend" banana)" = unknown ] || exit 1
+        [ "$(validate_fixture_identity "$backend" tumbleweed)" = x86_64 ] || exit 1
+        [ "$(validate_fixture_identity "$backend" tumbleweed aarch64)" = aarch64 ] || exit 1
+        [ "$(fixture_project "$backend" tumbleweed)" = "$(backend_project "$backend")" ] || exit 1
+        ! validate_fixture_identity "$backend" banana x86_64 2>/dev/null || exit 1
+        ! fixture_project "$backend" banana 2>/dev/null || exit 1
+    done
+    [ "$(variant_arch tumbleweed)" = x86_64 ] || exit 1
+    ! variant_arch banana || exit 1
+    for arch in x86_64 aarch64 i586 armv7l ppc64le s390x riscv64 loongarch64; do
+        modelled_binary_arch "$arch" || exit 1
+        variant_arch_allowed tumbleweed "$arch" || exit 1
+    done
+    for arch in noarch src banana ""; do
+        ! modelled_binary_arch "$arch" || exit 1
+        ! variant_arch_allowed tumbleweed "$arch" || exit 1
+        ! variant_arch_allowed banana x86_64 || exit 1
+    done
+    ! validate_fixture_identity deb tumbleweed banana 2>/dev/null || exit 1
+    ! validate_fixture_identity deb tumbleweed noarch 2>/dev/null || exit 1
+    ! validate_fixture_identity deb tumbleweed 'x86_64;evil' 2>/dev/null || exit 1
+    ! validate_fixture_identity apk tumbleweed x86_64 2>/dev/null || exit 1
     [ "$(backend_recipe rpm buildcrab-hello)" = "buildcrab-hello.spec" ] || exit 1
     [ "$(backend_recipe rpm buildcrab-flavor:extra)" = "buildcrab-flavor.spec" ] || exit 1
     [ "$(corpus_expected_result buildcrab-flavor:extra)" = succeeded ] || exit 1
@@ -4496,9 +4538,119 @@ workflow = (
 install_rpm = workflow.split("- name: Install rpm", 1)[1]
 assert "if: matrix.backend == 'rpm'" in \
     install_rpm.split("- name:", 1)[0]
-assert 'evidence:' in workflow
 assert 'pkgs="${{ matrix.evidence }}"' in workflow
+# The install step itself fails closed on empty evidence:
+# an empty pkgs list installs nothing and must not pass
+# on tools the runner image happens to carry.
+assert 'if [ -z "$pkgs" ]; then' in workflow
+assert "matrix.evidence is empty" in workflow
 assert "run-harness.sh smoke ${{ matrix.backend }} engine" in workflow
+assert "FIXTURE_VARIANT: ${{ matrix.variant }}" in workflow
+# The matrix rows are modelled whole, values included:
+# exactly the claimed legs, each field exactly once in
+# descriptor order, evidence naming the snapshot tools
+# the leg installs, dod_url the repository it serves
+# (empty: provisioner defaults). Empty or wrong evidence,
+# a wrong variant, or a drifted dod_url fails here, not
+# as missing evidence tools mid-leg. Claiming an entry
+# adds its row here and in the workflow together.
+import re as _re
+_rows = []
+for _chunk in _re.split(r"^          - backend: ", workflow,
+                        flags=_re.M)[1:]:
+    _lines = _chunk.splitlines()
+    _row = {"backend": _lines[0].strip()}
+    for _line in _lines[1:]:
+        _field = _re.match(r"^            (\w+): (.*)$", _line)
+        if _field is None:
+            break
+        assert _field.group(1) not in _row, _row
+        _value = _field.group(2).strip()
+        _row[_field.group(1)] = "" if _value == '""' else _value
+    _rows.append(_row)
+assert [list(_row) for _row in _rows] == [
+    ["backend", "variant", "label", "unit", "evidence",
+     "dod_url"]] * len(_rows), _rows
+assert _rows == [
+    {"backend": "rpm", "variant": "tumbleweed",
+     "label": "rpm", "unit": "true", "evidence": "rpm",
+     "dod_url":
+         "https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/"},
+    {"backend": "arch", "variant": "tumbleweed",
+     "label": "arch", "unit": "false", "evidence": "zstd",
+     "dod_url": ""},
+], _rows
+for _row in _rows:
+    assert _row["evidence"].split(), _row
+    for _tool in _row["evidence"].split():
+        assert _re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", _tool), _row
+    assert _row["dod_url"] == "" or (
+        _row["dod_url"].startswith("https://")
+        and _row["dod_url"].endswith("/")), _row
+    _status = subprocess.run(
+        ["bash", "-c",
+         '. "$1/corpus.sh"; fixture_variant_status "$2" "$3"',
+         "drift", str(harness), _row["backend"],
+         _row["variant"]],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert _status == "ok", _row
+# The comparator's fixture-variant mirror agrees with
+# corpus.sh on every backend/variant/arch decision, and
+# the modelled binary arch domain agrees with
+# fixture_model: a variant or arch added on one side
+# only fails here.
+import fixture_model as _fm
+for _backend in ("rpm", "deb", "arch", "flatpak", "apk"):
+    for _variant in ("tumbleweed", "banana"):
+        _status = subprocess.run(
+            ["bash", "-c",
+             '. "$1/corpus.sh"; fixture_variant_status "$2" "$3"',
+             "drift", str(harness), _backend, _variant],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        _mirror = (
+            _variant in compare.FIXTURE_VARIANTS
+            and _backend in
+            compare.FIXTURE_VARIANTS[_variant]["backends"])
+        assert (_status == "ok") == _mirror, (_backend, _variant)
+for _variant, _row in compare.FIXTURE_VARIANTS.items():
+    _default = subprocess.run(
+        ["bash", "-c",
+         '. "$1/corpus.sh"; variant_arch "$2"',
+         "drift", str(harness), _variant],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert _default == _row["default_arch"], _variant
+for _arch in sorted(_fm.MODELLED_ARCHES) + ["src", "banana", ""]:
+    _shell = subprocess.run(
+        ["bash", "-c",
+         '. "$1/corpus.sh"; '
+         'validate_fixture_identity deb tumbleweed "$2"',
+         "drift", str(harness), _arch],
+        capture_output=True, text=True)
+    _resolved, _refusal = compare.resolve_fixture_arch(
+        "deb", "tumbleweed", _arch)
+    assert (_shell.returncode == 0) == (_refusal is None), _arch
+    if _refusal is None:
+        assert _shell.stdout.strip() == _resolved, _arch
+# Every identity caller routes through the validator and
+# the resolved identity propagates: no caller re-defaults
+# variant or arch, and none reads the backend project
+# bypassing the variant.
+for _script in ("run-harness.sh", "stand-up.sh",
+                "provision-fixture.sh"):
+    _text = (harness / _script).read_text()
+    assert "validate_fixture_identity" in _text, _script
+    assert "fixture_project" in _text, _script
+    assert 'backend_project "$FIXTURE_BACKEND"' not in _text, _script
+    assert 'backend_project "$BACKEND"' not in _text, _script
+_driver = (harness / "run-harness.sh").read_text()
+assert _driver.count('FIXTURE_VARIANT="$VARIANT"') >= 3
+assert _driver.count('FIXTURE_ARCH="$ARCH"') >= 3
+_standup = (harness / "stand-up.sh").read_text()
+assert 'FIXTURE_VARIANT="$FIXTURE_VARIANT"' in _standup
+assert 'FIXTURE_ARCH="$ARCH"' in _standup
 assert "report-only" not in workflow
 assert "continue-on-error" not in workflow
 assert "fixture_project" in workflow
@@ -6198,6 +6350,44 @@ if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
 fi
 grep -q "no harness dimension" "$tmp/apk-provision.out" \
     || fail_test "provision-fixture apk refusal does not name the missing dimension"
+# An unknown fixture variant refuses at every entry point
+# before provisioning, never silently the tumbleweed
+# identity; an unmodelled arch refuses the same way.
+if FIXTURE_VARIANT=banana bash "$HARNESS_DIR/run-harness.sh" \
+    smoke deb >"$tmp/banana-driver.out" 2>&1; then
+    fail_test "run-harness accepted FIXTURE_VARIANT=banana"
+fi
+grep -q "FIXTURE_VARIANT banana is not a modelled variant" \
+    "$tmp/banana-driver.out" \
+    || fail_test "run-harness banana refusal unnamed"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb FIXTURE_VARIANT=banana \
+    bash "$HARNESS_DIR/provision-fixture.sh" \
+    >"$tmp/banana-provision.out" 2>&1; then
+    fail_test "provision-fixture accepted FIXTURE_VARIANT=banana"
+fi
+grep -q "FIXTURE_VARIANT banana is not a modelled variant" \
+    "$tmp/banana-provision.out" \
+    || fail_test "provision-fixture banana refusal unnamed"
+rm -rf "$tmp/standup-state"
+if GEECTL_DIR=/nonexistent HARNESS_STATE="$tmp/standup-state" \
+    FIXTURE_BACKEND=deb FIXTURE_VARIANT=banana \
+    bash "$HARNESS_DIR/stand-up.sh" >"$tmp/banana-standup.out" 2>&1; then
+    fail_test "stand-up accepted FIXTURE_VARIANT=banana"
+fi
+grep -q "FIXTURE_VARIANT banana is not a modelled variant" \
+    "$tmp/banana-standup.out" \
+    || fail_test "stand-up banana refusal unnamed"
+[ ! -e "$tmp/standup-state" ] \
+    || fail_test "stand-up provisioned state before refusing banana variant"
+if GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb FIXTURE_ARCH=banana \
+    bash "$HARNESS_DIR/provision-fixture.sh" \
+    >"$tmp/banana-arch.out" 2>&1; then
+    fail_test "provision-fixture accepted FIXTURE_ARCH=banana"
+fi
+grep -q "unmodelled FIXTURE_ARCH banana" "$tmp/banana-arch.out" \
+    || fail_test "provision-fixture banana arch refusal unnamed"
 # Stand-up refuses apk, a bogus backend, and a bogus tier
 # before provisioning anything: no state directory is even
 # created, and the refusal names the missing dimension.

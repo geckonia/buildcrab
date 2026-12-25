@@ -128,6 +128,306 @@ pub(crate) fn validate_metadata(request: &BuildRequest) -> Result<(), BackendErr
     Ok(())
 }
 
+/// The OBS package identity for package-scoped buildflags:
+/// the package the caller named (`--obs-package` / request
+/// metadata), else the package the scheduler stamped into
+/// the disturl tail
+/// (`obs://host/project/repository/<srcmd5>-<package>`).
+/// The recipe stem is never identity: a flavor spec stem
+/// differs from the OBS package name. Unknown identity is
+/// `None` and package-scoped flags refuse on it, in the
+/// direction each flag's semantics demand.
+pub fn package_identity<'a>(package: Option<&'a str>, disturl: Option<&'a str>) -> Option<&'a str> {
+    if let Some(package) = package {
+        return Some(package);
+    }
+    let tail = disturl?.rsplit('/').next()?;
+    let (srcmd5, package) = tail.split_once('-')?;
+    if srcmd5.len() == 32 && srcmd5.chars().all(|c| c.is_ascii_hexdigit()) && !package.is_empty() {
+        Some(package)
+    } else {
+        None
+    }
+}
+
+/// What a backend honours beyond the scheduler/publisher
+/// buildflags every backend passes. The rpm backend
+/// honours changelog timestamps, `useccache` through the
+/// sccache request field, and `maxjobs` against the jobs
+/// field; a backend honouring none of those (deb, arch,
+/// apk, flatpak in the OBS adapter) takes
+/// [`BuildflagPolicy::scheduler_only`], where a flag that
+/// would change what the build produces refuses naming
+/// it instead of dropping silently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildflagPolicy {
+    /// `changelogfulltimestamps` is honoured (rpm stamps
+    /// the changelog heading form it selects).
+    pub changelog_full_timestamps: bool,
+    /// `useccache` applying to this package is honoured
+    /// through sccache; otherwise it refuses when it
+    /// applies (or identity is unknown, so it may apply).
+    pub useccache_through_sccache: bool,
+    /// `maxjobs` is honoured against the jobs field.
+    pub maxjobs: bool,
+    /// `excludebuild:<package>:<flavor>` naming this
+    /// package with a flavor does not exclude this build
+    /// (the rpm reading); otherwise the first segment
+    /// naming this package refuses.
+    pub excludebuild_flavor_scoped: bool,
+}
+
+impl BuildflagPolicy {
+    /// The rpm backend's honoured set.
+    pub const fn rpm() -> Self {
+        Self {
+            changelog_full_timestamps: true,
+            useccache_through_sccache: true,
+            maxjobs: true,
+            excludebuild_flavor_scoped: true,
+        }
+    }
+
+    /// Scheduler/publisher flags only: everything that
+    /// changes what the build produces refuses.
+    pub const fn scheduler_only() -> Self {
+        Self {
+            changelog_full_timestamps: false,
+            useccache_through_sccache: false,
+            maxjobs: false,
+            excludebuild_flavor_scoped: false,
+        }
+    }
+}
+
+/// The request facts buildflag validation judges against.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BuildflagContext<'a> {
+    /// Package identity from [`package_identity`].
+    pub package: Option<&'a str>,
+    /// Sccache is enabled for this build.
+    pub sccache_enabled: bool,
+    /// The jobs field, for `maxjobs`.
+    pub jobs: Option<u32>,
+    /// Changelog text travels with the request, for
+    /// `changelogfulltimestamps`.
+    pub changelog_present: bool,
+}
+
+/// Buildflags the plan honours, shared by every backend
+/// and the OBS adapter: scheduler/publisher-decided flags
+/// (already reflected in the dispatch, the resolved
+/// dependency set, or a later publishing/signing stage)
+/// pass; flags honoured through another request field
+/// pass only when that field carries them and the policy
+/// honours them; anything that changes what the build
+/// produces, and every unknown flag, refuses naming the
+/// flag instead of building claimed with different
+/// semantics. Package-scoped flags resolve identity
+/// through [`package_identity`]: `excludebuild` refuses
+/// unknown identity outright, while `useccache` under the
+/// rpm policy treats unknown identity as applying and so
+/// requires sccache enabled — both fail closed, in the
+/// direction each flag's semantics demand. The refused
+/// value is never echoed.
+pub fn validate_buildflags(
+    values: &[String],
+    policy: BuildflagPolicy,
+    context: BuildflagContext<'_>,
+) -> Result<(), BackendError> {
+    let mut full_timestamps: Option<&str> = None;
+    let mut ccache_type: Option<&str> = None;
+    let mut useccache_applies = false;
+    for flag in values {
+        let (name, value) = match flag.split_once(':') {
+            Some((name, value)) => (name, Some(value)),
+            None => (flag.as_str(), None),
+        };
+        // A known name with a malformed value is not honoured:
+        // the value shape is part of the flag, so an empty
+        // argument, a non-numeric numeric flag, or a value on
+        // a bare flag refuses like an unknown flag.
+        let numeric = value
+            .is_some_and(|value| !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()));
+        let argument = value.is_some_and(|value| !value.is_empty());
+        let honoured = match name {
+            "changelogfulltimestamps" if policy.changelog_full_timestamps => {
+                full_timestamps = Some(value.unwrap_or("1"));
+                matches!(value, None | Some("0" | "1"))
+            }
+            // Decided before dispatch or after the build:
+            // meta generation, build exclusion, VM filesystem,
+            // publisher diff, signing flavor, worker idle
+            // limit, and docker-recipe arguments change
+            // nothing the backend produces here.
+            "genmetaalgo" | "logidlelimit" => numeric,
+            // excludebuild naming this package excludes it
+            // from this repository/arch: building it claimed
+            // would contradict the prjconf. Naming another
+            // package does not apply here; unknown identity
+            // refuses rather than guessing.
+            "excludebuild" => {
+                if policy.excludebuild_flavor_scoped {
+                    argument
+                        && context
+                            .package
+                            .is_some_and(|package| value != Some(package))
+                } else {
+                    let well_formed = value
+                        .is_some_and(|value| value.split(':').all(|segment| !segment.is_empty()));
+                    let named = value.and_then(|value| value.split(':').next());
+                    well_formed
+                        && context
+                            .package
+                            .is_some_and(|package| named != Some(package))
+                }
+            }
+            "vmfstype" | "vmfsoptions" | "signflavor" | "dockerarg" => argument,
+            "obsgendiff" => matches!(value, None | Some("0" | "1")),
+            // SBOM files for a repository are generated
+            // by the publisher, and onlydirectrepos constrains
+            // product composition; neither changes what
+            // the backend produces for this recipe.
+            "sbom" => matches!(value, Some("spdx" | "cyclonedx")),
+            "productcompose-onlydirectrepos" => value.is_none(),
+            // setvcs asks the scheduler to set the vcs stamp,
+            // consumed as the %vcs macro when present; with no
+            // stamp there is nothing to define, as stock.
+            "setvcs" => value.is_none(),
+            // ccachetype selects the cache the scheduler
+            // dispatch carries for useccache packages. It is
+            // judged after the loop against whether useccache
+            // applies here: a non-sccache type for this
+            // package refuses, for another package it changes
+            // nothing in this build.
+            "ccachetype" => {
+                let well_formed = argument
+                    && value.is_some_and(|value| {
+                        !value.contains(':')
+                            && value
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    });
+                if well_formed {
+                    match ccache_type {
+                        Some(existing) if Some(existing) != value => {
+                            return Err(BackendError::Unsupported(
+                                "buildflag ccachetype is not supported by this backend; \
+                                 refusing instead of dropping it"
+                                    .into(),
+                            ));
+                        }
+                        _ => ccache_type = value,
+                    }
+                }
+                well_formed
+            }
+            "useccache" => {
+                // `useccache:<package>[:<flavor>]`: the package
+                // is the first segment only; a flavor named
+                // like this package does not make another
+                // package's flag apply here.
+                let well_formed = value.is_none_or(|value| {
+                    let mut segments = value.split(':');
+                    segments.next().is_some_and(|package| !package.is_empty())
+                        && segments.all(|segment| !segment.is_empty())
+                });
+                if policy.useccache_through_sccache {
+                    let applies = match value {
+                        None => true,
+                        Some(value) => {
+                            let named = value.split(':').next().unwrap_or_default();
+                            context.package.is_none_or(|package| named == package)
+                        }
+                    };
+                    if well_formed && applies {
+                        useccache_applies = true;
+                    }
+                    well_formed && (!applies || context.sccache_enabled)
+                } else {
+                    // No sccache honoured here: the flag
+                    // passes only naming another package,
+                    // with known identity proving it.
+                    let named = value.and_then(|value| value.split(':').next());
+                    well_formed
+                        && value.is_some()
+                        && context
+                            .package
+                            .is_some_and(|package| named != Some(package))
+                }
+            }
+            "maxjobs" if policy.maxjobs => value
+                .and_then(|value| value.parse::<u32>().ok())
+                .is_some_and(|max| context.jobs.is_some_and(|jobs| jobs <= max)),
+            _ => false,
+        };
+        if !honoured {
+            // The flag name is echoed only in its identifier
+            // form; a value carrying anything else is refused
+            // without echo.
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(BackendError::Unsupported(format!(
+                    "buildflag {name} is not supported by this backend; refusing \
+                     instead of dropping it"
+                )));
+            }
+            return Err(BackendError::Unsupported(
+                "a buildflag value is not supported by this backend; refusing \
+                 instead of dropping it"
+                    .into(),
+            ));
+        }
+    }
+    if useccache_applies
+        && let Some(cache_type) = ccache_type
+        && cache_type != "sccache"
+    {
+        return Err(BackendError::Unsupported(
+            "buildflag ccachetype is not supported by this backend; refusing \
+             instead of dropping it"
+                .into(),
+        ));
+    }
+    if full_timestamps == Some("1") && context.changelog_present {
+        return Err(BackendError::Unsupported(
+            "buildflag changelogfulltimestamps is not supported; refusing \
+             instead of stamping a different changelog heading form"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The modelled scheduler release: the concrete counter
+/// shape OBS substitutes for `<CI_CNT>.<B_CNT>` — digit
+/// segments joined by single dots. Anything else (a
+/// template, a hyphen, an underscore) refuses naming the
+/// release, at init and again in declare/plan. Shared by
+/// the backends stamping or accepting the counter
+/// unstamped (deb, apk); `label` names the backend in the
+/// refusal.
+pub fn validate_scheduler_release(release: Option<&str>, label: &str) -> Result<(), BackendError> {
+    match release {
+        None => Ok(()),
+        Some(release)
+            if !release.is_empty()
+                && release.split('.').all(|segment| {
+                    !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit())
+                }) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(BackendError::Unsupported(format!(
+            "{label} release stamp is not a modelled scheduler counter \
+             (digit segments joined by dots)"
+        ))),
+    }
+}
+
 /// Whether a concrete release matches a buildconfig Release
 /// template: `<CI_CNT>`/`<B_CNT>` placeholders consume digit
 /// runs, every other character is literal. Any other
@@ -484,6 +784,125 @@ mod tests {
             assert!(fields.contains(&"sccache_store"), "{fields:?}");
             assert!(fields.contains(&"sccache_create_archive"), "{fields:?}");
         }
+    }
+
+    #[test]
+    fn buildflag_policies_fail_closed_per_backend() {
+        let flags = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let known = BuildflagContext {
+            package: Some("demo"),
+            sccache_enabled: true,
+            jobs: Some(4),
+            changelog_present: false,
+        };
+        let unknown = BuildflagContext {
+            package: None,
+            ..known
+        };
+        // Scheduler/publisher flags pass under both policies.
+        for policy in [BuildflagPolicy::rpm(), BuildflagPolicy::scheduler_only()] {
+            assert!(
+                validate_buildflags(
+                    &flags(&[
+                        "genmetaalgo:1",
+                        "vmfstype:ext4",
+                        "sbom:spdx",
+                        "setvcs",
+                        "excludebuild:other",
+                        "excludebuild:other:flavor",
+                        "useccache:other:flavor",
+                        "ccachetype:sccache",
+                    ]),
+                    policy,
+                    known,
+                )
+                .is_ok(),
+                "{policy:?}"
+            );
+            // Unknown, malformed, and this-package exclusion
+            // refuse under both, without echoing the value.
+            for flag in [
+                "frobnicate:secret-value",
+                "genmetaalgo:",
+                "excludebuild:demo",
+                "excludebuild:",
+                "ccachetype:a:b",
+            ] {
+                let error = validate_buildflags(&flags(&[flag]), policy, known).unwrap_err();
+                assert!(!error.to_string().contains("secret"), "{error}");
+            }
+            assert!(validate_buildflags(&flags(&["excludebuild:other"]), policy, unknown).is_err());
+            assert!(
+                validate_buildflags(
+                    &flags(&["ccachetype:sccache", "ccachetype:ccache"]),
+                    policy,
+                    known,
+                )
+                .is_err()
+            );
+        }
+        // Rpm-only honoured set.
+        let rpm = BuildflagPolicy::rpm();
+        assert!(validate_buildflags(&flags(&["useccache:demo"]), rpm, known).is_ok());
+        assert!(validate_buildflags(&flags(&["useccache"]), rpm, unknown).is_ok());
+        assert!(validate_buildflags(&flags(&["maxjobs:4"]), rpm, known).is_ok());
+        assert!(validate_buildflags(&flags(&["maxjobs:2"]), rpm, known).is_err());
+        assert!(validate_buildflags(&flags(&["changelogfulltimestamps:1"]), rpm, known).is_ok());
+        assert!(
+            validate_buildflags(
+                &flags(&["changelogfulltimestamps:1"]),
+                rpm,
+                BuildflagContext {
+                    changelog_present: true,
+                    ..known
+                },
+            )
+            .is_err()
+        );
+        // Flavor-scoped exclusion is the rpm reading only.
+        assert!(validate_buildflags(&flags(&["excludebuild:demo:flavor"]), rpm, known).is_ok());
+        // Scheduler-only: applying useccache, maxjobs, and
+        // changelog timestamps refuse; unknown identity
+        // cannot prove useccache names another package.
+        let scheduler = BuildflagPolicy::scheduler_only();
+        for flag in [
+            "useccache:demo",
+            "useccache",
+            "maxjobs:4",
+            "changelogfulltimestamps:1",
+            "excludebuild:demo:flavor",
+        ] {
+            assert!(
+                validate_buildflags(&flags(&[flag]), scheduler, known).is_err(),
+                "{flag}"
+            );
+        }
+        assert!(validate_buildflags(&flags(&["useccache:other"]), scheduler, unknown).is_err());
+        // Package identity: named package wins, disturl tail
+        // needs the srcmd5 shape, recipe stem never counts.
+        assert_eq!(package_identity(Some("demo"), None), Some("demo"));
+        assert_eq!(
+            package_identity(
+                None,
+                Some("obs://host/proj/repo/0123456789abcdef0123456789abcdef-demo")
+            ),
+            Some("demo")
+        );
+        assert_eq!(
+            package_identity(None, Some("obs://host/proj/repo/demo")),
+            None
+        );
+        assert_eq!(package_identity(None, None), None);
+        // Scheduler release counter shape, labelled.
+        assert!(validate_scheduler_release(None, "deb").is_ok());
+        assert!(validate_scheduler_release(Some("1.2"), "apk").is_ok());
+        let error = validate_scheduler_release(Some("1-2"), "deb").unwrap_err();
+        assert!(error.to_string().contains("deb release stamp"), "{error}");
     }
 
     #[test]

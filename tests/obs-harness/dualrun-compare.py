@@ -166,7 +166,11 @@ any other terminal result is a difference, never parity.
 The backend is FIXTURE_BACKEND (rpm default; deb/arch/
 flatpak select the corpus project and format evidence);
 apk has no harness dimension yet (#60) and is refused.
-FIXTURE_ARCH selects the arch.
+FIXTURE_VARIANT (tumbleweed default) and FIXTURE_ARCH
+select the fixture identity, validated against the
+corpus.sh fixture-variant table mirror below: an unknown
+variant, or an arch the variant does not allow, refuses
+instead of comparing against the tumbleweed identity.
 
 Usage: dualrun-compare.py <stock-snapshot> <engine-snapshot>
 Exit 0 when clean, 1 with one `dualrun: <package>: ...` line per
@@ -463,6 +467,43 @@ BACKEND_AUX_PROJECTS = {
 }
 EXPECTED_REPOSITORY = "standard"
 EXPECTED_ARCH = "x86_64"
+# The fixture-variant identity table, mirroring corpus.sh
+# (fixture_variant_status/variant_arch/
+# variant_arch_allowed; drift-checked in test-shims.sh):
+# per variant, the backends it models, its default arch,
+# and the arches it allows (None: every modelled binary
+# arch, the arch-orthogonal tumbleweed shape). A variant
+# claiming a fixed arch narrows "arches" here and in
+# corpus.sh together.
+FIXTURE_VARIANTS = {
+    "tumbleweed": {
+        "backends": frozenset(BACKEND_DESCRIPTORS),
+        "default_arch": "x86_64",
+        "arches": None,
+    },
+}
+
+
+def resolve_fixture_arch(backend, variant, arch):
+    """(resolved arch, None) or (None, refusal) for the
+    backend/variant/arch triple, the corpus.sh
+    validate_fixture_identity decision mirrored: unknown
+    variant for the backend, unmodelled arch, and an arch
+    the variant does not allow each refuse by name; an
+    empty arch resolves to the variant default."""
+    row = FIXTURE_VARIANTS.get(variant)
+    if row is None or backend not in row["backends"]:
+        return None, (
+            f"FIXTURE_VARIANT {variant!r} is not a modelled "
+            f"variant for backend {backend!r}; refusing")
+    arch = arch or row["default_arch"]
+    if arch not in ARCHES or arch in ("noarch", "src"):
+        return None, f"FIXTURE_ARCH is not a modelled arch: {arch!r}"
+    if row["arches"] is not None and arch not in row["arches"]:
+        return None, (
+            f"FIXTURE_ARCH {arch!r} is not an arch of "
+            f"FIXTURE_VARIANT {variant!r}; refusing")
+    return arch, None
 # A dispatched job that ends more than a week after the arm
 # asked for it, or binaries stamped after the job ended, are
 # not this arm's evidence.
@@ -5590,15 +5631,6 @@ def main(argv):
             file=sys.stderr,
         )
         return 2
-    # The driver's arch knob (run-harness.sh ARCH): the
-    # expected identity arch follows it, fail-closed on an
-    # arch outside the modelled set.
-    arch = os.environ.get("FIXTURE_ARCH") or EXPECTED_ARCH
-    if arch not in ARCHES or arch in ("noarch", "src"):
-        print(
-            f"dualrun: ?: FIXTURE_ARCH is not a modelled arch: {arch!r}"
-        )
-        return 1
     # The driver's backend knob (run-harness.sh BACKEND):
     # apk has no harness dimension yet (#60) and is refused
     # by name, like everywhere a backend is taken.
@@ -5611,6 +5643,18 @@ def main(argv):
         return 1
     if backend not in FORMATS:
         print(f"dualrun: ?: FIXTURE_BACKEND is not modelled: {backend!r}")
+        return 1
+    # The driver's fixture identity (run-harness.sh
+    # VARIANT/ARCH, propagated as FIXTURE_VARIANT/
+    # FIXTURE_ARCH): validated through the corpus.sh
+    # mirror, fail-closed on an unknown variant or an
+    # arch outside the modelled set, never defaulting to
+    # the tumbleweed identity on a typo.
+    variant = os.environ.get("FIXTURE_VARIANT") or "tumbleweed"
+    arch, refusal = resolve_fixture_arch(
+        backend, variant, os.environ.get("FIXTURE_ARCH") or "")
+    if refusal is not None:
+        print(f"dualrun: ?: {refusal}")
         return 1
     try:
         package, diffs = compare(

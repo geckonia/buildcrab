@@ -124,7 +124,7 @@ from tar_model import (
     regular_member,
     tar_members,
 )
-from tar_model import _ZERO_RUN  # xz stream padding scan
+from tar_model import ZERO_RUN  # xz stream padding scan
 
 
 # Inside the driver's 60s budget cap for one extraction,
@@ -487,7 +487,7 @@ def decompress_capped(name, data):
     view = memoryview(data)
     while True:
         if streams and name.endswith(".xz"):
-            match = _ZERO_RUN.match(data, offset)
+            match = ZERO_RUN.match(data, offset)
             if match is not None:
                 padding = match.end() - offset
                 if padding % 4:

@@ -36,7 +36,10 @@ use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{PosixPath, StepText};
 
-use super::{release_template_matches, validate_declared_source_url, validate_metadata};
+use super::{
+    BuildflagContext, BuildflagPolicy, package_identity, release_template_matches,
+    validate_buildflags, validate_declared_source_url, validate_metadata,
+};
 
 pub use artifacts::{
     ArtifactKind, ArtifactReport, ExpectedArtifact, FoundArtifact, RpmFileName, discover_artifacts,
@@ -1241,7 +1244,19 @@ fn apply_request_values(
                 }
                 distro_optflags = Some(setting.clone());
             }
-            "buildflags" => validate_buildflags(request, values)?,
+            "buildflags" => validate_buildflags(
+                values,
+                BuildflagPolicy::rpm(),
+                BuildflagContext {
+                    package: package_identity(
+                        request.metadata().package(),
+                        request.metadata().disturl(),
+                    ),
+                    sccache_enabled: buildcrab_core::sccache::enabled(request),
+                    jobs: request.jobs().map(|jobs| jobs.get()),
+                    changelog_present: request.changelog().is_some(),
+                },
+            )?,
             _ => {
                 return Err(BackendError::Unsupported(format!(
                     "distro setting {key:?} is not supported by this backend"
@@ -1459,189 +1474,6 @@ fn stamp_release(source: &str, release: &str) -> Result<String, BackendError> {
         )));
     }
     Ok(stamped)
-}
-
-/// The OBS package identity for package-scoped buildflags:
-/// the metadata package when the caller named it, else the
-/// package the scheduler stamped into the disturl tail
-/// (`obs://host/project/repository/<srcmd5>-<package>`).
-/// The recipe stem is never identity: a flavor spec stem
-/// differs from the OBS package name. Unknown identity is
-/// `None` and package-scoped flags refuse on it.
-fn package_identity(request: &BuildRequest) -> Option<&str> {
-    if let Some(package) = request.metadata().package() {
-        return Some(package);
-    }
-    let disturl = request.metadata().disturl()?;
-    let tail = disturl.rsplit('/').next()?;
-    let (srcmd5, package) = tail.split_once('-')?;
-    if srcmd5.len() == 32 && srcmd5.chars().all(|c| c.is_ascii_hexdigit()) && !package.is_empty() {
-        Some(package)
-    } else {
-        None
-    }
-}
-
-/// Buildflags the plan honours. Scheduler/publisher-decided
-/// flags (already reflected in the dispatch, the resolved
-/// dependency set, or a later publishing/signing stage) pass;
-/// flags honoured through another request field pass only
-/// when that field carries them; anything that changes what
-/// the build produces, and every unknown flag, refuses
-/// naming the flag instead of building claimed with
-/// different semantics. Package-scoped flags resolve
-/// identity through [`package_identity`]: `excludebuild`
-/// refuses unknown identity outright, while `useccache`
-/// treats unknown identity as applying and so requires
-/// sccache enabled — both fail closed, in the direction
-/// each flag's semantics demand.
-fn validate_buildflags(request: &BuildRequest, values: &[String]) -> Result<(), BackendError> {
-    let mut full_timestamps: Option<&str> = None;
-    let mut ccache_type: Option<&str> = None;
-    let mut useccache_applies = false;
-    for flag in values {
-        let (name, value) = match flag.split_once(':') {
-            Some((name, value)) => (name, Some(value)),
-            None => (flag.as_str(), None),
-        };
-        // A known name with a malformed value is not honoured:
-        // the value shape is part of the flag, so an empty
-        // argument, a non-numeric numeric flag, or a value on
-        // a bare flag refuses like an unknown flag.
-        let numeric = value
-            .is_some_and(|value| !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()));
-        let argument = value.is_some_and(|value| !value.is_empty());
-        let honoured = match name {
-            "changelogfulltimestamps" => {
-                full_timestamps = Some(value.unwrap_or("1"));
-                matches!(value, None | Some("0" | "1"))
-            }
-            // Decided before dispatch or after the build:
-            // meta generation, build exclusion, VM filesystem,
-            // publisher diff, signing flavor, worker idle
-            // limit, and docker-recipe arguments change
-            // nothing rpmbuild produces here.
-            "genmetaalgo" | "logidlelimit" => numeric,
-            // excludebuild naming this package excludes it
-            // from this repository/arch: building it claimed
-            // would contradict the prjconf. Naming another
-            // package does not apply here; unknown identity
-            // refuses rather than guessing.
-            "excludebuild" => {
-                let package = package_identity(request);
-                argument && package.is_some_and(|package| value != Some(package))
-            }
-            "vmfstype" | "vmfsoptions" | "signflavor" | "dockerarg" => argument,
-            "obsgendiff" => matches!(value, None | Some("0" | "1")),
-            // SBOM files for an rpm repository are generated
-            // by the publisher, and onlydirectrepos constrains
-            // product composition; neither changes what
-            // rpmbuild produces for a spec recipe.
-            "sbom" => matches!(value, Some("spdx" | "cyclonedx")),
-            "productcompose-onlydirectrepos" => value.is_none(),
-            // setvcs asks the scheduler to set the vcs stamp,
-            // consumed as the %vcs macro when present; with no
-            // stamp there is nothing to define, as stock.
-            // useccache may name the package it applies to
-            // (optionally with a flavor): naming another
-            // package does not apply to this build, naming
-            // this one is honoured through sccache.
-            "setvcs" => value.is_none(),
-            // ccachetype selects the cache the scheduler
-            // dispatch carries for useccache packages. It is
-            // judged after the loop against whether useccache
-            // applies here: a non-sccache type for this
-            // package refuses, for another package it changes
-            // nothing in this build.
-            "ccachetype" => {
-                let well_formed = argument
-                    && value.is_some_and(|value| {
-                        !value.contains(':')
-                            && value
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                    });
-                if well_formed {
-                    match ccache_type {
-                        Some(existing) if Some(existing) != value => {
-                            return Err(BackendError::Unsupported(
-                                "buildflag ccachetype is not supported by this backend; \
-                                 refusing instead of dropping it"
-                                    .into(),
-                            ));
-                        }
-                        _ => ccache_type = value,
-                    }
-                }
-                well_formed
-            }
-            "useccache" => {
-                // `useccache:<package>[:<flavor>]`: the package
-                // is the first segment only; a flavor named
-                // like this package does not make another
-                // package's flag apply here.
-                let well_formed = value.is_none_or(|value| {
-                    let mut segments = value.split(':');
-                    segments.next().is_some_and(|package| !package.is_empty())
-                        && segments.all(|segment| !segment.is_empty())
-                });
-                let applies = match value {
-                    None => true,
-                    Some(value) => {
-                        let package = package_identity(request);
-                        let named = value.split(':').next().unwrap_or_default();
-                        package.is_none_or(|package| named == package)
-                    }
-                };
-                if well_formed && applies {
-                    useccache_applies = true;
-                }
-                well_formed && (!applies || buildcrab_core::sccache::enabled(request))
-            }
-            "maxjobs" => value
-                .and_then(|value| value.parse::<u32>().ok())
-                .is_some_and(|max| request.jobs().is_some_and(|jobs| jobs.get() <= max)),
-            _ => false,
-        };
-        if !honoured {
-            // The flag name is echoed only in its identifier
-            // form; a value carrying anything else is refused
-            // without echo.
-            if !name.is_empty()
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
-                return Err(BackendError::Unsupported(format!(
-                    "buildflag {name} is not supported by this backend; refusing \
-                     instead of dropping it"
-                )));
-            }
-            return Err(BackendError::Unsupported(
-                "a buildflag value is not supported by this backend; refusing \
-                 instead of dropping it"
-                    .into(),
-            ));
-        }
-    }
-    if useccache_applies
-        && let Some(cache_type) = ccache_type
-        && cache_type != "sccache"
-    {
-        return Err(BackendError::Unsupported(
-            "buildflag ccachetype is not supported by this backend; refusing \
-             instead of dropping it"
-                .into(),
-        ));
-    }
-    if full_timestamps == Some("1") && request.changelog().is_some() {
-        return Err(BackendError::Unsupported(
-            "buildflag changelogfulltimestamps is not supported; refusing \
-             instead of stamping a different changelog heading form"
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 fn dedup_dependencies(dependencies: &[Dependency]) -> Vec<Dependency> {

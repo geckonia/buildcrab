@@ -217,15 +217,23 @@ unresolvable_dep() {
 }
 
 # Fixture variants: a backend's corpus may dual-run on
-# more than one distro/arch identity (the variant selects
-# the OBS project, download repository, project config,
-# and fixture arch as one identity; packages, recipes, and
-# assertions are the backend corpus unchanged). The
-# default variant is tumbleweed for every backend; a
-# backend claiming another identity adds its variant rows
-# here, and every caller validates through
-# validate_fixture_identity instead of growing its own
-# backend/variant/arch decision.
+# more than one distro identity (the variant selects the
+# OBS project, download repository, and project config as
+# one identity; packages, recipes, and assertions are the
+# backend corpus unchanged). The default variant is
+# tumbleweed for every backend. The fixture arch is the
+# orthogonal FIXTURE_ARCH knob it was before variants:
+# a variant names a default arch and the arches it
+# allows (tumbleweed allows every modelled binary arch,
+# so FIXTURE_ARCH=aarch64 keeps working), and a variant
+# claiming a fixed arch narrows its allowed set here.
+# Every caller (run-harness.sh, stand-up.sh,
+# provision-fixture.sh, dualrun-compare.py's mirrored
+# table, drift-checked in test-shims.sh) validates
+# through validate_fixture_identity or its mirror
+# instead of growing its own backend/variant/arch
+# decision, and the resolved arch propagates to
+# provision and the comparator as FIXTURE_ARCH.
 # fixture_variant_status <backend> <variant>: echoes ok or
 # unknown.
 fixture_variant_status() {
@@ -247,13 +255,33 @@ fixture_project() {
     esac
 }
 
-# variant_arch <variant>: the fixture arch the variant
-# builds. An explicit FIXTURE_ARCH disagreeing with it is
-# refused by validate_fixture_identity, never silently
-# preferred.
+# variant_arch <variant>: the variant's default fixture
+# arch, used when FIXTURE_ARCH is unset.
 variant_arch() {
     case "$1" in
         tumbleweed) echo "x86_64" ;;
+        *) return 1 ;;
+    esac
+}
+
+# modelled_binary_arch <arch>: the modelled binary arch
+# domain (fixture_model.MODELLED_ARCHES minus noarch;
+# drift-checked in test-shims.sh). src is not a fixture
+# arch.
+modelled_binary_arch() {
+    case "$1" in
+        x86_64|aarch64|i386|i486|i586|i686|armv6l|armv7l|ppc64|ppc64le|s390|s390x|riscv64|loongarch64)
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# variant_arch_allowed <variant> <arch>: whether the
+# variant builds that arch. Tumbleweed is arch-orthogonal;
+# a fixed-arch variant narrows this row.
+variant_arch_allowed() {
+    case "$1" in
+        tumbleweed) modelled_binary_arch "$2" ;;
         *) return 1 ;;
     esac
 }
@@ -262,31 +290,29 @@ variant_arch() {
 # the one backend/variant/arch decision every caller
 # validates against, so they reject the same inputs with
 # the same refusal. An empty arch resolves to the variant
-# arch; a given arch must be spelled as an arch token, be
-# a modelled arch, and agree with the variant, in that
-# order. Prints the resolved arch, or the refusal to
-# stderr and returns nonzero.
+# default; a given arch must be spelled as an arch token,
+# be a modelled binary arch, and be allowed by the
+# variant, in that order. Prints the resolved arch, or
+# the refusal to stderr and returns nonzero.
 validate_fixture_identity() {
-    local backend="$1" variant="$2" arch="${3:-}" expected
+    local backend="$1" variant="$2" arch="${3:-}"
     if [ "$(fixture_variant_status "$backend" "$variant")" != ok ]; then
         echo "FIXTURE_VARIANT $variant is not a modelled variant for backend $backend; refusing" >&2
         return 1
     fi
-    expected="$(variant_arch "$variant")"
-    [ -n "$arch" ] || arch="$expected"
+    [ -n "$arch" ] || arch="$(variant_arch "$variant")"
     case "$arch" in
         ''|*[!A-Za-z0-9_]*)
             echo "FIXTURE_ARCH must match ^[A-Za-z0-9_]+$: got '$arch'; refusing" >&2
             return 1
             ;;
-        x86_64|aarch64) ;;
-        *)
-            echo "unmodelled FIXTURE_ARCH $arch; refusing" >&2
-            return 1
-            ;;
     esac
-    if [ "$arch" != "$expected" ]; then
-        echo "FIXTURE_ARCH $arch disagrees with FIXTURE_VARIANT $variant arch $expected; refusing" >&2
+    if ! modelled_binary_arch "$arch"; then
+        echo "unmodelled FIXTURE_ARCH $arch; refusing" >&2
+        return 1
+    fi
+    if ! variant_arch_allowed "$variant" "$arch"; then
+        echo "FIXTURE_ARCH $arch is not an arch of FIXTURE_VARIANT $variant; refusing" >&2
         return 1
     fi
     printf '%s\n' "$arch"

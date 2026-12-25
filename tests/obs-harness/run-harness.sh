@@ -143,6 +143,10 @@ if ! ARCH="$(validate_fixture_identity "$BACKEND" "$VARIANT" "${FIXTURE_ARCH:-}"
     exit 1
 fi
 PROJECT="$(fixture_project "$BACKEND" "$VARIANT")"
+# The resolved identity propagates to stand-up, provision,
+# and the comparator, which validate the same triple
+# instead of re-defaulting variant or arch on their own.
+export FIXTURE_VARIANT="$VARIANT" FIXTURE_ARCH="$ARCH"
 REPO="standard"
 # Smoke is the quick CI tier: each wait is bounded in minutes,
 # so a stuck scheduler proof fails fast with diagnostics
@@ -1471,7 +1475,9 @@ run_arm() {
     # must not turn the stock baseline into the engine arm.
     if ! budget_run_bounded "$BUDGET_MAX_SECONDS" env \
         BUILD_ENGINE=/harness/capture-shim.sh ENGINE_TARGET="$target" \
-        FIXTURE_BACKEND="$BACKEND" FIXTURE_TIER="$TIER" bash "$HARNESS_DIR/stand-up.sh"; then
+        FIXTURE_BACKEND="$BACKEND" FIXTURE_TIER="$TIER" \
+        FIXTURE_VARIANT="$VARIANT" FIXTURE_ARCH="$ARCH" \
+        bash "$HARNESS_DIR/stand-up.sh"; then
         # The arm cannot run: record it and still attempt the
         # other arm and the comparison, which diffs every
         # missing snapshot in this arm.
@@ -1740,6 +1746,7 @@ for pkg in "${PACKAGES[@]}"; do
     # the package instead of granting the final evidence
     # read a fresh allowance past the tier.
     if budget_run_bounded "$BUDGET_MAX_SECONDS" env \
+        FIXTURE_VARIANT="$VARIANT" FIXTURE_ARCH="$ARCH" \
         FIXTURE_BACKEND="$BACKEND" python3 \
         "$HARNESS_DIR/dualrun-compare.py" \
         "$HARNESS_DIR/dualrun/stock/$pkg" \

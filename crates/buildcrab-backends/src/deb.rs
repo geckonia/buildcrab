@@ -48,7 +48,7 @@ use deb822_lossless::{Deb822, Paragraph};
 
 use super::{
     check_unique, read_recipe, staged_recipe_dir, validate_bare_filename, validate_distro_settings,
-    validate_recipe_name, validate_request, workdir,
+    validate_recipe_name, validate_request, validate_scheduler_release, workdir,
 };
 
 /// The Debian backend.
@@ -338,31 +338,6 @@ fn version_without_epoch(version: &str) -> Option<String> {
     })
 }
 
-/// The modelled scheduler release stamp: the concrete counter
-/// shape OBS substitutes for `<CI_CNT>.<B_CNT>` — digit
-/// segments joined by single dots. Anything else (a template,
-/// a hyphen that would split a Debian revision, an underscore
-/// Debian versions cannot carry) refuses naming the release,
-/// at init and again in declare/plan, never reaching the
-/// changelog.
-fn validate_release_stamp(release: Option<&str>) -> Result<(), BackendError> {
-    match release {
-        None => Ok(()),
-        Some(release)
-            if !release.is_empty()
-                && release.split('.').all(|segment| {
-                    !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit())
-                }) =>
-        {
-            Ok(())
-        }
-        Some(_) => Err(BackendError::Unsupported(
-            "deb release stamp is not a modelled scheduler counter (digit segments joined by dots)"
-                .into(),
-        )),
-    }
-}
-
 /// A release stamp to apply to an extracted `.dsc` source: the
 /// recipe source and version, the stamped version (epoch
 /// carried), its filename form (epoch dropped), and the
@@ -393,7 +368,7 @@ fn release_stamp(
                 .into(),
         ));
     };
-    validate_release_stamp(Some(release))?;
+    validate_scheduler_release(Some(release), "deb")?;
     let stamped = format!("{version}+{release}");
     let (Some(base), Some(stamped_parsed)) = (
         parse_debian_version(version),
@@ -829,7 +804,7 @@ fn declare_dsc(
     // validated so an unmodelled value never passes silently.
     let stamp = match paragraph.get("OBS-DCH-RELEASE") {
         None => {
-            validate_release_stamp(request.release())?;
+            validate_scheduler_release(request.release(), "deb")?;
             None
         }
         Some(value) if value.trim() == "1" => Some(release_stamp(
@@ -874,7 +849,7 @@ fn declare_control(request: &BuildRequest) -> Result<Declaration, BackendError> 
     // The control form carries no stamp opt-in: a scheduler
     // release counter is accepted and the recipe version
     // builds, as stock. The stamp shape still validates.
-    validate_release_stamp(request.release())?;
+    validate_scheduler_release(request.release(), "deb")?;
     validate_recipe_name(request, "debian/control")?;
     let recipe_path = recipe_inside_sources(request)?;
     let source_root = recipe_path.parent().and_then(Path::parent).ok_or_else(|| {
@@ -1110,7 +1085,7 @@ impl RecipeBackend for DebBackend {
         // unmodelled stamp shape refuses at init, before an
         // adapter touches the build root. Declare and plan
         // re-check through the same helper.
-        validate_release_stamp(request.release())
+        validate_scheduler_release(request.release(), "deb")
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {

@@ -8950,6 +8950,10 @@ mod tests {
         );
         assert!(!root.join(TOPDIR).join("DEBS/demo.log").exists());
         assert!(!root.join(TOPDIR).join("APKS/demo.log").exists());
+        // Staging copies rather than moves, so OTHER intact
+        // above does not rule out an extra copy to the
+        // collection root.
+        assert!(!root.join(TOPDIR).join("demo.log").exists());
     }
 
     #[test]
@@ -8996,21 +9000,24 @@ mod tests {
         // Distinct contents (each with its own manifest
         // size/digest), so a skipped second copy or a
         // first-wins collision leaves "artifact" behind
-        // and fails here.
-        write_artifact(&root, "usr/src/packages/OTHER/a/demo.apk");
-        let second = root.join("usr/src/packages/OTHER/b/demo.apk");
+        // and fails here. Manifest order is the reverse of
+        // lexical path order (b first, a second), so
+        // sorting by path before staging would also leave
+        // "artifact" behind and fail here.
+        write_artifact(&root, "usr/src/packages/OTHER/b/demo.apk");
+        let second = root.join("usr/src/packages/OTHER/a/demo.apk");
         fs::create_dir_all(second.parent().unwrap()).unwrap();
         fs::write(&second, b"second!!").unwrap();
         let verdict = verdict_with_artifact_metadata(&[
             (
                 "apk",
-                "usr/src/packages/OTHER/a/demo.apk",
+                "usr/src/packages/OTHER/b/demo.apk",
                 8,
                 ARTIFACT_SHA256,
             ),
             (
                 "apk",
-                "usr/src/packages/OTHER/b/demo.apk",
+                "usr/src/packages/OTHER/a/demo.apk",
                 8,
                 // sha256 of "second!!"
                 "6268b3e1917fa52e4dcd9aa74f266dc9a1f82123aa24e400c418d35eccbedbf4",

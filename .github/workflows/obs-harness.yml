@@ -26,34 +26,32 @@ jobs:
           # descriptor row per leg: backend and fixture
           # variant select the corpus identity, label names
           # the job and its artifact, unit marks the one
-          # leg running the shim/driver unit tests, evidence
-          # lists the snapshot evidence tools to install,
-          # and dod_url is the download-on-demand repository
-          # served directly (empty: provisioner defaults).
+          # leg running the shim/driver unit tests, and
+          # evidence lists the snapshot evidence tools to
+          # install. The download-on-demand repository is
+          # not a matrix field: the provisioner selects it
+          # per backend/variant (variant_dod_url), so CI
+          # and local runs cannot diverge.
           - backend: rpm
             variant: tumbleweed
             label: rpm
             unit: true
             evidence: rpm zstd
-            dod_url: https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/
           - backend: rpm
             variant: leap
             label: rpm-leap
             unit: false
             evidence: rpm zstd
-            dod_url: https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/
           - backend: rpm
             variant: factory-aarch64
             label: rpm-aarch64
             unit: false
             evidence: rpm zstd
-            dod_url: https://downloadcontentcdn.opensuse.org/ports/aarch64/tumbleweed/repo/oss/
           - backend: arch
             variant: tumbleweed
             label: arch
             unit: false
             evidence: zstd
-            dod_url: ""
     name: obs-harness (${{ matrix.label }})
     runs-on: ubuntu-latest
     # Quick smoke budget: provision, download-on-demand fetch,

@@ -6202,6 +6202,12 @@ if command -v zstd >/dev/null; then
     done
     rm -f "$tmp/no-zstd-bin/zstd"
     for backend in deb rpm; do
+        # The rpm preflight checks rpm/rpmspec before zstd:
+        # without them the run fails the wrong prerequisite.
+        if [ "$backend" = rpm ] && ! { command -v rpm >/dev/null \
+                && command -v rpmspec >/dev/null; }; then
+            continue
+        fi
         if PATH="$tmp/no-zstd-bin" bash "$HARNESS_DIR/run-harness.sh" \
             smoke "$backend" >"$tmp/$backend-zstd.out" 2>&1; then
             fail_test "run-harness $backend accepted a PATH without zstd"

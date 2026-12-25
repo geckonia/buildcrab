@@ -112,8 +112,26 @@ def deb(control=None, data=None, version=b"2.0\n", extra=(),
     return ar(members) + trailing
 
 
+MTREE = (
+    b"#mtree\n/set type=file uid=0 gid=0 mode=644\n"
+    b"./usr/share/buildcrab-hello/hello.txt time=1766000000 "
+    b"size=3 sha256digest=" + b"a" * 64 + b"\n"
+)
+BUILDINFO = (
+    b"format = 1\npkgname = buildcrab-hello\n"
+    b"pkgver = 1.0-1\npkgarch = any\n"
+    b"builddate = 1766000000\nbuilddir = /build\n"
+)
+
+
 def arch(members, mode="w:gz"):
-    return tar_bytes(members, mode=mode)
+    names = {name for name, *_rest in members}
+    extra = []
+    if ".MTREE" not in names:
+        extra.append(member(".MTREE", MTREE))
+    if ".BUILDINFO" not in names:
+        extra.append(member(".BUILDINFO", BUILDINFO))
+    return tar_bytes(extra + list(members), mode=mode)
 
 
 def raw_header(name, size, typeflag=b"0", mode=0o644, extra=None):
@@ -390,8 +408,8 @@ try:
         "clean.pkg.tar.gz",
         arch([member(".PKGINFO", PKGINFO),
               member(".INSTALL", b"post_install() { :; }\n"),
-              member(".MTREE", b"#mtree"),
-              member(".BUILDINFO", b"builddir = /x")] + payload),
+              member(".MTREE", MTREE),
+              member(".BUILDINFO", BUILDINFO)] + payload),
     )
     assert "pkgname = buildcrab-hello" in meta, meta
     assert meta.startswith(
@@ -402,9 +420,9 @@ try:
         b"post_install() { :; }\n"
     ).hexdigest()
     assert f"install-script = 0644 {install_digest}" in meta, meta
-    assert "skipped-member = .BUILDINFO 0644" in meta, meta
-    assert "skipped-member = .MTREE 0644" in meta, meta
-    # Mode evidence: .INSTALL, .PKGINFO, and skipped-member
+    assert "buildinfo = 0644 " in meta, meta
+    assert "mtree = 0644 " in meta, meta
+    # Mode evidence: .INSTALL, .PKGINFO, and mtree/buildinfo
     # modes diff; invalid UTF-8 .PKGINFO refuses.
     meta_install_755, _ = extract_bytes(
         "m.pkg.tar.gz",
@@ -424,9 +442,9 @@ try:
     meta_mtree_755, _ = extract_bytes(
         "m.pkg.tar.gz",
         arch([member(".PKGINFO", PKGINFO),
-              member(".MTREE", b"#mtree", mode=0o755)] + payload),
+              member(".MTREE", MTREE, mode=0o755)] + payload),
     )
-    assert "skipped-member = .MTREE 0755" in meta_mtree_755
+    assert "mtree = 0755 " in meta_mtree_755
     refuses("m.pkg.tar.gz",
             arch([member(".PKGINFO", PKGINFO + b"pkgdesc = \xff\n")]
                  + payload),
@@ -462,6 +480,35 @@ try:
                   member(".CHANGELOG", b"evil")] + payload),
             "unmodelled metadata member")
     refuses("v.pkg.tar.gz", arch(payload), "lacks .PKGINFO")
+    refuses("v.pkg.tar.gz",
+            arch([member(".PKGINFO", PKGINFO),
+                  member(".MTREE", b"garbage")] + payload),
+            ".MTREE row is not modelled")
+    refuses("v.pkg.tar.gz",
+            arch([member(".PKGINFO", PKGINFO),
+                  member(".BUILDINFO", b"")] + payload),
+            ".BUILDINFO is empty")
+    # Build-specific buildinfo lines and mtree mtimes
+    # waive; a changed mtree checksum does not.
+    meta_a, _ = extract_bytes(
+        "a.pkg.tar.gz",
+        arch([member(".PKGINFO", PKGINFO)] + payload))
+    other_buildinfo = BUILDINFO.replace(
+        b"1766000000", b"1766000999").replace(
+        b"/build", b"/elsewhere")
+    meta_b, _ = extract_bytes(
+        "b.pkg.tar.gz",
+        arch([member(".PKGINFO", PKGINFO),
+              member(".BUILDINFO", other_buildinfo),
+              member(".MTREE", MTREE.replace(
+                  b"1766000000", b"1766000999"))] + payload))
+    assert meta_a == meta_b, (meta_a, meta_b)
+    meta_c, _ = extract_bytes(
+        "c.pkg.tar.gz",
+        arch([member(".PKGINFO", PKGINFO),
+              member(".MTREE", MTREE.replace(
+                  b"a" * 64, b"b" * 64))] + payload))
+    assert meta_c != meta_a, (meta_a, meta_c)
 
     # Concatenated streams and archives are read whole: a
     # second gzip/xz/bz2/zstd stream, a tar split across
@@ -470,7 +517,9 @@ try:
     # garbage, a truncated later stream, and non-zero tar
     # padding refuse instead of dropping silently.
     plain1 = tar_bytes(
-        [member(".PKGINFO", PKGINFO), member("usr/a", b"a\n")],
+        [member(".PKGINFO", PKGINFO), member(".MTREE", MTREE),
+         member(".BUILDINFO", BUILDINFO),
+         member("usr/a", b"a\n")],
         mode="w:",
     )
     plain2 = tar_bytes([member("usr/b", b"b\n")], mode="w:")
@@ -548,9 +597,10 @@ try:
         ("data.tar", b"X" * 10240),
     ]), "trailing garbage")
     # Non-zero member padding is hidden content: usr/a data
-    # sits at 1536 in plain1 (.PKGINFO header+data, usr/a
-    # header), so byte 1538 is its first padding byte.
-    padded = plain1[:1538] + b"X" + plain1[1539:]
+    # sits at 3584 in plain1 (.PKGINFO/.MTREE/.BUILDINFO
+    # header+data, usr/a header), so byte 3586 is its
+    # first padding byte.
+    padded = plain1[:3586] + b"X" + plain1[3587:]
     refuses("v.pkg.tar.gz", gzip.compress(padded),
             "padding is not zero")
     if shutil.which("zstd"):
@@ -623,7 +673,9 @@ try:
     sparse_pax = raw_member(
         "./PaxHeaders/s", pax_records(sparse_records), b"x"
     ) + raw_member("./GNUSparseFile.0", sparse_stored)
-    pkginfo_raw = raw_member(".PKGINFO", PKGINFO)
+    pkginfo_raw = raw_member(".PKGINFO", PKGINFO) \
+        + raw_member(".MTREE", MTREE) \
+        + raw_member(".BUILDINFO", BUILDINFO)
     refuses("v.pkg.tar.gz",
             gzip.compress(pkginfo_raw + sparse_pax + b"\0" * 1024),
             "sparse tar member")

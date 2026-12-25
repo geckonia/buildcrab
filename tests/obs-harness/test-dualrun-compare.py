@@ -4117,8 +4117,13 @@ def frame_deb(segment, extra=None):
     )
 
 
-def frame_arch(segment, extra=()):
+def frame_arch(segment, extra=None):
     """Framed arch meta as snapshot-extract.py writes it."""
+    if extra is None:
+        extra = [
+            "buildinfo = 0644 " + "c" * 64,
+            "mtree = 0644 " + "d" * 64,
+        ]
     data = segment.encode()
     header = (
         f"pkginfo = {len(data)} 0644 "
@@ -5011,8 +5016,8 @@ try:
                 "install-script = 0755 " + "b" * 64,
             ]),
             frame_arch(good_segment["arch"], [
-                "skipped-member = .MTREE 0644",
-                "skipped-member = .MTREE 0755",
+                "mtree = 0644 " + "a" * 64,
+                "mtree = 0755 " + "b" * 64,
             ]),
             frame_arch(
                 good_segment["arch"]
@@ -5050,7 +5055,7 @@ try:
                 or "meta ref" in d or "Control-File" in d
                 or "install-script" in d or "evidence line" in d
                 or "reserved" in d or "Ar-Member" in d
-                or "skipped-member" in d
+                or "mtree/buildinfo" in d
                 for d in diffs
             ), (fmt, meta, diffs)
     bad_payloads = [

@@ -3576,13 +3576,13 @@ def arch_evidence_problems(extra):
     """Evidence-line problems for the arch extra block.
 
     At most one install-script line (mode and digest) and
-    one skipped-member line per .MTREE/.BUILDINFO (mode
-    only; their content is build-specific), sorted as the
-    extractor emits them.
+    exactly one mtree and one buildinfo line (mode and
+    normalized-content digest; both members are required
+    makepkg output), sorted as the extractor emits them.
     """
     problems = []
     install_scripts = 0
-    skipped = []
+    metadata = []
     for line in extra:
         if re.fullmatch(
             r"install-script = [0-7]{4} [0-9a-f]{64}", line
@@ -3590,16 +3590,18 @@ def arch_evidence_problems(extra):
             install_scripts += 1
             continue
         match = re.fullmatch(
-            r"skipped-member = (\.MTREE|\.BUILDINFO) [0-7]{4}", line
+            r"(mtree|buildinfo) = [0-7]{4} [0-9a-f]{64}", line
         )
         if match is not None:
-            skipped.append(match.group(1))
+            metadata.append(match.group(1))
             continue
         problems.append(f"arch meta evidence line malformed: {line!r}")
     if install_scripts > 1:
         problems.append("arch meta duplicate install-script")
-    if len(set(skipped)) != len(skipped):
-        problems.append("arch meta duplicate skipped-member")
+    if sorted(metadata) != ["buildinfo", "mtree"]:
+        problems.append(
+            "arch meta mtree/buildinfo lines are not exactly "
+            f"one each: {metadata!r}")
     if extra != sorted(extra):
         problems.append("arch meta evidence lines are not sorted")
     return problems
@@ -3720,7 +3722,8 @@ def meta_identity_problems(fmt, name, text):
                 # Any other #-line is malformed meta below.
                 continue
             if line.startswith(
-                ("pkginfo =", "install-script =", "skipped-member =")
+                ("pkginfo =", "install-script =", "mtree =",
+                 "buildinfo =")
             ):
                 problems.append(
                     f"arch meta reserved line in .PKGINFO: {line!r}"

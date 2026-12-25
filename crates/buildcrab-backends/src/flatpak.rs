@@ -21,10 +21,14 @@
 //! every flatpak installation directory inside the root
 //! (`FLATPAK_SYSTEM_DIR`, `FLATPAK_USER_DIR`,
 //! `FLATPAK_CONFIG_DIR`), so no pre-held copy in a user or
-//! extra system installation shadows the staged refs. Any
-//! other resolved dependency —
-//! an undeclared name, a missing runtime or SDK, an RPM or
-//! tarball location — refuses naming the construct. With no
+//! extra system installation shadows the staged refs. The
+//! OBS closure shape (every dependency an `.rpm`) installs
+//! the cumulated closure and unpacks the runtime/SDK
+//! tarballs, pinning the same installation directories and
+//! cleaning pre-held refs first. Any other resolved
+//! dependency — an undeclared name, a missing runtime or
+//! SDK, a tarball location, a mixed shape — refuses naming
+//! the construct. With no
 //! resolved dependencies the prepared root must already hold
 //! the refs, as before.
 //!
@@ -39,7 +43,14 @@
 //! /proc for that invocation alone, which an enforcing host
 //! requires for bwrap's devpts/proc mounts. No sandbox-
 //! disabling argument is ever passed to flatpak-builder
-//! itself. Flatpak builds stay unclaimed until the dual-run corpus is clean.
+//! itself. The claimed entry is the Freedesktop Platform
+//! 24.08 runtime on x86_64, proven by the dual-run corpus:
+//! the OBS shape resolves the whole base-system rpm closure
+//! (flatpak-builder plus the runtime/SDK tarball packages),
+//! installs it cumulated like the rpm backend, and unpacks
+//! the runtime/SDK tarballs into `var/lib/flatpak/runtime`,
+//! the stock `call-flatpak-builder` shape. The staged-bundle
+//! pair shape stays for callers that resolve only the pair.
 
 pub mod manifest;
 
@@ -49,18 +60,18 @@ use std::sync::Arc;
 
 use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, BuildPlan, Declaration, Dependency, Input, InputSource, Output,
-    PlanContext, RecipeBackend, inside_sources, staged_dependencies, validate_dependency_flags,
-    validate_request_fields,
+    BackendError, BuildCommand, BuildPlan, ClaimEvidence, ClaimVerdict, Claimed, ConfigFile,
+    Declaration, Dependency, Input, InputSource, Output, PlanContext, RecipeBackend,
+    inside_sources, staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::metrics::Metrics;
-use buildcrab_core::runner::{PosixPath, StepText};
+use buildcrab_core::runner::{PosixPath, RunAs, StepText};
 
 pub use manifest::{Manifest, ManifestFormat, Module, Source, parse_manifest};
 
-use super::{validate_declared_source_url, validate_distro_settings};
+use super::{validate_declared_source_url, validate_distro_settings, validate_metadata};
 
 /// Build directory name under the root layout build directory:
 /// flatpak-builder writes the application tree there.
@@ -93,6 +104,750 @@ pub const CONFIG_DIR: &str = "var/lib/flatpak-config";
 /// Longest file-name component in bytes (`NAME_MAX`); a bundle
 /// name over it cannot be created under the other directory.
 const NAME_MAX: usize = 255;
+/// In-root path of the bwrap wrapper the closure shape
+/// points `FLATPAK_BWRAP` at; see the builder step.
+const BWRAP_SHIM_PATH: &str = "/usr/lib/buildcrab/bwrap-no-userns.py";
+/// The wrapper script, written into the root as a config
+/// file in the closure shape only.
+const BWRAP_NO_USERNS_SHIM: &str = r##"#!/usr/bin/env python3
+# bubblewrap wrapper for flatpak-builder in a chroot root.
+# The kernel refuses user namespace creation to a chrooted
+# process (create_user_ns: current_chrooted() is -EPERM),
+# so the module sandbox dies in bwrap before running
+# anything. The builder runs as root in the worker mount
+# namespace, where a mount namespace needs no user
+# namespace: drop --unshare-user (and --uid/--gid/
+# --disable-userns, which only apply inside it) and exec
+# the real bwrap with every other argument unchanged. The
+# sandbox keeps mount/network/pid isolation; only the uid
+# mapping is gone, in a throwaway build root. This is the
+# stock OBS shape (call-flatpak-builder in the chroot).
+# flatpak passes bwrap arguments through --args FD
+# (NUL-separated), and other arguments reference inherited
+# descriptors by /proc/self/fd/N, so the filter rewrites
+# the args stream without closing or renumbering any
+# inherited descriptor. The harness copy
+# (tests/obs-harness/bwrap-no-userns-shim.py) is pinned
+# equal to this body by test; only the header and the
+# exec target differ.
+import os
+import sys
+import tempfile
+
+# bwrap option arity: the filter is argv-aware, so a
+# value that happens to spell an option (a --setenv value
+# of --unshare-user) is consumed as a value, never
+# dropped. An option outside this table, or a bare
+# argument before --, refuses: flatpak handing the shim a
+# shape it does not model must not silently rewrite the
+# sandbox argv.
+DROP = {b"--unshare-user", b"--unshare-user-try",
+        b"--disable-userns"}
+DROP_WITH_ARG = {b"--uid", b"--gid"}
+OPTION_ARITY = {
+    b"--unshare-net": 0, b"--unshare-pid": 0,
+    b"--unshare-ipc": 0, b"--unshare-uts": 0,
+    b"--unshare-cgroup": 0, b"--unshare-cgroup-try": 0,
+    b"--unshare-all": 0, b"--share-net": 0,
+    b"--die-with-parent": 0, b"--new-session": 0,
+    b"--clearenv": 0, b"--as-pid-1": 0,
+    b"--level-prefix": 0,
+    b"--ro-bind": 2, b"--bind": 2, b"--dev-bind": 2,
+    b"--ro-bind-try": 2, b"--bind-try": 2,
+    b"--dev-bind-try": 2, b"--symlink": 2,
+    b"--setenv": 2, b"--file": 2, b"--bind-data": 2,
+    b"--ro-bind-data": 2, b"--ro-bind-fd": 2,
+    b"--bind-fd": 2, b"--remount-ro": 1,
+    b"--proc": 1, b"--dev": 1, b"--tmpfs": 1,
+    b"--mqueue": 1, b"--dir": 1, b"--chdir": 1,
+    b"--unsetenv": 1, b"--hostname": 1,
+    b"--cap-add": 1, b"--cap-drop": 1,
+    b"--perms": 1, b"--seccomp": 1, b"--block-fd": 1,
+    b"--sync-fd": 1, b"--info-fd": 1,
+    b"--json-status-fd": 1, b"--lock-file": 1,
+    b"--userns": 1, b"--userns2": 1, b"--pidns": 1,
+    b"--exec-label": 1, b"--file-label": 1,
+    b"--argv0": 1,
+}
+FD_OPTIONS = {b"--ro-bind-data", b"--bind-data",
+              b"--ro-bind-fd", b"--bind-fd", b"--file"}
+# The process that invoked the shim, recorded in main:
+# --die-with-parent must track it across the fork below.
+ORIGINAL_PPID = None
+# Termination dispositions recorded when main arms its
+# materialisation handler, so exec_real forwards with
+# the inherited dispositions, not main's handler.
+ARMED_TERMINATION = None
+# --unshare-all without its user namespace, in bwrap's
+# own equivalence order (user-try dropped).
+UNSHARE_ALL = [b"--unshare-ipc", b"--unshare-pid",
+               b"--unshare-net", b"--unshare-uts",
+               b"--unshare-cgroup-try"]
+
+
+def option_arity(arg):
+    if arg in DROP:
+        return 0
+    if arg in DROP_WITH_ARG:
+        return 1
+    if arg in OPTION_ARITY:
+        return OPTION_ARITY[arg]
+    sys.exit(
+        "bwrap-shim: unmodelled bwrap option "
+        f"{arg[:32].decode('utf-8', 'replace')!r}; refusing"
+    )
+
+
+def filtered(args):
+    kept = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == b"--":
+            kept.extend(args[index:])
+            break
+        arity = option_arity(arg)
+        if index + arity >= len(args) and arity:
+            sys.exit(f"bwrap-shim: {arg.decode()} "
+                     "without argument")
+        if arg == b"--unshare-all":
+            # Passing it through would request a user
+            # namespace again in the chroot. Expand to the
+            # non-user namespaces; --share-net stays in
+            # place, and bwrap honours it against an
+            # earlier --unshare-net while an earlier
+            # --share-net loses to the expanded one, so
+            # the order semantics survive the expansion.
+            kept.extend(UNSHARE_ALL)
+        elif arg not in DROP and arg not in DROP_WITH_ARG:
+            kept.extend(args[index:index + 1 + arity])
+        index += 1 + arity
+    return kept
+
+
+def has_option(args, name):
+    """name in option position, before any -- tail."""
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == b"--":
+            break
+        if arg == name:
+            return True
+        index += 1 + option_arity(arg)
+    return False
+
+
+def write_all(handle, data):
+    """Every byte to handle, however short each write is.
+
+    os.write may accept only part of the buffer (a full
+    pipe, a signal boundary); a single call would hand
+    bwrap a truncated args stream or payload file.
+    """
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(handle, view)
+        except OSError as error:
+            sys.exit(
+                "bwrap-shim: write failed: "
+                f"{error.strerror or error!r}"
+            )
+        if written <= 0:
+            sys.exit("bwrap-shim: write made no progress")
+        view = view[written:]
+
+
+def parse_int(value, what, base=10, maximum=2**31 - 1):
+    """A non-negative integer argument, or a named refusal.
+
+    Descriptor and mode arguments arrive as bytes from
+    flatpak; a malformed one is a shim refusal naming the
+    argument, never a ValueError traceback. The digit
+    count is bounded before int() (an unbounded digit run
+    trips Python's conversion limit as a traceback, and
+    no descriptor or mode carries more digits than its
+    maximum plus leading zeros), and a refusal echoes
+    only a bounded prefix of the value, never the whole
+    unbounded token.
+    """
+    digits = b"0123456789" if base == 10 else b"01234567"
+    shown = value[:32].decode("utf-8", "replace")
+    if len(value) > 32:
+        shown += f"...({len(value)} bytes)"
+    if not value or any(byte not in digits for byte in value):
+        article, name = (
+            ("a", "decimal") if base == 10 else ("an", "octal")
+        )
+        sys.exit(
+            f"bwrap-shim: {what} is not {article} {name} "
+            f"integer: {shown!r}"
+        )
+    significant = value.lstrip(b"0") or b"0"
+    max_digits = len(format(maximum, "d" if base == 10 else "o"))
+    if len(value) > 16 or len(significant) > max_digits:
+        sys.exit(
+            f"bwrap-shim: {what} is out of range: {shown!r}"
+        )
+    number = int(significant, base)
+    if number > maximum:
+        sys.exit(
+            f"bwrap-shim: {what} is out of range: {shown!r}"
+        )
+    return number
+
+
+def refuse_io(what, error):
+    """A descriptor failure as a bounded named refusal.
+
+    An invalid or unreadable descriptor is flatpak handing
+    the shim a shape it cannot honour; the refusal names
+    the argument and the errno, never a traceback.
+    """
+    sys.exit(
+        f"bwrap-shim: {what} cannot be read: "
+        f"{error.strerror or error!r}"
+    )
+
+
+def termination_dispositions(die_with_parent=False):
+    """Termination signals and which ones the shim arms.
+
+    A signal inherited as ignored (SIGINT/SIGQUIT for a
+    background job) or with a caller's handler does not
+    terminate the shim, so it needs no forwarding or
+    cleanup handler and its disposition is left alone.
+    Python's own default SIGINT handler is not a
+    caller's handler: it terminates the shim
+    (KeyboardInterrupt) and would orphan the child or
+    leak the payload, so it counts as the default
+    disposition. The exception is SIGTERM under
+    --die-with-parent: the parent-death signal must be
+    deliverable to the handler even if SIGTERM was
+    inherited ignored or handled.
+    """
+    import signal
+
+    termination = (signal.SIGTERM, signal.SIGINT,
+                   signal.SIGHUP, signal.SIGQUIT)
+    originals = {signum: signal.getsignal(signum)
+                 for signum in termination}
+    installed = [
+        signum for signum in termination
+        if originals[signum] == signal.SIG_DFL
+        or (signum == signal.SIGINT
+            and originals[signum]
+            == signal.default_int_handler)
+        or (die_with_parent and signum == signal.SIGTERM)
+    ]
+    return termination, originals, installed
+
+
+def exec_real(argv, created=(), die_with_parent=False):
+    if not created:
+        try:
+            os.execv(b"/usr/bin/bwrap", argv)
+        except OSError as error:
+            sys.exit(
+                "bwrap-shim: cannot exec /usr/bin/bwrap: "
+                f"{error.strerror or error!r}"
+            )
+        return
+    # Materialised payload files must not leak into TMPDIR
+    # per invocation: fork, wait, unlink, and exit with
+    # bwrap's status (128+signal on a signal death).
+    # Forking makes this shim a supervisor: a direct
+    # termination signal to the shim must kill the child,
+    # reap it and unlink, instead of orphaning the
+    # sandbox with its payload on disk. That forwarding
+    # applies whenever the shim forks; only tracking the
+    # builder's death is gated on --die-with-parent.
+    # An inherited SIGCHLD=SIG_IGN (it survives exec)
+    # auto-reaps the forked child: waitpid loses its
+    # status and its pid is recyclable before pidfd_open
+    # runs, defeating the pid-safe forwarding below.
+    # Reset to the default disposition before forking.
+    import signal
+
+    def cleanup():
+        for path in created:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    original_chld = signal.getsignal(signal.SIGCHLD)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    # The bwrap child's pidfd once forked: forwarding
+    # through it can never signal a reused pid, unlike
+    # os.kill(child_pid) after waitpid reaps the child
+    # and its pid becomes recyclable during cleanup.
+    child_fd = []
+    received = []
+    if ARMED_TERMINATION is not None:
+        termination, originals, installed = \
+            ARMED_TERMINATION
+    else:
+        termination, originals, installed = \
+            termination_dispositions(die_with_parent)
+    # Block termination while the supervisor is armed:
+    # a signal landing before the fork or before the
+    # pidfd exists stays pending and is delivered to
+    # the handler once forwarding can act on it, and
+    # the child restores its inherited mask below.
+    # Until the block lands, main's materialisation
+    # handler still owns the signal and cleans up.
+    inherited_mask = signal.pthread_sigmask(
+        signal.SIG_BLOCK, termination)
+    if installed and not (
+            hasattr(os, "pidfd_open")
+            and hasattr(signal, "pidfd_send_signal")):
+        cleanup()
+        sys.exit(
+            "bwrap-shim: no pidfd support to forward "
+            "termination to the forked bwrap; refusing"
+        )
+
+    def forward(signum, _frame):
+        received.append(signum)
+        if child_fd:
+            try:
+                signal.pidfd_send_signal(
+                    child_fd[0], signal.SIGKILL)
+            except OSError:
+                pass
+
+    for signum in installed:
+        signal.signal(signum, forward)
+    if die_with_parent:
+        # bwrap --die-with-parent watches this shim once
+        # it forks, not the builder that invoked it:
+        # track the original parent's death
+        # (PR_SET_PDEATHSIG) and kill the bwrap child
+        # when it lands, instead of leaving the sandbox
+        # running past its builder.
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, int(signal.SIGTERM)) != 0:
+            cleanup()
+            sys.exit(
+                "bwrap-shim: cannot track parent death "
+                "for --die-with-parent; refusing"
+            )
+        if (ORIGINAL_PPID is not None
+                and os.getppid() != ORIGINAL_PPID):
+            # The builder died before the fork; the
+            # sandbox must not start at all.
+            cleanup()
+            sys.exit(128 + signal.SIGTERM)
+    try:
+        pid = os.fork()
+    except OSError as error:
+        cleanup()
+        sys.exit(
+            "bwrap-shim: cannot fork to run bwrap: "
+            f"{error.strerror or error!r}; refusing"
+        )
+    if pid == 0:
+        # The forwarding handlers and blocked mask are
+        # the supervisor's, not bwrap's: restore the
+        # inherited dispositions and mask before exec,
+        # so a termination signal pending for the child
+        # acts with its original disposition.
+        for signum in installed:
+            # A caught handler (Python's default SIGINT
+            # handler included) must not run in the child
+            # before exec: restore the default disposition
+            # so a pending signal terminates it as bwrap
+            # would inherit. An inherited ignore survives.
+            signal.signal(
+                signum,
+                signal.SIG_IGN
+                if originals[signum] == signal.SIG_IGN
+                else signal.SIG_DFL)
+        # The supervisor's SIGCHLD reset is not bwrap's:
+        # restore the inherited disposition (ignore
+        # survives, a caught handler becomes default).
+        signal.signal(
+            signal.SIGCHLD,
+            signal.SIG_IGN
+            if original_chld == signal.SIG_IGN
+            else signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_SETMASK,
+                               inherited_mask)
+        try:
+            os.execv(b"/usr/bin/bwrap", argv)
+        except OSError as error:
+            os.write(
+                2,
+                b"bwrap-shim: cannot exec /usr/bin/bwrap: "
+                + (error.strerror or repr(error)).encode()
+                + b"\n",
+            )
+            os._exit(127)
+        # Only a mocked execv returns here; the real one
+        # replaced the child.
+        os._exit(0)
+    if installed:
+        try:
+            child_fd.append(os.pidfd_open(pid))
+        except OSError as error:
+            # Without the pid-safe handle the forwarding
+            # handler cannot be armed: kill and reap the
+            # child (still ours and unreaped, so os.kill
+            # cannot hit a reused pid), unlink, and
+            # refuse rather than run the sandbox
+            # untracked.
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+            while True:
+                try:
+                    os.waitpid(pid, 0)
+                    break
+                except InterruptedError:
+                    continue
+            cleanup()
+            sys.exit(
+                "bwrap-shim: cannot open pidfd to "
+                "forward termination to the forked "
+                f"bwrap: {error.strerror or error!r}; "
+                "refusing"
+            )
+    # Forwarding is armed: deliver any termination
+    # signal that landed while it was blocked. An
+    # inherited blocked mask must not keep an installed
+    # signal pending forever either, or the sandbox
+    # would outlive the shim's termination; signals
+    # left alone return to their inherited mask state.
+    signal.pthread_sigmask(
+        signal.SIG_SETMASK,
+        inherited_mask - set(installed))
+    while True:
+        try:
+            _, status = os.waitpid(pid, 0)
+            break
+        except InterruptedError:
+            continue
+    # Retire the forwarding target immediately upon
+    # reaping, before cleanup: a second SIGTERM during
+    # the unlink loop signals nothing, and the pidfd
+    # already made the reap transition itself safe
+    # against pid reuse.
+    if child_fd:
+        try:
+            os.close(child_fd.pop())
+        except OSError:
+            pass
+    cleanup()
+    if received:
+        sys.exit(128 + received[0])
+    if os.WIFEXITED(status):
+        sys.exit(os.WEXITSTATUS(status))
+    sys.exit(128 + os.WTERMSIG(status))
+
+
+def main():
+    global ORIGINAL_PPID
+    ORIGINAL_PPID = os.getppid()
+    argv = [os.fsencode(arg) for arg in sys.argv[1:]]
+    args_fd = None
+    rest = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == b"--args":
+            if args_fd is not None:
+                sys.exit("bwrap-shim: multiple --args "
+                         "descriptors; refusing")
+            if index + 1 >= len(argv):
+                sys.exit("bwrap-shim: --args needs a "
+                         "descriptor")
+            args_fd = parse_int(argv[index + 1],
+                                "--args descriptor")
+            index += 2
+            continue
+        if arg == b"--":
+            rest.extend(argv[index:])
+            break
+        # Consume whole options by arity: --args counts
+        # only in option position, never as an option
+        # value (--setenv NAME --args keeps --args as the
+        # environment value, and the -- after it starts
+        # the command).
+        arity = option_arity(arg)
+        if arity and index + arity >= len(argv):
+            sys.exit(f"bwrap-shim: {arg.decode()} "
+                     "without argument")
+        rest.extend(argv[index:index + 1 + arity])
+        index += 1 + arity
+    rest = filtered(rest)
+    if args_fd is None:
+        exec_real([b"bwrap"] + rest)
+        return
+    data = b""
+    try:
+        while True:
+            chunk = os.read(args_fd, 65536)
+            if not chunk:
+                break
+            data += chunk
+    except OSError as error:
+        refuse_io("--args descriptor", error)
+    # An empty descriptor carries zero arguments, not one
+    # empty argument; a lone NUL is one empty argument.
+    if not data:
+        stream_args = []
+    elif data.endswith(b"\0"):
+        stream_args = data.split(b"\0")[:-1]
+    else:
+        stream_args = data.split(b"\0")
+    stream = filtered(stream_args)
+    die_with_parent = (
+        has_option(rest, b"--die-with-parent")
+        or has_option(stream, b"--die-with-parent"))
+    # bwrap closes inherited descriptors it does not
+    # recognise from argv before processing the --args
+    # stream's fd-referencing options, so materialise
+    # those payloads to files and bind the paths instead.
+    # Every materialised file is tracked from allocation:
+    # any later refusal (a subsequent argument's bad
+    # descriptor or mode, an unreadable payload, a failed
+    # exec) unlinks them all instead of leaking bwrap-data
+    # files into TMPDIR.
+    materialised = []
+    created = []
+    # Arm termination cleanup before materialising: a
+    # direct termination signal mid-copy must unlink
+    # every payload allocated so far and exit
+    # 128+signal, not die with the default action and
+    # leak bwrap-data files into TMPDIR. exec_real
+    # replaces this handler with child forwarding once
+    # it forks; until then no child exists to forward
+    # to. Inherited ignored/custom dispositions are
+    # left alone, as in exec_real.
+    global ARMED_TERMINATION
+    import signal
+
+    ARMED_TERMINATION = termination_dispositions(
+        die_with_parent)
+    _termination, _originals, installed = \
+        ARMED_TERMINATION
+
+    terminating = []
+
+    def terminate(signum, _frame):
+        # First invocation wins. CPython runs handlers
+        # for signals already tripped at Python level
+        # sequentially regardless of the OS mask, so
+        # blocking alone cannot stop a queued handler
+        # firing inside the cleanup except block and
+        # skipping its unlink loop; queued invocations
+        # return instead. Unlink here as well as in
+        # the except block: a first invocation landing
+        # between except entry on a non-signal refusal
+        # and its mask block would otherwise raise
+        # past the unlink loop. Allocation is tracked
+        # under a blocked mask, so every allocated
+        # payload is in created before this can run.
+        if terminating:
+            return
+        terminating.append(signum)
+        signal.pthread_sigmask(signal.SIG_BLOCK,
+                               installed)
+        for path in created:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        raise SystemExit(128 + signum)
+
+    for signum in installed:
+        signal.signal(signum, terminate)
+
+    def allocate(prefix):
+        # Track the file from allocation: block
+        # termination across mkstemp and the append, so
+        # a signal landing between them cannot leak a
+        # file the cleanup does not know about. It is
+        # delivered, and cleans up, on mask restore.
+        previous = signal.pthread_sigmask(
+            signal.SIG_BLOCK, installed)
+        try:
+            handle, path = tempfile.mkstemp(
+                prefix=prefix)
+            created.append(path)
+            return handle, path
+        finally:
+            signal.pthread_sigmask(
+                signal.SIG_SETMASK, previous)
+
+    try:
+        index = 0
+        # The previous option in option position: --perms
+        # applies only when it immediately precedes a
+        # file-creating option, and a value spelling
+        # --perms (e.g. --setenv --perms 0644) is not it.
+        previous_option = None
+        while index < len(stream):
+            arg = stream[index]
+            if arg == b"--":
+                # Command arguments follow verbatim: a
+                # --file there names no descriptor.
+                materialised.extend(stream[index:])
+                break
+            if arg in FD_OPTIONS and index + 2 < len(stream):
+                if arg == b"--bind-fd":
+                    # A descriptor bind is write-through
+                    # and may name a directory; copying
+                    # bytes into a 0444 file loses both.
+                    # Refuse the shape instead of silently
+                    # binding a copy.
+                    sys.exit(
+                        "bwrap-shim: --bind-fd descriptor "
+                        "bind cannot be materialised "
+                        "without losing write-through and "
+                        "directory semantics; refusing")
+                fd = parse_int(stream[index + 1],
+                               f"{arg.decode()} descriptor")
+                dest = stream[index + 2]
+                # Validate the descriptor and any --perms
+                # mode before allocating the file they
+                # would materialise into.
+                try:
+                    info = os.fstat(fd)
+                except OSError as error:
+                    refuse_io(f"{arg.decode()} descriptor",
+                              error)
+                if info.st_mode & 0o170000 != 0o100000:
+                    # Materialising copies bytes into a
+                    # regular file, so every materialised
+                    # option requires a regular-file
+                    # descriptor: a device would bind as
+                    # its copied bytes (/dev/null as an
+                    # empty file), and a FIFO, device or
+                    # directory can block the copy loop
+                    # or never reach EOF. Refuse before
+                    # allocating the file.
+                    sys.exit(
+                        f"bwrap-shim: {arg.decode()} "
+                        "descriptor is not a regular "
+                        "file; refusing")
+                mode = None
+                if (previous_option == b"--perms"
+                        and len(materialised) >= 2
+                        and materialised[-2] == b"--perms"):
+                    mode = parse_int(
+                        materialised[-1], "--perms mode",
+                        base=8, maximum=0o7777)
+                handle, path = allocate("bwrap-data-")
+                try:
+                    # --ro-bind-fd descriptors are O_PATH;
+                    # reopen through /proc/self/fd to read
+                    # the payload.
+                    try:
+                        source = os.open(
+                            f"/proc/self/fd/{fd}", os.O_RDONLY)
+                    except OSError as error:
+                        refuse_io(
+                            f"{arg.decode()} descriptor", error)
+                    try:
+                        while True:
+                            try:
+                                chunk = os.read(source, 65536)
+                            except OSError as error:
+                                refuse_io(
+                                    f"{arg.decode()} descriptor",
+                                    error)
+                            if not chunk:
+                                break
+                            write_all(handle, chunk)
+                    finally:
+                        os.close(source)
+                finally:
+                    os.close(handle)
+                bind = (b"--ro-bind"
+                        if arg.startswith(b"--ro-")
+                        else b"--bind")
+                # --perms only applies to the file-creating
+                # option it precedes; a bind is not one, so
+                # carry the mode on the materialised file.
+                if mode is not None:
+                    os.chmod(path, mode)
+                    del materialised[-2:]
+                elif arg != b"--bind-data":
+                    # A --file/--ro-bind payload must not
+                    # become a writable bind of the leaked
+                    # materialised file.
+                    os.chmod(path, 0o444)
+                materialised.extend(
+                    [bind, os.fsencode(path), dest])
+                previous_option = arg
+                index += 3
+                continue
+            previous_option = arg
+            arity = option_arity(arg)
+            materialised.extend(stream[index:index + 1 + arity])
+            index += 1 + arity
+        stream = materialised
+        handle, path = allocate("bwrap-args-")
+        try:
+            # Zero surviving arguments rewrite to zero
+            # bytes: a trailing NUL alone would introduce
+            # an empty one.
+            write_all(
+                handle,
+                b"\0".join(stream) + b"\0" if stream else b"",
+            )
+            os.lseek(handle, 0, os.SEEK_SET)
+        except BaseException:
+            os.close(handle)
+            raise
+        os.unlink(path)
+        created.remove(path)
+        # bwrap reads --args from the descriptor number it
+        # is given; pass the filtered stream on a fresh one
+        # and leave every inherited descriptor untouched.
+        # Python marks inherited descriptors
+        # non-inheritable; flatpak's
+        # --ro-bind-fd/--file/--seccomp descriptors must
+        # survive the exec into the real bwrap.
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                os.set_inheritable(int(fd), True)
+            except (OSError, ValueError):
+                pass
+        exec_real([b"bwrap", b"--args",
+                   str(handle).encode()] + rest, created,
+                  die_with_parent)
+    except BaseException as error:
+        # Cleanup must run to completion: a second
+        # termination signal here must not interrupt
+        # the unlink loop and leak the rest.
+        signal.pthread_sigmask(signal.SIG_BLOCK,
+                               installed)
+        for path in created:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if isinstance(error, OSError):
+            # Allocation, chmod, and descriptor listing
+            # failures are the same bounded refusal as a
+            # descriptor read failure, never a traceback.
+            sys.exit(
+                "bwrap-shim: cannot materialise arguments: "
+                f"{error.strerror or error!r}"
+            )
+        raise
+
+
+if __name__ == "__main__":
+    main()
+"##;
 
 /// The flatpak backend. Detection claims exactly the manifest
 /// names `flatpak.yaml`, `flatpak.yml`, and `flatpak.json`.
@@ -126,7 +881,17 @@ impl FlatpakBackend {
         }
         super::validate_metadata(request)?;
         validate_request_fields(request, self.supported_request_fields())?;
-        validate_dependency_flags(request, &[])?;
+        validate_metadata(request)?;
+        validate_dependency_flags(
+            request,
+            &[
+                "preinstall",
+                "runscripts",
+                "noinstall",
+                "vminstall",
+                "installonly",
+            ],
+        )?;
         validate_distro_settings(request, &[])?;
         let manifest = load_manifest(request)?;
         let declaration = declaration(&manifest, request)?;
@@ -148,6 +913,15 @@ impl FlatpakBackend {
             &paths.build_dir,
             &paths.repo_dir,
         )?;
+        // The builder state directory defaults to
+        // `.flatpak-builder` under the working directory,
+        // which is the root itself: pin it under the layout
+        // build directory, the writable tree stock cds into
+        // (FLATPAK_ROOT) before invoking the builder.
+        let builder = builder.with_leading_arg(format!(
+            "--state-dir={}/.flatpak-builder",
+            validate_argv_dir("build directory", request.root_layout().build())?
+        ))?;
         let builder = match request.jobs() {
             Some(jobs) => builder.with_leading_arg(format!("--jobs={jobs}"))?,
             None => builder,
@@ -167,9 +941,42 @@ impl FlatpakBackend {
         // Bubblewrap nested user namespace: declared on the
         // step, never a sandbox-disabling builder argument.
         let builder_step = Step::build("flatpak-builder", builder).with_nested_userns(true);
-        let builder_step = if install.is_some() {
+        // Both resolved shapes pin the installation
+        // directories inside the root (below); the
+        // no-dependency shape leaves the prepared root
+        // as the caller staged it.
+        let closure = install.as_ref().is_some_and(|install| !install.bundle_pair);
+        let builder_step = if install.as_ref().is_some_and(|install| install.bundle_pair) {
             directories.extend([SYSTEM_DIR, USER_DIR, CONFIG_DIR].map(PathBuf::from));
             builder_step.with_env(installation_env())
+        } else if closure {
+            // The chroot shape stock builds in: the kernel
+            // refuses user namespaces to a chrooted process,
+            // so the builder runs as root (the stock
+            // call-flatpak-builder shape) with bwrap wrapped
+            // by the no-userns shim below. Mount/network/pid
+            // isolation stays; only the uid mapping goes, so
+            // no nested user namespace is declared. The
+            // installation directories pin inside the root
+            // like the bundle shape: a pre-held user or extra
+            // installation must not shadow the unpacked refs.
+            directories.extend([USER_DIR, CONFIG_DIR].map(PathBuf::from));
+            let mut env = installation_env();
+            // Root-relative like the installation
+            // directories: the shim is written inside the
+            // prepared root, so under a container mount
+            // prefix the literal in-root path would name
+            // the image's /usr/lib, not the shim.
+            env.insert(
+                "FLATPAK_BWRAP".to_owned(),
+                StepText::root_path(
+                    PosixPath::new(BWRAP_SHIM_PATH).expect("shim path is a plain path"),
+                ),
+            );
+            builder_step
+                .with_nested_userns(false)
+                .with_run_as(RunAs::Root)
+                .with_env(env)
         } else {
             builder_step
         };
@@ -182,13 +989,21 @@ impl FlatpakBackend {
             ),
         )
         .map_err(|error| BackendError::Unsupported(error.to_string()))?;
-        let plan = BuildPlan::new(declaration, context.mode())
-            .with_install(install.unwrap_or_else(|| {
-                InstallPlan::new(Vec::new()).expect("empty install plan is valid")
-            }))
+        let mut plan = BuildPlan::new(declaration, context.mode())
+            .with_install(install.map_or_else(
+                || InstallPlan::new(Vec::new()).expect("empty install plan is valid"),
+                |install| install.plan,
+            ))
             .with_directories(directories)
             .with_build_steps(vec![builder_step, Step::build("flatpak-bundle", bundle)])
             .with_artifact_specs(vec![spec]);
+        if closure {
+            plan = plan.with_config_files(vec![ConfigFile {
+                path: PathBuf::from(BWRAP_SHIM_PATH.trim_start_matches('/')),
+                contents: BWRAP_NO_USERNS_SHIM.to_owned(),
+                mode: 0o755,
+            }]);
+        }
         plan.validate()?;
         Ok(plan)
     }
@@ -230,7 +1045,61 @@ impl RecipeBackend for FlatpakBackend {
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
-        &[]
+        // The OBS closure shape carries the rpmlist flag
+        // lists; they select the cumulated install phases
+        // exactly as on the rpm backend.
+        &[
+            "preinstall",
+            "runscripts",
+            "noinstall",
+            "vminstall",
+            "installonly",
+        ]
+    }
+
+    fn claimed(&self) -> &'static [Claimed] {
+        // Claimed entry: flatpak against the Freedesktop
+        // Platform 24.08 runtime on x86_64, proven by the
+        // full dual-run corpus against stock obs-build
+        // (hello/extra/failing/unresolvable over the
+        // Tumbleweed base closure). The evidence tuple is
+        // the entry tuple; a corpus difference or contract
+        // change unclaims it until re-proven.
+        static EVIDENCE: ClaimEvidence = ClaimEvidence {
+            corpus_run: "obs-harness-full-flatpak-2026-12-24",
+            verdict: ClaimVerdict::Clean,
+            packages: &[
+                "buildcrab-hello",
+                "buildcrab-extra",
+                "buildcrab-failing",
+                "buildcrab-unresolvable",
+            ],
+            date: "2026-12-24",
+            contract_version: 1,
+            format: "flatpak",
+            distro: "org.freedesktop.Platform",
+            release: Some("24.08"),
+            arches: &["x86_64"],
+            mode: ExecutionMode::EngineRoot,
+            waived_differences: &[
+                "scheduler release incarnation (counter and bcnt) in the bundle file name",
+                "_statistics values and download subtree, shape compared and domain-checked per arm",
+                "_buildenv content beyond presence and per-arm identity checks",
+                "build log text beyond canonical stage markers",
+                "bundle payload mtimes and ostree commit timestamps",
+                "manifest.json source-date-epoch (each arm build time), rest of manifest compared",
+                "evidence covers the OBS rpm-closure shape; staged-bundle and no-dependency shapes are unproven by this corpus",
+            ],
+        };
+        static CLAIMED: &[Claimed] = &[Claimed {
+            format: "flatpak",
+            distro: "org.freedesktop.Platform",
+            release: Some("24.08"),
+            arches: &["x86_64"],
+            mode: ExecutionMode::EngineRoot,
+            evidence: &EVIDENCE,
+        }];
+        CLAIMED
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
@@ -732,6 +1601,38 @@ impl LayoutPaths {
                 }
             }
         }
+        // The builder state directory under the layout
+        // build directory and the bwrap shim directory are
+        // written by the plan too: a layout directory
+        // inside either (or containing either) would be
+        // polluted by builder state or overwritten by the
+        // shim config file.
+        let state_dir = layout.build().join(".flatpak-builder");
+        let shim_dir = Path::new(BWRAP_SHIM_PATH.trim_start_matches('/'))
+            .parent()
+            .expect("shim path has a parent directory")
+            .to_owned();
+        for (what, reserved) in [
+            ("builder state directory", &state_dir),
+            ("bwrap shim directory", &shim_dir),
+        ] {
+            for (dir_what, dir) in [
+                ("sources directory", layout.sources()),
+                ("build directory", build_dir.as_path()),
+                ("repo directory", repo_dir.as_path()),
+                ("other directory", other_dir.as_path()),
+                ("home directory", layout.home()),
+                ("rpms directory", layout.rpms()),
+                ("srpms directory", layout.srpms()),
+            ] {
+                if dir.starts_with(reserved) || reserved.starts_with(dir) {
+                    return Err(BackendError::Unsupported(format!(
+                        "flatpak {what} overlaps the {dir_what} in the \
+                         root layout"
+                    )));
+                }
+            }
+        }
         Ok(Self {
             other_dir,
             other_posix,
@@ -764,7 +1665,11 @@ fn validate_argv_dir(what: &str, path: &Path) -> Result<String, BackendError> {
 /// bundles install into, plus the user and configuration
 /// directories the clean steps empty, so no user or extra
 /// system installation can shadow the staged refs at builder
-/// lookup. The values are
+/// lookup. Extra installations are read from the pinned
+/// configuration directory (`FLATPAK_CONFIG_DIR` honoured by
+/// flatpak's config-dir lookup), never the stock
+/// `/etc/flatpak/installations.d`, so only the pinned
+/// directory's `installations.d` is cleaned. The values are
 /// root-relative paths: the executor resolves them against
 /// the root as the step sees it (container mount point or
 /// prepared root directory), never the host layout root, and
@@ -788,9 +1693,61 @@ fn installation_env() -> BTreeMap<String, StepText> {
     .collect()
 }
 
-/// Install plan for the resolved runtime/SDK dependencies, or
-/// `None` when none are resolved and the prepared root must
-/// already hold the refs. Exactly the declared pair installs,
+/// The pinned installation directories are written,
+/// cleaned, and read by the install and builder steps:
+/// they must not overlap the directories the builder
+/// force-cleans, exports to, collects from, or reads
+/// sources from, nor the engine-owned home/rpms/srpms
+/// trees the clean steps would recursively remove.
+/// Checked before either resolved shape dispatches: the
+/// all-rpm closure cleans the user installation exactly
+/// like the staged pair, so a layout placing home under
+/// `var/lib/flatpak-user` refuses in both shapes.
+fn validate_pinned_overlap(
+    request: &BuildRequest,
+    paths: &LayoutPaths,
+) -> Result<(), BackendError> {
+    for pinned in [SYSTEM_DIR, USER_DIR, CONFIG_DIR] {
+        let pinned_dir = Path::new(pinned);
+        for (what, dir) in [
+            ("sources directory", request.root_layout().sources()),
+            ("build directory", paths.build_dir.as_path()),
+            ("repo directory", paths.repo_dir.as_path()),
+            ("other directory", paths.other_dir.as_path()),
+            ("home directory", request.root_layout().home()),
+            ("rpms directory", request.root_layout().rpms()),
+            ("srpms directory", request.root_layout().srpms()),
+        ] {
+            if pinned_dir.starts_with(dir) || dir.starts_with(pinned_dir) {
+                return Err(BackendError::Unsupported(format!(
+                    "flatpak installation directory {pinned} overlaps the \
+                     {what} in the root layout"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The install plan plus which resolved shape produced it:
+/// the staged-bundle pair installs the pair into the pinned
+/// system directory; the rpm closure unpacks the tarballs
+/// there. Both pin the installation directories on the
+/// builder step.
+struct RuntimeInstall {
+    plan: InstallPlan,
+    bundle_pair: bool,
+}
+
+/// Install plan for the resolved dependencies, or `None`
+/// when none are resolved and the prepared root must already
+/// hold the refs. Two resolved shapes install: the OBS rpm
+/// closure (every dependency an `.rpm`: the base system,
+/// flatpak-builder, and the runtime/SDK tarball packages,
+/// installed cumulated and unpacked stock-shaped) and the
+/// staged-bundle pair below. A mixed or other shape refuses
+/// naming it: staging half of each would build against
+/// whatever runtime the root already holds. Exactly the declared pair installs,
 /// staged as `.flatpak` bundles under `deps/`, runtime before
 /// SDK: clean steps first uninstall every ref the root's
 /// system and user directories already hold and remove any
@@ -814,33 +1771,41 @@ fn runtime_install_plan(
     manifest: &Manifest,
     request: &BuildRequest,
     paths: &LayoutPaths,
-) -> Result<Option<InstallPlan>, BackendError> {
+) -> Result<Option<RuntimeInstall>, BackendError> {
     if request.dependencies().is_empty() {
         return Ok(None);
     }
-    // The pinned installation directories are written by the
-    // install steps and read by the builder: they must not
-    // overlap the directories the builder force-cleans,
-    // exports to, collects from, or reads sources from.
-    for pinned in [SYSTEM_DIR, USER_DIR, CONFIG_DIR] {
-        let pinned_dir = Path::new(pinned);
-        for (what, dir) in [
-            ("sources directory", request.root_layout().sources()),
-            ("build directory", paths.build_dir.as_path()),
-            ("repo directory", paths.repo_dir.as_path()),
-            ("other directory", paths.other_dir.as_path()),
-            ("home directory", request.root_layout().home()),
-            ("rpms directory", request.root_layout().rpms()),
-            ("srpms directory", request.root_layout().srpms()),
-        ] {
-            if pinned_dir.starts_with(dir) || dir.starts_with(pinned_dir) {
-                return Err(BackendError::Unsupported(format!(
-                    "flatpak installation directory {pinned} overlaps the \
-                     {what} in the root layout"
-                )));
-            }
-        }
+    validate_pinned_overlap(request, paths)?;
+    let suffix = |dependency: &buildcrab_core::contract::DependencyRef| {
+        dependency
+            .location()
+            .and_then(|location| location.file_name())
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.rsplit_once('.').map(|(_, suffix)| suffix.to_owned()))
+    };
+    if request
+        .dependencies()
+        .iter()
+        .all(|dependency| suffix(dependency).as_deref() == Some("rpm"))
+    {
+        return rpm_closure_install_plan(manifest, request).map(Some);
     }
+    if request
+        .dependencies()
+        .iter()
+        .any(|dependency| suffix(dependency).as_deref() == Some("rpm"))
+    {
+        return Err(BackendError::Unsupported(
+            "flatpak dependencies mix the rpm closure and staged-bundle shapes; \
+             resolve one shape or the other"
+                .into(),
+        ));
+    }
+    // Dependency flags select closure install phases; the
+    // staged-bundle pair has no phase semantics, so a flag
+    // there refuses instead of being silently ignored (a
+    // noinstall pair would still install).
+    validate_dependency_flags(request, &[])?;
     let expected = [
         (
             "install-runtime",
@@ -970,9 +1935,110 @@ fn runtime_install_plan(
             .with_env(installation_env()),
         );
     }
-    Ok(Some(InstallPlan::new(steps).map_err(|error| {
-        BackendError::Unsupported(error.to_string())
-    })?))
+    Ok(Some(RuntimeInstall {
+        plan: InstallPlan::new(steps)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+        bundle_pair: true,
+    }))
+}
+
+/// The OBS closure shape: install the cumulated rpm set
+/// (shared with the rpm backend), then unpack the declared
+/// runtime/SDK tarballs from `var/lib/flatpak/tars` into
+/// `var/lib/flatpak/runtime`, the stock
+/// `call-flatpak-builder` shape. The declared pair must be
+/// resolved exactly once each and installed (a `noinstall`
+/// pair leaves the builder without refs); every other
+/// closure member is base-system data the solver resolved.
+fn rpm_closure_install_plan(
+    manifest: &Manifest,
+    request: &BuildRequest,
+) -> Result<RuntimeInstall, BackendError> {
+    for (what, id) in [("runtime", &manifest.runtime), ("SDK", &manifest.sdk)] {
+        let name = format!("{id}-v{}", manifest.runtime_version);
+        let resolved: Vec<_> = request
+            .dependencies()
+            .iter()
+            .filter(|dependency| dependency.name() == name)
+            .collect();
+        match resolved.as_slice() {
+            [] => {
+                return Err(BackendError::Unsupported(format!(
+                    "flatpak {what} dependency {name:?} is not resolved in the \
+                     rpm closure; the tarball package must be in the closure"
+                )));
+            }
+            [dependency] if dependency.is_noinstall() => {
+                return Err(BackendError::Unsupported(format!(
+                    "flatpak {what} dependency {name:?} is noinstall; its \
+                     tarball would never reach the root"
+                )));
+            }
+            [_] => {}
+            _ => {
+                return Err(BackendError::Unsupported(format!(
+                    "flatpak {what} dependency {name:?} is resolved more than once"
+                )));
+            }
+        }
+    }
+    let mut steps = super::rpm_closure_install_steps(request)?;
+    // Clean pre-held refs and extra-installation config
+    // before unpacking: tar merges over a stale runtime
+    // tree, and a user/extra installation could shadow the
+    // declared refs at builder lookup.
+    for (id, path) in [
+        ("clean-runtime", format!("{SYSTEM_DIR}/runtime")),
+        ("clean-user-installation", USER_DIR.to_owned()),
+        (
+            "clean-extra-installations",
+            format!("{CONFIG_DIR}/installations.d"),
+        ),
+    ] {
+        steps.push(Step::install(
+            id,
+            InstallPhase::Finalize,
+            BuildCommand::new("rm", vec!["-rf".into(), path])?,
+        ));
+    }
+    // The pinned user directory itself must exist for the
+    // ownership hand-over; recreate it empty after cleaning.
+    steps.push(Step::install(
+        "user-dir",
+        InstallPhase::Finalize,
+        BuildCommand::new("mkdir", vec!["-p".into(), USER_DIR.to_owned()])?,
+    ));
+    steps.push(Step::install(
+        "runtime-dir",
+        InstallPhase::Finalize,
+        BuildCommand::new("mkdir", vec!["-p".into(), format!("{SYSTEM_DIR}/runtime")])?,
+    ));
+    for (id, ref_id) in [
+        ("unpack-runtime", &manifest.runtime),
+        ("unpack-sdk", &manifest.sdk),
+    ] {
+        steps.push(Step::install(
+            id,
+            InstallPhase::Finalize,
+            BuildCommand::new(
+                "tar",
+                vec![
+                    "-xzf".into(),
+                    format!(
+                        "{SYSTEM_DIR}/tars/{ref_id}-{}.tar.gz",
+                        manifest.runtime_version
+                    ),
+                    "-C".into(),
+                    format!("{SYSTEM_DIR}/runtime"),
+                ],
+            )?,
+        ));
+    }
+    Ok(RuntimeInstall {
+        plan: InstallPlan::new(steps)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))?,
+        bundle_pair: false,
+    })
 }
 
 /// Bind the manifest runtime, SDK, and runtime version to the
@@ -1476,6 +2542,40 @@ modules:
                 .is_ok()
         );
         assert!(backend.validate_init(&request()).is_ok());
+    }
+
+    #[test]
+    fn validate_init_and_plan_refuse_cross_host_arch() {
+        // `metadata` is advertised: a host arch differing
+        // from the target is a cross build and refuses at
+        // init and in plan, before a native rpm closure is
+        // prepared for it. The same arch passes both.
+        let backend = FlatpakBackend::default();
+        let cross = request().with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_host_arch("aarch64")
+                .unwrap(),
+        );
+        let error = backend.validate_init(&cross).unwrap_err();
+        assert!(error.to_string().contains("host_arch"), "{error}");
+        let (dir, cross) = write_manifest(
+            "cross-host-arch",
+            LOCAL_YAML,
+            bound_request().with_metadata(
+                buildcrab_core::contract::BuildMetadata::default()
+                    .with_host_arch("aarch64")
+                    .unwrap(),
+            ),
+        );
+        let error = plan(&backend, &cross).unwrap_err();
+        assert!(error.to_string().contains("host_arch"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let native = request().with_metadata(
+            buildcrab_core::contract::BuildMetadata::default()
+                .with_host_arch("x86_64")
+                .unwrap(),
+        );
+        assert!(backend.validate_init(&native).is_ok());
     }
 
     #[test]
@@ -2610,8 +3710,202 @@ modules:
         let (dir, request) = write_manifest("no-deps", LOCAL_YAML, bound_request());
         let built = plan(&backend, &request).unwrap();
         assert!(built.install().is_empty());
-        assert!(built.build_steps()[0].env.is_empty());
+        assert_eq!(built.build_steps()[0].run_as, RunAs::BuildUser);
+        assert!(built.config_files().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_pair_dependency_flags_refuse() {
+        // Closure phase flags have no bundle-pair semantics:
+        // a noinstall pair must refuse, not install anyway.
+        let backend = FlatpakBackend::default();
+        let (dir, request) = write_manifest("bundle-flags", LOCAL_YAML, bound_request());
+        let request = request.with_dependencies(
+            [
+                dependency("org.example.Platform-v1", Some("platform.flatpak"))
+                    .with_noinstall(true),
+                dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let error = plan(&backend, &request).unwrap_err();
+        assert!(error.to_string().contains("noinstall"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn plan_installs_rpm_closure_and_unpacks_runtime_tarballs() {
+        // The OBS shape: the whole base closure resolves as
+        // rpms, installs cumulated (preinstall without
+        // scriptlets, then every package with scriptlets),
+        // and the declared runtime/SDK tarballs unpack into
+        // the root system runtime directory, stock-shaped.
+        // Pre-held refs and extra installations clean
+        // before unpacking; the builder pins the
+        // installation directories inside the root.
+        let backend = FlatpakBackend::default();
+        let (dir, request) = write_manifest("rpm-closure", LOCAL_YAML, bound_request());
+        let preinstall = dependency("bash", Some("bash.rpm")).with_preinstall(true);
+        let request = request.with_dependencies(
+            [
+                preinstall,
+                dependency("flatpak-builder", Some("flatpak-builder.rpm")),
+                dependency("org.example.Platform-v1", Some("platform.rpm")),
+                dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let built = plan(&backend, &request).unwrap();
+        let steps = built.install().steps();
+        let ids: Vec<&str> = steps.iter().map(|step| step.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "preinstall",
+                "install",
+                "clean-runtime",
+                "clean-user-installation",
+                "clean-extra-installations",
+                "user-dir",
+                "runtime-dir",
+                "unpack-runtime",
+                "unpack-sdk"
+            ]
+        );
+        assert_eq!(steps[0].command.program(), "rpm");
+        assert!(
+            steps[0]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg == "--noscripts")
+        );
+        assert!(
+            steps[1]
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg == "--replacepkgs")
+        );
+        assert_eq!(
+            steps[7].command.args(),
+            [
+                "-xzf",
+                "var/lib/flatpak/tars/org.example.Platform-1.tar.gz",
+                "-C",
+                "var/lib/flatpak/runtime"
+            ]
+        );
+        assert_eq!(
+            steps[8].command.args()[1],
+            "var/lib/flatpak/tars/org.example.Sdk-1.tar.gz"
+        );
+        // Chroot shape: builder as root with the no-userns
+        // bwrap wrapper installed as a config file.
+        let builder = &built.build_steps()[0];
+        assert_eq!(builder.run_as, RunAs::Root);
+        assert_eq!(
+            builder
+                .env
+                .get("FLATPAK_BWRAP")
+                .map(|text| text.resolve("")),
+            Some(BWRAP_SHIM_PATH.to_owned())
+        );
+        // Root-relative, not literal: under a container
+        // mount prefix it names the shim inside the root,
+        // where the config file writes it.
+        assert_eq!(
+            builder
+                .env
+                .get("FLATPAK_BWRAP")
+                .map(|text| text.resolve("/buildroot")),
+            Some(format!("/buildroot{BWRAP_SHIM_PATH}"))
+        );
+        assert!(builder.env.contains_key("FLATPAK_SYSTEM_DIR"));
+        assert!(builder.env.contains_key("FLATPAK_USER_DIR"));
+        assert!(builder.env.contains_key("FLATPAK_CONFIG_DIR"));
+        // No nested user namespace in the chroot shape.
+        assert!(!builder.nested_userns);
+        // Builder state pinned under the layout build tree.
+        assert!(
+            builder
+                .command
+                .args()
+                .iter()
+                .any(|arg| arg.resolve("").starts_with("--state-dir=")
+                    && arg.resolve("").ends_with("/.flatpak-builder")),
+            "{:?}",
+            builder.command.args()
+        );
+        let config = built.config_files();
+        assert_eq!(config.len(), 1);
+        assert_eq!(
+            config[0].path,
+            PathBuf::from("usr/lib/buildcrab/bwrap-no-userns.py")
+        );
+        assert!(config[0].contents.contains("--unshare-user"));
+        // The shebang must be byte zero or exec falls back
+        // to a shell interpreting the script.
+        assert!(config[0].contents.starts_with("#!/usr/bin/env python3\n"));
+        assert_eq!(config[0].mode, 0o755);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shipped_bwrap_shim_matches_harness_copy() {
+        // One shim, two copies: the shipped const and the
+        // harness file the shim tests exercise. Only the
+        // header and the exec target (bwrap vs bwrap-real)
+        // may differ.
+        let harness = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/obs-harness/bwrap-no-userns-shim.py"),
+        )
+        .unwrap();
+        // A Windows checkout reads the harness copy with
+        // CRLF endings; the shipped const is LF.
+        let body = |text: &str| {
+            let text = text.replace("\r\n", "\n");
+            text.split_once("import os\n")
+                .map(|(_, rest)| format!("import os\n{rest}"))
+                .unwrap()
+        };
+        let harness_body = body(&harness)
+            .replace("/usr/bin/bwrap-real", "/usr/bin/bwrap")
+            .replace("b\"bwrap-real\"", "b\"bwrap\"");
+        assert_eq!(body(BWRAP_NO_USERNS_SHIM), harness_body);
+    }
+
+    #[test]
+    fn rpm_closure_without_the_declared_pair_refuses() {
+        let backend = FlatpakBackend::default();
+        let (dir, request) = write_manifest("closure-missing-pair", LOCAL_YAML, bound_request());
+        let request = request.with_dependencies(
+            [dependency("flatpak-builder", Some("flatpak-builder.rpm"))]
+                .into_iter()
+                .collect(),
+        );
+        let error = plan(&backend, &request).unwrap_err();
+        assert!(
+            error.to_string().contains("org.example.Platform-v1"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn claimed_entry_is_the_freedesktop_platform_runtime() {
+        let backend = FlatpakBackend::default();
+        let claimed = backend.claimed();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].format, "flatpak");
+        assert_eq!(claimed[0].distro, "org.freedesktop.Platform");
+        assert_eq!(claimed[0].release, Some("24.08"));
+        assert_eq!(claimed[0].arches, ["x86_64"]);
+        assert_eq!(claimed[0].refusal(), None);
     }
 
     #[test]
@@ -2645,12 +3939,12 @@ modules:
                 "gcc",
             ),
             (
-                "rpm-tarball",
+                "mixed-shapes",
                 vec![
                     dependency("org.example.Platform-v1", Some("platform.rpm")),
                     dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
                 ],
-                ".flatpak bundle",
+                "mix the rpm closure",
             ),
             (
                 "duplicate",
@@ -2708,6 +4002,46 @@ modules:
         assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
         assert!(err.to_string().contains("overlaps"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rpm_closure_refuses_layout_overlapping_pinned_dirs() {
+        // The closure shape cleans the pinned user
+        // installation recursively, exactly like the
+        // staged pair: a layout placing home under it (or
+        // under the pinned configuration directory)
+        // refuses before the closure dispatches, not
+        // after the clean step deletes the home tree.
+        let backend = FlatpakBackend::default();
+        for (label, home) in [
+            ("closure-user-overlap", "var/lib/flatpak-user/home"),
+            ("closure-config-overlap", "var/lib/flatpak-config/home"),
+        ] {
+            let layout = buildcrab_core::contract::RootLayout::new(crate::test_root())
+                .unwrap()
+                .with_home(home)
+                .unwrap();
+            let request =
+                BuildRequest::new(None, "flatpak.yaml", ".", "x86_64", bound_distro(), layout)
+                    .unwrap();
+            let (dir, request) = write_manifest(label, LOCAL_YAML, request);
+            let request = request.with_dependencies(
+                [
+                    dependency("flatpak-builder", Some("flatpak-builder.rpm")),
+                    dependency("org.example.Platform-v1", Some("platform.rpm")),
+                    dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+                ]
+                .into_iter()
+                .collect(),
+            );
+            let err = plan(&backend, &request).unwrap_err();
+            assert!(
+                matches!(err, BackendError::Unsupported(_)),
+                "{label}: {err}"
+            );
+            assert!(err.to_string().contains("overlaps"), "{label}: {err}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
@@ -2942,6 +4276,19 @@ modules:
                 "OTHER",
             ),
             ("other-in-sources", "SOURCES", "BUILD", "SOURCES/OTHER"),
+            (
+                "sources-in-state-dir",
+                "BUILD/.flatpak-builder/SOURCES",
+                "BUILD",
+                "OTHER",
+            ),
+            (
+                "other-in-shim-dir",
+                "SOURCES",
+                "BUILD",
+                "usr/lib/buildcrab/OTHER",
+            ),
+            ("sources-is-shim-dir", "usr/lib/buildcrab", "BUILD", "OTHER"),
         ] {
             let layout = buildcrab_core::contract::RootLayout::new(crate::test_root())
                 .unwrap()
@@ -2977,6 +4324,8 @@ modules:
             ("srpms", "BUILD/build-dir/SRPMS"),
             ("srpms", "BUILD/repo"),
             ("srpms", "OTHER/SRPMS"),
+            ("home", "BUILD/.flatpak-builder/home"),
+            ("rpms", "usr/lib/buildcrab/RPMS"),
         ] {
             let layout = buildcrab_core::contract::RootLayout::new(crate::test_root())
                 .unwrap()
@@ -3008,7 +4357,16 @@ modules:
     #[test]
     fn advertised_flags_capabilities_and_modes_are_exact() {
         let backend = FlatpakBackend::default();
-        assert_eq!(backend.supported_dependency_flags(), &[] as &[&str]);
+        assert_eq!(
+            backend.supported_dependency_flags(),
+            [
+                "preinstall",
+                "runscripts",
+                "noinstall",
+                "vminstall",
+                "installonly"
+            ]
+        );
         assert_eq!(backend.supported_request_fields(), ["release", "metadata"]);
         assert_eq!(backend.capabilities(), ["flatpak"]);
         assert_eq!(backend.execution_modes(), [ExecutionMode::EngineRoot]);

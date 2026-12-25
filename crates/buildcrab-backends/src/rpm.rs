@@ -28,11 +28,11 @@ use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
     BackendError, BuildCommand, BuildPlan, ClaimEvidence, ClaimVerdict, Claimed, ConfigFile,
     Declaration, Dependency, FailureClassification, Input, InputSource, Output, PlanContext,
-    RecipeBackend, StagingEntry, StagingSource, recipe_inside_sources, staged_dependencies,
-    validate_dependency_flags, validate_request_fields,
+    RecipeBackend, StagingEntry, StagingSource, recipe_inside_sources, validate_dependency_flags,
+    validate_request_fields,
 };
 use buildcrab_core::contract::{BuildRequest, ErrorKind, ExecutionMode, Stage as ContractStage};
-use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
+use buildcrab_core::install::{InstallPlan, Step};
 use buildcrab_core::metrics::Metrics;
 use buildcrab_core::runner::{PosixPath, StepText};
 
@@ -59,17 +59,6 @@ pub use config::{BuildMode, MacroDefine, MacroSet, RpmConfig, Stage, Verbosity};
 pub use failure::{FailureKind, RpmbuildFailure, RpmbuildOutcome, classify_rpmbuild};
 pub use plan::{StagedInput, StagedKind, StagedReport, StagingPlan, TopdirLayout, staging_plan};
 pub use spec::{SpecInput, SpecPackage, SpecSummary, parse_spec};
-
-/// Whether installing a `target` root on a `host` engine
-/// needs rpm's `--ignorearch`: only the supported
-/// emulation pair, an aarch64 root under qemu binfmt on
-/// x86_64, as stock init_buildsystem passes it. Rust
-/// target names and RPM arches differ even natively
-/// (i586/i686 vs x86, ppc64le vs powerpc64); those native
-/// installs keep RPM's architecture check.
-fn ignorearch_needed(host: &str, target: &str) -> bool {
-    matches!((host, target), ("x86_64", "aarch64"))
-}
 
 /// The rpm/spec backend.
 #[derive(Debug)]
@@ -609,74 +598,9 @@ impl RpmBackend {
         let recipe_destination = recipe_destination
             .ok_or_else(|| BackendError::Unsupported("staging plan carries no recipe".into()))?;
 
-        // Install: rpm into the root. Stock obs-build unpacks
-        // the preinstall set, then installs every cumulated
-        // package in one dependency-ordered transaction with
-        // scriptlets running; scriptlet-created state (alts
-        // configs, ldconfig cache, user/group entries, gcc
-        // defaults) is part of the root the build sees. The
-        // preinstall bootstrap therefore installs without
-        // scriptlets (no shell exists in the empty root yet),
-        // then one transaction installs every dependency
-        // with scriptlets running, preinstall packages
-        // included via --replacepkgs, so scriptlets and
-        // triggers fire once, in rpm dependency order, as in
-        // the stock cumulated transaction. The runscripts
-        // flag selects nothing in this mode: stock runs
-        // every cumulated package's scriptlets in the chroot
-        // transaction, so the flag is redundant here.
-        let staged = staged_dependencies(request)?;
-        let mut install_steps = Vec::new();
-        for (id, phase, select) in [
-            ("preinstall", InstallPhase::Bulk, 0),
-            ("install", InstallPhase::Bulk, 1),
-        ] {
-            let files: Vec<StepText> = staged
-                .iter()
-                .filter(|(_, dependency, _)| {
-                    if dependency.is_noinstall() {
-                        return false;
-                    }
-                    match select {
-                        0 => dependency.is_preinstall() || dependency.is_vminstall(),
-                        _ => true,
-                    }
-                })
-                .map(|(_, _, path)| {
-                    buildcrab_core::backend::posix_path(path).and_then(|path| {
-                        PosixPath::new(format!("/{path}"))
-                            .map(StepText::root_path)
-                            .map_err(|error| BackendError::Unsupported(error.to_string()))
-                    })
-                })
-                .collect::<Result<_, _>>()?;
-            if files.is_empty() {
-                continue;
-            }
-            // rpm requires an absolute --root; the root path
-            // segment resolves to the prepared root as the
-            // executor sees it.
-            let mut args = vec![
-                StepText::literal("--root"),
-                StepText::root_path(PosixPath::new("/").unwrap()),
-                StepText::literal("--install"),
-                StepText::literal("--nodeps"),
-            ];
-            if ignorearch_needed(std::env::consts::ARCH, request.arch()) {
-                args.push(StepText::literal("--ignorearch"));
-            }
-            if id == "preinstall" {
-                args.push(StepText::literal("--noscripts"));
-            } else {
-                args.push(StepText::literal("--replacepkgs"));
-            }
-            args.extend(files);
-            install_steps.push(Step::install(
-                id,
-                phase,
-                BuildCommand::new_typed("rpm", args)?,
-            ));
-        }
+        // Install: rpm into the root, the shared cumulated
+        // closure shape (see rpm_closure_install_steps).
+        let install_steps = super::rpm_closure_install_steps(request)?;
         let install = InstallPlan::new(install_steps)
             .map_err(|error| BackendError::Unsupported(error.to_string()))?;
 
@@ -3078,7 +3002,7 @@ mod tests {
 
     #[test]
     fn ignorearch_only_for_the_emulation_pair() {
-        assert!(ignorearch_needed("x86_64", "aarch64"));
+        assert!(crate::ignorearch_needed("x86_64", "aarch64"));
         // Native aliases keep RPM's architecture check.
         for (host, target) in [
             ("x86_64", "x86_64"),
@@ -3090,7 +3014,7 @@ mod tests {
             // The reverse pair is not a supported emulation.
             ("aarch64", "x86_64"),
         ] {
-            assert!(!ignorearch_needed(host, target), "{host} {target}");
+            assert!(!crate::ignorearch_needed(host, target), "{host} {target}");
         }
     }
 

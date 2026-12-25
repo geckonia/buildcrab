@@ -978,8 +978,17 @@ impl StepExecutor for RootExecutor {
         let same_identity = true;
         #[cfg(target_os = "linux")]
         let mut denial_file: Option<tempfile::NamedTempFile> = None;
+        // Install steps run rpm/dpkg scriptlets chrooted into
+        // the root by the package tool itself; stock
+        // init_buildsystem mounts /proc and /dev into the
+        // root before installing, and scriptlets such as
+        // systemd-sysusers fail without them. Route install
+        // steps through the helper to mount proc/dev in a
+        // private namespace for the step, even at the exact
+        // identity.
+        let mount_root = self.chroot_build_steps.is_some() && step.phase.is_some();
         let mut command;
-        if same_identity && !chroot {
+        if same_identity && !chroot && !mount_root {
             command = Command::new(effective.program());
             command.args(&args).env_clear().envs(&env);
         } else {
@@ -1036,6 +1045,8 @@ impl StepExecutor for RootExecutor {
                         .arg("--chroot")
                         .arg(&self.root)
                         .arg(step.effective_workdir().as_str());
+                } else if mount_root {
+                    command.arg("--mount-root").arg(&self.root);
                 }
                 command.arg("--").arg(effective.program());
                 command.args(&args);
@@ -1245,6 +1256,16 @@ fn exec_helper(args: &[OsString]) -> i32 {
         eprintln!("unsupported: malformed {EXEC_AS_TOKEN} program");
         return 125;
     };
+    let (mount_root, rest) =
+        if rest.first().map(OsString::as_os_str) == Some(std::ffi::OsStr::new("--mount-root")) {
+            let (Some(root), Some(rest)) = (rest.get(1), rest.get(2..)) else {
+                eprintln!("unsupported: malformed {EXEC_AS_TOKEN} mount-root");
+                return 125;
+            };
+            (Some(root.clone()), rest)
+        } else {
+            (None, rest)
+        };
     let (chroot, rest) =
         if rest.first().map(OsString::as_os_str) == Some(std::ffi::OsStr::new("--chroot")) {
             let (Some(root), Some(workdir), Some(rest)) = (rest.get(1), rest.get(2), rest.get(3..))
@@ -1274,6 +1295,15 @@ fn exec_helper(args: &[OsString]) -> i32 {
             return 125;
         }
     };
+    if let Some(root) = &mount_root {
+        // Install-step shape: proc/dev mounted into the root
+        // in this private namespace, no chroot -- the package
+        // tool chroots its own scriptlets.
+        if let Err(message) = mount_root_proc(&PathBuf::from(root)) {
+            let _ = writeln!(report, "unsupported\t{message}");
+            return 125;
+        }
+    }
     if let Some((root, workdir)) = &chroot {
         // A real procfs on the root's /proc, in a private mount
         // namespace that dies with this helper: brp scripts and
@@ -1341,10 +1371,13 @@ fn mount_root_proc(root: &Path) -> Result<(), String> {
     prepare_dev_and_proc(root)?;
     unshare(CloneFlags::CLONE_NEWNS).map_err(|error| {
         format!(
-            "unsupported: unshare(CLONE_NEWNS) denied before chroot into {root:?}: \
+            "unsupported: unshare(CLONE_NEWNS) denied in mount setup for build root {root:?}: \
              {error}; refusing instead of running without /proc"
         )
     })?;
+    // Private: mounts made here must not propagate back
+    // to the worker. The root bind below is what lets a
+    // nested sandbox make / slave in its own namespace.
     mount(
         None::<&str>,
         "/",
@@ -1354,8 +1387,35 @@ fn mount_root_proc(root: &Path) -> Result<(), String> {
     )
     .map_err(|error| {
         format!(
-            "unsupported: making mounts private denied before chroot into {root:?}: \
+            "unsupported: making mounts private denied in mount setup for build root {root:?}: \
              {error}; refusing instead of leaking the proc mount"
+        )
+    })?;
+    // The root itself must be a mountpoint before the step:
+    // a nested sandbox (flatpak-builder's bwrap) makes /
+    // slave in its own namespace, which is EINVAL when /
+    // is a plain directory of the worker rootfs. Bind the
+    // root onto itself, private, like the stock worker.
+    mount(
+        Some(root),
+        root,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REC,
+        None::<&str>,
+    )
+    .and_then(|()| {
+        mount(
+            None::<&str>,
+            root,
+            None::<&str>,
+            MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+            None::<&str>,
+        )
+    })
+    .map_err(|error| {
+        format!(
+            "unsupported: bind-mounting build root {root:?} onto itself denied: \
+             {error}; refusing instead of a root a nested sandbox cannot use"
         )
     })?;
     let proc = root.join("proc");
@@ -1869,6 +1929,25 @@ mod tests {
             "background grandchild hung the join for {:?}",
             started.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_root_preparation_refuses_symlinked_dev_or_proc() {
+        // The --mount-root helper mounts proc/dev into the
+        // root; a symlinked dev or proc planted in the root
+        // must refuse before any mount redirects out of it.
+        for name in ["dev", "proc"] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.path().join(name)).unwrap();
+            let error = prepare_dev_and_proc(dir.path()).unwrap_err();
+            assert!(error.contains(name), "{name}: {error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        prepare_dev_and_proc(dir.path()).unwrap();
+        assert!(dir.path().join("dev/null").exists());
+        assert!(dir.path().join("proc").is_dir());
     }
 
     #[test]

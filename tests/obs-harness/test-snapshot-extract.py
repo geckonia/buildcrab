@@ -1335,6 +1335,103 @@ try:
         else:
             raise AssertionError(f"ostree rows accepted: {bad!r}")
 
+    # Flatpak manifest: source-date-epoch is each arm's
+    # build time and normalizes away; every other field
+    # still compares, and malformed shapes refuse.
+    manifest_a = extract_mod.normalized_flatpak_manifest(
+        b'{"id": "org.example.App", "source-date-epoch": 111}'
+    )
+    manifest_b = extract_mod.normalized_flatpak_manifest(
+        b'{"source-date-epoch": 222222, "id": "org.example.App"}'
+    )
+    assert manifest_a == manifest_b, (manifest_a, manifest_b)
+    manifest_c = extract_mod.normalized_flatpak_manifest(
+        b'{"id": "org.example.Other", "source-date-epoch": 111}'
+    )
+    assert manifest_a != manifest_c
+    for bad_manifest in (
+        b"not json",
+        b"[1, 2]",
+        b'{"source-date-epoch": "111"}',
+        b'{"source-date-epoch": -1}',
+        b'{"source-date-epoch": true}',
+        b'{"source-date-epoch": 99999999999999999999}',
+        b'{"source-date-epoch": 5000000000}',
+        b'{"id": "a", "id": "b", "source-date-epoch": 1}',
+        b'{"id": "\\ud800", "source-date-epoch": 1}',
+    ):
+        try:
+            extract_mod.normalized_flatpak_manifest(bad_manifest)
+        except extract_mod.ExtractError:
+            pass
+        else:
+            raise AssertionError(
+                f"manifest accepted: {bad_manifest!r}"
+            )
+    try:
+        extract_mod.normalized_flatpak_manifest(
+            b'{"source-date-epoch": 5000000000}'
+        )
+    except extract_mod.ExtractError as error:
+        assert "0..4102444800" in str(error), error
+    else:
+        raise AssertionError("epoch above range accepted")
+
+    # Extraction level: row selection, the ostree cat call
+    # and octal mode parsing ride extract_flatpak, so stub
+    # the tools and assert the manifest row retains its
+    # mode, gains the canonical size/digest, and leaves
+    # unrelated rows intact.
+    bundle = tmp / "app.flatpak"
+    bundle.write_bytes(b"bundle")
+    stub_manifest = (
+        b'{"id": "org.example.App", "source-date-epoch": 111}'
+    )
+    stub_listing = (
+        f"d00755 0 0 0 {checksum} {dirmeta} /\n"
+        f"-00644 0 0 9 {checksum} /metadata\n"
+        f"-00755 0 0 55 {checksum} /files/manifest.json\n"
+        f"-00640 0 0 3 {checksum} /files/other.txt\n"
+    )
+    cat_calls = []
+
+    def stub_run_tool(argv, data=None):
+        if argv[1].startswith("--repo=") and argv[2] == "init":
+            return b""
+        if argv[0] == "flatpak":
+            return b""
+        if argv[2] == "refs":
+            return b"app/org.example.App/x86_64/master\n"
+        if argv[2] == "ls":
+            return stub_listing.encode()
+        if argv[2] == "cat":
+            cat_calls.append(argv[4])
+            if argv[4] == "/metadata":
+                return b"[Application]\nname=org.example.App\n"
+            if argv[4] == "/files/manifest.json":
+                return stub_manifest
+        raise AssertionError(f"unexpected tool call: {argv!r}")
+
+    real_run_tool = extract_mod.run_tool
+    real_which = extract_mod.shutil.which
+    extract_mod.run_tool = stub_run_tool
+    extract_mod.shutil.which = lambda tool: f"/usr/bin/{tool}"
+    try:
+        meta, rows = extract_mod.extract_flatpak(bundle)
+    finally:
+        extract_mod.run_tool = real_run_tool
+        extract_mod.shutil.which = real_which
+    canon_size, canon_digest = manifest_a
+    assert rows == [
+        "/ d 0 0755 -",
+        f"/files/manifest.json f {canon_size} 0755 {canon_digest}",
+        f"/files/other.txt f 3 0640 {checksum}",
+        f"/metadata f 9 0644 {checksum}",
+    ], rows
+    assert cat_calls == ["/metadata", "/files/manifest.json"], cat_calls
+    assert meta.startswith(
+        "ref=app/org.example.App/x86_64/master\n"), meta
+
     # Failure contract, as a subprocess: named error, nonzero,
     # no traceback, no partial pair, no FIFO hang.
     def run_extract(args, timeout=10):

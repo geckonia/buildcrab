@@ -1441,6 +1441,23 @@ for deb_case in deb-second deb-undefine deb-global \
     grep -q "Debian 13 dsc tuple" "$tmp/deb-tuple.out" \
         || fail_test "deb tuple refusal unnamed ($deb_case): $(cat "$tmp/deb-tuple.out")"
 done
+# Flatpak provisioning identity: a foreign arch, a
+# DOD_URL naming another repository, and a config
+# override without Type: flatpak each refuse first.
+printf '%%suse_version 1699\n' > "$tmp/tw.conf"
+for flatpak_case in "FIXTURE_ARCH=aarch64" \
+    "DOD_URL=https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/" \
+    "FIXTURE_CONF=$HARNESS_DIR/corpus/arch.conf"; do
+    # shellcheck disable=SC2086 # flatpak_case is one env assignment
+    if env GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=flatpak TUMBLEWEED_CONF="$tmp/tw.conf" $flatpak_case \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/flatpak-identity.out" 2>&1; then
+        fail_test "provision-fixture accepted flatpak identity case $flatpak_case"
+    fi
+    grep -q "refusing" "$tmp/flatpak-identity.out" \
+        || fail_test "flatpak identity refusal unnamed ($flatpak_case): $(cat "$tmp/flatpak-identity.out")"
+done
 unset HARNESS_DEADLINE_EPOCH
 unset -f date
 # The driver refuses a zero wait/budget before any stand-up.
@@ -2714,6 +2731,164 @@ for runtime_pkg in org.freedesktop.Sdk-v24.08 \
         "/source/buildcrab:stage2-flatpak/$runtime_pkg/_aggregate" > /dev/null \
         || fail_test "flatpak provision sent no aggregate for $runtime_pkg"
 done
+# The auxiliary reduction preserves the source config's
+# distro identity macros from its Macros sections: the
+# runtime specs build with the engine in engine mode, and
+# a reduction stripping %_vendor/%leap_version leaves a
+# partial identity the engine refuses. Non-identity
+# macros and identity under a conditional (inside the
+# Macros section or around it) do not travel.
+printf '%s\n' \
+    'Prefer: pkg' \
+    '%define suse_version 1699' \
+    'Macros:' \
+    '%distribution openSUSE Tumbleweed' \
+    '%suse_version 1699' \
+    '%is_opensuse 1' \
+    '%leap_version 0' \
+    '%_vendor suse' \
+    '%not_identity 1' \
+    '%if 0' \
+    '%_vendor conditional-vendor' \
+    '%else' \
+    '%_vendor else-vendor' \
+    '%endif' \
+    ':Macros' \
+    '%ifarch aarch64' \
+    'Macros:' \
+    '%_vendor arch-vendor' \
+    ':Macros' \
+    '%endif' > "$tmp/identity-tumbleweed.conf"
+export PROVISION_AUX_RESULT="$tmp/prov-aux-result"
+set +e
+run_provision_stub_raw smoke "$flatpak_result" \
+    "$tmp/prov-flatpak-identity" "$HARNESS_DIR" \
+    "$tmp/identity-tumbleweed.conf" x86_64 flatpak
+flatpak_code=$?
+set -e
+unset PROVISION_AUX_RESULT
+[ "$flatpak_code" -eq 0 ] \
+    || fail_test "identity flatpak provision failed: $(cat "$tmp/prov-flatpak-identity.out")"
+aux_config_body="$(provision_body "$tmp/prov-flatpak-identity" /source/buildcrab:stage2-flatpak-runtime/_config)" \
+    || fail_test "identity flatpak provision sent no auxiliary _config"
+for identity_line in \
+    '%distribution openSUSE Tumbleweed' \
+    '%suse_version 1699' \
+    '%is_opensuse 1' \
+    '%leap_version 0' \
+    '%_vendor suse'; do
+    grep -qxF "$identity_line" "$aux_config_body" \
+        || fail_test "auxiliary _config drops identity $identity_line: $(cat "$aux_config_body")"
+done
+for dropped_line in '%not_identity 1' \
+    '%_vendor conditional-vendor' \
+    '%_vendor else-vendor' \
+    '%_vendor arch-vendor'; do
+    if grep -qxF "$dropped_line" "$aux_config_body"; then
+        fail_test "auxiliary _config carries dropped macro $dropped_line: $(cat "$aux_config_body")"
+    fi
+done
+# The modelled config strips leading whitespace, so the
+# reduction reads indented outer conditionals and Macros
+# sections the same way: identity under an indented
+# %ifarch does not travel (the guard refuses before any
+# PUT), an indented Macros section reduces to its
+# identity, and an indented %endif closes its conditional
+# so the identity after it travels.
+printf '%s\n' \
+    'Prefer: pkg' \
+    '  %ifarch aarch64' \
+    'Macros:' \
+    '%suse_version 1699' \
+    '%is_opensuse 1' \
+    '%_vendor arch-vendor' \
+    ':Macros' \
+    '  %endif' > "$tmp/indented-ifarch.conf"
+export PROVISION_AUX_RESULT="$tmp/prov-aux-result"
+set +e
+run_provision_stub_raw smoke "$flatpak_result" \
+    "$tmp/prov-flatpak-indented-ifarch" "$HARNESS_DIR" \
+    "$tmp/indented-ifarch.conf" x86_64 flatpak
+bad_code=$?
+set -e
+unset PROVISION_AUX_RESULT
+[ "$bad_code" -ne 0 ] \
+    || fail_test "indented %ifarch identity provision succeeded"
+grep -qF 'carries no suse_version identity' \
+    "$tmp/prov-flatpak-indented-ifarch.out" \
+    || fail_test "indented %ifarch failure is not the identity guard: $(cat "$tmp/prov-flatpak-indented-ifarch.out")"
+[ ! -e "$tmp/prov-flatpak-indented-ifarch/count" ] \
+    || fail_test "indented %ifarch provision sent requests before failing"
+printf '%s\n' \
+    'Prefer: pkg' \
+    '  Macros:' \
+    '%suse_version 1699' \
+    '%is_opensuse 1' \
+    '%_vendor suse' \
+    '%not_identity 1' \
+    '  :Macros' \
+    'Prefer: after-macros' > "$tmp/indented-macros.conf"
+export PROVISION_AUX_RESULT="$tmp/prov-aux-result"
+set +e
+run_provision_stub_raw smoke "$flatpak_result" \
+    "$tmp/prov-flatpak-indented-macros" "$HARNESS_DIR" \
+    "$tmp/indented-macros.conf" x86_64 flatpak
+flatpak_code=$?
+set -e
+unset PROVISION_AUX_RESULT
+[ "$flatpak_code" -eq 0 ] \
+    || fail_test "indented Macros provision failed: $(cat "$tmp/prov-flatpak-indented-macros.out")"
+aux_config_body="$(provision_body "$tmp/prov-flatpak-indented-macros" /source/buildcrab:stage2-flatpak-runtime/_config)" \
+    || fail_test "indented Macros provision sent no auxiliary _config"
+for identity_line in \
+    'Macros:' \
+    '%suse_version 1699' \
+    '%is_opensuse 1' \
+    '%_vendor suse' \
+    ':Macros' \
+    'Prefer: after-macros'; do
+    grep -qxF "$identity_line" "$aux_config_body" \
+        || fail_test "indented Macros auxiliary _config drops $identity_line: $(cat "$aux_config_body")"
+done
+if grep -qxF '%not_identity 1' "$aux_config_body"; then
+    fail_test "indented Macros auxiliary _config carries %not_identity: $(cat "$aux_config_body")"
+fi
+printf '%s\n' \
+    'Prefer: pkg' \
+    '%ifarch aarch64' \
+    'Macros:' \
+    '%_vendor arch-vendor' \
+    ':Macros' \
+    '  %endif' \
+    'Macros:' \
+    '%suse_version 1699' \
+    '%is_opensuse 1' \
+    '%_vendor suse' \
+    ':Macros' \
+    'Prefer: after-endif' > "$tmp/indented-endif.conf"
+export PROVISION_AUX_RESULT="$tmp/prov-aux-result"
+set +e
+run_provision_stub_raw smoke "$flatpak_result" \
+    "$tmp/prov-flatpak-indented-endif" "$HARNESS_DIR" \
+    "$tmp/indented-endif.conf" x86_64 flatpak
+flatpak_code=$?
+set -e
+unset PROVISION_AUX_RESULT
+[ "$flatpak_code" -eq 0 ] \
+    || fail_test "indented %endif provision failed: $(cat "$tmp/prov-flatpak-indented-endif.out")"
+aux_config_body="$(provision_body "$tmp/prov-flatpak-indented-endif" /source/buildcrab:stage2-flatpak-runtime/_config)" \
+    || fail_test "indented %endif provision sent no auxiliary _config"
+for identity_line in \
+    '%suse_version 1699' \
+    '%is_opensuse 1' \
+    '%_vendor suse' \
+    'Prefer: after-endif'; do
+    grep -qxF "$identity_line" "$aux_config_body" \
+        || fail_test "indented %endif auxiliary _config drops $identity_line: $(cat "$aux_config_body")"
+done
+if grep -qxF '%_vendor arch-vendor' "$aux_config_body"; then
+    fail_test "indented %endif auxiliary _config carries arch identity: $(cat "$aux_config_body")"
+fi
 # A retained flatpak fixture whose auxiliary download
 # failed transiently recovers inside the auxiliary
 # wait: the wait requests the auxiliary recheck (and
@@ -5556,6 +5731,9 @@ assert _rows == [
      "label": "deb", "unit": "false", "evidence": "zstd"},
     {"backend": "arch", "variant": "tumbleweed",
      "label": "arch", "unit": "false", "evidence": "zstd"},
+    {"backend": "flatpak", "variant": "tumbleweed",
+     "label": "flatpak", "unit": "false",
+     "evidence": "flatpak ostree rpm"},
 ], _rows
 for _row in _rows:
     assert _row["evidence"].split(), _row
@@ -7122,6 +7300,7 @@ python3 - "$HARNESS_DIR" "$tmp" <<'BWRAPEOF' || fail_test "bwrap shim partial-wr
 import importlib.util
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 harness, tmp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
@@ -7192,35 +7371,57 @@ def rewritten(stream, argv_rest=()):
     args_file.write_bytes(stream)
     fd = os.open(args_file, os.O_RDONLY)
     captured = {}
-    real_execv, real_argv = os.execv, sys.argv
-    def fake_execv(path, argv):
-        captured["path"] = path
+    real_exec_real, real_argv = shim.exec_real, sys.argv
+    def fake_exec_real(argv, created=(), die_with_parent=False):
+        # Capture at the exec boundary: exec_real forks and
+        # exits when materialised files must be unlinked
+        # after bwrap, so mocking os.execv would capture in
+        # the child and the parent exit would end the test.
         captured["argv"] = argv
+        captured["created"] = created
+        captured["die_with_parent"] = die_with_parent
         handle = int(argv[2])
         try:
             captured["bytes"] = os.pread(handle, 65536, 0)
         finally:
-            # The mocked exec returns to Python; the real
-            # one replaces the process. Close the args
-            # handle the shim handed over.
             os.close(handle)
-    os.execv = fake_execv
+    shim.exec_real = fake_exec_real
     sys.argv = ["bwrap", "--args", str(fd), *argv_rest]
+    # The fake exec returns with main's terminate handlers
+    # and ARMED_TERMINATION installed; save and restore the
+    # dispositions and shim state so each case starts clean
+    # and later rewritten calls arm the usual signals.
+    termination = (signal.SIGTERM, signal.SIGINT,
+                   signal.SIGHUP, signal.SIGQUIT)
+    saved = {signum: signal.getsignal(signum)
+             for signum in termination}
+    saved_armed = shim.ARMED_TERMINATION
     try:
         shim.main()
     finally:
-        os.execv, sys.argv = real_execv, real_argv
+        shim.exec_real, sys.argv = real_exec_real, real_argv
+        for signum, handler in saved.items():
+            signal.signal(signum, handler)
+        shim.ARMED_TERMINATION = saved_armed
         os.close(fd)
     return captured
 kept = rewritten(
     b"--unshare-user\0--uid\0" b"0\0--gid\0" b"0\0"
     b"--disable-userns\0--ro-bind\0/\0/\0--\0/bin/true\0")
-assert kept["path"] == b"/usr/bin/bwrap-real", kept
+assert kept["argv"][:2] == [b"bwrap-real", b"--args"], kept
+assert kept["created"] == [], kept
 assert kept["bytes"] == \
     b"--ro-bind\0/\0/\0--\0/bin/true\0", kept["bytes"]
 assert rewritten(b"")["bytes"] == b""
 assert rewritten(b"--unshare-user\0")["bytes"] == b""
-assert rewritten(b"\0")["bytes"] == b"\0"
+# A lone NUL is one empty argument: a bare argument
+# before --, refused by name like any unmodelled option.
+try:
+    rewritten(b"\0")
+except SystemExit as refusal:
+    assert "unmodelled bwrap option" in str(refusal), refusal
+else:
+    raise AssertionError("empty argument accepted")
 argv_kept = rewritten(
     b"--ro-bind\0/\0/\0",
     ("--unshare-user-try", "--", "/bin/true"))
@@ -7232,6 +7433,65 @@ command_tail = rewritten(
 assert command_tail["bytes"] == \
     b"--\0demo\0--file\0abc\0out\0", command_tail["bytes"]
 os.close(payload_fd)
+# --level-prefix takes no operand: the option after it is
+# still an option, never its value.
+assert shim.filtered(
+    [b"--level-prefix", b"--unshare-user", b"--", b"example"]
+) == [b"--level-prefix", b"--", b"example"]
+# --unshare-all expands to the non-user namespaces;
+# --share-net stays in place so bwrap's order semantics
+# (share-net overrides an earlier net unshare, loses to
+# a later one) survive.
+assert shim.filtered([b"--unshare-all", b"--share-net"]) == [
+    b"--unshare-ipc", b"--unshare-pid", b"--unshare-net",
+    b"--unshare-uts", b"--unshare-cgroup-try", b"--share-net"]
+assert shim.filtered([b"--share-net", b"--unshare-all"]) == [
+    b"--share-net", b"--unshare-ipc", b"--unshare-pid",
+    b"--unshare-net", b"--unshare-uts",
+    b"--unshare-cgroup-try"]
+# An option-looking stream value survives; the same token
+# in option position is removed.
+kept = rewritten(
+    b"--setenv\0VAR\0--unshare-user\0--unshare-user\0"
+    b"--\0/bin/true\0")
+assert kept["bytes"] == (
+    b"--setenv\0VAR\0--unshare-user\0--\0/bin/true\0"
+), kept["bytes"]
+assert kept["die_with_parent"] is False
+kept = rewritten(b"--die-with-parent\0--\0/bin/true\0")
+assert kept["die_with_parent"] is True
+# Outer argv is arity-aware too: --args as a --setenv
+# value is the environment value, not a descriptor, and
+# the -- after it starts the command.
+captured = {}
+real_exec_real, real_argv = shim.exec_real, sys.argv
+shim.exec_real = lambda argv, created=(), die=False: \
+    captured.update(argv=argv)
+sys.argv = ["bwrap", "--setenv", "NAME", "--args", "--",
+            "example"]
+termination = (signal.SIGTERM, signal.SIGINT,
+               signal.SIGHUP, signal.SIGQUIT)
+saved = {signum: signal.getsignal(signum)
+         for signum in termination}
+saved_armed = shim.ARMED_TERMINATION
+try:
+    shim.main()
+finally:
+    shim.exec_real, sys.argv = real_exec_real, real_argv
+    for signum, handler in saved.items():
+        signal.signal(signum, handler)
+    shim.ARMED_TERMINATION = saved_armed
+assert captured["argv"] == [
+    b"bwrap-real", b"--setenv", b"NAME", b"--args", b"--",
+    b"example"], captured
+# A second --args descriptor refuses instead of silently
+# dropping the first stream.
+proc = subprocess.run(
+    [sys.executable, str(harness / "bwrap-no-userns-shim.py"),
+     "--args", "0", "--args", "0"],
+    capture_output=True, text=True)
+assert proc.returncode != 0, proc
+assert "multiple --args" in proc.stderr, proc.stderr
 # A successful --file/--ro-bind-data rewrite with --perms
 # materialises the payload bytes at the mode, binds the
 # materialised path, and drops the --perms pair.
@@ -7251,12 +7511,77 @@ for option, bind, mode in (
     assert fields[2] == b"/dest", kept["bytes"]
     assert b"--perms" not in fields, kept["bytes"]
     materialised = pathlib.Path(os.fsdecode(fields[1]))
+    # The success-cleanup wiring: exec_real receives the
+    # materialised file to unlink after bwrap exits.
+    assert kept["created"] == [str(materialised)], kept
     try:
         assert materialised.read_bytes() == b"data"
         assert materialised.stat().st_mode & 0o7777 == \
             int(mode, 8), oct(materialised.stat().st_mode)
     finally:
         materialised.unlink()
+# A value spelling --perms is not the --perms option:
+# --setenv --perms 0644 before a --file keeps the setenv
+# pair and materialises at the default 0444, not 0644.
+payload_fd = os.open(payload, os.O_RDONLY)
+try:
+    kept = rewritten(
+        b"--setenv\0--perms\0" + b"0644\0--file\0"
+        + str(payload_fd).encode() + b"\0/dest\0")
+finally:
+    os.close(payload_fd)
+fields = kept["bytes"].split(b"\0")
+assert fields[:3] == [b"--setenv", b"--perms", b"0644"], \
+    kept["bytes"]
+assert fields[3] == b"--bind", kept["bytes"]
+materialised = pathlib.Path(os.fsdecode(fields[4]))
+try:
+    assert materialised.stat().st_mode & 0o7777 == 0o444, \
+        oct(materialised.stat().st_mode)
+finally:
+    materialised.unlink()
+# The forked bwrap child inherits the builder's
+# dispositions, not the supervisor's: Python's default
+# SIGINT handler becomes SIG_DFL (it must not raise
+# KeyboardInterrupt before exec), an inherited SIGTERM
+# ignore and SIGCHLD ignore survive the supervisor reset.
+child_report = tmp / "bwrap-child-dispositions"
+real_execv = os.execv
+def recording_execv(path, argv):
+    names = {}
+    for signum in (signal.SIGINT, signal.SIGTERM,
+                   signal.SIGCHLD):
+        handler = signal.getsignal(signum)
+        names[signum] = (
+            "IGN" if handler == signal.SIG_IGN else
+            "DFL" if handler == signal.SIG_DFL else
+            repr(handler))
+    child_report.write_text(repr(names))
+    os._exit(0)
+saved_child = {signum: signal.getsignal(signum) for signum in
+               (signal.SIGINT, signal.SIGTERM, signal.SIGCHLD)}
+saved_armed = shim.ARMED_TERMINATION
+payload_copy = tmp / "bwrap-child-payload"
+payload_copy.write_bytes(b"data")
+os.execv = recording_execv
+try:
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    shim.ARMED_TERMINATION = None
+    try:
+        shim.exec_real([b"bwrap-real", b"--version"],
+                       created=[str(payload_copy)])
+    except SystemExit as error:
+        assert error.code == 0, error.code
+finally:
+    os.execv = real_execv
+    for signum, handler in saved_child.items():
+        signal.signal(signum, handler)
+    shim.ARMED_TERMINATION = saved_armed
+assert child_report.read_text() == repr({
+    signal.SIGINT: "DFL", signal.SIGTERM: "IGN",
+    signal.SIGCHLD: "IGN"}), child_report.read_text()
 # Invalid descriptors refuse by name without a traceback
 # and leak no materialised file -- neither the failing
 # argument's own nor an earlier argument's when a
@@ -7272,7 +7597,7 @@ def refused_stream(stream, pass_fds=()):
             [sys.executable,
              str(harness / "bwrap-no-userns-shim.py"),
              "--args", str(fd)],
-            capture_output=True, text=True,
+            capture_output=True, text=True, timeout=20,
             pass_fds=(fd, *pass_fds),
             env={**os.environ, "TMPDIR": str(leak_dir)})
     finally:
@@ -7301,6 +7626,618 @@ finally:
     os.close(payload_fd)
 assert proc.returncode != 0, proc
 assert list(leak_dir.iterdir()) == [], list(leak_dir.iterdir())
+# --bind-fd refuses: copying bytes would lose
+# write-through and directory semantics. Every other
+# materialised option requires a regular-file
+# descriptor: a directory, device or FIFO would bind
+# as copied bytes or block the copy loop. None leaks.
+payload_fd = os.open(payload, os.O_RDONLY)
+try:
+    proc = refused_stream(
+        b"--bind-fd\0" + str(payload_fd).encode()
+        + b"\0/dest\0", pass_fds=(payload_fd,))
+finally:
+    os.close(payload_fd)
+assert proc.returncode != 0, proc
+assert "--bind-fd" in proc.stderr, proc.stderr
+assert "cannot be materialised" in proc.stderr, proc.stderr
+assert list(leak_dir.iterdir()) == [], list(leak_dir.iterdir())
+dir_fd = os.open(tmp, os.O_RDONLY)
+try:
+    proc = refused_stream(
+        b"--ro-bind-fd\0" + str(dir_fd).encode()
+        + b"\0/dest\0", pass_fds=(dir_fd,))
+finally:
+    os.close(dir_fd)
+assert proc.returncode != 0, proc
+assert "--ro-bind-fd" in proc.stderr, proc.stderr
+assert "is not a regular file" in proc.stderr, proc.stderr
+assert list(leak_dir.iterdir()) == [], list(leak_dir.iterdir())
+dev_fd = os.open("/dev/null", os.O_PATH)
+try:
+    for option in (b"--ro-bind-fd", b"--file",
+                   b"--ro-bind-data", b"--bind-data"):
+        proc = refused_stream(
+            option + b"\0" + str(dev_fd).encode()
+            + b"\0/dest\0", pass_fds=(dev_fd,))
+        assert proc.returncode != 0, (option, proc)
+        assert option.decode() in proc.stderr, proc.stderr
+        assert "is not a regular file" in proc.stderr, \
+            proc.stderr
+        assert "Traceback" not in proc.stderr, proc.stderr
+        assert list(leak_dir.iterdir()) == [], \
+            list(leak_dir.iterdir())
+finally:
+    os.close(dev_fd)
+fifo = tmp / "bwrap-fifo"
+os.mkfifo(fifo)
+fifo_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+try:
+    proc = refused_stream(
+        b"--file\0" + str(fifo_fd).encode()
+        + b"\0/dest\0", pass_fds=(fifo_fd,))
+finally:
+    os.close(fifo_fd)
+assert proc.returncode != 0, proc
+assert "is not a regular file" in proc.stderr, proc.stderr
+assert list(leak_dir.iterdir()) == [], list(leak_dir.iterdir())
+# The materialised exec path in a subprocess against a
+# controlled exec stub: wait, unlink, exit status, signal
+# status, and exec failure (127) are exercised for real,
+# not through a mocked exec_real.
+import time
+stub = tmp / "bwrap-stub"
+stub.write_text(
+    "#!/usr/bin/env python3\n"
+    "import os, pathlib, signal, sys, time\n"
+    "data = b''\n"
+    "if len(sys.argv) > 2 and sys.argv[1] == '--args':\n"
+    "    data = os.read(int(sys.argv[2]), 65536)\n"
+    "pathlib.Path(os.environ['STUB_RECORD']).write_text("
+    "repr(sys.argv) + ' pid=' + str(os.getpid())"
+    " + ' stream=' + repr(data))\n"
+    "mode = os.environ.get('STUB_MODE', 'exit7')\n"
+    "if mode == 'signal':\n"
+    "    os.kill(os.getpid(), signal.SIGTERM)\n"
+    "elif mode == 'sleep':\n"
+    "    time.sleep(30)\n"
+    "else:\n"
+    "    sys.exit(7)\n")
+stub.chmod(0o755)
+shim_text = (harness / "bwrap-no-userns-shim.py").read_text()
+shim_copy = tmp / "bwrap-shim-copy.py"
+shim_copy.write_text(
+    shim_text.replace("/usr/bin/bwrap-real", str(stub)))
+shim_missing = tmp / "bwrap-shim-missing.py"
+shim_missing.write_text(shim_text.replace(
+    "/usr/bin/bwrap-real", str(tmp / "no-such-bwrap")))
+def run_shim_copy(copy, stream, pass_fds=(), mode="exit7"):
+    args_file = tmp / "bwrap-stub-args"
+    args_file.write_bytes(stream)
+    fd = os.open(args_file, os.O_RDONLY)
+    record = tmp / "stub-record"
+    if record.exists():
+        record.unlink()
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(copy), "--args", str(fd)],
+            capture_output=True, text=True,
+            pass_fds=(fd, *pass_fds), timeout=20,
+            env={**os.environ, "TMPDIR": str(leak_dir),
+                 "STUB_MODE": mode,
+                 "STUB_RECORD": str(record)})
+    finally:
+        os.close(fd)
+    return proc, record
+payload_fd = os.open(payload, os.O_RDONLY)
+try:
+    stream = (b"--file\0" + str(payload_fd).encode()
+              + b"\0/dest\0--\0/bin/true\0")
+    proc, record = run_shim_copy(
+        shim_copy, stream, pass_fds=(payload_fd,))
+    assert proc.returncode == 7, proc
+    recorded = record.read_text()
+    assert "'--args'" in recorded, recorded
+    assert "--bind" in recorded and "/dest" in recorded, \
+        recorded
+    assert list(leak_dir.iterdir()) == [], \
+        list(leak_dir.iterdir())
+    proc, record = run_shim_copy(
+        shim_copy, stream, pass_fds=(payload_fd,),
+        mode="signal")
+    assert proc.returncode == 128 + 15, proc
+    assert list(leak_dir.iterdir()) == [], \
+        list(leak_dir.iterdir())
+    proc, record = run_shim_copy(
+        shim_missing, stream, pass_fds=(payload_fd,))
+    assert proc.returncode == 127, proc
+    assert "cannot exec" in proc.stderr, proc.stderr
+    assert list(leak_dir.iterdir()) == [], \
+        list(leak_dir.iterdir())
+finally:
+    os.close(payload_fd)
+# --die-with-parent across the materialisation fork:
+# killing the intermediate parent (the builder shape)
+# kills the stub sandbox instead of orphaning it, and
+# the materialised file is unlinked.
+parent_script = tmp / "die-parent.py"
+parent_script.write_text(
+    "import os, subprocess, sys, time\n"
+    "copy, args_file, payload = sys.argv[1:4]\n"
+    "args_fd = os.open(args_file, os.O_RDONLY)\n"
+    "payload_fd = os.open(payload, os.O_RDONLY)\n"
+    "stream = (b'--die-with-parent\\0--file\\0'"
+    " + str(payload_fd).encode()"
+    " + b'\\0/dest\\0--\\0/bin/true\\0')\n"
+    "pathlib = __import__('pathlib')\n"
+    "pathlib.Path(args_file).write_bytes(stream)\n"
+    "subprocess.Popen([sys.executable, copy, '--args',"
+    " str(args_fd)], pass_fds=(args_fd, payload_fd))\n"
+    "time.sleep(30)\n")
+record = tmp / "stub-record"
+if record.exists():
+    record.unlink()
+args_file = tmp / "bwrap-die-args"
+args_file.write_bytes(b"")
+intermediate = subprocess.Popen(
+    [sys.executable, str(parent_script), str(shim_copy),
+     str(args_file), str(payload)],
+    env={**os.environ, "TMPDIR": str(leak_dir),
+         "STUB_MODE": "sleep", "STUB_RECORD": str(record)})
+stub_pid = None
+try:
+    for _ in range(100):
+        if record.exists() and "pid=" in record.read_text():
+            stub_pid = int(record.read_text()
+                           .split("pid=")[1].split()[0])
+            break
+        time.sleep(0.05)
+    assert stub_pid, "stub never started"
+    intermediate.kill()
+    intermediate.wait(timeout=10)
+    for _ in range(100):
+        try:
+            os.kill(stub_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError(
+            f"stub {stub_pid} survived parent death")
+    for _ in range(100):
+        if list(leak_dir.iterdir()) == []:
+            break
+        time.sleep(0.05)
+    assert list(leak_dir.iterdir()) == [], \
+        list(leak_dir.iterdir())
+finally:
+    if intermediate.poll() is None:
+        intermediate.kill()
+    if stub_pid:
+        try:
+            os.kill(stub_pid, 9)
+        except OSError:
+            pass
+# A second SIGTERM after the child is reaped (in the
+# reap-to-cleanup transition, and again during the unlink
+# loop) must never signal the reaped pid, which may have
+# been reused: forwarding goes through the child's pidfd
+# and the target is retired immediately upon reaping.
+# The driver records every os.kill; the stub child exits
+# on its own, so any kill of its pid is the race.
+race_created = tmp / "race-materialised"
+race_created.write_text("payload")
+race_record = tmp / "race-record"
+race_driver = tmp / "race-driver.py"
+race_driver.write_text(
+    "import importlib.util, os, signal, sys\n"
+    "spec = importlib.util.spec_from_file_location("
+    f"'shim', {str(shim_copy)!r})\n"
+    "shim = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(shim)\n"
+    f"record = open({str(race_record)!r}, 'a')\n"
+    "real_kill = os.kill\n"
+    "real_waitpid = os.waitpid\n"
+    "real_unlink = os.unlink\n"
+    "def kill(pid, sig):\n"
+    "    record.write(f'kill {pid} {sig}\\n')\n"
+    "    record.flush()\n"
+    "    if pid == os.getpid():\n"
+    "        real_kill(pid, sig)\n"
+    "os.kill = kill\n"
+    "def waitpid(pid, flags):\n"
+    "    result = real_waitpid(pid, flags)\n"
+    "    record.write(f'reaped {result[0]}\\n')\n"
+    "    record.flush()\n"
+    "    signal.raise_signal(signal.SIGTERM)\n"
+    "    return result\n"
+    "os.waitpid = waitpid\n"
+    "def unlink(path):\n"
+    "    signal.raise_signal(signal.SIGTERM)\n"
+    "    return real_unlink(path)\n"
+    "os.unlink = unlink\n"
+    "shim.exec_real([b'bwrap-real', b'--', b'/bin/true'],\n"
+    f"               created=({str(race_created)!r},),\n"
+    "               die_with_parent=True)\n")
+proc = subprocess.run(
+    [sys.executable, str(race_driver)],
+    capture_output=True, text=True, timeout=20,
+    env={**os.environ, "TMPDIR": str(leak_dir),
+         "STUB_MODE": "exit7",
+         "STUB_RECORD": str(tmp / "stub-record")})
+assert proc.returncode == 128 + 15, proc
+assert not race_created.exists()
+race_lines = race_record.read_text().splitlines()
+reaped = [int(line.split()[1]) for line in race_lines
+          if line.startswith("reaped ")]
+assert len(reaped) == 1, race_lines
+assert not [line for line in race_lines
+            if line.startswith("kill ")
+            and int(line.split()[1]) == reaped[0]], race_lines
+# Without a pidfd the sandbox must not run untracked:
+# opening one fails, the child is killed and reaped, and
+# the shim refuses naming the failure.
+race_created.write_text("payload")
+record = tmp / "stub-record"
+if record.exists():
+    record.unlink()
+pidfd_driver = tmp / "pidfd-driver.py"
+pidfd_driver.write_text(
+    "import importlib.util, os, sys, time\n"
+    "spec = importlib.util.spec_from_file_location("
+    f"'shim', {str(shim_copy)!r})\n"
+    "shim = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(shim)\n"
+    "def no_pidfd(pid):\n"
+    # Let the stub start (and record its pid) first, so
+    # the refusal provably kills a running child rather
+    # than racing its exec.
+    f"    record = {str(record)!r}\n"
+    "    for _ in range(200):\n"
+    "        if os.path.exists(record):\n"
+    "            break\n"
+    "        time.sleep(0.025)\n"
+    "    raise OSError(24, 'Too many open files')\n"
+    "os.pidfd_open = no_pidfd\n"
+    "shim.exec_real([b'bwrap-real', b'--', b'/bin/true'],\n"
+    f"               created=({str(race_created)!r},),\n"
+    "               die_with_parent=True)\n")
+proc = subprocess.run(
+    [sys.executable, str(pidfd_driver)],
+    capture_output=True, text=True, timeout=20,
+    env={**os.environ, "TMPDIR": str(leak_dir),
+         "STUB_MODE": "sleep",
+         "STUB_RECORD": str(record)})
+assert proc.returncode != 0, proc
+assert "cannot open pidfd" in proc.stderr, proc.stderr
+stub_pid = int(record.read_text().split("pid=")[1].split()[0])
+for _ in range(100):
+    try:
+        os.kill(stub_pid, 0)
+    except ProcessLookupError:
+        break
+    time.sleep(0.05)
+else:
+    raise AssertionError(
+        f"stub {stub_pid} survived pidfd refusal")
+assert not race_created.exists()
+# The same refusal without --die-with-parent: direct
+# termination forwarding needs the pidfd whenever the
+# shim forks, so the sandbox must not run untracked
+# in that shape either, and the payload is unlinked.
+race_created.write_text("payload")
+record = tmp / "stub-record"
+if record.exists():
+    record.unlink()
+pidfd_driver = tmp / "pidfd-driver-nodie.py"
+pidfd_driver.write_text(
+    "import importlib.util, os, sys, time\n"
+    "spec = importlib.util.spec_from_file_location("
+    f"'shim', {str(shim_copy)!r})\n"
+    "shim = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(shim)\n"
+    "def no_pidfd(pid):\n"
+    f"    record = {str(record)!r}\n"
+    "    for _ in range(200):\n"
+    "        if os.path.exists(record):\n"
+    "            break\n"
+    "        time.sleep(0.025)\n"
+    "    raise OSError(24, 'Too many open files')\n"
+    "os.pidfd_open = no_pidfd\n"
+    "shim.exec_real([b'bwrap-real', b'--', b'/bin/true'],\n"
+    f"               created=({str(race_created)!r},),\n"
+    "               die_with_parent=False)\n")
+proc = subprocess.run(
+    [sys.executable, str(pidfd_driver)],
+    capture_output=True, text=True, timeout=20,
+    env={**os.environ, "TMPDIR": str(leak_dir),
+         "STUB_MODE": "sleep",
+         "STUB_RECORD": str(record)})
+assert proc.returncode != 0, proc
+assert "cannot open pidfd" in proc.stderr, proc.stderr
+assert not race_created.exists()
+stub_pid = int(record.read_text().split("pid=")[1].split()[0])
+for _ in range(100):
+    try:
+        os.kill(stub_pid, 0)
+    except ProcessLookupError:
+        break
+    time.sleep(0.05)
+else:
+    raise AssertionError(
+        f"stub {stub_pid} survived pidfd refusal")
+# An inherited SIGCHLD=SIG_IGN auto-reaps the forked
+# child: waitpid would lose its status (and, with
+# --die-with-parent, its pid could be reused before
+# pidfd_open). The shim resets the disposition, so the
+# child's status survives in both shapes.
+for die in ("False", "True"):
+    race_created.write_text("payload")
+    sigchld_driver = tmp / f"sigchld-driver-{die}.py"
+    sigchld_driver.write_text(
+        "import importlib.util, signal\n"
+        "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
+        "spec = importlib.util.spec_from_file_location("
+        f"'shim', {str(shim_copy)!r})\n"
+        "shim = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(shim)\n"
+        "shim.exec_real([b'bwrap-real', b'--',"
+        " b'/bin/true'],\n"
+        f"               created=({str(race_created)!r},),\n"
+        f"               die_with_parent={die})\n")
+    proc = subprocess.run(
+        [sys.executable, str(sigchld_driver)],
+        capture_output=True, text=True, timeout=20,
+        env={**os.environ, "TMPDIR": str(leak_dir),
+             "STUB_MODE": "exit7",
+             "STUB_RECORD": str(tmp / "stub-record")})
+    assert proc.returncode == 7, (die, proc)
+    assert not race_created.exists(), die
+# An inherited blocked SIGTERM mask must not defeat
+# termination forwarding in either die mode: the shim
+# unblocks it, so the signal kills the sleeping stub
+# and the shim exits 128+SIGTERM instead of hanging
+# in waitpid.
+for die in ("False", "True"):
+    race_created.write_text("payload")
+    record = tmp / "stub-record"
+    if record.exists():
+        record.unlink()
+    blocked_driver = tmp / f"blocked-driver-{die}.py"
+    blocked_driver.write_text(
+        "import importlib.util, os, signal, threading\n"
+        "signal.pthread_sigmask(signal.SIG_BLOCK,"
+        " [signal.SIGTERM])\n"
+        "spec = importlib.util.spec_from_file_location("
+        f"'shim', {str(shim_copy)!r})\n"
+        "shim = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(shim)\n"
+        "threading.Timer(0.5, os.kill,"
+        " (os.getpid(), signal.SIGTERM)).start()\n"
+        "shim.exec_real([b'bwrap-real', b'--',"
+        " b'/bin/true'],\n"
+        f"               created=({str(race_created)!r},),\n"
+        f"               die_with_parent={die})\n")
+    proc = subprocess.run(
+        [sys.executable, str(blocked_driver)],
+        capture_output=True, text=True, timeout=20,
+        env={**os.environ, "TMPDIR": str(leak_dir),
+             "STUB_MODE": "sleep",
+             "STUB_RECORD": str(record)})
+    assert proc.returncode == 128 + 15, (die, proc)
+    assert not race_created.exists(), die
+    stub_pid = int(record.read_text()
+                   .split("pid=")[1].split()[0])
+    for _ in range(100):
+        try:
+            os.kill(stub_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError(
+            f"stub {stub_pid} survived blocked-mask "
+            f"forwarding die={die}")
+# An inherited SIGTERM ignore without
+# --die-with-parent is left alone: the shim does not
+# terminate, the stub exits on its own, and the
+# payload is unlinked.
+race_created.write_text("payload")
+ignore_driver = tmp / "ignore-driver.py"
+ignore_driver.write_text(
+    "import importlib.util, os, signal, threading\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "spec = importlib.util.spec_from_file_location("
+    f"'shim', {str(shim_copy)!r})\n"
+    "shim = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(shim)\n"
+    "threading.Timer(0.5, os.kill,"
+    " (os.getpid(), signal.SIGTERM)).start()\n"
+    "shim.exec_real([b'bwrap-real', b'--', b'/bin/true'],\n"
+    f"               created=({str(race_created)!r},),\n"
+    "               die_with_parent=False)\n")
+proc = subprocess.run(
+    [sys.executable, str(ignore_driver)],
+    capture_output=True, text=True, timeout=20,
+    env={**os.environ, "TMPDIR": str(leak_dir),
+         "STUB_MODE": "exit7",
+         "STUB_RECORD": str(tmp / "stub-record")})
+assert proc.returncode == 7, proc
+assert not race_created.exists()
+# Direct termination during materialisation, before
+# exec_real forks: the shim exits 128+SIGTERM and
+# unlinks the partial payload in both die modes,
+# instead of dying with the default action and
+# leaking bwrap-data files. The driver signals itself
+# from inside the payload copy loop.
+for die_stream in (b"", b"--die-with-parent\0"):
+    record = tmp / "stub-record"
+    if record.exists():
+        record.unlink()
+    big_payload = tmp / "big-payload"
+    big_payload.write_bytes(b"x" * (1024 * 1024))
+    payload_fd = os.open(big_payload, os.O_RDONLY)
+    args_file = tmp / "bwrap-midcopy-args"
+    args_file.write_bytes(
+        die_stream + b"--file\0"
+        + str(payload_fd).encode()
+        + b"\0/dest\0--\0/bin/true\0")
+    args_fd = os.open(args_file, os.O_RDONLY)
+    midcopy_driver = tmp / "midcopy-driver.py"
+    midcopy_driver.write_text(
+        "import importlib.util, os, signal, sys\n"
+        "spec = importlib.util.spec_from_file_location("
+        f"'shim', {str(shim_copy)!r})\n"
+        "shim = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(shim)\n"
+        f"args_fd = {args_fd}\n"
+        "real_read = os.read\n"
+        "sent = []\n"
+        "def read(fd, size):\n"
+        "    if fd != args_fd and not sent:\n"
+        "        sent.append(True)\n"
+        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+        "    return real_read(fd, size)\n"
+        "os.read = read\n"
+        f"sys.argv = ['bwrap', '--args', {str(args_fd)!r}]\n"
+        "shim.main()\n")
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(midcopy_driver)],
+            capture_output=True, text=True, timeout=20,
+            pass_fds=(args_fd, payload_fd),
+            env={**os.environ, "TMPDIR": str(leak_dir),
+                 "STUB_MODE": "sleep",
+                 "STUB_RECORD": str(record)})
+    finally:
+        os.close(args_fd)
+        os.close(payload_fd)
+    assert proc.returncode == 128 + 15, (die_stream, proc)
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert not record.exists(), die_stream
+    assert list(leak_dir.iterdir()) == [], \
+        list(leak_dir.iterdir())
+# Simultaneous termination signals mid-copy: pending
+# handlers must not re-enter cleanup and skip the
+# unlink loop. The driver blocks all four, sends
+# them, then unblocks inside the copy loop, so they
+# are genuinely simultaneous (sending sequentially
+# lets the first handler interrupt the sender); the
+# first delivered wins the exit code, no leak.
+record = tmp / "stub-record"
+if record.exists():
+    record.unlink()
+payload_fd = os.open(big_payload, os.O_RDONLY)
+args_file = tmp / "bwrap-midcopy-multi-args"
+args_file.write_bytes(
+    b"--file\0" + str(payload_fd).encode()
+    + b"\0/dest\0--\0/bin/true\0")
+args_fd = os.open(args_file, os.O_RDONLY)
+midcopy_driver = tmp / "midcopy-multi-driver.py"
+midcopy_driver.write_text(
+    "import importlib.util, os, signal, sys\n"
+    "spec = importlib.util.spec_from_file_location("
+    f"'shim', {str(shim_copy)!r})\n"
+    "shim = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(shim)\n"
+    f"args_fd = {args_fd}\n"
+    "real_read = os.read\n"
+    "sent = []\n"
+    "def read(fd, size):\n"
+    "    if fd != args_fd and not sent:\n"
+    "        sent.append(True)\n"
+    "        signs = (signal.SIGTERM, signal.SIGHUP,"
+    " signal.SIGQUIT, signal.SIGINT)\n"
+    "        signal.pthread_sigmask("
+    "signal.SIG_BLOCK, signs)\n"
+    "        for signum in signs:\n"
+    "            os.kill(os.getpid(), signum)\n"
+    "        signal.pthread_sigmask("
+    "signal.SIG_UNBLOCK, signs)\n"
+    "    return real_read(fd, size)\n"
+    "os.read = read\n"
+    f"sys.argv = ['bwrap', '--args', {str(args_fd)!r}]\n"
+    "shim.main()\n")
+try:
+    proc = subprocess.run(
+        [sys.executable, str(midcopy_driver)],
+        capture_output=True, text=True, timeout=20,
+        pass_fds=(args_fd, payload_fd),
+        env={**os.environ, "TMPDIR": str(leak_dir),
+             "STUB_MODE": "sleep",
+             "STUB_RECORD": str(record)})
+finally:
+    os.close(args_fd)
+    os.close(payload_fd)
+assert proc.returncode in (128 + 1, 128 + 2,
+                           128 + 3, 128 + 15), proc
+assert "Traceback" not in proc.stderr, proc.stderr
+assert not record.exists()
+assert list(leak_dir.iterdir()) == [], \
+    list(leak_dir.iterdir())
+# Direct termination of the shim without
+# --die-with-parent: the forked stub is killed and
+# reaped and the materialised payload unlinked, for
+# each termination signal, instead of the shim dying
+# and orphaning both.
+import signal as signal_module
+for signum in (signal_module.SIGTERM,
+               signal_module.SIGINT,
+               signal_module.SIGHUP,
+               signal_module.SIGQUIT):
+    record = tmp / "stub-record"
+    if record.exists():
+        record.unlink()
+    payload_fd = os.open(payload, os.O_RDONLY)
+    args_file = tmp / "bwrap-direct-args"
+    args_file.write_bytes(
+        b"--file\0" + str(payload_fd).encode()
+        + b"\0/dest\0--\0/bin/true\0")
+    args_fd = os.open(args_file, os.O_RDONLY)
+    shim_proc = subprocess.Popen(
+        [sys.executable, str(shim_copy),
+         "--args", str(args_fd)],
+        pass_fds=(args_fd, payload_fd),
+        env={**os.environ, "TMPDIR": str(leak_dir),
+             "STUB_MODE": "sleep",
+             "STUB_RECORD": str(record)})
+    os.close(args_fd)
+    os.close(payload_fd)
+    stub_pid = None
+    try:
+        for _ in range(100):
+            if record.exists() and \
+                    "pid=" in record.read_text():
+                stub_pid = int(record.read_text()
+                               .split("pid=")[1].split()[0])
+                break
+            time.sleep(0.05)
+        assert stub_pid, "stub never started"
+        assert list(leak_dir.iterdir()) != []
+        shim_proc.send_signal(signum)
+        assert shim_proc.wait(timeout=20) == \
+            128 + signum, signum
+        for _ in range(100):
+            try:
+                os.kill(stub_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(
+                f"stub {stub_pid} survived shim "
+                f"signal {signum}")
+        assert list(leak_dir.iterdir()) == [], \
+            list(leak_dir.iterdir())
+    finally:
+        if shim_proc.poll() is None:
+            shim_proc.kill()
+            shim_proc.wait(timeout=10)
+        if stub_pid:
+            try:
+                os.kill(stub_pid, 9)
+            except OSError:
+                pass
 # A write failure is the same bounded refusal as a read
 # failure, never a traceback.
 real_write = os.write

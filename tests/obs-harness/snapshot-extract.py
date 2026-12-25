@@ -101,6 +101,8 @@ replace rolls the first target back to its prior state.
 import bz2
 import errno
 import hashlib
+import io
+import json
 import lzma
 import os
 import re
@@ -1128,6 +1130,59 @@ def flatpak_rows(listing):
     return sorted(rows)
 
 
+def normalized_flatpak_manifest(manifest_bytes):
+    """(size, digest) of /files/manifest.json, epoch dropped.
+
+    flatpak-builder stamps source-date-epoch with each
+    arm's build time, so the manifest digest differs by
+    incarnation alone (proven: the manifest diff is that
+    one field). The epoch value normalizes to zero and the
+    digest covers the canonical JSON of everything else;
+    a malformed manifest, or an epoch outside the
+    accepted integer range 0..4102444800, refuses instead
+    of comparing unmodelled bytes.
+    """
+    def no_duplicates(pairs):
+        manifest = {}
+        for key, value in pairs:
+            if key in manifest:
+                raise ValueError(f"duplicate key {key!r}")
+            manifest[key] = value
+        return manifest
+
+    try:
+        manifest = json.loads(
+            manifest_bytes.decode("utf-8", "strict"),
+            object_pairs_hook=no_duplicates,
+        )
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ExtractError(
+            f"flatpak manifest.json malformed: {error}"
+        ) from error
+    if not isinstance(manifest, dict):
+        raise ExtractError("flatpak manifest.json is not an object")
+    if "source-date-epoch" in manifest:
+        epoch = manifest["source-date-epoch"]
+        if not isinstance(epoch, int) or isinstance(epoch, bool) \
+                or not 0 <= epoch <= 4102444800:
+            raise ExtractError(
+                "flatpak manifest source-date-epoch is not an "
+                "integer in the accepted range "
+                f"0..4102444800: {epoch!r}"
+            )
+        manifest["source-date-epoch"] = 0
+    try:
+        canonical = json.dumps(
+            manifest, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8", "strict")
+    except UnicodeEncodeError as error:
+        raise ExtractError(
+            f"flatpak manifest.json malformed: {error}"
+        ) from error
+    return len(canonical), hashlib.sha256(canonical).hexdigest()
+
+
 def extract_flatpak(path):
     # Refuse a non-regular bundle before handing the path to
     # flatpak, which would block opening a FIFO. The bytes
@@ -1184,7 +1239,23 @@ def extract_flatpak(path):
             ),
             f"{path.name!r} ostree listing",
         )
-    rows = flatpak_rows(listing)
+        rows = flatpak_rows(listing)
+        manifest_bytes = None
+        if any(row.startswith("/files/manifest.json f ")
+               for row in rows):
+            manifest_bytes = run_tool(
+                ["ostree", f"--repo={repo}", "cat", ref,
+                 "/files/manifest.json"]
+            )
+    if manifest_bytes is not None:
+        size, digest = normalized_flatpak_manifest(manifest_bytes)
+        rows = [
+            payload_row("/files/manifest.json", "f", size,
+                        int(row.split(" ")[3], 8), digest)
+            if row.startswith("/files/manifest.json f ")
+            else row
+            for row in rows
+        ]
     if not any(row.startswith("/metadata f ") for row in rows):
         # The metadata file's mode and digest ride its
         # payload row; a listing without it leaves the meta

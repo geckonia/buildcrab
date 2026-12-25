@@ -876,10 +876,17 @@ ghost_payload = {
         "/usr/lib/hello.so.1 28 1766000000 " + "0" * 64
         + " 0120777 root root 0 0 0 /etc/alternatives/hello.so.1\n"
         + PAYLOAD
+        + "/var/log/attr000 6 1766000000 " + "d" * 64
+        + " 0100000 root root 0 0 0 X\n"
+        + "/var/log/attr000-empty 0 1766000000 "
+        + "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        + " 0100000 root root 0 0 0 X\n"
         + "/var/log/ghost-attr 0 1766000000 " + "0" * 64
         + " 0100000 root root 0 0 0 X\n"
         + "/var/log/ghost.log 11 1766000000 " + "0" * 64
         + " 0100644 root root 0 0 0 X\n"
+        + "/var/log/ghostdir 0 1766000000 " + "0" * 64
+        + " 040000 root root 0 0 0 X\n"
     )
 }
 run_case(

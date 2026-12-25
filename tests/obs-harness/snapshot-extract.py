@@ -2505,12 +2505,19 @@ def verify_rpm_payload(path, dump_text):
             # 0100000.
             if symlink != "X":
                 problems.append("link")
-        elif file_type == 0o040000:
+        elif file_type in (0o040000, 0o010000,
+                           0o020000, 0o060000):
+            # Ghost directory/fifo/device: no payload
+            # content, size 0; a device retains its rdev.
             if dump_size != 0 or symlink != "X":
                 problems.append("size/link")
         else:
             problems.append(f"file type {file_type:o}")
-        if digest != "0" * 64 or dump_rdev != 0:
+        if digest != "0" * 64 or (
+                file_type not in (0o020000, 0o060000)
+                and dump_rdev != 0) or (
+                file_type in (0o020000, 0o060000)
+                and dump_rdev <= 0):
             problems.append("digest/rdev")
         if info["mode"] != dump_mode:
             problems.append("header mode")

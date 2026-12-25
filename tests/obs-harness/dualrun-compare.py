@@ -3070,10 +3070,16 @@ def payload_problems_and_rows(text, filename, package):
                     symlink != "X"
                     or size_value != 0
                     or digest != "0" * 64
-                    or perms == 0
+                    # An absent %ghost directory keeps type
+                    # dir with perms 0 (binary only); other
+                    # types with no perms are shaped garbage.
+                    or (perms == 0
+                        and (file_type != 0o040000
+                             or parsed_file["src"]))
                 )
             )
-            or (file_type == 0o040000 and not perms & 0o111)
+            or (file_type == 0o040000 and perms != 0
+                and not perms & 0o111)
             or (
                 file_type in (0o040000, 0o010000)
                 and rdev != "0"

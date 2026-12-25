@@ -1855,6 +1855,8 @@ try:
         + " 0100644 root root 0 0 0 X\n"
         "/usr/share/hello/ghost-attr 0 1766000000 " + "0" * 64
         + " 0100000 root root 0 0 0 X\n"
+        "/usr/share/hello/ghost-fifo 0 1766000000 " + "0" * 64
+        + " 010644 root root 0 0 0 X\n"
         f"/usr/lib/hello.so.1 {len(ghost_target)} 1766000000 "
         + "0" * 64
         + f" 0120777 root root 0 0 0 {ghost_target}\n"
@@ -1866,6 +1868,8 @@ try:
          "hello.txt", ""),
         ("/usr/share/hello/ghost", 64, 0o100644, 11, "", ""),
         ("/usr/share/hello/ghost-attr", 64, 0o100000, 0,
+         "", ""),
+        ("/usr/share/hello/ghost-fifo", 64, 0o010644, 0,
          "", ""),
         ("/usr/lib/hello.so.1", 64, 0o120777,
          len(ghost_target), ghost_target, ""),

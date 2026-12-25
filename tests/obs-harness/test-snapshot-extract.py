@@ -1627,6 +1627,29 @@ try:
     assert proc.returncode == 1
     assert "unsupported binary format" in proc.stderr, proc.stderr
     assert not (tmp / "m").exists() and not (tmp / "p").exists()
+    # Flatpak ostree import expansion bound: a tool
+    # expanding past the watch cap is killed and refused
+    # by name, not left to fill the temporary filesystem
+    # until the extraction deadline.
+    watch_dir = tmp / "watch"
+    watch_dir.mkdir()
+    script = (
+        "import pathlib, sys, time;"
+        "pathlib.Path(sys.argv[1], 'blob').write_bytes("
+        "b'x' * 65536); time.sleep(30)"
+    )
+    try:
+        extract_mod.run_tool(
+            [sys.executable, "-c", script, str(watch_dir)],
+            watch_dir=str(watch_dir), watch_cap=1024)
+    except extract_mod.ExtractError as error:
+        assert "expansion" in str(error), error
+    else:
+        raise AssertionError("watch cap expansion accepted")
+    out = extract_mod.run_tool(
+        [sys.executable, "-c", "print('ok')"],
+        watch_dir=str(watch_dir), watch_cap=1024 * 1024)
+    assert out == b"ok\n", out
     # Rpm payload verification: dump digests are header
     # claims, verified against the cpio content under the
     # evidence cap. A lying digest, a missing payload

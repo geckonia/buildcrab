@@ -136,6 +136,13 @@ MAX_SIZE = 2**63 - 1
 # refuses by name past the cap instead of being read or
 # decompressed whole into memory inside the driver budget.
 MAX_EVIDENCE_BYTES = 64 * 1024 * 1024
+# A flatpak bundle imports into a temporary ostree repo
+# before its evidence reads: the bundle and the tool output
+# are evidence-capped, but the imported expansion on disk
+# was bounded only by the extraction deadline. The import
+# watch kills the tool past this expansion bound, the same
+# expanded bound the deb source-tarball reader judges.
+MAX_OSTREE_IMPORT_BYTES = 512 * 1024 * 1024
 # Decompressors are fed in bounded chunks and the stream
 # offset is tracked in the original buffer, so a crafted
 # artifact of many small concatenated streams costs linear
@@ -287,7 +294,7 @@ def read_binary(path):
             os.close(fd)
 
 
-def run_tool(argv, data=None):
+def run_tool(argv, data=None, watch_dir=None, watch_cap=None):
     """Tool stdout, capped like every other evidence read.
 
     Stdout past the evidence cap kills the tool and refuses
@@ -300,7 +307,11 @@ def run_tool(argv, data=None):
     a grandchild holding a pipe open, or hangs with one, is
     a named timeout at the bound, not a hang past it. The
     threads are daemons so that refusal can actually exit
-    while a pipe stays held.
+    while a pipe stays held. With watch_dir/watch_cap the
+    tool's on-disk expansion under watch_dir is polled and
+    the tool is killed past the cap, so an import that
+    expands far past its evidence refuses by name instead
+    of filling the temporary filesystem until the deadline.
     """
     deadline = time.monotonic() + TIMEOUT_SECONDS
     if _EXTRACTION_DEADLINE is not None:
@@ -363,6 +374,32 @@ def run_tool(argv, data=None):
             # not pass with partial evidence.
             io_errors.append(error)
 
+    watch_exceeded = []
+
+    def watcher():
+        while proc.poll() is None:
+            total = 0
+            stack = [watch_dir]
+            while stack and total <= watch_cap:
+                try:
+                    entries = list(os.scandir(stack.pop()))
+                except OSError:
+                    continue
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            total += entry.stat(
+                                follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+            if total > watch_cap:
+                watch_exceeded.append(True)
+                proc.kill()
+                return
+            time.sleep(0.1)
+
     threads = [
         threading.Thread(
             target=reader,
@@ -375,6 +412,9 @@ def run_tool(argv, data=None):
         ),
         threading.Thread(target=writer, daemon=True),
     ]
+    if watch_dir is not None:
+        threads.append(
+            threading.Thread(target=watcher, daemon=True))
     for thread in threads:
         thread.start()
 
@@ -408,6 +448,11 @@ def run_tool(argv, data=None):
         raise ExtractError(
             f"tool {argv[0]!r} output exceeds "
             f"{MAX_EVIDENCE_BYTES} bytes"
+        )
+    if watch_exceeded:
+        raise ExtractError(
+            f"tool {argv[0]!r} expansion under {watch_dir!r} "
+            f"exceeds {watch_cap} bytes"
         )
     if returncode != 0:
         detail = b"".join(chunks["stderr"]).decode(
@@ -1866,7 +1911,11 @@ def extract_flatpak(path):
     with tempfile.TemporaryDirectory(prefix="dualrun-flatpak-") as tmp:
         repo = str(Path(tmp) / "repo")
         run_tool(["ostree", f"--repo={repo}", "init", "--mode=archive-z2"])
-        run_tool(["flatpak", "build-import-bundle", repo, str(path)])
+        run_tool(
+            ["flatpak", "build-import-bundle", repo, str(path)],
+            watch_dir=repo,
+            watch_cap=MAX_OSTREE_IMPORT_BYTES,
+        )
         # Strict UTF-8 throughout: replacement decoding would
         # collapse distinct invalid bytes in the ref, the
         # metadata, or a payload path into identical meta.

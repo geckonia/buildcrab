@@ -1203,6 +1203,17 @@ def _refuse_sparse_tar(name, data):
                                offset + 512
                                + -(-size // 512) * 512]
                 records = _pax_records(payload)
+                if records is None:
+                    # tarfile rescans past a malformed pax
+                    # header with ignore_zeros, landing on
+                    # blocks this walk would read as member
+                    # data: a hidden global/sparse header
+                    # there would reach the parse unbounded.
+                    # Coverage strict-parses the records
+                    # later anyway; refuse here, synced.
+                    raise ExtractError(
+                        f"{name!r} tar extended header "
+                        "carries malformed pax records")
                 if records and any(
                         keyword.startswith(b"GNU.sparse.")
                         for keyword, _ in records):
@@ -1702,6 +1713,7 @@ def normalized_mtree_digest(content, context):
         ) from error
     lines = []
     rows = 0
+    dropped_rows = set()
     for line in text.splitlines():
         if not line.strip():
             continue
@@ -1713,26 +1725,31 @@ def normalized_mtree_digest(content, context):
         # dropping, like every other waiver: a garbage
         # time=/uid= value or a malformed dropped row is
         # unmodelled evidence, not build-specific state.
+        seen_keys = set()
         for token in tokens[1:]:
             key, equals, value = token.partition("=")
-            if key in ("time", "uid", "gid"):
-                if equals != "=" or not re.fullmatch(
-                        r"[0-9]{1,19}(\.[0-9]+)?", value):
-                    raise ExtractError(
-                        f"{context} .MTREE {key}= value is "
-                        f"malformed: {line!r}")
-            elif equals != "=" or key not in (
-                    "type", "mode", "size", "sha256digest",
-                    "link", "flags", "nlink"):
+            if key in seen_keys:
+                raise ExtractError(
+                    f"{context} .MTREE row repeats {key!r}: "
+                    f"{line!r}")
+            seen_keys.add(key)
+            shapes = {
+                "time": r"[0-9]{1,19}(\.[0-9]+)?",
+                "uid": r"[0-9]{1,19}",
+                "gid": r"[0-9]{1,19}",
+                "type": r"file|dir|link|char|block|fifo|socket",
+                "mode": r"[0-7]{3,4}",
+                "size": r"[0-9]{1,19}",
+                "sha256digest": r"[0-9a-f]{64}",
+                "nlink": r"[0-9]{1,19}",
+                "flags": r"[A-Za-z0-9_,-]+",
+                "link": r"[^\s\x00-\x1f\x7f]+",
+            }
+            if equals != "=" or key not in shapes \
+                    or not re.fullmatch(shapes[key], value):
                 raise ExtractError(
                     f"{context} .MTREE row is not modelled: "
                     f"{line!r}"
-                )
-            elif key == "sha256digest" and not re.fullmatch(
-                    r"[0-9a-f]{64}", value):
-                raise ExtractError(
-                    f"{context} .MTREE sha256digest is "
-                    f"malformed: {line!r}"
                 )
         if tokens[0] in ("/set", "/unset"):
             kept = [token for token in tokens
@@ -1745,6 +1762,10 @@ def normalized_mtree_digest(content, context):
             )
         if tokens[0] in ("./.PKGINFO", "./.BUILDINFO",
                          "./.MTREE"):
+            if tokens[0] in dropped_rows:
+                raise ExtractError(
+                    f"{context} .MTREE repeats {tokens[0]!r}")
+            dropped_rows.add(tokens[0])
             continue
         kept = [token for token in tokens
                 if not token.startswith(
@@ -1754,6 +1775,10 @@ def normalized_mtree_digest(content, context):
     if not lines or lines[0] != "#mtree" or not rows:
         raise ExtractError(
             f"{context} .MTREE carries no modelled rows"
+        )
+    if not {"./.PKGINFO", "./.BUILDINFO"} <= dropped_rows:
+        raise ExtractError(
+            f"{context} .MTREE lacks .PKGINFO/.BUILDINFO rows"
         )
     return hashlib.sha256(
         ("\n".join(lines) + "\n").encode()).hexdigest()
@@ -1806,6 +1831,11 @@ def normalized_buildinfo_digest(content, context):
                            for char in value)):
                 raise ExtractError(
                     f"{context} .BUILDINFO packager is "
+                    f"malformed: {line!r}")
+            if key == "installed" and not re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9@._+~:-]*", value):
+                raise ExtractError(
+                    f"{context} .BUILDINFO installed is "
                     f"malformed: {line!r}")
             if key in ("builddir", "startdir") and (
                     not value.startswith("/")
@@ -2153,12 +2183,23 @@ def _cpio_entries(data, context):
             raise ExtractError(
                 f"{context} rpm payload cpio name is not "
                 "UTF-8") from error
+        if any(data[name_end:data_start]) or any(
+                data[data_end:data_start
+                     + -(-size // 4) * 4]):
+            raise ExtractError(
+                f"{context} rpm payload cpio entry {name!r} "
+                "carries non-zero padding")
         offset = data_start + -(-size // 4) * 4
         if name == "TRAILER!!!":
+            if size:
+                raise ExtractError(
+                    f"{context} rpm payload cpio trailer "
+                    "carries data")
             if any(data[offset:]):
                 raise ExtractError(
                     f"{context} rpm payload cpio carries "
                     "bytes after its trailer")
+            entries.pop(".", None)
             return entries
         if len(entries) >= 100000:
             raise ExtractError(
@@ -2167,13 +2208,16 @@ def _cpio_entries(data, context):
         while name.startswith("./"):
             name = name[2:]
         if name in ("", "."):
-            # The payload root entry: only a size-0
-            # directory is modelled; data riding it is
-            # hidden content.
-            if mode & 0o170000 != 0o040000 or size:
+            # The payload root entry: only one size-0
+            # directory with no device numbers is
+            # modelled; data riding it is hidden content.
+            if mode & 0o170000 != 0o040000 or size \
+                    or rdevmajor or rdevminor \
+                    or "." in entries:
                 raise ExtractError(
                     f"{context} rpm payload cpio root entry "
-                    "is not a size-0 directory")
+                    "is not a single size-0 directory")
+            entries["."] = None
             continue
         file_type = mode & 0o170000
         if file_type not in (0o100000, 0o120000) and size:

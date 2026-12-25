@@ -134,7 +134,7 @@ jobs:
         # spec identity is judged by rpmspec). The driver
         # stub generates zstd binary rpms and the rpm
         # payload verification shells to zstd.
-        if: matrix.backend == 'rpm'
+        if: matrix.unit || matrix.backend == 'rpm'
         timeout-minutes: 5
         run: |
           missing=()

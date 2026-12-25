@@ -249,8 +249,12 @@ fixture_variant_status() {
 # project; another variant gets its own project so its run
 # never reuses the default variant's evidence.
 fixture_project() {
-    case "$1:$2" in
-        *:tumbleweed) backend_project "$1" ;;
+    # Exact pair through the status table: a variant
+    # carrying a colon (x:tumbleweed) is not tumbleweed,
+    # and no wildcard may consume part of either argument.
+    [ "$(fixture_variant_status "$1" "$2")" = ok ] || return 1
+    case "$2" in
+        tumbleweed) backend_project "$1" ;;
         *) return 1 ;;
     esac
 }

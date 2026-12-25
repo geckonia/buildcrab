@@ -200,7 +200,7 @@ import fixture_model
 import obs_model
 import postcheck_model
 import tar_model
-from tar_model import _pax_pending_size, _pax_records
+from tar_model import pax_pending_size, pax_record_list
 
 # Binaries whose content is compared by shape or presence only.
 SHAPE_ONLY = {"_statistics", "_ccache.tar"}
@@ -4883,7 +4883,7 @@ CHECKSUM_FIELD_HEX = {
 SOURCE_TARBALL_RE = re.compile(r"\.tar\.(gz|xz|bz2|zst|lzma)$")
 
 
-def _checksum_row_waived(field, line):
+def _checksum_row_waived(field, line, package):
     """A correctly shaped checksum row naming a waived file.
 
     Files rows are digest, size, section, priority, name
@@ -4912,16 +4912,20 @@ def _checksum_row_waived(field, line):
         return False
     if not size.isascii() or not size.isdigit():
         return False
-    # A waived name is a plain artifact basename: the
-    # .buildinfo, the .dsc, or a source tarball with a real
-    # compression suffix, never a path or a .tar. lookalike.
+    # A waived name is a modelled regenerated artifact
+    # of this package (binary_name_ok: the .dsc, a
+    # .tar.xz/.tar.gz/.tar.bz2 source tarball, or the
+    # .buildinfo), never another package's artifact, an
+    # unmodelled suffix (.tar.zst/.tar.lzma, orig/debian
+    # infix), a path, or the .changes itself.
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+._~-]*", name):
         return False
-    return name.endswith((".buildinfo", ".dsc")) or \
-        SOURCE_TARBALL_RE.search(name) is not None
+    return name.endswith(
+        (".dsc", ".buildinfo", ".tar.xz", ".tar.gz",
+         ".tar.bz2")) and binary_name_ok(name, package, "deb")
 
 
-def normalized_deb_bookkeeping(text):
+def normalized_deb_bookkeeping(text, package=None):
     """Debian bookkeeping text with per-arm lines dropped.
 
     Build-Date is wall-clock run state; checksum rows
@@ -4929,24 +4933,34 @@ def normalized_deb_bookkeeping(text):
     naming the source tarball or .dsc carry the
     regenerated tarball bytes (the tarball itself compares
     by payload). The waiver is scoped to correctly shaped
-    rows in the deb822 checksum fields: folded text under
-    Changes or any other field compares exact, however it
-    ends. Everything else exact.
+    rows naming a modelled artifact of `package`, in the
+    deb822 checksum fields of the first paragraph only:
+    folded text under Changes, any other field, or a
+    later paragraph compares exact, however it ends.
+    Everything else exact.
     """
     lines = []
     field = None
+    paragraph = 0
     build_date_dropped = False
     for line in text.splitlines():
+        if line == "":
+            paragraph += 1
+            field = None
+            lines.append(line)
+            continue
         if line[:1] in (" ", "\t"):
-            if field in CHECKSUM_FIELD_HEX and \
-                    _checksum_row_waived(field, line):
+            if paragraph == 0 and \
+                    field in CHECKSUM_FIELD_HEX and \
+                    _checksum_row_waived(field, line, package):
                 continue
         elif line.startswith("Build-Date:"):
             field = "Build-Date"
             # Only the first correctly shaped (RFC 2822)
             # Build-Date drops; malformed or duplicate
             # lines compare as written.
-            if not build_date_dropped and re.fullmatch(
+            if paragraph == 0 and not build_date_dropped \
+                    and re.fullmatch(
                     r"Build-Date: (Mon|Tue|Wed|Thu|Fri|Sat|Sun), "
                     r"[0-9]{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|"
                     r"Sep|Oct|Nov|Dec) [0-9]{4} "
@@ -5010,7 +5024,7 @@ class _BoundedDecompressedReader:
         # from it (outermost extended header wins), so
         # the walk must too or it desyncs past a sparse
         # member. A global size record refuses
-        # (_pax_pending_size).
+        # (pax_pending_size).
         self._pending_size = None
         self._prev_extended = False
 
@@ -5047,14 +5061,14 @@ class _BoundedDecompressedReader:
                 # builds integer/tuple lists no retained
                 # or metadata count bounds, as in the
                 # ccache reader.
-                records = _pax_records(bytes(self._payload))
+                records = pax_record_list(bytes(self._payload))
                 name = _sparse_record_name(records)
                 if name is not None:
                     raise ValueError(
                         "source tarball entry is "
                         f"sparse-encoded: {name!r}")
                 try:
-                    pending = _pax_pending_size(
+                    pending = pax_pending_size(
                         records,
                         self._payload_typeflag == b"g")
                 except ValueError as error:
@@ -5352,6 +5366,8 @@ def source_tarball_rows(path):
                     f"{MAX_SOURCE_TARBALL_BYTES} compressed bytes"
                 )
             rows = []
+            top = None
+            payload_rows = 0
             count = 0
             # Cumulative declared file payload, bounded
             # apart from the stream: a sparse member's
@@ -5411,7 +5427,32 @@ def source_tarball_rows(path):
                                 f"{MAX_SOURCE_TARBALL_EXPANDED_BYTES} "
                                 "bytes"
                             )
-                        name = member.name.split("/", 1)[-1]
+                        # The waived prefix is one shared
+                        # plain relative top directory:
+                        # flat, absolute, traversal, empty
+                        # or foreign-top members are broken
+                        # evidence, never a clean compare
+                        # against the single-top shape.
+                        parts = member.name.rstrip("/").split("/")
+                        if member.name.startswith("/") or any(
+                                part in ("", ".", "..")
+                                for part in parts):
+                            return None, (
+                                "source tarball member "
+                                f"{member.name!r} has no plain "
+                                "relative top directory"
+                            )
+                        if top is None:
+                            top = parts[0]
+                        elif parts[0] != top:
+                            return None, (
+                                "source tarball member "
+                                f"{member.name!r} does not share "
+                                f"the top directory {top!r}"
+                            )
+                        name = "/".join(parts[1:])
+                        if name:
+                            payload_rows += 1
                         if member.isfile():
                             if member.size < 0:
                                 return None, (
@@ -5456,9 +5497,22 @@ def source_tarball_rows(path):
                         elif member.issym():
                             rows.append((name, "symlink", member.linkname))
                         elif member.islnk():
+                            link_parts = member.linkname \
+                                .rstrip("/").split("/")
+                            if member.linkname.startswith("/") \
+                                    or any(part in ("", ".", "..")
+                                           for part in link_parts) \
+                                    or link_parts[0] != top \
+                                    or len(link_parts) < 2:
+                                return None, (
+                                    "source tarball hardlink "
+                                    f"{member.name!r} target "
+                                    f"{member.linkname!r} is not "
+                                    "below the top directory"
+                                )
                             rows.append(
                                 (name, "hardlink",
-                                 member.linkname.split("/", 1)[-1])
+                                 "/".join(link_parts[1:]))
                             )
                         elif member.isdir():
                             # The top directory is the waived entry
@@ -5466,11 +5520,22 @@ def source_tarball_rows(path):
                             if "/" in member.name.rstrip("/"):
                                 rows.append((name, "dir"))
                         else:
-                            rows.append((name, "other", member.type))
+                            # Types not otherwise modelled
+                            # encode fully (size and device
+                            # numbers), never a partial row
+                            # two different members share.
+                            rows.append(
+                                (name, "other", member.type,
+                                 member.size, member.devmajor,
+                                 member.devminor))
                 if bounded.last_block != b"\x00" * 512:
                     raise ValueError(
                         "archive ends at an invalid header block")
                 bounded.drain()
+                if not payload_rows:
+                    return None, (
+                        "source tarball carries no payload "
+                        "entries below its top directory")
                 return sorted(rows), None
             except _SourceTarballExpandedTooLarge:
                 return None, (
@@ -5968,7 +6033,7 @@ def compare(
                 if identity.endswith((".buildinfo", ".changes", ".dsc")):
                     try:
                         contents[label] = normalized_deb_bookkeeping(
-                            read_regular_text(path)
+                            read_regular_text(path), package
                         )
                     except (OSError, ValueError):
                         contents[label] = None

@@ -1359,18 +1359,15 @@ done
 # (Foreign arch is not a case: deb is arch-orthogonal
 # over the modelled arches, corpus.sh; a foreign
 # DOD_URL is the non-rpm identity loop above.)
-for deb_case in \
-    "FIXTURE_CONF=$HARNESS_DIR/corpus/arch.conf"; do
-    # shellcheck disable=SC2086 # deb_case is one env assignment
-    if env GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
-        FIXTURE_BACKEND=deb $deb_case \
-        bash "$HARNESS_DIR/provision-fixture.sh" \
-        > "$tmp/deb-identity.out" 2>&1; then
-        fail_test "provision-fixture accepted deb identity case $deb_case"
-    fi
-    grep -q "refusing" "$tmp/deb-identity.out" \
-        || fail_test "deb identity refusal unnamed ($deb_case): $(cat "$tmp/deb-identity.out")"
-done
+if env GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+    FIXTURE_BACKEND=deb \
+    FIXTURE_CONF="$HARNESS_DIR/corpus/arch.conf" \
+    bash "$HARNESS_DIR/provision-fixture.sh" \
+    > "$tmp/deb-identity.out" 2>&1; then
+    fail_test "provision-fixture accepted deb arch.conf override"
+fi
+grep -q "does not carry .Type: dsc." "$tmp/deb-identity.out" \
+    || fail_test "deb identity refusal unnamed: $(cat "$tmp/deb-identity.out")"
 unset HARNESS_DEADLINE_EPOCH
 unset -f date
 # The driver refuses a zero wait/budget before any stand-up.
@@ -5482,6 +5479,8 @@ assert _rows == [
     {"backend": "rpm", "variant": "factory-aarch64",
      "label": "rpm-aarch64", "unit": "false",
      "evidence": "rpm zstd"},
+    {"backend": "deb", "variant": "tumbleweed",
+     "label": "deb", "unit": "false", "evidence": "zstd"},
     {"backend": "arch", "variant": "tumbleweed",
      "label": "arch", "unit": "false", "evidence": "zstd"},
 ], _rows

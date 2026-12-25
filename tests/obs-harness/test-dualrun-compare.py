@@ -6106,7 +6106,8 @@ finally:
 # the deb822 checksum fields: folded Changes text naming a
 # .dsc is evidence, a .deb checksum row is evidence, and a
 # malformed row in a checksum field is evidence.
-normalize = compare_mod.normalized_deb_bookkeeping
+def normalize(text):
+    return compare_mod.normalized_deb_bookkeeping(text, "foo")
 digest64 = "a" * 64
 changes_rebuild = normalize(
     "Format: 1.8\nChanges:\n  * Rebuild foo.dsc\n"
@@ -6148,10 +6149,22 @@ for malformed in (
 # rows, Files "-" section/priority included.
 assert "dsc" not in normalize(
     f"Checksums-Sha1:\n {'a' * 40} 10 foo_1.0.dsc\n")
-assert "tar.gz" not in normalize(
-    f"Checksums-Sha512:\n {'a' * 128} 10 foo_1.0.orig.tar.gz\n")
-assert "tar.xz" not in normalize(
-    f"Files:\n {'c' * 32} 10 - - foo_1.0.debian.tar.xz\n")
+# Unmodelled regenerated names are evidence, not
+# waivers: orig/debian infix tarballs, another
+# package's .dsc, and .tar.zst/.tar.lzma suffixes the
+# corpus model refuses all compare as written, as
+# does a checksum row in a second paragraph.
+for unmodelled in (
+        f"Checksums-Sha512:\n {'a' * 128} 10 foo_1.0.orig.tar.gz\n",
+        f"Files:\n {'c' * 32} 10 - - foo_1.0.debian.tar.xz\n",
+        f"Files:\n {'c' * 32} 10 devel optional evil_9.9.dsc\n",
+        f"Files:\n {'c' * 32} 10 devel optional foo_1.0.tar.zst\n",
+        f"Files:\n {'c' * 32} 10 devel optional foo_1.0.tar.lzma\n",
+        "Format: 1.0\n\nFiles:\n"
+        f" {'c' * 32} 10 devel optional foo_1.0.dsc\n",
+):
+    assert unmodelled.split()[-1] in normalize(unmodelled), \
+        unmodelled
 # The .dsc Files shape (digest, size, name) and the
 # .buildinfo Checksums-Md5 field waive the same rows.
 assert "tar.xz" not in normalize(
@@ -6168,6 +6181,47 @@ try:
     good.write_bytes(deb_tar("BUILD", "/etc/hosts"))
     rows, problem = compare_mod.source_tarball_rows(good)
     assert problem is None and rows, (rows, problem)
+    # The waived prefix is one shared plain top
+    # directory with payload below it: flat, traversal,
+    # absolute, multi-top, empty, and top-only tarballs
+    # are named problems, never clean rows.
+    def tar_of(members):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:xz") as archive:
+            for member_name, member_type, kwargs in members:
+                info = tarfile.TarInfo(member_name)
+                info.type = member_type
+                for key, value in kwargs.items():
+                    setattr(info, key, value)
+                if member_type == tarfile.REGTYPE:
+                    info.size = 2
+                    archive.addfile(info, io.BytesIO(b"hi"))
+                else:
+                    archive.addfile(info)
+        path = tmp / "shape.tar.xz"
+        path.write_bytes(buf.getvalue())
+        return compare_mod.source_tarball_rows(path)
+    for members in (
+            [("file", tarfile.REGTYPE, {})],
+            [("../file", tarfile.REGTYPE, {})],
+            [("/file", tarfile.REGTYPE, {})],
+            [("a/file", tarfile.REGTYPE, {}),
+             ("b/other", tarfile.REGTYPE, {})],
+            [("top/", tarfile.DIRTYPE, {})],
+            [],
+    ):
+        rows, problem = tar_of(members)
+        assert rows is None and problem, (members, rows, problem)
+    # Device members encode rdev fully: differing device
+    # numbers are differing rows.
+    dev_rows = []
+    for minor in (3, 5):
+        rows, problem = tar_of([
+            ("top/dev", tarfile.CHRTYPE,
+             {"devmajor": 1, "devminor": minor})])
+        assert problem is None, problem
+        dev_rows.append(rows)
+    assert dev_rows[0] != dev_rows[1], dev_rows
     truncated = tmp / "truncated.tar.xz"
     data = good.read_bytes()
     truncated.write_bytes(data[: len(data) // 2])
@@ -6543,7 +6597,7 @@ try:
     # value is not a record (framed parsing, exact
     # keywords), so it neither desyncs the walk nor
     # false-refuses a clean archive as sparse.
-    assert compare_mod._pax_records(
+    assert compare_mod.pax_record_list(
         sparse_record("comment", "x\n99 size=1024")) == [
             (b"comment", b"x\n99 size=1024")]
     comment_records = sparse_record(

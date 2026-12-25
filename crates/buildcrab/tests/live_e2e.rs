@@ -3,11 +3,9 @@
 //! prepared by `buildcrab-core`, with artifacts returned through
 //! `buildcrab_core::artifacts::collect`.
 //!
-//! The suite runs in CI on every pull request (smoke tier) and on
-//! a schedule (full corpus); see `.github/workflows/e2e.yml` and
-//! `docs/e2e.md`. Tests are `#[ignore]`d only so the unit gate
-//! does not build containers; the CI jobs and
-//! `scripts/e2e-live.sh` run them explicitly with `--ignored`.
+//! Weekly CI and on demand; see `.github/workflows/e2e.yml`
+//! and `docs/e2e.md`. Tests are `#[ignore]`d so the unit gate
+//! does not build containers.
 //!
 //! Cases drive the real backends through the core registry:
 //! detection by recipe name, `declare` for the declared outputs, and
@@ -1321,8 +1319,7 @@ fn flatpak_broken_fails_closed() {
 /// build user with empty supplementary groups, and an
 /// unmapped user namespace, where `setgroups` is denied,
 /// refuses Unsupported naming the construct instead of running
-/// the step with inherited groups. Mandatory in the smoke
-/// tier; `sudo` and `unshare` absence is a failure, not a skip.
+/// the step with inherited groups. `sudo` and `unshare` absence is a failure, not a skip.
 /// Linux-only, like the identity drop it proves.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1409,7 +1406,7 @@ fn engine_setgroups_drop_and_denial() {
 /// escalate; and runs under enforced resource limits with a
 /// read-only image rootfs. The prepared root is writable on an
 /// SELinux-enforcing host through the runner's own relabel,
-/// with no harness `chcon`. Mandatory in the smoke tier;
+/// with no harness `chcon`.
 /// podman absence is a failure, not a skip.
 #[test]
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
@@ -1533,7 +1530,7 @@ exit $fail
 /// Nested user namespace proof for flatpak's bubblewrap: the
 /// declared step shape runs bwrap inside the runner container;
 /// without the declaration, an SELinux-enforcing host refuses
-/// it. Mandatory in the smoke tier.
+/// it.
 #[test]
 #[ignore = "live e2e: run scripts/e2e-live.sh"]
 fn container_nested_userns_proof() {

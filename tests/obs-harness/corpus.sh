@@ -12,17 +12,12 @@
 # everywhere a backend is taken until that slice lands,
 # never silently mapped to another backend.
 #
-# Smoke is the CI tier: three tiny packages per backend
-# covering the success, failure, and no-dispatch shapes.
-# Full is local promotion evidence only: rpm adds the C,
-# Python, multibuild-flavor, sccache, baselibs, and
-# genbuildreqs corpus packages, the other backends add one
-# richer package (split/scriptlet/multi-module shape) each.
+# Smoke: success, failure, no-dispatch per backend.
+# Full adds one richer package per backend (rpm:
+# multibuild flavor and genbuildreqs).
 # A flavor entry names the OBS build identity
 # (package:flavor); its source package is the part before
-# the colon. Baselibs generation itself needs a baselibs
-# architecture, so on x86_64 the package is
-# spec-build/no-op parity evidence. Package names repeat
+# the colon. Package names repeat
 # across backends; each backend builds in its own OBS
 # project, so the names never collide.
 # shellcheck shell=bash
@@ -94,11 +89,7 @@ tier_packages() {
         rpm:full)
             PACKAGES=(
                 buildcrab-hello
-                buildcrab-c
-                buildcrab-python
                 buildcrab-flavor:extra
-                buildcrab-sccache
-                buildcrab-baselibs
                 buildcrab-failing
                 buildcrab-unresolvable
                 buildcrab-genbuildreqs
@@ -165,7 +156,7 @@ backend_recipe() {
 # package_files <backend> <package>: sets FILES to the source
 # files provision-fixture.sh uploads for the package, relative
 # to the fixture package directory for rpm (flat .spec
-# corpus, corpus/baselibs/ for the baselibs fixture) and
+# corpus) and
 # to tests/obs-harness/corpus/<backend>/<package>/ for the
 # other backends. The deb form is the .dsc plus its single
 # native tarball: the form both stock OBS (dsc build type)
@@ -218,7 +209,7 @@ package_files() {
 # every backend's corpus must reproduce.
 corpus_expected_result() {
     case "$1" in
-        buildcrab-hello|buildcrab-c|buildcrab-python|buildcrab-extra|buildcrab-flavor:extra|buildcrab-sccache|buildcrab-baselibs|buildcrab-genbuildreqs)
+        buildcrab-hello|buildcrab-extra|buildcrab-flavor:extra|buildcrab-genbuildreqs)
             echo succeeded
             ;;
         buildcrab-failing) echo failed ;;

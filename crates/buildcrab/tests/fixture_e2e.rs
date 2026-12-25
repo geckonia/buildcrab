@@ -1,0 +1,286 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use buildcrab_backends::rpm::RpmConfig;
+use buildcrab_backends::{ApkBackend, ArchBackend, DebBackend, FlatpakBackend, RpmBackend};
+use buildcrab_core::backend::{BackendError, PlanContext, RecipeBackend, Registry};
+use buildcrab_core::contract::{BuildRequest, DistroConfig, RootLayout};
+
+struct Case {
+    backend: &'static str,
+    fixture: &'static str,
+    recipe: &'static str,
+    arch: &'static str,
+    distro: &'static str,
+    distro_release: Option<&'static str>,
+    declared: Option<&'static str>,
+    builder: &'static str,
+}
+
+const CASES: &[Case] = &[
+    Case {
+        backend: "rpm",
+        fixture: "rpm/hello",
+        recipe: "buildcrab-e2e-hello.spec",
+        arch: "x86_64",
+        distro: "opensuse-tumbleweed",
+        distro_release: None,
+        declared: Some("buildcrab-e2e-hello"),
+        builder: "rpmbuild",
+    },
+    Case {
+        backend: "rpm",
+        fixture: "rpm/broken",
+        recipe: "buildcrab-e2e-hello.spec",
+        arch: "x86_64",
+        distro: "opensuse-tumbleweed",
+        distro_release: None,
+        declared: Some("buildcrab-e2e-hello"),
+        builder: "rpmbuild",
+    },
+    Case {
+        backend: "deb",
+        fixture: "deb/hello",
+        recipe: "debian/control",
+        arch: "amd64",
+        distro: "ubuntu-24.04",
+        distro_release: None,
+        declared: Some("buildcrab-e2e-hello"),
+        builder: "dpkg-buildpackage",
+    },
+    Case {
+        backend: "deb",
+        fixture: "deb/dsc-hello",
+        recipe: "buildcrab-e2e-hello_{version}.dsc",
+        arch: "amd64",
+        distro: "ubuntu-24.04",
+        distro_release: None,
+        declared: Some("buildcrab-e2e-hello"),
+        builder: "dpkg-buildpackage",
+    },
+    Case {
+        backend: "arch",
+        fixture: "arch/hello",
+        recipe: "PKGBUILD",
+        arch: "x86_64",
+        distro: "archlinux",
+        distro_release: None,
+        declared: Some("buildcrab-e2e-hello"),
+        builder: "makepkg",
+    },
+    Case {
+        backend: "apk",
+        fixture: "apk/hello",
+        recipe: "APKBUILD",
+        arch: "x86_64",
+        distro: "alpine-3.22",
+        distro_release: None,
+        declared: None,
+        builder: "abuild",
+    },
+    Case {
+        backend: "flatpak",
+        fixture: "flatpak/hello",
+        recipe: "flatpak.yaml",
+        arch: "x86_64",
+        distro: "org.freedesktop.Platform",
+        distro_release: Some("24.08"),
+        declared: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
+        builder: "flatpak-builder",
+    },
+    Case {
+        backend: "deb",
+        fixture: "deb/broken",
+        recipe: "debian/control",
+        arch: "amd64",
+        distro: "ubuntu-24.04",
+        distro_release: None,
+        declared: Some("buildcrab-e2e-hello"),
+        builder: "dpkg-buildpackage",
+    },
+    Case {
+        backend: "arch",
+        fixture: "arch/broken",
+        recipe: "PKGBUILD",
+        arch: "x86_64",
+        distro: "archlinux",
+        distro_release: None,
+        declared: Some("buildcrab-e2e-hello"),
+        builder: "makepkg",
+    },
+    Case {
+        backend: "apk",
+        fixture: "apk/broken",
+        recipe: "APKBUILD",
+        arch: "x86_64",
+        distro: "alpine-3.22",
+        distro_release: None,
+        declared: None,
+        builder: "abuild",
+    },
+    Case {
+        backend: "flatpak",
+        fixture: "flatpak/broken",
+        recipe: "flatpak.yaml",
+        arch: "x86_64",
+        distro: "org.freedesktop.Platform",
+        distro_release: Some("24.08"),
+        declared: Some("OTHER/org.buildcrab.E2eHello-1.2.3.flatpak"),
+        builder: "flatpak-builder",
+    },
+];
+
+fn registry() -> Registry {
+    let mut registry = Registry::new();
+    let rpm = RpmConfig::new("/buildroot/home/abuild/out").expect("rpm config");
+    for backend in [
+        Box::new(RpmBackend::with_config(rpm)) as Box<dyn RecipeBackend>,
+        Box::new(DebBackend::new()),
+        Box::new(ArchBackend::new()),
+        Box::new(ApkBackend::new()),
+        Box::new(FlatpakBackend::default()),
+    ] {
+        registry.register(backend).expect("register");
+    }
+    registry
+}
+
+fn copy_generated(source: &Path, target: &Path, version: &str) {
+    fs::create_dir_all(target).expect("create fixture dir");
+    for entry in fs::read_dir(source).expect("read fixture") {
+        let entry = entry.expect("fixture entry");
+        let dest = target.join(
+            entry
+                .file_name()
+                .to_string_lossy()
+                .replace("1.2.3", version),
+        );
+        if entry.path().is_dir() {
+            copy_generated(&entry.path(), &dest, version);
+        } else if let Ok(text) = fs::read_to_string(entry.path()) {
+            fs::write(&dest, text.replace("1.2.3", version)).expect("write fixture");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = entry.metadata().expect("metadata").permissions().mode();
+                fs::set_permissions(&dest, fs::Permissions::from_mode(mode)).expect("permissions");
+            }
+        } else {
+            fs::copy(entry.path(), &dest).expect("copy fixture");
+        }
+    }
+}
+
+#[test]
+fn fixture_cases_detect_declare_and_plan() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/e2e-corpus");
+    for (index, case) in CASES.iter().enumerate() {
+        // The .dsc checksums pin its tarball, so that case
+        // stays at the fixture version.
+        for version in if case.recipe.ends_with(".dsc") {
+            &["1.2.3"][..]
+        } else {
+            &["1.2.3", "2.0.0"][..]
+        } {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "buildcrab-fixture-{}-{index}-{id}",
+                std::process::id()
+            ));
+            let sources = dir.join("src");
+            copy_generated(&corpus.join(case.fixture), &sources, version);
+            let distro = match case.distro_release {
+                Some(release) => DistroConfig::new(case.distro)
+                    .expect("distro")
+                    .with_release(release)
+                    .expect("release"),
+                None => DistroConfig::new(case.distro).expect("distro"),
+            };
+            let recipe = case.recipe.replace("{version}", version);
+            let request = BuildRequest::new(
+                None,
+                &recipe,
+                sources.clone(),
+                case.arch,
+                distro,
+                RootLayout::new(dir.clone()).expect("layout"),
+            )
+            .expect("request");
+            let registry = registry();
+            let detected = registry.detect(&recipe).expect("detect").expect("claimed");
+            assert_eq!(detected.id(), case.backend);
+            let backend = registry.get(case.backend).expect("backend");
+            match (backend.declare(&request), case.declared) {
+                (Ok(declaration), Some(expected)) => {
+                    let expected = expected.replace("1.2.3", version);
+                    assert!(
+                        declaration.outputs.iter().any(|o| o.name == expected),
+                        "{} {version}: {:?}",
+                        case.backend,
+                        declaration.outputs
+                    );
+                }
+                (Err(BackendError::Unsupported(_)), None) => {}
+                (result, expected) => {
+                    panic!("{} declare: {result:?} expected {expected:?}", case.backend)
+                }
+            }
+            let plan = backend
+                .plan(&PlanContext::new(&request, backend.default_mode()))
+                .expect("plan");
+            assert!(
+                plan.build_steps()
+                    .iter()
+                    .any(|s| s.command.program().rsplit('/').next() == Some(case.builder)),
+                "{} plan: {:?}",
+                case.backend,
+                plan.build_steps()
+                    .iter()
+                    .map(|s| s.command.program())
+                    .collect::<Vec<_>>()
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+#[test]
+fn unknown_recipe_is_unclaimed() {
+    assert!(
+        registry()
+            .detect("recipe.unknown")
+            .expect("detect")
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn corpus_variants_share_packages() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = r#". tests/obs-harness/corpus.sh; for b in rpm deb arch flatpak; do validate_fixture_identity $b tumbleweed >/dev/null || exit 1; tier_packages $b full || exit 1; echo "$b ${PACKAGES[*]}"; done; ! validate_fixture_identity rpm unknown-variant >/dev/null 2>&1"#;
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .current_dir(&root)
+        .output()
+        .expect("bash");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).expect("utf8");
+    for expected in [
+        "rpm buildcrab-hello buildcrab-flavor:extra buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs",
+        "deb buildcrab-hello buildcrab-extra buildcrab-failing buildcrab-unresolvable",
+        "arch buildcrab-hello buildcrab-extra buildcrab-failing buildcrab-unresolvable",
+        "flatpak buildcrab-hello buildcrab-extra buildcrab-failing buildcrab-unresolvable",
+    ] {
+        assert!(text.lines().any(|l| l == expected), "{text}");
+    }
+}

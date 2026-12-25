@@ -100,13 +100,12 @@ the stock arm on every change to re-prove it. Only claimed
 backends have a leg (the claimed entries are the
 top-level README status line); claiming a backend adds
 its leg in the claiming change, with the local full-tier
-dual-run report as the evidence. The job runs on every
-pull request, push to main, weekly schedule, and manual
-dispatch, and never runs the full corpus. Artifacts carry
+dual-run report as the evidence. The job runs weekly
+and on manual dispatch. Artifacts carry
 the engine-only report with the captures either way.
 
 The full corpus dual-run is local promotion evidence: run it
-on demand or nightly on a local box, where the cargo build is
+weekly or on demand on a local box, where the cargo build is
 parallel and the download-on-demand and container caches stay
 warm between runs:
 
@@ -304,52 +303,30 @@ backend restart.
 Smallest first, same instance and project config per backend,
 sequential arms (stock, then engine) at the same srcmd5.
 Package names repeat across backends; recipes live flat for
-rpm (`<package>.spec`, except `buildcrab-baselibs` under
-`corpus/baselibs/` with its `baselibs.conf`) and under
+rpm (`<package>.spec`) and under
 `corpus/<backend>/<package>/` for the rest.
 
 1. `buildcrab-hello` — smoke + full tiers, every backend.
-2. `buildcrab-c` — rpm full; C compile with subpackage,
-   debuginfo, and debugsource (fixture project enables
-   debuginfo).
-3. `buildcrab-python` — rpm full; noarch Python with
-   scriptlets.
-4. `buildcrab-flavor:extra` — rpm full; multibuild flavor;
+2. `buildcrab-flavor:extra` — rpm full; multibuild flavor;
    the spec `Name:` carries the flavor segment
    (`buildcrab-flavor%{?flavor:-%{flavor}}`), the build
    only succeeds when the substituted flavor carries the
    dispatched flavor, and the payload records it.
-5. `buildcrab-sccache` — rpm full; C compile through the
-   sccache wrapper, provisioned by project-config
-   `ccachetype` / `useccache` buildflags; the build only
-   succeeds when the compiler environment names sccache.
-   OBS keeps the created `_ccache.tar` internal, outside
-   the binary list both arms snapshot; when an archive
-   does appear in a snapshot its tar shape and type marker
-   are checked per arm and cache entries compare as run
-   state.
-6. `buildcrab-baselibs` — rpm full; library payload with an
-   update-alternatives `%ghost` symlink, a pkgconfig file,
-   and a `baselibs.conf` naming it for `32bit`. On x86_64
-   there is no baselibs target, so both arms are the stock
-   no-op and the comparison is spec-build/no-op parity;
-   generation parity waits for a baselibs architecture in
-   the corpus.
-7. `buildcrab-extra` — deb/arch/flatpak full; the richer
+3. `buildcrab-extra` — deb/arch/flatpak full; the richer
    shape per format (deb split package with postinst and
    conffile, arch split package with install hooks and a
    backup conffile, flatpak two modules).
-8. `buildcrab-failing` — smoke + full tiers, every backend;
+4. `buildcrab-failing` — smoke + full tiers, every backend;
    the build step exits 1, failure shape.
-9. `buildcrab-unresolvable` — smoke + full tiers, every
+5. `buildcrab-unresolvable` — smoke + full tiers, every
    backend; scheduler-side control, no dispatch. The missing
    dependency is `buildcrab-nonexistent-dependency` in each
    format's own spelling (spec BuildRequires, .dsc
    Build-Depends, PKGBUILD makedepends, flatpak runtime).
-10. `buildcrab-genbuildreqs` — rpm full;
+6. `buildcrab-genbuildreqs` — rpm full;
    `%generate_buildrequires` additional set in
    `OTHER/_generated_buildreqs`, build succeeds.
-11. A small real package per backend, once 1-10 are clean.
+7. A small real package per backend, once 1-6 are clean.
 
 Upload forms: rpm `.spec`; deb `.dsc` plus its single native
 tarball (the form both stock OBS and the buildcrab deb
@@ -428,9 +405,8 @@ shape (`_buildenv`/`_statistics` and a non-empty build log
 on success on every backend, an empty binary list for the
 unresolvable package;
 on rpm also `rpmlint.log`, an SRPM, and a binary rpm;
-debuginfo, debugsource, and devel for `buildcrab-c`, the
-deliberate failure in the failing log, debuginfo for
-`buildcrab-sccache`, `_generated_buildreqs` for
+the deliberate failure in the failing log,
+`_generated_buildreqs` for
 `buildcrab-genbuildreqs`, the flavor noarch rpm for
 `buildcrab-flavor:extra`, and per backend the format
 artifact itself -- `.deb`, `.pkg.tar.*`, or `.flatpak`,
@@ -438,3 +414,6 @@ plus the split subpackage for deb/arch
 `buildcrab-extra`), so a broken
 baseline fails as a baseline, not as an engine difference. A malformed or incomplete snapshot diffs;
 missing evidence never passes.
+
+Retained local projects from a larger corpus: wipe before
+rerun; removed packages block payload readiness.

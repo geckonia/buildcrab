@@ -5,7 +5,7 @@
 # an unknown name, a partial filter, a missing name alongside
 # valid ones, a duplicate, a glob or a flag argument all fail
 # before anything runs, so a renamed test cannot silently
-# drop a backend from the smoke gate. An empty test list and
+# drop a backend from the corpus. An empty test list and
 # a failing list command fail closed too, and a failing run
 # keeps its exit status. Each case runs the real script
 # against a stub `cargo` on PATH: the stub answers --list

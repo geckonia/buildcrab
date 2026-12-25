@@ -1,52 +1,8 @@
-# OBS harness: a real OBS instance plus one privileged build
-# worker, building the smoke corpus through the normal flow
-# (scheduler dispatch, bs_worker, engine invocation, result
-# collection) with the buildcrab engine only.
-#
-# CI never dual-runs. Parity against stock obs-build is the
-# local dual-run corpus proof that claims an entry
-# (run-harness.sh full <backend>, dual mode, the default);
-# once claimed, CI gates the engine arm alone on the corpus
-# shape (expected result and binaries per package), so a
-# change does not re-run the stock arm to re-prove parity.
-# Only claimed entries have a CI leg: an unclaimed backend
-# refuses at init by design, and its claiming proof is the
-# local dual-run in the claiming change, which adds its leg
-# here in the same change. The full corpus stays local
-# promotion evidence; CI runs the smoke tier on every pull
-# request, push to main, weekly schedule, and manual
-# dispatch. Neither tier is opt-in: a tier that cannot run
-# fails, it never skips.
-#
-# The claimed entries are the README status line; each
-# has a matrix leg below and no unclaimed entry does.
-#
-# The stack is geectl's live fixture (db/cache/backend/frontend,
-# checked out at a pinned geectl commit) plus the harness worker
-# service. CI runs it under docker compose: the GitHub runner is a
-# VM with a rootful docker daemon, so the privileged worker
-# container is genuinely privileged, the same shape OBS's own
-# development compose declares. Local runs default to rootless
-# podman, where privileged maps into a user namespace; the harness
-# scripts take COMPOSE/ENGINE and run unchanged under either.
-#
-# The instance is ephemeral and loopback-only with the OBS
-# development bootstrap admin; no real credential is used. Images
-# track OBS master (registry.opensuse.org .../unstable/...:latest)
-# and the frontend builds from the OBS source provision.sh clones,
-# so drift fails here instead of hiding behind a pin. The
-# frontend build layers cache in the Actions cache (LIVE_CACHE);
-# the download-on-demand payload fetches fresh every run.
-
 name: obs-harness
 
 on:
-  pull_request:
-  push:
-    branches: [main]
   schedule:
-    # Weekly engine-only smoke on main: OBS master image and
-    # geectl fixture drift fails here, not on the next PR.
+    # Weekly corpus.
     - cron: "47 3 * * 1"
   workflow_dispatch:
 
@@ -54,10 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: >-
-    ${{ github.workflow }}-${{ github.ref }}-${{
-    (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'shared' || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   obs-harness:

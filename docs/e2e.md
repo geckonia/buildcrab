@@ -3,13 +3,12 @@
 Suite that builds real recipes with each format's official
 builder inside a podman container, over a root prepared by
 `buildcrab-core`, and returns artifacts through artifact collection.
-It runs in CI, in two tiers, neither optional:
+Fixture e2e (`crates/buildcrab/tests/fixture_e2e.rs`) runs in
+the unit gate: generated payloads per backend, detect/declare/
+plan, no containers or network.
 
-- **Smoke, every pull request and push to main** (`e2e-smoke`
-  job): the good case per backend, real package built and
-  metadata read back.
-- **Full corpus, scheduled daily and on demand** (`e2e-full`
-  job): every case, including broken recipes and gap pins.
+Corpus runs weekly in CI and on demand (`e2e-full`), locally
+with `scripts/e2e-live.sh`. It is integration evidence only.
 
 Tests are `#[ignore]`d only so the unit gate does not build
 containers; the CI jobs run them explicitly with `--ignored`.
@@ -24,7 +23,7 @@ scripts/e2e-live.sh rpm_hello_builds  # one case by exact name
 Named cases are validated against the ignored test list
 before anything runs: an unknown, partial or duplicated name
 fails closed, so a renamed test cannot silently drop a
-backend from the smoke gate.
+backend from the corpus.
 
 Requirements: podman, `sudo`, and `unshare` on `PATH`; network access the first time each
 backend image is prepared. Builds themselves run with
@@ -106,8 +105,7 @@ capabilities, `no-new-privileges`, setuid/setgroups/mount
 refused, read-only image rootfs, pids and memory limits
 enforced, and the prepared root writable on an
 SELinux-enforcing host through the runner's shared relabel
-with no harness `chcon`. Both proof cases run in the smoke
-tier.
+with no harness `chcon`. Both proof cases run in the corpus.
 
 ## Gaps the corpus pins
 
@@ -149,7 +147,7 @@ engine turns the pin red and the workaround comes out.
   as root, preinstall first, and `abuild -m` builds as the
   build user. Corpus images preinstall the declared
   dependencies for the build cases; the isolated
-  `apk_install_plan_targets_prepared_root` case (smoke tier)
+  `apk_install_plan_targets_prepared_root` case
   stages local makedepends absent from the initial root,
   executes both apk install batches as root, and verifies
   each package inside the build root and absent outside it.
@@ -180,7 +178,7 @@ engine turns the pin red and the workaround comes out.
   differing identity Unsupported, and non-Unix platforms
   refuse every step Unsupported.
   `engine_setgroups_drop_and_denial` proves
-  both paths in the smoke tier. The container shape instead
+  both paths. The container shape instead
   carries the runtime's numeric-user supplementary default
   (primary gid alone, no `--group-add` ever emitted). No
   corpus case yet proves a full install-then-build plan under

@@ -1735,7 +1735,12 @@ try:
             good_mtree.replace(b"/unset uid gid uname gname",
                                b"/unset"),
             good_mtree.split(b"./.BUILDINFO")[0]
-            + b"./usr/a type=file\n"):
+            + b"./usr/a type=file\n",
+            # A duplicate payload row refuses like a
+            # duplicate dropped row, even when the two
+            # rows disagree on size and digest.
+            good_mtree + b"./usr/a type=file mode=0644 "
+            b"size=3 sha256digest=" + b"d" * 64 + b"\n"):
         try:
             extract_mod.normalized_mtree_digest(bad, "t")
         except extract_mod.ExtractError:

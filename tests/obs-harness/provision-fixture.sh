@@ -171,25 +171,6 @@ if [ ! -f "$FIXTURE_CONF" ] || [ ! -s "$FIXTURE_CONF" ]; then
     echo "fixture config for backend $FIXTURE_BACKEND not found or empty or not a regular file: $FIXTURE_CONF" >&2
     exit 1
 fi
-# The rpm variant is one identity: a DOD_URL override
-# naming another variant's repository, or a FIXTURE_CONF
-# override whose suse_version names another variant,
-# would provision a project advertising one distro backed
-# by another distro's index and config.
-if [ "$FIXTURE_BACKEND" = rpm ]; then
-    if [ "$DOD_URL" != "$(variant_dod_url "$FIXTURE_VARIANT")" ]; then
-        echo "DOD_URL $DOD_URL diverges from FIXTURE_VARIANT $FIXTURE_VARIANT repository; refusing" >&2
-        exit 1
-    fi
-    case "$FIXTURE_VARIANT" in
-        leap) variant_suse_version=1600 ;;
-        *) variant_suse_version=1699 ;;
-    esac
-    if ! grep -Eq "^%(define )?suse_version $variant_suse_version$" "$FIXTURE_CONF"; then
-        echo "FIXTURE_CONF $FIXTURE_CONF carries no suse_version $variant_suse_version for FIXTURE_VARIANT $FIXTURE_VARIANT; refusing" >&2
-        exit 1
-    fi
-fi
 if [ -n "$FIXTURE_CONF_ADDITIONS" ] \
     && { [ ! -f "$FIXTURE_CONF_ADDITIONS" ] \
         || [ ! -s "$FIXTURE_CONF_ADDITIONS" ]; }; then
@@ -235,10 +216,10 @@ if [ -n "$AUX_DOD_URL" ]; then
     validate_repository_url AUX_DOD_URL "$AUX_DOD_URL"
 fi
 # The effective config and download repository must
-# name the selected backend identity: an override
-# FIXTURE_CONF for another backend, or a DOD_URL for
-# another distro/arch, would provision a fixture
-# whose evidence is not the claimed entry's.
+# name the selected backend/variant identity: an
+# override FIXTURE_CONF for another backend, or a
+# DOD_URL for another distro/arch, would provision a
+# fixture whose evidence is not the claimed entry's.
 # config_identity_values <directive> <conf>: the
 # lowercased values of directive lines, one per line.
 # Leading whitespace trims before matching, as
@@ -392,10 +373,51 @@ validate_fixture_config_identity() {
     case "$FIXTURE_BACKEND" in
         deb) want_url=/trixie/ ;;
         arch) want_url=/core/os/"$ARCH"/ ;;
-        flatpak|rpm) want_url=/tumbleweed/ ;;
+        flatpak) want_url=/tumbleweed/ ;;
     esac
     validate_config_identity "$FIXTURE_BACKEND" "$FIXTURE_CONF"
-    validate_dod_identity "$FIXTURE_BACKEND" "$DOD_URL" "$want_url"
+    if [ "$FIXTURE_BACKEND" = rpm ]; then
+        # The rpm variant is one identity: a DOD_URL
+        # override naming another variant's repository,
+        # or a FIXTURE_CONF override whose suse_version
+        # names another variant, would provision a
+        # project advertising one distro backed by
+        # another distro's index and config. The variant
+        # repository is exact (variant_dod_url is the
+        # one decision), unlike the segment identity
+        # above: the factory-aarch64 repository contains
+        # the tumbleweed segment, so a segment check
+        # cannot tell the rpm variants apart.
+        if [ "$DOD_URL" != "$(variant_dod_url "$FIXTURE_VARIANT")" ]; then
+            echo "DOD_URL $DOD_URL diverges from FIXTURE_VARIANT $FIXTURE_VARIANT repository; refusing" >&2
+            exit 1
+        fi
+        local variant_suse_version
+        case "$FIXTURE_VARIANT" in
+            leap) variant_suse_version=1600 ;;
+            *) variant_suse_version=1699 ;;
+        esac
+        # Bounded like the config-identity reads above:
+        # a read failure is its own refusal, never
+        # conflated with a wrong suse_version.
+        local suse_status=0
+        budget_run_bounded 30 grep -Eq \
+            "^%(define )?suse_version $variant_suse_version$" \
+            "$FIXTURE_CONF" || suse_status=$?
+        case "$suse_status" in
+            0) ;;
+            1)
+                echo "FIXTURE_CONF $FIXTURE_CONF carries no suse_version $variant_suse_version for FIXTURE_VARIANT $FIXTURE_VARIANT; refusing" >&2
+                exit 1
+                ;;
+            *)
+                echo "fixture config identity read failed for directive 'suse_version' in $FIXTURE_CONF (status $suse_status); refusing" >&2
+                exit 1
+                ;;
+        esac
+    else
+        validate_dod_identity "$FIXTURE_BACKEND" "$DOD_URL" "$want_url"
+    fi
     if [ "$FIXTURE_BACKEND" = flatpak ]; then
         validate_config_identity rpm "$TUMBLEWEED_CONF"
     fi

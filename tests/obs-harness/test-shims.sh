@@ -1708,7 +1708,11 @@ grep -q "budget_run_bounded \"\$BUDGET_MAX_SECONDS\" env" \
     "$HARNESS_DIR/run-harness.sh" \
     || fail_test "final comparator is not budget-bounded"
 # shellcheck disable=SC2016 # literal driver text under test
-grep -q 'FIXTURE_BACKEND="$BACKEND" FIXTURE_VARIANT="$FIXTURE_VARIANT"' \
+grep -q 'FIXTURE_VARIANT="$VARIANT" FIXTURE_ARCH="$ARCH"' \
+    "$HARNESS_DIR/run-harness.sh" \
+    || fail_test "final comparator does not thread the variant"
+# shellcheck disable=SC2016 # literal driver text under test
+grep -q 'FIXTURE_BACKEND="$BACKEND" python3' \
     "$HARNESS_DIR/run-harness.sh" \
     || fail_test "final comparator does not thread the backend"
 # shellcheck disable=SC2016 # literal driver text under test
@@ -5057,7 +5061,12 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         2>/dev/null || exit 1
     ! validate_fixture_identity rpm tumbleweed banana \
         2>/dev/null || exit 1
-    ! validate_fixture_identity rpm tumbleweed aarch64 \
+    # Tumbleweed stays arch-orthogonal (the central
+    # identity); the fixed-arch rpm variants refuse the
+    # other arch.
+    [ "$(validate_fixture_identity rpm tumbleweed aarch64)" \
+        = aarch64 ] || exit 1
+    ! validate_fixture_identity rpm leap aarch64 \
         2>/dev/null || exit 1
     ! validate_fixture_identity rpm factory-aarch64 x86_64 \
         2>/dev/null || exit 1
@@ -5217,6 +5226,16 @@ assert _rows == [
      "label": "rpm", "unit": "true", "evidence": "rpm zstd",
      "dod_url":
          "https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/"},
+    {"backend": "rpm", "variant": "leap",
+     "label": "rpm-leap", "unit": "false",
+     "evidence": "rpm zstd",
+     "dod_url":
+         "https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/"},
+    {"backend": "rpm", "variant": "factory-aarch64",
+     "label": "rpm-aarch64", "unit": "false",
+     "evidence": "rpm zstd",
+     "dod_url":
+         "https://downloadcontentcdn.opensuse.org/ports/aarch64/tumbleweed/repo/oss/"},
     {"backend": "arch", "variant": "tumbleweed",
      "label": "arch", "unit": "false", "evidence": "zstd",
      "dod_url": ""},
@@ -7159,7 +7178,7 @@ if GEECTL_DIR=/nonexistent HARNESS_STATE="$tmp/standup-state" \
     bash "$HARNESS_DIR/stand-up.sh" >"$tmp/standup.out" 2>&1; then
     fail_test "stand-up accepted a leap/aarch64 mismatch"
 fi
-grep -q "disagrees with FIXTURE_VARIANT" "$tmp/standup.out" \
+grep -q "is not an arch of FIXTURE_VARIANT" "$tmp/standup.out" \
     || fail_test "stand-up arch mismatch refusal unnamed: $(cat "$tmp/standup.out")"
 [ ! -e "$tmp/standup-state" ] \
     || fail_test "stand-up provisioned state before refusing arch mismatch"
@@ -7182,7 +7201,7 @@ run_harness_identity_case rpm tumbleweed 'banana!' \
     "FIXTURE_ARCH must match"
 run_harness_identity_case rpm tumbleweed banana unmodelled
 run_harness_identity_case rpm leap aarch64 \
-    "disagrees with FIXTURE_VARIANT"
+    "is not an arch of FIXTURE_VARIANT"
 run_harness_identity_case deb leap x86_64 FIXTURE_VARIANT
 # Every identity caller uses the corpus.sh decision, so
 # the refusals above cannot drift per script.
@@ -7515,9 +7534,9 @@ fi
 # Worker identity: the backend/variant/arch pair
 # validates through the shared corpus decision before
 # worker setup, so a direct compose invocation with
-# tumbleweed/aarch64 refuses instead of silently
-# registering the wrong hostarch. An unset arch
-# resolves from the variant.
+# leap/aarch64 refuses instead of silently registering
+# the wrong hostarch; tumbleweed stays arch-orthogonal.
+# An unset arch resolves from the variant.
 sed -n '/^validate_worker_identity() {/,/^}/p' \
     "$HARNESS_DIR/worker-entry.sh" > "$tmp/worker-identity.sh"
 [ -s "$tmp/worker-identity.sh" ] \
@@ -7532,10 +7551,10 @@ worker_identity_case() {
     worker_code=$?
     set -e
 }
-worker_identity_case rpm tumbleweed aarch64
+worker_identity_case rpm leap aarch64
 [ "$worker_code" -ne 0 ] \
-    || fail_test "worker-entry accepted tumbleweed/aarch64"
-grep -q "disagrees with FIXTURE_VARIANT" \
+    || fail_test "worker-entry accepted leap/aarch64"
+grep -q "is not an arch of FIXTURE_VARIANT" \
     "$tmp/worker-identity.out" \
     || fail_test "worker-entry mismatch refusal unnamed: $(cat "$tmp/worker-identity.out")"
 worker_identity_case rpm factory-aarch64 ""

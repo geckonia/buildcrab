@@ -108,11 +108,12 @@ pub(crate) fn executor_path_text(path: &Path) -> Result<(String, bool), BackendE
         ));
     };
     if host_shaped(text) {
-        return Err(BackendError::Unsupported(format!(
-            "executor path {text:?} is host-shaped (drive, UNC, or \
+        return Err(BackendError::Unsupported(
+            "executor path is host-shaped (drive, UNC, or \
              backslash-rooted); it names an executor-namespace \
              path, not a host path"
-        )));
+                .into(),
+        ));
     }
     if executor_absolute(text) {
         Ok((text.to_owned(), true))
@@ -443,7 +444,10 @@ mod tests {
             );
         }
         for path in ["//server/share", "C:/build", r"\build"] {
-            assert!(executor_path_text(Path::new(path)).is_err(), "{path}");
+            // The refusal names the construct, never the
+            // caller path, like posix_path.
+            let error = executor_path_text(Path::new(path)).unwrap_err();
+            assert!(!error.to_string().contains(path), "{error}");
         }
     }
 

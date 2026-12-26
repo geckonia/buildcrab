@@ -5,12 +5,18 @@
 //! Build dependencies are declared raw (alternatives, arch
 //! restrictions, and build profiles stay in the constraint
 //! string); apt/dpkg resolve them. Nothing here evaluates
-//! substvars or dependency relations. The `.dsc` form is the
-//! narrow native core: one `3.0 (native)` tarball beside the
-//! `.dsc`, opaque to declaration; quilt and other multi-file
-//! formats, PGP-signed `.dsc` files, `DEBTRANSFORM*` fields,
-//! and sibling `debian.*` debtransform/overlay files beside
-//! either recipe form fail closed naming the construct.
+//! substvars or dependency relations. The `.dsc` form covers
+//! the `3.0 (native)` single tarball and the `3.0 (quilt)`
+//! orig/debian (component orig included) tarball set beside
+//! the `.dsc`, opaque to declaration, in the unsigned or the
+//! PGP-clearsigned spelling; other source formats and
+//! `DEBTRANSFORM*` fields other than a quilt
+//! `DEBTRANSFORM-FILES` fail closed naming the construct.
+//! Sibling `debian.*` debtransform/overlay files beside a
+//! `.dsc` fail closed the same way; beside `debian/control`
+//! a sibling `debian.control` / `debian.changelog` is the
+//! stock overlay moved over `debian/` before the build, and
+//! every other `debian.*` sibling refuses.
 //!
 //! A scheduler `release` stamps only a `.dsc` carrying
 //! `OBS-DCH-RELEASE: 1`, as stock build-recipe-dsc does: the
@@ -24,16 +30,22 @@
 //! hand. After a successful build, lintian runs over the
 //! `.changes` file when the root carries it, as stock does:
 //! a lintian failure fails the build, and post-build checks
-//! off skips it. Stock source siblings that change the build
-//! (`build.script`, `baselibs-deb.conf`, a control-form
-//! `build.origtar`) refuse naming the file instead of being
-//! silently ignored. Provider-owns-root delegates to
-//! `sbuild --chroot-mode=unshare` instead: sbuild creates
-//! the chroot from its tarball, resolves build dependencies
-//! from the distribution archive, and writes the binary
-//! artifacts to the layout other directory; the release
-//! stamp, which rewrites an extracted changelog engine-side,
-//! refuses in that mode.
+//! off skips it. A `build.script` beside a `.dsc` replaces
+//! the build command, as stock sources it in the extracted
+//! tree; stock source siblings that change the build without
+//! a modelled form (`baselibs-deb.conf` beside either form,
+//! a control-form `build.script` stock misses after moving
+//! the source tree, a control-form `build.origtar`) refuse
+//! naming the file instead of being silently ignored.
+//! Provider-owns-root delegates to `sbuild
+//! --chroot-mode=unshare` instead: sbuild creates the chroot
+//! from its tarball, resolves build dependencies from the
+//! distribution archive, and writes the binary artifacts to
+//! the layout other directory; the release stamp (which
+//! rewrites an extracted changelog engine-side), a
+//! `build.script`, and a `debian.control` /
+//! `debian.changelog` overlay refuse in that mode, as
+//! sbuild honours none of them.
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -373,6 +385,12 @@ struct ReleaseStamp {
     stamped: String,
     stamped_without_epoch: String,
     outputs: Vec<(String, String)>,
+    /// Source-tarball artifact patterns the stamped rebuild
+    /// lists: the native tarball glob over the stamped
+    /// version, or for quilt the orig tarballs by exact name
+    /// (the upstream version does not move) plus the debian
+    /// tarball glob over the stamped version.
+    source_artifacts: Vec<String>,
 }
 
 /// The stamp for a tagged `.dsc`, or the refusal naming why
@@ -385,6 +403,7 @@ fn release_stamp(
     release: Option<&str>,
     outputs: Vec<(String, String)>,
     arch: &str,
+    source_artifacts: Vec<String>,
 ) -> Result<ReleaseStamp, BackendError> {
     let Some(release) = release else {
         return Err(BackendError::Unsupported(
@@ -431,6 +450,7 @@ fn release_stamp(
         stamped,
         stamped_without_epoch,
         outputs,
+        source_artifacts,
     })
 }
 
@@ -566,13 +586,46 @@ fn dsc_outputs(paragraph: &Paragraph, arch: &str) -> Result<DscPackages, Backend
     })
 }
 
-/// The single native tarball a `.dsc` lists. Every checksum list
-/// present must agree; a second listed file is the multi-file
-/// (orig/debian/component) form, and a differently named single
-/// file is not the native tarball dpkg-source recognises. Both
-/// fail closed naming the file. Contents stay opaque:
-/// dpkg-source verifies checksums at extraction in the root.
-fn dsc_tarball(paragraph: &Paragraph, source: &str, version: &str) -> Result<String, BackendError> {
+/// The source format a `.dsc` declares: the two forms
+/// dpkg-source extracts from tarballs beside the `.dsc`
+/// without a transformer. Other formats (`1.0`, `3.0 (git)`,
+/// `3.0 (custom)`) refuse naming the format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DscFormat {
+    Native,
+    Quilt,
+}
+
+/// Whether `name` is `<prefix>.<ext>` (or the bare prefix)
+/// for a tarball compression dpkg-source recognises.
+fn tarball_name(name: &str, prefix: &str) -> bool {
+    name == prefix
+        || name
+            .strip_prefix(&format!("{prefix}."))
+            .is_some_and(|ext| matches!(ext, "gz" | "bz2" | "lzma" | "xz" | "zst"))
+}
+
+/// The source files a `.dsc` lists, with the exact debian
+/// tarball name for the quilt form.
+struct DscSourceFiles {
+    names: Vec<String>,
+    debian_tarball: Option<String>,
+}
+
+/// The source files a `.dsc` lists, validated against the
+/// names dpkg-source recognises for its format: one native
+/// tarball, or for quilt exactly one tarball per role (the
+/// debian tarball, the main orig, each component orig) and
+/// at least one orig tarball. Every checksum list present
+/// must agree as a set; a differently named or extra file
+/// fails closed naming it. Contents stay opaque: dpkg-source
+/// verifies checksums at extraction in the root.
+fn dsc_source_files(
+    paragraph: &Paragraph,
+    source: &str,
+    version: &str,
+    format: DscFormat,
+) -> Result<DscSourceFiles, BackendError> {
     let mut lists: Vec<Vec<String>> = Vec::new();
     for (field, hash_len) in [
         ("Files", 32),
@@ -598,6 +651,12 @@ fn dsc_tarball(paragraph: &Paragraph, source: &str, version: &str) -> Result<Str
                 )));
             }
             validate_bare_filename(".dsc file name", fields[2])?;
+            if names.iter().any(|name| name == fields[2]) {
+                return Err(BackendError::InvalidRecipe(format!(
+                    ".dsc {field} lists {:?} twice",
+                    fields[2]
+                )));
+            }
             names.push(fields[2].to_owned());
         }
         if names.is_empty() {
@@ -612,69 +671,253 @@ fn dsc_tarball(paragraph: &Paragraph, source: &str, version: &str) -> Result<Str
             ".dsc lists no source files".into(),
         ));
     };
-    if lists.iter().any(|list| list != names) {
+    // Agreement is set-wise: the lists name the same files,
+    // in whatever order each list carries them. Every list
+    // is duplicate-free (checked above), so sorted equality
+    // is set equality.
+    let mut sorted_names = names.clone();
+    sorted_names.sort_unstable();
+    if lists.iter().any(|list| {
+        let mut sorted = list.clone();
+        sorted.sort_unstable();
+        sorted != sorted_names
+    }) {
         return Err(BackendError::InvalidRecipe(
             ".dsc file lists disagree".into(),
         ));
     }
-    if names.len() > 1 {
-        return Err(BackendError::Unsupported(format!(
-            ".dsc: {} source files listed, including {:?}; only a single native tarball is modelled, not orig/debian/component tarballs",
-            names.len(),
-            names[1]
-        )));
-    }
-    let name = &names[0];
-    let prefix = format!("{source}_{version}.tar");
-    let recognised = name == &prefix
-        || name
-            .strip_prefix(&format!("{prefix}."))
-            .is_some_and(|ext| matches!(ext, "gz" | "bz2" | "lzma" | "xz" | "zst"));
-    if recognised {
-        Ok(name.clone())
-    } else {
-        Err(BackendError::Unsupported(format!(
-            ".dsc: source file {name:?} is not the native tarball {prefix}.*; orig/debian/component tarballs are not modelled"
-        )))
+    let names = names.clone();
+    match format {
+        DscFormat::Native => {
+            if names.len() > 1 {
+                return Err(BackendError::Unsupported(format!(
+                    ".dsc: {} source files listed, including {:?}; a 3.0 (native) source is a single tarball, not orig/debian/component tarballs",
+                    names.len(),
+                    names[1]
+                )));
+            }
+            let prefix = format!("{source}_{version}.tar");
+            if tarball_name(&names[0], &prefix) {
+                Ok(DscSourceFiles {
+                    names,
+                    debian_tarball: None,
+                })
+            } else {
+                Err(BackendError::Unsupported(format!(
+                    ".dsc: source file {:?} is not the native tarball {prefix}.*; orig/debian/component tarballs belong to the quilt form",
+                    names[0]
+                )))
+            }
+        }
+        DscFormat::Quilt => {
+            // The orig tarball carries the upstream version:
+            // the full version minus its Debian revision.
+            let Some((upstream, revision)) = version.rsplit_once('-') else {
+                return Err(BackendError::InvalidRecipe(
+                    ".dsc: 3.0 (quilt) version has no Debian revision".into(),
+                ));
+            };
+            if upstream.is_empty() || revision.is_empty() {
+                return Err(BackendError::InvalidRecipe(
+                    ".dsc: 3.0 (quilt) version has no Debian revision".into(),
+                ));
+            }
+            let debian_prefix = format!("{source}_{version}.debian.tar");
+            let orig_prefix = format!("{source}_{upstream}.orig");
+            let mut debian_tarball = None;
+            let mut orig = 0;
+            let mut roles = HashSet::new();
+            for name in &names {
+                let role = if tarball_name(name, &debian_prefix) {
+                    debian_tarball = Some(name.clone());
+                    "debian".to_owned()
+                } else if tarball_name(name, &format!("{orig_prefix}.tar")) {
+                    orig += 1;
+                    "orig".to_owned()
+                } else if let Some(component) = name
+                    .strip_prefix(&format!("{orig_prefix}-"))
+                    .and_then(|rest| {
+                        // Component orig tarball:
+                        // `<source>_<upstream>.orig-<component>.tar.*`,
+                        // the component a lowercase/digit/hyphen
+                        // name that neither starts nor ends with
+                        // a hyphen, as dpkg-source recognises it.
+                        let (component, _) = rest.split_once(".tar")?;
+                        let valid = !component.is_empty()
+                            && component
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                            && component
+                                .chars()
+                                .last()
+                                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                            && component
+                                .chars()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                            && tarball_name(name, &format!("{orig_prefix}-{component}.tar"));
+                        valid.then(|| component.to_owned())
+                    })
+                {
+                    orig += 1;
+                    format!("orig-{component}")
+                } else {
+                    return Err(BackendError::Unsupported(format!(
+                        ".dsc: source file {name:?} is not a quilt orig/debian tarball for {source} {version}"
+                    )));
+                };
+                if !roles.insert(role.clone()) {
+                    return Err(BackendError::Unsupported(format!(
+                        ".dsc: source file {name:?} duplicates the {role} tarball; exactly one tarball per quilt role is modelled"
+                    )));
+                }
+            }
+            if debian_tarball.is_none() || orig == 0 {
+                return Err(BackendError::Unsupported(format!(
+                    ".dsc: 3.0 (quilt) lists {} debian and {orig} orig tarballs; exactly one debian tarball and at least one orig tarball are modelled",
+                    usize::from(debian_tarball.is_some())
+                )));
+            }
+            Ok(DscSourceFiles {
+                names,
+                debian_tarball,
+            })
+        }
     }
 }
 
-/// A sibling `debian.*` file is the debtransform form: stock
-/// runs the transformer over it, moves a sibling
-/// `debian.control` / `debian.changelog` over the `debian/`
-/// copies in the control form, and a `debian.tar.*` /
-/// `debian.obscpio` overlay changes the `debian/` tree.
-/// Ignoring any of them would build a different source than
-/// the caller staged, so every `debian.*` sibling beside
-/// either recipe form refuses naming the file; debtransform
-/// is not modelled. The staged inputs themselves are exempt
-/// by exact name: a source named `debian.foo` stages its
-/// `.dsc` recipe and tarball as `debian.*` files, and those
-/// are the declared inputs, not transform siblings.
+/// The unsigned text of a `.dsc`: itself, or the clearsigned
+/// body of a PGP-signed `.dsc` with the armor headers, the
+/// dash-escaping, and the signature block removed.
+/// Declaration reads the body; dpkg-source judges the signed
+/// file itself at extraction. A malformed armor shape or a
+/// non-clearsigned PGP form fails closed naming it.
+fn unsigned_dsc_text(text: &str) -> Result<String, BackendError> {
+    if !text.starts_with("-----BEGIN PGP") {
+        if text.trim_start().starts_with("-----BEGIN PGP") {
+            return Err(BackendError::InvalidRecipe(
+                ".dsc: PGP armor does not start the file".into(),
+            ));
+        }
+        return Ok(text.to_owned());
+    }
+    let malformed = || {
+        BackendError::InvalidRecipe(
+            ".dsc: PGP-clearsigned form is malformed; declaration reads a well-formed clearsigned or unsigned .dsc"
+                .into(),
+        )
+    };
+    let Some(rest) = text.strip_prefix(
+        "-----BEGIN PGP SIGNED MESSAGE-----
+",
+    ) else {
+        return Err(BackendError::Unsupported(
+            ".dsc: PGP form is not modelled; only a clearsigned or unsigned .dsc is declared"
+                .into(),
+        ));
+    };
+    // Armor headers, then a blank line, then the body.
+    let Some((headers, body)) = rest.split_once(
+        "
+
+",
+    ) else {
+        return Err(malformed());
+    };
+    if headers
+        .lines()
+        .any(|line| !line.contains(": ") || line.starts_with(char::is_whitespace))
+    {
+        return Err(malformed());
+    }
+    // The signature markers are whole lines: a marker inside
+    // a field value or an armor header is body/signature
+    // text, never a split point, so no field after such a
+    // marker is dropped from declaration.
+    let mut lines = body.lines();
+    let mut unsigned = String::new();
+    let mut in_signature = false;
+    for line in &mut lines {
+        if line == "-----BEGIN PGP SIGNATURE-----" {
+            in_signature = true;
+            break;
+        }
+        // Dash-escaping: a body line starting `- ` carries
+        // the literal line after the escape.
+        unsigned.push_str(line.strip_prefix("- ").unwrap_or(line));
+        unsigned.push('\n');
+    }
+    if !in_signature {
+        return Err(malformed());
+    }
+    let mut signature = String::new();
+    let mut ended = false;
+    for line in &mut lines {
+        if line == "-----END PGP SIGNATURE-----" {
+            ended = true;
+            break;
+        }
+        signature.push_str(line);
+        signature.push('\n');
+    }
+    if !ended || signature.trim().is_empty() || lines.any(|line| !line.trim().is_empty()) {
+        return Err(malformed());
+    }
+    Ok(unsigned)
+}
+
+/// Stock source siblings beside a recipe that the plan
+/// models: a `build.script` beside a `.dsc` and the
+/// `debian.control` / `debian.changelog` overlay beside
+/// `debian/control`.
+#[derive(Debug, Default)]
+struct SourceSiblings {
+    build_script: bool,
+    overlays: Vec<String>,
+}
+
+/// A sibling `debian.*` file beside a `.dsc` is the
+/// debtransform form: stock runs the transformer over it,
+/// and a `debian.tar.*` / `debian.obscpio` overlay changes
+/// the `debian/` tree. Ignoring any of them would build a
+/// different source than the caller staged, so every
+/// `debian.*` sibling beside a `.dsc` refuses naming the
+/// file; debtransform is not modelled. The staged inputs
+/// themselves are exempt by exact name: a source named
+/// `debian.foo` stages its `.dsc` recipe and tarballs as
+/// `debian.*` files, and those are the declared inputs, not
+/// transform siblings. Beside `debian/control` stock moves
+/// a sibling `debian.control` / `debian.changelog` over the
+/// `debian/` copies before building, so those two are the
+/// modelled overlay; every other `debian.*` sibling there
+/// refuses the same way.
 ///
-/// The same refusal covers the other stock siblings that
+/// The same check covers the other stock siblings that
 /// change the build without appearing in the recipe: a
 /// `baselibs-deb.conf` forces baselibs generation beside
-/// either form, and a control-form `build.origtar` directory
-/// is exported as the upstream tarball. A `build.script`
-/// replaces the build command beside a `.dsc`; stock misses
-/// it in the control form (the source tree moves before the
-/// test), and refusing it there too is deliberate: a file
-/// whose name promises a custom build is never silently
-/// ignored. None is modelled, so each refuses naming it
-/// rather than building past it. Stock exports
-/// `build.origtar` only in the control form, so the `.dsc`
-/// form ignores it as stock does; the refusal is by name,
-/// any type, where stock acts only on a directory.
+/// either form and a control-form `build.origtar` directory
+/// is exported as the upstream tarball; neither is modelled,
+/// so each refuses naming it rather than building past it.
+/// A `build.script` beside a `.dsc` replaces the build
+/// command and is modelled; stock misses it in the control
+/// form (the source tree moves before the test), and
+/// refusing it there is deliberate: a file whose name
+/// promises a custom build is never silently ignored.
+/// Stock exports `build.origtar` only in the control form,
+/// so the `.dsc` form ignores it as stock does; the refusal
+/// is by name, any type, where stock acts only on a
+/// directory. A modelled sibling must be a regular file,
+/// not a symlink or directory.
 fn check_source_siblings(
     dir: &Path,
     what: &str,
     staged: &[&str],
     control_form: bool,
-) -> Result<(), BackendError> {
+) -> Result<SourceSiblings, BackendError> {
     let entries = std::fs::read_dir(dir).map_err(|error| {
         BackendError::InvalidRecipe(format!("cannot read {what} directory: {error}"))
     })?;
+    let mut siblings = SourceSiblings::default();
     for entry in entries {
         let entry = entry.map_err(|error| {
             BackendError::InvalidRecipe(format!("cannot read {what} directory: {error}"))
@@ -687,44 +930,84 @@ fn check_source_siblings(
         };
         #[cfg(not(unix))]
         let bytes = name.to_string_lossy().into_owned().into_bytes();
+        let regular = |entry: &std::fs::DirEntry| -> Result<(), BackendError> {
+            let metadata = entry.path().symlink_metadata().map_err(|error| {
+                BackendError::InvalidRecipe(format!("cannot read {what} directory: {error}"))
+            })?;
+            if metadata.is_file() {
+                Ok(())
+            } else {
+                Err(BackendError::InvalidRecipe(format!(
+                    "{what}: sibling {} is not a regular file",
+                    named_value(&String::from_utf8_lossy(&bytes))
+                )))
+            }
+        };
         if bytes.starts_with(b"debian.")
             && !staged
                 .iter()
                 .any(|name| name.as_bytes() == bytes.as_slice())
         {
+            if control_form && matches!(bytes.as_slice(), b"debian.control" | b"debian.changelog") {
+                regular(&entry)?;
+                siblings
+                    .overlays
+                    .push(String::from_utf8_lossy(&bytes).into_owned());
+                continue;
+            }
             return Err(BackendError::Unsupported(format!(
                 "{what}: sibling {} is not modelled; debtransform and debian/ overlays are not applied",
                 named_value(&String::from_utf8_lossy(&bytes))
             )));
         }
-        let stock_sibling = match bytes.as_slice() {
-            b"build.script" => Some("it replaces the build command"),
-            b"baselibs-deb.conf" => Some("it forces baselibs generation"),
-            b"build.origtar" if control_form => Some("it is exported as the upstream tarball"),
-            _ => None,
-        };
-        if let Some(effect) = stock_sibling {
-            return Err(BackendError::Unsupported(format!(
-                "{what}: sibling {} is not modelled; {effect} in stock builds",
-                named_value(&String::from_utf8_lossy(&bytes))
-            )));
+        match bytes.as_slice() {
+            b"build.script" if !control_form => {
+                regular(&entry)?;
+                siblings.build_script = true;
+            }
+            b"build.script" => {
+                return Err(BackendError::Unsupported(format!(
+                    "{what}: sibling {} is not modelled; it replaces the build command in stock builds",
+                    named_value(&String::from_utf8_lossy(&bytes))
+                )));
+            }
+            b"baselibs-deb.conf" => {
+                return Err(BackendError::Unsupported(format!(
+                    "{what}: sibling {} is not modelled; it forces baselibs generation in stock builds",
+                    named_value(&String::from_utf8_lossy(&bytes))
+                )));
+            }
+            b"build.origtar" if control_form => {
+                return Err(BackendError::Unsupported(format!(
+                    "{what}: sibling {} is not modelled; it is exported as the upstream tarball in stock builds",
+                    named_value(&String::from_utf8_lossy(&bytes))
+                )));
+            }
+            _ => {}
         }
     }
-    Ok(())
+    siblings.overlays.sort();
+    Ok(siblings)
 }
 
-fn declare_dsc(
-    request: &BuildRequest,
-) -> Result<(Declaration, Option<ReleaseStamp>), BackendError> {
+/// A declared `.dsc`: the declaration, the release stamp
+/// when tagged, and the stock shapes the plan carries (a
+/// `build.script` replacing the build command, a quilt
+/// `DEBTRANSFORM-FILES` adding `--include-binaries` to the
+/// source rebuild).
+struct DscDeclared {
+    declaration: Declaration,
+    stamp: Option<ReleaseStamp>,
+    build_script: bool,
+    include_binaries: bool,
+}
+
+fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
     validate_request(request)?;
     let recipe_path = recipe_inside_sources(request)?;
     let text = std::fs::read_to_string(&recipe_path)
         .map_err(|error| BackendError::InvalidRecipe(format!("cannot read recipe: {error}")))?;
-    if text.trim_start().starts_with("-----BEGIN PGP") {
-        return Err(BackendError::Unsupported(
-            ".dsc: PGP-signed .dsc is not modelled; declaration reads the unsigned form".into(),
-        ));
-    }
+    let text = unsigned_dsc_text(&text)?;
     let dsc = parse(&text, ".dsc")?;
     let mut paragraphs = dsc.paragraphs();
     let paragraph = paragraphs
@@ -736,20 +1019,42 @@ fn declare_dsc(
         ));
     }
     check_duplicate_fields(&paragraph, ".dsc")?;
+    let format_field = required_field(&paragraph, "Format")?;
+    let format = match format_field.as_str() {
+        "3.0 (native)" => DscFormat::Native,
+        "3.0 (quilt)" => DscFormat::Quilt,
+        _ => {
+            return Err(BackendError::Unsupported(format!(
+                ".dsc: Format {} is not modelled; only 3.0 (native) and 3.0 (quilt) sources are declared",
+                named_value(&format_field)
+            )));
+        }
+    };
+    // A quilt DEBTRANSFORM-FILES is the one debtransform
+    // field stock acts on without the transformer: it adds
+    // --include-binaries to the source rebuild. Every other
+    // DEBTRANSFORM* field needs debtransform itself and
+    // refuses naming it.
+    let mut include_binaries = false;
     for key in paragraph.keys() {
         if key.to_ascii_uppercase().starts_with("DEBTRANSFORM") {
+            if format == DscFormat::Quilt && key.eq_ignore_ascii_case("DEBTRANSFORM-FILES") {
+                if paragraph
+                    .get(&key)
+                    .is_none_or(|value| value.trim().is_empty())
+                {
+                    return Err(BackendError::InvalidRecipe(
+                        ".dsc: DEBTRANSFORM-FILES lists no files".into(),
+                    ));
+                }
+                include_binaries = true;
+                continue;
+            }
             return Err(BackendError::Unsupported(format!(
                 ".dsc: {} is not modelled; debtransform is not applied",
                 named_value(&key)
             )));
         }
-    }
-    let format = required_field(&paragraph, "Format")?;
-    if format != "3.0 (native)" {
-        return Err(BackendError::Unsupported(format!(
-            ".dsc: Format {} is not modelled; only 3.0 (native) single-tarball sources are declared, not quilt or other multi-file formats",
-            named_value(&format)
-        )));
     }
     let source = required_field(&paragraph, "Source")?;
     if !valid_package_name(&source) {
@@ -802,14 +1107,27 @@ fn declare_dsc(
             ));
         }
     }
-    let tarball = dsc_tarball(&paragraph, &source, &version_without_epoch)?;
+    let DscSourceFiles {
+        names: source_files,
+        debian_tarball,
+    } = dsc_source_files(&paragraph, &source, &version_without_epoch, format)?;
     let parent = request.recipe().parent().unwrap_or_else(|| Path::new(""));
-    let tarball_path = parent.join(&tarball);
-    let physical = inside_sources(request, &tarball_path, ".dsc source tarball")?;
-    if !physical.is_file() {
-        return Err(BackendError::InvalidRecipe(format!(
-            ".dsc: source tarball {tarball:?} is not beside the .dsc"
-        )));
+    let mut inputs = vec![Input {
+        name: "recipe".into(),
+        source: InputSource::File(request.recipe().to_owned()),
+    }];
+    for file in &source_files {
+        let path = parent.join(file);
+        let physical = inside_sources(request, &path, ".dsc source file")?;
+        if !physical.is_file() {
+            return Err(BackendError::InvalidRecipe(format!(
+                ".dsc: source file {file:?} is not beside the .dsc"
+            )));
+        }
+        inputs.push(Input {
+            name: format!("source:{file}"),
+            source: InputSource::File(path),
+        });
     }
     let recipe_dir = recipe_path
         .parent()
@@ -819,7 +1137,15 @@ fn declare_dsc(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    check_source_siblings(recipe_dir, ".dsc", &[recipe_name, &tarball], false)?;
+    let mut staged: Vec<&str> = vec![recipe_name];
+    staged.extend(source_files.iter().map(String::as_str));
+    let siblings = check_source_siblings(recipe_dir, ".dsc", &staged, false)?;
+    if siblings.build_script {
+        inputs.push(Input {
+            name: "build-script".into(),
+            source: InputSource::File(parent.join("build.script")),
+        });
+    }
     // The release stamp is recipe opt-in, as stock: only
     // `OBS-DCH-RELEASE: 1` stamps, and a tag that cannot be
     // honoured refuses instead of building unstamped. An
@@ -831,17 +1157,45 @@ fn declare_dsc(
             validate_scheduler_release(request.release(), "deb")?;
             None
         }
-        Some(value) if value.trim() == "1" => Some(release_stamp(
-            &source,
-            &version,
-            request.release(),
-            outputs
-                .iter()
-                .map(|output| output.name.clone())
-                .zip(output_arches)
-                .collect(),
-            dpkg_arch(request.arch()),
-        )?),
+        Some(value) if value.trim() == "1" => {
+            // The stamped source artifacts: native rebuilds
+            // its single tarball under the stamped version;
+            // quilt keeps the orig tarballs by exact name and
+            // rebuilds the debian tarball under the stamped
+            // version.
+            let release = request.release().unwrap_or_default();
+            let stamped_without_epoch = format!("{version_without_epoch}+{release}");
+            let source_artifacts = match format {
+                DscFormat::Native => {
+                    vec![format!("{source}_{stamped_without_epoch}.tar.*")]
+                }
+                DscFormat::Quilt => {
+                    // Exact-name exclusion of the debian
+                    // tarball: an upstream version carrying
+                    // the substring `.debian.tar` keeps its
+                    // orig artifacts.
+                    let mut artifacts: Vec<String> = source_files
+                        .iter()
+                        .filter(|file| Some(file.as_str()) != debian_tarball.as_deref())
+                        .cloned()
+                        .collect();
+                    artifacts.push(format!("{source}_{stamped_without_epoch}.debian.tar.*"));
+                    artifacts
+                }
+            };
+            Some(release_stamp(
+                &source,
+                &version,
+                request.release(),
+                outputs
+                    .iter()
+                    .map(|output| output.name.clone())
+                    .zip(output_arches)
+                    .collect(),
+                dpkg_arch(request.arch()),
+                source_artifacts,
+            )?)
+        }
         Some(value) => {
             return Err(BackendError::Unsupported(format!(
                 ".dsc: OBS-DCH-RELEASE {} is not modelled; only OBS-DCH-RELEASE: 1 stamps",
@@ -849,26 +1203,19 @@ fn declare_dsc(
             )));
         }
     };
-    Ok((
-        Declaration {
-            inputs: vec![
-                Input {
-                    name: "recipe".into(),
-                    source: InputSource::File(request.recipe().to_owned()),
-                },
-                Input {
-                    name: format!("source:{tarball}"),
-                    source: InputSource::File(tarball_path),
-                },
-            ],
+    Ok(DscDeclared {
+        declaration: Declaration {
+            inputs,
             dependencies: finish_dependencies(deps),
             outputs,
         },
         stamp,
-    ))
+        build_script: siblings.build_script,
+        include_binaries,
+    })
 }
 
-fn declare_control(request: &BuildRequest) -> Result<Declaration, BackendError> {
+fn declare_control(request: &BuildRequest) -> Result<(Declaration, Vec<String>), BackendError> {
     validate_request(request)?;
     // The control form carries no stamp opt-in: a scheduler
     // release counter is accepted and the recipe version
@@ -879,8 +1226,22 @@ fn declare_control(request: &BuildRequest) -> Result<Declaration, BackendError> 
     let source_root = recipe_path.parent().and_then(Path::parent).ok_or_else(|| {
         BackendError::InvalidRecipe("debian/control recipe has no source root".into())
     })?;
-    check_source_siblings(source_root, "debian/control", &[], true)?;
-    let control = parse(&read_recipe(request)?, "debian/control")?;
+    let siblings = check_source_siblings(source_root, "debian/control", &[], true)?;
+    // A sibling debian.control is the control stock builds
+    // with: declaration reads the overlay, not the debian/
+    // copy it replaces.
+    let control_text = if siblings
+        .overlays
+        .iter()
+        .any(|name| name == "debian.control")
+    {
+        std::fs::read_to_string(source_root.join("debian.control")).map_err(|error| {
+            BackendError::InvalidRecipe(format!("cannot read debian.control overlay: {error}"))
+        })?
+    } else {
+        read_recipe(request)?
+    };
+    let control = parse(&control_text, "debian/control")?;
     let mut source_name = None;
     let mut deps = Vec::new();
     let mut outputs = Vec::new();
@@ -985,14 +1346,99 @@ fn declare_control(request: &BuildRequest) -> Result<Declaration, BackendError> 
         ));
     }
     let deps = finish_dependencies(deps);
-    Ok(Declaration {
-        inputs: vec![Input {
-            name: "recipe".into(),
-            source: InputSource::File(request.recipe().to_owned()),
-        }],
-        dependencies: deps,
-        outputs,
-    })
+    let root = request
+        .recipe()
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new(""));
+    let mut inputs = vec![Input {
+        name: "recipe".into(),
+        source: InputSource::File(request.recipe().to_owned()),
+    }];
+    for overlay in &siblings.overlays {
+        inputs.push(Input {
+            name: format!("overlay:{overlay}"),
+            source: InputSource::File(root.join(overlay)),
+        });
+    }
+    Ok((
+        Declaration {
+            inputs,
+            dependencies: deps,
+            outputs,
+        },
+        siblings.overlays,
+    ))
+}
+
+/// The overlay step for the control form: move each staged
+/// `debian.control` / `debian.changelog` sibling over its
+/// `debian/` copy, as stock does before building. The
+/// destination is guarded like the source: `mv` onto a
+/// symlink-to-directory or a directory succeeds by moving
+/// the overlay inside it, leaving the overlay unapplied, so
+/// a destination that is a symlink or an existing
+/// non-regular file refuses; a missing destination is
+/// created. Values travel as positional parameters, never
+/// interpolated.
+fn overlay_step(overlays: &[String], source_dir: &Path) -> Result<Step, BackendError> {
+    const SCRIPT: &str = "set -eu; \
+        test -d debian || { echo 'debian overlay: no debian directory' >&2; exit 1; }; \
+        test ! -L debian || { echo 'debian overlay: debian is a symlink' >&2; exit 1; }; \
+        for f in \"$@\"; do \
+        test -f \"$f\" || { echo \"debian overlay: $f is not a regular file\" >&2; exit 1; }; \
+        test ! -L \"$f\" || { echo \"debian overlay: $f is a symlink\" >&2; exit 1; }; \
+        dest=\"debian/${f#debian.}\"; \
+        test ! -L \"$dest\" || { echo \"debian overlay: $dest is a symlink\" >&2; exit 1; }; \
+        test ! -e \"$dest\" || test -f \"$dest\" \
+        || { echo \"debian overlay: $dest is not a regular file\" >&2; exit 1; }; \
+        mv \"$f\" \"$dest\"; done";
+    let mut args = vec!["-c".into(), SCRIPT.into(), "deb-overlay".into()];
+    args.extend(overlays.iter().cloned());
+    Ok(
+        Step::build("deb-overlay", BuildCommand::new("/bin/sh", args)?)
+            .with_workdir(workdir(source_dir)?),
+    )
+}
+
+/// The build-script step for the `.dsc` form: source the
+/// staged `build.script` in the extracted tree instead of
+/// running dpkg-buildpackage, as stock sources it in the
+/// build user's login shell (bash in a Debian root) with no
+/// script argument. The staged path travels as a positional
+/// parameter and is shifted away before sourcing, so the
+/// script sees bash and no positional parameters, as in
+/// stock; no login shell is entered, as for the other deb
+/// steps.
+fn build_script_step(request: &BuildRequest, extracted: &Path) -> Result<Step, BackendError> {
+    let script_path = staged_recipe_dir(request).join("build.script");
+    let mut step = Step::build(
+        "build-script",
+        BuildCommand::new_typed(
+            "/bin/bash",
+            vec![
+                StepText::literal("-c"),
+                StepText::literal("buildcrab_script=$1; shift; source \"$buildcrab_script\""),
+                StepText::literal("build-script"),
+                StepText::root_path(workdir(&script_path)?),
+            ],
+        )?,
+    )
+    .with_workdir(workdir(extracted)?);
+    let mut options = Vec::new();
+    if let Some(jobs) = request.jobs() {
+        options.push(format!("parallel={jobs}"));
+    }
+    if request.checks() == Some(false) {
+        options.push("nocheck".into());
+    }
+    if !options.is_empty() {
+        step = step.with_env(BTreeMap::from([(
+            "DEB_BUILD_OPTIONS".into(),
+            options.join(" ").into(),
+        )]));
+    }
+    Ok(step)
 }
 
 /// The in-root changelog stamp step for a tagged `.dsc`:
@@ -1149,6 +1595,8 @@ fn sbuild_dist(request: &BuildRequest) -> Result<&'static str, BackendError> {
 /// `--no-run-lintian` with the `nocheck` profile when off.
 /// The release stamp refuses: it rewrites an extracted
 /// changelog engine-side, which no sbuild option honours.
+/// A `build.script` and a `debian.control` /
+/// `debian.changelog` overlay refuse the same way.
 fn provider_sbuild_plan(
     backend: &DebBackend,
     request: &BuildRequest,
@@ -1160,9 +1608,23 @@ fn provider_sbuild_plan(
     let dist = sbuild_dist(request)?;
     let packages = provider_local_packages(request, "deb", Some("--extra-package"))?;
     let form = recipe_form(request)?;
-    let (declaration, stamp) = match form {
-        RecipeForm::Control => (declare_control(request)?, None),
-        RecipeForm::Dsc => declare_dsc(request)?,
+    let (declaration, stamp, build_script, overlays) = match form {
+        RecipeForm::Control => {
+            let (declaration, overlays) = declare_control(request)?;
+            (declaration, None, false, overlays)
+        }
+        RecipeForm::Dsc => {
+            let declared = declare_dsc(request)?;
+            // A quilt DEBTRANSFORM-FILES only adds
+            // --include-binaries to the source rebuild;
+            // sbuild runs --no-source, so nothing is dropped.
+            (
+                declared.declaration,
+                declared.stamp,
+                declared.build_script,
+                Vec::new(),
+            )
+        }
     };
     if stamp.is_some() {
         return Err(BackendError::Unsupported(
@@ -1171,6 +1633,21 @@ fn provider_sbuild_plan(
              changelog engine-side and sbuild has no equivalent option"
                 .into(),
         ));
+    }
+    if build_script {
+        return Err(BackendError::Unsupported(
+            "deb build.script cannot be honoured in provider-owns-root \
+             mode: stock sources it in the extracted tree in place of \
+             the build command and sbuild has no equivalent option"
+                .into(),
+        ));
+    }
+    if let Some(overlay) = overlays.first() {
+        return Err(BackendError::Unsupported(format!(
+            "deb {overlay} overlay cannot be honoured in \
+             provider-owns-root mode: stock moves it over debian/ \
+             before the build and sbuild has no equivalent option"
+        )));
     }
     provider_declaration_check(&declaration, "deb")?;
     let other = request.root_layout().other().to_owned();
@@ -1193,7 +1670,7 @@ fn provider_sbuild_plan(
     let mut args = vec![
         StepText::literal("--chroot-mode=unshare"),
         StepText::literal(format!("--dist={dist}")),
-        StepText::literal(format!("--arch={}", request.arch())),
+        StepText::literal(format!("--arch={}", dpkg_arch(request.arch()))),
         StepText::literal("--arch-any"),
         StepText::literal("--arch-all"),
         StepText::literal("--no-source"),
@@ -1287,8 +1764,8 @@ impl RecipeBackend for DebBackend {
         validate_request(request)?;
         super::validate_metadata(request)?;
         let mut declaration = match recipe_form(request)? {
-            RecipeForm::Control => declare_control(request),
-            RecipeForm::Dsc => declare_dsc(request).map(|(declaration, _stamp)| declaration),
+            RecipeForm::Control => declare_control(request).map(|(declaration, _)| declaration),
+            RecipeForm::Dsc => declare_dsc(request).map(|declared| declared.declaration),
         }?;
         buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
         Ok(declaration)
@@ -1363,9 +1840,21 @@ impl RecipeBackend for DebBackend {
         validate_dependency_flags(request, self.supported_dependency_flags())?;
         validate_distro_settings(request, &[])?;
         let form = recipe_form(request)?;
-        let (mut declaration, stamp) = match form {
-            RecipeForm::Control => (declare_control(request)?, None),
-            RecipeForm::Dsc => declare_dsc(request)?,
+        let (mut declaration, stamp, build_script, include_binaries, overlays) = match form {
+            RecipeForm::Control => {
+                let (declaration, overlays) = declare_control(request)?;
+                (declaration, None, false, false, overlays)
+            }
+            RecipeForm::Dsc => {
+                let declared = declare_dsc(request)?;
+                (
+                    declared.declaration,
+                    declared.stamp,
+                    declared.build_script,
+                    declared.include_binaries,
+                    Vec::new(),
+                )
+            }
         };
         buildcrab_core::sccache::declare_dependency(&mut declaration, request)?;
 
@@ -1499,6 +1988,12 @@ impl RecipeBackend for DebBackend {
                 "--unsigned-changes".into(),
             ]
         };
+        if include_binaries {
+            // A quilt DEBTRANSFORM-FILES: stock adds
+            // --include-binaries to the source rebuild so
+            // binary files in the debian tarball are kept.
+            args.push("--source-option=--include-binaries".into());
+        }
         if let Some(jobs) = request.jobs() {
             args.push(format!("--jobs={jobs}"));
         }
@@ -1536,7 +2031,12 @@ impl RecipeBackend for DebBackend {
                     BackendError::Unsupported("staged debian directory has no parent".into())
                 })?;
                 let artifact_dir = source_dir.parent().map(PathBuf::from).unwrap_or_default();
-                (vec![buildpackage(&source_dir)?], artifact_dir, Vec::new())
+                let mut steps = Vec::new();
+                if !overlays.is_empty() {
+                    steps.push(overlay_step(&overlays, &source_dir)?);
+                }
+                steps.push(buildpackage(&source_dir)?);
+                (steps, artifact_dir, Vec::new())
             }
             RecipeForm::Dsc => {
                 // dpkg-source extracts the staged .dsc (tarball
@@ -1579,7 +2079,14 @@ impl RecipeBackend for DebBackend {
                 if let Some(stamp) = &stamp {
                     steps.push(stamp_step(stamp, &extracted)?);
                 }
-                steps.push(buildpackage(&extracted)?);
+                if build_script {
+                    // Stock sources build.script in the
+                    // extracted tree instead of running
+                    // dpkg-buildpackage.
+                    steps.push(build_script_step(request, &extracted)?);
+                } else {
+                    steps.push(buildpackage(&extracted)?);
+                }
                 let artifact_dir = extracted.parent().map(PathBuf::from).unwrap_or_default();
                 (steps, artifact_dir, vec![layout.build().to_owned()])
             }
@@ -1660,11 +2167,9 @@ impl RecipeBackend for DebBackend {
                     "dsc",
                     &format!("{}_{version}.dsc", stamp.source),
                 )?);
-                specs.push(spec(
-                    &artifact_dir,
-                    "source-tarball",
-                    &format!("{}_{version}.tar.*", stamp.source),
-                )?);
+                for pattern in &stamp.source_artifacts {
+                    specs.push(spec(&artifact_dir, "source-tarball", pattern)?);
+                }
                 specs.push(spec(&artifact_dir, "buildinfo", "*.buildinfo")?.optional());
                 specs
             }
@@ -1951,7 +2456,7 @@ mod tests {
                 "--jobs=4",
                 "--run-lintian",
                 "--extra-package=/buildroot/deps/libfoo-dev.deb",
-                "/buildroot/SOURCES",
+                "/buildroot/usr/src/packages/SOURCES",
             ]
         );
         let specs: Vec<(&str, &str, bool)> = plan
@@ -2002,6 +2507,43 @@ mod tests {
             Some("/buildroot/SOURCES/hello_1.0.dsc")
         );
         assert!(!args.contains(&"--no-clean-source".to_owned()), "{args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A scheduler arch spelling reaches sbuild as the
+        // Debian architecture, like every other deb path.
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        let request = request.with_arch("x86_64").unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap();
+        let args = plan.build_steps()[1]
+            .command
+            .resolved_args("/buildroot")
+            .unwrap();
+        assert!(args.contains(&"--arch=amd64".to_owned()), "{args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A quilt DEBTRANSFORM-FILES plans in provider mode:
+        // it only adds --include-binaries to the source
+        // rebuild, and sbuild runs --no-source.
+        let files = QUILT.replace(
+            "Version: 1.0-1\n",
+            "Version: 1.0-1\nDEBTRANSFORM-FILES: data.bin\n",
+        );
+        let (dir, request) = dsc_fixture(&files, QUILT_FILES);
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap();
+        let args = plan.build_steps()[1]
+            .command
+            .resolved_args("/buildroot")
+            .unwrap();
+        assert!(args.contains(&"--no-source".to_owned()), "{args:?}");
+        assert!(
+            !args.iter().any(|arg| arg.contains("--include-binaries")),
+            "{args:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2093,6 +2635,28 @@ mod tests {
             .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
             .unwrap_err();
         assert!(error.to_string().contains("release stamp"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A build.script beside a .dsc refuses in provider
+        // mode: sbuild would build without sourcing it.
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz", "build.script"]);
+        let error = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("build.script"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A debian.control overlay refuses in provider mode:
+        // sbuild would build the debian/ copy it replaces.
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        std::fs::write(
+            dir.join("debian.control"),
+            "Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n",
+        )
+        .unwrap();
+        let error = provider(&request).unwrap_err();
+        assert!(error.to_string().contains("debian.control"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2384,6 +2948,9 @@ mod tests {
         error
     }
 
+    const QUILT: &str = "Format: 3.0 (quilt)\nSource: hello\nBinary: hello\nArchitecture: amd64\nVersion: 1.0-1\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nPackage-List:\n hello deb misc optional arch=amd64\nChecksums-Sha256:\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0-1.debian.tar.xz\nFiles:\n 0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef 1234 hello_1.0-1.debian.tar.xz\n";
+    const QUILT_FILES: &[&str] = &["hello_1.0.orig.tar.gz", "hello_1.0-1.debian.tar.xz"];
+
     #[test]
     fn declare_dsc_native_and_plan_extracts_then_builds() {
         assert!(DebBackend::new().recipe_patterns().contains(&"*.dsc"));
@@ -2529,8 +3096,8 @@ mod tests {
     }
 
     #[test]
-    fn dsc_non_native_formats_refused_naming_format() {
-        for format in ["3.0 (quilt)", "3.0 (git)", "1.0"] {
+    fn dsc_non_modelled_formats_refused_naming_format() {
+        for format in ["3.0 (git)", "3.0 (custom)", "1.0"] {
             let dsc = DSC.replace("3.0 (native)", format);
             let error = dsc_err(&dsc, &["hello_1.0.tar.gz"]);
             assert!(
@@ -2542,13 +3109,87 @@ mod tests {
     }
 
     #[test]
-    fn dsc_signed_and_overlay_siblings_refused() {
-        let signed = format!("-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{DSC}");
-        let error = dsc_err(&signed, &["hello_1.0.tar.gz"]);
+    fn dsc_clearsigned_declares_and_malformed_armor_refused() {
+        // A clearsigned .dsc declares from its body, as
+        // dpkg-source extracts the signed file itself.
+        let signed = format!(
+            "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{DSC}-----BEGIN PGP SIGNATURE-----\n\niQEcBAABCgAGBQJexample\n=abcd\n-----END PGP SIGNATURE-----\n"
+        );
+        let (dir, request) = dsc_fixture(&signed, &["hello_1.0.tar.gz"]);
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        assert_eq!(declaration.outputs.len(), 2);
         assert!(
-            matches!(&error, BackendError::Unsupported(message) if message.contains("PGP")),
+            DebBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .is_ok()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        // Dash-escaping is undone before declaration: a body
+        // line carrying the escape declares as the literal
+        // line.
+        let escaped = format!(
+            "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{}-----BEGIN PGP SIGNATURE-----\n\niQEcBAABCgAGBQJexample\n=abcd\n-----END PGP SIGNATURE-----\n",
+            DSC.replace("Source: hello", "- Source: hello")
+        );
+        let (dir, request) = dsc_fixture(&escaped, &["hello_1.0.tar.gz"]);
+        assert_eq!(
+            DebBackend::new().declare(&request).unwrap().outputs.len(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        // The signature markers are line-anchored: a marker
+        // inside a field value does not split the body, so a
+        // field after it still reaches declaration and
+        // refuses, and a marker inside a signature armor
+        // header does not end the signature block.
+        let in_field = format!(
+            "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{DSC}X-Note: -----BEGIN PGP SIGNATURE-----\nDEBTRANSFORM-TAR: evil.tar.gz\n-----BEGIN PGP SIGNATURE-----\n\niQEcBAABCgAGBQJexample\n=abcd\n-----END PGP SIGNATURE-----\n"
+        );
+        let error = dsc_err(&in_field, &["hello_1.0.tar.gz"]);
+        assert!(
+            matches!(&error, BackendError::Unsupported(message)
+                if message.contains("DEBTRANSFORM-TAR")),
             "{error}"
         );
+        let in_signature = format!(
+            "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{DSC}-----BEGIN PGP SIGNATURE-----\nComment: -----END PGP SIGNATURE-----\n\niQEcBAABCgAGBQJexample\n=abcd\n-----END PGP SIGNATURE-----\n"
+        );
+        let (dir, request) = dsc_fixture(&in_signature, &["hello_1.0.tar.gz"]);
+        assert_eq!(
+            DebBackend::new().declare(&request).unwrap().outputs.len(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        // Malformed armor and non-clearsigned PGP forms fail
+        // closed naming the construct: no signature block, no
+        // armor headers, a non-clearsigned form, armor not at
+        // the file start, an empty signature, junk after the
+        // end marker, and a begin marker that is not a whole
+        // line.
+        for bad in [
+            format!("-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{DSC}"),
+            format!(
+                "-----BEGIN PGP SIGNED MESSAGE-----\n\n{DSC}-----BEGIN PGP SIGNATURE-----\n\nx\n-----END PGP SIGNATURE-----\n"
+            ),
+            format!("-----BEGIN PGP MESSAGE-----\n\n{DSC}"),
+            format!(" \n-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{DSC}"),
+            format!(
+                "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{DSC}-----BEGIN PGP SIGNATURE-----\n-----END PGP SIGNATURE-----\n"
+            ),
+            format!(
+                "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{DSC}-----BEGIN PGP SIGNATURE-----\n\nx\n-----END PGP SIGNATURE-----\njunk\n"
+            ),
+            format!(
+                "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{DSC}-----BEGIN PGP SIGNATURE-----junk\n\nx\n-----END PGP SIGNATURE-----\n"
+            ),
+        ] {
+            let error = dsc_err(&bad, &["hello_1.0.tar.gz"]);
+            assert!(error.to_string().contains("PGP"), "{error}");
+        }
+    }
+
+    #[test]
+    fn dsc_overlay_siblings_refused() {
         for overlay in ["debian.obscpio", "debian.tar.bz2"] {
             let error = dsc_err(DSC, &["hello_1.0.tar.gz", overlay]);
             assert!(
@@ -3051,15 +3692,62 @@ mod tests {
     }
 
     #[test]
-    fn control_sibling_debian_overlay_refused() {
+    fn control_sibling_debian_overlay_modelled() {
         // Stock moves a sibling `debian.control` /
-        // `debian.changelog` over `debian/` before building,
-        // and a `debian.tar.*` / `debian.obscpio` overlay
-        // changes the tree: beside `debian/control` every
-        // `debian.*` sibling refuses naming the file, as
-        // beside a `.dsc`, instead of silently building the
-        // `debian/` copies.
-        for sibling in ["debian.changelog", "debian.control", "debian.obscpio"] {
+        // `debian.changelog` over `debian/` before building:
+        // declaration reads the overlay control, both files
+        // are declared inputs, and the plan moves them over
+        // before dpkg-buildpackage. Every other `debian.*`
+        // sibling still refuses naming the file.
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        std::fs::write(
+            dir.join("debian.control"),
+            "Source: hello\nBuild-Depends: cmake\n\nPackage: hello\nArchitecture: amd64\n\nPackage: hello-data\nArchitecture: all\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("debian.changelog"),
+            "hello (1.0) trixie; urgency=low\n",
+        )
+        .unwrap();
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        assert_eq!(declaration.outputs.len(), 2);
+        assert!(
+            declaration
+                .dependencies
+                .iter()
+                .any(|dep| dep.name == "cmake")
+        );
+        let input_names: Vec<_> = declaration
+            .inputs
+            .iter()
+            .map(|input| input.name.as_str())
+            .collect();
+        assert_eq!(
+            input_names,
+            [
+                "recipe",
+                "overlay:debian.changelog",
+                "overlay:debian.control"
+            ]
+        );
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let steps = plan.build_steps();
+        assert_eq!(steps[0].id, "deb-overlay");
+        assert_eq!(
+            steps[0].effective_workdir().as_str(),
+            "/usr/src/packages/SOURCES"
+        );
+        let overlay_args = format!("{:?}", steps[0].command.args());
+        assert!(overlay_args.contains("debian.control"), "{overlay_args}");
+        assert!(overlay_args.contains("debian.changelog"), "{overlay_args}");
+        assert_eq!(steps[1].command.program(), "dpkg-buildpackage");
+        let _ = std::fs::remove_dir_all(dir);
+
+        for sibling in ["debian.obscpio", "debian.tar.xz", "debian.rules"] {
             let (dir, request) =
                 fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
             std::fs::write(dir.join(sibling), "opaque").unwrap();
@@ -3069,12 +3757,102 @@ mod tests {
                     if message.contains(sibling)),
                 "{sibling}: {error}"
             );
-            let error = DebBackend::new()
-                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
-                .unwrap_err();
-            assert!(error.to_string().contains(sibling), "{sibling}: {error}");
             let _ = std::fs::remove_dir_all(dir);
         }
+        // An overlay that is not a regular file refuses.
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        std::fs::create_dir(dir.join("debian.control")).unwrap();
+        assert!(DebBackend::new().declare(&request).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_overlay_destination_guarded() {
+        // The overlay move must not follow a destination
+        // symlink or land inside a destination directory:
+        // `mv` onto either succeeds while leaving the overlay
+        // unapplied, so the step refuses and the overlay file
+        // stays put. A regular or missing destination moves.
+        // The step argv is captured from a plan over a valid
+        // tree, then run against each destination shape: the
+        // guard judges the tree in the root at build time.
+        fn overlay_args(request: &BuildRequest) -> Vec<String> {
+            let plan = DebBackend::new()
+                .plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+                .unwrap();
+            let step = &plan.build_steps()[0];
+            assert_eq!(step.id, "deb-overlay");
+            step.command.resolved_args("/").unwrap()
+        }
+        fn run_overlay(dir: &Path, args: &[String]) -> std::process::ExitStatus {
+            std::process::Command::new("/bin/sh")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap()
+                .status
+        }
+        let control = "Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n";
+        // Destination symlink to a directory.
+        let (dir, request) = fixture(control);
+        std::fs::write(dir.join("debian.control"), control).unwrap();
+        let args = overlay_args(&request);
+        std::fs::create_dir(dir.join("elsewhere")).unwrap();
+        std::fs::remove_file(dir.join("debian/control")).unwrap();
+        std::os::unix::fs::symlink("../elsewhere", dir.join("debian/control")).unwrap();
+        assert!(!run_overlay(&dir, &args).success());
+        assert!(dir.join("debian.control").is_file());
+        assert!(!dir.join("elsewhere/control").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Destination symlink to a regular file.
+        let (dir, request) = fixture(control);
+        std::fs::write(dir.join("debian.control"), control).unwrap();
+        let args = overlay_args(&request);
+        std::fs::write(dir.join("outside"), "outside\n").unwrap();
+        std::fs::remove_file(dir.join("debian/control")).unwrap();
+        std::os::unix::fs::symlink("../outside", dir.join("debian/control")).unwrap();
+        assert!(!run_overlay(&dir, &args).success());
+        assert!(dir.join("debian.control").is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("outside")).unwrap(),
+            "outside\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // Destination directory.
+        let (dir, request) = fixture(control);
+        std::fs::write(dir.join("debian.control"), control).unwrap();
+        let args = overlay_args(&request);
+        std::fs::remove_file(dir.join("debian/control")).unwrap();
+        std::fs::create_dir(dir.join("debian/control")).unwrap();
+        assert!(!run_overlay(&dir, &args).success());
+        assert!(dir.join("debian.control").is_file());
+        assert!(!dir.join("debian/control/debian.control").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Regular destination: the overlay replaces it.
+        let (dir, request) = fixture(control);
+        std::fs::write(
+            dir.join("debian.control"),
+            "Source: hello\nBuild-Depends: cmake\n\nPackage: hello\nArchitecture: amd64\n",
+        )
+        .unwrap();
+        let args = overlay_args(&request);
+        assert!(run_overlay(&dir, &args).success());
+        assert!(
+            std::fs::read_to_string(dir.join("debian/control"))
+                .unwrap()
+                .contains("cmake")
+        );
+        assert!(!dir.join("debian.control").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Missing destination: the overlay creates it.
+        let (dir, request) = fixture(control);
+        std::fs::write(dir.join("debian.changelog"), "hello (1.0) trixie\n").unwrap();
+        let args = overlay_args(&request);
+        assert!(run_overlay(&dir, &args).success());
+        assert!(dir.join("debian/changelog").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3283,16 +4061,16 @@ mod tests {
     }
 
     #[test]
-    fn stock_build_siblings_refused() {
+    fn stock_build_siblings_modelled_and_refused() {
         // A baselibs-deb.conf forces baselibs in stock
-        // builds beside either recipe form, a build.script
-        // replaces the build command beside a .dsc (and is
-        // refused in the control form too, where stock misses
-        // it after moving the source tree, rather than being
-        // silently ignored), and a build.origtar is exported
-        // as the upstream tarball in the control form only.
-        // None is modelled, so each refuses naming it instead
-        // of building past it.
+        // builds beside either recipe form and a
+        // build.origtar is exported as the upstream tarball
+        // in the control form only; neither is modelled, so
+        // each refuses naming it. A build.script beside a
+        // .dsc replaces the build command and is modelled;
+        // in the control form, where stock misses it after
+        // moving the source tree, it refuses rather than
+        // being silently ignored.
         for sibling in ["build.script", "baselibs-deb.conf", "build.origtar"] {
             let (dir, request) =
                 fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
@@ -3305,18 +4083,340 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(dir);
         }
-        for sibling in ["build.script", "baselibs-deb.conf"] {
-            let error = dsc_err(DSC, &["hello_1.0.tar.gz", sibling]);
-            assert!(
-                matches!(&error, BackendError::Unsupported(message)
-                    if message.contains(sibling)),
-                "{sibling}: {error}"
-            );
-        }
+        let error = dsc_err(DSC, &["hello_1.0.tar.gz", "baselibs-deb.conf"]);
+        assert!(
+            matches!(&error, BackendError::Unsupported(message)
+                if message.contains("baselibs-deb.conf")),
+            "{error}"
+        );
         // Stock exports build.origtar only in the control
         // form; beside a .dsc it is ignored, as stock does.
         let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz", "build.origtar"]);
         assert!(DebBackend::new().declare(&request).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+
+        // The modelled build.script: declared input, sourced
+        // in the extracted tree instead of dpkg-buildpackage,
+        // lintian still after it.
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz", "build.script"]);
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        assert_eq!(declaration.inputs[2].name, "build-script");
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let steps = plan.build_steps();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].command.program(), "dpkg-source");
+        assert_eq!(steps[1].id, "build-script");
+        assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
+        // Stock sources the script in the login shell (bash)
+        // with no script argument: the step runs bash and
+        // shifts the staged path away before sourcing, so a
+        // script using bashisms and seeing no positional
+        // parameters builds as in stock.
+        assert_eq!(steps[1].command.program(), "/bin/bash");
+        assert_eq!(
+            steps[1].command.resolved_args("/buildroot").unwrap(),
+            [
+                "-c",
+                "buildcrab_script=$1; shift; source \"$buildcrab_script\"",
+                "build-script",
+                "/buildroot/SOURCES/build.script"
+            ]
+        );
+        assert_eq!(steps[2].id, "lintian");
+        let _ = std::fs::remove_dir_all(dir);
+        // A build.script that is not a regular file refuses.
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
+        std::fs::create_dir(dir.join("build.script")).unwrap();
+        assert!(DebBackend::new().declare(&request).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dsc_quilt_declares_plans_and_stamps() {
+        let (dir, request) = dsc_fixture(QUILT, QUILT_FILES);
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        assert_eq!(declaration.outputs[0].name, "hello");
+        let input_names: Vec<_> = declaration
+            .inputs
+            .iter()
+            .map(|input| input.name.as_str())
+            .collect();
+        assert_eq!(
+            input_names,
+            [
+                "recipe",
+                "source:hello_1.0.orig.tar.gz",
+                "source:hello_1.0-1.debian.tar.xz"
+            ]
+        );
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps()[0].command.program(), "dpkg-source");
+        assert_eq!(plan.build_steps()[1].command.program(), "dpkg-buildpackage");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A component orig tarball is part of the quilt set.
+        let component = QUILT
+            .replace(
+                "Checksums-Sha256:
+ 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz
+ 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0-1.debian.tar.xz
+",
+                "",
+            )
+            .replace(
+                "hello_1.0.orig.tar.gz
+",
+                "hello_1.0.orig.tar.gz
+ 0123456789abcdef0123456789abcdef 1234 hello_1.0.orig-docs.tar.gz
+",
+            );
+        let (dir, request) = dsc_fixture(
+            &component,
+            &[
+                "hello_1.0.orig.tar.gz",
+                "hello_1.0.orig-docs.tar.gz",
+                "hello_1.0-1.debian.tar.xz",
+            ],
+        );
+        assert_eq!(DebBackend::new().declare(&request).unwrap().inputs.len(), 4);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Stamped quilt: orig tarballs keep their exact
+        // names, the debian tarball carries the stamp.
+        let tagged = QUILT.replace("Version: 1.0-1\n", "Version: 1.0-1\nOBS-DCH-RELEASE: 1\n");
+        let (dir, request) = dsc_fixture(&tagged, QUILT_FILES);
+        let request = request.with_release("6.1").unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let patterns: Vec<_> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.pattern())
+            .collect();
+        for pattern in [
+            "BUILD/hello_1.0-1+6.1_amd64.deb",
+            "BUILD/hello_1.0-1+6.1.dsc",
+            "BUILD/hello_1.0.orig.tar.gz",
+            "BUILD/hello_1.0-1+6.1.debian.tar.*",
+        ] {
+            assert!(patterns.contains(&pattern), "{pattern}: {patterns:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dsc_quilt_integrity_and_debtransform_files() {
+        // Missing debian or orig tarball, a renamed file,
+        // and a native version all fail closed.
+        let no_debian = QUILT.replace("hello_1.0-1.debian.tar.xz", "hello_1.0-1.tar.xz");
+        assert!(matches!(
+            dsc_err(&no_debian, QUILT_FILES),
+            BackendError::Unsupported(_)
+        ));
+        let no_orig = QUILT.replace("hello_1.0.orig.tar.gz", "hello_1.0.tar.gz");
+        assert!(matches!(
+            dsc_err(&no_orig, QUILT_FILES),
+            BackendError::Unsupported(_)
+        ));
+        let native_version = QUILT.replace("Version: 1.0-1", "Version: 1.0");
+        assert!(
+            dsc_err(&native_version, QUILT_FILES)
+                .to_string()
+                .contains("quilt")
+        );
+        // A listed tarball absent beside the .dsc refuses.
+        assert!(matches!(
+            dsc_err(QUILT, &["hello_1.0.orig.tar.gz"]),
+            BackendError::InvalidRecipe(_)
+        ));
+
+        // DEBTRANSFORM-FILES on quilt adds --include-binaries
+        // to the source rebuild, as stock does; on native
+        // and every other DEBTRANSFORM* field refuse.
+        let files = QUILT.replace(
+            "Version: 1.0-1\n",
+            "Version: 1.0-1\nDEBTRANSFORM-FILES: data.bin\n",
+        );
+        let (dir, request) = dsc_fixture(&files, QUILT_FILES);
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let build_args = format!("{:?}", plan.build_steps()[1].command.args());
+        assert!(
+            build_args.contains("--source-option=--include-binaries"),
+            "{build_args}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        let native_files = DSC.replace(
+            "Version: 1.0\n",
+            "Version: 1.0\nDEBTRANSFORM-FILES: data.bin\n",
+        );
+        assert!(matches!(
+            dsc_err(&native_files, &["hello_1.0.tar.gz"]),
+            BackendError::Unsupported(message) if message.contains("DEBTRANSFORM-FILES")
+        ));
+        let series = QUILT.replace(
+            "Version: 1.0-1\n",
+            "Version: 1.0-1\nDEBTRANSFORM-SERIES: series\n",
+        );
+        assert!(matches!(
+            dsc_err(&series, QUILT_FILES),
+            BackendError::Unsupported(message) if message.contains("DEBTRANSFORM-SERIES")
+        ));
+    }
+
+    fn quilt_dsc(version: &str, extra: &str, files: &[&str]) -> String {
+        let mut dsc = format!(
+            "Format: 3.0 (quilt)\nSource: hello\nBinary: hello\nArchitecture: amd64\nVersion: {version}\n{extra}Maintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nPackage-List:\n hello deb misc optional arch=amd64\nChecksums-Sha256:\n"
+        );
+        for file in files {
+            dsc.push_str(&format!(
+                " 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 {file}\n"
+            ));
+        }
+        dsc.push_str("Files:\n");
+        for file in files {
+            dsc.push_str(&format!(" 0123456789abcdef0123456789abcdef 1234 {file}\n"));
+        }
+        dsc
+    }
+
+    #[test]
+    fn dsc_quilt_role_uniqueness_and_component_shape() {
+        // Exactly one tarball per role: a second debian, main
+        // orig, or component orig tarball in another
+        // compression refuses, as does a component name that
+        // starts or ends with a hyphen. A set with no debian
+        // or no orig tarball refuses on the count.
+        for files in [
+            vec![
+                "hello_1.0.orig.tar.gz",
+                "hello_1.0-1.debian.tar.xz",
+                "hello_1.0-1.debian.tar.gz",
+            ],
+            vec![
+                "hello_1.0.orig.tar.gz",
+                "hello_1.0.orig.tar.xz",
+                "hello_1.0-1.debian.tar.xz",
+            ],
+            vec![
+                "hello_1.0.orig.tar.gz",
+                "hello_1.0.orig-docs.tar.gz",
+                "hello_1.0.orig-docs.tar.xz",
+                "hello_1.0-1.debian.tar.xz",
+            ],
+            vec![
+                "hello_1.0.orig.tar.gz",
+                "hello_1.0.orig-docs-.tar.gz",
+                "hello_1.0-1.debian.tar.xz",
+            ],
+            vec![
+                "hello_1.0.orig.tar.gz",
+                "hello_1.0.orig--docs.tar.gz",
+                "hello_1.0-1.debian.tar.xz",
+            ],
+            vec!["hello_1.0.orig.tar.gz"],
+            vec!["hello_1.0-1.debian.tar.xz"],
+        ] {
+            let dsc = quilt_dsc("1.0-1", "", &files);
+            let error = dsc_err(&dsc, &files);
+            assert!(
+                matches!(&error, BackendError::Unsupported(_)),
+                "{files:?}: {error}"
+            );
+        }
+        // Distinct components and a hyphenated component name
+        // declare.
+        let files = [
+            "hello_1.0.orig.tar.gz",
+            "hello_1.0.orig-docs.tar.gz",
+            "hello_1.0.orig-extra-data.tar.xz",
+            "hello_1.0-1.debian.tar.xz",
+        ];
+        let (dir, request) = dsc_fixture(&quilt_dsc("1.0-1", "", &files), &files);
+        assert_eq!(DebBackend::new().declare(&request).unwrap().inputs.len(), 5);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dsc_checksum_lists_agree_as_sets() {
+        // The checksum lists agree as sets: the same files in
+        // a different order in Checksums-Sha256 and
+        // Checksums-Sha1 declare, a listed file twice in one
+        // list refuses, and lists naming different files
+        // refuse as disagreeing.
+        let reversed = "Format: 3.0 (quilt)\nSource: hello\nBinary: hello\nArchitecture: amd64\nVersion: 1.0-1\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nPackage-List:\n hello deb misc optional arch=amd64\nChecksums-Sha256:\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0-1.debian.tar.xz\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\nChecksums-Sha1:\n 0123456789abcdef0123456789abcdef01234567 1234 hello_1.0-1.debian.tar.xz\n 0123456789abcdef0123456789abcdef01234567 1234 hello_1.0.orig.tar.gz\nFiles:\n 0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef 1234 hello_1.0-1.debian.tar.xz\n";
+        let (dir, request) = dsc_fixture(reversed, QUILT_FILES);
+        assert_eq!(DebBackend::new().declare(&request).unwrap().inputs.len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let duplicated = QUILT.replace(
+            "Files:\n 0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef 1234 hello_1.0-1.debian.tar.xz\n",
+            "Files:\n 0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n",
+        );
+        let error = dsc_err(&duplicated, QUILT_FILES);
+        assert!(
+            matches!(&error, BackendError::InvalidRecipe(message)
+                if message.contains("twice")),
+            "{error}"
+        );
+
+        let disagreeing = QUILT.replace(
+            "Files:\n 0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef 1234 hello_1.0-1.debian.tar.xz\n",
+            "Files:\n 0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef 1234 hello_1.0-1.debian.tar.gz\n",
+        );
+        let error = dsc_err(&disagreeing, QUILT_FILES);
+        assert!(
+            matches!(&error, BackendError::InvalidRecipe(message)
+                if message.contains("disagree")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn dsc_stamped_quilt_orig_selected_by_exact_name() {
+        // The stamped orig set is every listed file except the
+        // exact debian tarball: an upstream version carrying
+        // the substring `.debian.tar` keeps its orig artifact.
+        let files = [
+            "hello_1.debian.tar.orig.tar.gz",
+            "hello_1.debian.tar-1.debian.tar.xz",
+        ];
+        let dsc = quilt_dsc("1.debian.tar-1", "OBS-DCH-RELEASE: 1\n", &files);
+        let (dir, request) = dsc_fixture(&dsc, &files);
+        let request = request.with_release("6.1").unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let patterns: Vec<_> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.pattern())
+            .collect();
+        for pattern in [
+            "BUILD/hello_1.debian.tar.orig.tar.gz",
+            "BUILD/hello_1.debian.tar-1+6.1.debian.tar.*",
+        ] {
+            assert!(patterns.contains(&pattern), "{pattern}: {patterns:?}");
+        }
+        // The unstamped debian tarball is not an artifact:
+        // the exclusion is the exact debian name, not a
+        // substring filter in either direction.
+        assert!(
+            !patterns.contains(&"BUILD/hello_1.debian.tar-1.debian.tar.xz"),
+            "{patterns:?}"
+        );
+        let source_tarballs = plan
+            .artifact_specs()
+            .iter()
+            .filter(|spec| spec.kind() == "source-tarball")
+            .count();
+        assert_eq!(source_tarballs, 2, "{patterns:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

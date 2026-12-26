@@ -280,19 +280,31 @@ collects the debug package with the rest. The makepkg step declares a login
 shell once, so the root profile is sourced once before the
 build.
 
-The deb `.dsc` form is the narrow native core: `Format:
-3.0 (native)`, one tarball beside the `.dsc` named as
+The deb `.dsc` form covers `Format: 3.0 (native)`, one
+tarball beside the `.dsc` named as
 dpkg-source names it (`<source>_<version>.tar.*`, epoch
 dropped), outputs from `Package-List`, dependencies from the
 same build-dependency fields as `debian/control`. The tarball
 is opaque to declaration; `dpkg-source --extract` verifies its
 checksums and unpacks it into a fresh directory under the
 layout build directory, and `dpkg-buildpackage` builds there.
-Quilt and other multi-file formats, PGP-signed `.dsc` files, a
-`.dsc` without `Package-List`, `DEBTRANSFORM*` fields, and
-sibling `debian.*` debtransform/overlay files beside either
-recipe form are `Unsupported` naming the construct, never
-approximated.
+The `3.0 (quilt)` form declares its orig (component orig
+included) and debian tarballs beside the `.dsc` the same
+way, exactly one tarball per orig/component/debian role,
+the checksum lists agreeing as sets, in the unsigned or
+PGP-clearsigned spelling (signature markers judged as
+whole lines), and a quilt `DEBTRANSFORM-FILES` adds
+`--source-option=--include-binaries` to the source rebuild
+as stock does. Other source formats, a `.dsc` without
+`Package-List`, other `DEBTRANSFORM*` fields, and sibling
+`debian.*` debtransform/overlay files beside a `.dsc` are
+`Unsupported` naming the construct, never approximated.
+Beside `debian/control`, a sibling `debian.control` /
+`debian.changelog` is the stock overlay: declaration reads
+the overlay control and the plan moves both over `debian/`
+before building, refusing a destination that is a symlink
+or an existing non-regular file; every other `debian.*`
+sibling refuses.
 
 The scheduler `release` field is a counter stamp with stock
 opt-in semantics: only a `.dsc` carrying `OBS-DCH-RELEASE: 1`
@@ -307,8 +319,10 @@ package with `dpkg-buildpackage --unsigned-source
 `.dsc` and source tarball even when the previous changelog
 entry shares the upstream version. Declared artifact names
 carry the stamped version exactly (epoch dropped, as dpkg
-names files). A tag without a release, a tag value other
-than `1`, and the tag in `debian/control` refuse naming the
+names files); a stamped quilt source keeps its orig
+tarballs by exact name and stamps the debian tarball. A
+tag without a release, a tag value other than `1`, and
+the tag in `debian/control` refuse naming the
 field; an untagged `.dsc` and the control form accept the
 counter and build at their recipe version.
 
@@ -318,14 +332,17 @@ it, as stock does; a lintian failure fails the build, and
 post-build checks off skips it. A root without lintian
 notes the skip in the log. The stamped form lints its
 exact `.changes` name; the other forms require exactly
-one `.changes` beside the source. Stock source siblings
-that change the build without appearing in the recipe — a
-`baselibs-deb.conf` forcing baselibs beside either form, a
-control-form `build.origtar` exported as the upstream
-tarball, and a `build.script` replacing the build command
-beside a `.dsc` (refused in the control form too, where
-stock misses it after moving the source tree) — refuse
-naming the file instead of being silently ignored.
+one `.changes` beside the source. A `build.script` beside
+a `.dsc` replaces the build command: the plan sources it
+in the extracted tree under bash with no script argument,
+as stock sources it in the login shell, with lintian
+still after it. Stock source siblings that change the build
+without a modelled form — a `baselibs-deb.conf` forcing
+baselibs beside either form, a control-form
+`build.origtar` exported as the upstream tarball, and a
+control-form `build.script` stock misses after moving the
+source tree — refuse naming the file instead of being
+silently ignored.
 
 Apk uses declaration-less mode, the obs-build shape: the
 caller resolves the dependency closure (the OBS scheduler
@@ -398,7 +415,10 @@ the wrapper plans.
   (checks on runs lintian, as in the prepared-root plan).
   The `OBS-DCH-RELEASE: 1` release stamp refuses: the
   changelog rewrite is engine-side staging with no sbuild
-  equivalent.
+  equivalent. A `build.script` beside a `.dsc` and a
+  `debian.control` / `debian.changelog` overlay refuse the
+  same way: sbuild neither sources the script nor moves the
+  overlay over `debian/`.
 - Arch: `mkarchroot` creates the pristine chroot at
   `arch-chroot/root` under the layout build directory with
   `base-devel`, then `makechrootpkg -c -r arch-chroot`

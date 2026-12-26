@@ -2187,4 +2187,297 @@ mod tests {
         assert!(claimed.refusal().is_some());
         assert!(claimed.contract_entry().is_err());
     }
+
+    #[test]
+    fn trait_defaults_declare_nothing_extra() {
+        let backend = StubBackend::stub();
+        assert_eq!(backend.recipe_name(), None);
+        assert!(backend.capabilities().is_empty());
+        assert_eq!(backend.execution_modes(), [ExecutionMode::EngineRoot]);
+        assert_eq!(backend.default_mode(), ExecutionMode::EngineRoot);
+        assert!(backend.claimed().is_empty());
+        assert!(backend.distro_setting_keys().is_empty());
+        assert!(backend.supported_request_fields().is_empty());
+        assert!(backend.supported_dependency_flags().is_empty());
+        // default_mode is the first declared mode, not a fixed
+        // engine-root default.
+        struct ProviderOnly;
+        impl RecipeBackend for ProviderOnly {
+            fn id(&self) -> &'static str {
+                "provider-only"
+            }
+            fn recipe_patterns(&self) -> &'static [&'static str] {
+                &[]
+            }
+            fn execution_modes(&self) -> &'static [ExecutionMode] {
+                &[ExecutionMode::ProviderOwnsRoot]
+            }
+            fn declare(&self, _request: &BuildRequest) -> Result<Declaration, BackendError> {
+                unreachable!("defaults only")
+            }
+        }
+        assert_eq!(ProviderOnly.default_mode(), ExecutionMode::ProviderOwnsRoot);
+    }
+
+    #[test]
+    fn registry_backends_iterate_sorted_by_id() {
+        let mut registry = Registry::new();
+        registry
+            .register(Box::new(StubBackend::new("z", &[])))
+            .unwrap();
+        registry
+            .register(Box::new(StubBackend::new("a", &[])))
+            .unwrap();
+        let ids: Vec<&str> = registry.backends().map(|b| b.id()).collect();
+        assert_eq!(ids, ["a", "z"]);
+    }
+
+    #[test]
+    fn staged_dependencies_keep_order_and_paths() {
+        use crate::contract::DependencyRef;
+        let req = request().with_dependencies(
+            [
+                DependencyRef::new("gcc")
+                    .unwrap()
+                    .with_location("packages/gcc-1.pkg")
+                    .unwrap(),
+                DependencyRef::new("glibc")
+                    .unwrap()
+                    .with_location("packages/glibc.pkg")
+                    .unwrap(),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let staged = staged_dependencies(&req).unwrap();
+        let shape: Vec<(usize, &str, PathBuf)> = staged
+            .iter()
+            .map(|(index, dep, path)| (*index, dep.name(), path.clone()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (0, "gcc", PathBuf::from("deps/0-gcc-1.pkg")),
+                (1, "glibc", PathBuf::from("deps/1-glibc.pkg")),
+            ]
+        );
+        // A file name outside the safe set falls back to the
+        // bare index, never a path carrying the raw name.
+        let odd = DependencyRef::new("odd")
+            .unwrap()
+            .with_location("packages/a b.pkg")
+            .unwrap();
+        assert_eq!(dependency_staging_path(3, &odd), PathBuf::from("deps/3"));
+    }
+
+    #[test]
+    fn request_shape_refuses_empty_arch_segments() {
+        for arch in ["x86_64-", "x86__64", "-x86_64", "", "X86_64", "x86_64aB"] {
+            let req = BuildRequest::new(
+                None,
+                "x.stub",
+                ".",
+                arch,
+                crate::contract::DistroConfig::new("example").unwrap(),
+                crate::contract::RootLayout::new(if cfg!(windows) {
+                    r"C:\build\root"
+                } else {
+                    "/build/root"
+                })
+                .unwrap(),
+            );
+            if let Ok(req) = req {
+                assert!(
+                    validate_request_shape(&req).is_err(),
+                    "accepted arch {arch:?}"
+                );
+            }
+        }
+        assert!(validate_request_shape(&request()).is_ok());
+        // A recipe shorter than the expected trailing name refuses.
+        let req = BuildRequest::new(
+            None,
+            "control",
+            ".",
+            "x86_64",
+            crate::contract::DistroConfig::new("example").unwrap(),
+            crate::contract::RootLayout::new(if cfg!(windows) {
+                r"C:\build\root"
+            } else {
+                "/build/root"
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(validate_recipe_name(&req, "debian/control").is_err());
+        assert!(validate_recipe_name(&request(), "x.stub").is_ok());
+    }
+
+    #[test]
+    fn sccache_refuses_outside_engine_root_mode() {
+        let snapshot = BackendSnapshot {
+            id: "stub",
+            capabilities: &["sccache"],
+            modes: &[ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot],
+            claimed: &[],
+            recipe_name: None,
+            supported_fields: &[],
+            supported_flags: &[],
+            distro_setting_keys: &[],
+            default_mode: ExecutionMode::EngineRoot,
+        };
+        let req = request()
+            .with_required_capabilities(vec!["sccache".into()])
+            .unwrap()
+            .with_execution_mode(ExecutionMode::ProviderOwnsRoot);
+        let error = validate_backend_init_snapshot(&req, &snapshot).unwrap_err();
+        assert!(error.to_string().contains("sccache"), "{error}");
+        let req = request()
+            .with_required_capabilities(vec!["sccache".into()])
+            .unwrap()
+            .with_execution_mode(ExecutionMode::EngineRoot);
+        assert_eq!(
+            validate_backend_init_snapshot(&req, &snapshot).unwrap(),
+            ExecutionMode::EngineRoot
+        );
+    }
+
+    #[test]
+    fn plan_validation_absolute_sources_and_config_mode_bounds() {
+        // Absolute declared input / staging source paths are the
+        // engine-checked form; relative escapes refuse.
+        let mut plan = valid_plan();
+        plan.declaration.inputs[0].source = InputSource::File(PathBuf::from(if cfg!(windows) {
+            r"C:\sources\x.stub"
+        } else {
+            "/sources/x.stub"
+        }));
+        assert!(plan.validate().is_ok());
+        plan.declaration.inputs[0].source = InputSource::File(PathBuf::from("../x.stub"));
+        assert!(plan.validate().is_err());
+        let plan = valid_plan().with_staging(vec![StagingEntry {
+            label: "a".into(),
+            source: StagingSource::File(PathBuf::from(if cfg!(windows) {
+                r"C:\sources\a"
+            } else {
+                "/sources/a"
+            })),
+            destination: PathBuf::from("SOURCES/a"),
+        }]);
+        assert!(plan.validate().is_ok());
+        let plan = valid_plan().with_staging(vec![StagingEntry {
+            label: "a".into(),
+            source: StagingSource::File(PathBuf::from("../a")),
+            destination: PathBuf::from("SOURCES/a"),
+        }]);
+        assert!(plan.validate().is_err());
+        // Output kind: empty and whitespace/control kinds refuse
+        // naming the kind, before spec collection is consulted.
+        for kind in ["", "a b", "a\tb"] {
+            let mut plan = valid_plan();
+            plan.declaration.outputs[0].kind = kind.into();
+            let error = plan.validate().unwrap_err();
+            assert!(
+                error.to_string().contains("is empty or carries whitespace"),
+                "kind {kind:?}: {error}"
+            );
+        }
+        // Config mode bound is inclusive at 0777.
+        let plan = valid_plan().with_config_files(vec![ConfigFile {
+            path: PathBuf::from("etc/stub.conf"),
+            contents: String::new(),
+            mode: 0o777,
+        }]);
+        assert!(plan.validate().is_ok());
+        let plan = valid_plan().with_config_files(vec![ConfigFile {
+            path: PathBuf::from("etc/stub.conf"),
+            contents: String::new(),
+            mode: 0o1000,
+        }]);
+        assert!(plan.validate().is_err());
+        // A plan directory under a staged file collides; a
+        // sibling directory does not.
+        let staged = || {
+            valid_plan().with_staging(vec![StagingEntry {
+                label: "a".into(),
+                source: StagingSource::File(PathBuf::from("a")),
+                destination: PathBuf::from("SOURCES/a"),
+            }])
+        };
+        assert!(
+            staged()
+                .with_directories(vec![PathBuf::from("SOURCES/a/b")])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            staged()
+                .with_directories(vec![PathBuf::from("SOURCES/b")])
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn claim_tuple_mismatch_refuses_at_the_tuple_check() {
+        const CLEAN: ClaimEvidence = ClaimEvidence {
+            corpus_run: "run-1",
+            verdict: ClaimVerdict::Clean,
+            packages: &["hello"],
+            date: "2026-12-21",
+            contract_version: crate::contract::BuildRequest::CONTRACT_VERSION,
+            format: "rpm",
+            distro: "openSUSE:Factory",
+            release: None,
+            arches: &["x86_64"],
+            mode: ExecutionMode::EngineRoot,
+            waived_differences: &[],
+        };
+        let claimed = Claimed {
+            format: "rpm",
+            distro: "openSUSE:Factory",
+            release: None,
+            arches: &["x86_64"],
+            mode: ExecutionMode::EngineRoot,
+            evidence: &CLEAN,
+        };
+        assert!(claimed.build_contract_entry().is_ok());
+        const OTHER_FORMAT: ClaimEvidence = ClaimEvidence {
+            format: "deb",
+            ..CLEAN
+        };
+        const OTHER_DISTRO: ClaimEvidence = ClaimEvidence {
+            distro: "openSUSE:Leap",
+            ..CLEAN
+        };
+        const OTHER_RELEASE: ClaimEvidence = ClaimEvidence {
+            release: Some("16.0"),
+            ..CLEAN
+        };
+        const OTHER_ARCHES: ClaimEvidence = ClaimEvidence {
+            arches: &["aarch64"],
+            ..CLEAN
+        };
+        const OTHER_MODE: ClaimEvidence = ClaimEvidence {
+            mode: ExecutionMode::ProviderOwnsRoot,
+            ..CLEAN
+        };
+        for other in [
+            &OTHER_FORMAT,
+            &OTHER_DISTRO,
+            &OTHER_RELEASE,
+            &OTHER_ARCHES,
+            &OTHER_MODE,
+        ] {
+            let claimed = Claimed {
+                evidence: other,
+                ..claimed
+            };
+            assert_eq!(
+                claimed.build_contract_entry().unwrap_err(),
+                "claim evidence names another entry",
+                "{other:?}"
+            );
+        }
+    }
 }

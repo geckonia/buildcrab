@@ -1351,4 +1351,25 @@ mod tests {
             "executor error (Other): disk full"
         );
     }
+
+    #[test]
+    fn effective_command_wraps_only_login_shell_steps() {
+        let plain = step("install", InstallPhase::Bulk);
+        let command = plain.effective_command();
+        assert_eq!(command.program(), "install-tool");
+        assert_eq!(command.args(), ["install"]);
+        let login = plain.with_login_shell(true).effective_command();
+        assert_eq!(login.program(), "/bin/bash");
+        assert_eq!(
+            login.args(),
+            [
+                "-l",
+                "-c",
+                "exec \"$@\"",
+                "buildcrab-login-shell",
+                "install-tool",
+                "install"
+            ]
+        );
+    }
 }

@@ -3596,7 +3596,11 @@ fn sbuild_dist(request: &BuildRequest) -> Result<&'static str, BackendError> {
 /// changelog engine-side, which no sbuild option honours.
 /// A `build.script`, a `debian.control` /
 /// `debian.changelog` overlay, a `debian.obscpio` overlay,
-/// and a debtransform template refuse the same way.
+/// and a debtransform template refuse the same way. A
+/// `source_date_epoch` refuses too: sbuild derives its
+/// own epoch from the changelog inside the chroot, so the
+/// requested epoch has no honoured spelling there and
+/// would be silently dropped.
 fn provider_sbuild_plan(
     backend: &DebBackend,
     request: &BuildRequest,
@@ -3628,6 +3632,15 @@ fn provider_sbuild_plan(
             )
         }
     };
+    if request.source_date_epoch().is_some() {
+        return Err(BackendError::Unsupported(
+            "deb source_date_epoch cannot be honoured in \
+             provider-owns-root mode: sbuild derives its own \
+             epoch from the changelog inside the chroot and \
+             has no option carrying the requested epoch"
+                .into(),
+        ));
+    }
     if transform {
         return Err(BackendError::Unsupported(
             "deb debtransform template cannot be honoured in \
@@ -4816,6 +4829,17 @@ mod tests {
         .unwrap();
         let error = provider(&request).unwrap_err();
         assert!(error.to_string().contains("debian.control"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A source_date_epoch refuses in provider mode:
+        // sbuild derives its own epoch from the changelog
+        // inside the chroot, so the requested epoch would
+        // be silently dropped.
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        let request = request.with_source_date_epoch(1_767_225_600).unwrap();
+        let error = provider(&request).unwrap_err();
+        assert!(error.to_string().contains("source_date_epoch"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
 
         // A debtransform template refuses in provider mode:

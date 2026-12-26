@@ -487,10 +487,14 @@ the wrapper plans.
   The `OBS-DCH-RELEASE: 1` release stamp refuses: the
   changelog rewrite is engine-side staging with no sbuild
   equivalent. A `build.script` beside a `.dsc`, a
-  `debian.control` / `debian.changelog` overlay, and a
-  `debian.obscpio` overlay refuse the same way: sbuild
-  neither sources the script nor applies the overlay over
-  `debian/`.
+  `debian.control` / `debian.changelog` overlay, a
+  `debian.obscpio` overlay, and a debtransform template
+  refuse the same way: sbuild neither sources the script,
+  applies the overlay over `debian/`, nor generates the
+  source package. A `source_date_epoch` refuses too:
+  sbuild derives its own epoch from the changelog inside
+  the chroot, so the requested epoch would be silently
+  dropped.
 - Arch: `mkarchroot` creates the pristine chroot at
   `arch-chroot/root` under the layout build directory with
   `base-devel`, then `makechrootpkg -c -r arch-chroot`

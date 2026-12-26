@@ -3907,7 +3907,7 @@ mod tests {
         for preparation in [RootPreparation::Reuse, RootPreparation::ReuseTopdir] {
             let fixture = make_fixture();
             let root = fixture.request.root_layout().root().to_owned();
-            for directory in ["SOURCES", "BUILD", "OTHER", "RPMS", "SRPMS", "home"] {
+            for directory in ["SOURCES", "BUILD", "OTHER", "RPMS", "SRPMS", "home/abuild"] {
                 fs::create_dir_all(root.join(directory)).unwrap();
             }
             let request = fixture.request.clone().with_root_preparation(preparation);
@@ -4746,7 +4746,7 @@ mod tests {
         let fixture = make_fixture();
         let check = |plan: &BuildPlan| validate_staging_destinations(&fixture.request, plan);
         // Layout directory exact and ancestor destinations.
-        for destination in ["SOURCES", "BUILD", "OTHER", "RPMS", "SRPMS", "home"] {
+        for destination in ["SOURCES", "BUILD", "OTHER", "RPMS", "SRPMS", "home/abuild"] {
             let plan = mutants_plan(vec![mutants_staging(destination)], vec![], vec![]);
             assert!(check(&plan).is_err(), "{destination}");
         }

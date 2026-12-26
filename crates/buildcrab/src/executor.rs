@@ -57,10 +57,11 @@ use std::time::{Duration, Instant};
 use buildcrab_core::install::{ExecutorError, Step, StepExecutor, StepOutcome};
 use buildcrab_core::runner::RunAs;
 
-/// Default build user identity inside the root.
-pub const DEFAULT_BUILD_UID: u32 = 399;
+/// Default build user identity inside the root. Binary-internal:
+/// embedders name the identity they seed in the root.
+pub(crate) const DEFAULT_BUILD_UID: u32 = 399;
 /// Default build group identity inside the root.
-pub const DEFAULT_BUILD_GID: u32 = 399;
+pub(crate) const DEFAULT_BUILD_GID: u32 = 399;
 
 /// Grace for output readers to reach EOF after the step process
 /// exits before the process group is killed to release the pipes.
@@ -74,6 +75,16 @@ const READER_JOIN_BOUND: Duration = Duration::from_secs(2);
 pub(crate) const EXEC_AS_TOKEN: &str = "--buildcrab-exec-as";
 
 /// Runs plan steps as processes inside the prepared root.
+///
+/// Embedder contract: on Linux, a step whose identity differs
+/// from the engine process runs through the buildcrab binary
+/// re-executed as the identity-drop helper. The binary
+/// surfaces re-execute themselves; an embedder driving the
+/// engine from another process must name the buildcrab binary
+/// with [`RootExecutor::with_helper_program`]. Without it the
+/// default re-executes the embedder's own binary with the
+/// helper token, which fails closed unless the embedder
+/// implements that token itself.
 #[derive(Debug)]
 pub struct RootExecutor {
     root: PathBuf,
@@ -218,14 +229,14 @@ fn validate_tree_components(root: &std::path::Path, path: &std::path::Path) -> R
 }
 
 /// Prepare `<root>/dev`, `<root>/proc`, and `<root>/sys`
-/// for chrooted steps:
-/// both directories component-checked and root-owned, device
+/// for chrooted steps: all three directories
+/// component-checked and root-owned, device
 /// bind targets present as plain files or real nodes (never
 /// symlinks, never chmodded through a link), and the
 /// `fd`/`stdin`/`stdout`/`stderr` links exactly as modelled.
 /// Every failure surfaces; nothing is best-effort.
 #[cfg(unix)]
-fn prepare_dev_and_proc(root: &std::path::Path) -> Result<(), String> {
+fn prepare_dev_proc_sys(root: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     let dev = ensure_dir_no_symlink(root, std::path::Path::new("dev"))?;
     let proc = ensure_dir_no_symlink(root, std::path::Path::new("proc"))?;
@@ -596,15 +607,20 @@ impl RootExecutor {
 
     /// Run build steps chrooted into the prepared root,
     /// handing `trees` (and the build user's home) to the
-    /// build user before the first chrooted build step.
+    /// build user recursively before the first chrooted build
+    /// step. A tree naming the root itself or a system-tree
+    /// ancestor of it (`usr`, `etc`, `home`) refuses at
+    /// hand-over instead of chowning the system tree; name
+    /// dedicated build directories below it.
     pub fn with_chroot_build_steps(mut self, trees: Vec<PathBuf>) -> Self {
         self.chroot_build_steps = Some(trees);
         self
     }
 
     /// Replant the engine marker at `relative` with `content`
-    /// before the first step when it is absent.
-    pub fn with_engine_marker(mut self, relative: PathBuf, content: String) -> Self {
+    /// before the first step when it is absent. Binary-internal:
+    /// the marker is the OBS surface's root lifecycle claim.
+    pub(crate) fn with_engine_marker(mut self, relative: PathBuf, content: String) -> Self {
         self.engine_marker = Some((relative, content));
         self
     }
@@ -661,6 +677,26 @@ impl RootExecutor {
                     all_trees.push(tree.clone());
                 }
             }
+            // The hand-over chowns recursively: the root
+            // itself and a system-tree ancestor (`usr`,
+            // `etc`, `home`) must never be handed to the
+            // build user, whatever surface or embedder named
+            // the tree. Layout and plan directories already
+            // refuse these shapes at construction; this is
+            // the executor backstop for construction-time
+            // trees and the build home.
+            for tree in &all_trees {
+                if let Ok(relative) = tree.strip_prefix(&self.root)
+                    && buildcrab_core::contract::is_system_tree_ancestor(relative)
+                {
+                    return Err(ExecutorError::other(format!(
+                        "build ownership hand-over refuses {}: the root or a \
+                         system-tree ancestor is never handed recursively \
+                         to the build user",
+                        tree.display()
+                    )));
+                }
+            }
             for tree in &all_trees {
                 validate_tree_components(&self.root, tree).map_err(ExecutorError::other)?;
             }
@@ -678,7 +714,7 @@ impl RootExecutor {
             // the host nodes in its mount namespace. Here the
             // bind targets and links are prepared, with every
             // error surfaced.
-            prepare_dev_and_proc(&self.root).map_err(ExecutorError::other)?;
+            prepare_dev_proc_sys(&self.root).map_err(ExecutorError::other)?;
             for entry in &entries {
                 chown_one(entry, self.build_uid, self.build_gid)?;
             }
@@ -731,9 +767,11 @@ impl RootExecutor {
     /// Point the identity-drop helper at `helper` instead of
     /// the current executable. The binary surfaces always
     /// re-execute this binary; an embedder driving the engine
-    /// from another process names the buildcrab binary
-    /// explicitly, as the live e2e harness does inside the
-    /// per-build container.
+    /// from another process on Linux must name the buildcrab
+    /// binary explicitly, as the live e2e harness does inside
+    /// the per-build container: the default re-executes the
+    /// embedder's own binary with the helper token and fails
+    /// closed when it does not implement it.
     #[cfg(target_os = "linux")]
     pub fn with_helper_program(mut self, helper: PathBuf) -> Self {
         self.helper = Some(helper);
@@ -994,7 +1032,7 @@ impl StepExecutor for RootExecutor {
         // init_buildsystem mounts /proc and /dev into the
         // root before installing, and scriptlets such as
         // systemd-sysusers fail without them. Route install
-        // steps through the helper to mount proc/dev in a
+        // steps through the helper to mount proc/sys/dev in a
         // private namespace for the step, even at the exact
         // identity.
         let mount_root = self.chroot_build_steps.is_some() && step.phase.is_some();
@@ -1307,7 +1345,7 @@ fn exec_helper(args: &[OsString]) -> i32 {
         }
     };
     if let Some(root) = &mount_root {
-        // Install-step shape: proc/dev mounted into the root
+        // Install-step shape: proc/sys/dev mounted into the root
         // in this private namespace, no chroot -- the package
         // tool chroots its own scriptlets.
         if let Err(message) = mount_root_proc(&PathBuf::from(root)) {
@@ -1378,10 +1416,10 @@ fn mount_root_proc(root: &Path) -> Result<(), String> {
 
     use nix::mount::{MsFlags, mount};
     use nix::sched::{CloneFlags, unshare};
-    // Component-checked before any mount: a symlinked dev or
-    // proc planted since preparation must not redirect a
-    // mount out of the root.
-    prepare_dev_and_proc(root)?;
+    // Component-checked before any mount: a symlinked dev,
+    // proc, or sys planted since preparation must not
+    // redirect a mount out of the root.
+    prepare_dev_proc_sys(root)?;
     unshare(CloneFlags::CLONE_NEWNS).map_err(|error| {
         format!(
             "unsupported: unshare(CLONE_NEWNS) denied in mount setup for build root {root:?}: \
@@ -1676,7 +1714,7 @@ mod tests {
             std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         std::fs::hard_link(&outside, root.join("dev/null")).unwrap();
-        let error = prepare_dev_and_proc(&root).unwrap_err();
+        let error = prepare_dev_proc_sys(&root).unwrap_err();
         assert!(error.contains("hard link"), "{error}");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
         #[cfg(unix)]
@@ -1690,7 +1728,7 @@ mod tests {
         // A private placeholder still truncates and chmods.
         std::fs::remove_file(root.join("dev/null")).unwrap();
         std::fs::write(root.join("dev/null"), "stale").unwrap();
-        prepare_dev_and_proc(&root).unwrap();
+        prepare_dev_proc_sys(&root).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("dev/null")).unwrap(), "");
     }
 
@@ -1961,21 +1999,79 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn mount_root_preparation_refuses_symlinked_dev_or_proc() {
-        // The --mount-root helper mounts proc/dev into the
-        // root; a symlinked dev or proc planted in the root
-        // must refuse before any mount redirects out of it.
-        for name in ["dev", "proc"] {
+    fn mount_root_preparation_refuses_symlinked_dev_proc_or_sys() {
+        // The --mount-root helper mounts proc/sys/dev into
+        // the root; a symlinked dev, proc, or sys planted in
+        // the root must refuse before any mount redirects out
+        // of it.
+        for name in ["dev", "proc", "sys"] {
             let dir = tempfile::tempdir().unwrap();
             let outside = tempfile::tempdir().unwrap();
             std::os::unix::fs::symlink(outside.path(), dir.path().join(name)).unwrap();
-            let error = prepare_dev_and_proc(dir.path()).unwrap_err();
+            let error = prepare_dev_proc_sys(dir.path()).unwrap_err();
             assert!(error.contains(name), "{name}: {error}");
         }
         let dir = tempfile::tempdir().unwrap();
-        prepare_dev_and_proc(dir.path()).unwrap();
+        prepare_dev_proc_sys(dir.path()).unwrap();
         assert!(dir.path().join("dev/null").exists());
         assert!(dir.path().join("proc").is_dir());
+        assert!(dir.path().join("sys").is_dir());
+    }
+
+    #[test]
+    fn ownership_handover_refuses_root_and_system_trees() {
+        // The recursive hand-over must never chown the root
+        // itself or a system-tree ancestor, whatever tree or
+        // home the caller named: `usr` would make the whole
+        // system tree build-user-owned. Dedicated directories
+        // below the system tree (the OBS topdir) pass the
+        // shape check.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let home = root.join("home/abuild");
+        std::fs::create_dir_all(&home).unwrap();
+        for tree in [
+            root.clone(),
+            root.join("usr"),
+            root.join("etc"),
+            root.join("home"),
+            root.join("usr/src"),
+        ] {
+            std::fs::create_dir_all(&tree).unwrap();
+            let mut executor = RootExecutor::new(
+                root.clone(),
+                home.clone(),
+                current_id("-u"),
+                current_id("-g"),
+            )
+            .with_chroot_build_steps(vec![tree.clone()]);
+            let error = executor.run_step(&step("true", &[]), None).unwrap_err();
+            assert!(
+                error.message.contains("system-tree ancestor"),
+                "{}: {error}",
+                tree.display()
+            );
+        }
+        // A system-ancestor home refuses the same way.
+        let topdir = root.join("usr/src/packages");
+        std::fs::create_dir_all(&topdir).unwrap();
+        let mut executor = RootExecutor::new(
+            root.clone(),
+            root.join("home"),
+            current_id("-u"),
+            current_id("-g"),
+        )
+        .with_chroot_build_steps(vec![topdir.clone()]);
+        let error = executor.run_step(&step("true", &[]), None).unwrap_err();
+        assert!(error.message.contains("system-tree ancestor"), "{error}");
+        // The dedicated topdir passes the hand-over shape
+        // check; it fails only later, never on ownership.
+        let mut executor = RootExecutor::new(root, home, current_id("-u"), current_id("-g"))
+            .with_chroot_build_steps(vec![topdir]);
+        let outcome = executor.run_step(&step("true", &[]), None);
+        if let Err(error) = &outcome {
+            assert!(!error.message.contains("ownership"), "{error}");
+        }
     }
 
     #[test]
@@ -2255,17 +2351,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn hand_over_preserves_existing_dev_and_proc_modes() {
+    fn hand_over_preserves_existing_dev_proc_and_sys_modes() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        for (name, mode) in [("dev", 0o700), ("proc", 0o555)] {
+        for (name, mode) in [("dev", 0o700), ("proc", 0o555), ("sys", 0o555)] {
             std::fs::create_dir(root.join(name)).unwrap();
             std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(mode))
                 .unwrap();
         }
-        prepare_dev_and_proc(root).unwrap();
-        for (name, mode) in [("dev", 0o700), ("proc", 0o555)] {
+        prepare_dev_proc_sys(root).unwrap();
+        for (name, mode) in [("dev", 0o700), ("proc", 0o555), ("sys", 0o555)] {
             assert_eq!(
                 std::fs::metadata(root.join(name))
                     .unwrap()

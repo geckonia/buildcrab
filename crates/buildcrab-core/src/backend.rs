@@ -16,7 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::artifacts::ArtifactSpec;
 use crate::contract::{
     BackendInfo, BuildRequest, ClaimEvidenceRecord, ClaimEvidenceVerdict, ClaimedEntry,
-    DependencyRef, ErrorKind, ExecutionMode, RootPreparation, Stage,
+    DependencyRef, ErrorKind, ExecutionMode, RootPreparation, Stage, is_system_tree_ancestor,
     validate_declaration_constraint, validate_declaration_name,
 };
 use crate::install::{InstallPlan, Step, validate_steps};
@@ -402,7 +402,13 @@ impl BuildPlan {
     }
 
     /// Extra root-relative directories the engine creates at setup
-    /// (backend layout beyond the contract layout).
+    /// (backend layout beyond the contract layout) and the
+    /// executor hands to the build user recursively before the
+    /// first build step. A directory naming the root itself or a
+    /// system-tree ancestor
+    /// ([`crate::contract::is_system_tree_ancestor`]) refuses in
+    /// [`BuildPlan::validate`]: the hand-over would chown a
+    /// system tree.
     pub fn with_directories(mut self, directories: Vec<PathBuf>) -> Self {
         self.directories = directories;
         self
@@ -582,6 +588,14 @@ impl BuildPlan {
         let mut directories = std::collections::BTreeSet::new();
         for directory in &self.directories {
             validate_root_relative("plan directory", directory)?;
+            if is_system_tree_ancestor(directory) {
+                return Err(unsupported(format!(
+                    "plan directory {directory:?} is a system-tree ancestor; \
+                     plan directories are handed recursively to the build \
+                     user, so the directory must be a dedicated build \
+                     directory below the system tree"
+                )));
+            }
             if !directories.insert(directory.clone()) {
                 return Err(unsupported(format!(
                     "plan directory {directory:?} is named more than once"
@@ -2416,6 +2430,30 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+        // A plan directory naming a system-tree ancestor
+        // refuses: plan directories are handed recursively to
+        // the build user, so `usr` or `etc` would chown
+        // the system tree. Dedicated directories below a
+        // system root are ordinary.
+        for ancestor in ["usr", "etc", "usr/src", "var/lib", "home", "dev"] {
+            let error = valid_plan()
+                .with_directories(vec![PathBuf::from(ancestor)])
+                .validate()
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("system-tree ancestor"),
+                "{ancestor}: {error}"
+            );
+        }
+        for dedicated in ["usr/src/packages", "var/lib/flatpak", "home/abuild"] {
+            assert!(
+                valid_plan()
+                    .with_directories(vec![PathBuf::from(dedicated)])
+                    .validate()
+                    .is_ok(),
+                "{dedicated}"
+            );
+        }
     }
 
     #[test]

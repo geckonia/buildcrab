@@ -4,8 +4,11 @@
 //! Each corpus case runs the engine entry point
 //! (`buildcrab_core::engine::run`) with `RootExecutor` inside
 //! a per-backend podman container, as root, over a prepared
-//! root copied from the backend image: the binary-in-root
-//! deployment shape. A staged dependency payload is absent
+//! root copied from the backend image. The driver is this
+//! static test binary embedding the engine and `RootExecutor`,
+//! with the buildcrab binary beside it as the identity-drop
+//! helper; it proves the deployment executor shape, not the
+//! binary surface (argv, layout construction) itself. A staged dependency payload is absent
 //! from the prepared root, installed by the plan's root
 //! install steps, and required by the recipe build, which
 //! runs chrooted at the step identity. Assertions target the
@@ -788,11 +791,13 @@ fn run_case(case: &Case) {
     run_case_host(case);
 }
 
-/// In-container half: the deployment shape. The binary runs
-/// as root in the per-build container; `RootExecutor` runs
-/// the plan's install steps as root against the prepared
-/// root and build steps chrooted into it at the step
-/// identity.
+/// In-container half: the deployment executor shape. This
+/// static test binary embeds the engine and runs as root in
+/// the per-build container; `RootExecutor` runs the plan's
+/// install steps as root against the prepared root and build
+/// steps chrooted into it at the step identity, dropping
+/// through the buildcrab helper binary. The binary surface
+/// itself (argv, layout construction) is not what runs here.
 fn run_case_engine(case: &Case) {
     // Deb artifacts land beside the source root, so its
     // layout carries the OBS topdir and the artifact
@@ -1235,7 +1240,11 @@ fn corpus_cases_are_claimed_with_staged_deps() {
             backend.claimed()
         );
     }
-    // One install-then-build case per claimed backend.
+    // One install-then-build case and one broken case per
+    // claimed backend: the broken recipe failing closed is
+    // half the per-backend proof, so a backend losing its
+    // broken case drops out of the corpus just as silently
+    // as one losing its good case.
     for backend in info.backends() {
         if backend.claimed().is_empty() {
             continue;
@@ -1247,7 +1256,48 @@ fn corpus_cases_are_claimed_with_staged_deps() {
             "no corpus case for claimed backend {}",
             backend.id()
         );
+        assert!(
+            ALL_CASES
+                .iter()
+                .any(|case| case.backend == backend.id() && case.broken),
+            "no broken corpus case for claimed backend {}",
+            backend.id()
+        );
     }
+    // Every ALL_CASES key names an ignored test function,
+    // uniquely: a case whose test function is renamed or
+    // removed would otherwise drop out of the whole-corpus
+    // live run while this pin still passes. The function
+    // pointers pin the functions themselves (a rename or
+    // removal stops compiling here), and the name set pins
+    // the keys to them (a key renamed without its function,
+    // or a case added without one, mismatches the set).
+    let corpus_tests: &[(&str, fn())] = &[
+        ("rpm_hello_builds", rpm_hello_builds),
+        ("rpm_broken_fails_closed", rpm_broken_fails_closed),
+        ("deb_hello_builds", deb_hello_builds),
+        ("deb_dsc_hello_builds", deb_dsc_hello_builds),
+        ("deb_dsc_stamped_builds", deb_dsc_stamped_builds),
+        ("deb_broken_fails_closed", deb_broken_fails_closed),
+        ("arch_hello_builds", arch_hello_builds),
+        ("arch_broken_fails_closed", arch_broken_fails_closed),
+        ("arch_hello_stamped_builds", arch_hello_stamped_builds),
+        ("apk_hello_builds", apk_hello_builds),
+        ("apk_broken_fails_closed", apk_broken_fails_closed),
+        ("flatpak_hello_builds", flatpak_hello_builds),
+        ("flatpak_broken_fails_closed", flatpak_broken_fails_closed),
+    ];
+    let mut keys: Vec<&str> = ALL_CASES.iter().map(|case| case.key).collect();
+    keys.sort_unstable();
+    let unique = keys.len();
+    keys.dedup();
+    assert_eq!(keys.len(), unique, "duplicate ALL_CASES key: {keys:?}");
+    let mut test_names: Vec<&str> = corpus_tests.iter().map(|(name, _)| *name).collect();
+    test_names.sort_unstable();
+    assert_eq!(
+        keys, test_names,
+        "ALL_CASES keys and ignored corpus test functions diverge"
+    );
 }
 
 #[test]

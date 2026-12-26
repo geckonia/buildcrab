@@ -16,10 +16,7 @@
 //! caught panic at the dispatch boundary; it never exits 101.
 
 pub(crate) mod changes;
-/// The deployment executor: the binary runs as root inside
-/// the per-build container or Pod and [`executor::RootExecutor`]
-/// runs plan steps against the prepared root in it.
-pub mod executor;
+pub(crate) mod executor;
 pub(crate) mod json;
 pub(crate) mod obs;
 
@@ -30,6 +27,17 @@ use buildcrab_backends::{ApkBackend, ArchBackend, DebBackend, FlatpakBackend, Rp
 use buildcrab_core::backend::{BackendError, Registry};
 use clap::{CommandFactory, Parser, Subcommand};
 
+/// The deployment executor: the binary runs as root inside
+/// the per-build container or Pod and `RootExecutor` runs plan
+/// steps against the prepared root in it. This re-export is
+/// the whole public executor surface; the identity-drop
+/// helper token, the default build identity, and the engine
+/// marker are binary-internal. An embedder driving the engine
+/// from another process on Linux must name the buildcrab
+/// binary with `RootExecutor::with_helper_program`: the
+/// default re-executes the embedder's own binary with the
+/// helper token and fails closed when it does not implement
+/// it.
 pub use executor::RootExecutor;
 
 /// Rust build engine replacing obs-build: minimal container, add deps,

@@ -179,7 +179,10 @@ fn requires_build_essential(entry: &str) -> bool {
         && !rest[1..rest.len() - 1].contains(['(', ')', '|', '[', '<'])
 }
 
-fn valid_package_name(name: &str) -> bool {
+/// A Debian package name: at least two characters, starting
+/// lowercase alphanumeric, then lowercase alphanumeric or
+/// `+`, `-`, `.`. Shared with the `.changes` converter.
+pub fn valid_package_name(name: &str) -> bool {
     if name.len() < 2 {
         return false;
     }
@@ -389,6 +392,13 @@ fn parse_debian_version(version: &str) -> Option<debversion::Version> {
 
 /// The version without its epoch, as dpkg-source names the
 /// tarball and dpkg names the binary packages.
+/// Whether `version` is a modelled Debian version, by the
+/// same narrowed `debversion` judging declaration uses.
+/// Shared with the `.changes` converter.
+pub fn valid_debian_version(version: &str) -> bool {
+    parse_debian_version(version).is_some()
+}
+
 fn version_without_epoch(version: &str) -> Option<String> {
     let parsed = parse_debian_version(version)?;
     Some(match &parsed.debian_revision {

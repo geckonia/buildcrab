@@ -167,6 +167,22 @@ fn concrete_arch(value: &str) -> bool {
     })
 }
 
+/// The dpkg architecture for a request architecture: the
+/// claimed entry carries the scheduler spelling (`x86_64`),
+/// while declaration, `.deb`/`.changes` file names, and
+/// lintian all judge the dpkg spelling (`amd64`). A dpkg
+/// spelling passes through unchanged.
+fn dpkg_arch(arch: &str) -> &str {
+    match arch {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "i586" | "i686" => "i386",
+        "ppc64le" => "ppc64el",
+        "armv7l" => "armhf",
+        other => other,
+    }
+}
+
 fn arch_matches(what: &str, architecture: Option<&str>, arch: &str) -> Result<bool, BackendError> {
     // Exact, `any`, or `all` match. Another concrete
     // architecture does not. Wildcards and malformed names
@@ -751,7 +767,7 @@ fn declare_dsc(
         output_arches,
         names: package_names,
         aggregate_architectures,
-    } = dsc_outputs(&paragraph, request.arch())?;
+    } = dsc_outputs(&paragraph, dpkg_arch(request.arch()))?;
     // `Package-List` is required and authoritative for outputs;
     // `Binary` and `Architecture` are cross-checks when present.
     // dpkg-source extracts a `.dsc` without either field, so
@@ -824,7 +840,7 @@ fn declare_dsc(
                 .map(|output| output.name.clone())
                 .zip(output_arches)
                 .collect(),
-            request.arch(),
+            dpkg_arch(request.arch()),
         )?),
         Some(value) => {
             return Err(BackendError::Unsupported(format!(
@@ -944,7 +960,7 @@ fn declare_control(request: &BuildRequest) -> Result<Declaration, BackendError> 
             if arch_matches(
                 "debian/control binary paragraph",
                 paragraph.get("Architecture").as_deref(),
-                request.arch(),
+                dpkg_arch(request.arch()),
             )? {
                 outputs.push(Output {
                     name,
@@ -1513,7 +1529,7 @@ impl RecipeBackend for DebBackend {
         };
         // dpkg-buildpackage writes artifacts to the parent of
         // the source root it runs in.
-        let (mut build_steps, artifact_dir, directories) = match form {
+        let (mut build_steps, artifact_dir, mut directories) = match form {
             RecipeForm::Control => {
                 let debian_dir = staged_recipe_dir(request);
                 let source_dir = debian_dir.parent().map(PathBuf::from).ok_or_else(|| {
@@ -1568,6 +1584,15 @@ impl RecipeBackend for DebBackend {
                 (steps, artifact_dir, vec![layout.build().to_owned()])
             }
         };
+        // dpkg-buildpackage writes artifacts beside the
+        // source root as the build user; declare that
+        // directory so the engine creates it and the
+        // executor hands it to the build user. The root
+        // itself (a top-level layout sources directory) is
+        // never declared.
+        if !artifact_dir.as_os_str().is_empty() && !directories.contains(&artifact_dir) {
+            directories.push(artifact_dir.clone());
+        }
         // Lintian after the build, unless post-build checks
         // are off: stock gates it on DO_CHECKS, and a lintian
         // failure flips the build to failed.
@@ -1577,7 +1602,7 @@ impl RecipeBackend for DebBackend {
                     "{}_{}_{}.changes",
                     stamp.source,
                     stamp.stamped_without_epoch,
-                    request.arch()
+                    dpkg_arch(request.arch())
                 )
             });
             build_steps.push(lintian_step(&artifact_dir, exact_changes)?);
@@ -1603,7 +1628,11 @@ impl RecipeBackend for DebBackend {
                 specs.push(spec(
                     &artifact_dir,
                     "changes",
-                    &format!("{}_{version}_{}.changes", stamp.source, request.arch()),
+                    &format!(
+                        "{}_{version}_{}.changes",
+                        stamp.source,
+                        dpkg_arch(request.arch())
+                    ),
                 )?);
                 specs.push(spec(
                     &artifact_dir,
@@ -2684,6 +2713,73 @@ mod tests {
                 ("buildinfo", "BUILD/*.buildinfo", false),
             ]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plan_declares_artifact_directory() {
+        // dpkg-buildpackage writes beside the source root
+        // as the build user; the plan declares that
+        // directory for creation and ownership hand-over.
+        let (dir, _) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: all\nDescription: hi\n");
+        let layout = buildcrab_core::contract::RootLayout::new(super::super::test_root())
+            .unwrap()
+            .with_sources("usr/src/packages/SOURCES")
+            .unwrap();
+        let request = BuildRequest::new(
+            None,
+            "debian/control",
+            dir.clone(),
+            "x86_64",
+            buildcrab_core::contract::DistroConfig::new("debian").unwrap(),
+            layout,
+        )
+        .unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(
+            plan.directories(),
+            [std::path::PathBuf::from("usr/src/packages")]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scheduler_arch_spelling_judges_dpkg_arch() {
+        // The claimed entry carries the scheduler arch
+        // spelling; declaration and stamped file names judge
+        // the dpkg spelling dpkg-buildpackage writes.
+        assert_eq!(dpkg_arch("x86_64"), "amd64");
+        assert_eq!(dpkg_arch("aarch64"), "arm64");
+        assert_eq!(dpkg_arch("amd64"), "amd64");
+        let (dir, _) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        let request = super::super::test_request("debian/control", dir.clone(), "x86_64", "debian");
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        assert_eq!(declaration.outputs.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let tagged = DSC.replace("Version: 1.0\n", "Version: 1.0\nOBS-DCH-RELEASE: 1\n");
+        let (dir, _) = dsc_fixture(&tagged, &["hello_1.0.tar.gz"]);
+        let request = super::super::test_request("hello_1.0.dsc", dir.clone(), "x86_64", "debian")
+            .with_release("6.1")
+            .unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let patterns: Vec<_> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.pattern())
+            .collect();
+        assert!(
+            patterns.contains(&"BUILD/hello_1.0+6.1_amd64.changes"),
+            "{patterns:?}"
+        );
+        let lintian = format!("{:?}", plan.build_steps().last().unwrap().command.args());
+        assert!(lintian.contains("hello_1.0+6.1_amd64.changes"), "{lintian}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

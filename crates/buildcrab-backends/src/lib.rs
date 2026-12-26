@@ -81,7 +81,7 @@ pub(crate) fn rpm_closure_install_steps(request: &BuildRequest) -> Result<Vec<St
     let staged = staged_dependencies(request)?;
     let mut install_steps = Vec::new();
     for (id, phase, select) in [
-        ("preinstall", InstallPhase::Bulk, 0),
+        ("preinstall", InstallPhase::Prepare, 0),
         ("install", InstallPhase::Bulk, 1),
     ] {
         let files: Vec<StepText> = staged

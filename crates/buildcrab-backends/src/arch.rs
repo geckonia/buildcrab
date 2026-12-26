@@ -10078,7 +10078,7 @@ impl RecipeBackend for ArchBackend {
             ];
             install_steps.push(Step::install(
                 format!("preinstall-{name}"),
-                InstallPhase::Bulk,
+                InstallPhase::Prepare,
                 BuildCommand::new_typed("tar", args)?,
             ));
         }

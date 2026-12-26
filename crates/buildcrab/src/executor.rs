@@ -1027,15 +1027,26 @@ impl StepExecutor for RootExecutor {
         let same_identity = true;
         #[cfg(target_os = "linux")]
         let mut denial_file: Option<tempfile::NamedTempFile> = None;
-        // Install steps run rpm/dpkg scriptlets chrooted into
-        // the root by the package tool itself; stock
-        // init_buildsystem mounts /proc and /dev into the
-        // root before installing, and scriptlets such as
-        // systemd-sysusers fail without them. Route install
-        // steps through the helper to mount proc/sys/dev in a
-        // private namespace for the step, even at the exact
-        // identity.
-        let mount_root = self.chroot_build_steps.is_some() && step.phase.is_some();
+        // Scriptlet-capable install steps run rpm/dpkg
+        // scriptlets chrooted into the root by the package
+        // tool itself; stock init_buildsystem mounts /proc
+        // and /dev into the root before installing, and
+        // scriptlets such as systemd-sysusers fail without
+        // them. Route those steps through the helper to mount
+        // proc/sys/dev in a private namespace for the step,
+        // even at the exact identity. Prepare steps extract
+        // payload only (no scriptlets): mounting proc/sys
+        // first makes tar-based extraction fail on the
+        // payload's own ./proc and ./sys entries.
+        let mount_root = self.chroot_build_steps.is_some()
+            && matches!(
+                step.phase,
+                Some(
+                    buildcrab_core::install::InstallPhase::Bulk
+                        | buildcrab_core::install::InstallPhase::Scriptlet
+                        | buildcrab_core::install::InstallPhase::Finalize
+                )
+            );
         let mut command;
         if same_identity && !chroot && !mount_root {
             command = Command::new(effective.program());

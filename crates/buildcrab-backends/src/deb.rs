@@ -3881,7 +3881,7 @@ impl RecipeBackend for DebBackend {
             })?;
             install_steps.push(Step::install(
                 format!("preinstall-{index}"),
-                InstallPhase::Bulk,
+                InstallPhase::Prepare,
                 BuildCommand::new_typed(
                     "dpkg-deb",
                     vec![

@@ -53,7 +53,14 @@
 //! pair shape stays for callers that resolve only the pair;
 //! it and the no-dependency shape are not corpus-proven by
 //! the claimed entry's evidence, whose scope is the OBS
-//! rpm-closure shape alone.
+//! rpm-closure shape alone. Provider-owns-root runs the same
+//! `flatpak-builder` and bundle steps with no engine root
+//! preparation: the no-dependency shape reads the runtime
+//! and SDK refs from the host flatpak installation, the
+//! staged-bundle pair installs from bundle files under the
+//! root layout into the pinned installation directories as
+//! build steps, and the rpm-closure shape refuses, as
+//! flatpak-builder cannot install an rpm closure.
 
 pub mod manifest;
 
@@ -74,7 +81,11 @@ use buildcrab_core::runner::{PosixPath, RunAs, StepText};
 
 pub use manifest::{Manifest, ManifestFormat, Module, Source, parse_manifest};
 
-use super::{validate_declared_source_url, validate_distro_settings};
+use super::{
+    provider_declaration_check, provider_dirs_step, provider_local_packages,
+    provider_mode_requested, provider_plan, provider_root_arg, validate_declared_source_url,
+    validate_distro_settings,
+};
 
 /// Build directory name under the root layout build directory:
 /// flatpak-builder writes the application tree there.
@@ -957,11 +968,7 @@ impl FlatpakBackend {
     fn plan_inner(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
         let request = context.request();
         if context.mode() == ExecutionMode::ProviderOwnsRoot {
-            return Err(BackendError::Unsupported(
-                "provider-owns-root is not implemented for flatpak: no wrapper \
-                 owns root preparation and runtime/SDK staging; engine-root only"
-                    .into(),
-            ));
+            return provider_flatpak_plan(self, request);
         }
         if context.mode() == ExecutionMode::DeclarationLess {
             return Err(BackendError::Unsupported(
@@ -992,33 +999,8 @@ impl FlatpakBackend {
         // written in every shape and stays reserved.
         let reserve_shim = validate_dependency_shape_flags(request)? == DependencyShape::RpmClosure;
         let paths = LayoutPaths::from_layout(request.root_layout(), reserve_shim)?;
-        let builder = builder_command(
-            &manifest,
-            request.arch(),
-            &manifest_path,
-            &paths.build_dir,
-            &paths.repo_dir,
-        )?;
-        // The builder state directory defaults to
-        // `.flatpak-builder` under the working directory,
-        // which is the root itself: pin it under the layout
-        // build directory, the writable tree stock cds into
-        // (FLATPAK_ROOT) before invoking the builder.
-        let builder = builder.with_leading_arg(format!(
-            "--state-dir={}/.flatpak-builder",
-            validate_argv_dir("build directory", request.root_layout().build())?
-        ))?;
-        let builder = match request.jobs() {
-            Some(jobs) => builder.with_leading_arg(format!("--jobs={jobs}"))?,
-            None => builder,
-        };
-        let bundle = bundle_command(
-            &manifest,
-            request.arch(),
-            request.release(),
-            &paths.repo_dir,
-            &paths.other_dir,
-        )?;
+        let (builder, bundle) =
+            builder_and_bundle_commands(&manifest, request, &manifest_path, &paths)?;
         let install = runtime_install_plan(&manifest, request, &paths)?;
         let mut directories = vec![
             paths.other_dir.clone(),
@@ -1101,6 +1083,265 @@ impl Default for FlatpakBackend {
     }
 }
 
+/// The rpm-closure refusal in provider-owns-root mode,
+/// shared by `validate_init` and plan.
+fn provider_rpm_closure_refusal() -> BackendError {
+    BackendError::Unsupported(
+        "flatpak rpm-closure dependency shape cannot be honoured in \
+         provider-owns-root mode: flatpak-builder cannot install an rpm \
+         closure or unpack the runtime/SDK tarballs; engine root \
+         preparation owns that shape"
+            .into(),
+    )
+}
+
+/// The builder and bundle commands both plan shapes run:
+/// `flatpak-builder` with its state directory pinned under
+/// the layout build directory and jobs honoured, then
+/// `flatpak build-bundle` into the layout other directory.
+/// The builder state directory defaults to
+/// `.flatpak-builder` under the working directory, which is
+/// the root itself: pin it under the layout build
+/// directory, the writable tree stock cds into
+/// (FLATPAK_ROOT) before invoking the builder.
+fn builder_and_bundle_commands(
+    manifest: &Manifest,
+    request: &BuildRequest,
+    manifest_path: &Path,
+    paths: &LayoutPaths,
+) -> Result<(BuildCommand, BuildCommand), BackendError> {
+    let builder = builder_command(
+        manifest,
+        request.arch(),
+        manifest_path,
+        &paths.build_dir,
+        &paths.repo_dir,
+    )?;
+    let builder = builder.with_leading_arg(format!(
+        "--state-dir={}/.flatpak-builder",
+        validate_argv_dir("build directory", request.root_layout().build())?
+    ))?;
+    let builder = match request.jobs() {
+        Some(jobs) => builder.with_leading_arg(format!("--jobs={jobs}"))?,
+        None => builder,
+    };
+    let bundle = bundle_command(
+        manifest,
+        request.arch(),
+        request.release(),
+        &paths.repo_dir,
+        &paths.other_dir,
+    )?;
+    Ok((builder, bundle))
+}
+
+/// Provider-owns-root plan: `flatpak-builder` owns the
+/// bubblewrap sandbox and no engine root preparation runs,
+/// so the plan carries build steps only. The
+/// no-dependency shape reads the declared runtime and SDK
+/// refs from the host flatpak installation, with
+/// `--disable-download` keeping the build offline. The
+/// staged-bundle pair installs from bundle files the caller
+/// places under the root layout into the pinned
+/// installation directories, clean steps first, exactly as
+/// the engine-root install plan shapes it but as build
+/// steps naming the layout locations staging would have
+/// produced. The rpm-closure shape refuses: flatpak-builder
+/// cannot install an rpm closure. Jobs and the release
+/// suffix are honoured through the shared builder/bundle
+/// commands.
+fn provider_flatpak_plan(
+    backend: &FlatpakBackend,
+    request: &BuildRequest,
+) -> Result<BuildPlan, BackendError> {
+    super::validate_metadata(request)?;
+    validate_request_fields(request, backend.supported_request_fields())?;
+    validate_distro_settings(request, &[])?;
+    let shape = validate_dependency_shape_flags(request)?;
+    if shape == DependencyShape::RpmClosure {
+        return Err(provider_rpm_closure_refusal());
+    }
+    let manifest = load_manifest(request)?;
+    let declaration = declaration(&manifest, request)?;
+    provider_declaration_check(&declaration, "flatpak")?;
+    validate_runtime_binding(&manifest, request)?;
+    validate_offline_sources(&manifest, request.arch())?;
+    let recipe = validated_recipe(request)?;
+    let manifest_path = request.root_layout().sources().join(&recipe);
+    let paths = LayoutPaths::from_layout(request.root_layout(), false)?;
+    let (builder, bundle) =
+        builder_and_bundle_commands(&manifest, request, &manifest_path, &paths)?;
+    let mut directories = vec![
+        paths.other_dir.clone(),
+        request.root_layout().build().to_owned(),
+    ];
+    let mut steps = Vec::new();
+    let builder_step = Step::build("flatpak-builder", builder).with_nested_userns(true);
+    let builder_step = match shape {
+        DependencyShape::None => {
+            provider_local_packages(request, "flatpak", None)?;
+            builder_step
+        }
+        DependencyShape::StagedBundle => {
+            validate_pinned_overlap(request, &paths)?;
+            provider_local_packages(request, "flatpak", Some("--bundle"))?;
+            directories.extend([SYSTEM_DIR, USER_DIR, CONFIG_DIR].map(PathBuf::from));
+            steps.extend(provider_bundle_pair_steps(&manifest, request)?);
+            builder_step.with_env(installation_env())
+        }
+        DependencyShape::RpmClosure => return Err(provider_rpm_closure_refusal()),
+    };
+    steps.insert(0, provider_dirs_step(&directories)?);
+    steps.push(builder_step);
+    steps.push(Step::build("flatpak-bundle", bundle));
+    let spec = ArtifactSpec::new(
+        "flatpak-bundle",
+        format!(
+            "{}/{}",
+            paths.other_posix,
+            bundle_file_name(&manifest, request.release())?
+        ),
+    )
+    .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+    provider_plan(declaration, steps, vec![spec])
+}
+
+/// The staged-bundle pair as provider build steps: clean
+/// the pinned system and user installations and any
+/// extra-installation configuration, then install exactly
+/// the declared runtime and SDK bundles, runtime before
+/// SDK, from the root-layout locations the caller placed
+/// them at. An undeclared, duplicated, missing, or
+/// non-bundle dependency refuses naming the construct, as
+/// in the engine-root install plan.
+fn provider_bundle_pair_steps(
+    manifest: &Manifest,
+    request: &BuildRequest,
+) -> Result<Vec<Step>, BackendError> {
+    let expected = [
+        (
+            "install-runtime",
+            manifest.runtime.as_str(),
+            format!("{}-v{}", manifest.runtime, manifest.runtime_version),
+        ),
+        (
+            "install-sdk",
+            manifest.sdk.as_str(),
+            format!("{}-v{}", manifest.sdk, manifest.runtime_version),
+        ),
+    ];
+    let mut files: [Option<PathBuf>; 2] = [None, None];
+    for dependency in request.dependencies().iter() {
+        let Some(index) = expected
+            .iter()
+            .position(|(_, _, name)| name == dependency.name())
+        else {
+            return Err(BackendError::Unsupported(format!(
+                "flatpak dependency {:?} is not the declared runtime/SDK \
+                 pair {}/{} version {}; only that pair installs",
+                dependency.name(),
+                manifest.runtime,
+                manifest.sdk,
+                manifest.runtime_version
+            )));
+        };
+        if files[index].is_some() {
+            return Err(BackendError::Unsupported(format!(
+                "flatpak runtime/SDK dependency {:?} is resolved more than once",
+                dependency.name()
+            )));
+        }
+        let location = dependency
+            .location()
+            .expect("provider local-package check refused a locationless dependency");
+        let bundle = location
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".flatpak"));
+        if !bundle {
+            return Err(BackendError::Unsupported(format!(
+                "flatpak runtime/SDK dependency {:?} is not a .flatpak \
+                 bundle file under the root layout; RPM/tarball runtime \
+                 unpack is not supported in provider-owns-root mode",
+                dependency.name()
+            )));
+        }
+        files[index] = Some(location.to_owned());
+    }
+    let mut steps = vec![
+        Step::build(
+            "clean-system",
+            BuildCommand::new(
+                "flatpak",
+                vec![
+                    "uninstall".into(),
+                    "--system".into(),
+                    "--all".into(),
+                    "--noninteractive".into(),
+                    "--assumeyes".into(),
+                ],
+            )?,
+        )
+        .with_env(installation_env()),
+        Step::build(
+            "clean-user",
+            BuildCommand::new(
+                "flatpak",
+                vec![
+                    "uninstall".into(),
+                    "--user".into(),
+                    "--all".into(),
+                    "--noninteractive".into(),
+                    "--assumeyes".into(),
+                ],
+            )?,
+        )
+        .with_env(installation_env()),
+        Step::build(
+            "clean-config",
+            BuildCommand::new(
+                "rm",
+                vec!["-rf".into(), format!("{CONFIG_DIR}/installations.d")],
+            )?,
+        )
+        .with_env(installation_env()),
+    ];
+    for ((id, ref_id, _), file) in expected.iter().zip(files) {
+        let Some(file) = file else {
+            return Err(BackendError::Unsupported(format!(
+                "flatpak runtime/SDK dependency runtime/{}/{}/{} is not \
+                 resolved; both the runtime and the SDK bundle install \
+                 or neither does",
+                ref_id,
+                request.arch(),
+                manifest.runtime_version
+            )));
+        };
+        steps.push(
+            Step::build(
+                *id,
+                BuildCommand::new_typed(
+                    "flatpak",
+                    vec![
+                        StepText::literal("install"),
+                        StepText::literal("--system"),
+                        StepText::literal("--bundle"),
+                        StepText::literal("--reinstall"),
+                        StepText::literal("--noninteractive"),
+                        StepText::literal("--assumeyes"),
+                        StepText::literal("--no-deps"),
+                        StepText::literal("--no-related"),
+                        StepText::literal(format!("--arch={}", request.arch())),
+                        provider_root_arg(&file)?,
+                    ],
+                )?,
+            )
+            .with_env(installation_env()),
+        );
+    }
+    Ok(steps)
+}
+
 impl RecipeBackend for FlatpakBackend {
     fn id(&self) -> &'static str {
         "flatpak"
@@ -1139,6 +1380,12 @@ impl RecipeBackend for FlatpakBackend {
         // pair must refuse before an adapter adopts
         // (--clean deletes) the root, not in plan after it.
         let shape = validate_dependency_shape_flags(request)?;
+        if provider_mode_requested(request) {
+            if shape == DependencyShape::RpmClosure {
+                return Err(provider_rpm_closure_refusal());
+            }
+            provider_local_packages(request, "flatpak", Some("--bundle"))?;
+        }
         if shape == DependencyShape::RpmClosure {
             let manifest = load_manifest(request)?;
             validate_closure_pair(&manifest, request)?;
@@ -1252,7 +1499,7 @@ impl RecipeBackend for FlatpakBackend {
     }
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
-        &[ExecutionMode::EngineRoot]
+        &[ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot]
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
@@ -2604,16 +2851,210 @@ modules:
     }
 
     #[test]
-    fn provider_owns_root_not_advertised_and_refused() {
+    fn provider_owns_root_builder_plan_shape() {
+        use std::num::NonZeroU32;
         let backend = FlatpakBackend::default();
-        assert_eq!(backend.execution_modes(), [ExecutionMode::EngineRoot]);
-        let error = backend
-            .plan(&PlanContext::new(
-                &request(),
-                ExecutionMode::ProviderOwnsRoot,
-            ))
-            .unwrap_err();
+        assert_eq!(
+            backend.execution_modes(),
+            [ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot]
+        );
+        assert!(
+            backend
+                .claimed()
+                .iter()
+                .all(|claimed| claimed.mode == ExecutionMode::EngineRoot)
+        );
+        // No resolved dependencies: flatpak-builder reads the
+        // declared refs from the host installation, offline.
+        let (dir, request) = write_manifest("provider-no-deps", LOCAL_YAML, bound_request());
+        let request = request.with_jobs(NonZeroU32::new(4).unwrap());
+        let built = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap();
+        assert_eq!(built.mode(), ExecutionMode::ProviderOwnsRoot);
+        assert!(built.install().steps().is_empty());
+        assert!(built.staging().is_empty());
+        assert!(built.config_files().is_empty());
+        assert!(built.directories().is_empty());
+        let steps = built.build_steps();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].id, "provider-dirs");
+        assert_eq!(
+            steps[0].command.resolved_args("/buildroot").unwrap(),
+            ["-p", "/buildroot/OTHER", "/buildroot/BUILD"]
+        );
+        assert_eq!(steps[1].id, "flatpak-builder");
+        assert!(steps[1].nested_userns);
+        assert!(steps[1].env.is_empty());
+        assert_eq!(
+            steps[1].command.resolved_args("/buildroot").unwrap(),
+            [
+                "--jobs=4",
+                "--state-dir=BUILD/.flatpak-builder",
+                "--arch=x86_64",
+                "--default-branch=1.2",
+                "--force-clean",
+                "--disable-download",
+                "--disable-rofiles-fuse",
+                "--repo=BUILD/repo",
+                "BUILD/build-dir",
+                "SOURCES/flatpak.yaml",
+            ]
+        );
+        assert_eq!(steps[2].id, "flatpak-bundle");
+        assert_eq!(
+            steps[2].command.resolved_args("/buildroot").unwrap(),
+            [
+                "build-bundle",
+                "--arch=x86_64",
+                "--runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo",
+                "BUILD/repo",
+                "OTHER/org.example.App-1.2.flatpak",
+                "org.example.App",
+                "1.2",
+            ]
+        );
+        assert_eq!(built.artifact_specs().len(), 1);
+        assert_eq!(built.artifact_specs()[0].kind(), "flatpak-bundle");
+        assert_eq!(
+            built.artifact_specs()[0].pattern(),
+            "OTHER/org.example.App-1.2.flatpak"
+        );
+        assert!(built.artifact_specs()[0].required());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn provider_owns_root_staged_bundle_pair_installs_as_build_steps() {
+        let backend = FlatpakBackend::default();
+        let (dir, request) = write_manifest("provider-pair", LOCAL_YAML, bound_request());
+        let request = request.with_dependencies(
+            [
+                dependency("org.example.Sdk-v1", Some("bundles/sdk.flatpak")),
+                dependency("org.example.Platform-v1", Some("bundles/platform.flatpak")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let built = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap();
+        assert!(built.install().steps().is_empty());
+        assert!(built.staging().is_empty());
+        let steps = built.build_steps();
+        let ids: Vec<&str> = steps.iter().map(|step| step.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "provider-dirs",
+                "clean-system",
+                "clean-user",
+                "clean-config",
+                "install-runtime",
+                "install-sdk",
+                "flatpak-builder",
+                "flatpak-bundle",
+            ]
+        );
+        assert_eq!(
+            steps[0].command.resolved_args("/buildroot").unwrap(),
+            [
+                "-p",
+                "/buildroot/OTHER",
+                "/buildroot/BUILD",
+                "/buildroot/var/lib/flatpak",
+                "/buildroot/var/lib/flatpak-user",
+                "/buildroot/var/lib/flatpak-config",
+            ]
+        );
+        // Runtime before SDK, from the root-layout locations,
+        // into the pinned installation directories.
+        assert_eq!(
+            steps[4].command.resolved_args("/buildroot").unwrap(),
+            [
+                "install",
+                "--system",
+                "--bundle",
+                "--reinstall",
+                "--noninteractive",
+                "--assumeyes",
+                "--no-deps",
+                "--no-related",
+                "--arch=x86_64",
+                "/buildroot/bundles/platform.flatpak",
+            ]
+        );
+        assert_eq!(
+            steps[5]
+                .command
+                .resolved_args("/buildroot")
+                .unwrap()
+                .last()
+                .map(String::as_str),
+            Some("/buildroot/bundles/sdk.flatpak")
+        );
+        for step in &steps[1..7] {
+            assert!(step.env.contains_key("FLATPAK_SYSTEM_DIR"), "{}", step.id);
+            assert!(step.env.contains_key("FLATPAK_USER_DIR"), "{}", step.id);
+            assert!(step.env.contains_key("FLATPAK_CONFIG_DIR"), "{}", step.id);
+        }
+        assert!(steps[6].nested_userns);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn provider_owns_root_refuses_rpm_closure_and_flagged_pair() {
+        let backend = FlatpakBackend::default();
+        let (dir, base) = write_manifest("provider-refusals", LOCAL_YAML, bound_request());
+        let provider = |request: &BuildRequest| {
+            backend.plan(&PlanContext::new(request, ExecutionMode::ProviderOwnsRoot))
+        };
+        // The rpm closure refuses in provider mode, at plan
+        // and at init, naming the shape.
+        let closure = base.clone().with_dependencies(
+            [
+                dependency("bash", Some("bash.rpm")).with_preinstall(true),
+                dependency("org.example.Platform-v1", Some("platform.rpm")),
+                dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let error = provider(&closure).unwrap_err();
+        assert!(error.to_string().contains("rpm-closure"), "{error}");
         assert!(error.to_string().contains("provider-owns-root"), "{error}");
+        let closure = closure.with_execution_mode(ExecutionMode::ProviderOwnsRoot);
+        let error = backend.validate_init(&closure).unwrap_err();
+        assert!(error.to_string().contains("rpm-closure"), "{error}");
+        // A flagged staged pair refuses naming the flag.
+        let flagged = base.clone().with_dependencies(
+            [
+                dependency("org.example.Platform-v1", Some("bundles/platform.flatpak"))
+                    .with_noinstall(true),
+                dependency("org.example.Sdk-v1", Some("bundles/sdk.flatpak")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let error = provider(&flagged).unwrap_err();
+        assert!(error.to_string().contains("noinstall"), "{error}");
+        // A lone SDK bundle refuses naming the missing runtime.
+        let lone = base.with_dependencies(
+            [dependency(
+                "org.example.Sdk-v1",
+                Some("bundles/sdk.flatpak"),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let error = provider(&lone).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("runtime/org.example.Platform/x86_64/1"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -4811,7 +5252,10 @@ modules:
         );
         assert_eq!(backend.supported_request_fields(), ["release", "metadata"]);
         assert_eq!(backend.capabilities(), ["flatpak"]);
-        assert_eq!(backend.execution_modes(), [ExecutionMode::EngineRoot]);
+        assert_eq!(
+            backend.execution_modes(),
+            [ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot]
+        );
     }
 
     #[cfg(unix)]

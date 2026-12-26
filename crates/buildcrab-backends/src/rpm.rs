@@ -1519,6 +1519,23 @@ fn dedup_dependencies(dependencies: &[Dependency]) -> Vec<Dependency> {
     deduped
 }
 
+/// Changelog prose diagnostics pass: unexpected changelog
+/// lines, malformed changelog headers, and implausible
+/// changelog dates judge text no declaration, staging, or
+/// artifact prediction reads, and stock rpmbuild accepts
+/// the spec. Every other parser warning refuses: it marks
+/// a construct the summary may have misread.
+fn changelog_prose_warning(warning: &str) -> bool {
+    ["rpmspec/W0022", "rpmspec/W0023", "rpmspec/W0025"]
+        .iter()
+        .any(|code| {
+            warning == *code
+                || warning
+                    .strip_prefix(code)
+                    .is_some_and(|rest| rest.starts_with(" at line "))
+        })
+}
+
 /// Validation shared by declaration, staging, and expected
 /// artifacts: recipe path, request tokens, parser warnings,
 /// input classification, and arch restrictions. Every entry
@@ -1533,10 +1550,16 @@ pub(crate) fn validate_declaration(
     build::validate_token("target architecture", request.arch())?;
     buildcrab_core::contract::validate_canonical_distro(request.distro().id())
         .map_err(|error| BackendError::Unsupported(error.to_string()))?;
-    if !summary.warnings.is_empty() {
+    let refusing: Vec<&str> = summary
+        .warnings
+        .iter()
+        .map(String::as_str)
+        .filter(|warning| !changelog_prose_warning(warning))
+        .collect();
+    if !refusing.is_empty() {
         return Err(BackendError::InvalidRecipe(format!(
             "spec parser warnings: {}",
-            summary.warnings.join("; ")
+            refusing.join("; ")
         )));
     }
     // Identity values carry the RPM grammar even in a summary
@@ -2016,6 +2039,77 @@ mod tests {
             buildcrab_core::contract::RootLayout::new(crate::test_root()).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn changelog_prose_warnings_pass_other_warnings_refuse() {
+        // Changelog text stock rpmbuild accepts: unexpected
+        // lines, a malformed header, and an implausible date
+        // warn without refusing declaration.
+        for (changelog, code) in [
+            (
+                "stray prose
+* Mon Jan 01 2024 a@example.com
+- entry
+",
+                "rpmspec/W0022",
+            ),
+            (
+                "* not a header
+- entry
+",
+                "rpmspec/W0023",
+            ),
+            (
+                "* Mon Jan 99 2024 a@example.com
+- entry
+",
+                "rpmspec/W0025",
+            ),
+        ] {
+            let source = format!(
+                "Name: demo
+Version: 1
+Release: 1
+
+%changelog
+{changelog}"
+            );
+            let summary = parse_spec(&source).unwrap();
+            assert!(
+                summary.warnings.iter().any(|w| w.starts_with(code)),
+                "{changelog:?}: {:?}",
+                summary.warnings
+            );
+            validate_declaration(&request(), &summary)
+                .unwrap_or_else(|e| panic!("{changelog:?}: {e}"));
+        }
+        // A warning outside changelog prose still refuses,
+        // and a changelog warning beside it does not mask it.
+        let summary = parse_spec(
+            "Name: demo
+Version: 1
+Release: 1
+AutoReq: banana
+
+             %changelog
+stray prose
+* Mon Jan 01 2024 a@example.com
+- entry
+",
+        )
+        .unwrap();
+        let error = validate_declaration(&request(), &summary).unwrap_err();
+        assert!(error.to_string().contains("rpmspec/W0017"), "{error}");
+        assert!(!error.to_string().contains("W0022"), "{error}");
+        // Near-miss codes are not the prose class.
+        for warning in [
+            "rpmspec/W00220 at line 1, column 1",
+            "rpmspec/W0022x",
+            "spec parser diagnostic at line 1, column 1",
+        ] {
+            assert!(!changelog_prose_warning(warning), "{warning}");
+        }
     }
 
     #[test]

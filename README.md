@@ -15,8 +15,10 @@ OBS-owned; the engine never sees signing keys.
 
 Target deployment: Helm-deployed OBS services, Kubernetes worker fleet
 (one Pod per build: arch node pool, resource limits, no network,
-ephemeral storage), engine inside the Pod unchanged. Local builds will
-run the same engine under podman/docker via geectl.
+ephemeral storage), the binary running as root inside the Pod with
+`RootExecutor` as the deployment executor; the per-step container
+executor is a library and test shape only. Local builds run the same
+engine under podman/docker via geectl.
 
 Recipe formats are pluggable backends behind a core trait/registry
 (no rpm assumptions in core): rpm/spec, flatpak, kiwi, docker/podman,

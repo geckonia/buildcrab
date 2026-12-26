@@ -94,10 +94,14 @@ One engine, two caller surfaces:
 
 Both surfaces drive the same engine and report the same stage
 vocabulary: `init`, `install`, `scriptlet`, `build`, `artifacts`.
-Both use the same prepared-root execution contract: install
-steps run on the host against the root, build steps chroot
-into it, so a login-shell build step sources the root profile
-on either surface.
+Deployment is the binary running as root inside the
+per-build container or Pod, with `RootExecutor` as the
+deployment executor; the per-step container executor is a
+library and test shape only and carries no deployment
+claim. Both surfaces use the same prepared-root execution
+contract: install steps run as root against the root, build
+steps chroot into it at the step identity, so a login-shell
+build step sources the root profile on either surface.
 A change to one surface must not silently change the other;
 shared types carry the stage and verdict definitions.
 

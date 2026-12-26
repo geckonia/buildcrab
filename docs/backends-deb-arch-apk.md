@@ -523,15 +523,19 @@ the plan's `mkdir -p` step creates the layout directories
 the wrapper writes under; the Arch devtools steps run as
 root, as `systemd-nspawn` requires it.
 
-Executor deployment for a claimed backend is an open blocker, not
-decided here: the binary runs steps in-root, the per-step
-container executor is library-only, and a root engine
-refuses build-user steps because it cannot clear
-supplementary groups (`setgroups`) before dropping
-identity. A claimed build proves the shape end to end on
-the OBS surface — root install steps, then build-user
-build steps, in one plan; each backend needs the same
-proof for its claimed entry.
+Executor deployment is the binary running as root inside
+the per-build container or Pod: `RootExecutor` runs install
+steps as root against the prepared root and build steps
+chrooted into it at the step identity, dropping through
+the helper sequence `setgroups([])`, `setgid`, `setuid`
+with empty supplementary groups and the target uid/gid
+verified before exec; a denied sequence refuses
+Unsupported naming the construct, never inheriting
+groups. The per-step container executor is a library and
+test shape only and carries no deployment claim. The live
+e2e corpus proves install-then-build under this executor
+per claimed backend; the dual-run corpus proves the
+claimed entries on the OBS surface.
 
 The parser crates pull a large transitive tree (alpm-srcinfo
 includes its PKGBUILD bridge, unused here); that is the price

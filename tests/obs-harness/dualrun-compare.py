@@ -6853,6 +6853,7 @@ def source_tarball_rows(path, name=None, stamp=None):
             # as written, dangling, absolute, traversal,
             # or directory-pointing included.
             regular_paths = set()
+            appended_seen = set()
             hardlink_rows = []
             # Deferred to the end of the stream: bound
             # and readability problems name themselves
@@ -7002,7 +7003,11 @@ def source_tarball_rows(path, name=None, stamp=None):
                             debian_mode
                             and name in ("debian/changelog",
                                          "debian/source/format")
-                            and member.isfile())
+                            and member.isfile()
+                            and name in regular_paths
+                            and name not in appended_seen)
+                        if appended_duplicate:
+                            appended_seen.add(name)
                         if conflict_problem is None \
                                 and name in member_paths \
                                 and not appended_duplicate \

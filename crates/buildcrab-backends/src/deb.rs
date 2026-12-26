@@ -2001,6 +2001,19 @@ mod tests {
             let error = provider(&resolved).unwrap_err();
             assert!(error.to_string().contains("--extra-package"), "{error}");
         }
+        // Materialized inputs refuse: staging is skipped.
+        let materialized = request
+            .clone()
+            .with_materialized_inputs(vec![
+                buildcrab_core::contract::MaterializedInput::new(
+                    "https://example.invalid/demo-1.tar.gz",
+                    "inputs/demo-1.tar.gz",
+                )
+                .unwrap(),
+            ])
+            .unwrap();
+        let error = provider(&materialized).unwrap_err();
+        assert!(error.to_string().contains("materialized"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
 
         // The release stamp refuses in provider mode.

@@ -649,6 +649,10 @@ mod tests {
         );
         assert_eq!(steps[1].id, "abuild-keygen");
         assert_eq!(steps[1].command.args(), ["-a", "-n"]);
+        assert_eq!(
+            steps[1].env.get("ABUILD_USERDIR").map(|v| v.resolve("")),
+            Some("/home/.config/abuild".to_owned())
+        );
         assert_eq!(steps[2].id, "abuild-rootbld");
         assert_eq!(steps[2].command.program(), "abuild");
         assert_eq!(steps[2].command.args(), ["-m", "rootbld"]);

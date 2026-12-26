@@ -9952,7 +9952,7 @@ impl RecipeBackend for ArchBackend {
             provider_arch_target(request)?;
             if stamp.is_some() {
                 return Err(BackendError::Unsupported(
-                    "arch release stamp cannot be honoured in                      provider-owns-root mode: the stamp stages a rewritten                      PKGBUILD copy engine-side and staging is skipped"
+                    "arch release stamp cannot be honoured in provider-owns-root \n                     mode: the stamp stages a rewritten PKGBUILD copy \n                     engine-side and staging is skipped"
                         .into(),
                 ));
             }
@@ -10644,6 +10644,18 @@ mod tests {
         assert_eq!(
             steps[2].env.get("MAKEFLAGS").map(|value| value.resolve("")),
             Some("-j8".to_owned())
+        );
+        assert_eq!(
+            steps[2].env.get("LANG").map(|value| value.resolve("")),
+            Some("C.UTF-8".to_owned())
+        );
+        assert!(
+            steps[2]
+                .env
+                .get("PACKAGER")
+                .map(|value| value.resolve(""))
+                .is_some_and(|value| !value.is_empty()),
+            "PACKAGER env pinned"
         );
         assert_eq!(plan.artifact_specs().len(), 1);
         assert_eq!(plan.artifact_specs()[0].kind(), "pkg.tar.zst");

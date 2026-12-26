@@ -2,7 +2,8 @@ name: obs-harness
 
 on:
   schedule:
-    # Weekly corpus.
+    # Weekly smoke tier, engine-only; CI never dual-runs
+    # or runs the full corpus.
     - cron: "47 3 * * 1"
   workflow_dispatch:
 

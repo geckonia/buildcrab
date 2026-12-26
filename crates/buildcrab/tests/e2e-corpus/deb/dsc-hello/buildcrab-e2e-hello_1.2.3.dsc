@@ -9,8 +9,8 @@ Build-Depends: debhelper-compat (= 13)
 Package-List:
  buildcrab-e2e-hello deb misc optional arch=all
 Checksums-Sha1:
- ed8165db36ccfec99e44fa8b98a3831ab43ee761 740 buildcrab-e2e-hello_1.2.3.tar.xz
+ c26474ca7e6646753bb571c0fca8166efb7ceb92 764 buildcrab-e2e-hello_1.2.3.tar.xz
 Checksums-Sha256:
- 757600b17e26079d3e0158de55f39cb84ddc738449cd34d4d88e6ae9bf667819 740 buildcrab-e2e-hello_1.2.3.tar.xz
+ d27a323ce6e14f0006b4b0a69e245505882b599a2eda7e5e40aa353d550b3cd8 764 buildcrab-e2e-hello_1.2.3.tar.xz
 Files:
- 19b209286b7794f8a065b06c53dd4942 740 buildcrab-e2e-hello_1.2.3.tar.xz
+ 574a5f9dc87242a42a0e553f1ba8a174 764 buildcrab-e2e-hello_1.2.3.tar.xz

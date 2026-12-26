@@ -8,6 +8,7 @@ modules:
   - name: buildcrab-e2e-hello
     buildsystem: simple
     build-commands:
+      - echo "dep-identity uid=$(id -u) gid=$(id -g) supplementary=$(sed -n 's/^Groups:[[:space:]]*//p' /proc/self/status)"
       - echo buildcrab-e2e deliberate failure >&2; exit 3
     sources:
       - type: file

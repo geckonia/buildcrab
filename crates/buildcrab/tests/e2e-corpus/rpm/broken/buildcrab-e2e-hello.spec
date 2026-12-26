@@ -13,6 +13,7 @@ artifact may be collected.
 %prep
 
 %build
+/usr/bin/buildcrab-e2e-dep
 
 %install
 echo "buildcrab-e2e deliberate failure" >&2

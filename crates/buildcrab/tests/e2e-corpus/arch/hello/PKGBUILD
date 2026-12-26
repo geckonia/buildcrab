@@ -7,6 +7,10 @@ license=('Apache-2.0')
 source=('hello.txt')
 sha256sums=('SKIP')
 
+build() {
+  /usr/bin/buildcrab-e2e-dep
+}
+
 package() {
   install -D -m 0644 hello.txt "$pkgdir/usr/share/buildcrab-e2e-hello/hello.txt"
 }

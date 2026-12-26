@@ -8,6 +8,7 @@ modules:
   - name: buildcrab-e2e-hello
     buildsystem: simple
     build-commands:
+      - echo "dep-identity uid=$(id -u) gid=$(id -g) supplementary=$(sed -n 's/^Groups:[[:space:]]*//p' /proc/self/status)"
       - install -D -m 0755 hello.sh /app/bin/buildcrab-e2e-hello
     sources:
       - type: file

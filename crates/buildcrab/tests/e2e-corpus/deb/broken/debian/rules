@@ -3,4 +3,5 @@
 	dh $@
 
 override_dh_auto_build:
+	/usr/bin/buildcrab-e2e-dep
 	@echo "buildcrab-e2e deliberate failure" >&2; exit 3

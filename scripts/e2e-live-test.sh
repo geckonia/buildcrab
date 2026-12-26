@@ -8,9 +8,10 @@
 # drop a backend from the corpus. An empty test list and
 # a failing list command fail closed too, and a failing run
 # keeps its exit status. Each case runs the real script
-# against a stub `cargo` on PATH: the stub answers --list
-# from E2E_STUB_TESTS and records any run invocation in
-# E2E_STUB_LOG, so no container is built.
+# against a stub `cargo` on PATH: the stub fakes the static
+# helper/test binary builds, the fake test binary answers
+# --list from E2E_STUB_TESTS and records any run invocation
+# in E2E_STUB_LOG, so no container is built.
 #
 # Run: bash scripts/e2e-live-test.sh
 # (also run in the `test` job in .github/workflows/test.yml).
@@ -27,12 +28,29 @@ LOG="${TMP}/run.log"
 
 cat > "${TMP}/bin/cargo" <<'STUB_EOF'
 #!/usr/bin/env bash
-# Stub cargo: --list prints E2E_STUB_TESTS in libtest format;
-# any other invocation is the run and is recorded.
+# Stub cargo: `build` fakes the static helper binary;
+# `test --no-run --message-format=json` fakes the static
+# test binary and emits its compiler-artifact record. The
+# fake test binary answers --list from E2E_STUB_TESTS and
+# records any run invocation in E2E_STUB_LOG.
+set -euo pipefail
+target_dir="${PWD}/target/x86_64-unknown-linux-gnu/release"
+case "$1" in
+    build)
+        mkdir -p "${target_dir}"
+        printf '#!/bin/sh\nexit 0\n' > "${target_dir}/buildcrab"
+        chmod +x "${target_dir}/buildcrab"
+        exit 0
+        ;;
+    test)
+        mkdir -p "${target_dir}/deps"
+        test_binary="${target_dir}/deps/live_e2e-stub"
+        cat > "${test_binary}" <<'TEST_EOF'
+#!/usr/bin/env bash
 set -euo pipefail
 for arg in "$@"; do
     if [ "${arg}" = "--list" ]; then
-        if [ "$*" != "test --locked -p buildcrab --test live_e2e -- --ignored --list" ]; then
+        if [ "$*" != "--ignored --list" ]; then
             echo "stub: unexpected list invocation: $*" >&2
             exit 9
         fi
@@ -52,6 +70,16 @@ done
 printf '%s\n' "$*" >> "${E2E_STUB_LOG:?}"
 echo "stub run: $*"
 exit "${E2E_STUB_RUN_EXIT:-0}"
+TEST_EOF
+        chmod +x "${test_binary}"
+        printf '{"reason":"compiler-artifact","target":{"name":"live_e2e"},"profile":{"test":true},"executable":"%s"}\n' "${test_binary}"
+        exit 0
+        ;;
+    *)
+        echo "stub: unexpected cargo invocation: $*" >&2
+        exit 9
+        ;;
+esac
 STUB_EOF
 chmod +x "${TMP}/bin/cargo"
 
@@ -87,7 +115,7 @@ run_args_are() { [ "$(cat "${LOG}")" = "$1" ]; }
 export E2E_STUB_TESTS="rpm_hello_builds deb_hello_builds deb_broken_fails_closed"
 export E2E_STUB_LIST_FAIL=0
 export E2E_STUB_RUN_EXIT=0
-run_prefix="test --locked -p buildcrab --test live_e2e -- --ignored --nocapture --test-threads=1 --exact"
+run_prefix="--ignored --nocapture --test-threads=1 --exact"
 
 run_script
 check "no names runs the whole corpus" status_is 0

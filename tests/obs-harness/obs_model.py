@@ -178,12 +178,20 @@ def _dep_name_ok(name):
     if name.startswith("rpmlib("):
         return bool(re.fullmatch(r"rpmlib\([A-Za-z][A-Za-z0-9]*\)",
                                  name))
-    return bool(re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9._+~^-]*"
-        r"(?:\([A-Za-z0-9._+~^-]*\))?"
+    if not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._+~^_-]*"
+        # Namespace punctuation as in the comparator's
+        # dep_name_ok: perl(:MODULE_COMPAT_5.38.2),
+        # mimehandler(application/pdf), font(:lang=en).
+        r"(?:\([A-Za-z0-9._+~^:_/=@,\[\]-]*\))?"
         r"(?:\([A-Za-z0-9]+\))?",
         name,
-    ))
+    ):
+        return False
+    return all(
+        not inner or any(char.isalnum() for char in inner)
+        for inner in re.findall(r"\(([^()]*)\)", name)
+    )
 
 
 def _dep_ok(text):

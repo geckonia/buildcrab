@@ -215,6 +215,7 @@ pub(crate) struct SpecScan<'a> {
 impl SpecScan<'_> {
     /// The first hazard that can introduce a package the
     /// summary cannot represent, if any.
+    #[cfg(test)]
     pub fn first_package_hazard(&self) -> Option<&Hazard> {
         self.lines
             .iter()
@@ -1918,6 +1919,59 @@ fn is_literal_arch_token(token: &str) -> bool {
         && token
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.'))
+}
+
+/// A modelled stored value: one pkg-config variable query,
+/// the routine directory-macro definition
+/// (`%(pkg-config --variable=udevdir udev)/rules.d`), with
+/// an optional literal path prefix or suffix and no other
+/// macro. The query prints the one variable value from the
+/// module file, a single line, so the stored body expands
+/// like a literal path macro wherever it is invoked. Any
+/// other shell body is generation and taints its name.
+pub(crate) fn modelled_pkg_config_value(body: &str) -> bool {
+    let body = body.trim();
+    if body.contains('\n') {
+        return false;
+    }
+    let Some(open) = body.find("%(") else {
+        return false;
+    };
+    let Some(close) = body[open + 2..].find(')') else {
+        return false;
+    };
+    let command = &body[open + 2..open + 2 + close];
+    let literal = |text: &str| {
+        !text.contains('%') && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+    };
+    if !literal(&body[..open]) || !literal(&body[open + 2 + close + 1..]) {
+        return false;
+    }
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let variable = |word: &str| {
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '+'))
+    };
+    match words.as_slice() {
+        [tool, flag, module]
+            if matches!(*tool, "pkg-config" | "pkgconf")
+                && flag.strip_prefix("--variable=").is_some_and(variable)
+                && variable(module) =>
+        {
+            true
+        }
+        [tool, flag, name, module]
+            if matches!(*tool, "pkg-config" | "pkgconf")
+                && *flag == "--variable"
+                && variable(name)
+                && variable(module) =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
@@ -4497,6 +4551,12 @@ impl Scanner {
 
     /// The taint of one tracked body.
     fn body_taint(&self, body: &str, options: Option<&str>) -> Taint {
+        // A modelled pkg-config variable query is a stored
+        // single-line value, like a literal path macro: its
+        // invocation cannot introduce a section.
+        if modelled_pkg_config_value(body) {
+            return Taint::default();
+        }
         let hazards = self.analyse(body, Position::Body);
         let effects = self.body_effects(body);
         // Section content after a newline in the body sits

@@ -4,8 +4,10 @@
 //! Narrow logical core: entries separated by a dashed rule, each
 //! headed by `Www Mmm D [HH:MM:SS TZ] YYYY [-] who@host` (the
 //! `* Www Mmm D YYYY Name <mail>` spelling is also accepted),
-//! followed by `- item` body lines. Anything outside that grammar
-//! — a Debian-format `.changes`, a malformed heading, an empty
+//! followed by `- item` body lines; a Debian-format changelog
+//! (`package (version) distribution; ...` entries) converts
+//! the same way, email-only headings included. Anything
+//! outside that grammar — a malformed heading, an empty
 //! entry, entries out of epoch order, a time zone whose offset
 //! is not modelled — refuses naming the construct instead of
 //! being approximated or dropped. The conversion mirrors the
@@ -179,6 +181,264 @@ pub(crate) fn convert_suse_changes_with_epoch(
         }
     }
     Ok((out, Some(latest_epoch)))
+}
+
+/// Convert `.changes` text in either modelled format to rpm
+/// `%changelog` body text: SUSE entries as above, or a
+/// Debian-format changelog (`package (version) distribution;
+/// ...` entries with a ` -- Name <mail>  date` trailer).
+/// The Debian conversion mirrors stock
+/// `changelog2spec --target rpm` on a Debian changelog,
+/// including the email-only heading form: with `email_only`
+/// a `Name <mail>` trailer keeps only the address, the form
+/// stock's `--emailonly` gives SUSE headings and the Debian
+/// trailer needs the same way.
+pub(crate) fn convert_changes_with_epoch(
+    text: &str,
+    email_only: bool,
+) -> Result<(String, Option<u64>), String> {
+    let first = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .lines()
+        .find(|line| !line.trim().is_empty() && !is_rule(line.trim_end()));
+    if first.is_some_and(|line| looks_like_debian_heading(line.trim_end())) {
+        convert_debian_changes_with_epoch(text, email_only)
+    } else {
+        convert_suse_changes_with_epoch(text, email_only)
+    }
+}
+
+fn convert_debian_changes_with_epoch(
+    text: &str,
+    email_only: bool,
+) -> Result<(String, Option<u64>), String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(".changes carries control characters; refusing".to_owned());
+    }
+    struct Entry {
+        version: String,
+        who: String,
+        epoch: i64,
+        render_offset: Option<i64>,
+        body: Vec<String>,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(raw) = lines.next() {
+        let line = raw.trim_end_matches('\r').trim_end();
+        if line.trim().is_empty() || is_rule(line) {
+            continue;
+        }
+        // Heading: `package (version) distribution; ...`.
+        let mut parts = line.splitn(3, ' ');
+        let (Some(package), Some(version), Some(rest)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!(
+                ".changes Debian heading {line:?} is not package (version) distribution; refusing"
+            ));
+        };
+        // The heading shape is single-space separated, as
+        // dpkg-parsechangelog judges it: a leading or doubled
+        // space is a badly formatted heading, refused here
+        // rather than read as another shape.
+        let version = version
+            .strip_prefix('(')
+            .and_then(|value| value.strip_suffix(')'))
+            .filter(|value| !value.is_empty());
+        if !looks_like_debian_heading(line)
+            || package.is_empty()
+            || version.is_none()
+            || rest.starts_with(char::is_whitespace)
+            || !rest.contains(';')
+        {
+            return Err(format!(
+                ".changes Debian heading {line:?} is not package (version) distribution; refusing"
+            ));
+        }
+        let _ = package;
+        let version = version.expect("heading shape checked").to_owned();
+        let mut body = Vec::new();
+        let mut trailer = None;
+        for raw in lines.by_ref() {
+            let line = raw.trim_end_matches('\r').trim_end();
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix(" -- ") {
+                trailer = Some(rest.to_owned());
+                break;
+            }
+            let Some(content) = line.strip_prefix("  ") else {
+                return Err(format!(
+                    ".changes Debian body line {line:?} is not two-space indented; refusing"
+                ));
+            };
+            let content = content.trim_end();
+            if content.is_empty() {
+                continue;
+            }
+            // `* item` becomes `- item`, and a trailing
+            // `(closes: #N)` is dropped, as stock renders it.
+            let content = match content.strip_prefix('*') {
+                Some(rest) if rest.starts_with(' ') => {
+                    format!("- {}", rest.trim_start_matches(' '))
+                }
+                Some(rest) => format!("-{rest}"),
+                None => content.to_owned(),
+            };
+            let content = strip_closes(&content);
+            if !content.trim().is_empty() {
+                body.push(content);
+            }
+        }
+        let Some(trailer) = trailer else {
+            return Err(".changes Debian entry has no maintainer trailer; refusing".to_owned());
+        };
+        // Trailer: `Name <mail>  Www, D Mmm YYYY HH:MM:SS +HHMM`.
+        let Some((who, date)) = trailer.rsplit_once("  ") else {
+            return Err(format!(
+                ".changes Debian trailer {trailer:?} is not name <mail>  date; refusing"
+            ));
+        };
+        let who = who.trim().to_owned();
+        if !who.contains('@') {
+            return Err(format!(
+                ".changes Debian trailer author {who:?} carries no mail address; refusing"
+            ));
+        }
+        let (epoch, render_offset) = parse_debian_date(date.trim())?;
+        entries.push(Entry {
+            version,
+            who,
+            epoch,
+            render_offset,
+            body,
+        });
+    }
+    if entries.is_empty() {
+        return Ok((String::new(), None));
+    }
+    let latest_epoch = u64::try_from(entries[0].epoch).map_err(|_| {
+        ".changes latest entry predates the epoch; refusing instead of stamping a wrapped SOURCE_DATE_EPOCH"
+            .to_owned()
+    })?;
+    let mut out = String::new();
+    let mut previous: Option<i64> = None;
+    let mut render_offset: Option<i64> = None;
+    for entry in &entries {
+        if let Some(previous) = previous
+            && entry.epoch > previous
+        {
+            return Err(".changes entries are not in descending epoch order; refusing".to_owned());
+        }
+        previous = Some(entry.epoch);
+        if render_offset.is_none() {
+            render_offset = entry.render_offset;
+        }
+        let who = if email_only {
+            match entry
+                .who
+                .split_once('<')
+                .and_then(|(_, rest)| rest.split_once('>'))
+            {
+                Some((mail, _)) if mail.contains('@') => mail.trim().to_owned(),
+                _ => entry.who.clone(),
+            }
+        } else {
+            entry.who.clone()
+        };
+        out.push_str(&format!(
+            "* {} {}\n",
+            render_date(entry.epoch + render_offset.unwrap_or(0)),
+            escape_changelog_percent(&who)
+        ));
+        // Stock heads the converted body with the version
+        // line, then the entry's change lines.
+        let mut body = vec![format!("- version {}", entry.version)];
+        body.extend(entry.body.iter().cloned());
+        for (index, line) in body.iter().enumerate() {
+            out.push_str(&render_body_line(line, index == 0));
+            out.push('\n');
+        }
+    }
+    Ok((out, Some(latest_epoch)))
+}
+
+/// A trailing `(closes: #N, ...)` on a Debian change line,
+/// dropped as stock drops it.
+fn strip_closes(content: &str) -> String {
+    let lower = content.to_ascii_lowercase();
+    if let Some(index) = lower.rfind("(closes:")
+        && let Some(end) = content[index..].find(')')
+    {
+        let mut out = content[..index].trim_end().to_owned();
+        out.push_str(&content[index + end + 1..]);
+        return out;
+    }
+    content.to_owned()
+}
+
+/// `Www, D Mmm YYYY HH:MM:SS +HHMM` as an epoch and render
+/// offset. A numeric zone sets the epoch; stock renders a
+/// Debian entry in its first entry's zone, so the offset
+/// travels as the render offset too.
+fn parse_debian_date(date: &str) -> Result<(i64, Option<i64>), String> {
+    let tokens: Vec<&str> = date.split_whitespace().collect();
+    let [weekday, day, month, year, time, zone] = tokens.as_slice() else {
+        return Err(format!(
+            ".changes Debian trailer date {date:?} is not Www, D Mmm YYYY HH:MM:SS +HHMM; refusing"
+        ));
+    };
+    if !WEEKDAYS
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(weekday.trim_end_matches(',')))
+    {
+        return Err(format!(
+            ".changes Debian trailer weekday {weekday:?} is not a weekday; refusing"
+        ));
+    }
+    let Some(month_index) = MONTHS
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(month))
+    else {
+        return Err(format!(
+            ".changes Debian trailer month {month:?} is not a month name; refusing"
+        ));
+    };
+    let month = u8::try_from(month_index + 1).expect("month index fits");
+    let (Ok(day), Ok(year)) = (day.parse::<u8>(), year.parse::<i32>()) else {
+        return Err(format!(
+            ".changes Debian trailer date {date:?} has no day/year number; refusing"
+        ));
+    };
+    if !(1900..=9999).contains(&year) {
+        return Err(format!(
+            ".changes Debian trailer year {year} is outside 1900-9999; refusing"
+        ));
+    }
+    let month_enum = time::Month::try_from(month).expect("month in range");
+    if time::Date::from_calendar_date(year, month_enum, day).is_err() {
+        return Err(format!(
+            ".changes Debian trailer date {year}-{month:02}-{day:02} does not exist; refusing"
+        ));
+    }
+    let Some(seconds) = parse_time(time) else {
+        return Err(format!(
+            ".changes Debian trailer time {time:?} is not HH:MM:SS; refusing"
+        ));
+    };
+    let Some((offset, _)) = zone_offset_seconds(zone) else {
+        return Err(format!(
+            ".changes Debian trailer time zone {zone:?} has no modelled offset; refusing"
+        ));
+    };
+    let epoch = days_from_civil(year, month, day) * 86_400 + seconds - offset;
+    Ok((epoch, Some(offset)))
 }
 
 /// A separator rule between entries, in the stock shape: a
@@ -525,6 +785,46 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
                 .unwrap()
                 .contains("* Fri Nov  1 2024 b@example.com\n")
         );
+    }
+
+    #[test]
+    fn converts_debian_changes_with_emailonly() {
+        // A Debian-format changelog converts to the rpm
+        // shape stock changelog2spec renders, version line
+        // first and closes references dropped; email-only
+        // keeps the trailer address and drops the name.
+        let text = "hello (1.0-1) unstable; urgency=medium\n\n  * Fix thing (closes: #123).\n  * Second %done\n\n -- B Example <b@example.com>  Mon, 01 Dec 2025 10:00:00 +0000\n\nhello (0.9-1) unstable; urgency=low\n\n  * Old.\n\n -- B Example <b@example.com>  Fri, 01 Nov 2024 10:00:00 +0000\n";
+        let (out, epoch) = convert_changes_with_epoch(text, false).unwrap();
+        assert_eq!(
+            out,
+            "* Mon Dec  1 2025 B Example <b@example.com>\n- version 1.0-1\n- Fix thing.\n- Second %%done\n* Fri Nov  1 2024 B Example <b@example.com>\n- version 0.9-1\n- Old.\n"
+        );
+        assert_eq!(epoch, Some(1_764_583_200));
+        let (out, _) = convert_changes_with_epoch(text, true).unwrap();
+        assert!(out.contains("* Mon Dec  1 2025 b@example.com\n"), "{out}");
+        assert!(!out.contains("B Example"), "{out}");
+        // Malformed Debian entries refuse naming the shape.
+        for (text, needle) in [
+            (
+                "hello (1.0-1) unstable; urgency=medium\n\n  * Fix.\n",
+                "no maintainer trailer",
+            ),
+            (
+                "hello (1.0-1) unstable; urgency=medium\n\nnot indented\n\n -- B <b@example.com>  Mon, 01 Dec 2025 10:00:00 +0000\n",
+                "two-space indented",
+            ),
+            (
+                "hello  (1.0-1) unstable; urgency=low\n\n  * x\n\n -- B <b@example.com>  Mon, 01 Dec 2025 10:00:00 +0000\n",
+                "not package (version) distribution",
+            ),
+            (
+                " hello (1.0-1) unstable; urgency=low\n\n  * x\n\n -- B <b@example.com>  Mon, 01 Dec 2025 10:00:00 +0000\n",
+                "not package (version) distribution",
+            ),
+        ] {
+            let error = convert_changes_with_epoch(text, false).unwrap_err();
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
     }
 
     #[test]

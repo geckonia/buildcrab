@@ -293,30 +293,81 @@ included) and debian tarballs beside the `.dsc` the same
 way, exactly one tarball per orig/component/debian role,
 the checksum lists agreeing as sets, in the unsigned or
 PGP-clearsigned spelling (signature markers judged as
-whole lines), and a quilt `DEBTRANSFORM-FILES` adds
-`--source-option=--include-binaries` to the source rebuild
-as stock does. A sibling `debian.obscpio` beside a `.dsc`
-is the stock overlay archive: declaration judges its
-listing (newc/crc entries under `debian/` only, regular
-files and directories with usable modes, no traversal,
-link, device, duplicate, or conflicting entries, bounded
-size, count, and total judged name bytes, crc checksums
-verified, no content after the trailer) and the plan
-unpacks it over the extracted `debian/` tree with the
-root's `cpio` before the stamp and the build, guarding
-each distinct ancestor and destination once against a
-symlink or type conflict in the base tree and verifying
-each judged entry afterwards. Other source formats, a `.dsc`
-without `Package-List`, other `DEBTRANSFORM*` fields, and
-every other sibling `debian.*` debtransform/overlay file
-beside a `.dsc` are `Unsupported` naming the construct,
-never approximated.
-Beside `debian/control`, a sibling `debian.control` /
-`debian.changelog` is the stock overlay: declaration reads
-the overlay control and the plan moves both over `debian/`
-before building, refusing a destination that is a symlink
-or an existing non-regular file; every other `debian.*`
-sibling refuses.
+whole lines), and a quilt `DEBTRANSFORM-FILES` on the
+stock listing adds `--source-option=--include-binaries` to
+the source rebuild as stock does. A sibling
+`debian.obscpio` beside a stock `.dsc` is the overlay
+archive: declaration judges its listing (newc/crc entries
+under `debian/` only, regular files and directories with
+usable modes, no traversal, link, device, duplicate, or
+conflicting entries, bounded size, count, and total judged
+name bytes, crc checksums verified, no content after the
+trailer) and the plan unpacks it over the extracted
+`debian/` tree with the root's `cpio` before the stamp and
+the build, guarding each distinct ancestor and destination
+once against a symlink or type conflict in the base tree
+and verifying each judged entry afterwards.
+
+
+Debtransform: a template `.dsc` (`1.0`, `3.0 (native)`, or
+`3.0 (quilt)`) beside sibling `debian.*` files and/or
+`DEBTRANSFORM-TAR`, `DEBTRANSFORM-FILES-TAR`,
+`DEBTRANSFORM-FILES`, `DEBTRANSFORM-SERIES`, or
+`DEBTRANSFORM-RELEASE` fields. Declaration is typed: the
+upstream tarball is the named or single discovered archive
+(`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`,
+`.tar.zst`, `.zip`), debian archives are the
+`DEBTRANSFORM-FILES-TAR` list, the single `debian.tar*` /
+`debian.tgz` sibling, or a judged `debian.obscpio` overlay
+archive unpacked into the staging `debian/` tree under the
+same conflict rules, `debian.*` siblings overlay `debian/`, series
+patches carry only a `-p<level>` option, and outputs come
+from a sibling `debian.control`, else `Package-List`, else
+`Binary` + `Architecture` with the `.deb` artifact spec a
+glob where per-package architectures are unknown. The final
+version gains `-1` when the template carries no Debian
+revision and `+<release>` under a release tag, which
+refuses without a scheduler release. An in-root transform
+step generates the stock source package — orig tarball
+(converted to gzip), a `1.0` diff or quilt debian tarball,
+and the rewritten `.dsc` with checksums — judging archive
+contents there: traversal entries, links or special files
+in a debian archive or in the upstream `debian/` tree, a
+file present in both an archive and as a sibling, a
+generated series colliding with a sibling or extra file,
+a provided `debian/source/format` naming a format other
+than the generated `3.0 (quilt)` in the quilt form, and
+binary content, a space or tab in a file name, or a
+newly created empty file in the diff form fail naming the
+construct. A `debian/` tree already in the upstream
+archive is the overlay base — seeded into the quilt
+debian tarball, since quilt extraction removes the orig
+tree, and the diff base in the `1.0` form, where created
+files and truncations to empty are ordinary hunks and an
+identical file emits none — and its changelog is patched
+to the final version like an overlay changelog: a version
+mismatch gains the stock fake entry, dated from
+`SOURCE_DATE_EPOCH` when the request carries one. A
+Debian-format `.changes` beside the recipe generates
+`debian/changelog` when no overlay or extra file carries
+one; a
+SUSE-format `.changes` generates nothing, as stock's
+converter refuses the debian target and the build proceeds
+with the overlay or archive changelog. The generated
+package is then extracted and built the native way, with
+exact artifact names and `--include-binaries` on the quilt
+source rebuild. Other source formats, a stock `.dsc` without
+`Package-List`, unknown `DEBTRANSFORM*` fields, a
+`DEBTRANSFORM*` field other than `DEBTRANSFORM-FILES` on a
+stock quilt listing, an unlisted debian-archive sibling,
+and a PGP-signed
+debtransform template are `Unsupported` naming the
+construct, never approximated. Beside `debian/control`, a
+sibling `debian.control` / `debian.changelog` is the stock
+overlay: declaration reads the overlay control and the plan
+moves both over `debian/` before building, refusing a
+destination that is a symlink or an existing non-regular
+file; every other `debian.*` sibling refuses.
 
 The scheduler `release` field is a counter stamp with stock
 opt-in semantics: only a `.dsc` carrying `OBS-DCH-RELEASE: 1`

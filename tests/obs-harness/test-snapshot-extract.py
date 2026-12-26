@@ -633,6 +633,35 @@ try:
         ("control.tar.xz", tar_bytes([member("./control", CTRL)])),
         ("data.tar", b"X" * 10240),
     ]), "trailing garbage")
+    # Both end-of-archive zero blocks are required before
+    # optional record padding: a data tar truncated after
+    # the first block (or with none, or inside the
+    # second) refuses by name instead of extracting the
+    # same payload as a complete archive, and so does a
+    # concatenated segment truncated the same way; the
+    # complete and padded endings extract.
+    data_body = data1[:1024]
+    for zeros, readable in ((0, False), (200, False),
+                            (512, False), (712, False),
+                            (1024, True), (1224, True)):
+        deb_bytes = ar([
+            ("debian-binary", b"2.0\n"),
+            ("control.tar.xz",
+             tar_bytes([member("./control", CTRL)])),
+            ("data.tar", data_body + b"\x00" * zeros),
+        ])
+        if readable:
+            meta, rows = extract_bytes("ended.deb", deb_bytes)
+            assert [row.split()[0] for row in rows] == \
+                ["/usr/a"], rows
+        else:
+            refuses("ended.deb", deb_bytes,
+                    "second end-of-archive")
+    refuses("ended.deb", ar([
+        ("debian-binary", b"2.0\n"),
+        ("control.tar.xz", tar_bytes([member("./control", CTRL)])),
+        ("data.tar", data_body + b"\x00" * 512 + data2),
+    ]), "second end-of-archive")
     # Non-zero member padding is hidden content: usr/a data
     # sits at 3584 in plain1 (.PKGINFO/.MTREE/.BUILDINFO
     # header+data, usr/a header), so byte 3586 is its

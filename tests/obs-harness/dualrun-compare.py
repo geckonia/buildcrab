@@ -4819,12 +4819,29 @@ def ccache_archive_problems(snap):
                 if ccache_reader.last_header != b"\x00" * 512:
                     return ["_ccache.tar ends at an invalid "
                             "header block"]
+                # tarfile stops at the first end-of-archive
+                # block; the second full zero block must
+                # follow before optional record padding, as
+                # on the source-tarball path: truncation
+                # between the blocks, or inside the second,
+                # is not a complete archive. The tail is
+                # judged through the reader tarfile read
+                # through, never the raw file position.
+                second = b""
+                while len(second) < 512:
+                    chunk = ccache_reader.read(512 - len(second))
+                    if not chunk:
+                        break
+                    second += chunk
+                if second != b"\x00" * 512:
+                    return ["_ccache.tar ends before the second "
+                            "end-of-archive block"]
                 # What follows the end blocks is record
                 # padding only: non-zero tail bytes are
                 # garbage or a concatenated second archive,
                 # broken evidence like the source path.
                 while True:
-                    tail = archive_file.read(65536)
+                    tail = ccache_reader.read(65536)
                     if not tail:
                         break
                     if tail.strip(b"\x00"):

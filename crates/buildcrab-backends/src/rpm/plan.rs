@@ -263,7 +263,7 @@ pub fn staging_plan(
     }];
     for input in &summary.inputs {
         let kind = kind_for_label(&input.label);
-        let origin = crate::rpm::input_source(request.sources(), &input.value)?;
+        let origin = crate::rpm::input_source(request.sources(), summary, &input.value)?;
         let destination = destination_name(&origin).map(|name| layout.sources.join(name));
         if let Some(destination) = &destination
             && entries

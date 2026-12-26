@@ -27,7 +27,13 @@
 //! off skips it. Stock source siblings that change the build
 //! (`build.script`, `baselibs-deb.conf`, a control-form
 //! `build.origtar`) refuse naming the file instead of being
-//! silently ignored.
+//! silently ignored. Provider-owns-root delegates to
+//! `sbuild --chroot-mode=unshare` instead: sbuild creates
+//! the chroot from its tarball, resolves build dependencies
+//! from the distribution archive, and writes the binary
+//! artifacts to the layout other directory; the release
+//! stamp, which rewrites an extracted changelog engine-side,
+//! refuses in that mode.
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -47,7 +53,9 @@ use buildcrab_core::runner::StepText;
 use deb822_lossless::{Deb822, Paragraph};
 
 use super::{
-    check_unique, read_recipe, staged_recipe_dir, validate_bare_filename, validate_distro_settings,
+    check_unique, provider_declaration_check, provider_dirs_step, provider_local_packages,
+    provider_mode_requested, provider_plan, provider_root_arg, provider_root_option, provider_spec,
+    read_recipe, staged_recipe_dir, validate_bare_filename, validate_distro_settings,
     validate_recipe_name, validate_request, validate_scheduler_release, workdir,
 };
 
@@ -1062,6 +1070,157 @@ fn lintian_step(artifact_dir: &Path, exact_changes: Option<String>) -> Result<St
     Ok(step)
 }
 
+/// The sbuild `--dist` value for the request target: a
+/// modelled Debian codename or suite, from the distro id
+/// itself (`trixie`) or from the `debian`/`Debian` id with
+/// its release (`13` or `trixie`), and the modelled Ubuntu
+/// codenames from `ubuntu`/`Ubuntu` with its release. A
+/// missing or unmodelled mapping refuses naming the target:
+/// sbuild selects its chroot tarball and archive by dist, so
+/// guessing one builds against a different distribution.
+fn sbuild_dist(request: &BuildRequest) -> Result<&'static str, BackendError> {
+    const CODENAMES: &[&str] = &[
+        "bullseye",
+        "bookworm",
+        "trixie",
+        "forky",
+        "sid",
+        "unstable",
+        "testing",
+        "stable",
+        "oldstable",
+    ];
+    let id = request.distro().id();
+    let release = request.distro().release();
+    let mapped = match (id, release) {
+        (codename, None) if CODENAMES.contains(&codename) => {
+            CODENAMES.iter().find(|known| **known == codename).copied()
+        }
+        (codename, Some(release)) if CODENAMES.contains(&codename) && codename == release => {
+            CODENAMES.iter().find(|known| **known == codename).copied()
+        }
+        ("debian" | "Debian", Some("11" | "bullseye")) => Some("bullseye"),
+        ("debian" | "Debian", Some("12" | "bookworm")) => Some("bookworm"),
+        ("debian" | "Debian", Some("13" | "trixie")) => Some("trixie"),
+        ("debian" | "Debian", Some("14" | "forky")) => Some("forky"),
+        ("ubuntu" | "Ubuntu", Some("22.04" | "jammy")) => Some("jammy"),
+        ("ubuntu" | "Ubuntu", Some("24.04" | "noble")) => Some("noble"),
+        ("ubuntu" | "Ubuntu", Some("25.04" | "plucky")) => Some("plucky"),
+        _ => None,
+    };
+    mapped.ok_or_else(|| {
+        BackendError::Unsupported(format!(
+            "deb distro {id:?} release {:?} has no modelled sbuild --dist \
+             mapping; provider-owns-root refuses instead of building against \
+             a guessed distribution",
+            release.unwrap_or_default()
+        ))
+    })
+}
+
+/// Provider-owns-root plan: `sbuild --chroot-mode=unshare`
+/// owns the chroot (its mmdebstrap tarball), build-dependency
+/// resolution from the distribution archive, and the build.
+/// The `.dsc` form passes the `.dsc` beside its tarball; the
+/// `debian/control` form passes the source directory and
+/// sbuild runs `dpkg-source` to produce the source package
+/// itself, with `--no-clean-source` so no `debian/rules
+/// clean` runs on the host tree. Binary-only (`--arch-any
+/// --arch-all --no-source`), unsigned, artifacts in the
+/// layout other directory through `--build-dir`. Resolved
+/// local packages reach sbuild through `--extra-package`;
+/// jobs through `--jobs`; checks through lintian, or
+/// `--no-run-lintian` with the `nocheck` profile when off.
+/// The release stamp refuses: it rewrites an extracted
+/// changelog engine-side, which no sbuild option honours.
+fn provider_sbuild_plan(
+    backend: &DebBackend,
+    request: &BuildRequest,
+) -> Result<BuildPlan, BackendError> {
+    validate_request(request)?;
+    super::validate_metadata(request)?;
+    validate_request_fields(request, backend.supported_request_fields())?;
+    validate_distro_settings(request, &[])?;
+    let dist = sbuild_dist(request)?;
+    let packages = provider_local_packages(request, "deb", Some("--extra-package"))?;
+    let form = recipe_form(request)?;
+    let (declaration, stamp) = match form {
+        RecipeForm::Control => (declare_control(request)?, None),
+        RecipeForm::Dsc => declare_dsc(request)?,
+    };
+    if stamp.is_some() {
+        return Err(BackendError::Unsupported(
+            "deb release stamp (OBS-DCH-RELEASE: 1) cannot be honoured in \
+             provider-owns-root mode: the stamp rewrites the extracted \
+             changelog engine-side and sbuild has no equivalent option"
+                .into(),
+        ));
+    }
+    provider_declaration_check(&declaration, "deb")?;
+    let other = request.root_layout().other().to_owned();
+    let source = match form {
+        RecipeForm::Control => {
+            let debian_dir = staged_recipe_dir(request);
+            debian_dir.parent().map(PathBuf::from).ok_or_else(|| {
+                BackendError::Unsupported("staged debian directory has no parent".into())
+            })?
+        }
+        RecipeForm::Dsc => {
+            let recipe_name = request
+                .recipe()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            staged_recipe_dir(request).join(recipe_name)
+        }
+    };
+    let mut args = vec![
+        StepText::literal("--chroot-mode=unshare"),
+        StepText::literal(format!("--dist={dist}")),
+        StepText::literal(format!("--arch={}", request.arch())),
+        StepText::literal("--arch-any"),
+        StepText::literal("--arch-all"),
+        StepText::literal("--no-source"),
+    ];
+    if form == RecipeForm::Control {
+        args.push(StepText::literal("--no-clean-source"));
+    }
+    args.push(provider_root_option("--build-dir", &other)?);
+    args.push(StepText::literal("--debbuildopt=--unsigned-source"));
+    args.push(StepText::literal("--debbuildopt=--unsigned-changes"));
+    if let Some(jobs) = request.jobs() {
+        args.push(StepText::literal(format!("--jobs={jobs}")));
+    }
+    if request.checks() == Some(false) {
+        args.push(StepText::literal("--no-run-lintian"));
+        args.push(StepText::literal("--profiles=nocheck"));
+    } else {
+        args.push(StepText::literal("--run-lintian"));
+    }
+    for package in &packages {
+        args.push(StepText::literal_then_root_path(
+            "--extra-package=",
+            workdir(package)?,
+        ));
+    }
+    args.push(provider_root_arg(&source)?);
+    // Unshare creates a user namespace for the chroot; the
+    // step declares it so the container executor applies the
+    // nested-userns policy to this invocation alone.
+    let sbuild =
+        Step::build("sbuild", BuildCommand::new_typed("sbuild", args)?).with_nested_userns(true);
+    let specs = vec![
+        provider_spec(&other, "deb", "*.deb", false)?,
+        provider_spec(&other, "changes", "*.changes", false)?,
+        provider_spec(&other, "buildinfo", "*.buildinfo", true)?,
+    ];
+    provider_plan(
+        declaration,
+        vec![provider_dirs_step(std::slice::from_ref(&other))?, sbuild],
+        specs,
+    )
+}
+
 impl RecipeBackend for DebBackend {
     fn id(&self) -> &'static str {
         "deb"
@@ -1092,7 +1251,12 @@ impl RecipeBackend for DebBackend {
         // adapter touches the build root. Declare and plan
         // re-check through the same helper.
         validate_scheduler_release(request.release(), "deb")?;
-        super::validate_metadata(request)
+        super::validate_metadata(request)?;
+        if provider_mode_requested(request) {
+            sbuild_dist(request)?;
+            provider_local_packages(request, "deb", Some("--extra-package"))?;
+        }
+        Ok(())
     }
 
     fn supported_dependency_flags(&self) -> &'static [&'static str] {
@@ -1119,7 +1283,7 @@ impl RecipeBackend for DebBackend {
     }
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
-        &[ExecutionMode::EngineRoot]
+        &[ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot]
     }
 
     fn claimed(&self) -> &'static [Claimed] {
@@ -1170,11 +1334,7 @@ impl RecipeBackend for DebBackend {
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
         let request = context.request();
         if context.mode() == ExecutionMode::ProviderOwnsRoot {
-            return Err(BackendError::Unsupported(
-                "provider-owns-root is not implemented for deb: no sbuild wrapper \
-                 owns root preparation; engine-root only"
-                    .into(),
-            ));
+            return provider_sbuild_plan(self, request);
         }
         if context.mode() == ExecutionMode::DeclarationLess {
             return Err(BackendError::Unsupported(
@@ -1668,18 +1828,192 @@ mod tests {
     }
 
     #[test]
-    fn provider_owns_root_not_advertised_and_refused() {
+    fn provider_owns_root_sbuild_plan_shape() {
+        use buildcrab_core::contract::{DependencyRef, DistroConfig};
+        use std::num::NonZeroU32;
         assert_eq!(
             DebBackend::new().execution_modes(),
-            [ExecutionMode::EngineRoot]
+            [ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot]
+        );
+        // No provider-mode claim: the claimed entry stays
+        // engine-root until dual-run evidence covers sbuild.
+        assert!(
+            DebBackend::new()
+                .claimed()
+                .iter()
+                .all(|claimed| claimed.mode == ExecutionMode::EngineRoot)
         );
         let (dir, request) =
             fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        let local = DependencyRef::new("libfoo-dev")
+            .unwrap()
+            .with_location("deps/libfoo-dev.deb")
+            .unwrap();
+        let request = request
+            .with_dependencies([local].into_iter().collect())
+            .with_jobs(NonZeroU32::new(4).unwrap());
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap();
+        assert_eq!(plan.mode(), ExecutionMode::ProviderOwnsRoot);
+        assert!(plan.install().steps().is_empty());
+        assert!(plan.staging().is_empty());
+        assert!(plan.config_files().is_empty());
+        assert!(plan.directories().is_empty());
+        let steps = plan.build_steps();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].command.program(), "mkdir");
+        assert_eq!(
+            steps[0].command.resolved_args("/buildroot").unwrap(),
+            ["-p", "/buildroot/OTHER"]
+        );
+        assert_eq!(steps[1].id, "sbuild");
+        assert!(steps[1].nested_userns);
+        assert_eq!(
+            steps[1].command.resolved_args("/buildroot").unwrap(),
+            [
+                "--chroot-mode=unshare",
+                "--dist=trixie",
+                "--arch=amd64",
+                "--arch-any",
+                "--arch-all",
+                "--no-source",
+                "--no-clean-source",
+                "--build-dir=/buildroot/OTHER",
+                "--debbuildopt=--unsigned-source",
+                "--debbuildopt=--unsigned-changes",
+                "--jobs=4",
+                "--run-lintian",
+                "--extra-package=/buildroot/deps/libfoo-dev.deb",
+                "/buildroot/SOURCES",
+            ]
+        );
+        let specs: Vec<(&str, &str, bool)> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| (spec.kind(), spec.pattern(), spec.required()))
+            .collect();
+        assert_eq!(
+            specs,
+            [
+                ("deb", "OTHER/*.deb", true),
+                ("changes", "OTHER/*.changes", true),
+                ("buildinfo", "OTHER/*.buildinfo", false),
+            ]
+        );
+        // Checks off: no lintian, nocheck profile. The
+        // debian/13 target maps to the trixie dist.
+        let request = request.with_checks(false).with_distro(
+            DistroConfig::new("debian")
+                .unwrap()
+                .with_release("13")
+                .unwrap(),
+        );
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap();
+        let args = plan.build_steps()[1]
+            .command
+            .resolved_args("/buildroot")
+            .unwrap();
+        assert!(args.contains(&"--dist=trixie".to_owned()), "{args:?}");
+        assert!(args.contains(&"--no-run-lintian".to_owned()), "{args:?}");
+        assert!(args.contains(&"--profiles=nocheck".to_owned()), "{args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // The .dsc form passes the .dsc itself, no
+        // --no-clean-source (no source tree is cleaned).
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap();
+        let args = plan.build_steps()[1]
+            .command
+            .resolved_args("/buildroot")
+            .unwrap();
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("/buildroot/SOURCES/hello_1.0.dsc")
+        );
+        assert!(!args.contains(&"--no-clean-source".to_owned()), "{args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn provider_owns_root_refuses_unhonourable_shapes() {
+        use buildcrab_core::contract::{DependencyRef, DistroConfig};
+        let (dir, request) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: amd64\nDescription: hi\n");
+        let provider = |request: &BuildRequest| {
+            DebBackend::new().plan(&PlanContext::new(request, ExecutionMode::ProviderOwnsRoot))
+        };
+        // Unknown dist mapping and a debian target with no
+        // release refuse naming the dist.
+        for distro in [
+            DistroConfig::new("debian").unwrap(),
+            DistroConfig::new("debian")
+                .unwrap()
+                .with_release("99")
+                .unwrap(),
+            DistroConfig::new("example").unwrap(),
+        ] {
+            let error = provider(&request.clone().with_distro(distro)).unwrap_err();
+            assert!(error.to_string().contains("--dist"), "{error}");
+        }
+        // Dependency flags selecting engine install phases
+        // refuse naming the flag.
+        for dependency in [
+            DependencyRef::new("libc6")
+                .unwrap()
+                .with_preinstall(true)
+                .with_location("deps/libc6.deb")
+                .unwrap(),
+            DependencyRef::new("libc6")
+                .unwrap()
+                .with_noinstall(true)
+                .with_location("deps/libc6.deb")
+                .unwrap(),
+            DependencyRef::new("libc6")
+                .unwrap()
+                .with_runscripts(true)
+                .with_location("deps/libc6.deb")
+                .unwrap(),
+        ] {
+            let flagged = request
+                .clone()
+                .with_dependencies([dependency].into_iter().collect());
+            let error = provider(&flagged).unwrap_err();
+            assert!(error.to_string().contains("provider-owns-root"), "{error}");
+        }
+        // A resolved dependency without a location, and one
+        // whose location is not under the root layout, refuse
+        // naming --extra-package.
+        for dependency in [
+            DependencyRef::new("libfoo-dev").unwrap(),
+            DependencyRef::new("libfoo-dev")
+                .unwrap()
+                .with_location("/srv/libfoo-dev.deb")
+                .unwrap(),
+        ] {
+            let resolved = request
+                .clone()
+                .with_dependencies([dependency].into_iter().collect());
+            let error = provider(&resolved).unwrap_err();
+            assert!(error.to_string().contains("--extra-package"), "{error}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        // The release stamp refuses in provider mode.
+        let stamped = DSC.replace(
+            "Build-Depends: debhelper-compat (= 13)\n",
+            "Build-Depends: debhelper-compat (= 13)\nOBS-DCH-RELEASE: 1\n",
+        );
+        let (dir, request) = dsc_fixture(&stamped, &["hello_1.0.tar.gz"]);
+        let request = request.with_release("6.1").unwrap();
         let error = DebBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
             .unwrap_err();
-        assert!(error.to_string().contains("provider-owns-root"), "{error}");
-        assert!(error.to_string().contains("sbuild"), "{error}");
+        assert!(error.to_string().contains("release stamp"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

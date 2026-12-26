@@ -10,15 +10,19 @@
 //! `dpkg-buildpackage`, `makepkg`, and `abuild` own recipe
 //! semantics. No shell recipe is parsed or evaluated here.
 //!
-//! The official clean-room wrappers — Debian `sbuild`
-//! (unshare/schroot), Arch devtools `makechrootpkg`/`archbuild`
-//! (systemd-nspawn, root), Alpine `abuild rootbld`
-//! (bubblewrap) — own root preparation themselves and need
-//! privileges or nested namespaces inside a container. No
-//! wrapper is implemented, so no backend advertises
-//! provider-owns-root: that mode skips engine root preparation
-//! and staging, and the prepared-root plan would run in a root
-//! nothing prepared. Plans in that mode refuse. See
+//! Deb, Arch, apk, and flatpak also advertise
+//! provider-owns-root: the official clean-room wrapper owns
+//! root preparation (`sbuild --chroot-mode=unshare`,
+//! `mkarchroot` + `makechrootpkg`, `abuild rootbld`,
+//! `flatpak-builder`), the engine skips root preparation,
+//! staging, and dependency installation, and the plan carries
+//! no install steps, staging, or config files. The source
+//! tree stands at the layout sources directory and artifacts
+//! land under the layout directories; a request shape the
+//! wrapper cannot honour refuses naming it. No provider-mode
+//! entry is claimed: claimed entries stay engine-root (apk:
+//! declaration-less) until dual-run evidence covers the
+//! wrapper. Rpm is engine-root only. See
 //! `docs/backends-deb-arch-apk.md`.
 
 pub mod apk;
@@ -36,10 +40,12 @@ pub use rpm::RpmBackend;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
+use buildcrab_core::artifacts::ArtifactSpec;
 use buildcrab_core::backend::{
-    BackendError, BuildCommand, recipe_inside_sources, staged_dependencies,
+    BackendError, BuildCommand, BuildPlan, Declaration, InputSource, recipe_inside_sources,
+    staged_dependencies,
 };
-use buildcrab_core::contract::BuildRequest;
+use buildcrab_core::contract::{BuildRequest, ExecutionMode, RootPreparation};
 use buildcrab_core::install::{InstallPhase, Step};
 use buildcrab_core::runner::{PosixPath, StepText};
 
@@ -649,6 +655,191 @@ pub(crate) fn workdir(directory: &Path) -> Result<buildcrab_core::runner::PosixP
         buildcrab_core::backend::posix_path(directory)?
     ))
     .map_err(|error| BackendError::Unsupported(error.to_string()))
+}
+
+/// Whether the request explicitly selects provider-owns-root.
+/// Init validation judges provider-only refusals only then; a
+/// plan in that mode re-checks through the same helpers.
+pub(crate) fn provider_mode_requested(request: &BuildRequest) -> bool {
+    request.execution_mode() == Some(ExecutionMode::ProviderOwnsRoot)
+}
+
+/// Provider-owns-root request judgement shared by the wrapper
+/// backends, returning the resolved local package files as
+/// root-relative paths for the wrapper's local-package flag
+/// (`sbuild --extra-package`, `makechrootpkg -I`, flatpak
+/// `--bundle`); `flag` is `None` where the wrapper has no
+/// such flag (`abuild rootbld`, flatpak with no resolved
+/// dependencies), and any resolved dependency then refuses
+/// naming it. The wrapper resolves and installs its
+/// own dependencies from its repositories, so dependency
+/// flags selecting engine install phases or staging
+/// (`preinstall`, `vminstall`, `runscripts`, `noinstall`,
+/// `installonly`, `sysroot`) refuse naming the flag, a
+/// resolved dependency without a location refuses (the
+/// wrapper is never handed a bare name to fetch), and a
+/// location must be a component-clean root-relative path:
+/// staging is skipped in this mode, so the caller places
+/// local packages under the root layout, as it places the
+/// source tree at the layout sources directory. Sccache,
+/// materialized URL inputs, and a root preparation other
+/// than init are engine-root preparation and refuse naming
+/// the field.
+pub(crate) fn provider_local_packages(
+    request: &BuildRequest,
+    label: &str,
+    flag: Option<&str>,
+) -> Result<Vec<PathBuf>, BackendError> {
+    if request.root_preparation() != RootPreparation::Init {
+        return Err(BackendError::Unsupported(format!(
+            "root preparation {} cannot be honoured in provider-owns-root mode",
+            request.root_preparation().name()
+        )));
+    }
+    if buildcrab_core::sccache::enabled(request) {
+        return Err(BackendError::Unsupported(format!(
+            "sccache cannot be honoured in provider-owns-root mode for {label}: \
+             cache directory and archive staging are engine-root preparation"
+        )));
+    }
+    if !request.materialized_inputs().is_empty() {
+        return Err(BackendError::Unsupported(format!(
+            "materialized inputs cannot be honoured in provider-owns-root mode \
+             for {label}: staging is skipped, so no materialized file reaches \
+             the wrapper"
+        )));
+    }
+    let mut packages = Vec::new();
+    for dependency in request.dependencies().iter() {
+        for (name, set) in [
+            ("preinstall", dependency.is_preinstall()),
+            ("vminstall", dependency.is_vminstall()),
+            ("runscripts", dependency.is_runscripts()),
+            ("noinstall", dependency.is_noinstall()),
+            ("installonly", dependency.is_installonly()),
+            ("sysroot", dependency.is_sysroot()),
+        ] {
+            if set {
+                return Err(BackendError::Unsupported(format!(
+                    "dependency {:?} sets {name}, which cannot be honoured in \
+                     provider-owns-root mode for {label}: the wrapper installs \
+                     its own dependencies, with no engine install phase or staging",
+                    dependency.name()
+                )));
+            }
+        }
+        let Some(flag) = flag else {
+            return Err(BackendError::Unsupported(format!(
+                "resolved dependency {:?} cannot be honoured in \
+                 provider-owns-root mode for {label}: the wrapper has no \
+                 local-package flag and resolves its own dependencies",
+                dependency.name()
+            )));
+        };
+        let Some(location) = dependency.location() else {
+            return Err(BackendError::Unsupported(format!(
+                "resolved dependency {:?} has no location; in \
+                 provider-owns-root mode for {label} a resolved dependency \
+                 reaches the wrapper only as a local package file through {flag}",
+                dependency.name()
+            )));
+        };
+        // The location names a file under the root layout, in
+        // the same root-relative form artifact specs use; an
+        // absolute or escaping caller-side path names nothing
+        // the wrapper step can see.
+        buildcrab_core::backend::posix_path(location).map_err(|_| {
+            BackendError::Unsupported(format!(
+                "resolved dependency {:?} location is not a root-relative \
+                 path under the layout; in provider-owns-root mode for \
+                 {label} local packages stand under the root for {flag}",
+                dependency.name()
+            ))
+        })?;
+        packages.push(location.to_owned());
+    }
+    Ok(packages)
+}
+
+/// A declaration carrying a URL input cannot plan in
+/// provider-owns-root mode: the engine stages no materialized
+/// file beside the recipe, and the wrapper is never left to
+/// fetch the declared URL itself.
+pub(crate) fn provider_declaration_check(
+    declaration: &Declaration,
+    label: &str,
+) -> Result<(), BackendError> {
+    for input in declaration.inputs.iter() {
+        if matches!(input.source, InputSource::Url(_)) {
+            return Err(BackendError::Unsupported(format!(
+                "declared URL input {:?} cannot be honoured in \
+                 provider-owns-root mode for {label}: staging is skipped, \
+                 so no materialized file reaches the wrapper",
+                input.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Root-relative path argument for a wrapper step: the
+/// executor resolves it against the root as the step sees it,
+/// never the host layout root.
+pub(crate) fn provider_root_arg(path: &Path) -> Result<StepText, BackendError> {
+    Ok(StepText::root_path(workdir(path)?))
+}
+
+/// `--flag=<root-relative path>` wrapper argument.
+pub(crate) fn provider_root_option(flag: &str, path: &Path) -> Result<StepText, BackendError> {
+    Ok(StepText::literal_then_root_path(
+        format!("{flag}="),
+        workdir(path)?,
+    ))
+}
+
+/// The layout directories a provider plan writes under. The
+/// engine creates no layout directories in this mode, so the
+/// plan creates its own artifact/build directories before the
+/// wrapper runs; root preparation itself stays the wrapper's.
+pub(crate) fn provider_dirs_step(directories: &[PathBuf]) -> Result<Step, BackendError> {
+    let mut args = vec![StepText::literal("-p")];
+    for directory in directories {
+        args.push(provider_root_arg(directory)?);
+    }
+    Ok(Step::build(
+        "provider-dirs",
+        BuildCommand::new_typed("mkdir", args)?,
+    ))
+}
+
+/// Artifact spec under a layout directory.
+pub(crate) fn provider_spec(
+    directory: &Path,
+    kind: &str,
+    glob: &str,
+    optional: bool,
+) -> Result<ArtifactSpec, BackendError> {
+    let pattern = format!("{}/{glob}", buildcrab_core::backend::posix_path(directory)?);
+    let spec = ArtifactSpec::new(kind, pattern)
+        .map_err(|error| BackendError::Unsupported(error.to_string()))?;
+    Ok(if optional { spec.optional() } else { spec })
+}
+
+/// A provider-owns-root plan: build steps and artifact specs
+/// only. No install steps (the wrapper installs its own
+/// dependencies), no staging, config files, or plan
+/// directories (the engine skips all three in this mode, so
+/// carrying them would silently drop them).
+pub(crate) fn provider_plan(
+    declaration: Declaration,
+    build_steps: Vec<Step>,
+    artifact_specs: Vec<ArtifactSpec>,
+) -> Result<BuildPlan, BackendError> {
+    let plan = BuildPlan::new(declaration, ExecutionMode::ProviderOwnsRoot)
+        .with_build_steps(build_steps)
+        .with_artifact_specs(artifact_specs);
+    plan.validate()?;
+    Ok(plan)
 }
 
 #[cfg(test)]

@@ -63,6 +63,15 @@ SOURCERPM, and own-package dependency EVRs; arch pkgver;
 deb Version) compare by normalized identity with the
 incarnation dropped, and the SRPM spec payload digest
 is dropped because the stamped spec carries that release.
+Deb source bookkeeping (.dsc, plain/orig/debian tarballs,
+.diff.gz, .buildinfo/.changes) is modelled stamped the
+same way: only the verified stamp drops from its name,
+Version, and checksum-row names, checksum digest/size
+for regenerated artifacts zero, and a stamped changelog
+fake entry (header stamp and trailer date) normalizes
+in the .deb payload/md5sums, source tarball, .diff.gz,
+and .changes Changes evidence. Everything else in that
+evidence compares exact.
 The incarnation itself is pinned per arm: every stamped
 artifact in an arm shares one incarnation and it must
 agree with the _buildenv release/bcnt/versrel the
@@ -185,6 +194,7 @@ difference otherwise.
 
 import base64
 import bz2
+import datetime
 import errno
 import gzip
 import io
@@ -944,39 +954,15 @@ def binary_name_ok(name, package, backend="rpm", listed=None):
     if apk_waived_artifact(name):
         return backend == "apk"
     if backend == "deb" and package and "/" not in name:
-        # Debian source/build bookkeeping beside the .deb:
-        # <package>_<version>.dsc, the source tarball, and
-        # <package>_<version>_<arch>.buildinfo/.changes.
-        # A stamped bookkeeping name (+counter.bcnt) is
-        # unmodelled: its content carries the stamp and
-        # checksums of stamped artifacts, which no shape
-        # here judges, so it refuses by name instead of
-        # pairing by a normalized identity over a raw
-        # digest. The .deb itself is modelled stamped.
-        for suffix in (".dsc", ".tar.xz", ".tar.gz",
-                       ".tar.bz2"):
-            if name.endswith(suffix):
-                stem = name[: -len(suffix)]
-                pkg, sep, version = stem.rpartition("_")
-                # Orig/debian/component tarballs are not
-                # modelled (corpus.sh): the infix parses
-                # into the version, where a stamp before
-                # it would evade the refusal above.
-                return bool(sep) and pkg == package \
-                    and deb_version_ok(version) \
-                    and deb_stamp_suffix(version) is None \
-                    and not re.search(
-                        r"(?:^|\.)(?:orig|debian)(?:[-.]|$)",
-                        version,
-                    )
-        for suffix in (".buildinfo", ".changes"):
-            if name.endswith(suffix):
-                parts = name[: -len(suffix)].rsplit("_", 2)
-                return len(parts) == 3 \
-                    and parts[0] == package \
-                    and deb_version_ok(parts[1]) \
-                    and deb_stamp_suffix(parts[1]) is None \
-                    and parts[2] in DEB_ARCHES | {"source"}
+        # Debian source/build bookkeeping beside the .deb,
+        # stamped or not: .dsc, plain/orig/debian source
+        # tarballs, .diff.gz, and .buildinfo/.changes.
+        # The name parse is exact (one modelled suffix,
+        # one stamp at the version end, orig unstamped),
+        # so a foreign or stamp-hiding name falls through
+        # to unmodelled below.
+        if parse_deb_bookkeeping_name(name, package) is not None:
+            return True
     if not package or "/" in name:
         return False
     fmt = binary_format(name)
@@ -1183,28 +1169,127 @@ def deb_stamp_suffix(version):
     return None
 
 
-def normalized_deb_name(name, stamp=None):
-    """Deb name with the verified stamp dropped.
+DEB_TARBALL_EXTS = ("gz", "xz", "bz2")
 
-    Bookkeeping names never normalize: a stamped one is
-    unmodelled evidence (see binary_name_ok).
+
+def _deb_version_parts(version):
+    """(base, stamp|None) for a modelled deb version.
+
+    One stamp at the version end only: a second stamp in
+    the base, or an orig/debian/diff token inside the
+    version where a stamp could hide before a suffix,
+    is unmodelled and returns None.
     """
-    if stamp is None or "/" in name:
-        return name
-    match = re.fullmatch(
-        r"([^_]+)_([^_]+?)(_[^_]+)?(\.deb)",
-        name,
-    )
-    if match is None:
-        return name
-    pkg_name, version, arch_part, suffix = match.groups()
-    if deb_stamp_suffix(version) != stamp:
-        return name
-    version = version[: -len(stamp) - 1] + "+incarnation"
-    return f"{pkg_name}_{version}{arch_part or ''}{suffix}"
+    if not deb_version_ok(version):
+        return None
+    if re.search(r"(?:^|\.)(?:orig|debian|diff)(?:[-.+~]|$)",
+                 version):
+        return None
+    stamp = deb_stamp_suffix(version)
+    if stamp is None:
+        return version, None
+    base = version[: -len(stamp) - 1]
+    if not deb_version_ok(base) \
+            or deb_stamp_suffix(base) is not None:
+        return None
+    return base, stamp
 
 
-def normalized_binary_name(name, stamp=None):
+def parse_deb_bookkeeping_name(name, package=None):
+    """(kind, package, version, arch, suffix) or None.
+
+    Kind is dsc, buildinfo, changes, tarball (native),
+    orig, debian, or diff; suffix is the exact modelled
+    suffix (.debian.tar.xz, .diff.gz, ...). The orig
+    tarball carries the upstream version and never a
+    stamp; every other kind may carry the one stamp
+    _deb_version_parts admits. Component tarballs
+    (.orig-foo.tar.*) and unmodelled compressions
+    (.tar.zst, .diff.xz) do not parse.
+    """
+    if not name or "/" in name:
+        return None
+    arch = None
+    kind = None
+    suffix = None
+    for candidate in (".buildinfo", ".changes"):
+        if name.endswith(candidate):
+            parts = name[: -len(candidate)].rsplit("_", 2)
+            if len(parts) != 3:
+                return None
+            pkg, version, arch = parts
+            if arch not in DEB_ARCHES | {"source"}:
+                return None
+            kind = candidate[1:]
+            suffix = candidate
+            break
+    if kind is None:
+        for infix, infix_kind in ((".debian", "debian"),
+                                  (".orig", "orig")):
+            for ext in DEB_TARBALL_EXTS:
+                candidate = f"{infix}.tar.{ext}"
+                if name.endswith(candidate):
+                    kind, suffix = infix_kind, candidate
+                    break
+            if kind is not None:
+                break
+        if kind is None and name.endswith(".diff.gz"):
+            kind, suffix = "diff", ".diff.gz"
+        if kind is None and name.endswith(".dsc"):
+            kind, suffix = "dsc", ".dsc"
+        if kind is None:
+            for ext in DEB_TARBALL_EXTS:
+                candidate = f".tar.{ext}"
+                if name.endswith(candidate):
+                    kind, suffix = "tarball", candidate
+                    break
+        if kind is None:
+            return None
+        pkg, sep, version = name[: -len(suffix)].rpartition("_")
+        if not sep:
+            return None
+    if not DEB_PACKAGE_RE.fullmatch(pkg):
+        return None
+    if package is not None and pkg != package:
+        return None
+    parts = _deb_version_parts(version)
+    if parts is None:
+        return None
+    if kind == "orig" and parts[1] is not None:
+        return None
+    return kind, pkg, version, arch, suffix
+
+
+def normalized_deb_name(name, stamp=None, package=None):
+    """Deb or bookkeeping name with the verified stamp
+    replaced by +incarnation, so arms at differing
+    stamps pair. Only the exact verified stamp at the
+    version end of a modelled name drops; a wrong,
+    second, or hidden stamp compares exact.
+    """
+    if stamp is None or "/" in name \
+            or release_incarnation(stamp)[0] is None:
+        return name
+    parsed = parse_deb_filename(name)
+    if parsed is not None:
+        pkg, version = parsed["name"], parsed["version"]
+        if package is not None and pkg != package \
+                and not pkg.startswith(f"{package}-"):
+            return name
+        tail = f"_{parsed['arch']}.deb"
+    else:
+        bookkeeping = parse_deb_bookkeeping_name(name, package)
+        if bookkeeping is None:
+            return name
+        _kind, pkg, version, arch, suffix = bookkeeping
+        tail = (f"_{arch}" if arch else "") + suffix
+    parts = _deb_version_parts(version)
+    if parts is None or parts[1] != stamp:
+        return name
+    return f"{pkg}_{parts[0]}+incarnation{tail}"
+
+
+def normalized_binary_name(name, stamp=None, package=None):
     """Binary identity: verified stamp dropped, else exact."""
     fmt = binary_format(name)
     if fmt == "flatpak":
@@ -1215,7 +1300,7 @@ def normalized_binary_name(name, stamp=None):
         return normalized_rpm_name(name, stamp)
     if fmt == "apk":
         return name
-    return normalized_deb_name(name, stamp)
+    return normalized_deb_name(name, stamp, package)
 
 
 def stamped_artifacts(binaries):
@@ -1254,13 +1339,20 @@ def stamped_artifacts(binaries):
         elif fmt == "deb":
             parsed = parse_deb_filename(name)
             if parsed is not None:
-                suffix = deb_stamp_suffix(parsed["version"])
-                version = (
-                    parsed["version"][: -len(suffix) - 1]
-                    if suffix is not None
-                    else parsed["version"]
-                )
-                rows.append((name, version, suffix, False))
+                parts = _deb_version_parts(parsed["version"])
+                if parts is not None:
+                    rows.append((name, parts[0], parts[1], False))
+        else:
+            # Deb bookkeeping carries the same stamp slot
+            # (orig excepted: upstream version, no stamp),
+            # so a bookkeeping stamp the _buildenv does
+            # not assign is the same mismatch as a .deb
+            # stamp it does not assign.
+            bookkeeping = parse_deb_bookkeeping_name(name)
+            if bookkeeping is not None \
+                    and bookkeeping[0] != "orig":
+                parts = _deb_version_parts(bookkeeping[2])
+                rows.append((name, parts[0], parts[1], False))
     return rows
 
 
@@ -2122,6 +2214,7 @@ def buildenv_problems_and_stamp(snap, expected):
         versrel_rows = [
             row for row in rows
             if binary_format(row[0]) != "deb"
+            and parse_deb_bookkeeping_name(row[0]) is None
         ]
         if counter is not None and "versrel" in values \
                 and versrel_rows:
@@ -5289,6 +5382,142 @@ def normalized_makepkg_conf(text):
     return "\n".join(lines) + "\n"
 
 
+_RFC2822_MONTHS = {
+    name: index + 1
+    for index, name in enumerate(
+        ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"))
+}
+
+
+def _rfc2822_date_ok(text):
+    """A real RFC 2822 date, weekday consistent."""
+    match = re.fullmatch(
+        r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun), ([0-9]{2}) "
+        r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+        r"([0-9]{4}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) "
+        r"([+-])([0-9]{2})([0-9]{2})",
+        text,
+    )
+    if match is None:
+        return False
+    weekday, day, month, year, hour, minute, second = \
+        match.groups()[:7]
+    offset_hour, offset_minute = match.groups()[8:]
+    if int(hour) > 23 or int(minute) > 59 \
+            or int(second) > 60 \
+            or int(offset_hour) > 23 or int(offset_minute) > 59:
+        return False
+    try:
+        date = datetime.date(
+            int(year), _RFC2822_MONTHS[month], int(day))
+    except ValueError:
+        return False
+    return date.strftime("%a") == weekday
+
+
+def _changelog_rest_ok(rest):
+    """Distribution/urgency tail of a changelog header."""
+    return rest == "" or re.fullmatch(
+        r" [A-Za-z0-9][A-Za-z0-9.+-]*"
+        r"(?:; urgency=(?:low|medium|high|emergency|critical))?",
+        rest,
+    ) is not None
+
+
+def _fake_entry_header(line, prefix, package, base, stamp):
+    """Normalized debtransform fake-entry header or None."""
+    head = f"{prefix}{package} ({base}+{stamp})"
+    if not line.startswith(head):
+        return None
+    rest = line[len(head):]
+    if not _changelog_rest_ok(rest):
+        return None
+    return f"{prefix}{package} ({base}+incarnation){rest}"
+
+
+def _fake_entry_trailer(line, prefix):
+    """Normalized debtransform fake-entry trailer or None.
+
+    The trailer is the exact debtransform identity with
+    an RFC 2822 date; only the date normalizes.
+    """
+    head = f"{prefix}-- debtransform <build@opensuse.org>  "
+    if not line.startswith(head):
+        return None
+    if not _rfc2822_date_ok(line[len(head):]):
+        return None
+    return head + "<normalized>"
+
+
+def _changelog_entry_header_ok(line, prefix, package):
+    """An unstamped changelog entry header for package."""
+    match = re.fullmatch(
+        re.escape(prefix + package) + r" \(([^)]+)\)(.*)", line)
+    if match is None:
+        return False
+    parts = _deb_version_parts(match.group(1))
+    return parts is not None and parts[1] is None \
+        and _changelog_rest_ok(match.group(2))
+
+
+def normalized_changelog_bytes(data, package, base, stamp):
+    """Changelog bytes with the fake entry normalized.
+
+    The modelled shape is the exact debtransform fake
+    entry at the top (stamped header, bullet, dated
+    trailer) over an unstamped entry for the package;
+    only the header stamp and trailer date change.
+    Anything else returns None and compares exact.
+    """
+    if not data.endswith(b"\n"):
+        return None
+    chunks = data.split(b"\n")
+    if len(chunks) < 8:
+        return None
+    try:
+        lines = [chunk.decode("ascii") for chunk in chunks[:7]]
+    except UnicodeDecodeError:
+        return None
+    header = _fake_entry_header(lines[0], "", package, base, stamp)
+    trailer = _fake_entry_trailer(lines[4], " ")
+    if header is None or trailer is None:
+        return None
+    if lines[1] != "" \
+            or lines[2] != "  * version number update by debtransform" \
+            or lines[3] != "" or lines[5] != "":
+        return None
+    if not _changelog_entry_header_ok(lines[6], "", package):
+        return None
+    normalized = [
+        header.encode("ascii"), b"", chunks[2], b"",
+        trailer.encode("ascii"), b"",
+    ]
+    return b"\n".join(normalized + chunks[6:])
+
+
+def _gzip_decompress_bounded(data, limit):
+    """One gzip member decompressed, bounded, or ValueError.
+
+    Trailing garbage and concatenated members refuse:
+    the modelled gzip evidence is a single member.
+    """
+    decompressor = zlib.decompressobj(31)
+    try:
+        out = decompressor.decompress(data, limit + 1)
+    except zlib.error as error:
+        raise ValueError(f"gzip content is unreadable: {error!r}") \
+            from error
+    if len(out) > limit:
+        raise ValueError(f"gzip content expands over {limit} bytes")
+    if not decompressor.eof:
+        raise ValueError("gzip content is truncated")
+    if decompressor.unused_data or decompressor.unconsumed_tail:
+        raise ValueError(
+            "gzip content carries trailing or concatenated data")
+    return out
+
+
 # Deb822 checksum fields and their digest hex lengths:
 # Files carries md5 rows, Checksums-* its named digest.
 CHECKSUM_FIELD_HEX = {
@@ -5305,53 +5534,60 @@ CHECKSUM_FIELD_HEX = {
 SOURCE_TARBALL_RE = re.compile(r"\.tar\.(gz|xz|bz2|zst|lzma)$")
 
 
-def _deb_bookkeeping_identity(name, package):
-    """(kind, version, arch) a bookkeeping file name proves.
+def _deb_bookkeeping_identity(name, package, stamp=None):
+    """(kind, version, arch, version_stamp) or None.
 
     The containing file scopes the waiver below: only a
     modelled .dsc, .buildinfo, or .changes name of this
-    package, unstamped, carries an identity; anything
-    else waives nothing.
+    package carries an identity, and a stamped one only
+    under its verified stamp; anything else waives
+    nothing.
     """
-    if not name or not package or "/" in name:
+    bookkeeping = parse_deb_bookkeeping_name(name, package)
+    if bookkeeping is None \
+            or bookkeeping[0] not in ("dsc", "buildinfo", "changes"):
         return None
-    if name.endswith(".dsc"):
-        pkg, sep, version = name[:-len(".dsc")].rpartition("_")
-        if sep and pkg == package and deb_version_ok(version) \
-                and deb_stamp_suffix(version) is None:
-            return ("dsc", version, None)
+    kind, _pkg, version, arch, _suffix = bookkeeping
+    version_stamp = _deb_version_parts(version)[1]
+    if version_stamp is not None and stamp != version_stamp:
         return None
-    for suffix, kind in ((".buildinfo", "buildinfo"),
-                         (".changes", "changes")):
-        if name.endswith(suffix):
-            parts = name[:-len(suffix)].rsplit("_", 2)
-            if len(parts) == 3 and parts[0] == package \
-                    and deb_version_ok(parts[1]) \
-                    and deb_stamp_suffix(parts[1]) is None \
-                    and parts[2] in DEB_ARCHES | {"source"}:
-                return (kind, parts[1], parts[2])
-            return None
-    return None
+    return kind, version, arch, version_stamp
+
+
+# Source-artifact kinds one containing file may list
+# together: native plain tarball alone, quilt orig plus
+# debian, diff-form orig plus diff.
+_SOURCE_KIND_CONFLICTS = {
+    "tarball": {"orig", "debian", "diff"},
+    "orig": {"tarball"},
+    "debian": {"tarball", "diff"},
+    "diff": {"tarball", "debian"},
+}
 
 
 def _checksum_row_waived(field, line, package, identity):
-    """The waived name of a correctly shaped checksum row.
+    """(name, normalized_name, slot, source_kind) or None.
 
     Files rows are digest, size, section, priority, name
     in a .changes and digest, size, name in a .dsc;
     Checksums-* rows are digest, size, name, and a
     .buildinfo carries no Files field. The named
     artifact is scoped to the containing file: a .dsc
-    waives only its source tarball, a .buildinfo only
-    its .dsc and .deb rows, a .changes the .dsc, source
-    tarball, and .buildinfo -- each at the containing
+    waives its source artifacts (plain, orig at the
+    upstream version, debian, diff), a .buildinfo its
+    .dsc and .deb rows, a .changes those plus its
+    .buildinfo and .deb rows -- each at the containing
     file's version, and its arch where the name carries
-    one (a .deb row may be arch-all). Those bytes
-    regenerate per arm; anything else -- another
-    version or arch, a malformed row, folded text --
-    is evidence and compares as written.
+    one (a .deb row may be arch-all or a split
+    subpackage). Those bytes regenerate per arm;
+    anything else -- another version or arch, a
+    malformed row, folded text -- is evidence and
+    compares as written. The slot names the one
+    artifact of its kind the file may list (debian
+    tarballs one per compression: the debtransform
+    .gz and the dpkg-source .xz both surface).
     """
-    kind, version, arch = identity
+    kind, version, arch, version_stamp = identity
     parts = line.split()
     if field == "Files":
         if kind == "changes" and len(parts) == 5:
@@ -5378,14 +5614,29 @@ def _checksum_row_waived(field, line, package, identity):
         return None
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+._~-]*", name):
         return None
-    dsc = f"{package}_{version}.dsc"
-    tarballs = {f"{package}_{version}.tar.{ext}"
-                for ext in ("xz", "gz", "bz2")}
-    if kind == "dsc":
-        return name if name in tarballs else None
-    if kind == "buildinfo":
-        if name == dsc:
-            return name
+    base = _deb_version_parts(version)[0]
+    upstream = base.rpartition("-")[0] or base
+    candidates = {}
+    if kind in ("dsc", "changes"):
+        for ext in DEB_TARBALL_EXTS:
+            candidates[f"{package}_{version}.tar.{ext}"] = \
+                (("tarball",), "tarball")
+            candidates[f"{package}_{upstream}.orig.tar.{ext}"] = \
+                (("orig",), "orig")
+            candidates[f"{package}_{version}.debian.tar.{ext}"] = \
+                (("debian", ext), "debian")
+        candidates[f"{package}_{version}.diff.gz"] = \
+            (("diff",), "diff")
+    if kind in ("changes", "buildinfo"):
+        candidates[f"{package}_{version}.dsc"] = (("dsc",), None)
+    if kind == "changes":
+        candidates[f"{package}_{version}_{arch}.buildinfo"] = \
+            (("buildinfo",), None)
+    slot = None
+    source_kind = None
+    if name in candidates:
+        slot, source_kind = candidates[name]
+    elif kind in ("changes", "buildinfo"):
         parsed = parse_deb_filename(name)
         if parsed is not None \
                 and (parsed["name"] == package
@@ -5393,98 +5644,165 @@ def _checksum_row_waived(field, line, package, identity):
                          f"{package}-")) \
                 and parsed["version"] == version \
                 and parsed["arch"] in (arch, "all"):
-            return name
+            slot = ("deb", parsed["name"], parsed["arch"])
+    if slot is None:
         return None
-    if name == dsc or name in tarballs \
-            or name == f"{package}_{version}_{arch}.buildinfo":
-        return name
-    return None
+    normalized_name = (
+        normalized_deb_name(name, version_stamp)
+        if version_stamp is not None else name
+    )
+    return name, normalized_name, slot, source_kind
 
 
-def _normalized_checksum_row(line):
+def _normalized_checksum_row(line, name, normalized_name):
     """A waived checksum row with digest and size zeroed.
 
-    The artifact name and any section/priority columns
-    stay as written, separators included: only the two
-    regenerated values normalize, so a changed reference
-    or a missing row still differs. A row whose fields
-    are not separated by spaces/tabs is not the dpkg
-    shape and does not normalize.
+    The artifact name normalizes by the verified stamp
+    and any section/priority columns stay as written,
+    separators included: only the regenerated values
+    and the stamp token normalize, so a changed
+    reference or a missing row still differs. A row
+    whose fields are not separated by spaces/tabs is
+    not the dpkg shape and does not normalize.
     """
     match = re.match(
         r"([ \t]+)([0-9A-Fa-f]+)([ \t]+)[0-9]+(?=[ \t])",
         line)
     if match is None:
         return None
+    rest = line[match.end():]
+    if not rest.endswith(name) or len(rest) <= len(name) \
+            or rest[-len(name) - 1] not in " \t":
+        return None
+    rest = rest[: -len(name)] + normalized_name
     return (match.group(1) + "0" * len(match.group(2))
-            + match.group(3) + "0" + line[match.end():])
+            + match.group(3) + "0" + rest)
 
 
-def normalized_deb_bookkeeping(text, package=None, containing=None):
+def normalized_deb_bookkeeping(text, package=None, containing=None,
+                               stamp=None):
     """Debian bookkeeping text with per-arm values normalized.
 
     Build-Date is wall-clock run state in a .buildinfo;
-    checksum rows naming a regenerated artifact of the
-    containing file (see _checksum_row_waived) carry it
+    in a stamped .changes the Date and the debtransform
+    fake entry in Changes carry the transform time, and
+    the Version field carries the stamp. Checksum rows
+    naming a regenerated artifact of the containing
+    file (see _checksum_row_waived) carry it
     transitively. Only the regenerated values normalize
-    (the Build-Date value, a row's digest and size): the
-    line itself, its artifact name, and any
-    section/priority columns stay, so a missing line or
-    a changed reference compares different. The waiver
-    is scoped to the containing file's kind, version,
-    and arch, to correctly shaped rows in the deb822
-    checksum fields of the first paragraph only, one
-    row per field and artifact and one source-tarball
-    name: folded text under Changes, any other field,
-    a later paragraph, or a duplicate row compares
-    exact, however it ends. A containing name with no
-    modelled identity waives nothing. Lines split only
-    on the deb822 LF delimiter and retained lines keep
-    their original terminators (CRLF included); a bare
-    CR or a Unicode line separator is content, and a
-    missing final newline stays missing. Everything
-    else exact.
+    (the dates, the stamp token, a row's digest and
+    size): each line itself, its artifact identity, and
+    any section/priority columns stay, so a missing
+    line or a changed reference compares different.
+    The waiver is scoped to the containing file's kind,
+    version, arch, and verified stamp, to correctly
+    shaped rows in the deb822 checksum fields of the
+    first paragraph only, one row per field and
+    artifact, one name per artifact slot, and one
+    source form: folded text outside the modelled
+    fake entry, any other field, a later paragraph, or
+    a duplicate row compares exact, however it ends.
+    A containing name with no modelled identity (a
+    stamped name without its verified stamp included)
+    waives nothing. Lines split only on the deb822 LF
+    delimiter and retained lines keep their original
+    terminators (CRLF included); a bare CR or a Unicode
+    line separator is content, and a missing final
+    newline stays missing. Everything else exact.
     """
-    identity = _deb_bookkeeping_identity(containing, package)
+    identity = _deb_bookkeeping_identity(containing, package, stamp)
     if identity is None:
         return text
+    kind, version, _arch, version_stamp = identity
+    base = _deb_version_parts(version)[0]
     lines = []
     field = None
     paragraph = 0
     build_date_normalized = False
+    version_normalized = False
+    date_normalized = False
+    changes_normalized = False
     waived_rows = set()
-    tarball_name = None
+    slot_names = {}
+    source_kinds = set()
     chunks = text.split("\n")
-    for index, raw in enumerate(chunks):
+
+    def chunk_line(index):
+        raw = chunks[index]
         terminator = "\n" if index < len(chunks) - 1 else ""
         # A CR before the LF is the CRLF terminator, not
         # content; a trailing CR with no LF is content.
         cr = "\r" if terminator and raw.endswith("\r") else ""
         line = raw[:len(raw) - len(cr)] if cr else raw
+        return raw, terminator, cr, line
+
+    index = 0
+    while index < len(chunks):
+        raw, terminator, cr, line = chunk_line(index)
         if line == "":
             paragraph += 1
             field = None
             lines.append(raw + terminator)
+            index += 1
             continue
         if line[:1] in (" ", "\t"):
             if paragraph == 0 and field in CHECKSUM_FIELD_HEX:
-                name = _checksum_row_waived(
+                waived = _checksum_row_waived(
                     field, line, package, identity)
-                normalized = _normalized_checksum_row(line) \
-                    if name is not None else None
-                if normalized is not None \
-                        and (field, name) not in waived_rows \
-                        and (tarball_name is None
-                             or not name.endswith(
-                                 (".tar.xz", ".tar.gz",
-                                  ".tar.bz2"))
-                             or name == tarball_name):
-                    waived_rows.add((field, name))
-                    if name.endswith(
-                            (".tar.xz", ".tar.gz",
-                             ".tar.bz2")):
-                        tarball_name = name
-                    lines.append(normalized + cr + terminator)
+                if waived is not None:
+                    name, normalized_name, slot, source_kind = waived
+                    conflict = source_kind is not None and bool(
+                        source_kinds
+                        & _SOURCE_KIND_CONFLICTS[source_kind])
+                    normalized = _normalized_checksum_row(
+                        line, name, normalized_name)
+                    if normalized is not None and not conflict \
+                            and (field, normalized_name) \
+                            not in waived_rows \
+                            and slot_names.get(
+                                slot, normalized_name) \
+                            == normalized_name:
+                        waived_rows.add((field, normalized_name))
+                        slot_names[slot] = normalized_name
+                        if source_kind is not None:
+                            source_kinds.add(source_kind)
+                        lines.append(normalized + cr + terminator)
+                        index += 1
+                        continue
+            elif paragraph == 0 and field == "Changes" \
+                    and kind == "changes" \
+                    and version_stamp is not None \
+                    and not changes_normalized \
+                    and index + 6 < len(chunks):
+                # The folded fake entry: header, blank,
+                # bullet, blank, trailer, blank, then the
+                # unstamped entry it was stamped over.
+                sequence = [
+                    chunk_line(index + offset)[3]
+                    for offset in range(7)
+                ]
+                header = _fake_entry_header(
+                    sequence[0], " ", package, base, version_stamp)
+                trailer = _fake_entry_trailer(sequence[4], "  ")
+                if header is not None and trailer is not None \
+                        and sequence[1] == " ." \
+                        and sequence[2] == \
+                        "   * version number update by debtransform" \
+                        and sequence[3] == " ." \
+                        and sequence[5] == " ." \
+                        and _changelog_entry_header_ok(
+                            sequence[6], " ", package):
+                    for offset in range(6):
+                        raw_o, terminator_o, cr_o, _line_o = \
+                            chunk_line(index + offset)
+                        if offset == 0:
+                            lines.append(header + cr_o + terminator_o)
+                        elif offset == 4:
+                            lines.append(trailer + cr_o + terminator_o)
+                        else:
+                            lines.append(raw_o + terminator_o)
+                    changes_normalized = True
+                    index += 6
                     continue
         elif line.startswith("Build-Date:"):
             field = "Build-Date"
@@ -5492,7 +5810,7 @@ def normalized_deb_bookkeeping(text, package=None, containing=None):
             # Build-Date in a .buildinfo normalizes;
             # malformed, duplicate, or other-file lines
             # compare as written.
-            if identity[0] == "buildinfo" and paragraph == 0 \
+            if kind == "buildinfo" and paragraph == 0 \
                     and not build_date_normalized \
                     and re.fullmatch(
                     r"Build-Date: (Mon|Tue|Wed|Thu|Fri|Sat|Sun), "
@@ -5503,6 +5821,35 @@ def normalized_deb_bookkeeping(text, package=None, containing=None):
                 build_date_normalized = True
                 lines.append(
                     "Build-Date: <normalized>" + cr + terminator)
+                index += 1
+                continue
+        elif line.startswith("Version:") and paragraph == 0 \
+                and version_stamp is not None \
+                and not version_normalized:
+            field = "Version"
+            match = re.fullmatch(
+                r"Version: ((?:[0-9]+:)?)" + re.escape(version), line)
+            if match is not None and (
+                    not match.group(1)
+                    or canonical_int(
+                        match.group(1)[:-1], 0, 2**31 - 1)
+                    is not None):
+                version_normalized = True
+                lines.append(
+                    f"Version: {match.group(1)}{base}+incarnation"
+                    + cr + terminator)
+                index += 1
+                continue
+        elif line.startswith("Date:") and paragraph == 0 \
+                and kind == "changes" \
+                and version_stamp is not None \
+                and not date_normalized:
+            field = "Date"
+            if line.startswith("Date: ") \
+                    and _rfc2822_date_ok(line[len("Date: "):]):
+                date_normalized = True
+                lines.append("Date: <normalized>" + cr + terminator)
+                index += 1
                 continue
         elif ":" in line:
             field = line.split(":", 1)[0]
@@ -5512,7 +5859,537 @@ def normalized_deb_bookkeeping(text, package=None, containing=None):
             # after either is not a checksum row.
             field = None
         lines.append(raw + terminator)
+        index += 1
     return "".join(lines)
+
+
+def _deb_ar_members(path):
+    """(ar member name -> bytes, problem) for a .deb.
+
+    The modelled member set is exactly debian-binary
+    (2.0), one control tar, and one data tar, as the
+    snapshot extractor judges it; anything else is not
+    changelog evidence this comparator reads.
+    """
+    try:
+        data = read_regular_bytes(path)
+    except (OSError, ValueError) as error:
+        return None, f"deb is not readable evidence: {error!r}"
+    if not data.startswith(b"!<arch>\n"):
+        return None, "deb is not an ar archive"
+    members = {}
+    order = []
+    offset = 8
+    while offset < len(data):
+        if offset + 60 > len(data):
+            return None, "deb ar archive has trailing garbage"
+        header = data[offset:offset + 60]
+        if header[58:60] != b"`\n":
+            return None, "deb ar member header malformed"
+        try:
+            name = header[0:16].decode("ascii").strip().rstrip("/")
+            mode_field = header[40:48].decode("ascii").strip()
+            size_text = header[48:58].decode("ascii").strip()
+        except UnicodeDecodeError:
+            return None, "deb ar member header is not ASCII"
+        if not size_text or any(
+                char not in "0123456789" for char in size_text):
+            return None, "deb ar member size malformed"
+        if not mode_field or any(
+                char not in "01234567" for char in mode_field):
+            return None, f"deb ar member {name!r} mode malformed"
+        size = int(size_text)
+        if offset + 60 + size > len(data):
+            return None, f"deb ar member {name!r} truncated"
+        if name in members:
+            return None, f"deb duplicate ar member: {name!r}"
+        members[name] = data[offset + 60:offset + 60 + size]
+        order.append(name)
+        if size % 2:
+            if offset + 60 + size >= len(data) \
+                    or data[offset + 60 + size] != 0x0A:
+                return None, \
+                    f"deb ar member {name!r} pad byte malformed"
+        offset += 60 + size + (size % 2)
+    control_names = [n for n in order if n.startswith("control.tar")]
+    data_names = [n for n in order if n.startswith("data.tar")]
+    if len(order) != 3 or order[0] != "debian-binary" \
+            or len(control_names) != 1 or len(data_names) != 1:
+        return None, (
+            "deb ar members are not exactly "
+            f"debian-binary/control.tar.*/data.tar.*: {order!r}")
+    if members["debian-binary"] != b"2.0\n":
+        return None, "deb debian-binary is not 2.0"
+    for member_name in (control_names[0], data_names[0]):
+        if not member_name.endswith(
+                (".tar", ".tar.gz", ".tar.xz", ".tar.bz2",
+                 ".tar.zst")):
+            return None, \
+                f"deb unsupported tar compression in {member_name!r}"
+    return members, None
+
+
+def _tar_wanted_members(tar_bytes, wanted):
+    """(wanted path -> bytes, problem) from a tar blob.
+
+    Every member is walked under the source-tarball
+    count/expanded bounds; a wanted member must be one
+    regular file within the evidence bound. A tar the
+    stdlib cannot decompress (zstd) is a problem, never
+    a silent skip.
+    """
+    found = {}
+    count = 0
+    expanded = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes),
+                          mode="r:*") as archive:
+            for member in archive:
+                count += 1
+                if count > MAX_SOURCE_TARBALL_MEMBERS:
+                    return None, "deb tar carries too many members"
+                if member.isfile():
+                    expanded += member.size
+                    if expanded > MAX_SOURCE_TARBALL_EXPANDED_BYTES:
+                        return None, "deb tar expands over the bound"
+                name = member.name
+                while name.startswith("./"):
+                    name = name[2:]
+                name = name.rstrip("/")
+                if name not in wanted:
+                    continue
+                if name in found:
+                    return None, f"deb tar duplicate member {name!r}"
+                if not member.isfile():
+                    return None, \
+                        f"deb tar member {name!r} is not a regular file"
+                if member.size > MAX_EVIDENCE_BYTES:
+                    return None, \
+                        f"deb tar member {name!r} is over the bound"
+                handle = archive.extractfile(member)
+                if handle is None:
+                    return None, f"deb tar member {name!r} unreadable"
+                content = handle.read(MAX_EVIDENCE_BYTES + 1)
+                if len(content) != member.size:
+                    return None, f"deb tar member {name!r} truncated"
+                found[name] = content
+    except (OSError, ValueError, EOFError, OverflowError,
+            RecursionError, tarfile.TarError, lzma.LZMAError,
+            zlib.error) as error:
+        return None, f"deb tar is not readable evidence: {error!r}"
+    return found, None
+
+
+def _deb_changelog_info(path, raw_name, stamp, package=None):
+    """(info|None, problem|None) for a stamped .deb.
+
+    Info carries each modelled changelog.gz member with
+    its normalized decompressed bytes and the md5sums
+    member with its changelog line rehashed over the
+    normalized bytes. No verified stamp is (None, None):
+    the evidence compares exact. A stamped .deb whose
+    changelog evidence does not carry the modelled
+    fake entry is a problem, never a silent exact pass.
+    """
+    parsed = parse_deb_filename(raw_name)
+    if parsed is None:
+        return None, f"deb filename is not modelled: {raw_name!r}"
+    parts = _deb_version_parts(parsed["version"])
+    if parts is None or stamp is None or parts[1] != stamp:
+        return None, None
+    members, problem = _deb_ar_members(path)
+    if problem is not None:
+        return None, problem
+    data_name = next(
+        name for name in members if name.startswith("data.tar"))
+    control_name = next(
+        name for name in members if name.startswith("control.tar"))
+    changelog_paths = {
+        f"usr/share/doc/{parsed['name']}/changelog.gz",
+        f"usr/share/doc/{parsed['name']}/changelog.Debian.gz",
+    }
+    data_members, problem = _tar_wanted_members(
+        members[data_name], changelog_paths)
+    if problem is not None:
+        return None, problem
+    control_members, problem = _tar_wanted_members(
+        members[control_name], {"md5sums"})
+    if problem is not None:
+        return None, problem
+    changelogs = {}
+    for relative, raw_gz in sorted(data_members.items()):
+        try:
+            decompressed = _gzip_decompress_bounded(
+                raw_gz, MAX_EVIDENCE_BYTES)
+        except ValueError as error:
+            return None, (
+                f"deb changelog {relative!r} is not modelled "
+                f"gzip evidence: {error}")
+        normalized = normalized_changelog_bytes(
+            decompressed, package or parsed["name"],
+            parts[0], stamp)
+        if normalized is None:
+            return None, (
+                f"deb changelog {relative!r} carries no "
+                "modelled stamped fake entry")
+        changelogs[relative] = (raw_gz, normalized)
+    md5sums = control_members.get("md5sums")
+    md5sums_normalized = None
+    if md5sums is not None and changelogs:
+        if not md5sums.endswith(b"\n"):
+            return None, "deb md5sums lacks a final newline"
+        out = []
+        seen = set()
+        for line in md5sums.split(b"\n")[:-1]:
+            replaced = False
+            for relative, (raw_gz, normalized) in changelogs.items():
+                suffix = b"  " + relative.encode("ascii")
+                if line.endswith(suffix) \
+                        and len(line) == 32 + len(suffix):
+                    if line[:32] != hashlib.md5(
+                            raw_gz).hexdigest().encode("ascii"):
+                        return None, (
+                            "deb md5sums changelog line does "
+                            "not match the changelog content")
+                    out.append(
+                        hashlib.md5(normalized)
+                        .hexdigest().encode("ascii") + suffix)
+                    seen.add(relative)
+                    replaced = True
+                    break
+            if not replaced:
+                out.append(line)
+        if seen != set(changelogs):
+            return None, "deb md5sums does not list the changelog"
+        md5sums_normalized = b"\n".join(out) + b"\n"
+    return {
+        "changelogs": changelogs,
+        "md5sums": md5sums,
+        "md5sums_normalized": md5sums_normalized,
+    }, None
+
+
+def normalized_deb_payload_rows(rows, path, raw_name, stamp,
+                                package=None):
+    """(rows, problems) with the changelog row normalized.
+
+    Only a stamped .deb under its verified stamp, and
+    only the modelled changelog.gz payload row: its
+    size/digest become the normalized decompressed
+    changelog's, after proving the row named the .deb
+    content it claims. Every other row is exact.
+    """
+    parsed = parse_deb_filename(raw_name)
+    if parsed is None:
+        return rows, []
+    parts = _deb_version_parts(parsed["version"])
+    if parts is None or stamp is None or parts[1] != stamp:
+        return rows, []
+    changelog_paths = {
+        f"/usr/share/doc/{parsed['name']}/changelog.gz",
+        f"/usr/share/doc/{parsed['name']}/changelog.Debian.gz",
+    }
+    indexes = [
+        index for index, row in enumerate(rows)
+        if row.split()[:1] and row.split()[0] in changelog_paths
+    ]
+    if not indexes:
+        return rows, []
+    info, problem = _deb_changelog_info(
+        path, raw_name, stamp, package)
+    if problem is not None:
+        return rows, [problem]
+    out = list(rows)
+    problems = []
+    for index in indexes:
+        fields = rows[index].split()
+        relative = fields[0][1:]
+        entry = info["changelogs"].get(relative)
+        if len(fields) != 5 or fields[1] != "f" or entry is None:
+            problems.append(
+                f"deb payload changelog {fields[0]!r} is not "
+                "the deb data tar changelog")
+            continue
+        raw_gz, normalized = entry
+        if fields[2] != str(len(raw_gz)) or fields[4] != \
+                hashlib.sha256(raw_gz).hexdigest():
+            problems.append(
+                f"deb payload changelog {fields[0]!r} does "
+                "not match the deb content")
+            continue
+        fields[2] = str(len(normalized))
+        fields[4] = hashlib.sha256(normalized).hexdigest()
+        out[index] = " ".join(fields)
+    return out, problems
+
+
+def normalized_deb_meta_changelog(text, path, raw_name, stamp,
+                                  package=None):
+    """(meta text, problems) with md5sums normalized.
+
+    The Control-File md5sums digest covers the
+    changelog.gz hash transitively; under the verified
+    stamp it becomes the digest of the md5sums with
+    that line rehashed over the normalized changelog,
+    after proving the meta digest named the .deb
+    content it claims.
+    """
+    parsed = parse_deb_filename(raw_name)
+    if parsed is None:
+        return text, []
+    parts = _deb_version_parts(parsed["version"])
+    if parts is None or stamp is None or parts[1] != stamp:
+        return text, []
+    matches = [
+        match for match in (
+            re.fullmatch(
+                r"Control-File: md5sums ([0-7]{4}) ([0-9a-f]{64})",
+                line)
+            for line in text.split("\n"))
+        if match is not None
+    ]
+    if not matches:
+        return text, []
+    if len(matches) > 1:
+        return text, ["deb meta duplicate Control-File md5sums"]
+    info, problem = _deb_changelog_info(
+        path, raw_name, stamp, package)
+    if problem is not None:
+        return text, [problem]
+    if info["md5sums"] is None:
+        return text, [
+            "deb meta lists md5sums but the deb control "
+            "tar carries none"]
+    if hashlib.sha256(info["md5sums"]).hexdigest() \
+            != matches[0].group(2):
+        return text, [
+            "deb meta md5sums digest does not match the "
+            "deb content"]
+    if info["md5sums_normalized"] is None:
+        return text, []
+    digest = hashlib.sha256(
+        info["md5sums_normalized"]).hexdigest()
+    lines = []
+    for line in text.split("\n"):
+        match = re.fullmatch(
+            r"Control-File: md5sums ([0-7]{4}) ([0-9a-f]{64})",
+            line)
+        if match is not None:
+            line = f"Control-File: md5sums {match.group(1)} {digest}"
+        lines.append(line)
+    return "\n".join(lines), []
+
+
+def _diff_timestamp_ok(text):
+    """A regenerated diff header timestamp shape."""
+    if _rfc2822_date_ok(text):
+        return True
+    match = re.fullmatch(
+        r"([0-9]{4})-([0-9]{2})-([0-9]{2}) "
+        r"([0-9]{2}):([0-9]{2}):([0-9]{2})"
+        r"(?:\.[0-9]+)?(?: [+-][0-9]{4})?",
+        text,
+    )
+    if match is not None:
+        year, month, day, hour, minute, second = (
+            int(value) for value in match.groups())
+        try:
+            datetime.date(year, month, day)
+        except ValueError:
+            return False
+        return hour <= 23 and minute <= 59 and second <= 60
+    match = re.fullmatch(
+        r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun) "
+        r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+        r"([ 0-9][0-9]) ([0-9]{2}):([0-9]{2}):([0-9]{2}) "
+        r"([0-9]{4})",
+        text,
+    )
+    if match is None:
+        return False
+    weekday, month, day, hour, minute, second, year = \
+        match.groups()
+    try:
+        date = datetime.date(
+            int(year), _RFC2822_MONTHS[month], int(day))
+    except ValueError:
+        return False
+    return date.strftime("%a") == weekday \
+        and int(hour) <= 23 and int(minute) <= 59 \
+        and int(second) <= 60
+
+
+def normalized_diff_gz(path, name=None, stamp=None):
+    """(normalized diff text, problem) for a .diff.gz.
+
+    The decompressed content must be modelled unified
+    diff: optional diff line, ---/+++ headers, hunks
+    whose body counts match their headers. Regenerated
+    header timestamps normalize, and under the verified
+    stamp the debtransform fake entry in the
+    debian/changelog diff normalizes stamp and date.
+    Junk, truncated hunks, and trailing gzip data are
+    a named problem, never a digest pass.
+    """
+    bookkeeping = parse_deb_bookkeeping_name(name)
+    if bookkeeping is None or bookkeeping[0] != "diff":
+        return None, f"diff.gz name is not modelled evidence: {name!r}"
+    _kind, package, version, _arch, _suffix = bookkeeping
+    base, version_stamp = _deb_version_parts(version)
+    try:
+        content = _gzip_decompress_bounded(
+            read_regular_bytes(path), MAX_EVIDENCE_BYTES)
+    except (OSError, ValueError) as error:
+        return None, f"diff.gz is not readable gzip evidence: {error}"
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "diff.gz content is not UTF-8 text"
+    if not text or not text.endswith("\n") \
+            or "\x00" in text or "\r" in text:
+        return None, "diff.gz content is not modelled unified diff"
+
+    def fail(message):
+        return None, \
+            f"diff.gz is not modelled unified diff evidence: {message}"
+
+    lines = text.split("\n")[:-1]
+    out = []
+    index = 0
+    files = 0
+    changelog_ranges = []
+    while index < len(lines):
+        file_start = len(out)
+        diff_paths = None
+        if lines[index].startswith("diff "):
+            match = re.fullmatch(
+                r"diff -[A-Za-z]+ (\S+) (\S+)", lines[index])
+            if match is None:
+                return fail("diff line shape")
+            diff_paths = match.groups()
+            out.append(lines[index])
+            index += 1
+            if index >= len(lines):
+                return fail("diff line without file headers")
+        headers = []
+        for marker in ("--- ", "+++ "):
+            if index >= len(lines) \
+                    or not lines[index].startswith(marker):
+                return fail("missing file header")
+            match = re.fullmatch(
+                r"(\S+)(?:\t(.+)|  +(.+))?", lines[index][4:])
+            if match is None:
+                return fail("file header shape")
+            header_path = match.group(1)
+            timestamp = match.group(2) or match.group(3)
+            if header_path != "/dev/null" and (
+                    header_path.startswith("/")
+                    or any(part in ("", ".", "..")
+                           for part in header_path.split("/"))):
+                return fail("file header path")
+            if timestamp is not None:
+                if not _diff_timestamp_ok(timestamp):
+                    return fail("header timestamp shape")
+                separator = "\t" if match.group(2) else "  "
+                out.append(
+                    f"{marker}{header_path}{separator}<normalized>")
+            else:
+                out.append(lines[index])
+            headers.append(header_path)
+            index += 1
+        if diff_paths is not None \
+                and diff_paths != tuple(headers):
+            return fail("diff line paths do not match headers")
+        hunks = 0
+        while index < len(lines) and lines[index].startswith("@@ "):
+            hunks += 1
+            match = re.fullmatch(
+                r"@@ -([0-9]+)(?:,([0-9]+))? "
+                r"\+([0-9]+)(?:,([0-9]+))? @@( .*)?",
+                lines[index],
+            )
+            if match is None:
+                return fail("hunk header shape")
+            old_start, old_count, new_start, new_count = (
+                match.group(1), match.group(2) or "1",
+                match.group(3), match.group(4) or "1",
+            )
+            for token in (old_start, old_count,
+                          new_start, new_count):
+                if str(int(token)) != token:
+                    return fail("hunk header counts")
+            if (int(old_count) and not int(old_start)) \
+                    or (int(new_count) and not int(new_start)):
+                return fail("hunk header starts")
+            out.append(lines[index])
+            index += 1
+            old_left = int(old_count)
+            new_left = int(new_count)
+            body = 0
+            while old_left or new_left:
+                if index >= len(lines):
+                    return fail("truncated hunk body")
+                line = lines[index]
+                if line.startswith("\\"):
+                    if line != "\\ No newline at end of file" \
+                            or not body:
+                        return fail("hunk body marker")
+                    out.append(line)
+                    index += 1
+                    continue
+                if line == "" or line[0] == " ":
+                    old_left -= 1
+                    new_left -= 1
+                elif line[0] == "-":
+                    old_left -= 1
+                elif line[0] == "+":
+                    new_left -= 1
+                else:
+                    return fail("hunk body line")
+                if old_left < 0 or new_left < 0:
+                    return fail("hunk body counts")
+                out.append(line)
+                index += 1
+                body += 1
+            if index < len(lines) \
+                    and lines[index].startswith("\\"):
+                if lines[index] != "\\ No newline at end of file" \
+                        or not body:
+                    return fail("hunk body marker")
+                out.append(lines[index])
+                index += 1
+        if not hunks:
+            return fail("file diff carries no hunks")
+        files += 1
+        if headers[1] == "debian/changelog" \
+                or headers[1].endswith("/debian/changelog"):
+            changelog_ranges.append((file_start, len(out)))
+    if not files:
+        return fail("no file diffs")
+    if version_stamp is not None and stamp == version_stamp:
+        # One fake entry, in the changelog diff only.
+        for start, end in changelog_ranges:
+            done = False
+            for offset in range(start, end - 6):
+                sequence = out[offset:offset + 7]
+                header = _fake_entry_header(
+                    sequence[0], "+", package, base, version_stamp)
+                trailer = _fake_entry_trailer(sequence[4], "+ ")
+                if header is not None and trailer is not None \
+                        and sequence[1] == "+" \
+                        and sequence[2] == \
+                        "+  * version number update by debtransform" \
+                        and sequence[3] == "+" \
+                        and sequence[5] == "+" \
+                        and _changelog_entry_header_ok(
+                            sequence[6], "+", package):
+                    out[offset] = header
+                    out[offset + 4] = trailer
+                    done = True
+                    break
+            if done:
+                break
+    return "\n".join(out) + "\n", None
 
 
 class _SourceTarballExpandedTooLarge(Exception):
@@ -5903,12 +6780,18 @@ def _decompressed_source_stream(archive_file):
     archive_file.seek(0)
     return archive_file
 
-def source_tarball_rows(path):
+def source_tarball_rows(path, name=None, stamp=None):
     """(payload rows, problem) for a regenerated tarball.
 
     Rows are (path below the top directory, kind, ...)
     with file digests hashed in chunks; entry prefix,
-    modes, and mtimes do not compare. Compressed size,
+    modes, and mtimes do not compare. The one multi-top
+    shape is a modelled .debian.tar.* (name proves it):
+    the debian/ tree plus root regular files, rows at
+    their full paths. Under the verified stamp the
+    debian/changelog row of a debian/plain tarball
+    digests the fake-entry-normalized bytes. Compressed
+    size,
     member count, and expanded bytes are bounded while
     streaming -- the expanded bound counts the whole
     decompressed stream, extended headers included, not
@@ -5927,6 +6810,19 @@ def source_tarball_rows(path):
                 )
             rows = []
             top = None
+            bookkeeping = parse_deb_bookkeeping_name(name)
+            debian_mode = bookkeeping is not None \
+                and bookkeeping[0] == "debian"
+            changelog_stamp = None
+            changelog_package = None
+            changelog_base = None
+            if bookkeeping is not None \
+                    and bookkeeping[0] in ("debian", "tarball"):
+                parts = _deb_version_parts(bookkeeping[2])
+                if stamp is not None and parts[1] == stamp:
+                    changelog_stamp = stamp
+                    changelog_package = bookkeeping[1]
+                    changelog_base = parts[0]
             # Normalized path -> is-directory, plus every
             # ancestor prefix of a seen path: a duplicate
             # or kind-conflicting path, and a non-directory
@@ -6033,15 +6929,44 @@ def source_tarball_rows(path):
                                 f"{member.name!r} has no plain "
                                 "relative top directory"
                             )
-                        if top is None:
-                            top = parts[0]
-                        elif parts[0] != top:
-                            return None, (
-                                "source tarball member "
-                                f"{member.name!r} does not share "
-                                f"the top directory {top!r}"
-                            )
-                        name = "/".join(parts[1:])
+                        if debian_mode:
+                            # The debian tarball shape: the
+                            # debian/ tree plus root regular
+                            # files (the --include-binaries
+                            # payload), rows at full paths.
+                            # Another top tree, a root link
+                            # or directory, or a regular
+                            # debian file is broken evidence.
+                            if parts[0] == "debian":
+                                if len(parts) == 1 \
+                                        and not member.isdir():
+                                    return None, (
+                                        "debian tarball member "
+                                        f"{member.name!r} is not "
+                                        "the debian directory")
+                                name = "/".join(parts)
+                            elif len(parts) == 1 \
+                                    and member.isfile():
+                                name = parts[0]
+                            else:
+                                return None, (
+                                    "debian tarball member "
+                                    f"{member.name!r} is outside "
+                                    "the debian tree and root "
+                                    "regular files")
+                            row_parts = parts
+                        else:
+                            if top is None:
+                                top = parts[0]
+                            elif parts[0] != top:
+                                return None, (
+                                    "source tarball member "
+                                    f"{member.name!r} does not "
+                                    "share the top directory "
+                                    f"{top!r}"
+                                )
+                            name = "/".join(parts[1:])
+                            row_parts = parts[1:]
                         if conflict_problem is None and (
                                 member.name.endswith("/")
                                 and not member.isdir()):
@@ -6079,11 +7004,12 @@ def source_tarball_rows(path):
                         # is unreadable evidence, never
                         # retained whole.
                         prefix_bytes = 0
-                        for index in range(1, len(parts) - 1):
-                            if index > 1:
+                        for index, component in enumerate(
+                                row_parts[:-1]):
+                            if index:
                                 prefix_bytes += 1
                             prefix_bytes += len(
-                                parts[index].encode(
+                                component.encode(
                                     "utf-8", "surrogatepass"))
                             ancestor_bytes += prefix_bytes
                         if ancestor_bytes > MAX_EVIDENCE_BYTES:
@@ -6092,8 +7018,8 @@ def source_tarball_rows(path):
                                 "ancestors expand over "
                                 f"{MAX_EVIDENCE_BYTES} bytes")
                         ancestors = [
-                            "/".join(parts[1:index])
-                            for index in range(2, len(parts))]
+                            "/".join(row_parts[:index])
+                            for index in range(1, len(row_parts))]
                         if conflict_problem is None and (
                                 any(ancestor in member_paths
                                     and not member_paths[ancestor]
@@ -6110,7 +7036,7 @@ def source_tarball_rows(path):
                         member_paths.setdefault(
                             name, member.isdir())
                         member_ancestors.update(ancestors)
-                        if name:
+                        if name and name != "debian":
                             payload_rows += 1
                         # The row model is the central
                         # tar_model validation, streaming:
@@ -6195,6 +7121,19 @@ def source_tarball_rows(path):
                                 )
                             digest = hashlib.sha256()
                             read = 0
+                            # The stamped changelog member is
+                            # retained within the evidence
+                            # bound so its row can digest
+                            # the normalized bytes; every
+                            # other file hashes streaming.
+                            retained_content = (
+                                bytearray()
+                                if changelog_stamp is not None
+                                and name == "debian/changelog"
+                                and member.size
+                                <= MAX_EVIDENCE_BYTES
+                                else None
+                            )
                             for chunk in iter(
                                     lambda: handle.read(65536), b""):
                                 read += len(chunk)
@@ -6205,13 +7144,28 @@ def source_tarball_rows(path):
                                         "its declared size"
                                     )
                                 digest.update(chunk)
+                                if retained_content is not None:
+                                    retained_content += chunk
                             if read != member.size:
                                 return None, (
                                     "source tarball member "
                                     f"{member.name!r} is truncated"
                                 )
+                            row_size = read
+                            row_digest = digest.hexdigest()
+                            if retained_content is not None:
+                                normalized = \
+                                    normalized_changelog_bytes(
+                                        bytes(retained_content),
+                                        changelog_package,
+                                        changelog_base,
+                                        changelog_stamp)
+                                if normalized is not None:
+                                    row_size = len(normalized)
+                                    row_digest = hashlib.sha256(
+                                        normalized).hexdigest()
                             rows.append(
-                                (name, "file", read, digest.hexdigest())
+                                (name, "file", row_size, row_digest)
                             )
                             regular_paths.add(name)
                         elif member.issym():
@@ -6219,18 +7173,30 @@ def source_tarball_rows(path):
                         elif member.islnk():
                             link_parts = member.linkname \
                                 .rstrip("/").split("/")
+                            if debian_mode:
+                                # Targets are full row paths:
+                                # inside debian/ or a root
+                                # regular file.
+                                target_ok = (
+                                    link_parts[0] == "debian"
+                                    and len(link_parts) >= 2
+                                ) or len(link_parts) == 1
+                                target = "/".join(link_parts)
+                            else:
+                                target_ok = \
+                                    link_parts[0] == top \
+                                    and len(link_parts) >= 2
+                                target = "/".join(link_parts[1:])
                             if member.linkname.startswith("/") \
                                     or any(part in ("", ".", "..")
                                            for part in link_parts) \
-                                    or link_parts[0] != top \
-                                    or len(link_parts) < 2:
+                                    or not target_ok:
                                 return None, (
                                     "source tarball hardlink "
                                     f"{member.name!r} target "
                                     f"{member.linkname!r} is not "
                                     "below the top directory"
                                 )
-                            target = "/".join(link_parts[1:])
                             rows.append(
                                 (name, "hardlink", target)
                             )
@@ -6636,7 +7602,9 @@ def compare(
         for name in snap["binaries"]:
             if label == "engine" and name in waived_engine:
                 continue
-            key = normalized_binary_name(name, stamp)
+            key = normalized_binary_name(
+                name, stamp,
+                snap["result"].get("package") or package)
             if key in mapping:
                 diffs.append(
                     f"{label} binaries {mapping[key]!r} and "
@@ -6846,10 +7814,22 @@ def compare(
                     continue
                 if kind == "payload":
                     parsed = {}
-                    for label in ("stock", "engine"):
+                    for label, snap in (
+                            ("stock", stock), ("engine", engine)):
                         rows, problems = common_payload_rows(
                             texts[label]
                         )
+                        if fmt == "deb":
+                            rows, changelog_problems = \
+                                normalized_deb_payload_rows(
+                                    rows,
+                                    snap["dir"] / "files"
+                                    / raw_names[label],
+                                    raw_names[label],
+                                    buildenv_by_label[label][1],
+                                    package,
+                                )
+                            problems = problems + changelog_problems
                         parsed[label] = rows
                         for problem in problems:
                             diffs.append(
@@ -6864,13 +7844,30 @@ def compare(
                         for name in snap["binaries"]
                         if (parsed := parse_arch_filename(name))
                     }
-                    same = normalized_format_meta(
-                        fmt, texts["stock"],
-                        buildenv_by_label["stock"][1], own_names,
-                    ) == normalized_format_meta(
-                        fmt, texts["engine"],
-                        buildenv_by_label["engine"][1], own_names,
-                    )
+                    meta_texts = {}
+                    for label, snap in (
+                            ("stock", stock), ("engine", engine)):
+                        text = texts[label]
+                        if fmt == "deb":
+                            text, problems = \
+                                normalized_deb_meta_changelog(
+                                    text,
+                                    snap["dir"] / "files"
+                                    / raw_names[label],
+                                    raw_names[label],
+                                    buildenv_by_label[label][1],
+                                    package,
+                                )
+                            for problem in problems:
+                                diffs.append(
+                                    f"{label} {problem} "
+                                    f"for {raw_names[label]!r}"
+                                )
+                        meta_texts[label] = normalized_format_meta(
+                            fmt, text,
+                            buildenv_by_label[label][1], own_names,
+                        )
+                    same = meta_texts["stock"] == meta_texts["engine"]
                 if not same:
                     diffs.append(f"{fmt} {kind} differs for {identity!r}")
         else:
@@ -6889,15 +7886,28 @@ def compare(
                 if identity.endswith((".buildinfo", ".changes", ".dsc")):
                     try:
                         contents[label] = normalized_deb_bookkeeping(
-                            read_regular_text(path), package, raw
+                            read_regular_text(path), package, raw,
+                            buildenv_by_label[label][1],
                         )
                     except (OSError, ValueError):
                         contents[label] = None
+                elif identity.endswith(".diff.gz"):
+                    # Regenerated diff: judged unified-diff
+                    # text, or the named problem.
+                    text, problem = normalized_diff_gz(
+                        path, raw, buildenv_by_label[label][1])
+                    contents[label] = text
+                    if problem is not None:
+                        diffs.append(
+                            f"{label} binary {raw!r} {problem}"
+                        )
+                        reported.add(label)
                 elif SOURCE_TARBALL_RE.search(identity):
                     # Regenerated source tarball: payload rows
                     # within the evidence bounds, or the
                     # named problem as the difference.
-                    rows, problem = source_tarball_rows(path)
+                    rows, problem = source_tarball_rows(
+                        path, raw, buildenv_by_label[label][1])
                     contents[label] = rows
                     if problem is not None:
                         diffs.append(

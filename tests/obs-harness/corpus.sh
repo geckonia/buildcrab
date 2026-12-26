@@ -9,7 +9,8 @@
 #
 # Smoke: success, failure, no-dispatch per backend.
 # Full adds one richer package per backend (rpm:
-# multibuild flavor and genbuildreqs).
+# multibuild flavor and genbuildreqs; deb: debtransform
+# diff/quilt/archive shapes).
 # Real dual-runs pinned real source packages per claimed
 # entry: the synthetic corpus cannot cover real recipe
 # shapes (large dependency closures, scriptlets, %check,
@@ -128,7 +129,18 @@ tier_packages() {
                 tree
             )
             ;;
-        deb:full|arch:full|flatpak:full|apk:full)
+        deb:full)
+            PACKAGES=(
+                buildcrab-hello
+                buildcrab-extra
+                buildcrab-transform-diff
+                buildcrab-transform-quilt
+                buildcrab-transform-archive
+                buildcrab-failing
+                buildcrab-unresolvable
+            )
+            ;;
+        arch:full|flatpak:full|apk:full)
             PACKAGES=(
                 buildcrab-hello
                 buildcrab-extra
@@ -199,11 +211,13 @@ backend_recipe() {
 # to the fixture package directory for rpm (flat .spec
 # corpus) and
 # to tests/obs-harness/corpus/<backend>/<package>/ for the
-# other backends. The deb corpus form is the .dsc plus its
-# single native tarball. The quilt orig/debian form, a
-# clearsigned .dsc, build.script, and the debian.control
-# overlay are modelled in the backend and fixture-tested;
-# they are not in the dual-run corpus.
+# other backends. The deb corpus forms are the .dsc plus
+# its single native tarball and the debtransform template
+# .dsc plus its upstream tarball and sibling overlays. The
+# quilt orig/debian form, a clearsigned .dsc, build.script,
+# and the control-form debian.control overlay are modelled
+# in the backend and fixture-tested; they are not in the
+# dual-run corpus.
 # FILES is the output, read by the sourcing script.
 # shellcheck disable=SC2034
 package_files() {
@@ -263,6 +277,24 @@ package_files() {
                     ;;
                 hostname)
                     FILES=(hostname_3.25.dsc hostname_3.25.tar.xz)
+                    ;;
+                buildcrab-transform-diff)
+                    FILES=(buildcrab-transform-diff_1.0.dsc \
+                        buildcrab-transform-diff-1.0.tar.gz \
+                        debian.control debian.rules \
+                        debian.buildcrab-transform-diff.install \
+                        buildcrab-transform-diff.changes)
+                    ;;
+                buildcrab-transform-quilt)
+                    FILES=(buildcrab-transform-quilt_1.0.dsc \
+                        buildcrab-transform-quilt-1.0.tar.gz \
+                        debian.tar.gz patches.series fix.patch \
+                        data.bin)
+                    ;;
+                buildcrab-transform-archive)
+                    FILES=(buildcrab-transform-archive_1.0.dsc \
+                        buildcrab-transform-archive-1.0.tar.gz \
+                        debian.control)
                     ;;
                 *)
                     FILES=("${base}_1.0.dsc" "${base}_1.0.tar.xz")
@@ -326,7 +358,7 @@ package_files() {
 # every backend's corpus must reproduce.
 corpus_expected_result() {
     case "$1" in
-        buildcrab-hello|buildcrab-extra|buildcrab-flavor:extra|buildcrab-genbuildreqs|cowsay|haveged|jq|netbase|hostname|tree|converternow)
+        buildcrab-hello|buildcrab-extra|buildcrab-transform-diff|buildcrab-transform-quilt|buildcrab-transform-archive|buildcrab-flavor:extra|buildcrab-genbuildreqs|cowsay|haveged|jq|netbase|hostname|tree|converternow)
             echo succeeded
             ;;
         buildcrab-failing) echo failed ;;

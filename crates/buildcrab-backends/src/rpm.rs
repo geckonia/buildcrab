@@ -1868,8 +1868,10 @@ impl RecipeBackend for RpmBackend {
         // first rpmbuild command, post-mkbaselibs-checks
         // after baselibs generation) is proven by the
         // fixture and unit tests; the corpus evidence dates
-        // below are unchanged, and the weekly scheduled
-        // harness re-runs the corpus legs.
+        // below are unchanged. CI runs the weekly scheduled
+        // smoke tier engine-only and never dual-runs or runs
+        // the full corpus; the full dual-run corpus is local
+        // evidence, run weekly or on demand.
         // Comparator normalizations on these runs that are
         // not engine behaviour, named in full: the
         // scheduler release incarnation, counter and bcnt,

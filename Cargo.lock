@@ -280,6 +280,7 @@ dependencies = [
  "alpm-types 0.13.0",
  "alpm-types 0.14.0",
  "buildcrab-core",
+ "cpio",
  "criterion",
  "deb822-lossless",
  "debversion",
@@ -502,6 +503,12 @@ name = "countme"
 version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7704b5fdd17b18ae31c4c1da5a2e0305a2bf17b5249300a9ee9ed7b72114c636"
+
+[[package]]
+name = "cpio"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3bfdf1dadda207c0072e8b481246f3822dc3ee649a7bdb94e10af2e15e6b5b2"
 
 [[package]]
 name = "cpufeatures"

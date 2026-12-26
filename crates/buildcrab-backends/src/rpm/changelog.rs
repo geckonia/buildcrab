@@ -18,6 +18,7 @@
 use buildcrab_core::backend::BackendError;
 
 use crate::rpm::scan::{Hazard, HazardKind, LineKind, scan_spec};
+use crate::rpm::spec::modelled_stored_definition_line;
 
 /// The one changelog `%` rule, shared by the `.changes`
 /// converter (which escapes) and the stamp validator (which
@@ -83,7 +84,13 @@ pub fn stamp_changelog(spec: &str, changelog: &str) -> Result<String, BackendErr
                 continue;
             }
         }
-        if let Some(hazard) = &line.hazards.changelog {
+        // A modelled stored definition is kept verbatim;
+        // the generation in its body cannot introduce a
+        // section at definition time, so its scan hazard is
+        // modelled, not refused.
+        if let Some(hazard) = &line.hazards.changelog
+            && !modelled_stored_definition_line(line.text)
+        {
             return Err(refuse(hazard));
         }
         if matches!(line.kind, LineKind::Comment | LineKind::Dnl) {
@@ -222,6 +229,19 @@ mod tests {
                         %description\ndemo\n\n\
                         %changelog\n* Mon Jan 01 2024 old@example.com\n- old entry\n";
     const CHANGELOG: &str = "* Mon Dec  1 2025 a@example.com\n- fix thing\n";
+
+    #[test]
+    fn stamps_past_a_modelled_stored_definition() {
+        // A conditional-define guard with a pkg-config value
+        // body is kept verbatim; the generation in the stored
+        // definition does not introduce a section.
+        let spec = format!(
+            "%{{!?_udevrulesdir: %global _udevrulesdir %(pkg-config --variable=udevdir udev)/rules.d }}\n{SPEC}"
+        );
+        let stamped = stamp_changelog(&spec, CHANGELOG).unwrap();
+        assert!(stamped.contains("_udevrulesdir"), "{stamped}");
+        assert!(!stamped.contains("old entry"), "{stamped}");
+    }
 
     #[test]
     fn stamps_replacing_the_old_section() {

@@ -16,8 +16,9 @@
 //! [`crate::rpm::scan`], not by literal checks here: Lua macro
 //! forms in declaration values (`%{lua:...}` and the Lua-backed
 //! `%{gsub ...}` / `%{rep ...}` / `%{sub ...}` builtins), bare
-//! macro statements in declaration position, which can declare
-//! inputs or dependencies the summary cannot see, conflicting
+//! macro statements in declaration position whose expansion
+//! is not modelled as runtime metadata or a stored definition
+//! below, conflicting
 //! scalar values across conditional branches, `NoSource:` /
 //! `NoPatch:` exclusions whose number is a macro, the declarative
 //! `BuildSystem:` / `BuildOption:` tags, which generate build
@@ -30,12 +31,15 @@
 use buildcrab_core::backend::{BackendError, Dependency};
 use opensuse_spec_model::document::macro_spans;
 use rpm_spec::ast::{
-    BoolDep, BuildScriptKind, ConditionalMacro, DepAtom, DepExpr, MacroKind, MacroRef, PackageName,
-    PreambleContent, PreambleItem, Section, SpecItem, Tag, TagValue, Text, TextSegment, VerOp,
+    BoolDep, BuildScriptKind, ConditionalMacro, DepAtom, DepExpr, MacroDefKind, MacroKind,
+    MacroRef, PackageName, PreambleContent, PreambleItem, Section, SpecItem, Tag, TagValue, Text,
+    TextSegment, VerOp,
 };
 use rpm_spec::parse_result::{Severity, codes};
 
-use crate::rpm::scan::{conditional_kind, section_header};
+use crate::rpm::scan::{
+    LineKind, conditional_kind, modelled_pkg_config_value, section_header, skip_define_options,
+};
 
 /// One declared source input (`Source0:`, `Patch0:`, `%sourcelist`
 /// entry, `%include`, …), macros unexpanded.
@@ -225,6 +229,7 @@ struct Partial {
     /// conditional, and whether the `%package` itself is.
     packages: Vec<(bool, String, Vec<String>, bool, bool)>,
     dynamic_build_requires: bool,
+    macro_definitions: Vec<MacroDefinition>,
     includes: usize,
     source_list: usize,
     patch_list: usize,
@@ -741,7 +746,9 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
             "unsupported construct: macro nesting past 512".into(),
         ));
     }
-    let result = rpm_spec::parser::parse_str(source);
+    let scan = crate::rpm::scan::scan_spec(source);
+    let parser_source = rewrite_negated_conditional_statements(source, &scan);
+    let result = rpm_spec::parser::parse_str(&parser_source);
     // A bare `%lua{...}` statement in declaration position is not
     // modelled by the parser AST: it surfaces as a line the parser
     // could not recognize at the top level or inside a `%package`
@@ -766,12 +773,19 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
             ));
         }
     }
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<(Option<String>, Option<usize>, String)> = Vec::new();
     let mut errors = Vec::new();
     for diagnostic in &result.diagnostics {
         let line = diagnostic_line(diagnostic);
         match diagnostic.severity {
-            Severity::Warning => warnings.push(line),
+            Severity::Warning => warnings.push((
+                diagnostic.code.clone(),
+                diagnostic
+                    .span
+                    .as_ref()
+                    .map(|span| span.start_line as usize),
+                line,
+            )),
             // An unknown future severity fails closed as an
             // error, never a downgraded warning.
             _ => errors.push(line),
@@ -782,7 +796,25 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
     }
 
     let mut partial = Partial::default();
-    walk_items(&result.spec.items, &mut partial)?;
+    walk_items(&result.spec.items, &mut partial, source)?;
+
+    // A modelled bare statement inside a `%package` body is
+    // a line the parser AST drops with a warning; the model
+    // above judges the source line, so that warning is not
+    // carried. Every other warning stands.
+    let mut carried_warnings = Vec::new();
+    for (code, line_number, warning) in warnings {
+        let modelled_package_statement = code.as_deref()
+            == Some(codes::W_LINE_NOT_RECOGNIZED_IN_PACKAGE)
+            && line_number
+                .and_then(|line| source.lines().nth(line.saturating_sub(1)))
+                .and_then(bare_statement_from_line)
+                .is_some_and(|statement| modelled_bare_statement(&mut partial, source, &statement));
+        if !modelled_package_statement {
+            carried_warnings.push(warning);
+        }
+    }
+    let warnings = carried_warnings;
 
     let mut missing = Vec::new();
     for (tag, value) in [
@@ -834,7 +866,6 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
     // built by stock: the scan records its literal position
     // and exactly that package drops, as the changelog stamp
     // already ignores it.
-    let scan = crate::rpm::scan::scan_spec(source);
     let literal_headers = scan.package_headers.len() + scan.consumed_package_positions.len();
     // The AST surfaces a consumed header in declaration
     // position and not in a section body: either every
@@ -904,7 +935,12 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         &partial.excluded_patches,
     )?;
 
-    if let Some(hazard) = scan.first_package_hazard() {
+    if let Some(hazard) = scan
+        .lines
+        .iter()
+        .filter(|line| !modelled_stored_definition_line(line.text))
+        .find_map(|line| line.hazards.package.as_ref())
+    {
         return Err(BackendError::Unsupported(format!(
             "unsupported construct: {} can introduce a %package \
              declaration the summary cannot represent; refusing",
@@ -1272,7 +1308,860 @@ fn scalar_value(
     text_value(item)
 }
 
-fn walk_items(items: &[SpecItem], partial: &mut Partial) -> Result<(), BackendError> {
+/// What a macro definition body can introduce when the macro
+/// is invoked in declaration position. Only metadata and
+/// include bodies are modelled for a bare invocation: runtime
+/// metadata tags are package data `rpmbuild` owns, like the
+/// literal tags in `walk_preamble`, and an include is
+/// represented by the scan flag consumers refuse on. A value
+/// body is a stored definition, modelled for a
+/// conditional-define guard and for reference from a metadata
+/// body, never for a bare invocation, where the value text
+/// would land as a declaration line. Every other body is
+/// unmodelled and a bare invocation of it fails closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MacroClass {
+    /// Metadata tag lines; the macro names the values
+    /// reference, checked against their definitions at
+    /// invocation.
+    Metadata(Vec<String>),
+    /// A single-line value; referenced macro names, as
+    /// above, and whether the body generates its value
+    /// (shell or a parametric invocation), so a reference
+    /// from a metadata body refuses while a stored
+    /// definition referencing it is modelled.
+    Value(Vec<String>, bool),
+    Include,
+    Other,
+    Undefine,
+}
+
+#[derive(Debug, Clone)]
+struct MacroDefinition {
+    name: String,
+    class: MacroClass,
+    /// The definition sits inside a conditional, so it may
+    /// not execute for a given target.
+    conditional: bool,
+    /// A conditional-define guard: the definition executes
+    /// only when the name is not already defined, so a
+    /// predefined expansion is the other possibility.
+    guard: bool,
+}
+
+/// System macros whose bare invocation expands to runtime
+/// metadata only. A definition of either name in the spec
+/// must itself be metadata, and an undefine refuses, so the
+/// name alone never carries an unmodelled expansion.
+const METADATA_SYSTEM_MACROS: &[&str] = &["perl_requires", "systemd_requires"];
+
+/// Metadata tags a modelled macro body may carry: the
+/// runtime dependency and descriptive tags `walk_preamble`
+/// leaves to `rpmbuild`. Declaration tags are absent: a body
+/// carrying one is unmodelled, not silently dropped.
+const METADATA_TAGS: &[&str] = &[
+    "requires",
+    "provides",
+    "conflicts",
+    "obsoletes",
+    "recommends",
+    "suggests",
+    "supplements",
+    "enhances",
+    "orderwithrequires",
+    "summary",
+    "license",
+    "group",
+    "url",
+];
+
+fn macro_name_valid(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Macro segments in a rendered definition body.
+#[derive(Default)]
+struct BodySegments {
+    refs: Vec<String>,
+    shell: bool,
+    parametric: bool,
+    /// A definition, Lua, load, include, or generation
+    /// construct: expansion can perform a side effect or
+    /// produce text the body does not show.
+    side_effect: bool,
+    invalid: bool,
+}
+
+fn scan_body_segments(body: &str, segments: &mut BodySegments) {
+    let mut rest = body;
+    while let Some(index) = rest.find('%') {
+        rest = &rest[index + 1..];
+        if let Some(after) = rest.strip_prefix('%') {
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('(') {
+            segments.shell = true;
+            let mut depth = 1usize;
+            let mut end = None;
+            for (offset, c) in after.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(offset + c.len_utf8());
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match end {
+                Some(end) => {
+                    // Macros in the command expand before the
+                    // shell runs, so a definition or load
+                    // there is a side effect like anywhere
+                    // else; the shell output itself is the
+                    // stored value.
+                    scan_body_segments(&after[..end - 1], segments);
+                    rest = &after[end..];
+                }
+                None => {
+                    segments.invalid = true;
+                    return;
+                }
+            }
+            continue;
+        }
+        if rest.starts_with('[') {
+            segments.invalid = true;
+            return;
+        }
+        if let Some(inner) = rest.strip_prefix('{') {
+            let mut depth = 1usize;
+            let mut end = None;
+            for (offset, c) in inner.char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(offset);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end) = end else {
+                segments.invalid = true;
+                return;
+            };
+            scan_braced_segment(&inner[..end], segments);
+            rest = &inner[end + 1..];
+            continue;
+        }
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        if !macro_name_valid(name) {
+            segments.invalid = true;
+            return;
+        }
+        if matches!(
+            name,
+            "define"
+                | "global"
+                | "undefine"
+                | "lua"
+                | "load"
+                | "include"
+                | "expand"
+                | "if"
+                | "ifarch"
+                | "ifos"
+                | "elif"
+                | "else"
+                | "endif"
+        ) || section_header(name).is_some()
+        {
+            segments.side_effect = true;
+        } else {
+            segments.refs.push(name.to_owned());
+        }
+        rest = &rest[end..];
+    }
+}
+
+fn scan_braced_segment(inner: &str, segments: &mut BodySegments) {
+    let (conditional, rest) = if let Some(rest) = inner
+        .strip_prefix("!?")
+        .or_else(|| inner.strip_prefix("?!"))
+    {
+        (true, rest)
+    } else if let Some(rest) = inner.strip_prefix('?') {
+        (true, rest)
+    } else {
+        (false, inner)
+    };
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    if !macro_name_valid(name) {
+        segments.invalid = true;
+        return;
+    }
+    let tail = &rest[end..];
+    if tail.is_empty() {
+        if matches!(
+            name,
+            "define" | "global" | "undefine" | "lua" | "load" | "include" | "expand"
+        ) {
+            segments.side_effect = true;
+        } else if !inner.starts_with("!?") && !inner.starts_with("?!") {
+            // `%{name}` and `%{?name}` expand the body;
+            // `%{!?name}` and `%{?!name}` expand to nothing.
+            segments.refs.push(name.to_owned());
+        }
+        return;
+    }
+    if let Some(value) = tail.strip_prefix(':') {
+        if conditional {
+            // A conditional value with no macro of its own
+            // expands to that literal text or to nothing; the
+            // named body does not expand.
+            if value.contains('%') || value.contains('\n') {
+                segments.invalid = true;
+            }
+        } else {
+            // `%{define:...}`, `%{lua:...}`, `%{expand:...}`,
+            // and every other builtin form.
+            segments.side_effect = true;
+        }
+        return;
+    }
+    if tail.starts_with([' ', '\t']) {
+        if matches!(
+            name,
+            "define" | "global" | "undefine" | "lua" | "load" | "include" | "expand"
+        ) {
+            segments.side_effect = true;
+            return;
+        }
+        segments.parametric = true;
+        segments.refs.push(name.to_owned());
+        scan_body_segments(tail, segments);
+        return;
+    }
+    segments.invalid = true;
+}
+
+/// Classify one definition body. The body is rendered text
+/// with macros preserved, never expanded.
+fn classify_macro_body(body: &str) -> MacroClass {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return MacroClass::Value(Vec::new(), false);
+    }
+    let mut segments = BodySegments::default();
+    scan_body_segments(trimmed, &mut segments);
+    if segments.invalid {
+        return MacroClass::Other;
+    }
+    if !trimmed.contains('\n')
+        && ["%include", "%load"].iter().any(|construct| {
+            trimmed
+                .strip_prefix(construct)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', ':', '{']))
+        })
+    {
+        return MacroClass::Include;
+    }
+    if segments.side_effect {
+        return MacroClass::Other;
+    }
+    let metadata = !segments.shell
+        && !segments.parametric
+        && trimmed.lines().all(|line| {
+            let line = line.trim().trim_end_matches('\\').trim();
+            !line.is_empty() && metadata_tag_line(line)
+        });
+    if metadata {
+        return MacroClass::Metadata(segments.refs);
+    }
+    if !trimmed.contains('\n') {
+        let generation =
+            (segments.shell || segments.parametric) && !modelled_pkg_config_value(trimmed);
+        return MacroClass::Value(segments.refs, generation);
+    }
+    MacroClass::Other
+}
+
+/// One metadata tag line: a modelled tag, an optional
+/// qualifier, a colon, and a non-empty value.
+fn metadata_tag_line(line: &str) -> bool {
+    let end = line
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(line.len());
+    let tag = &line[..end];
+    if !METADATA_TAGS
+        .iter()
+        .any(|metadata| metadata.eq_ignore_ascii_case(tag))
+    {
+        return false;
+    }
+    let rest = line[end..].trim_start_matches([' ', '\t']);
+    let rest = if let Some(qualified) = rest.strip_prefix('(') {
+        let Some(close) = qualified.find(')') else {
+            return false;
+        };
+        qualified[close + 1..].trim_start_matches([' ', '\t'])
+    } else {
+        rest
+    };
+    rest.strip_prefix(':')
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+/// Parse a definition text after its keyword: optional
+/// define options, the name, an optional parameter list, and
+/// the body. Returns the name and body.
+fn parse_definition_text(text: &str) -> Option<(String, String)> {
+    let (rest, _, _) = skip_define_options(text.trim_start_matches([' ', '\t', ':']));
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    if !macro_name_valid(name) {
+        return None;
+    }
+    let tail = &rest[end..];
+    let body = if let Some(params) = tail.strip_prefix('(') {
+        let close = params.find(')')?;
+        params[close + 1..].trim_start_matches([' ', '\t'])
+    } else if tail.is_empty() {
+        tail
+    } else if tail.starts_with([' ', '\t']) {
+        tail.trim_start_matches([' ', '\t'])
+    } else {
+        return None;
+    };
+    Some((name.to_owned(), body.to_owned()))
+}
+
+/// Definition constructs naming `name` anywhere in the
+/// source, as the text after the name on each construct
+/// line. The walk tracks definitions it surfaces; a
+/// construct it does not surface (in a comment, a section
+/// body, or a later redefinition) is a definition the
+/// invocation model has not seen, so the counts are compared
+/// before a bare invocation is modelled. Escaped percent
+/// pairs are literal text unless a rescan construct can
+/// reach them.
+fn source_definition_constructs(source: &str, name: &str) -> Vec<String> {
+    let rescan =
+        source.contains("%{expand") || source.contains("%global") || source.contains("%{global");
+    let mut constructs = Vec::new();
+    let mut rest = source;
+    while let Some(index) = rest.find('%') {
+        let after = &rest[index + 1..];
+        if !rescan && let Some(after) = after.strip_prefix('%') {
+            rest = after;
+            continue;
+        }
+        rest = after;
+        for keyword in ["define", "global", "undefine"] {
+            let Some(tail) = after.strip_prefix(keyword).or_else(|| {
+                after
+                    .strip_prefix('{')
+                    .and_then(|braced| braced.strip_prefix(keyword))
+            }) else {
+                continue;
+            };
+            if tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let tail = tail.trim_start_matches([' ', '\t', ':']);
+            let (tail, _, _) = skip_define_options(tail);
+            let end = tail
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(tail.len());
+            if &tail[..end] == name {
+                let line = tail[end..].lines().next().unwrap_or("");
+                constructs.push(line.to_owned());
+            }
+        }
+    }
+    constructs
+}
+
+/// Referenced macro names in a modelled body resolve to a
+/// value definition or to no definition in the spec (a
+/// system value macro). A reference to a metadata, include,
+/// unmodelled, or undefined-in-the-spec macro, or to a
+/// definition the walk has not seen, refuses: its expansion
+/// lands inside the modelled text.
+fn modelled_refs(
+    partial: &Partial,
+    source: &str,
+    refs: &[String],
+    visited: &mut Vec<String>,
+    allow_generation: bool,
+) -> bool {
+    refs.iter().all(|name| {
+        if visited.contains(name) {
+            return false;
+        }
+        let definitions: Vec<&MacroDefinition> = partial
+            .macro_definitions
+            .iter()
+            .filter(|definition| &definition.name == name)
+            .collect();
+        if definitions.is_empty() {
+            return source_definition_constructs(source, name).is_empty();
+        }
+        if source_definition_constructs(source, name).len() != definitions.len() {
+            return false;
+        }
+        definitions
+            .iter()
+            .all(|definition| match &definition.class {
+                MacroClass::Value(inner, generation) => {
+                    if *generation && !allow_generation {
+                        return false;
+                    }
+                    visited.push(name.clone());
+                    let modelled = modelled_refs(partial, source, inner, visited, allow_generation);
+                    visited.pop();
+                    modelled
+                }
+                _ => false,
+            })
+    })
+}
+
+/// One bare macro statement, from the parser AST at the top
+/// level or from a source line the parser drops inside a
+/// `%package` body.
+struct BareStatement {
+    name: String,
+    conditional: ConditionalMacro,
+    /// Parametric arguments, when present.
+    args: Option<String>,
+    /// The conditional value after the colon, when present.
+    with_value: Option<String>,
+    /// A `%{define:...}` / `%{global:...}` / `%{undefine:...}`
+    /// form, or a plain definition keyword in a package body.
+    definition_keyword: bool,
+    /// A form the model does not represent: shell, expression,
+    /// Lua, another builtin, or a malformed name.
+    unmodelled_form: bool,
+}
+
+fn bare_statement_from_macro(mac: &MacroRef) -> BareStatement {
+    let definition_keyword = matches!(mac.name.as_str(), "define" | "global" | "undefine")
+        && matches!(mac.kind, MacroKind::Builtin(_));
+    let unmodelled_form = !macro_name_valid(&mac.name)
+        || !matches!(
+            mac.kind,
+            MacroKind::Plain | MacroKind::Braced | MacroKind::Parametric
+        ) && !definition_keyword;
+    let args = if mac.args.is_empty() {
+        None
+    } else {
+        match mac
+            .args
+            .iter()
+            .map(render_text)
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(args) => Some(args.join(" ")),
+            Err(_) => {
+                return BareStatement {
+                    name: mac.name.clone(),
+                    conditional: mac.conditional,
+                    args: None,
+                    with_value: None,
+                    definition_keyword,
+                    unmodelled_form: true,
+                };
+            }
+        }
+    };
+    let with_value = match &mac.with_value {
+        None => None,
+        Some(value) => match render_text(value) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                return BareStatement {
+                    name: mac.name.clone(),
+                    conditional: mac.conditional,
+                    args,
+                    with_value: None,
+                    definition_keyword,
+                    unmodelled_form: true,
+                };
+            }
+        },
+    };
+    BareStatement {
+        name: mac.name.clone(),
+        conditional: mac.conditional,
+        args,
+        with_value,
+        definition_keyword,
+        unmodelled_form,
+    }
+}
+
+/// Parse one source line as a bare macro statement, for a
+/// line inside a `%package` body the parser AST drops. The
+/// whole trimmed line must be the one construct.
+fn bare_statement_from_line(line: &str) -> Option<BareStatement> {
+    let line = line.trim();
+    if let Some(inner) = line
+        .strip_prefix("%{")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        if !balanced_construct(line) {
+            return None;
+        }
+        let (conditional, rest) = if let Some(rest) = inner
+            .strip_prefix("!?")
+            .or_else(|| inner.strip_prefix("?!"))
+        {
+            (ConditionalMacro::IfNotDefined, rest)
+        } else if let Some(rest) = inner.strip_prefix('?') {
+            (ConditionalMacro::IfDefined, rest)
+        } else {
+            (ConditionalMacro::None, inner)
+        };
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        if !macro_name_valid(name) {
+            return None;
+        }
+        let tail = &rest[end..];
+        let definition_keyword = matches!(name, "define" | "global" | "undefine");
+        let (args, with_value, unmodelled_form) = if tail.is_empty() {
+            (None, None, false)
+        } else if let Some(value) = tail.strip_prefix(':') {
+            if definition_keyword {
+                (Some(value.to_owned()), None, false)
+            } else {
+                (None, Some(value.to_owned()), false)
+            }
+        } else if tail.starts_with([' ', '\t']) {
+            (Some(tail.trim().to_owned()), None, false)
+        } else {
+            (None, None, true)
+        };
+        return Some(BareStatement {
+            name: name.to_owned(),
+            conditional,
+            args,
+            with_value,
+            definition_keyword,
+            unmodelled_form,
+        });
+    }
+    let rest = line.strip_prefix('%')?;
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    if !macro_name_valid(name) {
+        return None;
+    }
+    let tail = rest[end..].trim();
+    Some(BareStatement {
+        name: name.to_owned(),
+        conditional: ConditionalMacro::None,
+        args: (!tail.is_empty()).then(|| tail.to_owned()),
+        with_value: None,
+        definition_keyword: matches!(name, "define" | "global" | "undefine"),
+        unmodelled_form: false,
+    })
+}
+
+/// Whether the trimmed line is exactly one balanced
+/// `%{...}` construct.
+fn balanced_construct(line: &str) -> bool {
+    let mut depth = 0usize;
+    for (index, c) in line.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && index + c.len_utf8() != line.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && line.ends_with('}')
+}
+
+/// Whether a bare statement is modelled, registering a
+/// definition it performs. Anything else fails closed at
+/// the caller naming the macro.
+fn modelled_bare_statement(partial: &mut Partial, source: &str, statement: &BareStatement) -> bool {
+    if statement.unmodelled_form {
+        return false;
+    }
+    // A definition form stores a body; it declares nothing
+    // until invoked, and the invocation is judged against
+    // the registered class.
+    if statement.definition_keyword {
+        if statement.conditional != ConditionalMacro::None || statement.with_value.is_some() {
+            return false;
+        }
+        let Some(text) = &statement.args else {
+            return false;
+        };
+        if statement.name == "undefine" {
+            let name = text.trim();
+            if !macro_name_valid(name) {
+                return false;
+            }
+            partial.macro_definitions.push(MacroDefinition {
+                name: name.to_owned(),
+                class: MacroClass::Undefine,
+                conditional: partial.conditional_depth > 0,
+                guard: false,
+            });
+            return true;
+        }
+        let Some((name, body)) = parse_definition_text(text) else {
+            return false;
+        };
+        partial.macro_definitions.push(MacroDefinition {
+            name,
+            class: classify_macro_body(&body),
+            conditional: partial.conditional_depth > 0,
+            guard: false,
+        });
+        return true;
+    }
+    if let Some(value) = &statement.with_value {
+        if statement.args.is_some() {
+            return false;
+        }
+        let value = value.trim();
+        // A conditional-define guard defines its own name
+        // when the name is not already defined. The stored
+        // body must carry no side-effect construct: a
+        // `%global` body expands at definition time, and a
+        // nested definition, Lua, load, or include there
+        // could redefine a modelled name unseen.
+        if statement.conditional == ConditionalMacro::IfNotDefined
+            && let Some(rest) = value
+                .strip_prefix("%define")
+                .or_else(|| value.strip_prefix("%global"))
+            && rest.starts_with([' ', '\t', '-'])
+        {
+            let Some((name, body)) = parse_definition_text(rest) else {
+                return false;
+            };
+            if name != statement.name {
+                return false;
+            }
+            let class = classify_macro_body(&body);
+            let refs = match &class {
+                MacroClass::Metadata(refs) | MacroClass::Value(refs, _) => refs,
+                _ => return false,
+            };
+            if !modelled_refs(partial, source, refs, &mut Vec::new(), true) {
+                return false;
+            }
+            partial.macro_definitions.push(MacroDefinition {
+                name,
+                class,
+                conditional: true,
+                guard: true,
+            });
+            return true;
+        }
+        // A conditional value that is metadata tag lines, or
+        // empty, expands to runtime metadata or to nothing.
+        if value.is_empty() {
+            return true;
+        }
+        return match classify_macro_body(value) {
+            MacroClass::Metadata(refs) => {
+                modelled_refs(partial, source, &refs, &mut Vec::new(), false)
+            }
+            _ => false,
+        };
+    }
+    // A bare invocation. Arguments can land in the body, so a
+    // parametric invocation is unmodelled.
+    if statement.args.is_some() {
+        return false;
+    }
+    if statement.conditional == ConditionalMacro::IfNotDefined {
+        // `%{!?name}` without a value expands to nothing.
+        return true;
+    }
+    let definitions: Vec<MacroDefinition> = partial
+        .macro_definitions
+        .iter()
+        .filter(|definition| definition.name == statement.name)
+        .cloned()
+        .collect();
+    let constructs = source_definition_constructs(source, &statement.name);
+    if constructs.len() > definitions.len() {
+        // A definition the walk has not seen may not execute
+        // before the invocation at all (a comment, a `%dnl`
+        // line, a section body, or a later definition), so
+        // the invocation expansion is unproven whatever body
+        // the construct carries.
+        return false;
+    }
+    if definitions.iter().any(|definition| {
+        matches!(
+            definition.class,
+            MacroClass::Value(_, _) | MacroClass::Other | MacroClass::Undefine
+        )
+    }) {
+        return false;
+    }
+    for definition in &definitions {
+        if let MacroClass::Metadata(refs) = &definition.class
+            && !modelled_refs(partial, source, refs, &mut Vec::new(), false)
+        {
+            return false;
+        }
+    }
+    if METADATA_SYSTEM_MACROS.contains(&statement.name.as_str()) {
+        return true;
+    }
+    if definitions.is_empty() {
+        return false;
+    }
+    // An unconditional invocation needs a definition that
+    // certainly executes: a conditional or guard definition
+    // leaves the undefined or predefined expansion open. A
+    // conditional invocation expands to nothing when the
+    // name is undefined, and every definition it can reach
+    // is metadata or include above.
+    statement.conditional == ConditionalMacro::IfDefined
+        || definitions
+            .iter()
+            .any(|definition| !definition.conditional && !definition.guard)
+}
+
+/// Whether one source line is a modelled stored definition:
+/// a conditional-define guard whose value defines its own
+/// name with a metadata or value body carrying no side-effect
+/// construct, or a plain or brace definition of a modelled
+/// pkg-config value. The scan hazards the generation in such
+/// a body as header text; the expansion is a stored
+/// definition, so consumers that refuse on scan hazards
+/// model the line instead. A guard the walk judges
+/// additionally checks the referenced definitions.
+pub(crate) fn modelled_stored_definition_line(line: &str) -> bool {
+    if let Some(statement) = bare_statement_from_line(line)
+        && statement.definition_keyword
+        && statement.conditional == ConditionalMacro::None
+        && let Some(text) = &statement.args
+        && let Some((_, body)) = parse_definition_text(text)
+        && modelled_pkg_config_value(&body)
+    {
+        return true;
+    }
+    let trimmed = line.trim();
+    for keyword in ["%define", "%global"] {
+        if let Some(rest) = trimmed.strip_prefix(keyword)
+            && rest.starts_with([' ', '\t', '-'])
+            && let Some((_, body)) = parse_definition_text(rest)
+            && modelled_pkg_config_value(&body)
+        {
+            return true;
+        }
+    }
+    let Some(statement) = bare_statement_from_line(line) else {
+        return false;
+    };
+    if statement.unmodelled_form
+        || statement.definition_keyword
+        || statement.args.is_some()
+        || statement.conditional != ConditionalMacro::IfNotDefined
+    {
+        return false;
+    }
+    let Some(value) = &statement.with_value else {
+        return false;
+    };
+    let value = value.trim();
+    let Some(rest) = value
+        .strip_prefix("%define")
+        .or_else(|| value.strip_prefix("%global"))
+    else {
+        return false;
+    };
+    if !rest.starts_with([' ', '\t', '-']) {
+        return false;
+    }
+    let Some((name, body)) = parse_definition_text(rest) else {
+        return false;
+    };
+    name == statement.name
+        && matches!(
+            classify_macro_body(&body),
+            MacroClass::Metadata(_) | MacroClass::Value(_, _)
+        )
+}
+
+/// The parser does not represent the `%{?!name:...}`
+/// conditional spelling rpm accepts beside `%{!?name:...}`:
+/// it drops the line with warnings. In declaration position
+/// the spelling is rewritten to the represented form before
+/// parsing, at the same length, so the statement reaches
+/// the model above and diagnostic spans still name the
+/// original line. Body sections keep their text: the line
+/// there is section content, not a statement.
+fn rewrite_negated_conditional_statements(
+    source: &str,
+    scan: &crate::rpm::scan::SpecScan<'_>,
+) -> String {
+    let lines: Vec<&str> = source.split_inclusive('\n').collect();
+    if lines.len() != scan.lines.len() {
+        return source.to_owned();
+    }
+    let mut declaration = true;
+    let mut rewritten = String::with_capacity(source.len());
+    for (line, scanned) in lines.iter().zip(&scan.lines) {
+        if let Some(section) = scanned.section {
+            declaration = section == "package";
+            rewritten.push_str(line);
+            continue;
+        }
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if declaration
+            && !matches!(scanned.kind, LineKind::Comment | LineKind::Dnl)
+            && trimmed.starts_with("%{?!")
+            && balanced_construct(trimmed.trim_end())
+        {
+            let indent = line.len() - trimmed.len();
+            rewritten.push_str(&line[..indent]);
+            rewritten.push_str("%{!?");
+            rewritten.push_str(&trimmed[4..]);
+        } else {
+            rewritten.push_str(line);
+        }
+    }
+    rewritten
+}
+
+fn walk_items(items: &[SpecItem], partial: &mut Partial, source: &str) -> Result<(), BackendError> {
     for item in items {
         match item {
             SpecItem::Preamble(preamble) => walk_preamble(preamble, None, partial)?,
@@ -1281,19 +2170,36 @@ fn walk_items(items: &[SpecItem], partial: &mut Partial) -> Result<(), BackendEr
                 partial.conditional_depth += 1;
                 let walked = (|| {
                     for branch in &block.branches {
-                        walk_items(&branch.body, partial)?;
+                        walk_items(&branch.body, partial, source)?;
                     }
                     if let Some(otherwise) = &block.otherwise {
-                        walk_items(otherwise, partial)?;
+                        walk_items(otherwise, partial, source)?;
                     }
                     Ok(())
                 })();
                 partial.conditional_depth -= 1;
                 walked?;
             }
-            // Macro definitions and build toggles are expansion
-            // input for rpmbuild, not declaration data.
-            SpecItem::MacroDef(_) | SpecItem::BuildCondition(_) => {}
+            // Macro definitions are expansion input for
+            // rpmbuild, not declaration data; the body class
+            // is registered so a bare invocation of the name
+            // is judged against it. Build toggles likewise.
+            SpecItem::MacroDef(definition) => {
+                let class = match definition.kind {
+                    MacroDefKind::Define | MacroDefKind::Global => {
+                        classify_macro_body(&render_text(&definition.body)?)
+                    }
+                    MacroDefKind::Undefine => MacroClass::Undefine,
+                    _ => MacroClass::Other,
+                };
+                partial.macro_definitions.push(MacroDefinition {
+                    name: definition.name.clone(),
+                    class,
+                    conditional: partial.conditional_depth > 0,
+                    guard: false,
+                });
+            }
+            SpecItem::BuildCondition(_) => {}
             SpecItem::Include(include) => {
                 let label = format!("include{}", partial.includes);
                 partial.includes += 1;
@@ -1301,10 +2207,13 @@ fn walk_items(items: &[SpecItem], partial: &mut Partial) -> Result<(), BackendEr
                 partial.inputs.push(SpecInput { label, value });
             }
             SpecItem::Statement(statement) => {
-                return Err(BackendError::Unsupported(format!(
-                    "bare top-level macro statement not supported: %{}",
-                    statement.name
-                )));
+                if !modelled_bare_statement(partial, source, &bare_statement_from_macro(statement))
+                {
+                    return Err(BackendError::Unsupported(format!(
+                        "bare top-level macro statement not supported: %{}",
+                        statement.name
+                    )));
+                }
             }
             SpecItem::Comment(_) | SpecItem::Blank => {}
             _ => {
@@ -3066,6 +3975,137 @@ echo gcc
                 .contains("bare top-level macro statement not supported: %foo"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn bare_macro_statements_modelled_metadata_and_guards() {
+        // Conditional-define guards in both conditional
+        // spellings, a value guard whose macro is used as a
+        // %files path, and the system metadata macros expand
+        // to runtime metadata or a stored value: none of them
+        // declares build inputs, packages, or identity, so
+        // the summary carries the literal declaration and no
+        // parser warning for the modelled lines.
+        for spec in [
+            format!(
+                "%{{?!perl_requires:%define perl_requires() Requires: perl = %{{perl_version}}}}\n{HEAD}BuildRequires: perl\n%{{perl_requires}}\n"
+            ),
+            format!(
+                "%{{!?_udevrulesdir: %global _udevrulesdir %(pkg-config --variable=udevdir udev)/rules.d }}\n{HEAD}%{{?systemd_requires}}\n%files\n%{{_udevrulesdir}}/90-demo.rules\n"
+            ),
+            format!("{HEAD}%systemd_requires\n"),
+            format!("{HEAD}%{{systemd_requires}}\n"),
+            format!("{HEAD}%{{?perl_requires}}\n"),
+            format!("{HEAD}%define demo_requires() Requires: demo-lib\n%demo_requires\n"),
+            format!(
+                "{HEAD}%define demo_requires() Requires: demo-lib \\\nProvides: demo-abi\n%{{demo_requires}}\n"
+            ),
+            format!("{HEAD}%{{define:demo_requires Requires: demo-lib}}\n%{{?demo_requires}}\n"),
+            format!("{HEAD}%{{?with_demo:Requires: demo-lib}}\n"),
+            format!("{HEAD}%{{?!with_demo:Requires: demo-lib}}\n"),
+            format!(
+                "{HEAD}%package sub\nSummary: sub\n%{{?systemd_requires}}\nBuildArch: noarch\n"
+            ),
+            format!(
+                "{HEAD}%package sub\nSummary: sub\n%{{!?_unitdir: %global _unitdir /usr/lib/systemd/system }}\nBuildArch: noarch\n"
+            ),
+            format!(
+                "{HEAD}%if 1\n%define demo_requires() Requires: demo-lib\n%endif\n%{{?demo_requires}}\n"
+            ),
+            format!(
+                "%global _unitdir %(pkg-config --variable=systemdsystemunitdir systemd)\n{HEAD}%files\n%{{_unitdir}}/demo.service\n"
+            ),
+            format!("{HEAD}%if 1\n%{{?systemd_requires}}\n%endif\n"),
+            format!(
+                "{HEAD}%package sub\nSummary: sub\n%define demo_requires() Requires: demo-lib\n%demo_requires\n"
+            ),
+            format!(
+                "{HEAD}%define demo_lib demo-lib\n%define demo_requires() Requires: %{{demo_lib}}\n%demo_requires\n"
+            ),
+            format!(
+                "{HEAD}%define demo_dir %(echo /usr/lib)\n%{{!?other_dir:%global other_dir %{{demo_dir}}/demo}}\n"
+            ),
+        ] {
+            let summary = parse_spec(&spec).unwrap();
+            assert_eq!(summary.name, "demo", "{spec:?}");
+            assert!(
+                summary.warnings.is_empty(),
+                "{spec:?}: {:?}",
+                summary.warnings
+            );
+        }
+        let summary = parse_spec(&format!(
+            "%{{?!perl_requires:%define perl_requires() Requires: perl = %{{perl_version}}}}\n{HEAD}BuildRequires: perl\n%{{perl_requires}}\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            summary.build_requires,
+            [Dependency {
+                name: "perl".into(),
+                constraint: None
+            }]
+        );
+    }
+
+    #[test]
+    fn bare_macro_statements_unmodelled_expansions_refuse() {
+        // A bare statement whose expansion the summary cannot
+        // prove is runtime metadata or a stored definition
+        // fails closed: unknown and package-generating
+        // macros, generation forms, declaration tags in a
+        // definition or conditional value, arguments, and a
+        // modelled name redefined or undefined in the spec.
+        for spec in [
+            format!("{HEAD}%python_subpackages\n"),
+            format!("{HEAD}%{{expand:Requires: demo-lib}}\n"),
+            format!("{HEAD}%{{lua:print(1)}}\n"),
+            format!("{HEAD}%(echo Requires: demo-lib)\n"),
+            format!("{HEAD}%define demo_deps() BuildRequires: demo-lib\n%demo_deps\n"),
+            format!(
+                "{HEAD}%{{!?demo_deps:%define demo_deps() BuildRequires: demo-lib}}\n%demo_deps\n"
+            ),
+            format!("{HEAD}%{{?with_demo:BuildRequires: demo-lib}}\n"),
+            format!("{HEAD}%define demo_deps() Requires: %(echo demo-lib)\n%demo_deps\n"),
+            format!("{HEAD}%define demo_deps() Requires: %{{demo_lib arg}}\n%demo_deps\n"),
+            format!(
+                "{HEAD}%define demo_deps() Requires: demo-lib\n%define demo_deps() BuildRequires: demo-lib\n%demo_deps\n"
+            ),
+            format!("{HEAD}%undefine systemd_requires\n%{{?systemd_requires}}\n"),
+            format!(
+                "{HEAD}# %define systemd_requires BuildRequires: demo-lib\n%{{?systemd_requires}}\n"
+            ),
+            format!("{HEAD}%{{systemd_requires arg}}\n"),
+            format!("{HEAD}%{{!?demo_dir:%define other_dir /usr/lib}}\n"),
+            format!("{HEAD}%{{!?demo_dir:%global demo_dir %{{define:evil BuildRequires: x}}}}\n"),
+            format!("{HEAD}%{{!?demo_dir:%global demo_dir %{{lua:return 1}}}}\n"),
+            format!("{HEAD}%define demo_dir /usr/lib/demo\n%demo_dir\n"),
+            format!(
+                "{HEAD}%if 1\n%define demo_requires() Requires: demo-lib\n%endif\n%demo_requires\n"
+            ),
+            format!("{HEAD}%{{!?demo_dir:%global demo_dir %(echo %{{define:evil x}})}}\n"),
+            format!("{HEAD}%{{!?demo_dir:%global demo_dir %package sub}}\n"),
+            format!(
+                "{HEAD}%define demo_lib %(echo demo-lib)\n%define demo_requires() Requires: %{{demo_lib}}\n%demo_requires\n"
+            ),
+            format!("{HEAD}%define systemd_requires /usr/lib\n%{{?systemd_requires}}\n"),
+            format!("{HEAD}%demo_requires\n%define demo_requires() %include foo\n"),
+            format!("{HEAD}%dnl %define demo_requires() %include foo\n%demo_requires\n"),
+            format!("{HEAD}# %define demo_requires() %include foo\n%demo_requires\n"),
+        ] {
+            let error = parse_spec(&spec).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{spec:?}: {error}"
+            );
+        }
+        // The package-body refusal is the parser warning the
+        // declaration validation refuses on, not a summary
+        // that silently drops the statement.
+        let summary = parse_spec(&format!(
+            "{HEAD}%package sub\nSummary: sub\n%python_subpackages\n"
+        ))
+        .unwrap();
+        assert!(!summary.warnings.is_empty());
     }
 
     #[test]

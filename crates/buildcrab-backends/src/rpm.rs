@@ -287,7 +287,7 @@ impl RpmBackend {
         }];
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         for input in &summary.inputs {
-            let source = input_source(request.sources(), &input.value)?;
+            let source = input_source(request.sources(), summary, &input.value)?;
             let count = seen.entry(input.label.clone()).or_default();
             *count += 1;
             let name = if *count == 1 {
@@ -1584,7 +1584,7 @@ pub(crate) fn validate_declaration(
         &summary.excluded_patches,
     )?;
     for input in &summary.inputs {
-        input_source(request.sources(), &input.value)?;
+        input_source(request.sources(), summary, &input.value)?;
     }
     check_arch_restrictions(request, summary)
 }
@@ -1648,14 +1648,90 @@ fn check_build_arch(arch: &str, tag: &str, values: &[String]) -> Result<(), Back
     Ok(())
 }
 
+/// Expand the modelled macro segments of a declared source
+/// URL: `%{name}` and `%{version}` against the summary
+/// identity, and a percent triplet as the literal encoding
+/// it is (an escaped `%%` in the spec already renders to
+/// the literal percent in the summary value). The scheme stays
+/// literal. Every other percent form -- another macro name,
+/// a conditional or argument form, a bare reference, shell
+/// or Lua, a trailing percent -- fails closed: declaration
+/// does not evaluate macros, and a guessed expansion would
+/// materialize a different URL than rpmbuild expands. The
+/// identity itself must be modelled (see
+/// [`SpecSummary::name_macro_modelled`]) and literal:
+/// a macro-bearing name expands only through the modelled
+/// flavor, and a macro-bearing version never expands.
+fn expand_modelled_url_macros(summary: &SpecSummary, value: &str) -> Result<String, BackendError> {
+    let unmodelled = || {
+        BackendError::Unsupported(
+            "macro URL source input carries macros outside the modelled \
+             %{name}/%{version} forms; refusing"
+                .into(),
+        )
+    };
+    let (scheme, rest) = value.split_once("://").ok_or_else(unmodelled)?;
+    if scheme.contains('%') {
+        return Err(unmodelled());
+    }
+    if !rest.contains('%') {
+        return Ok(value.to_owned());
+    }
+    let mut expanded = String::with_capacity(value.len());
+    expanded.push_str(scheme);
+    expanded.push_str("://");
+    let mut rest = rest;
+    while let Some(index) = rest.find('%') {
+        expanded.push_str(&rest[..index]);
+        rest = &rest[index..];
+        if let Some(after) = rest.strip_prefix("%{name}") {
+            if !summary.name_macro_modelled {
+                return Err(unmodelled());
+            }
+            let name = summary
+                .expanded_package_name(&summary.name)
+                .map_err(|_| unmodelled())?;
+            expanded.push_str(&name);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("%{version}") {
+            if !summary.version_macro_modelled || summary.version.contains('%') {
+                return Err(unmodelled());
+            }
+            spec::validate_literal_scalar(
+                "Version",
+                &summary.version,
+                spec::version_release_grammar(),
+            )
+            .map_err(|_| unmodelled())?;
+            expanded.push_str(&summary.version);
+            rest = after;
+        } else if rest.len() >= 3
+            && rest.as_bytes()[1].is_ascii_hexdigit()
+            && rest.as_bytes()[2].is_ascii_hexdigit()
+        {
+            expanded.push_str(&rest[..3]);
+            rest = &rest[3..];
+        } else {
+            return Err(unmodelled());
+        }
+    }
+    expanded.push_str(rest);
+    Ok(expanded)
+}
+
 /// Classify one declared input value: an `http`/`https`/`ftp`
 /// URL the engine materializes host-side, or a file confined to
 /// the source tree. Anything else fails closed. A macro URL
-/// cannot be materialized as declared (the contract URL form
-/// rejects `%{`), so it is refused naming the construct; the
-/// value is never named in an error, as it may carry
-/// credentials.
-pub(crate) fn input_source(sources: &Path, value: &str) -> Result<InputSource, BackendError> {
+/// expands only the modelled `%{name}`/`%{version}` segments
+/// against the summary identity; every other macro form is
+/// refused naming the construct, and the value is never
+/// named in an error, as it
+/// may carry credentials.
+pub(crate) fn input_source(
+    sources: &Path,
+    summary: &SpecSummary,
+    value: &str,
+) -> Result<InputSource, BackendError> {
     let unsupported = |what: &str| BackendError::Unsupported(what.to_owned());
     if value.is_empty()
         || value
@@ -1665,14 +1741,10 @@ pub(crate) fn input_source(sources: &Path, value: &str) -> Result<InputSource, B
         return Err(unsupported("invalid source input"));
     }
     if value.contains("://") {
-        if value.contains("%{") || value.contains("%(") {
-            return Err(unsupported(
-                "macro URL source input is not supported; the declared URL must be literal",
-            ));
-        }
-        validate_declared_source_url("source", value, &["http", "https", "ftp"])?;
+        let expanded = expand_modelled_url_macros(summary, value)?;
+        validate_declared_source_url("source", &expanded, &["http", "https", "ftp"])?;
         let parsed =
-            url::Url::parse(value).map_err(|_| unsupported("source URL does not parse"))?;
+            url::Url::parse(&expanded).map_err(|_| unsupported("source URL does not parse"))?;
         let file_name = parsed
             .path_segments()
             .and_then(|mut segments| segments.next_back())
@@ -1680,7 +1752,7 @@ pub(crate) fn input_source(sources: &Path, value: &str) -> Result<InputSource, B
         if file_name.is_empty() || file_name == "." || file_name == ".." {
             return Err(unsupported("source URL names no file"));
         }
-        return Ok(InputSource::Url(value.to_owned()));
+        return Ok(InputSource::Url(expanded));
     }
     // A macro in any directory component could expand to a scheme,
     // an absolute path, or `..` and escape the source tree, so the
@@ -3160,25 +3232,238 @@ mod tests {
     }
 
     #[test]
-    fn macro_url_refused_at_declaration() {
+    fn macro_url_modelled_identity_expands_at_declaration() {
+        // The real jq shape: name and version macros in the
+        // directory and the file name expand to the literal
+        // URL the engine materializes and stages.
         let summary = parse_spec(
-            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{name}-%{version}.tar.gz\n",
+            "Name: jq\nVersion: 1.8.2\nRelease: 1\n\
+             Source0: https://example.invalid/%{name}-%{version}/%{name}-%{version}.tar.gz\n\
+             Patch0: https://example.invalid/%{name}/fix-%{version}.patch\n\
+             \n%package devel\nSummary: devel\n\
+             \n%description\n%{name} library.\n\
+             \n%prep\n%autosetup\n\
+             \n%build\n%make_build\n\
+             \n%install\n%make_install\n\
+             \n%files\n%{_libdir}/libjq.so.*\n\
+             \n%files devel\n%{_includedir}/jq.h\n",
         )
         .unwrap();
-        let error = RpmBackend::new()
-            .declaration(&request(), &summary)
-            .unwrap_err();
-        assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
-        assert!(error.to_string().contains("macro URL"), "{error}");
-        // A credential URL is refused without echoing it.
+        let declaration = RpmBackend::new().declaration(&request(), &summary).unwrap();
+        assert_eq!(
+            declaration.inputs[1].source,
+            InputSource::Url("https://example.invalid/jq-1.8.2/jq-1.8.2.tar.gz".into())
+        );
+        assert_eq!(
+            declaration.inputs[2].source,
+            InputSource::Url("https://example.invalid/jq/fix-1.8.2.patch".into())
+        );
+        let plan = RpmBackend::new()
+            .staging_plan(&request(), &summary)
+            .unwrap();
+        assert_eq!(
+            plan.entries[1].destination.as_deref(),
+            Some(Path::new("topdir/SOURCES/jq-1.8.2.tar.gz"))
+        );
+        assert!(plan.unresolved().is_empty(), "{:?}", plan.unresolved());
+
+        // Each modelled segment stands alone, in the host,
+        // query, and fragment as in the path; an escaped
+        // percent and a triplet stay literal.
+        for (source, expanded) in [
+            (
+                "https://%{name}.example.invalid/%{version}/demo.tar.gz",
+                "https://demo.example.invalid/1/demo.tar.gz",
+            ),
+            (
+                "https://example.invalid/%{name}.tar.gz?v=%{version}#%{name}",
+                "https://example.invalid/demo.tar.gz?v=1#demo",
+            ),
+            (
+                "https://example.invalid/100%%20-%{name}-%20.tar.gz",
+                "https://example.invalid/100%20-demo-%20.tar.gz",
+            ),
+        ] {
+            let summary = parse_spec(&format!(
+                "Name: demo\nVersion: 1\nRelease: 1\nSource0: {source}\n"
+            ))
+            .unwrap();
+            let declaration = RpmBackend::new().declaration(&request(), &summary).unwrap();
+            assert_eq!(
+                declaration.inputs[1].source,
+                InputSource::Url(expanded.into()),
+                "{source}"
+            );
+        }
+
+        // A `%sourcelist` entry expands through the same
+        // classification as a `Source:` tag.
         let summary = parse_spec(
-            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://user:secret@example.invalid/demo.tar.gz\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n\n%sourcelist\n\
+             https://example.invalid/%{name}-%{version}.tar.gz\n",
+        )
+        .unwrap();
+        let declaration = RpmBackend::new().declaration(&request(), &summary).unwrap();
+        assert_eq!(
+            declaration.inputs[1].source,
+            InputSource::Url("https://example.invalid/demo-1.tar.gz".into())
+        );
+
+        // A modelled flavor name is the name rpm expands.
+        let summary = parse_spec(
+            "%define flavor plain\nName: demo%{?flavor:-%{flavor}}\n\
+             Version: 1\nRelease: 1\n\
+             Source0: https://example.invalid/%{name}-%{version}.tar.gz\n",
+        )
+        .unwrap();
+        let declaration = RpmBackend::new().declaration(&request(), &summary).unwrap();
+        assert_eq!(
+            declaration.inputs[1].source,
+            InputSource::Url("https://example.invalid/demo-plain-1.tar.gz".into())
+        );
+    }
+
+    #[test]
+    fn macro_url_outside_modelled_forms_refused_at_declaration() {
+        for source in [
+            "https://example.invalid/%{other}.tar.gz",
+            "https://example.invalid/%{?name}.tar.gz",
+            "https://example.invalid/%{name:-demo}.tar.gz",
+            "https://example.invalid/%{name}-%{release}.tar.gz",
+            "https://example.invalid/%name.tar.gz",
+            "https://example.invalid/%version.tar.gz",
+            "%{name}://example.invalid/demo.tar.gz",
+        ] {
+            let summary = parse_spec(&format!(
+                "Name: demo\nVersion: 1\nRelease: 1\nSource0: {source}\n"
+            ))
+            .unwrap();
+            let error = RpmBackend::new()
+                .declaration(&request(), &summary)
+                .unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{source}: {error}"
+            );
+            assert!(error.to_string().contains("macro URL"), "{source}: {error}");
+        }
+        // Shell and Lua segments refuse at parse, before
+        // declaration classification.
+        for source in [
+            "https://example.invalid/%(echo).tar.gz",
+            "https://example.invalid/%{lua:print(1)}.tar.gz",
+        ] {
+            assert!(
+                parse_spec(&format!(
+                    "Name: demo\nVersion: 1\nRelease: 1\nSource0: {source}\n"
+                ))
+                .is_err(),
+                "{source}"
+            );
+        }
+        // An escaped percent before a brace is a literal
+        // percent in the URL, never an expansion, and a
+        // trailing percent is no expansion either.
+        for source in [
+            "https://example.invalid/%%{name}.tar.gz",
+            "https://example.invalid/demo.tar.gz%",
+        ] {
+            let summary = parse_spec(&format!(
+                "Name: demo\nVersion: 1\nRelease: 1\nSource0: {source}\n"
+            ))
+            .unwrap();
+            assert!(
+                RpmBackend::new().declaration(&request(), &summary).is_err(),
+                "{source}"
+            );
+        }
+        // A macro-bearing identity never expands: the
+        // version carries a macro, the name an unmodelled
+        // flavor, and a hand-built summary without the
+        // modelled flag refuses the same URL.
+        for spec in [
+            "Name: demo\nVersion: %{ver}\nRelease: 1\n\
+             Source0: https://example.invalid/%{name}-%{version}.tar.gz\n",
+            "Name: demo-%{flavor}\nVersion: 1\nRelease: 1\n\
+             Source0: https://example.invalid/%{name}-%{version}.tar.gz\n",
+        ] {
+            let summary = parse_spec(spec).unwrap();
+            let error = RpmBackend::new()
+                .declaration(&request(), &summary)
+                .unwrap_err();
+            assert!(error.to_string().contains("macro URL"), "{spec:?}: {error}");
+        }
+        let mut summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\n\
+             Source0: https://example.invalid/%{name}-%{version}.tar.gz\n",
+        )
+        .unwrap();
+        summary.name_macro_modelled = false;
+        summary.version_macro_modelled = false;
+        assert!(RpmBackend::new().declaration(&request(), &summary).is_err());
+        // An identity expansion that names no file refuses.
+        let summary = parse_spec(
+            "Name: demo\nVersion: ..\nRelease: 1\n\
+             Source0: https://example.invalid/%{version}\n",
+        )
+        .unwrap();
+        assert!(RpmBackend::new().declaration(&request(), &summary).is_err());
+        // A credential macro URL is refused without echoing it.
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\n\
+             Source0: https://user:secret@example.invalid/%{name}.tar.gz\n",
         )
         .unwrap();
         let error = RpmBackend::new()
             .declaration(&request(), &summary)
             .unwrap_err();
         assert!(!error.to_string().contains("secret"), "{error}");
+    }
+
+    #[test]
+    fn macro_url_unmodelled_identity_refused_at_declaration() {
+        // A definition naming the identity macro replaces
+        // what the tag set -- in a comment as on a line of
+        // its own -- and an input before the tag, or a
+        // conditional tag, expands before the identity
+        // exists. Each refuses instead of expanding the
+        // summary value rpm would not expand there.
+        for spec in [
+            "Name: demo\nVersion: 1\nRelease: 1\n%global name evil\n\
+             Source0: https://example.invalid/%{name}.tar.gz\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n%global version 2\n\
+             Source0: https://example.invalid/%{version}.tar.gz\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n%undefine name\n\
+             Source0: https://example.invalid/%{name}.tar.gz\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n# %global name evil\n\
+             Source0: https://example.invalid/%{name}.tar.gz\n",
+            "Source0: https://example.invalid/%{name}.tar.gz\n\
+             Name: demo\nVersion: 1\nRelease: 1\n",
+            "Name: demo\nSource0: https://example.invalid/%{version}.tar.gz\n\
+             Version: 1\nRelease: 1\n",
+            "%if 1\nName: demo\n%endif\nVersion: 1\nRelease: 1\n\
+             Source0: https://example.invalid/%{name}.tar.gz\n",
+            "Name: demo\n%if 1\nVersion: 1\n%endif\nRelease: 1\n\
+             Source0: https://example.invalid/%{version}.tar.gz\n",
+        ] {
+            let summary = parse_spec(spec).unwrap();
+            let error = RpmBackend::new()
+                .declaration(&request(), &summary)
+                .unwrap_err();
+            assert!(error.to_string().contains("macro URL"), "{spec:?}: {error}");
+        }
+        // A name definition does not block a version-only
+        // URL: each identity segment is modelled on its own.
+        let summary = parse_spec(
+            "Name: demo\nVersion: 1\nRelease: 1\n%global name evil\n\
+             Source0: https://example.invalid/demo-%{version}.tar.gz\n",
+        )
+        .unwrap();
+        let declaration = RpmBackend::new().declaration(&request(), &summary).unwrap();
+        assert_eq!(
+            declaration.inputs[1].source,
+            InputSource::Url("https://example.invalid/demo-1.tar.gz".into())
+        );
     }
 
     fn plan_fixture(spec: &str) -> (PathBuf, BuildRequest) {

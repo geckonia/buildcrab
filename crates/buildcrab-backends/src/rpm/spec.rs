@@ -80,6 +80,18 @@ pub struct SpecSummary {
     /// `None`, and macro-bearing package names then fail
     /// closed instead of deriving from a guessed flavor.
     pub flavor: Option<String>,
+    /// `%{name}` expands to the summary name: the `Name:`
+    /// tag is unconditional and precedes every declared
+    /// input, and no definition construct naming `name`,
+    /// include, load, Lua, or generation hazard anywhere in
+    /// the spec can redefine it. Any other shape is
+    /// `false`, and a source URL carrying `%{name}` then
+    /// fails closed instead of expanding a guessed identity.
+    pub name_macro_modelled: bool,
+    /// `%{version}` expands to the summary version, on the
+    /// same terms as [`SpecSummary::name_macro_modelled`]
+    /// for the `Version:` tag and `version` definitions.
+    pub version_macro_modelled: bool,
     /// `BuildArch:` values in declaration order.
     pub build_arch: Vec<String>,
     /// A main-package `BuildArch:` value sits inside a
@@ -225,9 +237,46 @@ struct Partial {
     /// conditional, and whether the `%package` itself is.
     packages: Vec<(bool, String, Vec<String>, bool, bool)>,
     dynamic_build_requires: bool,
+    /// An input precedes the `Name:` tag, or the tag sits
+    /// inside a conditional, so `%{name}` at the input does
+    /// not expand to the summary name.
+    name_unmodelled: bool,
+    /// The same for the `Version:` tag and `%{version}`.
+    version_unmodelled: bool,
     includes: usize,
     source_list: usize,
     patch_list: usize,
+}
+
+impl Partial {
+    /// An escaped identity segment (`%%{name}`) renders to
+    /// the same summary text as the macro itself, so the
+    /// rendered value cannot show which form the spec
+    /// carried: the literal segment is the only place the
+    /// distinction survives, and it leaves that identity
+    /// unmodelled rather than expanding literal text.
+    fn mark_escaped_identity(&mut self, text: &Text) {
+        for segment in &text.segments {
+            if let TextSegment::Literal(literal) = segment {
+                if literal.contains("%{name}") {
+                    self.name_unmodelled = true;
+                }
+                if literal.contains("%{version}") {
+                    self.version_unmodelled = true;
+                }
+            }
+        }
+    }
+
+    fn push_input(&mut self, label: String, value: String) {
+        if self.name.is_none() {
+            self.name_unmodelled = true;
+        }
+        if self.version.is_none() {
+            self.version_unmodelled = true;
+        }
+        self.inputs.push(SpecInput { label, value });
+    }
 }
 
 /// The modelled flavor definition value, when the spec
@@ -253,164 +302,15 @@ struct Partial {
 /// `@BUILD_FLAVOR@` substitution before parsing, so the value
 /// read here is the value rpmbuild expands.
 fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Option<String> {
-    // Construct tails after a single `%`, in one pass that
-    // consumes `%%` pairs as the literal percent they are: an
-    // odd percent run ends in a real construct, an even run
-    // is literal text throughout.
-    let constructs: Vec<&str> = {
-        let mut tails = Vec::new();
-        let mut rest = source;
-        while let Some(index) = rest.find('%') {
-            let after = &rest[index + 1..];
-            if let Some(after) = after.strip_prefix('%') {
-                rest = after;
-            } else {
-                tails.push(after);
-                rest = after;
-            }
-        }
-        tails
-    };
-    // Whether a definition construct names `flavor`, and
-    // whether its body expands at definition time
-    // (`%global`, or `%define` with `-e`/`-g`): an
-    // option-bearing definition counts like the plain
-    // form, in every spelling rpm accepts.
-    let named = |tail: &str, construct: &str| -> Option<(bool, bool)> {
-        let after = tail.strip_prefix(construct)?;
-        let after = after
-            .trim_start_matches(|c: char| crate::rpm::scan::is_separator_whitespace(c) || c == ':');
-        let (after, expand, global) = crate::rpm::scan::skip_define_options(after);
-        let name_len = after
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(after.len());
-        Some((
-            &after[..name_len] == "flavor",
-            construct.contains("global") || expand || global,
-        ))
-    };
-    // A flavor definition separated by form feed, CR, or
-    // VT is malformed in rpm (separator is space/tab
-    // only): refuse rather than derive past it, even
-    // beside a well-formed definition.
-    let malformed_flavor = constructs.iter().any(|tail| {
-        [
-            "define",
-            "global",
-            "undefine",
-            "{define",
-            "{global",
-            "{undefine",
-        ]
-        .iter()
-        .any(|construct| {
-            let Some(after) = tail.strip_prefix(construct) else {
-                return false;
-            };
-            let after = after.strip_prefix(':').unwrap_or(after);
-            // The malformed separator may sit past a
-            // space/tab run or the define options.
-            let after = after.trim_start_matches(crate::rpm::scan::is_separator_whitespace);
-            let (after, _, _) = crate::rpm::scan::skip_define_options(after);
-            let after = after.trim_start_matches(crate::rpm::scan::is_separator_whitespace);
-            if !after.starts_with(|c: char| {
-                (c.is_ascii_whitespace() || c == '\u{b}')
-                    && !crate::rpm::scan::is_separator_whitespace(c)
-            }) {
-                return false;
-            }
-            let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
-            let (after, _, _) = crate::rpm::scan::skip_define_options(after);
-            let name_len = after
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(after.len());
-            &after[..name_len] == "flavor"
-        })
-    });
-    if malformed_flavor {
+    let constructs = construct_tails(source);
+    if malformed_definition(&constructs, &["flavor"]) {
         return None;
     }
-    // A rescan can reach escaped text anywhere in the file,
-    // so its presence keeps the raw substring scan: mentions
-    // count exactly as they did before escaped pairs were
-    // distinguished. The modelled flavor line itself is not
-    // a rescan of anything else.
-    let rescan = constructs.iter().any(|tail| {
-        tail.starts_with("{expand")
-            || ["define", "global", "{define", "{global"]
-                .iter()
-                .any(|construct| named(tail, construct) == Some((false, true)))
-    });
-    let present = |construct: &str| {
-        if rescan {
-            source.contains(construct)
-        } else {
-            constructs
-                .iter()
-                .any(|tail| tail.starts_with(&construct[1..]))
-        }
-    };
-    if scan.include_present
-        || scan
-            .lines
-            .iter()
-            .any(|line| line.hazards.package.is_some() || line.hazards.changelog.is_some())
-        || present("%dnl")
-        || present("%{lua")
-        || present("%lua")
-        || present("%{load")
-        || present("%load")
-    {
+    let rescan = rescan_present(&constructs, &["flavor"]);
+    if generation_present(source, &constructs, rescan, scan) {
         return None;
     }
-    // Every flavor definition construct in the file, in any
-    // position: plain and brace define/global/undefine forms
-    // naming `flavor`. The modelled line is the only one.
-    let definitions = if rescan {
-        let mut definitions = 0usize;
-        for construct in [
-            "%define",
-            "%global",
-            "%undefine",
-            "%{define",
-            "%{global",
-            "%{undefine",
-        ] {
-            let mut rest = source;
-            while let Some(index) = rest.find(construct) {
-                let after = &rest[index + construct.len()..];
-                let after = after.trim_start_matches(|c: char| {
-                    crate::rpm::scan::is_separator_whitespace(c) || c == ':'
-                });
-                let (after, _, _) = crate::rpm::scan::skip_define_options(after);
-                let name_len = after
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .unwrap_or(after.len());
-                if &after[..name_len] == "flavor" {
-                    definitions += 1;
-                }
-                rest = &rest[index + construct.len()..];
-            }
-        }
-        definitions
-    } else {
-        constructs
-            .iter()
-            .filter(|tail| {
-                [
-                    "define",
-                    "global",
-                    "undefine",
-                    "{define",
-                    "{global",
-                    "{undefine",
-                ]
-                .iter()
-                .any(|construct| named(tail, construct).is_some_and(|(is_flavor, _)| is_flavor))
-            })
-            .count()
-    };
-    if definitions != 1 {
+    if definition_count(source, &constructs, rescan, &["flavor"]) != 1 {
         return None;
     }
     let lines: Vec<&str> = source.lines().collect();
@@ -465,6 +365,207 @@ fn modelled_flavor(source: &str, scan: &crate::rpm::scan::SpecScan<'_>) -> Optio
         }
     }
     None
+}
+
+/// Construct tails after a single `%`, in one pass that
+/// consumes `%%` pairs as the literal percent they are: an
+/// odd percent run ends in a real construct, an even run
+/// is literal text throughout.
+fn construct_tails(source: &str) -> Vec<&str> {
+    let mut tails = Vec::new();
+    let mut rest = source;
+    while let Some(index) = rest.find('%') {
+        let after = &rest[index + 1..];
+        if let Some(after) = after.strip_prefix('%') {
+            rest = after;
+        } else {
+            tails.push(after);
+            rest = after;
+        }
+    }
+    tails
+}
+
+/// Whether a definition construct names one of `targets`,
+/// and whether its body expands at definition time
+/// (`%global`, or `%define` with `-e`/`-g`): an
+/// option-bearing definition counts like the plain
+/// form, in every spelling rpm accepts.
+fn definition_named(tail: &str, construct: &str, targets: &[&str]) -> Option<(bool, bool)> {
+    let after = tail.strip_prefix(construct)?;
+    let after = after
+        .trim_start_matches(|c: char| crate::rpm::scan::is_separator_whitespace(c) || c == ':');
+    let (after, expand, global) = crate::rpm::scan::skip_define_options(after);
+    let name_len = after
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(after.len());
+    Some((
+        targets.contains(&&after[..name_len]),
+        construct.contains("global") || expand || global,
+    ))
+}
+
+/// A definition of a target separated by form feed, CR, or
+/// VT is malformed in rpm (separator is space/tab
+/// only): refuse rather than derive past it, even
+/// beside a well-formed definition.
+fn malformed_definition(constructs: &[&str], targets: &[&str]) -> bool {
+    constructs.iter().any(|tail| {
+        [
+            "define",
+            "global",
+            "undefine",
+            "{define",
+            "{global",
+            "{undefine",
+        ]
+        .iter()
+        .any(|construct| {
+            let Some(after) = tail.strip_prefix(construct) else {
+                return false;
+            };
+            let after = after.strip_prefix(':').unwrap_or(after);
+            // The malformed separator may sit past a
+            // space/tab run or the define options.
+            let after = after.trim_start_matches(crate::rpm::scan::is_separator_whitespace);
+            let (after, _, _) = crate::rpm::scan::skip_define_options(after);
+            let after = after.trim_start_matches(crate::rpm::scan::is_separator_whitespace);
+            if !after.starts_with(|c: char| {
+                (c.is_ascii_whitespace() || c == '\u{b}')
+                    && !crate::rpm::scan::is_separator_whitespace(c)
+            }) {
+                return false;
+            }
+            let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
+            let (after, _, _) = crate::rpm::scan::skip_define_options(after);
+            let name_len = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            targets.contains(&&after[..name_len])
+        })
+    })
+}
+
+/// A rescan can reach escaped text anywhere in the file,
+/// so its presence keeps the raw substring scan: mentions
+/// count exactly as they did before escaped pairs were
+/// distinguished. A definition of a target itself is not
+/// a rescan of anything else.
+fn rescan_present(constructs: &[&str], targets: &[&str]) -> bool {
+    constructs.iter().any(|tail| {
+        tail.starts_with("{expand")
+            || ["define", "global", "{define", "{global"]
+                .iter()
+                .any(|construct| definition_named(tail, construct, targets) == Some((false, true)))
+    })
+}
+
+/// An include, load, Lua, `%dnl`, or generation hazard can
+/// redefine a macro the literal text cannot show.
+fn generation_present(
+    source: &str,
+    constructs: &[&str],
+    rescan: bool,
+    scan: &crate::rpm::scan::SpecScan<'_>,
+) -> bool {
+    let present = |construct: &str| {
+        if rescan {
+            source.contains(construct)
+        } else {
+            constructs
+                .iter()
+                .any(|tail| tail.starts_with(&construct[1..]))
+        }
+    };
+    scan.include_present
+        || scan
+            .lines
+            .iter()
+            .any(|line| line.hazards.package.is_some() || line.hazards.changelog.is_some())
+        || present("%dnl")
+        || present("%{lua")
+        || present("%lua")
+        || present("%{load")
+        || present("%load")
+}
+
+/// Every definition construct naming a target, in any
+/// position: plain and brace define/global/undefine forms.
+fn definition_count(source: &str, constructs: &[&str], rescan: bool, targets: &[&str]) -> usize {
+    if rescan {
+        let mut definitions = 0usize;
+        for construct in [
+            "%define",
+            "%global",
+            "%undefine",
+            "%{define",
+            "%{global",
+            "%{undefine",
+        ] {
+            let mut rest = source;
+            while let Some(index) = rest.find(construct) {
+                let after = &rest[index + construct.len()..];
+                let after = after.trim_start_matches(|c: char| {
+                    crate::rpm::scan::is_separator_whitespace(c) || c == ':'
+                });
+                let (after, _, _) = crate::rpm::scan::skip_define_options(after);
+                let name_len = after
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(after.len());
+                if targets.contains(&&after[..name_len]) {
+                    definitions += 1;
+                }
+                rest = &rest[index + construct.len()..];
+            }
+        }
+        definitions
+    } else {
+        constructs
+            .iter()
+            .filter(|tail| {
+                [
+                    "define",
+                    "global",
+                    "undefine",
+                    "{define",
+                    "{global",
+                    "{undefine",
+                ]
+                .iter()
+                .any(|construct| {
+                    definition_named(tail, construct, targets)
+                        .is_some_and(|(is_target, _)| is_target)
+                })
+            })
+            .count()
+    }
+}
+
+/// An identity macro expands to the summary value only
+/// when nothing can redefine it: no definition construct
+/// naming it anywhere in the file (a definition in a
+/// comment executes in rpm, and one after the tag
+/// replaces the identity the tag set), and no generation
+/// construct that can introduce one unseen. Tag order and
+/// conditionality are judged during the walk and arrive
+/// as `unmodelled`.
+fn modelled_identity_macro(
+    source: &str,
+    scan: &crate::rpm::scan::SpecScan<'_>,
+    target: &str,
+    unmodelled: bool,
+) -> bool {
+    if unmodelled {
+        return false;
+    }
+    let targets = [target];
+    let constructs = construct_tails(source);
+    if malformed_definition(&constructs, &targets) {
+        return false;
+    }
+    let rescan = rescan_present(&constructs, &targets);
+    !generation_present(source, &constructs, rescan, scan)
+        && definition_count(source, &constructs, rescan, &targets) == 0
 }
 
 /// Whether a line carries an unescaped `%{` generation
@@ -912,12 +1013,18 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
         )));
     }
 
+    let name_macro_modelled =
+        modelled_identity_macro(source, &scan, "name", partial.name_unmodelled);
+    let version_macro_modelled =
+        modelled_identity_macro(source, &scan, "version", partial.version_unmodelled);
     Ok(SpecSummary {
         name,
         version,
         release,
         epoch: partial.epoch,
         flavor: modelled_flavor(source, &scan),
+        name_macro_modelled,
+        version_macro_modelled,
         build_arch: partial.build_arch,
         build_arch_conditional: partial.build_arch_conditional || scan.build_arch_conditional,
         exclusive_arch: partial.exclusive_arch,
@@ -1297,8 +1404,9 @@ fn walk_items(items: &[SpecItem], partial: &mut Partial) -> Result<(), BackendEr
             SpecItem::Include(include) => {
                 let label = format!("include{}", partial.includes);
                 partial.includes += 1;
+                partial.mark_escaped_identity(&include.path);
                 let value = render_text(&include.path)?.trim().to_owned();
-                partial.inputs.push(SpecInput { label, value });
+                partial.push_input(label, value);
             }
             SpecItem::Statement(statement) => {
                 return Err(BackendError::Unsupported(format!(
@@ -1383,8 +1491,9 @@ fn walk_section(section: &Section, partial: &mut Partial) -> Result<(), BackendE
             for entry in entries {
                 let label = format!("sourcelist{}", partial.source_list);
                 partial.source_list += 1;
+                partial.mark_escaped_identity(entry);
                 let value = render_text(entry)?.trim().to_owned();
-                partial.inputs.push(SpecInput { label, value });
+                partial.push_input(label, value);
             }
             Ok(())
         }
@@ -1392,8 +1501,9 @@ fn walk_section(section: &Section, partial: &mut Partial) -> Result<(), BackendE
             for entry in entries {
                 let label = format!("patchlist{}", partial.patch_list);
                 partial.patch_list += 1;
+                partial.mark_escaped_identity(entry);
                 let value = render_text(entry)?.trim().to_owned();
-                partial.inputs.push(SpecInput { label, value });
+                partial.push_input(label, value);
             }
             Ok(())
         }
@@ -1680,16 +1790,26 @@ fn walk_preamble(
         )));
     }
     match &item.tag {
-        Tag::Name if package.is_none() => set_scalar(
-            &mut partial.name,
-            "Name",
-            scalar_value(item, "Name", ScalarGrammar::PackageName { absolute: true })?,
-        )?,
-        Tag::Version if package.is_none() => set_scalar(
-            &mut partial.version,
-            "Version",
-            scalar_value(item, "Version", ScalarGrammar::VersionRelease)?,
-        )?,
+        Tag::Name if package.is_none() => {
+            if partial.conditional_depth > 0 {
+                partial.name_unmodelled = true;
+            }
+            set_scalar(
+                &mut partial.name,
+                "Name",
+                scalar_value(item, "Name", ScalarGrammar::PackageName { absolute: true })?,
+            )?
+        }
+        Tag::Version if package.is_none() => {
+            if partial.conditional_depth > 0 {
+                partial.version_unmodelled = true;
+            }
+            set_scalar(
+                &mut partial.version,
+                "Version",
+                scalar_value(item, "Version", ScalarGrammar::VersionRelease)?,
+            )?
+        }
         Tag::Release if package.is_none() => set_scalar(
             &mut partial.release,
             "Release",
@@ -1775,24 +1895,35 @@ fn walk_preamble(
                  generates build scripts and dependencies declaration cannot represent"
             )));
         }
-        Tag::Source(number) => partial.inputs.push(SpecInput {
-            label: match number {
+        Tag::Source(number) => {
+            if let TagValue::Text(text) = &item.value {
+                partial.mark_escaped_identity(text);
+            }
+            let label = match number {
                 Some(number) => format!("Source{number}"),
                 None => "Source".into(),
-            },
-            value: text_value(item)?,
-        }),
-        Tag::Patch(number) => partial.inputs.push(SpecInput {
-            label: match number {
+            };
+            let value = text_value(item)?;
+            partial.push_input(label, value);
+        }
+        Tag::Patch(number) => {
+            if let TagValue::Text(text) = &item.value {
+                partial.mark_escaped_identity(text);
+            }
+            let label = match number {
                 Some(number) => format!("Patch{number}"),
                 None => "Patch".into(),
-            },
-            value: text_value(item)?,
-        }),
-        Tag::Icon => partial.inputs.push(SpecInput {
-            label: "Icon".into(),
-            value: text_value(item)?,
-        }),
+            };
+            let value = text_value(item)?;
+            partial.push_input(label, value);
+        }
+        Tag::Icon => {
+            if let TagValue::Text(text) = &item.value {
+                partial.mark_escaped_identity(text);
+            }
+            let value = text_value(item)?;
+            partial.push_input("Icon".into(), value);
+        }
         Tag::NoSource(number) => partial.excluded_sources.push(*number),
         Tag::NoPatch(number) => partial.excluded_patches.push(*number),
         // The parser surfaces NoSource/NoPatch as verbatim tags

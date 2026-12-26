@@ -31,6 +31,28 @@ the engine at init; its dual-run is local prep evidence
 under the same assertions, never proof, and it has no CI
 leg until claimed.
 
+The rpm real tier (`run-harness.sh real rpm`) dual-runs
+pinned real Factory source packages under the same
+assertions: `cowsay` (noarch, patch, `%check`), `haveged`
+(service scriptlets, library and devel subpackages,
+`%check`), and `jq` (library subpackages, `%check`). The
+synthetic corpus cannot cover real spec shapes -- large
+dependency closures, scriptlets, `%check`, debuginfo,
+subpackages -- so a drop-in claim for the rpm entry needs
+this tier clean beside the synthetic one. Sources
+are not checked in:
+`fetch-real-corpus.sh` downloads each pinned source RPM
+from the Tumbleweed source repository into
+`REAL_CORPUS_CACHE` (under `HARNESS_STATE` by default),
+verifies its sha256, and extracts exactly the manifest
+file list single-sourced in `corpus.sh`; a moved pin or a
+payload that differs from the manifest refuses before
+provisioning. Each package carries the checked-in fixed
+`.changes` entry under `corpus/real/`, so both arms build
+with the same `SOURCE_DATE_EPOCH`. The real tier is local
+dual-run evidence like the full tier; CI never runs it.
+Other backends have no real tier and refuse it.
+
 The rpm corpus dual-runs on the `FIXTURE_VARIANT`
 dimension: `tumbleweed`, `leap`, and `factory-aarch64`
 select the OBS project, download repository, project
@@ -342,9 +364,11 @@ rpm (`<package>.spec`) and under
 6. `buildcrab-genbuildreqs` — rpm full;
    `%generate_buildrequires` additional set in
    `OTHER/_generated_buildreqs`, build succeeds.
-7. A small real package per backend, once 1-6 are clean.
+7. Real tier, rpm only: `cowsay`, `haveged`, and `jq` as
+   pinned Factory source packages (above).
 
-Upload forms: rpm `.spec`; deb `.dsc` plus its single native
+Upload forms: rpm `.spec` plus every manifest source file
+for a real-tier package; deb `.dsc` plus its single native
 tarball (the form both stock OBS and the buildcrab deb
 backend model; orig/debian/component tarballs and
 `debian.tar.*` overlays are not modelled and not in the

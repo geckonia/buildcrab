@@ -100,7 +100,7 @@
 set -euo pipefail
 
 if [ "$#" -gt 3 ]; then
-    echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak|apk] [dual|engine]" >&2
+    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk] [dual|engine]" >&2
     exit 1
 fi
 TIER="${1:-smoke}"
@@ -109,7 +109,7 @@ MODE="${3:-dual}"
 case "$MODE" in
     dual|engine) ;;
     *)
-        echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak|apk] [dual|engine]" >&2
+        echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk] [dual|engine]" >&2
         exit 1
         ;;
 esac
@@ -122,10 +122,10 @@ PACKAGES=()
 # shellcheck disable=SC1091 # engine-grammar.sh beside this script
 . "$HARNESS_DIR/engine-grammar.sh"
 require_backend run-harness "$BACKEND" \
-    "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak|apk] [dual|engine]" \
+    "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk] [dual|engine]" \
     || exit 1
 if ! tier_packages "$BACKEND" "$TIER"; then
-    echo "usage: run-harness.sh [smoke|full] [rpm|deb|arch|flatpak|apk] [dual|engine]" >&2
+    echo "usage: run-harness.sh [smoke|full|real] [rpm|deb|arch|flatpak|apk] [dual|engine]" >&2
     exit 1
 fi
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"

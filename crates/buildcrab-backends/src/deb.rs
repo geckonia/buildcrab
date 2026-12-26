@@ -7425,6 +7425,10 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         let diff = gunzip(&dir.join("build/deb-transform/hello_1.0-1.diff.gz"));
+        // The generated artifact is collected beside the
+        // orig tarball in the build directory.
+        assert!(dir.join("build/hello_1.0-1.diff.gz").is_file());
+        assert!(dir.join("build/hello_1.0.orig.tar.gz").is_file());
         assert!(diff.contains("@@ -0,0 +1,"), "{diff}");
         assert!(diff.contains("@@ -1,3 +0,0 @@"), "{diff}");
         assert!(!diff.contains("debian/compat"), "{diff}");
@@ -7517,6 +7521,8 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         let artifact = dir.join("build/deb-transform/hello_1.0-1.debian.tar.gz");
+        assert!(dir.join("build/hello_1.0-1.debian.tar.gz").is_file());
+        assert!(dir.join("build/hello_1.0.orig.tar.gz").is_file());
         let listing = std::process::Command::new("tar")
             .arg("-tzf")
             .arg(&artifact)

@@ -8284,6 +8284,23 @@ try:
     rows, problem = compare_mod.source_tarball_rows(
         dup, dup.name, "6.2")
     assert rows is None and problem, (rows, problem)
+    # The waiver is only the first repeat of an earlier
+    # regular file: symlink/dir first entries and a
+    # third copy refuse.
+    for members in (
+            [("debian/changelog", ("symlink", "/etc/hosts")),
+             ("debian/changelog", b"x\n")],
+            [("debian/changelog/", None),
+             ("debian/changelog", b"x\n")],
+            [("debian/changelog", b"a\n"),
+             ("debian/changelog", b"b\n"),
+             ("debian/changelog", b"c\n")],
+    ):
+        path = tmp / "foo_1.0-2+6.2.debian.tar.gz"
+        path.write_bytes(transform_tar_bytes(members))
+        rows, problem = compare_mod.source_tarball_rows(
+            path, path.name, "6.2")
+        assert rows is None and problem, (members, rows, problem)
     # An empty .diff.gz (archive already carrying the
     # final debian/ tree) models as the empty diff.
     import gzip as _gzip

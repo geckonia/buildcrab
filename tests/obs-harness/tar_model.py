@@ -447,11 +447,20 @@ def _validate_tar_member_prefix(name, data, info):
         )
 
 
-def _validate_tar_gap(name, gap):
+def _validate_tar_gap(name, gap, final=False):
     """Bytes between tar members: zero padding or pax globals.
 
     A concatenated archive's end-marker and blocking zeros
-    are padding. A pax global header is the one non-zero
+    are padding, but a zero run is an end-of-archive
+    marker, not free padding: both zero blocks must be
+    present before optional record padding, a following
+    member or pax global, or the end of the data, so an
+    archive (or concatenated segment) truncated between
+    the two blocks, or inside the second, refuses by name
+    instead of extracting the same members as a complete
+    archive. The final gap must end in that marker: no
+    zero run at all is a member stream cut off before its
+    end blocks. A pax global header is the one non-zero
     shape tarfile folds into the following members instead
     of listing, so it is accounted here by its own header
     and its records are parsed and validated like a
@@ -464,11 +473,19 @@ def _validate_tar_gap(name, gap):
     hunting for the next header.
     """
     offset = 0
+    zero_run = 0
     while offset < len(gap):
         block = gap[offset:offset + 512]
         if not any(block):
+            zero_run += len(block)
             offset += len(block)
             continue
+        if zero_run and zero_run < 1024:
+            raise TarError(
+                f"{name!r} tar ends before the second "
+                "end-of-archive block"
+            )
+        zero_run = 0
         if len(block) < 512:
             raise TarError(
                 f"{name!r} tar has trailing garbage "
@@ -504,6 +521,11 @@ def _validate_tar_gap(name, gap):
             name, records, PAX_GLOBAL_KEYWORDS, "pax global header"
         )
         offset = end
+    if zero_run < 1024 and (final or zero_run):
+        raise TarError(
+            f"{name!r} tar ends before the second "
+            "end-of-archive block"
+        )
 
 
 def validate_tar_coverage(name, data, members):
@@ -512,7 +534,8 @@ def validate_tar_coverage(name, data, members):
     tarfile with ignore_zeros reads concatenated archives
     whole but skips invalid header blocks silently, so the
     member offsets must account for the whole buffer: gaps
-    are zero padding or validated pax global headers, the
+    are end-of-archive zero blocks (both, before optional
+    record padding) or validated pax global headers, the
     folded pax/GNU headers before a member are raw-framed,
     member data padding is zero, and a non-regular member
     carrying data blocks (content no row encodes) refuses
@@ -605,7 +628,7 @@ def validate_tar_coverage(name, data, members):
                 "is not zero"
             )
         cursor = end
-    _validate_tar_gap(name, data[cursor:])
+    _validate_tar_gap(name, data[cursor:], final=True)
 
 
 # One extended/longname header legitimately carries a

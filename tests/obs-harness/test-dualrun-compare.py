@@ -6616,7 +6616,8 @@ try:
     # unreadable evidence, plain or compressed; the
     # second block alone, or with partial padding
     # after it, is a complete archive.
-    for zeros, readable in ((512, False), (712, False),
+    for zeros, readable in ((0, False), (200, False),
+                            (512, False), (712, False),
                             (1024, True), (1224, True)):
         raw = plain.getvalue()[:1024] + b"\x00" * zeros
         for name, data in (("plain", raw),
@@ -6627,9 +6628,98 @@ try:
                 ended)
             assert (problem is None) == readable, (
                 zeros, name, rows, problem)
-            if not readable:
+            if zeros in (512, 712):
                 assert "second end-of-archive" in problem, \
                     problem
+    # The same end-of-archive rule in the other harness
+    # tar readers: the ccache archive and the shared
+    # tar_model payload reader refuse the same truncation
+    # boundaries by name instead of comparing clean
+    # against a complete archive.
+    ccache_snap = tmp / "ccache-ended"
+    (ccache_snap / "files").mkdir(parents=True)
+    ccache_members = ccache_tar()[:2048]
+    for zeros, readable in ((0, False), (200, False),
+                            (512, False), (712, False),
+                            (1024, True), (1224, True),
+                            (10240, True)):
+        (ccache_snap / "files" / "_ccache.tar").write_bytes(
+            ccache_members + b"\x00" * zeros)
+        problems = compare_mod.ccache_archive_problems(
+            {"binaries": ["_ccache.tar"], "dir": ccache_snap})
+        assert (problems == []) == readable, (zeros, problems)
+        if zeros in (512, 712):
+            assert any("second end-of-archive" in problem
+                       for problem in problems), problems
+    tar_model = compare_mod.tar_model
+    member_body = plain.getvalue()[:1024]
+    for zeros, readable in ((0, False), (200, False),
+                            (512, False), (712, False),
+                            (1024, True), (1224, True),
+                            (10240, True)):
+        for body in (member_body, b""):
+            try:
+                tar = tar_model.open_tar(
+                    "ended.tar", body + b"\x00" * zeros)
+            except tar_model.TarError as error:
+                assert not readable, (zeros, body[:8], error)
+                if zeros in (512, 712) or (body and zeros < 512):
+                    assert "second end-of-archive" in str(error), \
+                        error
+            else:
+                assert readable, (zeros, body[:8])
+                assert [member.name
+                        for member in tar.getmembers()] == \
+                    (["top/hello.txt"] if body else [])
+    # Concatenated archives keep reading whole when each
+    # segment carries both end blocks (record padding
+    # included); a segment truncated between its end
+    # blocks refuses, before a following member or a pax
+    # global alike, and a pax global with no zero run
+    # before it is ordinary framing.
+    second_body = io.BytesIO()
+    with tarfile.open(fileobj=second_body, mode="w") as archive:
+        info = tarfile.TarInfo("top/world.txt")
+        info.size = 1
+        archive.addfile(info, io.BytesIO(b"y"))
+    second_body = second_body.getvalue()[:1024]
+    record = b"17 mtime=1234567\n"
+    global_info = tarfile.TarInfo("global")
+    global_info.type = tarfile.XGLTYPE
+    global_info.size = len(record)
+    global_header = global_info.tobuf(tarfile.USTAR_FORMAT) \
+        + record + b"\x00" * (-len(record) % 512)
+    for label, data, readable in (
+            ("concat", member_body + b"\x00" * 1024
+             + second_body + b"\x00" * 1024, True),
+            ("concat-padded", member_body + b"\x00" * 9216
+             + second_body + b"\x00" * 1224, True),
+            ("concat-first-truncated", member_body
+             + b"\x00" * 512 + second_body + b"\x00" * 1024,
+             False),
+            ("concat-last-truncated", member_body
+             + b"\x00" * 1024 + second_body + b"\x00" * 712,
+             False),
+            ("concat-global", member_body + b"\x00" * 1024
+             + global_header + second_body + b"\x00" * 1024,
+             True),
+            ("concat-global-truncated", member_body
+             + b"\x00" * 512 + global_header + second_body
+             + b"\x00" * 1024, False),
+            ("global-member", member_body + global_header
+             + second_body + b"\x00" * 1024, True),
+    ):
+        try:
+            tar = tar_model.open_tar("concat.tar", data)
+        except tar_model.TarError as error:
+            assert not readable, (label, error)
+            assert "second end-of-archive" in str(error), \
+                (label, error)
+        else:
+            assert readable, label
+            assert [member.name
+                    for member in tar.getmembers()] == \
+                ["top/hello.txt", "top/world.txt"], label
     # An LZMA stream declaring a dictionary past the
     # evidence bound is unreadable evidence in both
     # formats, however small its output: the decoder

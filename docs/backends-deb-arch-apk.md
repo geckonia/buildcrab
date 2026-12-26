@@ -11,8 +11,14 @@ One shape, mirroring rpm: narrow declaration through a
 dedicated parser where a static declaration format exists, and
 the distro's own build tool inside the engine-prepared root.
 The engine owns isolation, dependency installation, and
-artifact return. No shell recipe is evaluated; the Arch
-parses are the literal declaration and the release stamp
+artifact return. Deb, Arch, and apk also advertise
+provider-owns-root, where the distro's clean-room wrapper
+owns root preparation and dependency installation instead
+(see Official clean-room wrappers); no provider entry is
+claimed, so a provider request refuses at init as unclaimed
+until dual-run evidence covers it. Rpm is engine-root only.
+No shell recipe is evaluated; the Arch parses are the
+literal declaration and the release stamp
 below, judged by a dedicated bash parser and never
 evaluated. OBS rejects dotfile source names, so an OBS arch
 package carries no `.SRCINFO`: declaration reads the literal
@@ -348,28 +354,93 @@ ephemeral public key are named waived differences.
 
 ## Official clean-room wrappers
 
-Debian `sbuild`, Arch devtools (`makechrootpkg`/`archbuild`),
-and Alpine `abuild rootbld` are the official ways to build in
-a clean root. They own root preparation themselves:
+Debian `sbuild`, Arch devtools (`mkarchroot` +
+`makechrootpkg`), Alpine `abuild rootbld`, and
+`flatpak-builder` are the official ways to build in a clean
+root. They own root preparation themselves, so they are the
+provider-owns-root plans: the engine skips root preparation,
+source and dependency staging, plan config files, and plan
+directories, and the plan carries build steps and artifact
+specs only, no install steps. The caller places the source
+tree at the layout sources directory and any local package
+files at component-clean root-relative locations under the
+root layout; artifacts collect under the layout directories.
+The plan creates its own layout artifact/build directories
+with a `mkdir -p` build step, as the engine creates none in
+this mode. A shape the wrapper cannot honour refuses naming
+the field, flag, or shape: dependency flags selecting engine
+install phases or staging (`preinstall`, `vminstall`,
+`runscripts`, `noinstall`, `installonly`, `sysroot`), a
+resolved dependency with no location or a location outside
+the root layout, materialized inputs, a declared URL input,
+sccache, and a root preparation other than init. No provider
+entry is claimed for any backend; the claimed entries stay
+engine-root (apk declaration-less), so provider requests
+refuse at init as unclaimed until dual-run evidence covers
+the wrapper plans.
 
-- `sbuild --chroot-mode=unshare` (mmdebstrap tarball, user
-  namespaces, rootless on a Debian/Ubuntu host; schroot for
-  cross/arch variants). No podman/docker mode.
-- devtools: `mkarchroot` + `makechrootpkg` via
-  `systemd-nspawn`; root always, Arch host, rolling root.
-- `abuild rootbld`: bubblewrap chroot on an Alpine host;
-  in a container it needs `--privileged` or a custom seccomp
-  profile.
-
-Nesting any of them inside the engine container duplicates
-isolation and needs privileges that defeat it. They fit the
-provider-owns-root execution mode: the engine skips root
-preparation and staging, and the provider tool owns the root.
-No wrapper is implemented, so deb, Arch, apk, and flatpak do not
-advertise provider-owns-root and their plans refuse it, naming
-the missing wrapper; the prepared-root plan above is the
-implemented path. Advertising the mode with the prepared-root
-plan would run it in a root nothing prepared or staged.
+- deb: `sbuild --chroot-mode=unshare` with `--dist` mapped
+  from the request distro (a codename/suite id, `debian`
+  11-14, or `ubuntu` 22.04/24.04/25.04; anything else
+  refuses naming the dist), `--arch`, `--arch-any`,
+  `--arch-all`, `--no-source`, and `--build-dir` at the
+  layout other directory. The `debian/control` form passes
+  the source directory with `--no-clean-source` (sbuild runs
+  `dpkg-source` itself); the `.dsc` form passes the `.dsc`.
+  Both forms build binary-only and unsigned
+  (`--debbuildopt=--unsigned-source`,
+  `--debbuildopt=--unsigned-changes`); `*.deb` and
+  `*.changes` are required artifacts in the other directory,
+  `*.buildinfo` optional, and no source artifact is
+  collected. Resolved local packages install through
+  `--extra-package`, jobs through `--jobs`, and checks off
+  through `--no-run-lintian` with `--profiles=nocheck`
+  (checks on runs lintian, as in the prepared-root plan).
+  The `OBS-DCH-RELEASE: 1` release stamp refuses: the
+  changelog rewrite is engine-side staging with no sbuild
+  equivalent.
+- Arch: `mkarchroot` creates the pristine chroot at
+  `arch-chroot/root` under the layout build directory with
+  `base-devel`, then `makechrootpkg -c -r arch-chroot`
+  builds in a clean copy, resolving dependencies with
+  pacman from the host Arch repositories; both steps run as
+  root, as devtools drives `systemd-nspawn`. Resolved local
+  packages install through `-I`, makepkg arguments carry
+  `--skippgpcheck` and `--nocheck` when checks are off,
+  `PKGDEST` puts `*.pkg.tar.zst` in the layout other
+  directory, and `PACKAGER`/`MAKEFLAGS` honour the packager
+  setting and jobs. A non-Arch distro id or a distro release
+  refuses (the host repositories are Arch rolling, with no
+  release selection), the release stamp refuses (it stages a
+  rewritten recipe copy engine-side), and a declared URL
+  source refuses (makepkg never fetches inside the chroot).
+- apk: `abuild -m rootbld` builds in its bubblewrap chroot,
+  resolving dependencies from the host Alpine repositories.
+  The ephemeral signing key is generated as in the
+  declaration-less plan, in the layout home keys directory;
+  `REPODEST` names the layout other directory, `APK` the
+  keys directory, `APORTSDIR` the recipe directory, the
+  rootbld package cache stands under the layout build
+  directory, and `CBUILD` pins the architecture. Packages,
+  index, and public key collect as in the declaration-less
+  plan. Rootbld has no local-package flag, so a resolved
+  dependency refuses naming it; a non-Alpine distro id or a
+  distro release refuses (the host repositories decide the
+  release, with no selection), and `checks=false` refuses as
+  in the declaration-less plan.
+- flatpak: `flatpak-builder` owns the bubblewrap sandbox
+  and the same builder/bundle steps run with no engine root
+  preparation. With no resolved dependencies the declared
+  runtime and SDK refs come from the host flatpak
+  installation, `--disable-download` keeping the build
+  offline. The staged-bundle pair installs from bundle
+  files under the root layout into the pinned installation
+  directories, clean steps first, as build steps. The
+  rpm-closure shape refuses: flatpak-builder cannot install
+  an rpm closure or unpack the runtime/SDK tarballs. Jobs
+  and the release suffix are honoured through the builder
+  and bundle commands; the bundle collects in the layout
+  other directory.
 
 ## Rejected
 
@@ -388,13 +459,14 @@ plan would run it in a root nothing prepared or staged.
 ## Signing
 
 Long-lived signing keys never enter the build root. Deb
-builds unsigned;
+builds unsigned in both modes (provider-owns-root through
+the sbuild `--debbuildopt` unsigned options);
 `.changes`/`.dsc` signing is the caller's step outside. Arch
 signing is detached, post-build. `abuild` requires a key to
-sign packages and index: the plan generates an ephemeral
-per-build key inside the root, returns its public key with the
-artifacts, and re-signing with the real key is after return. A
-long-lived packager key is never injected.
+sign packages and index: both apk plans generate an ephemeral
+per-build key, return its public key with the artifacts, and
+re-signing with the real key is after return. A long-lived
+packager key is never injected.
 
 Dependency declarations carry the plain package name plus the
 relation verbatim as constraint; the distro tool (apt,
@@ -444,7 +516,12 @@ refuses before those steps run.
 The prepared root is
 a target-architecture root; cross-building is unsupported.
 Install steps run as root; builds run as a non-root builder
-user (makepkg/abuild refuse root).
+user (makepkg/abuild refuse root). Provider-owns-root steps
+carry root-relative wrapper argv and environment paths the
+same way, resolved against the root as the step sees it, and
+the plan's `mkdir -p` step creates the layout directories
+the wrapper writes under; the Arch devtools steps run as
+root, as `systemd-nspawn` requires it.
 
 Executor deployment for a claimed backend is an open blocker, not
 decided here: the binary runs steps in-root, the per-step

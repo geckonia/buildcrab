@@ -20,3 +20,6 @@ unknown-git = "deny"
 allow = ["MPL-2.0"]
 name = "colored"
 
+[[licenses.exceptions]]
+allow = ["BSD-3-Clause"]
+name = "encoding_rs"

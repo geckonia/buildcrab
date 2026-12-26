@@ -28,11 +28,14 @@
 //! not declaration input; `rpmbuild` executes it at build time.
 
 use buildcrab_core::backend::{BackendError, Dependency};
+use opensuse_spec_model::document::macro_spans;
 use rpm_spec::ast::{
     BoolDep, BuildScriptKind, ConditionalMacro, DepAtom, DepExpr, MacroKind, MacroRef, PackageName,
     PreambleContent, PreambleItem, Section, SpecItem, Tag, TagValue, Text, TextSegment, VerOp,
 };
 use rpm_spec::parse_result::{Severity, codes};
+
+use crate::rpm::scan::{conditional_kind, section_header};
 
 /// One declared source input (`Source0:`, `Patch0:`, `%sourcelist`
 /// entry, `%include`, …), macros unexpanded.
@@ -495,6 +498,184 @@ pub(crate) fn validate_flavor_literal(flavor: &str) -> Result<(), BackendError> 
     validate_literal_scalar("flavor", flavor, package_name_grammar())
 }
 
+/// Whether nesting in `source` passes the bound the
+/// parser recursion is refused at: macro nesting,
+/// conditional nesting, or rich-dependency parentheses
+/// past 512.
+///
+/// Macro depth is the shared model's span depth: a
+/// quoted, escaped, or mismatched closer closes nothing
+/// there, so it cannot cancel a nested opener the way
+/// plain counting let it. An exotic-fallback span
+/// (`exact` false) only reads longer, so its counted
+/// depth never under-reads the nesting; the fallback
+/// boundary is never trusted to close a span early.
+/// Plain counting stays as a floor under the model
+/// depth: the parser recurses on escaped openers
+/// (`\%{`, `\%(`) and on the `%[...]` expression form,
+/// and the model spans neither -- a backslash-escaped
+/// opener opens no span and the model spans only the
+/// brace and paren forms -- so dropping the floor would
+/// accept nesting the parser overflows on. The floor is
+/// the pre-model counting unchanged and the counted
+/// depth is the greater of the two readings, so the
+/// guard refuses everything it refused before and the
+/// quoted/escaped/mismatched-closer nesting plain
+/// counting under-read.
+///
+/// Conditional depth is the model classification,
+/// exact-case: `%iffoo` and `%IF` open nothing the
+/// parser recurses on, and `%endiffoo` closes nothing,
+/// where prefix counting let it cancel real nesting.
+/// Section formation for the dependency-parenthesis
+/// count is the model classification likewise, `%end`
+/// excluded as it closes a `%lua` block, no section
+/// boundary here. The parenthesis count itself stays
+/// plain: rich-dependency parentheses have no model
+/// counterpart.
+fn nesting_past_bound(source: &str) -> bool {
+    // The plain-counting floor (see above): `%{`, `%(`,
+    // and `%[` open, `%%` is a literal percent, any
+    // closer decrements.
+    let mut depth = 0usize;
+    let mut plain_depth = 0usize;
+    let bytes = source.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b"%"[0]
+            && matches!(bytes.get(index + 1), Some(b'{') | Some(b'(') | Some(b'['))
+        {
+            depth += 1;
+            plain_depth = plain_depth.max(depth);
+            if plain_depth > 512 {
+                return true;
+            }
+            index += 2;
+        } else if bytes[index] == b"%"[0] && bytes.get(index + 1) == Some(&b"%"[0]) {
+            index += 2;
+        } else if matches!(bytes[index], b'}' | b')' | b']') {
+            depth = depth.saturating_sub(1);
+            index += 1;
+        } else {
+            index += 1;
+        }
+    }
+    let model_depth = macro_spans(source)
+        .iter()
+        .map(|span| span.depth + 1)
+        .max()
+        .unwrap_or(0);
+    if model_depth > 512 {
+        return true;
+    }
+    let mut if_depth = 0usize;
+    let mut max_if_depth = 0usize;
+    for line in source.lines() {
+        let line = line.trim_start();
+        let Some(rest) = line.strip_prefix('%') else {
+            continue;
+        };
+        let word_end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        match conditional_kind(&rest[..word_end]) {
+            Some(kind) if kind.is_opener() => {
+                if_depth += 1;
+                max_if_depth = max_if_depth.max(if_depth);
+                if max_if_depth > 512 {
+                    return true;
+                }
+            }
+            Some(kind) if kind.is_closer() => {
+                if_depth = if_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    // The parser recurses on rich-dependency parentheses in
+    // a dependency tag value, across the lines that value
+    // spans. Count cumulative depth from a dependency tag
+    // in declaration position (preamble or `%package` body)
+    // until it closes; description, comment, and changelog
+    // text is not parser recursion and does not count.
+    const DEPENDENCY_TAGS: &[&str] = &[
+        "requires",
+        "buildrequires",
+        "buildprereq",
+        "conflicts",
+        "buildconflicts",
+        "recommends",
+        "suggests",
+        "supplements",
+        "enhances",
+        "provides",
+        "obsoletes",
+        "orderwithrequires",
+    ];
+    let mut paren_depth = 0usize;
+    let mut in_declaration = true;
+    let mut counting = false;
+    let mut depth = 0usize;
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = line.strip_prefix('%') {
+            let word_end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            if let Some(section) = section_header(&rest[..word_end]) {
+                in_declaration = section == "package";
+                counting = false;
+                depth = 0;
+                continue;
+            }
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if !counting {
+            if !in_declaration {
+                continue;
+            }
+            // A dependency tag: name, optional arch qualifier
+            // or `(context)`, then the colon.
+            let tag_end = trimmed
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(trimmed.len());
+            let tag = &trimmed[..tag_end];
+            let rest = trimmed[tag_end..].trim_start();
+            let rest = rest.strip_prefix('.').map_or(rest, |qualified| {
+                qualified
+                    .find(':')
+                    .map_or(qualified, |colon| &qualified[colon..])
+            });
+            let is_dependency = DEPENDENCY_TAGS
+                .iter()
+                .any(|dependency| dependency.eq_ignore_ascii_case(tag))
+                && (rest.starts_with(':') || rest.starts_with('('));
+            if !is_dependency {
+                continue;
+            }
+            counting = true;
+            depth = 0;
+        }
+        for byte in line.bytes() {
+            match byte {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            paren_depth = paren_depth.max(depth);
+            if paren_depth > 512 {
+                return true;
+            }
+        }
+        if depth == 0 && !line.trim_end().ends_with('\\') {
+            counting = false;
+        }
+    }
+    false
+}
+
 /// Parse a spec file into its declaration summary. Macros are
 /// preserved, never expanded.
 pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
@@ -555,158 +736,7 @@ pub fn parse_spec(source: &str) -> Result<SpecSummary, BackendError> {
     }
     // The parser recurses on nested constructs; refuse
     // pathological nesting before it can overflow.
-    let mut depth = 0usize;
-    let mut max_depth = 0usize;
-    let bytes = source.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b"%"[0]
-            && matches!(bytes.get(index + 1), Some(b'{') | Some(b'(') | Some(b'['))
-        {
-            depth += 1;
-            max_depth = max_depth.max(depth);
-            index += 2;
-        } else if bytes[index] == b"%"[0] && bytes.get(index + 1) == Some(&b"%"[0]) {
-            index += 2;
-        } else if matches!(bytes[index], b'}' | b')' | b']') {
-            depth = depth.saturating_sub(1);
-            index += 1;
-        } else {
-            index += 1;
-        }
-    }
-    let mut if_depth = 0usize;
-    let mut max_if_depth = 0usize;
-    for line in source.lines() {
-        let line = line.trim_start();
-        if line.starts_with("%if") {
-            if_depth += 1;
-            max_if_depth = max_if_depth.max(if_depth);
-        } else if line.starts_with("%endif") {
-            if_depth = if_depth.saturating_sub(1);
-        }
-    }
-    // The parser recurses on rich-dependency parentheses in
-    // a dependency tag value, across the lines that value
-    // spans. Count cumulative depth from a dependency tag
-    // in declaration position (preamble or `%package` body)
-    // until it closes; description, comment, and changelog
-    // text is not parser recursion and does not count.
-    const SECTION_HEADERS: &[&str] = &[
-        "description",
-        "package",
-        "prep",
-        "conf",
-        "build",
-        "install",
-        "check",
-        "clean",
-        "generate_buildrequires",
-        "files",
-        "changelog",
-        "sourcelist",
-        "patchlist",
-        "verifyscript",
-        "sepolicy",
-        "pre",
-        "post",
-        "preun",
-        "postun",
-        "pretrans",
-        "posttrans",
-        "preuntrans",
-        "postuntrans",
-        "trigger",
-        "triggerprein",
-        "triggerin",
-        "triggerun",
-        "triggerpostun",
-        "filetrigger",
-        "filetriggerin",
-        "filetriggerun",
-        "filetriggerpostun",
-        "transfiletrigger",
-        "transfiletriggerin",
-        "transfiletriggerun",
-        "transfiletriggerpostun",
-    ];
-    const DEPENDENCY_TAGS: &[&str] = &[
-        "requires",
-        "buildrequires",
-        "buildprereq",
-        "conflicts",
-        "buildconflicts",
-        "recommends",
-        "suggests",
-        "supplements",
-        "enhances",
-        "provides",
-        "obsoletes",
-        "orderwithrequires",
-    ];
-    let mut paren_depth = 0usize;
-    let mut in_declaration = true;
-    let mut counting = false;
-    let mut depth = 0usize;
-    for line in source.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = line.strip_prefix('%') {
-            let word_end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(rest.len());
-            let word = &rest[..word_end];
-            if SECTION_HEADERS
-                .iter()
-                .any(|header| header.eq_ignore_ascii_case(word))
-            {
-                in_declaration = word.eq_ignore_ascii_case("package");
-                counting = false;
-                depth = 0;
-                continue;
-            }
-        }
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        if !counting {
-            if !in_declaration {
-                continue;
-            }
-            // A dependency tag: name, optional arch qualifier
-            // or `(context)`, then the colon.
-            let tag_end = trimmed
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(trimmed.len());
-            let tag = &trimmed[..tag_end];
-            let rest = trimmed[tag_end..].trim_start();
-            let rest = rest.strip_prefix('.').map_or(rest, |qualified| {
-                qualified
-                    .find(':')
-                    .map_or(qualified, |colon| &qualified[colon..])
-            });
-            let is_dependency = DEPENDENCY_TAGS
-                .iter()
-                .any(|dependency| dependency.eq_ignore_ascii_case(tag))
-                && (rest.starts_with(':') || rest.starts_with('('));
-            if !is_dependency {
-                continue;
-            }
-            counting = true;
-            depth = 0;
-        }
-        for byte in line.bytes() {
-            match byte {
-                b'(' => depth += 1,
-                b')' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            paren_depth = paren_depth.max(depth);
-        }
-        if depth == 0 && !line.trim_end().ends_with('\\') {
-            counting = false;
-        }
-    }
-    if max_depth > 512 || max_if_depth > 512 || paren_depth > 512 {
+    if nesting_past_bound(source) {
         return Err(BackendError::Unsupported(
             "unsupported construct: macro nesting past 512".into(),
         ));
@@ -2816,6 +2846,119 @@ echo gcc
             ),
         ] {
             parse_spec(&source).unwrap();
+        }
+    }
+
+    #[test]
+    fn nesting_guard_model_differential() {
+        // The guard against the model readings it is built
+        // from: quoted, escaped, and mismatched closers
+        // cancel nothing in the model span depth, so
+        // nesting plain counting under-read refuses past
+        // the bound and stands at it.
+        for opener in ["%{x:'}'", "%{x:\\}", "%{x:)"] {
+            let past = format!("# {}{}\n", opener.repeat(513), "}".repeat(513));
+            assert!(nesting_past_bound(&past), "{opener} past bound");
+            let at = format!("# {}{}\n", opener.repeat(512), "}".repeat(512));
+            assert!(!nesting_past_bound(&at), "{opener} at bound");
+        }
+        // The plain-counting floor: escaped openers and
+        // the `%[...]` form nest for the parser and open
+        // no model span, so the guard refuses them past
+        // the bound where the model depth alone reads
+        // nothing.
+        let escaped = format!("# {}{}\n", "\\%{x:".repeat(513), "}".repeat(513));
+        assert!(
+            opensuse_spec_model::document::macro_spans(&escaped).is_empty(),
+            "escaped openers open no model span"
+        );
+        assert!(nesting_past_bound(&escaped), "escaped past bound");
+        assert!(
+            !nesting_past_bound(&format!("# {}{}\n", "\\%{x:".repeat(512), "}".repeat(512))),
+            "escaped at bound"
+        );
+        assert!(nesting_past_bound(&format!(
+            "# {}{}\n",
+            "%[".repeat(513),
+            "]".repeat(513)
+        )));
+        assert!(!nesting_past_bound(&format!(
+            "# {}{}\n",
+            "%[".repeat(512),
+            "]".repeat(512)
+        )));
+        // Alternating bracket and brace nesting counts
+        // cumulatively, as the parser recursion does.
+        assert!(nesting_past_bound(&format!(
+            "# {}{}\n",
+            "%[ %{x:".repeat(257),
+            "} ]".repeat(257)
+        )));
+        assert!(!nesting_past_bound(&format!(
+            "# {}{}\n",
+            "%[ %{x:".repeat(256),
+            "} ]".repeat(256)
+        )));
+        // An exotic-fallback span is shallow nesting, not
+        // past the bound: its boundary only reads longer,
+        // so the counted depth never under-reads, and the
+        // guard does not refuse a form the parser handles
+        // at depth one.
+        let repeated = "'{'".repeat(100);
+        let exotic = format!("# %{{expand:{repeated}'}} ; echo '}}\n");
+        assert!(
+            opensuse_spec_model::document::macro_spans(&exotic)
+                .iter()
+                .any(|span| !span.exact),
+            "exotic fallback span"
+        );
+        assert!(!nesting_past_bound(&exotic), "exotic shallow");
+        // Conditional classification is exact: every
+        // opener form and an indented opener count, a
+        // case variant and a prefixed unknown open
+        // nothing, `%endiffoo` closes nothing, and a
+        // branch carries no depth.
+        for opener in ["%if 1\n", "%ifarch x86_64\n", "%ifos linux\n", "  %if 1\n"] {
+            assert!(nesting_past_bound(&opener.repeat(513)), "{opener:?} past");
+            assert!(!nesting_past_bound(&opener.repeat(512)), "{opener:?} at");
+        }
+        for inert in ["%IF 1\n", "%iffoo 1\n", "%else\n", "%elif 1\n"] {
+            assert!(!nesting_past_bound(&inert.repeat(600)), "{inert:?} inert");
+        }
+        assert!(nesting_past_bound(&"%if 1\n%endiffoo\n".repeat(513)));
+        assert!(!nesting_past_bound(&"%if 1\n%endif\n".repeat(600)));
+        // Section formation for the parenthesis count is
+        // the model classification: `%description` ends
+        // declaration counting, `%package` in any case
+        // resumes it, and `%end`/`%preparation` are no
+        // section boundary, so counting runs through them.
+        let parens = "(".repeat(300);
+        assert!(!nesting_past_bound(&format!(
+            "BuildRequires: {parens}\n%description\nRequires: {parens}\n"
+        )));
+        assert!(nesting_past_bound(&format!(
+            "%Package\nBuildRequires: {}\n",
+            "(".repeat(513)
+        )));
+        for not_section in ["%end", "%preparation"] {
+            assert!(
+                nesting_past_bound(&format!(
+                    "BuildRequires: {parens} \\\n{not_section}\n{parens}\n"
+                )),
+                "{not_section} no boundary"
+            );
+        }
+        // Refusal preserved through `parse_spec` for the
+        // model-depth and floor readings alike.
+        for source in [
+            format!("{HEAD}# {}{}\n", "%{x:'}'".repeat(513), "}".repeat(513)),
+            format!("{HEAD}# {}{}\n", "\\%{x:".repeat(513), "}".repeat(513)),
+        ] {
+            let error = parse_spec(&source).unwrap_err();
+            assert!(
+                error.to_string().contains("macro nesting past 512"),
+                "{error}"
+            );
         }
     }
 

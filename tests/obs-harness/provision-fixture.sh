@@ -2130,21 +2130,51 @@ XML
 
 echo "Uploading fixture project config ..."
 # Local config additions (the Leap variant) append to the
-# carried config.
+# carried config, and the sccache corpus package is
+# provisioned the way a real project enables it: the
+# project config selects the sccache type and scopes
+# useccache to that package, so the scheduler adds the
+# sccache dependency and the worker dispatch carries the
+# cache flags (its spec refuses a compiler environment
+# not naming sccache). Both appends ride the same
+# assembled config; neither replaces the other. Scoped
+# to tiers carrying the package, so other configs stay
+# the plain carried config plus any variant additions.
 config_file="$FIXTURE_CONF"
-if [ -n "$FIXTURE_CONF_ADDITIONS" ]; then
-    config_tmp="$(mktemp)"
-    budget_run_bounded 30 cat "$FIXTURE_CONF" > "$config_tmp"
-    # Bounded like every provision read, and a read
+sccache_selected=0
+case " ${PACKAGES[*]} " in
+    *" buildcrab-sccache "*) sccache_selected=1 ;;
+esac
+config_ensure_newline() {
+    # $1 = assembled config: one separator newline before
+    # an append, exactly when the file does not end with
+    # one. Bounded like every provision read, and a read
     # failure propagates instead of looking like a
     # trailing newline (command substitution strips a
     # trailing newline, so empty means the config
     # already ends with one, or is empty).
-    last_byte="$(budget_run_bounded 30 tail -c 1 "$config_tmp")" || exit 1
+    local last_byte
+    last_byte="$(budget_run_bounded 30 tail -c 1 "$1")" || exit 1
     if [ -n "$last_byte" ]; then
-        printf '\n' >> "$config_tmp"
+        printf '\n' >> "$1"
     fi
-    budget_run_bounded 30 cat "$FIXTURE_CONF_ADDITIONS" >> "$config_tmp"
+}
+if [ -n "$FIXTURE_CONF_ADDITIONS" ] \
+    || [ "$sccache_selected" -eq 1 ]; then
+    config_tmp="$(mktemp)"
+    budget_run_bounded 30 cat "$FIXTURE_CONF" > "$config_tmp"
+    if [ -n "$FIXTURE_CONF_ADDITIONS" ]; then
+        config_ensure_newline "$config_tmp"
+        budget_run_bounded 30 cat "$FIXTURE_CONF_ADDITIONS" \
+            >> "$config_tmp"
+    fi
+    if [ "$sccache_selected" -eq 1 ]; then
+        config_ensure_newline "$config_tmp"
+        printf '%s\n' \
+            'BuildFlags: ccachetype:sccache' \
+            'BuildFlags: useccache:buildcrab-sccache' \
+            >> "$config_tmp"
+    fi
     config_file="$config_tmp"
 fi
 curl_bounded 60 --fail-with-body -sS "${auth[@]}" -X PUT -H 'Content-Type: application/octet-stream' \

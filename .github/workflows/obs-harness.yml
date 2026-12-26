@@ -145,15 +145,18 @@ jobs:
           done
           # The aarch64 leg builds through qemu-user binfmt
           # on the x86_64 runner; the worker refuses the
-          # variant without the registration.
-          # qemu-user-binfmt provides registrations, not a
+          # variant without an F-pinned registration (the
+          # interpreter must resolve inside the build
+          # root, not on the host). qemu-user-static
+          # registers with fix-binary; qemu-user-binfmt
+          # does not. It provides registrations, not a
           # command of that name, so probe its package
           # state separately from the command loop above.
           if [ "${{ matrix.variant }}" = factory-aarch64 ] \
               && [ "$(dpkg-query -W -f='${Status}' \
-                      qemu-user-binfmt 2>/dev/null)" \
+                      qemu-user-static 2>/dev/null)" \
                    != "install ok installed" ]; then
-            missing+=(qemu-user-binfmt)
+            missing+=(qemu-user-static)
           fi
           if [ "${#missing[@]}" -gt 0 ]; then
             sudo apt-get -o Acquire::Retries=3 update
@@ -161,12 +164,30 @@ jobs:
           fi
           if [ "${{ matrix.variant }}" = factory-aarch64 ]; then
             registration=/proc/sys/fs/binfmt_misc/qemu-aarch64
+            # Enabled handler, binfmt_misc itself enabled
+            # (the sibling status file), and F-pinned: the
+            # same judgement the worker makes, since the
+            # foreign binaries exec inside the build root.
+            binfmt_ok() {
+              local flags
+              grep -qx enabled "$registration" 2>/dev/null \
+                || return 1
+              grep -qx enabled \
+                  "$(dirname "$registration")/status" \
+                  2>/dev/null || return 1
+              flags="$(sed -n 's/^flags: //p' \
+                  "$registration" 2>/dev/null)"
+              case "$flags" in
+                *F*) return 0 ;;
+                *) return 1 ;;
+              esac
+            }
             # Under bash -e a missing or failing
             # update-binfmts must not exit before the
             # registration diagnostic: capture its exit
             # and judge the registration state itself.
             enable_rc=0
-            if ! grep -qx enabled "$registration" 2>/dev/null; then
+            if ! binfmt_ok; then
               sudo update-binfmts --enable qemu-aarch64 \
                 || enable_rc=$?
             fi
@@ -178,6 +199,13 @@ jobs:
             fi
             if [ "$enable_rc" -ne 0 ]; then
               echo "update-binfmts exited $enable_rc but $registration is enabled; continuing"
+            fi
+            if ! binfmt_ok; then
+              echo "qemu-aarch64 binfmt handler is not F-pinned with binfmt_misc enabled (registration $registration):" >&2
+              cat "$registration" >&2 2>/dev/null || true
+              cat "$(dirname "$registration")/status" >&2 \
+                2>/dev/null || true
+              exit 1
             fi
             interpreter="$(sed -n 's/^interpreter //p' "$registration" 2>/dev/null || true)"
             if [ -z "$interpreter" ] || [ ! -f "$interpreter" ] || [ ! -x "$interpreter" ]; then

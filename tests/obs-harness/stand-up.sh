@@ -198,16 +198,30 @@ daemon_args_match() {
 }
 
 daemon_running() {
-    # $1 program, $2 arch (optional). Exit 0 running, 1
-    # not running, 2 the process-table probe itself
-    # failed (transient; callers retry bounded). The
-    # read is bounded like every other engine call.
-    local program="$1" arch="${2:-}" args
-    args="$(budget_run_bounded 30 "$ENGINE" exec \
+    # $1 program, $2 arch (optional), $3 caller deadline
+    # (SECONDS value, optional). Exit 0 running, 1 not
+    # running, 2 the process-table probe itself failed
+    # or could not complete inside the caller's deadline
+    # (transient; callers retry bounded). The probe gets
+    # the caller's remaining time, never a fresh 30s
+    # past it, and a result landing at or after the
+    # deadline is not accepted. The captured table goes
+    # to the matcher directly, never through a pipe: an
+    # early match under pipefail would SIGPIPE the
+    # writer and read as absence.
+    local program="$1" arch="${2:-}" deadline="${3:-}" args cap=30
+    if [ -n "$deadline" ]; then
+        cap=$((deadline - SECONDS))
+        [ "$cap" -gt 0 ] || return 2
+        [ "$cap" -lt 30 ] || cap=30
+    fi
+    args="$(budget_run_bounded "$cap" "$ENGINE" exec \
         "$BACKEND_CONTAINER" ps -eo args= 2>/dev/null)" \
         || return 2
-    if printf '%s\n' "$args" \
-        | daemon_args_match "$program" "$arch"; then
+    if [ -n "$deadline" ] && [ "$SECONDS" -ge "$deadline" ]; then
+        return 2
+    fi
+    if daemon_args_match "$program" "$arch" <<<"$args"; then
         return 0
     fi
     return 1
@@ -225,7 +239,7 @@ wait_backend_restart() {
     echo "waiting for the backend to come back after restart (cap ${cap}s, budget remaining $(budget_remaining)s) ..."
     while [ "$SECONDS" -lt "$deadline" ]; do
         if curl_bounded 10 -fsS -o /dev/null "$BASE_URL/about" 2>/dev/null \
-            && daemon_running bs_srcserver; then
+            && daemon_running bs_srcserver "" "$deadline"; then
             echo "Backend is back after $((SECONDS - started))s."
             return 0
         fi
@@ -251,7 +265,7 @@ daemon_absent() {
     local program="$1" arch="${2:-}" deadline rc
     deadline="$(budget_deadline 30)" || return 2
     while :; do
-        daemon_running "$program" "$arch" && rc=0 || rc=$?
+        daemon_running "$program" "$arch" "$deadline" && rc=0 || rc=$?
         [ "$rc" -eq 0 ] && return 1
         [ "$rc" -eq 1 ] && return 0
         [ "$SECONDS" -ge "$deadline" ] && return 2
@@ -298,7 +312,13 @@ wait_daemon() {
     fi
     started=$SECONDS
     while [ "$SECONDS" -lt "$deadline" ]; do
-        daemon_running "$program" "$arch" && rc=0 || rc=$?
+        daemon_running "$program" "$arch" "$deadline" && rc=0 || rc=$?
+        # A probe consuming the remaining time proves
+        # nothing inside this wait, whatever it saw: the
+        # deadline is checked before accepting a result.
+        if [ "$SECONDS" -ge "$deadline" ] && [ "$rc" -ne 2 ]; then
+            rc=2
+        fi
         if [ "$rc" -eq 0 ]; then
             seen=$((seen + 1))
             [ "$seen" -ge 3 ] && return 0

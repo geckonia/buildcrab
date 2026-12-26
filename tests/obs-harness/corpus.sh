@@ -10,18 +10,22 @@
 # Smoke: success, failure, no-dispatch per backend.
 # Full adds one richer package per backend (rpm:
 # multibuild flavor and genbuildreqs).
-# Real (rpm only) dual-runs pinned real Factory source
-# packages: the synthetic corpus cannot cover real spec
+# Real dual-runs pinned real source packages per claimed
+# entry: the synthetic corpus cannot cover real recipe
 # shapes (large dependency closures, scriptlets, %check,
-# debuginfo, subpackages), so a drop-in claim for the rpm
-# entry needs this tier clean beside the synthetic one.
-# The slice stays trimmed: one noarch package with a patch and %check
-# (cowsay), one daemon with service scriptlets and
-# library/devel subpackages (haveged), and one library
-# package with %check (jq). Sources are not checked in;
-# fetch-real-corpus.sh downloads the pinned source RPM
-# from the Tumbleweed source repository, verifies its
-# sha256, and extracts exactly the manifest file list.
+# debuginfo, subpackages), so a drop-in claim needs this
+# tier clean beside the synthetic one. The slice stays
+# trimmed per entry: rpm cowsay/haveged/jq (Factory pins,
+# Leap 16.0 pins under the leap variant, Factory pins on
+# aarch64), deb netbase/hostname (Debian 13 native), arch
+# cowsay, apk tree (Alpine 3.20), flatpak ConverterNOW
+# (Freedesktop 24.08). Sources are not checked in;
+# fetch-real-corpus.sh downloads every pinned file,
+# verifies its sha256, and materialises exactly the
+# manifest file list. Arch and flatpak recipes carry a
+# network source upstream; the fetch rewrites exactly
+# that source to the uploaded pinned file and refuses
+# any other shape, so the build itself fetches nothing.
 # A flavor entry names the OBS build identity
 # (package:flavor); its source package is the part before
 # the colon. Package names repeat
@@ -103,6 +107,27 @@ tier_packages() {
                 jq
             )
             ;;
+        deb:real)
+            PACKAGES=(
+                netbase
+                hostname
+            )
+            ;;
+        arch:real)
+            PACKAGES=(
+                cowsay
+            )
+            ;;
+        flatpak:real)
+            PACKAGES=(
+                converternow
+            )
+            ;;
+        apk:real)
+            PACKAGES=(
+                tree
+            )
+            ;;
         deb:full|arch:full|flatpak:full|apk:full)
             PACKAGES=(
                 buildcrab-hello
@@ -155,7 +180,13 @@ backend_recipe() {
     local base="${2%%:*}"
     case "$1" in
         rpm) echo "$base.spec" ;;
-        deb) echo "${base}_1.0.dsc" ;;
+        deb)
+            case "$base" in
+                netbase) echo "netbase_6.5.dsc" ;;
+                hostname) echo "hostname_3.25.dsc" ;;
+                *) echo "${base}_1.0.dsc" ;;
+            esac
+            ;;
         arch) echo "PKGBUILD" ;;
         flatpak) echo "flatpak.yaml" ;;
         apk) echo "APKBUILD" ;;
@@ -181,28 +212,62 @@ package_files() {
     local base="${2%%:*}"
     case "$1" in
         rpm)
-            case "$base" in
-                cowsay)
-                    FILES=(cowsay.spec cowsay-3.8.4.tar.gz \
-                        chami.patch)
-                    ;;
-                haveged)
-                    FILES=(haveged.spec haveged-1.9.21.tar.gz \
-                        haveged.service 90-haveged.rules \
-                        haveged-dracut.module ppc64le.patch \
-                        haveged-no-syslog.patch \
-                        harden_haveged.service.patch)
-                    ;;
-                jq)
-                    FILES=(jq.spec jq-1.8.2.tar.gz)
-                    ;;
-                *)
-                    FILES=("$base.spec")
-                    ;;
-            esac
+            if [ "${FIXTURE_VARIANT:-tumbleweed}" = leap ]; then
+                case "$base" in
+                    cowsay)
+                        FILES=(cowsay.spec cowsay-3.7.0.tar.gz \
+                            chami.patch)
+                        ;;
+                    haveged)
+                        FILES=(haveged.spec haveged-1.9.18.tar.gz \
+                            haveged.service 90-haveged.rules \
+                            haveged-dracut.module ppc64le.patch \
+                            haveged-no-syslog.patch \
+                            harden_haveged.service.patch)
+                        ;;
+                    jq)
+                        FILES=(jq.spec jq-1.7.1.tar.gz \
+                            CVE-2024-23337.patch \
+                            CVE-2024-53427.patch)
+                        ;;
+                    *)
+                        FILES=("$base.spec")
+                        ;;
+                esac
+            else
+                case "$base" in
+                    cowsay)
+                        FILES=(cowsay.spec cowsay-3.8.4.tar.gz \
+                            chami.patch)
+                        ;;
+                    haveged)
+                        FILES=(haveged.spec haveged-1.9.21.tar.gz \
+                            haveged.service 90-haveged.rules \
+                            haveged-dracut.module ppc64le.patch \
+                            haveged-no-syslog.patch \
+                            harden_haveged.service.patch)
+                        ;;
+                    jq)
+                        FILES=(jq.spec jq-1.8.2.tar.gz)
+                        ;;
+                    *)
+                        FILES=("$base.spec")
+                        ;;
+                esac
+            fi
             ;;
         deb)
-            FILES=("${base}_1.0.dsc" "${base}_1.0.tar.xz")
+            case "$base" in
+                netbase)
+                    FILES=(netbase_6.5.dsc netbase_6.5.tar.xz)
+                    ;;
+                hostname)
+                    FILES=(hostname_3.25.dsc hostname_3.25.tar.xz)
+                    ;;
+                *)
+                    FILES=("${base}_1.0.dsc" "${base}_1.0.tar.xz")
+                    ;;
+            esac
             ;;
         arch)
             # .SRCINFO is corpus-only: OBS rejects dotfile
@@ -211,6 +276,9 @@ package_files() {
                 buildcrab-extra)
                     FILES=(PKGBUILD hello.txt \
                         buildcrab-extra.install)
+                    ;;
+                cowsay)
+                    FILES=(PKGBUILD cowsay-3.8.4.tar.gz)
                     ;;
                 *)
                     FILES=(PKGBUILD hello.txt)
@@ -222,6 +290,13 @@ package_files() {
                 buildcrab-extra)
                     FILES=(flatpak.yaml hello.sh data.txt)
                     ;;
+                converternow)
+                    FILES=(flatpak.yaml \
+                        converternow-linux-x86_64.tar.gz \
+                        io.github.ferraridamiano.ConverterNOW.desktop \
+                        io.github.ferraridamiano.ConverterNOW.appdata.xml \
+                        logo.svg)
+                    ;;
                 *)
                     FILES=(flatpak.yaml hello.sh)
                     ;;
@@ -232,6 +307,9 @@ package_files() {
                 buildcrab-extra)
                     FILES=(APKBUILD hello.txt \
                         buildcrab-extra.post-install)
+                    ;;
+                tree)
+                    FILES=(APKBUILD unix-tree-2.1.1.tar.gz)
                     ;;
                 *)
                     FILES=(APKBUILD hello.txt)
@@ -248,7 +326,7 @@ package_files() {
 # every backend's corpus must reproduce.
 corpus_expected_result() {
     case "$1" in
-        buildcrab-hello|buildcrab-extra|buildcrab-flavor:extra|buildcrab-genbuildreqs|cowsay|haveged|jq)
+        buildcrab-hello|buildcrab-extra|buildcrab-flavor:extra|buildcrab-genbuildreqs|cowsay|haveged|jq|netbase|hostname|tree|converternow)
             echo succeeded
             ;;
         buildcrab-failing) echo failed ;;
@@ -257,32 +335,68 @@ corpus_expected_result() {
     esac
 }
 
-# real_package <package>: whether the package is a pinned
-# real Factory source package (the rpm real tier), whose
-# identity is the pinned source RPM digest instead of the
-# synthetic fixture spec model.
+# real_package <backend> <package>: whether the package
+# is a pinned real source package in that backend's real
+# tier, whose identity is the pinned file digests instead
+# of the synthetic fixture model.
 real_package() {
-    case "$1" in
-        cowsay|haveged|jq) return 0 ;;
+    case "$1:$2" in
+        rpm:cowsay|rpm:haveged|rpm:jq) return 0 ;;
+        deb:netbase|deb:hostname) return 0 ;;
+        arch:cowsay|apk:tree|flatpak:converternow) return 0 ;;
         *) return 1 ;;
     esac
 }
 
-# real_package_srpm <package>: prints "<file> <sha256>" for
-# the pinned source RPM in the Tumbleweed source
-# repository, or returns nonzero for a non-real package.
-# The pin is the identity: a moved or rebuilt source RPM
-# refuses at fetch instead of silently changing the corpus.
-real_package_srpm() {
-    case "$1" in
-        cowsay)
-            echo "cowsay-3.8.4-1.6.src.rpm fe9ee23bf0110aea06feb14ad168657bdafc93d7f390c63db9c74ed39a3ce57a"
+# real_pins <backend> <variant> <package>: prints one
+# "<url> <sha256> <file>" line per pinned download, or
+# returns nonzero for a non-real package. The pins are
+# the identity: a moved or rebuilt file refuses at fetch
+# instead of silently changing the corpus. Rpm leap pins
+# are the Leap 16.0 source packages; factory-aarch64
+# reuses the Factory source pins (source is arch-free).
+real_pins() {
+    case "$1:$2:$3" in
+        rpm:leap:cowsay)
+            echo "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/cowsay-3.7.0-bp160.1.11.src.rpm 78f8e7a61b28ffdebc6c6d31dece0fb0842d70c92c13a8ef247850af2a1cd009 cowsay-3.7.0-bp160.1.11.src.rpm"
             ;;
-        haveged)
-            echo "haveged-1.9.21-1.4.src.rpm d107db35aa618daa7588a133283f5541b3156fce3fc118a0f847bfc5da149796"
+        rpm:leap:haveged)
+            echo "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/haveged-1.9.18-bp160.1.12.src.rpm 03f006101795475dde1c6fa00f44627ec3a594b7036a6f5b779cace34d1ee3f0 haveged-1.9.18-bp160.1.12.src.rpm"
             ;;
-        jq)
-            echo "jq-1.8.2-3.2.src.rpm dff1fde1a1b44caa046cf98be523fe05320db63f15ec017df8f0c48178c3e5fc"
+        rpm:leap:jq)
+            echo "https://download.opensuse.org/source/distribution/leap/16.0/repo/oss/src/jq-1.7.1-160000.2.2.src.rpm 7a539f5dcc8f4f5a72dfbd7497322e232c00e628051996a2eb151be76102e648 jq-1.7.1-160000.2.2.src.rpm"
+            ;;
+        rpm:tumbleweed:cowsay|rpm:factory-aarch64:cowsay)
+            echo "https://download.opensuse.org/source/tumbleweed/repo/oss/src/cowsay-3.8.4-1.6.src.rpm fe9ee23bf0110aea06feb14ad168657bdafc93d7f390c63db9c74ed39a3ce57a cowsay-3.8.4-1.6.src.rpm"
+            ;;
+        rpm:tumbleweed:haveged|rpm:factory-aarch64:haveged)
+            echo "https://download.opensuse.org/source/tumbleweed/repo/oss/src/haveged-1.9.21-1.4.src.rpm d107db35aa618daa7588a133283f5541b3156fce3fc118a0f847bfc5da149796 haveged-1.9.21-1.4.src.rpm"
+            ;;
+        rpm:tumbleweed:jq|rpm:factory-aarch64:jq)
+            echo "https://download.opensuse.org/source/tumbleweed/repo/oss/src/jq-1.8.2-3.2.src.rpm dff1fde1a1b44caa046cf98be523fe05320db63f15ec017df8f0c48178c3e5fc jq-1.8.2-3.2.src.rpm"
+            ;;
+        deb:tumbleweed:netbase)
+            echo "https://deb.debian.org/debian/pool/main/n/netbase/netbase_6.5.dsc e8691899f57c06fcc383b0f2214b662137df539227d9d7811dc8223f32ebe4c7 netbase_6.5.dsc"
+            echo "https://deb.debian.org/debian/pool/main/n/netbase/netbase_6.5.tar.xz 9116047aebbaa1698934052d01c6e09b4c3aed643e93df63d2ddcbec243c26d1 netbase_6.5.tar.xz"
+            ;;
+        deb:tumbleweed:hostname)
+            echo "https://deb.debian.org/debian/pool/main/h/hostname/hostname_3.25.dsc 80aadf116c3423044be69a4cef8ba2766f412bd4d46a500aacb61f303c19c4ef hostname_3.25.dsc"
+            echo "https://deb.debian.org/debian/pool/main/h/hostname/hostname_3.25.tar.xz 5bb5d1be011158090157c9e7587ae5606c262a5020ecdc5caac6686b9910592e hostname_3.25.tar.xz"
+            ;;
+        arch:tumbleweed:cowsay)
+            echo "https://gitlab.archlinux.org/archlinux/packaging/packages/cowsay/-/raw/3473a7e266c93b57aca9919bdfe61588610009fe/PKGBUILD 1c1372f329ecb7c6e446c630f567a9eee28e2c9364af9a7d618745abe3915b1f PKGBUILD"
+            echo "https://github.com/cowsay-org/cowsay/archive/refs/tags/v3.8.4.tar.gz c15bc10712835d3a9bcda780dc9453362567bf48d1185905dc7ef2334d79aadd cowsay-3.8.4.tar.gz"
+            ;;
+        apk:tumbleweed:tree)
+            echo "https://gitlab.alpinelinux.org/alpine/aports/-/raw/63f2a2a01afa2051484efb3d4f1c044a6bcb1edc/main/tree/APKBUILD cb52ac00c40000ebc14046a970df4c5746ddd863aa17d798aefe199a7745070f APKBUILD"
+            echo "https://distfiles.alpinelinux.org/distfiles/v3.20/unix-tree-2.1.1.tar.gz bcd2a0327ad40592a9c43e09a4d2ef834e6f17aa9a59012a5fb1007950b5eced unix-tree-2.1.1.tar.gz"
+            ;;
+        flatpak:tumbleweed:converternow)
+            echo "https://raw.githubusercontent.com/flathub/io.github.ferraridamiano.ConverterNOW/a2b49fc26e5725ecc4918c2279d81cf722116bea/io.github.ferraridamiano.ConverterNOW.yaml 5d3e5f82596cb9a2a1f7efa138d27270aad9741fdefb2d00be764542e7b3549b flatpak.yaml"
+            echo "https://github.com/ferraridamiano/ConverterNOW/releases/download/v4.4.0/converternow-linux-x86_64.tar.gz b7e0d7dc194182a36362f08a6771465c50c07195d0696e0c6ec11adf5a69054f converternow-linux-x86_64.tar.gz"
+            echo "https://raw.githubusercontent.com/ferraridamiano/ConverterNOW/0d469f288cb3a85bda5c02172a249ac1ba736464/linux/io.github.ferraridamiano.ConverterNOW.desktop 225477c8e79ca5a0e943fa79cf2c8e8315daa59504bdac48c288f7ee60433f63 io.github.ferraridamiano.ConverterNOW.desktop"
+            echo "https://raw.githubusercontent.com/ferraridamiano/ConverterNOW/0d469f288cb3a85bda5c02172a249ac1ba736464/linux/io.github.ferraridamiano.ConverterNOW.appdata.xml f055f0b7a6d21ef5bb14b1d725b0e8a8762fd3b26b2654cbee51ce6859aa675b io.github.ferraridamiano.ConverterNOW.appdata.xml"
+            echo "https://raw.githubusercontent.com/ferraridamiano/ConverterNOW/0d469f288cb3a85bda5c02172a249ac1ba736464/assets/app_icons/logo.svg ac810a8e92ad1babd6fdb6a4c999d5a41b3cd9af3de9e557f22106c96759a129 logo.svg"
             ;;
         *) return 1 ;;
     esac

@@ -5760,30 +5760,46 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
     tier_packages rpm full || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-flavor:extra buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs" ] || exit 1
-    # The real tier is rpm-only pinned Factory packages;
-    # every other backend refuses it instead of silently
-    # running a synthetic list under a real name.
-    tier_packages rpm real || exit 1
-    [ "${PACKAGES[*]}" = "cowsay haveged jq" ] || exit 1
+    # The real tier is pinned real source packages per
+    # claimed entry; every backend names its slice, its
+    # manifest files, and well-formed pins.
     [ "$(tier_budget_seconds real)" = "5400" ] || exit 1
-    for backend in deb arch flatpak apk; do
-        ! tier_packages "$backend" real || exit 1
+    for spec in "rpm cowsay haveged jq" "deb netbase hostname" \
+        "arch cowsay" "flatpak converternow" "apk tree"; do
+        read -r backend pkgs <<<"$spec"
+        tier_packages "$backend" real || exit 1
+        [ "${PACKAGES[*]}" = "$pkgs" ] || exit 1
+        for pkg in "${PACKAGES[@]}"; do
+            real_package "$backend" "$pkg" || exit 1
+            [ "$(corpus_expected_result "$pkg")" = succeeded ] || exit 1
+            FILES=()
+            package_files "$backend" "$pkg" || exit 1
+            [ "${FILES[0]}" = "$(backend_recipe "$backend" "$pkg")" ] || exit 1
+            pins="$(real_pins "$backend" tumbleweed "$pkg")" || exit 1
+            while read -r url sha256 file; do
+                case "$url" in https://*) ;; *) exit 1 ;; esac
+                [ "${#sha256}" = 64 ] || exit 1
+                case "$sha256" in *[!0-9a-f]*) exit 1 ;; esac
+                [ -n "$file" ] || exit 1
+            done <<<"$pins"
+        done
+        ! real_package "$backend" buildcrab-hello || exit 1
+        ! real_pins "$backend" tumbleweed buildcrab-hello || exit 1
     done
+    # Rpm leap pins are Leap source packages with their
+    # own manifest; factory-aarch64 reuses Factory pins.
     for pkg in cowsay haveged jq; do
-        real_package "$pkg" || exit 1
-        [ "$(corpus_expected_result "$pkg")" = succeeded ] || exit 1
-        [ "$(backend_recipe rpm "$pkg")" = "$pkg.spec" ] || exit 1
-        read -r srpm sha256 <<<"$(real_package_srpm "$pkg")"
-        case "$srpm" in "$pkg"-*.src.rpm) ;; *) exit 1 ;; esac
-        [ "${#sha256}" = 64 ] || exit 1
-        case "$sha256" in *[!0-9a-f]*) exit 1 ;; esac
+        [ -s "$HARNESS_DIR/corpus/real/$pkg.changes" ] || exit 1
+        leap_pins="$(real_pins rpm leap "$pkg")" || exit 1
+        case "$leap_pins" in *"/leap/16.0/"*) ;; *) exit 1 ;; esac
+        [ "$(real_pins rpm factory-aarch64 "$pkg")" = \
+            "$(real_pins rpm tumbleweed "$pkg")" ] || exit 1
+        export FIXTURE_VARIANT=leap
         FILES=()
         package_files rpm "$pkg" || exit 1
         [ "${FILES[0]}" = "$pkg.spec" ] || exit 1
-        [ -s "$HARNESS_DIR/corpus/real/$pkg.changes" ] || exit 1
+        export FIXTURE_VARIANT=tumbleweed
     done
-    ! real_package buildcrab-hello || exit 1
-    ! real_package_srpm buildcrab-hello || exit 1
     for backend in deb arch flatpak apk; do
         tier_packages "$backend" smoke || exit 1
         [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
@@ -5945,7 +5961,7 @@ printf 'not a source rpm\n' \
     > "$fetch_tmp/base/cowsay-3.8.4-1.6.src.rpm"
 if REAL_CORPUS_BASE_URL="file://$fetch_tmp/base" \
     bash "$HARNESS_DIR/fetch-real-corpus.sh" \
-    "$fetch_tmp/cache" cowsay >"$fetch_tmp/out" 2>&1; then
+    "$fetch_tmp/cache" rpm tumbleweed cowsay >"$fetch_tmp/out" 2>&1; then
     fail_test "fetch-real-corpus accepted a digest mismatch"
 fi
 grep -q "does not match the pinned sha256" "$fetch_tmp/out" \
@@ -5953,10 +5969,10 @@ grep -q "does not match the pinned sha256" "$fetch_tmp/out" \
 [ ! -e "$fetch_tmp/cache/cowsay" ] \
     || fail_test "fetch-real-corpus cached a digest mismatch"
 if bash "$HARNESS_DIR/fetch-real-corpus.sh" \
-    "$fetch_tmp/cache" buildcrab-hello >"$fetch_tmp/out" 2>&1; then
+    "$fetch_tmp/cache" rpm tumbleweed buildcrab-hello >"$fetch_tmp/out" 2>&1; then
     fail_test "fetch-real-corpus accepted a synthetic package"
 fi
-grep -q "not a real-tier package" "$fetch_tmp/out" \
+grep -q "not a rpm real-tier package" "$fetch_tmp/out" \
     || fail_test "fetch-real-corpus unknown-package refusal unnamed"
 # A cache whose marker names the pin but whose contents
 # do not verify (dummy files, an extra _multibuild the
@@ -5973,7 +5989,7 @@ done
 ln -s /etc/hostname "$fetch_tmp/cache/cowsay/_multibuild"
 if REAL_CORPUS_BASE_URL="file://$fetch_tmp/base" \
     bash "$HARNESS_DIR/fetch-real-corpus.sh" \
-    "$fetch_tmp/cache" cowsay >"$fetch_tmp/out" 2>&1; then
+    "$fetch_tmp/cache" rpm tumbleweed cowsay >"$fetch_tmp/out" 2>&1; then
     fail_test "fetch-real-corpus reused an unverified cache"
 fi
 grep -q "does not verify against the pin; refetching" \

@@ -239,6 +239,12 @@
 //! and special-name forms included, stays modelled; an
 //! indirect form bash rejects
 //! outright there refuses.
+//! Provider-owns-root delegates to devtools instead:
+//! `mkarchroot` creates the pristine chroot under the layout
+//! build directory and `makechrootpkg -c` builds in a clean
+//! copy of it, resolving dependencies with pacman from the
+//! host repositories; the release stamp, which stages a
+//! rewritten recipe copy engine-side, refuses in that mode.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -259,12 +265,14 @@ use buildcrab_core::backend::{
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
-use buildcrab_core::runner::{PosixPath, StepText};
+use buildcrab_core::runner::{PosixPath, RunAs, StepText};
 
 use super::{
-    check_unique, read_recipe, recipe_path, release_template_matches, staged_recipe_dir,
-    validate_bare_filename, validate_declared_source_url, validate_distro_settings,
-    validate_recipe_name, validate_request, workdir,
+    check_unique, provider_declaration_check, provider_dirs_step, provider_local_packages,
+    provider_mode_requested, provider_plan, provider_root_arg, provider_spec, read_recipe,
+    recipe_path, release_template_matches, staged_recipe_dir, validate_bare_filename,
+    validate_declared_source_url, validate_distro_settings, validate_recipe_name, validate_request,
+    workdir,
 };
 
 /// Staged name of the release-stamped recipe copy beside the
@@ -9768,6 +9776,126 @@ impl ArchBackend {
     }
 }
 
+/// The provider target judgement: mkarchroot and
+/// makechrootpkg build from the host pacman repositories,
+/// which are Arch rolling, so a non-Arch distro id or a
+/// distro release naming a fixed snapshot refuses instead
+/// of building against whatever the host mirrors serve.
+fn provider_arch_target(request: &BuildRequest) -> Result<(), BackendError> {
+    if !matches!(request.distro().id(), "arch" | "archlinux")
+        || request.distro().release().is_some()
+    {
+        return Err(BackendError::Unsupported(format!(
+            "arch distro {:?} release {:?} cannot be honoured in \
+             provider-owns-root mode: mkarchroot builds from the host Arch \
+             repositories, with no distro or release selection",
+            request.distro().id(),
+            request.distro().release().unwrap_or_default()
+        )));
+    }
+    Ok(())
+}
+
+/// Provider-owns-root plan: devtools owns the root.
+/// `mkarchroot` creates the pristine chroot at
+/// `<layout build>/arch-chroot/root` with `base-devel`, then
+/// `makechrootpkg -c -r <layout build>/arch-chroot` builds
+/// in a clean copy, resolving dependencies with pacman
+/// (`--syncdeps` is its default makepkg argument) and
+/// installing resolved local packages through `-I`. Both
+/// steps run as root: devtools drives systemd-nspawn and
+/// refuses a non-root caller. Makepkg arguments after `--`
+/// carry the engine-root shape's `--skippgpcheck` and
+/// `--nocheck` when checks are off; `PKGDEST` puts the
+/// packages in the layout other directory, `PACKAGER` and
+/// `MAKEFLAGS` honour the packager setting and jobs. The
+/// release stamp refuses: it stages a rewritten recipe copy
+/// engine-side, and staging is skipped in this mode. A
+/// declared URL source refuses through the shared provider
+/// check: makepkg never fetches inside the chroot.
+fn provider_makechrootpkg_plan(
+    backend: &ArchBackend,
+    request: &BuildRequest,
+) -> Result<BuildPlan, BackendError> {
+    validate_request_fields(request, backend.supported_request_fields())?;
+    super::validate_metadata(request)?;
+    provider_arch_target(request)?;
+    if effective_release_stamp(request)?.is_some() {
+        return Err(BackendError::Unsupported(
+            "arch release stamp cannot be honoured in provider-owns-root \
+             mode: the stamp stages a rewritten PKGBUILD copy engine-side \
+             and staging is skipped"
+                .into(),
+        ));
+    }
+    let packager = validated_packager(request)?;
+    let packages = provider_local_packages(request, "arch", Some("-I"))?;
+    let (declaration, _packages, _pkgbase) = backend.declaration(request)?;
+    provider_declaration_check(&declaration, "arch")?;
+    let layout = request.root_layout();
+    let build = layout.build().to_owned();
+    let other = layout.other().to_owned();
+    let chroot = build.join("arch-chroot");
+    let pristine = chroot.join("root");
+    let recipe_dir = staged_recipe_dir(request);
+    let mkarchroot = Step::build(
+        "mkarchroot",
+        BuildCommand::new_typed(
+            "mkarchroot",
+            vec![
+                provider_root_arg(&pristine)?,
+                StepText::literal("base-devel"),
+            ],
+        )?,
+    )
+    .with_run_as(RunAs::Root)
+    .with_env(BTreeMap::from([("LANG".into(), "C.UTF-8".into())]));
+    let mut args = vec![
+        StepText::literal("-c"),
+        StepText::literal("-r"),
+        provider_root_arg(&chroot)?,
+    ];
+    for package in &packages {
+        args.push(StepText::literal("-I"));
+        args.push(provider_root_arg(package)?);
+    }
+    args.push(StepText::literal("--"));
+    args.push(StepText::literal("--skippgpcheck"));
+    if request.checks() == Some(false) {
+        args.push(StepText::literal("--nocheck"));
+    }
+    let mut env = BTreeMap::from([
+        ("LANG".into(), StepText::literal("C.UTF-8")),
+        ("PACKAGER".into(), StepText::literal(packager)),
+        ("PKGDEST".into(), StepText::root_path(workdir(&other)?)),
+    ]);
+    if let Some(jobs) = request.jobs() {
+        env.insert("MAKEFLAGS".into(), format!("-j{jobs}").into());
+    }
+    let makechrootpkg = Step::build(
+        "makechrootpkg",
+        BuildCommand::new_typed("makechrootpkg", args)?,
+    )
+    .with_run_as(RunAs::Root)
+    .with_workdir(workdir(&recipe_dir)?)
+    .with_env(env);
+    let specs = vec![provider_spec(
+        &other,
+        "pkg.tar.zst",
+        "*.pkg.tar.zst",
+        false,
+    )?];
+    provider_plan(
+        declaration,
+        vec![
+            provider_dirs_step(&[build, other.clone()])?,
+            mkarchroot,
+            makechrootpkg,
+        ],
+        specs,
+    )
+}
+
 impl RecipeBackend for ArchBackend {
     fn id(&self) -> &'static str {
         "arch"
@@ -9815,11 +9943,22 @@ impl RecipeBackend for ArchBackend {
         // shape the plan cannot apply refuses at init, before
         // a root is touched, not after staging.
         super::validate_metadata(request)?;
-        effective_release_stamp(request)?;
+        let stamp = effective_release_stamp(request)?;
         // The packager identity is rendered by the plan into
         // a shell-sourced config; a value the plan would
         // refuse refuses here, before a root is touched.
-        validated_packager(request).map(|_| ())
+        validated_packager(request)?;
+        if provider_mode_requested(request) {
+            provider_arch_target(request)?;
+            if stamp.is_some() {
+                return Err(BackendError::Unsupported(
+                    "arch release stamp cannot be honoured in                      provider-owns-root mode: the stamp stages a rewritten                      PKGBUILD copy engine-side and staging is skipped"
+                        .into(),
+                ));
+            }
+            provider_local_packages(request, "arch", Some("-I"))?;
+        }
+        Ok(())
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
@@ -9878,18 +10017,13 @@ impl RecipeBackend for ArchBackend {
     }
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
-        &[ExecutionMode::EngineRoot]
+        &[ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot]
     }
 
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
         let request = context.request();
         if context.mode() == ExecutionMode::ProviderOwnsRoot {
-            return Err(BackendError::Unsupported(
-                "provider-owns-root is not implemented for arch: no \
-                 makechrootpkg/archbuild wrapper owns root preparation; \
-                 engine-root only"
-                    .into(),
-            ));
+            return provider_makechrootpkg_plan(self, request);
         }
         if context.mode() == ExecutionMode::DeclarationLess {
             return Err(BackendError::Unsupported(
@@ -10443,17 +10577,136 @@ mod tests {
     }
 
     #[test]
-    fn provider_owns_root_not_advertised_and_refused() {
+    fn provider_owns_root_makechrootpkg_plan_shape() {
+        use buildcrab_core::contract::DependencyRef;
+        use buildcrab_core::runner::RunAs;
+        use std::num::NonZeroU32;
         assert_eq!(
             ArchBackend::new().execution_modes(),
-            [ExecutionMode::EngineRoot]
+            [ExecutionMode::EngineRoot, ExecutionMode::ProviderOwnsRoot]
+        );
+        assert!(
+            ArchBackend::new()
+                .claimed()
+                .iter()
+                .all(|claimed| claimed.mode == ExecutionMode::EngineRoot)
         );
         let (dir, request) = fixture(true);
-        let error = ArchBackend::new()
+        let local = DependencyRef::new("cmake")
+            .unwrap()
+            .with_location("deps/cmake-1-1-x86_64.pkg.tar.zst")
+            .unwrap();
+        let request = request
+            .with_dependencies([local].into_iter().collect())
+            .with_jobs(NonZeroU32::new(8).unwrap())
+            .with_checks(false);
+        let plan = ArchBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
-            .unwrap_err();
-        assert!(error.to_string().contains("provider-owns-root"), "{error}");
-        assert!(error.to_string().contains("makechrootpkg"), "{error}");
+            .unwrap();
+        assert_eq!(plan.mode(), ExecutionMode::ProviderOwnsRoot);
+        assert!(plan.install().steps().is_empty());
+        assert!(plan.staging().is_empty());
+        assert!(plan.config_files().is_empty());
+        assert!(plan.directories().is_empty());
+        let steps = plan.build_steps();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].command.program(), "mkdir");
+        assert_eq!(
+            steps[0].command.resolved_args("/buildroot").unwrap(),
+            ["-p", "/buildroot/BUILD", "/buildroot/OTHER"]
+        );
+        assert_eq!(steps[1].id, "mkarchroot");
+        assert_eq!(steps[1].run_as, RunAs::Root);
+        assert_eq!(
+            steps[1].command.resolved_args("/buildroot").unwrap(),
+            ["/buildroot/BUILD/arch-chroot/root", "base-devel"]
+        );
+        assert_eq!(steps[2].id, "makechrootpkg");
+        assert_eq!(steps[2].run_as, RunAs::Root);
+        assert_eq!(steps[2].effective_workdir().as_str(), "/SOURCES");
+        assert_eq!(
+            steps[2].command.resolved_args("/buildroot").unwrap(),
+            [
+                "-c",
+                "-r",
+                "/buildroot/BUILD/arch-chroot",
+                "-I",
+                "/buildroot/deps/cmake-1-1-x86_64.pkg.tar.zst",
+                "--",
+                "--skippgpcheck",
+                "--nocheck",
+            ]
+        );
+        assert_eq!(
+            steps[2].env.get("PKGDEST").map(|value| value.resolve("")),
+            Some("/OTHER".to_owned())
+        );
+        assert_eq!(
+            steps[2].env.get("MAKEFLAGS").map(|value| value.resolve("")),
+            Some("-j8".to_owned())
+        );
+        assert_eq!(plan.artifact_specs().len(), 1);
+        assert_eq!(plan.artifact_specs()[0].kind(), "pkg.tar.zst");
+        assert_eq!(plan.artifact_specs()[0].pattern(), "OTHER/*.pkg.tar.zst");
+        assert!(plan.artifact_specs()[0].required());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn provider_owns_root_refuses_unhonourable_shapes() {
+        use buildcrab_core::contract::{DependencyRef, DistroConfig};
+        let (dir, request) = fixture(true);
+        let provider = |request: &BuildRequest| {
+            ArchBackend::new().plan(&PlanContext::new(request, ExecutionMode::ProviderOwnsRoot))
+        };
+        // The release stamp stages a rewritten recipe copy
+        // engine-side; provider mode refuses it naming the
+        // stamp, at plan and at init.
+        let stamped = request.clone().with_release("6.1").unwrap();
+        let error = provider(&stamped).unwrap_err();
+        assert!(error.to_string().contains("release stamp"), "{error}");
+        let stamped = stamped.with_execution_mode(ExecutionMode::ProviderOwnsRoot);
+        let error = ArchBackend::new().validate_init(&stamped).unwrap_err();
+        assert!(error.to_string().contains("release stamp"), "{error}");
+        // A fixed distro release and a non-Arch distro refuse:
+        // mkarchroot builds from the host Arch repositories.
+        for distro in [
+            DistroConfig::new("archlinux")
+                .unwrap()
+                .with_release("2026.01")
+                .unwrap(),
+            DistroConfig::new("example").unwrap(),
+        ] {
+            let error = provider(&request.clone().with_distro(distro)).unwrap_err();
+            assert!(error.to_string().contains("mkarchroot"), "{error}");
+        }
+        // Dependency flags and a locationless resolved
+        // dependency refuse naming the flag / -I.
+        let flagged = request.clone().with_dependencies(
+            [DependencyRef::new("glibc")
+                .unwrap()
+                .with_preinstall(true)
+                .with_location("deps/glibc.pkg.tar.zst")
+                .unwrap()]
+            .into_iter()
+            .collect(),
+        );
+        let error = provider(&flagged).unwrap_err();
+        assert!(error.to_string().contains("preinstall"), "{error}");
+        let locationless = request
+            .clone()
+            .with_dependencies([DependencyRef::new("glibc").unwrap()].into_iter().collect());
+        let error = provider(&locationless).unwrap_err();
+        assert!(error.to_string().contains("-I"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A declared URL source refuses: staging is skipped
+        // and makepkg never fetches inside the chroot.
+        let (dir, request) = fixture_srcinfo(
+            "pkgbase = hello\n\tpkgver = 1.0\n\tpkgrel = 1\n\tarch = x86_64\n\tsource = https://example.org/hello-1.0.tar.gz\n\tsha256sums = SKIP\n\npkgname = hello\n",
+        );
+        let error = provider(&request).unwrap_err();
+        assert!(error.to_string().contains("URL input"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

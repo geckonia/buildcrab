@@ -515,7 +515,7 @@ FIXTURE_VARIANTS = {
         "default_arch": "x86_64",
         "arches": None,
     },
-    # The rpm Leap 16.0 and Factory aarch64 claims (#62):
+    # The rpm Leap 16.0 and Factory aarch64 claims:
     # rpm-only, each fixed to its claimed arch.
     "leap": {
         "backends": frozenset({"rpm"}),
@@ -3484,9 +3484,8 @@ def normalized_payload_rows(rows, filename, package, stamp=None):
     """Payload rows with the SRPM spec stamp dropped.
 
     The stamped spec in the source rpm carries the arm
-    release, so its digest differs by incarnation alone
-    (proven: the spec diff is the Release line), and its
-    size differs by the incarnation digit count. The digest
+    release, so its digest differs by incarnation alone and
+    its size differs by the incarnation digit count. The digest
     drops and the size compares with the counter and bcnt
     digits removed; path, mode, and ownership still compare, and
     every other payload digest compares exact.
@@ -5714,7 +5713,7 @@ def _decompressed_source_stream(archive_file):
     lzma-alone, which has no magic. Anything else
     (zstd) yields no tar block under any decoder and
     falls through as plain, which tarfile refuses as
-    unreadable evidence, as before. Decompression is
+    unreadable evidence. Decompression is
     ours so the expanded bound wraps the stream
     tarfile parses instead of the members it yields.
     """

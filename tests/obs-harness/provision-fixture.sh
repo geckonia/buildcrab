@@ -2587,9 +2587,8 @@ XML
 fi
 
 # A path-only repository (flatpak) has no download
-# element of its own: no cookie stamps, and the
-# auxiliary download was proven by its packages
-# building. The buildinfo wait below is the proof.
+# element of its own and no cookie stamps; the buildinfo
+# wait below covers its auxiliary packages.
 if [ -n "$main_download" ]; then
     echo "Waiting for the download-on-demand daemon to recheck $PROJECT/$REPO ..."
     deadline="$(budget_deadline "$DOD_RECHECK_TIMEOUT_SECONDS")"

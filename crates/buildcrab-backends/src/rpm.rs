@@ -1788,14 +1788,9 @@ impl RecipeBackend for RpmBackend {
         // corpus against stock obs-build. The evidence
         // tuple is the entry tuple; a corpus difference or
         // a contract_version change unclaims it until
-        // re-proven. Hook order (finalize-system before the
+        // re-proven. Hook order: finalize-system before the
         // first rpmbuild command, post-mkbaselibs-checks
-        // after baselibs generation) is proven by the
-        // fixture and unit tests; the corpus evidence dates
-        // below are unchanged. CI runs the weekly scheduled
-        // smoke tier engine-only and never dual-runs or runs
-        // the full corpus; the full dual-run corpus is local
-        // evidence, run weekly or on demand.
+        // after baselibs generation.
         // Comparator normalizations on these runs that are
         // not engine behaviour, named in full: the
         // scheduler release incarnation, counter and bcnt,

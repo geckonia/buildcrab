@@ -40,7 +40,7 @@ runs the worker with `--arch aarch64` and executes the
 build root through the host `qemu-aarch64` binfmt (or a
 native aarch64 host).
 
-Backends: rpm (the original corpus), deb, arch, flatpak,
+Backends: rpm, deb, arch, flatpak,
 and apk,
 selected as `run-harness.sh <tier> <backend>` and provisioned
 into one OBS project each (`buildcrab:stage2` for rpm
@@ -111,7 +111,7 @@ parity against stock obs-build is the local dual-run proof
 that claims an entry, and a claimed entry does not re-run
 the stock arm on every change to re-prove it. Only claimed
 entries have a leg (rpm, rpm-leap, rpm-aarch64, deb,
-arch, flatpak, and apk today; the claimed entries are
+arch, flatpak, and apk; the claimed entries are
 the top-level README status line); claiming a backend adds its leg in the
 claiming change, with the local full-tier dual-run report
 as the evidence. The job runs weekly and on manual

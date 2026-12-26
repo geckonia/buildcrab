@@ -5,8 +5,7 @@
 # an arm provisions one corpus and compares another.
 # Sourced, not executed.
 #
-# Backends: rpm (the original corpus, unchanged), deb, arch,
-# flatpak, and apk.
+# Backends: rpm, deb, arch, flatpak, and apk.
 #
 # Smoke: success, failure, no-dispatch per backend.
 # Full adds one richer package per backend (rpm:
@@ -100,7 +99,7 @@ tier_packages() {
 }
 
 # backend_project <backend>: the OBS project the backend's
-# corpus builds in. Rpm keeps the original project name.
+# corpus builds in.
 backend_project() {
     case "$1" in
         rpm) echo "buildcrab:stage2" ;;
@@ -240,12 +239,11 @@ unresolvable_dep() {
 # more than one distro identity (the variant selects the
 # OBS project, download repository, and project config as
 # one identity; packages, recipes, and assertions are the
-# backend corpus unchanged). The default variant is
-# tumbleweed for every backend. The fixture arch is the
-# orthogonal FIXTURE_ARCH knob it was before variants:
-# a variant names a default arch and the arches it
-# allows (tumbleweed allows every modelled binary arch,
-# so FIXTURE_ARCH=aarch64 keeps working), and a variant
+# backend corpus). The default variant is tumbleweed for
+# every backend. The fixture arch is the orthogonal
+# FIXTURE_ARCH knob: a variant names a default arch and the
+# arches it allows (tumbleweed allows every modelled binary
+# arch, so FIXTURE_ARCH=aarch64 is accepted), and a variant
 # claiming a fixed arch narrows its allowed set here
 # (rpm leap x86_64, rpm factory-aarch64 aarch64).
 # Every caller (run-harness.sh, stand-up.sh,
@@ -305,7 +303,7 @@ modelled_binary_arch() {
 # variant builds that arch. Tumbleweed is
 # arch-orthogonal; the rpm Leap 16.0 variant is
 # x86_64-only and the rpm Factory aarch64 variant is
-# aarch64-only (#62).
+# aarch64-only.
 variant_arch_allowed() {
     case "$1:$2" in
         leap:x86_64|factory-aarch64:aarch64) return 0 ;;

@@ -5435,7 +5435,7 @@ impl Scanner {
     /// Register a definition local to the innermost
     /// parametric invocation scope: visible to invocations
     /// inside the scope, restored away at its end. With no
-    /// scope open the name stays unregistered, as before.
+    /// scope open the name stays unregistered.
     fn register_local(
         &mut self,
         name: &str,
@@ -11163,7 +11163,7 @@ mod tests {
         // refuses conservatively in every recursive walk:
         // capture segments (conditional and parameter
         // values), generation arguments, and parametric
-        // reachability. Shallow nesting judges as before.
+        // reachability. Shallow nesting is judged.
         let scanner = Scanner::new();
         let deep_conditional = format!("{}x{}", "%{?foo:".repeat(200), "}".repeat(200));
         assert!(scanner.capture_reaches_unmodelled(&deep_conditional));
@@ -11271,7 +11271,7 @@ mod tests {
             // unconditional restart before the spliced tag
             // doubles the guaranteed depth (two pops
             // certain, three open); a conditional restart
-            // after the spliced tag hazards as before.
+            // after the spliced tag hazards.
             let form = format!(
                 "{define}{condlit}{spliced}{package}{pop}%description sub\n%{{!?{name}:%include file}}\n"
             );
@@ -11370,7 +11370,7 @@ mod tests {
             // world, so the negated conditional drops the
             // include after the pop; a conditional-value
             // invocation and an invocation after %package
-            // hazard as before.
+            // hazard.
             let form = format!(
                 "%define setter(x) %{{global:{name} %{{nil}}}}\n%{{setter:y}}\n{package}{pop}%description sub\n%{{!?{name}:%include file}}\n"
             );

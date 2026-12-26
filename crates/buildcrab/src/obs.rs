@@ -2490,7 +2490,7 @@ fn buildconfig_settings(
         // rpm reads after the platform macros. The
         // buildconfig `%%` escape is unescaped here:
         // rpmrc carries the literal `%{?_lto_cflags}`
-        // macro reference, proven by the corpus gcc line.
+        // macro reference.
         settings.push((
             "optflags",
             vec![format!("{arch} {}", optflags.join(" ").replace("%%", "%"))],

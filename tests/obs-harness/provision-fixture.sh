@@ -619,12 +619,12 @@ PYEOF
     esac
 fi
 # The claimed flatpak entry is x86_64 only over the
-# Tumbleweed base, and its download URL and effective
-# config must name that same identity: a foreign
-# FIXTURE_ARCH, a DOD_URL for another repository, or a
-# FIXTURE_CONF override without Type: flatpak would
-# provision a project advertising one base backed by
-# another base's index and config.
+# Tumbleweed base, and its download URL must name that
+# same identity: a foreign FIXTURE_ARCH or a DOD_URL for
+# another repository would provision a project
+# advertising one base backed by another base's index.
+# The config identity itself is validate_config_identity's
+# judgement above, not a second raw grep here.
 if [ "$FIXTURE_BACKEND" = flatpak ]; then
     if [ "$ARCH" != x86_64 ]; then
         echo "FIXTURE_ARCH $ARCH is not the claimed flatpak entry arch x86_64; refusing" >&2
@@ -637,10 +637,11 @@ if [ "$FIXTURE_BACKEND" = flatpak ]; then
             exit 1
             ;;
     esac
-    if ! grep -q '^Type: flatpak$' "$FIXTURE_CONF"; then
-        echo "FIXTURE_CONF $FIXTURE_CONF carries no Type: flatpak; refusing" >&2
-        exit 1
-    fi
+    # No raw Type grep here: validate_config_identity
+    # already required exactly one trimmed Type: flatpak
+    # and BinaryType: rpm, and a grep for the untrimmed
+    # spelling would reject valid indented or
+    # trailing-space overrides that validator accepts.
 fi
 # Provision waits are tier-bounded and draw from the run's
 # aggregate budget (budget.sh): smoke caps each at 300s, the
@@ -2133,6 +2134,15 @@ if [ -n "$AUX_PROJECT" ]; then
         # the partial file; truncation is never uploaded.
         # shellcheck disable=SC2016 # awk field, no shell expansion
         budget_run_bounded 30 awk '
+            function continues(line,   trimmed) {
+                # The fixture model reading: trailing
+                # whitespace after the backslash still
+                # continues the line, so a body spelling
+                # identity after "\   " defines nothing.
+                trimmed = line
+                sub(/[[:space:]]+$/, "", trimmed)
+                return trimmed ~ /\\$/
+            }
             function emit(line) {
                 bytes += length(line) + 1
                 if (bytes > 16777216) {
@@ -2165,7 +2175,7 @@ if [ -n "$AUX_PROJECT" ]; then
                     collect($0)
                 else if (!inmacro && depth == 0)
                     emit($0)
-                body = ($0 ~ /\\$/)
+                body = (continues($0))
                 if (!body) collecting = 0
                 next
             }
@@ -2175,7 +2185,7 @@ if [ -n "$AUX_PROJECT" ]; then
                 macro_depth = 0
                 count = 0
                 collecting = 0
-                body = ($0 ~ /\\$/)
+                body = (continues($0))
                 next
             }
             inmacro && /^[[:space:]]*:Macros/ {
@@ -2187,11 +2197,11 @@ if [ -n "$AUX_PROJECT" ]; then
                     emit(":Macros")
                     count = 0
                 }
-                body = ($0 ~ /\\$/)
+                body = (continues($0))
                 next
             }
             inmacro {
-                body = ($0 ~ /\\$/ && \
+                body = (continues($0) && \
                     $0 !~ /^[[:space:]]*(#|$)/)
                 if ($0 ~ /^[[:space:]]*%(if|ifarch|ifnarch)([[:space:]]|\()/) {
                     macro_depth++
@@ -2210,22 +2220,22 @@ if [ -n "$AUX_PROJECT" ]; then
             }
             /^[[:space:]]*%(if|ifarch|ifnarch)([[:space:]]|\()/ {
                 depth++
-                body = ($0 ~ /\\$/)
+                body = (continues($0))
                 next
             }
             /^[[:space:]]*%endif/ {
                 if (depth > 0) depth--
-                body = ($0 ~ /\\$/)
+                body = (continues($0))
                 next
             }
             depth > 0 {
-                body = ($0 ~ /\\$/ && \
+                body = (continues($0) && \
                     $0 !~ /^[[:space:]]*(#|$)/)
                 next
             }
             {
                 emit($0)
-                body = ($0 ~ /\\$/ && \
+                body = (continues($0) && \
                     $0 !~ /^[[:space:]]*(#|$)/)
             }
             END { if (failed) exit 1 }
@@ -2256,9 +2266,14 @@ if [ -n "$AUX_PROJECT" ]; then
             # nothing, in the reduced config as in the
             # source.
             if ! awk -v name="$identity_macro" '
-                body { body = ($0 ~ /\\$/); next }
+                function continues(line,   trimmed) {
+                    trimmed = line
+                    sub(/[[:space:]]+$/, "", trimmed)
+                    return trimmed ~ /\\$/
+                }
+                body { body = continues($0); next }
                 /^[[:space:]]*(#|$)/ { next }
-                { body = ($0 ~ /\\$/) }
+                { body = continues($0) }
                 $0 ~ "^[[:space:]]*%((define|global)[[:space:]]+)?" name "([[:space:]]|$)" {
                     found = 1
                 }

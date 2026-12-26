@@ -1337,31 +1337,104 @@ try:
 
     # Flatpak manifest: source-date-epoch is each arm's
     # build time and normalizes away; every other field
-    # still compares, and malformed shapes refuse.
+    # still compares, and malformed builder shapes refuse.
+    # The waiver is gated on the builder context (this
+    # app's id plus the epoch stamp): an ordinary payload
+    # file at /files/manifest.json returns None and keeps
+    # its OSTree row, whatever it contains.
+    app_id = "org.example.App"
     manifest_a = extract_mod.normalized_flatpak_manifest(
-        b'{"id": "org.example.App", "source-date-epoch": 111}'
+        b'{"id": "org.example.App", "source-date-epoch": 111}',
+        app_id,
     )
     manifest_b = extract_mod.normalized_flatpak_manifest(
-        b'{"source-date-epoch": 222222, "id": "org.example.App"}'
+        b'{"source-date-epoch": 222222, "id": "org.example.App"}',
+        app_id,
     )
     assert manifest_a == manifest_b, (manifest_a, manifest_b)
     manifest_c = extract_mod.normalized_flatpak_manifest(
-        b'{"id": "org.example.Other", "source-date-epoch": 111}'
+        b'{"id": "org.example.Other", "source-date-epoch": 111}',
+        "org.example.Other",
     )
     assert manifest_a != manifest_c
-    for bad_manifest in (
-        b"not json",
-        b"[1, 2]",
-        b'{"source-date-epoch": "111"}',
-        b'{"source-date-epoch": -1}',
-        b'{"source-date-epoch": true}',
-        b'{"source-date-epoch": 99999999999999999999}',
-        b'{"source-date-epoch": 5000000000}',
-        b'{"id": "a", "id": "b", "source-date-epoch": 1}',
-        b'{"id": "\\ud800", "source-date-epoch": 1}',
+    # Fractional numbers compare losslessly, never rounded
+    # to a binary float, and never collide with the same
+    # digits spelled as a string.
+    float_a = extract_mod.normalized_flatpak_manifest(
+        b'{"id": "org.example.App", "source-date-epoch": 1,'
+        b' "v": 9007199254740992.0}', app_id)
+    float_b = extract_mod.normalized_flatpak_manifest(
+        b'{"id": "org.example.App", "source-date-epoch": 1,'
+        b' "v": 9007199254740993.0}', app_id)
+    assert float_a != float_b, (float_a, float_b)
+    float_string = extract_mod.normalized_flatpak_manifest(
+        b'{"id": "org.example.App", "source-date-epoch": 1,'
+        b' "v": "9007199254740992.0"}', app_id)
+    assert float_a != float_string, (float_a, float_string)
+    # Extended attributes ride the normalized digest: the
+    # OSTree checksum being replaced covered them, so two
+    # bundles differing only in manifest xattrs differ.
+    xattr_a = extract_mod.normalized_flatpak_manifest(
+        b'{"id": "org.example.App", "source-date-epoch": 111}',
+        app_id, "@a(ayay) []")
+    xattr_b = extract_mod.normalized_flatpak_manifest(
+        b'{"id": "org.example.App", "source-date-epoch": 222}',
+        app_id, "[(b'user.example', b'one')]")
+    assert xattr_a != xattr_b, (xattr_a, xattr_b)
+    assert extract_mod._manifest_xattrs_text(
+        f"-00644 0 0 55 {checksum} {{ @a(ayay) [] }} "
+        "/files/manifest.json\n") == "@a(ayay) []"
+    assert extract_mod._manifest_xattrs_text(
+        f"-00644 0 0 55 {checksum} "
+        "{ [(b'user.example', b'one')] } "
+        "/files/manifest.json\n") == "[(b'user.example', b'one')]"
+    for bad_listing in (
+        f"-00644 0 0 55 {checksum} /files/manifest.json\n",
+        f"-00644 0 0 55 {checksum} {{ [] }} /files/other.json\n",
+        "",
     ):
         try:
-            extract_mod.normalized_flatpak_manifest(bad_manifest)
+            extract_mod._manifest_xattrs_text(bad_listing)
+        except extract_mod.ExtractError:
+            pass
+        else:
+            raise AssertionError(
+                f"xattrs listing accepted: {bad_listing!r}")
+    # Ordinary payload shapes: no waiver, no refusal.
+    for ordinary in (
+        b"not json",
+        b"[1, 2]",
+        b'{"id": "org.example.App"}',
+        b'{"source-date-epoch": 111}',
+        b'{"id": "org.example.Other", "source-date-epoch": 111}',
+        b'{"id": "org.example.App", "v": NaN}',
+    ):
+        assert extract_mod.normalized_flatpak_manifest(
+            ordinary, app_id) is None, ordinary
+    assert extract_mod.normalized_flatpak_manifest(
+        b'{"id": "org.example.App", "source-date-epoch": 111}',
+        None) is None
+    for bad_manifest in (
+        b'{"id": "org.example.App", "source-date-epoch": "111"}',
+        b'{"id": "org.example.App", "source-date-epoch": -1}',
+        b'{"id": "org.example.App", "source-date-epoch": true}',
+        b'{"id": "org.example.App",'
+        b' "source-date-epoch": 99999999999999999999}',
+        b'{"id": "org.example.App", "source-date-epoch": 5000000000}',
+        b'{"id": "org.example.App", "id": "org.example.App",'
+        b' "source-date-epoch": 1}',
+        b'{"id": "org.example.App", "source-date-epoch": 1,'
+        b' "v": NaN}',
+        b'{"id": "org.example.App", "source-date-epoch": 1,'
+        b' "v": Infinity}',
+        b'{"id": "org.example.App", "source-date-epoch": 1,'
+        b' "v": -Infinity}',
+        b'{"id": "org.example.App", "source-date-epoch": 1,'
+        b' "v": "\\ud800"}',
+    ):
+        try:
+            extract_mod.normalized_flatpak_manifest(
+                bad_manifest, app_id)
         except extract_mod.ExtractError:
             pass
         else:
@@ -1370,7 +1443,8 @@ try:
             )
     try:
         extract_mod.normalized_flatpak_manifest(
-            b'{"source-date-epoch": 5000000000}'
+            b'{"id": "org.example.App",'
+            b' "source-date-epoch": 5000000000}', app_id
         )
     except extract_mod.ExtractError as error:
         assert "0..4102444800" in str(error), error
@@ -1395,6 +1469,8 @@ try:
     )
     cat_calls = []
 
+    xattrs_calls = []
+
     def stub_run_tool(argv, data=None, **_watch):
         if argv[1].startswith("--repo=") and argv[2] == "init":
             return b""
@@ -1402,6 +1478,11 @@ try:
             return b""
         if argv[2] == "refs":
             return b"app/org.example.App/x86_64/master\n"
+        if argv[2] == "ls" and "-X" in argv:
+            xattrs_calls.append(argv[-1])
+            return (
+                f"-00755 0 0 55 {checksum} {{ @a(ayay) [] }} "
+                "/files/manifest.json\n").encode()
         if argv[2] == "ls":
             return stub_listing.encode()
         if argv[2] == "cat":
@@ -1421,7 +1502,8 @@ try:
     finally:
         extract_mod.run_tool = real_run_tool
         extract_mod.shutil.which = real_which
-    canon_size, canon_digest = manifest_a
+    canon_size, canon_digest = extract_mod.normalized_flatpak_manifest(
+        stub_manifest, app_id, "@a(ayay) []")
     assert rows == [
         "/ d 0 0755 -",
         f"/files/manifest.json f {canon_size} 0755 {canon_digest}",
@@ -1429,6 +1511,27 @@ try:
         f"/metadata f 9 0644 {checksum}",
     ], rows
     assert cat_calls == ["/metadata", "/files/manifest.json"], cat_calls
+    assert xattrs_calls == ["/files/manifest.json"], xattrs_calls
+    # An ordinary payload /files/manifest.json (a JSON
+    # array the app ships) keeps its OSTree row exactly:
+    # no normalization, no xattr query, no refusal.
+    stub_manifest = b"[1, 2]"
+    cat_calls.clear()
+    xattrs_calls.clear()
+    extract_mod.run_tool = stub_run_tool
+    extract_mod.shutil.which = lambda tool: f"/usr/bin/{tool}"
+    try:
+        _meta, rows = extract_mod.extract_flatpak(bundle)
+    finally:
+        extract_mod.run_tool = real_run_tool
+        extract_mod.shutil.which = real_which
+    assert rows == [
+        "/ d 0 0755 -",
+        f"/files/manifest.json f 55 0755 {checksum}",
+        f"/files/other.txt f 3 0640 {checksum}",
+        f"/metadata f 9 0644 {checksum}",
+    ], rows
+    assert xattrs_calls == [], xattrs_calls
     assert meta.startswith(
         "ref=app/org.example.App/x86_64/master\n"), meta
 

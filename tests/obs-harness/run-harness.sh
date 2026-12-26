@@ -14,14 +14,14 @@
 # mode that claims an entry. Engine mode runs the buildcrab
 # arm alone and gates it on the corpus shape (expected
 # result and binaries per package); CI uses it for claimed
-# entries, whose parity the local dual-run already proved,
+# entries, whose parity the local dual-run proves,
 # so CI does not re-run the stock arm on every change.
 #
 # The backend argument defaults to rpm; deb, arch,
 # flatpak, and apk are the other claimed backends. Each
 # backend builds in its own OBS project with the
 # same package names; snapshots land under dualrun/<arm>/
-# <package>/ as before, so run one backend at a time and
+# <package>/, so run one backend at a time and
 # read its report before the next overwrites it.
 #
 # Smoke is the CI tier (weekly, engine mode): three

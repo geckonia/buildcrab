@@ -210,7 +210,7 @@ fn destination_name(origin: &InputSource) -> Option<String> {
 /// A declared name is a literal staging file name only when it
 /// carries no macro, separator, or control character and is not
 /// a dot component. Extraction above cannot produce every one
-/// of these spellings today; the check is the contract for any
+/// of these spellings; the check is the contract for any
 /// origin that can.
 fn literal_name(name: String) -> Option<String> {
     if name.contains('%')

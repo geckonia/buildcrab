@@ -86,8 +86,7 @@ jobs:
     # evidence collection to job cancellation: 86 + 5 =
     # 91. Network-bound setup steps get 5-minute caps
     # with apt retries: a slow archive mirror must not
-    # fail the leg before the harness starts (proven by
-    # an apt timeout on slow downloads). test-shims.sh
+    # fail the leg before the harness starts. test-shims.sh
     # parses the caps and pins the sum per leg/path
     # under this limit.
     timeout-minutes: 91

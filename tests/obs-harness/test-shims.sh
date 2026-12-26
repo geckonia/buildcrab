@@ -3,8 +3,7 @@
 # live OBS: capture-shim delegation/recording/redaction,
 # mknod-bind-shim argument forms, and run-harness.sh dual-run
 # arm selection/freshness/capture correlation/comparison
-# against stubbed stand-up and OBS responses. The live path is
-# proven by stand-up.sh against a real instance. CI runs this
+# against stubbed stand-up and OBS responses. CI runs this
 # before the stack stand-up.
 set -euo pipefail
 
@@ -5781,7 +5780,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         [ -f "$HARNESS_DIR/corpus/$backend.conf" ] || exit 1
     done
     [ "$(backend_project rpm)" = "buildcrab:stage2" ] || exit 1
-    # Rpm variants (#62): one identity per variant, and a
+    # Rpm variants: one identity per variant, and a
     # non-rpm backend refuses a non-default variant.
     [ "$(fixture_variant_status rpm tumbleweed)" = ok ] || exit 1
     [ "$(fixture_variant_status rpm leap)" = ok ] || exit 1
@@ -9835,7 +9834,7 @@ if grep -q "Creating fixture project" "$tmp/prov.out"; then
     fail_test "provision-fixture created the project before empty-corpus check"
 fi
 # Cross-corpus fixture identity: tumbleweed is
-# arch-orthogonal (#97), so a modelled arch resolves
+# arch-orthogonal, so a modelled arch resolves
 # for every backend; the rpm leap/factory-aarch64
 # variants resolve only for rpm, at their fixed arch,
 # and a malformed or unmodelled arch refuses in

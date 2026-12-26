@@ -246,7 +246,7 @@ _SPEC_FLAVOR_DEFINE_RE = re.compile(
 # package name carrying the multibuild flavor segment.
 # spec_problems binds the literal to the fixture package
 # and requires the exact flavor define line beside it;
-# every other macro in a Name tag refuses as before.
+# every other macro in a Name tag refuses.
 _SPEC_FLAVOR_NAME_RE = re.compile(
     r"[ \t]*name[ \t]*:[ \t]*"
     r"([A-Za-z0-9][A-Za-z0-9._+-]*)"

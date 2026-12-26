@@ -1343,8 +1343,7 @@ def normalized_flatpak_manifest(manifest_bytes, app_id=None,
 
     flatpak-builder stamps source-date-epoch with each
     arm's build time, so the builder manifest digest
-    differs by incarnation alone (proven: the manifest
-    diff is that one field). The waiver is gated on that
+    differs by incarnation alone. The waiver is gated on that
     builder context: a JSON object naming this bundle's
     app (the /metadata [Application] name) and carrying
     source-date-epoch. Anything else at that path is an

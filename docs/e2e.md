@@ -109,8 +109,7 @@ with no harness `chcon`. Both proof cases run in the corpus.
 
 ## Gaps the corpus pins
 
-Each gap has a case or an explicit harness step, so fixing the
-engine turns the pin red and the workaround comes out.
+Each gap has a case or an explicit harness step pinning it.
 
 - **flatpak bubblewrap.** `flatpak-builder` sandboxes modules with
   bwrap. The builder step declares nested user namespaces and
@@ -184,17 +183,14 @@ engine turns the pin red and the workaround comes out.
   both paths. The container shape instead
   carries the runtime's numeric-user supplementary default
   (primary gid alone, no `--group-add` ever emitted). No
-  corpus case yet proves a full install-then-build plan under
+  corpus case proves a full install-then-build plan under
   either executor shape.
 
 ## Seams
 
-The harness driving code is a temporary orchestrator stand-in: the
-engine pipeline and verdict exist (`buildcrab-core::engine`), but
-the harness wires detect/declare/stage/build/collect itself and
-does not drive install steps or step identity.
-Assertions target outcomes only (exit, log marker, collected
-artifact names, artifact metadata), never argv or trait shape.
-Replacing the stand-in with the engine entry point moves
-assertions to its verdict; the corpus, images, and expected
-outcomes stay.
+The engine pipeline and verdict exist
+(`buildcrab-core::engine`); the harness wires
+detect/declare/stage/build/collect itself and does not drive
+install steps or step identity. Assertions target outcomes
+only (exit, log marker, collected artifact names, artifact
+metadata), never argv or trait shape.

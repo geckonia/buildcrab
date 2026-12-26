@@ -280,7 +280,7 @@ pub fn validate_baselibs_internal(
 /// produces and every local config file it consumed to
 /// derive them (source-tree-relative), so the declaration
 /// can declare the configs its outputs depend on. A config
-/// naming nothing today is still consumed: retargeting it
+/// naming nothing is still consumed: retargeting it
 /// changes the generated outputs without touching the spec.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct BaselibsDerivation {

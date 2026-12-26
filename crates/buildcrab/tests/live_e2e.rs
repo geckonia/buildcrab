@@ -623,14 +623,12 @@ fn argv_command(argv: &[&str]) -> BuildCommand {
     .expect("argv names a program")
 }
 
-/// Drive one case and assert its outcome. The driving half is a
-/// temporary orchestrator stand-in: it wires detect/declare/stage/
-/// build/collect itself instead of driving the engine pipeline,
-/// and runs no install step. Assertions target outcomes only
-/// (exit, log marker, collected artifact names, artifact
-/// metadata), never argv or trait shape, so the stand-in swaps
-/// for the engine pipeline and its verdict without rewriting
-/// the corpus.
+/// Drive one case and assert its outcome. The driving half
+/// wires detect/declare/stage/build/collect itself instead of
+/// driving the engine pipeline, and runs no install step.
+/// Assertions target outcomes only (exit, log marker, collected
+/// artifact names, artifact metadata), never argv or trait
+/// shape.
 fn run_case(case: &Case) {
     require_podman();
     let image = ensure_image(case);

@@ -13,7 +13,7 @@
 #
 # Targets with no matching container device (loop0..3 when the
 # host has no loop devices) become plain files: create_devs
-# ignores mknod failure today, and an rpm chroot build does not
+# ignores mknod failure, and an rpm chroot build does not
 # open them. The substitution is announced on stderr so it is
 # visible in the build log, never silent.
 set -u

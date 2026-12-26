@@ -10621,6 +10621,10 @@ mod tests {
             steps[1].command.resolved_args("/buildroot").unwrap(),
             ["/buildroot/BUILD/arch-chroot/root", "base-devel"]
         );
+        assert_eq!(
+            steps[1].env.get("LANG").map(|value| value.resolve("")),
+            Some("C.UTF-8".to_owned())
+        );
         assert_eq!(steps[2].id, "makechrootpkg");
         assert_eq!(steps[2].run_as, RunAs::Root);
         assert_eq!(steps[2].effective_workdir().as_str(), "/SOURCES");

@@ -16,7 +16,10 @@
 //! caught panic at the dispatch boundary; it never exits 101.
 
 pub(crate) mod changes;
-pub(crate) mod executor;
+/// The deployment executor: the binary runs as root inside
+/// the per-build container or Pod and [`executor::RootExecutor`]
+/// runs plan steps against the prepared root in it.
+pub mod executor;
 pub(crate) mod json;
 pub(crate) mod obs;
 
@@ -26,6 +29,8 @@ use std::path::PathBuf;
 use buildcrab_backends::{ApkBackend, ArchBackend, DebBackend, FlatpakBackend, RpmBackend};
 use buildcrab_core::backend::{BackendError, Registry};
 use clap::{CommandFactory, Parser, Subcommand};
+
+pub use executor::RootExecutor;
 
 /// Rust build engine replacing obs-build: minimal container, add deps,
 /// build software, return artifacts.

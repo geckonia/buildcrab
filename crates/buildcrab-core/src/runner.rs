@@ -3491,6 +3491,11 @@ impl std::error::Error for ContainerError {}
 /// Step executor backed by container invocations: each step
 /// runs as its own `podman run`/`docker run` over the same prepared
 /// root, so binds and user mapping are identical for every step.
+///
+/// Library and test shape only: deployment is the binary
+/// running as root inside the per-build container or Pod
+/// with the in-root executor, and this executor carries no
+/// deployment claim.
 pub struct ContainerExecutor {
     engine: ContainerEngine,
     image: String,

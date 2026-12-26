@@ -1,4 +1,11 @@
-//! In-root step executor for the standalone binary.
+//! In-root step executor for the standalone binary: the
+//! canonical deployment executor.
+//!
+//! Deployment is the binary running as root inside the
+//! per-build container or Pod, with [`RootExecutor`] running
+//! plan steps against the prepared root in it. The per-step
+//! container executor in `buildcrab-core` is a library and
+//! test shape only and carries no deployment claim.
 //!
 //! The caller owns isolation: the engine already runs inside the
 //! per-build container or Pod, and the prepared root is a directory
@@ -210,7 +217,8 @@ fn validate_tree_components(root: &std::path::Path, path: &std::path::Path) -> R
     Ok(())
 }
 
-/// Prepare `<root>/dev` and `<root>/proc` for chrooted steps:
+/// Prepare `<root>/dev`, `<root>/proc`, and `<root>/sys`
+/// for chrooted steps:
 /// both directories component-checked and root-owned, device
 /// bind targets present as plain files or real nodes (never
 /// symlinks, never chmodded through a link), and the
@@ -221,7 +229,8 @@ fn prepare_dev_and_proc(root: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     let dev = ensure_dir_no_symlink(root, std::path::Path::new("dev"))?;
     let proc = ensure_dir_no_symlink(root, std::path::Path::new("proc"))?;
-    for dir in [&dev, &proc] {
+    let sys = ensure_dir_no_symlink(root, std::path::Path::new("sys"))?;
+    for dir in [&dev, &proc, &sys] {
         // ensure_dir_no_symlink already applied the mode
         // policy (created pins, existing restrictive mode
         // preserved stripped of unsafe bits); a second
@@ -720,11 +729,13 @@ impl RootExecutor {
     }
 
     /// Point the identity-drop helper at `helper` instead of
-    /// the current executable. Crate-private: production
-    /// surfaces always re-execute this binary; tests name the
-    /// built binary explicitly.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn with_helper_program(mut self, helper: PathBuf) -> Self {
+    /// the current executable. The binary surfaces always
+    /// re-execute this binary; an embedder driving the engine
+    /// from another process names the buildcrab binary
+    /// explicitly, as the live e2e harness does inside the
+    /// per-build container.
+    #[cfg(target_os = "linux")]
+    pub fn with_helper_program(mut self, helper: PathBuf) -> Self {
         self.helper = Some(helper);
         self
     }
@@ -1351,7 +1362,9 @@ fn exec_helper(args: &[OsString]) -> i32 {
     125
 }
 
-/// Mount procfs on `<root>/proc` and bind-mount the real
+/// Mount procfs on `<root>/proc`, sysfs read-only on
+/// `<root>/sys` (flatpak's bubblewrap binds `/sys/block`
+/// and friends from the root), and bind-mount the real
 /// device nodes over `<root>/dev/*` in a private mount
 /// namespace. The namespace is this helper's alone: the
 /// mounts never reach the engine or worker mount table and
@@ -1431,6 +1444,21 @@ fn mount_root_proc(root: &Path) -> Result<(), String> {
             "unsupported: mounting procfs on {} denied: {error}; \
              refusing instead of running without /proc",
             proc.display()
+        )
+    })?;
+    let sys = root.join("sys");
+    mount(
+        Some("sysfs"),
+        &sys,
+        Some("sysfs"),
+        MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+        None::<&str>,
+    )
+    .map_err(|error| {
+        format!(
+            "unsupported: mounting sysfs on {} denied: {error}; \
+             refusing instead of running without /sys",
+            sys.display()
         )
     })?;
     for name in DEV_NODES {

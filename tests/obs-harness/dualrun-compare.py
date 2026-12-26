@@ -88,7 +88,11 @@ source rpm's are relative source names), payload rows must
 parse as exact --dump rows whose mode, digest, size, rdev,
 owner, and symlink target agree with the file type, and a
 listed binary must be non-empty and a modelled name for
-its backend (_buildenv and _statistics everywhere;
+its backend (an rpm subpackage name need not carry the
+source prefix; its meta SOURCERPM naming the listed
+source rpm is the anchor, and %doc/%license log sections
+validate by packaging placement; _buildenv and
+_statistics everywhere;
 rpmlint.log, _ccache.tar, and _generated_buildreqs for
 rpm only, the last only for the genbuildreqs corpus
 package; makepkg.conf for arch; deb source/build
@@ -908,7 +912,7 @@ def pem_public_key_shape(content):
         return False
 
 
-def binary_name_ok(name, package, backend="rpm"):
+def binary_name_ok(name, package, backend="rpm", listed=None):
     """A modelled binary name for this snapshot package.
 
     Bookkeeping files are modelled only for their own
@@ -916,7 +920,12 @@ def binary_name_ok(name, package, backend="rpm"):
     genbuildreqs corpus package); otherwise the backend's
     own format artifact naming this package (or its split
     subpackage). A format artifact of another backend, or
-    another package, is unmodelled evidence.
+    another package, is unmodelled evidence. An rpm
+    subpackage name need not carry the source prefix
+    (%package -n libjq1): a binary rpm in the arm's own
+    listed set is modelled here and anchored in compare()
+    by its meta SOURCERPM naming the listed source rpm;
+    the source rpm itself always carries a main name.
     """
     if name in ("_buildenv", "_statistics"):
         return True
@@ -978,8 +987,12 @@ def binary_name_ok(name, package, backend="rpm"):
         if parsed is None:
             return False
         base = source_package(package)
-        return parsed["name"] == base or parsed["name"].startswith(
-            f"{base}-"
+        if parsed["src"]:
+            return parsed["name"] in main_package_names(package)
+        return (
+            parsed["name"] == base
+            or parsed["name"].startswith(f"{base}-")
+            or (listed is not None and name in listed)
         )
     if fmt == "deb":
         parsed = parse_deb_filename(name)
@@ -2276,7 +2289,7 @@ META_SHAPED_RE = re.compile(
         + ("CHANGELOG",)
         + META_SECTIONS
     )
-    + r")(?: |$)"
+    + r")(?:[ \t]|$)"
 )
 OWNER_RE = re.compile(r"[a-z_][a-z0-9_-]*")
 DIGEST_RE = re.compile(r"[0-9a-f]{64}")
@@ -2384,7 +2397,17 @@ LICENSE_IDS = {
     "0BSD", "AGPL-3.0-only", "AGPL-3.0-or-later", "Apache-2.0",
     "Artistic-2.0", "BSD-1-Clause", "BSD-2-Clause",
     "BSD-3-Clause", "BSD-3-Clause-Clear", "BSL-1.0",
-    "CC-BY-4.0", "CC-BY-SA-4.0", "CC0-1.0", "CDDL-1.0",
+    "CC-BY-1.0", "CC-BY-2.0", "CC-BY-2.5", "CC-BY-3.0",
+    "CC-BY-4.0", "CC-BY-NC-1.0", "CC-BY-NC-ND-1.0",
+    "CC-BY-NC-SA-1.0", "CC-BY-ND-1.0", "CC-BY-SA-1.0",
+    "CC-BY-NC-2.0", "CC-BY-NC-2.5", "CC-BY-NC-3.0",
+    "CC-BY-NC-4.0", "CC-BY-NC-ND-2.0", "CC-BY-NC-ND-2.5",
+    "CC-BY-NC-ND-3.0", "CC-BY-NC-ND-4.0",
+    "CC-BY-NC-SA-2.0", "CC-BY-NC-SA-2.5",
+    "CC-BY-NC-SA-3.0", "CC-BY-NC-SA-4.0",
+    "CC-BY-ND-2.0", "CC-BY-ND-2.5", "CC-BY-ND-3.0",
+    "CC-BY-ND-4.0", "CC-BY-SA-2.0", "CC-BY-SA-2.5",
+    "CC-BY-SA-3.0", "CC-BY-SA-4.0", "CC0-1.0", "CDDL-1.0",
     "CDDL-1.1", "CPL-1.0", "ECL-2.0", "EPL-1.0", "EPL-2.0",
     "EUPL-1.1", "EUPL-1.2", "GFDL-1.2-only",
     "GFDL-1.2-or-later", "GFDL-1.3-only", "GFDL-1.3-or-later",
@@ -2637,9 +2660,7 @@ def summary_ok(text):
         len(words) >= 2
         and sum(len(word) >= 2 for word in words) >= 2
         and all(
-            not token
-            or any(char.isalnum() for char in token)
-            or token in ("&", "+", "-")
+            punctuation_token_ok(token)
             for token in text.split(" ")
         )
     )
@@ -2656,6 +2677,14 @@ PROSE_PUNCT_TOKENS = {
     "/", "//", "/*", "*/", "#", ":", ";", "(", ")", "[",
     "]", "{", "}", ",", ".", "'", '"', "`", "~", "^", "%",
     "$", "@", "_", "\\",
+    # Unicode prose punctuation a real description carries
+    # as its own token (an em dash between clauses, curly
+    # quotes, a bullet): punctuation, not shaped garbage.
+    "\u2014", "\u2013", "\u2026", "\u2022", "\u00b7",
+    "\u2192", "\u00a7", "\u00d7", "\u00b1", "\u2264",
+    "\u2265", "\u2260", "\u2248", "\u2190", "\u2194",
+    "\u201c", "\u201d", "\u2018", "\u2019",
+    "\u00ab", "\u00bb",
 }
 SCRIPT_PUNCT_TOKENS = PROSE_PUNCT_TOKENS | {
     "&&", "||", ">>", "<<", ";;", ";;&", ";&", "[[", "]]",
@@ -2676,6 +2705,19 @@ def punctuation_token_ok(token, script=False):
     return token in allowed
 
 
+def free_text_line_ok(line):
+    """A free-text line: printable, with tab as the one
+    whitespace control a description, changelog, or
+    scriptlet body legitimately carries (indentation and
+    aligned columns). Every other control refuses, as in
+    printable_line; structured fields stay tab-free.
+    """
+    return all(
+        char == "\t" or (ord(char) >= 0x20 and ord(char) != 0x7F)
+        for char in line
+    )
+
+
 def text_block_ok(body, min_words):
     """A free-text block (description, changelog text) is
     text: every non-blank line carries alphanumeric content
@@ -2685,7 +2727,9 @@ def text_block_ok(body, min_words):
     shouted word, is not a description or a changelog."""
     words = 0
     for line in body:
-        if not printable_line(line) or META_SHAPED_RE.match(line):
+        if not free_text_line_ok(line) or META_SHAPED_RE.match(
+            line.lstrip()
+        ):
             return False
         stripped = line.strip()
         if not stripped:
@@ -2694,7 +2738,7 @@ def text_block_ok(body, min_words):
             continue
         if not any(char.isalnum() for char in stripped):
             return False
-        for token in stripped.split(" "):
+        for token in stripped.split():
             if not punctuation_token_ok(token):
                 return False
         words += len(re.findall(r"[A-Za-z]{2,}", stripped))
@@ -2758,13 +2802,23 @@ def dep_name_ok(name):
         return path_components_ok(name[1:].split("/"))
     if name.startswith("rpmlib("):
         return bool(re.fullmatch(r"rpmlib\([A-Za-z][A-Za-z0-9]*\)", name))
-    return bool(
-        re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9._+~^-]*"
-            r"(?:\([A-Za-z0-9._+~^-]*\))?"
-            r"(?:\([A-Za-z0-9]+\))?",
-            name,
-        )
+    if not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._+~^_-]*"
+        # A parenthesized capability carries its own
+        # namespace punctuation: perl(:MODULE_COMPAT_5.38.2),
+        # perl(File::Spec), mimehandler(application/pdf),
+        # golang(github.com/foo/bar), font(:lang=en),
+        # python3dist(foo[bar]), libfoo.so.1()(64bit).
+        r"(?:\([A-Za-z0-9._+~^:_/=@,[\]-]*\))?"
+        r"(?:\([A-Za-z0-9]+\))?",
+        name,
+    ):
+        return False
+    # A non-empty parenthesized namespace names something:
+    # perl(:), perl(_), and perl(...) are shaped garbage.
+    return all(
+        not inner or any(char.isalnum() for char in inner)
+        for inner in re.findall(r"\(([^()]*)\)", name)
     )
 
 
@@ -2840,8 +2894,16 @@ def meta_problems(text, filename, package, main_name=None):
     try:
         field(
             "NAME",
+            # A binary rpm's name is its filename's; whether
+            # it belongs to this build is the SOURCERPM
+            # anchor below, not a source-name prefix
+            # (%package -n libjq1 carries none). The source
+            # rpm itself carries a main name.
             lambda v: v == parsed_file["name"]
-            and binary_name_ok(filename, package),
+            and (
+                not parsed_file["src"]
+                or v in main_package_names(package)
+            ),
         )
         field("VERSION", lambda v: v == parsed_file["version"])
         field("RELEASE", lambda v: v == parsed_file["release"])
@@ -3125,7 +3187,9 @@ def script_line_ok(line):
     """One scriptlet body line is a script line: blank and
     shell-structure lines aside, it carries alphanumeric
     content and no shaped-punctuation token."""
-    if not printable_line(line) or META_SHAPED_RE.match(line):
+    if not free_text_line_ok(line) or META_SHAPED_RE.match(
+        line.lstrip()
+    ):
         return False
     stripped = line.strip()
     if not stripped or stripped in ("}", ")", ";;", "EOF"):
@@ -3134,7 +3198,7 @@ def script_line_ok(line):
         return False
     return all(
         punctuation_token_ok(token, script=True)
-        for token in stripped.split(" ")
+        for token in stripped.split()
     )
 
 
@@ -3328,8 +3392,12 @@ def payload_problems_and_rows(text, filename, package):
             or isconfig not in ("0", "1")
             or isdoc not in ("0", "1")
             or (isconfig == "1" and isdoc == "1")
-            or (isconfig == "1" and file_type != 0o100000)
-            or (isdoc == "1" and file_type not in (0o100000, 0o040000))
+            # A %config or %doc/%license symlink row carries
+            # the flag on the symlink type itself.
+            or (isconfig == "1"
+                and file_type not in (0o100000, 0o040000, 0o120000))
+            or (isdoc == "1"
+                and file_type not in (0o100000, 0o040000, 0o120000))
             or not target_ok
             or (
                 file_type == 0o100000
@@ -3430,7 +3498,8 @@ def payload_problems_and_rows(text, filename, package):
     return problems, rows
 
 
-def normalized_meta(text, filename, package, stamp=None):
+def normalized_meta(text, filename, package, stamp=None,
+                    own_names=None):
     """Meta text with the scheduler incarnation dropped.
 
     Only the modelled fields that carry the arm release
@@ -3462,13 +3531,25 @@ def normalized_meta(text, filename, package, stamp=None):
             if len(parts) == 4 and parts[0] in META_DEP_FIELDS:
                 dep_name = parts[1]
                 base = dep_name.split("(", 1)[0]
-                if base == "config" and dep_name.startswith(
-                    "config("
-                ):
-                    base = dep_name[len("config("):].split(")", 1)[0]
-                own = (
-                    base == source_package(package)
-                    or base.startswith(f"{source_package(package)}-")
+                # A capability wrapping an own name --
+                # config(name), python3dist(name) -- carries
+                # the arm EVR the same way the bare name does.
+                inner = (
+                    dep_name.split("(", 1)[1].split(")", 1)[0]
+                    if "(" in dep_name else ""
+                )
+                # Own-package dependency: a listed binary
+                # name of this arm (a non-prefixed subpackage
+                # included) or a source-prefixed subpackage
+                # name absent from the listed set (arch-
+                # excluded or deleted sibling); an external
+                # name at a coincidental EVR still diffs.
+                own = any(
+                    (own_names is not None and candidate in own_names)
+                    or candidate == source_package(package)
+                    or candidate.startswith(
+                        f"{source_package(package)}-")
+                    for candidate in (base, inner) if candidate
                 )
                 epoch, colon, evr = parts[3].rpartition(":")
                 if own and (parts[3] == own_evr or evr == own_evr):
@@ -4470,9 +4551,16 @@ LOG_SECTIONS = {
     "%clean": 6,
     "rmbuild": 7,
 }
+# %doc/%license run per subpackage during packaging, after
+# %install and interleaved with the Wrote lines: they repeat
+# (one per subpackage carrying docs) and carry no single
+# stage order, so they validate by placement -- after
+# %install, before %clean/rmbuild -- not by LOG_SECTIONS
+# order or uniqueness.
+PACKAGING_SECTIONS = {"%doc", "%license"}
 
 
-def rpm_log_markers(text, package, arm="engine"):
+def rpm_log_markers(text, package, arm="engine", listed=None):
     """(canonical stage markers, shape problems) for one log.
 
     Markers compare across arms; the sequence itself must
@@ -4524,7 +4612,8 @@ def rpm_log_markers(text, package, arm="engine"):
             section = re.search(r"Executing\((%?[A-Za-z0-9_]+)\):", line)
             wrote = re.search(r"^Wrote:\s+(\S+)$", line.strip())
             if section:
-                if section.group(1) in LOG_SECTIONS:
+                if section.group(1) in LOG_SECTIONS or \
+                        section.group(1) in PACKAGING_SECTIONS:
                     current_section = section.group(1)
                     marker(f"section {section.group(1)}")
                 else:
@@ -4559,9 +4648,9 @@ def rpm_log_markers(text, package, arm="engine"):
                             "%generate_buildrequires stage: "
                             f"{raw!r}"
                         )
-                elif binary_name_ok(basename, package) and basename.endswith(
-                    ".rpm"
-                ):
+                elif binary_name_ok(
+                    basename, package, listed=listed
+                ) and basename.endswith(".rpm"):
                     marker(f"wrote {basename}")
                 else:
                     problems.append(
@@ -4588,7 +4677,60 @@ def rpm_log_markers(text, package, arm="engine"):
             LOG_SECTIONS[name.split(" ", 1)[1]]
             for name in markers
             if name.startswith("section ")
+            and name.split(" ", 1)[1] in LOG_SECTIONS
         ]
+        packaging_at = [
+            index for index, name in enumerate(markers)
+            if name.startswith("section ")
+            and name.split(" ", 1)[1] in PACKAGING_SECTIONS
+        ]
+        for index in packaging_at:
+            before = [
+                name for name in markers[:index]
+                if name.startswith("section ")
+            ]
+            if "section %install" not in before or any(
+                name in ("section %clean", "section rmbuild")
+                for name in before
+            ) or (
+                # Packaging follows %check where the build
+                # runs one; a packaging section before it is
+                # not this build's stage sequence.
+                "section %check" in markers
+                and "section %check" not in before
+            ):
+                problems.append(
+                    "log packaging section is out of place: "
+                    f"{markers[index]!r}"
+                )
+        wrote_at = [
+            index for index, name in enumerate(markers)
+            if name.startswith("wrote ")
+        ]
+        if wrote_at and any(
+            index > max(wrote_at) for index in packaging_at
+        ):
+            # Packaging runs before the subpackage it
+            # documents is written; after the last Wrote
+            # line there is no subpackage left to package.
+            problems.append(
+                "log packaging section follows the last Wrote line"
+            )
+        if listed is not None:
+            # One %doc and one %license per subpackage at
+            # most: repeats past the listed binary count are
+            # shaped log evidence.
+            binaries = sum(
+                1 for name in listed
+                if (parse_rpm_filename(name) or {}).get("src")
+                is False
+            )
+            for section in PACKAGING_SECTIONS:
+                if markers.count(f"section {section}") > binaries:
+                    problems.append(
+                        f"log {section} sections exceed the "
+                        "listed binary rpms"
+                    )
         # That one repeated stock two-pass prefix is the
         # modelled two-stage shape; anything else
         # duplicated or out of order refuses.
@@ -4622,6 +4764,7 @@ def rpm_log_markers(text, package, arm="engine"):
             if any(
                 name.startswith("section ")
                 and name != "section rmbuild"
+                and name.split(" ", 1)[1] not in PACKAGING_SECTIONS
                 for name in markers[first_wrote:]
             ):
                 problems.append("log section markers follow Wrote")
@@ -4760,9 +4903,10 @@ def format_log_markers(text, package, backend):
     return markers, problems
 
 
-def log_markers(text, package, backend="rpm", arm="engine"):
+def log_markers(text, package, backend="rpm", arm="engine",
+                listed=None):
     if backend == "rpm":
-        return rpm_log_markers(text, package, arm)
+        return rpm_log_markers(text, package, arm, listed)
     return format_log_markers(text, package, backend)
 
 
@@ -6519,7 +6663,8 @@ def compare(
         arm_package = snap["result"].get("package") or package
         for name in snap["binaries"]:
             if safe_binary_name(name) and not binary_name_ok(
-                name, arm_package, backend
+                name, arm_package, backend,
+                listed=set(snap["binaries"]),
             ):
                 diffs.append(
                     f"{label} binary name is not modelled evidence "
@@ -6533,6 +6678,11 @@ def compare(
     # identical in both arms are broken evidence, not parity.
     selected_main = {}
     sourcerpm_refs = {"stock": set(), "engine": set()}
+    # (binary, sourcerpm) for binary rpms whose name carries
+    # no source prefix: their belonging to this build is
+    # anchored only by the meta SOURCERPM naming a listed
+    # source rpm, checked after the meta pass.
+    unprefixed_refs = {"stock": [], "engine": []}
     for label, snap in (("stock", stock), ("engine", engine)):
         arm_package = snap["result"].get("package") or package
         variants = main_name_variants(arm_package, snap["binaries"])
@@ -6613,14 +6763,22 @@ def compare(
                         continue
                     raw = raw_names[label]
                     if kind == "meta":
+                        raw_parsed = parse_rpm_filename(raw)
+                        base = source_package(package)
                         for line in texts[label].splitlines():
                             if line.startswith("SOURCERPM "):
-                                ref = parse_rpm_filename(
-                                    line[len("SOURCERPM "):]
-                                )
+                                ref_name = line[len("SOURCERPM "):]
+                                ref = parse_rpm_filename(ref_name)
                                 if ref is not None and ref["name"] in \
                                         main_package_names(package):
                                     sourcerpm_refs[label].add(ref["name"])
+                                if raw_parsed is not None and \
+                                        not raw_parsed["src"] and \
+                                        raw_parsed["name"] != base and \
+                                        not raw_parsed["name"].startswith(
+                                            f"{base}-"):
+                                    unprefixed_refs[label].append(
+                                        (raw, ref_name))
                     problems, value = EVIDENCE_VALIDATORS[kind](
                         texts[label], raw, package,
                         selected_main[label],
@@ -6633,7 +6791,13 @@ def compare(
                     stamp = buildenv_by_label[label][1]
                     parsed[label] = (
                         normalized_meta(
-                            value, raw, package, stamp)
+                            value, raw, package, stamp,
+                            own_names={
+                                parse_rpm_filename(name)["name"]
+                                for name in snap["binaries"]
+                                if parse_rpm_filename(name)
+                                is not None
+                            })
                         if kind == "meta"
                         else normalized_payload_rows(
                             value, raw, package, stamp
@@ -6769,6 +6933,13 @@ def compare(
                     f"artifact content differs for {identity!r}"
                 )
 
+    for label, snap in (("stock", stock), ("engine", engine)):
+        for raw, ref_name in unprefixed_refs[label]:
+            if ref_name not in snap["binaries"]:
+                diffs.append(
+                    f"{label} binary rpm {raw!r} SOURCERPM "
+                    f"{ref_name!r} is not a listed source rpm"
+                )
     for label in ("stock", "engine"):
         if len(sourcerpm_refs[label]) > 1:
             diffs.append(
@@ -6808,8 +6979,11 @@ def compare(
         )
 
     smarkers, s_log_problems = log_markers(
-        stock["log.txt"], package, backend, "stock")
-    emarkers, e_log_problems = log_markers(engine["log.txt"], package, backend)
+        stock["log.txt"], package, backend, "stock",
+        listed=set(stock["binaries"]))
+    emarkers, e_log_problems = log_markers(
+        engine["log.txt"], package, backend,
+        listed=set(engine["binaries"]))
     for problem in s_log_problems:
         diffs.append(f"stock {problem}")
     for problem in e_log_problems:

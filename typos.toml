@@ -17,6 +17,8 @@ wronly = "wronly"
 ist = "ist"
 # Bash OPTIND name split by a glob char class in a test spelling.
 optin = "optin"
+# SPDX license element (CC-BY-NC-ND: NoDerivatives).
+nd = "nd"
 
 [files]
 # Carried copy of the Leap 16.0 project config; spelling is upstream.

@@ -3777,9 +3777,12 @@ for name, overrides, text in (
     ("binary-name-garbage-rpm",
      {"binaries": BINARIES + ["???.rpm"]},
      "binary name is not modelled"),
+    # A listed rpm whose meta does not name it is broken
+    # evidence; a coherent non-prefixed subpackage is the
+    # real shape pinned clean below, anchored by SOURCERPM.
     ("binary-other-package-rpm",
      {"binaries": BINARIES + ["other-1.0-1.noarch.rpm"]},
-     "binary name is not modelled"),
+     "meta NAME value is implausible"),
     ("binary-other-note",
      {"binaries": BINARIES + ["OTHER-note.txt"],
       "other": {"OTHER-note.txt": "note\n"}},
@@ -4202,6 +4205,202 @@ run_case(
         "payload_by_name": {
             "buildcrab-hello-1.0-1.noarch.rpm": symlink_payload}},
 )
+
+# Real Factory shapes: non-prefixed subpackages anchored by
+# SOURCERPM, %doc/%license packaging sections interleaved
+# with Wrote lines, scriptlet tab indentation, a compound
+# CC-BY-3.0 license, a perl(:MODULE_COMPAT_) requires, an
+# em-dash description, and doc/config symlink payload rows.
+lib_name = "libhello1-1.0-1.noarch.rpm"
+lib_meta = META.replace(
+    "NAME buildcrab-hello", "NAME libhello1"
+).replace(
+    "DESCRIPTION\nTiny hello package for the harness corpus.\n",
+    "DESCRIPTION\nA lightweight library \u2014 the shared part.\n"
+    "\tIndented detail line for the library.\n",
+).replace(
+    "LICENSE MIT", "LICENSE CC-BY-3.0 AND MIT"
+).replace(
+    "REQUIRES rpmlib(CompressedFileNames)",
+    "REQUIRES perl(:MODULE_COMPAT_5.38.2) 16384\n"
+    "REQUIRES rpmlib(CompressedFileNames)",
+).replace(
+    "PROVIDES buildcrab-hello 8 1.0-1",
+    "PROVIDES libhello1 8 1.0-1",
+).replace(
+    "SCRIPTS\n",
+    "SCRIPTS\n"
+    "postinstall scriptlet (using /bin/sh):\n"
+    "\t/usr/sbin/ldconfig\n",
+)
+lib_payload = (
+    "/etc/hello.conf 15 1766000000 " + "0" * 64
+    + " 0120777 root root 1 0 0 hello.conf.real\n"
+    "/usr/lib64/libhello.so.1 15 1766000000 " + "0" * 64
+    + " 0120777 root root 0 0 0 libhello.so.1.0\n"
+    "/usr/lib64/libhello.so.1.0 24 1766000000 " + "a" * 64
+    + " 0100644 root root 0 0 0 X\n"
+    "/usr/share/doc/packages/libhello1/README 15 1766000000 "
+    + "0" * 64
+    + " 0120777 root root 0 1 0 ../hello/README\n"
+)
+real_log = LOG.replace(
+    "[    5s] Wrote: /usr/src/packages/SRPMS/"
+    "buildcrab-hello-1.0-1.src.rpm\n",
+    "[    5s] Executing(%doc): /bin/sh -e /var/tmp/rpm-tmp.4\n"
+    "[    5s] Wrote: /usr/src/packages/RPMS/noarch/" + lib_name + "\n"
+    "[    5s] Executing(%license): /bin/sh -e /var/tmp/rpm-tmp.5\n"
+    "[    5s] Executing(%doc): /bin/sh -e /var/tmp/rpm-tmp.6\n"
+    "[    5s] Wrote: /usr/src/packages/SRPMS/"
+    "buildcrab-hello-1.0-1.src.rpm\n",
+)
+real_shape = {
+    "binaries": BINARIES + [lib_name],
+    "log": real_log,
+    "meta_by_name": {lib_name: lib_meta},
+    "payload_by_name": {lib_name: lib_payload},
+}
+run_case(
+    "real-rpm-shapes-clean", dict(real_shape), True,
+    stock_overrides=dict(real_shape),
+)
+# The same subpackage with its SOURCERPM naming a source rpm
+# the arm does not list is unanchored foreign evidence.
+unanchored = {
+    **real_shape,
+    "binaries": [b for b in real_shape["binaries"]
+                 if not b.endswith(".src.rpm")],
+    "log": real_log.replace(
+        "[    5s] Wrote: /usr/src/packages/SRPMS/"
+        "buildcrab-hello-1.0-1.src.rpm\n", ""),
+}
+run_case(
+    "real-subpackage-unanchored", unanchored, False,
+    "is not a listed source rpm",
+    stock_overrides=unanchored,
+)
+# Packaging sections outside packaging placement refuse.
+for name, log in (
+    ("doc-section-before-install",
+     real_log.replace(
+         "[    4s] Executing(%install)",
+         "[    3s] Executing(%doc): /bin/sh -e /var/tmp/rpm-tmp.9\n"
+         "[    4s] Executing(%install)")),
+    ("doc-section-before-check",
+     real_log.replace(
+         "[    5s] Executing(%doc)",
+         "[    5s] Executing(%check): /bin/sh -e /var/tmp/rpm-tmp.9\n"
+         "[    5s] Executing(%doc)", 1).replace(
+         "[    4s] Executing(%install): /bin/sh -e /var/tmp/rpm-tmp.3\n",
+         "[    4s] Executing(%install): /bin/sh -e /var/tmp/rpm-tmp.3\n"
+         "[    4s] Executing(%doc): /bin/sh -e /var/tmp/rpm-tmp.10\n")),
+    ("license-section-after-clean",
+     real_log.replace(
+         "[    6s] finished",
+         "[    6s] Executing(%clean): /bin/sh -e /var/tmp/rpm-tmp.7\n"
+         "[    6s] Executing(%license): /bin/sh -e /var/tmp/rpm-tmp.8\n"
+         "[    6s] finished")),
+):
+    overrides = {**real_shape, "log": log}
+    run_case(
+        name, overrides, False,
+        "packaging section is out of place",
+        stock_overrides=overrides,
+    )
+# Unit pins for the widened domains and their bounds.
+assert compare_mod.license_ok("CC-BY-3.0 AND MIT")
+assert compare_mod.license_ok("(CC-BY-SA-3.0 OR MIT)")
+assert not compare_mod.license_ok("CC-BY-3.0 AND ShapedWord")
+assert compare_mod.dep_name_ok("perl(:MODULE_COMPAT_5.38.2)")
+assert compare_mod.dep_name_ok("perl(File::Spec)")
+assert not compare_mod.dep_name_ok("perl(:MODULE COMPAT)")
+assert compare_mod.script_line_ok("\t/usr/sbin/ldconfig")
+assert not compare_mod.script_line_ok("\x01/usr/sbin/ldconfig")
+assert compare_mod.text_block_ok(
+    ["A lightweight processor \u2014 like sed for data."], 3)
+assert not compare_mod.text_block_ok(
+    ["A lightweight processor ?? like sed for data."], 3)
+assert compare_mod.license_ok("CC-BY-NC-SA-4.0")
+assert compare_mod.license_ok("CC-BY-2.5")
+assert compare_mod.dep_name_ok("mimehandler(application/pdf)")
+assert compare_mod.dep_name_ok("golang(github.com/foo/bar)")
+assert compare_mod.dep_name_ok("font(:lang=en)")
+assert compare_mod.dep_name_ok("python3dist(foo[bar])")
+assert not compare_mod.dep_name_ok("perl(:)")
+assert not compare_mod.dep_name_ok("perl(_)")
+assert not compare_mod.dep_name_ok("perl(...)")
+assert compare_mod.summary_ok("A processor \u2014 like sed")
+assert not compare_mod.text_block_ok(
+    ["Real description text here.", "\tLICENSE MIT"], 3)
+assert not compare_mod.script_line_ok("\tLICENSE MIT")
+# A stamped own dependency normalizes by listed non-prefixed
+# name and by source prefix for an unlisted sibling alike.
+stamped_meta = (
+    "RELEASE 2.1\n"
+    "REQUIRES libhello1 8 1.0-2.1\n"
+    "REQUIRES buildcrab-hello-devel 8 1.0-2.1\n"
+    "REQUIRES external 8 1.0-2.1\n"
+)
+normalized = compare_mod.normalized_meta(
+    stamped_meta, "libhello1-1.0-2.1.noarch.rpm",
+    "buildcrab-hello", stamp="2.1", own_names={"libhello1"})
+assert "REQUIRES libhello1 8 1.0-incarnation" in normalized
+assert "REQUIRES buildcrab-hello-devel 8 1.0-incarnation" in normalized
+assert "REQUIRES external 8 1.0-2.1" in normalized
+assert compare_mod.license_ok("CC-BY-NC-ND-1.0")
+assert compare_mod.dep_name_ok("npm(@babel/core)")
+assert compare_mod.dep_name_ok("python3dist(foo[bar,baz])")
+assert not compare_mod.text_block_ok(
+    ["Real description text here.", "LICENSE\tMIT"], 3)
+assert not compare_mod.text_block_ok(
+    ["Real description text here.", "\u00a0LICENSE MIT"], 3)
+# The buildinfo dep validator models the same capability
+# domain as the meta REQUIRES validator.
+import obs_model as _obs_model
+assert _obs_model._dep_name_ok("perl(:MODULE_COMPAT_5.38.2)")
+assert _obs_model._dep_name_ok("npm(@babel/core)")
+assert not _obs_model._dep_name_ok("perl(:)")
+# A %config directory payload row parses; a %config fifo
+# row still refuses.
+_config_dir = (
+    "/etc/hello.d 0 1766000000 " + "0" * 64
+    + " 040755 root root 1 0 0 X\n"
+    "/usr/bin/hello 3 1766000000 " + "a" * 64
+    + " 0100755 root root 0 0 0 X\n"
+)
+assert not compare_mod.payload_problems_and_rows(
+    _config_dir, "buildcrab-hello-1.0-1.noarch.rpm",
+    "buildcrab-hello")[0]
+assert compare_mod.payload_problems_and_rows(
+    _config_dir.replace("040755", "010644"),
+    "buildcrab-hello-1.0-1.noarch.rpm", "buildcrab-hello")[0]
+# Packaging repeats bound by the listed binary count, and a
+# packaging section after the last Wrote line refuses.
+_repeat_log = real_log.replace(
+    "[    5s] Executing(%license)",
+    "[    5s] Executing(%doc): /bin/sh -e /var/tmp/rpm-tmp.11\n"
+    "[    5s] Executing(%doc): /bin/sh -e /var/tmp/rpm-tmp.12\n"
+    "[    5s] Executing(%license)")
+_markers, _problems = compare_mod.rpm_log_markers(
+    _repeat_log, "buildcrab-hello",
+    listed=set(real_shape["binaries"]))
+assert any("exceed the listed binary" in p for p in _problems), _problems
+_after_log = real_log.replace(
+    "[    6s] finished",
+    "[    6s] Executing(%doc): /bin/sh -e /var/tmp/rpm-tmp.13\n"
+    "[    6s] finished")
+_markers, _problems = compare_mod.rpm_log_markers(
+    _after_log, "buildcrab-hello",
+    listed=set(real_shape["binaries"]))
+assert any("follows the last Wrote" in p for p in _problems), _problems
+# A stamped capability wrapping an own name normalizes.
+_wrapped = compare_mod.normalized_meta(
+    "RELEASE 2.1\nREQUIRES python3dist(buildcrab-hello) 8 1.0-2.1\n"
+    "REQUIRES python3dist(external) 8 1.0-2.1\n",
+    "buildcrab-hello-1.0-2.1.noarch.rpm", "buildcrab-hello",
+    stamp="2.1", own_names={"buildcrab-hello"})
+assert "python3dist(buildcrab-hello) 8 1.0-incarnation" in _wrapped
+assert "python3dist(external) 8 1.0-2.1" in _wrapped
 
 # Presence is modelled on the success shape: absence
 # identical in both arms (no binary rpm, a subpackage-only
@@ -5734,7 +5933,7 @@ for name, overrides, text in (
             "/x 3 1766000000 " + "a" * 64
             + " 0100644 !!! ??? 0 0 0 X\n",
             "/x 0 1766000000 " + "0" * 64
-            + " 0040755 root root 0 0 0 X\n",
+            + " 040755 root root 0 0 0 X\n",
             "/x 3 1766000000 " + "a" * 64
             + " 0100644 root root 0 0 0 /target\n",
         ))

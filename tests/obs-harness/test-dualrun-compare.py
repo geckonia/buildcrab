@@ -7028,6 +7028,19 @@ try:
     finally:
         compare_mod.MAX_SOURCE_TARBALL_EXPANDED_BYTES = saved
     assert rows is None and "expands over" in problem, problem
+    # The deb wanted-member reader bounds the same whole
+    # decompressed stream: the 8192-byte PAX comment on a
+    # one-byte wanted member expands over a 4096 bound
+    # even though regular-file sizes are tiny.
+    saved = compare_mod.MAX_SOURCE_TARBALL_EXPANDED_BYTES
+    compare_mod.MAX_SOURCE_TARBALL_EXPANDED_BYTES = 4096
+    try:
+        found, problem = compare_mod._tar_wanted_members(
+            pax.read_bytes(), {"top/hello.txt"})
+    finally:
+        compare_mod.MAX_SOURCE_TARBALL_EXPANDED_BYTES = saved
+    assert found is None and "expands over" in problem, \
+        (found, problem)
     # A PAX global path counts once in the stream but is
     # retained per member row: cumulative retained names
     # bound the amplification.
@@ -8275,6 +8288,22 @@ try:
     assert [row[0] for row in rows] == [
         "debian/changelog", "debian/control",
         "debian/source/format"], rows
+    # The waiver is the generated gzip artifact only: the
+    # same appended duplicates in a rebuilt xz/bz2 debian
+    # tarball refuse instead of modelling last-wins.
+    for ext, mode in (("xz", "w:xz"), ("bz2", "w:bz2")):
+        rebuilt = tmp / f"foo_1.0-2+6.2.debian.tar.{ext}"
+        rebuilt.write_bytes(transform_tar_bytes([
+            ("debian/", None),
+            ("debian/changelog", b"junk\n"),
+            ("debian/source/format", b"junk\n"),
+            ("debian/control", b"Source: foo\n"),
+            ("debian/changelog", stock_changelog.encode()),
+            ("debian/source/format", b"3.0 (quilt)\n"),
+        ], mode=mode))
+        rows, problem = compare_mod.source_tarball_rows(
+            rebuilt, rebuilt.name, "6.2")
+        assert rows is None and problem, (ext, rows, problem)
     dup = tmp / "foo_1.0-2+6.2.debian.tar.gz"
     dup.write_bytes(transform_tar_bytes([
         ("debian/changelog", b"x\n"),

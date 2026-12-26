@@ -10519,6 +10519,12 @@ mod tests {
         assert_eq!(steps[2].command.program(), "chroot");
         assert!(!steps[0].sys_chroot && !steps[1].sys_chroot);
         assert!(steps[2].sys_chroot);
+        // Preinstall tar extraction is Prepare (payload
+        // only, no proc/sys mount in the executor); the
+        // pacman.conf repair and transaction are Bulk.
+        assert_eq!(steps[0].phase, Some(InstallPhase::Prepare));
+        assert_eq!(steps[1].phase, Some(InstallPhase::Bulk));
+        assert_eq!(steps[2].phase, Some(InstallPhase::Bulk));
         let rendered: Vec<String> = steps
             .iter()
             .flat_map(|step| step.command.args().iter().map(ToString::to_string))

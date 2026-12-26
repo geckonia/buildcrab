@@ -5940,18 +5940,36 @@ def _tar_wanted_members(tar_bytes, wanted):
     """
     found = {}
     count = 0
-    expanded = 0
+    metadata = 0
+    # The expanded bound wraps the whole decompressed
+    # stream, extended/pax/longname headers included,
+    # exactly as source_tarball_rows bounds it: counting
+    # regular-file sizes alone leaves header expansion
+    # uncounted.
+    bounded = _BoundedDecompressedReader(
+        _decompressed_source_stream(io.BytesIO(tar_bytes)),
+        MAX_SOURCE_TARBALL_EXPANDED_BYTES,
+    )
     try:
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes),
-                          mode="r:*") as archive:
+        with tarfile.open(fileobj=bounded,
+                          mode="r|") as archive:
             for member in archive:
                 count += 1
                 if count > MAX_SOURCE_TARBALL_MEMBERS:
                     return None, "deb tar carries too many members"
-                if member.isfile():
-                    expanded += member.size
-                    if expanded > MAX_SOURCE_TARBALL_EXPANDED_BYTES:
-                        return None, "deb tar expands over the bound"
+                # Applied extended-header metadata is
+                # retained per member by tarfile, as in
+                # source_tarball_rows.
+                metadata += sum(
+                    512
+                    + len(key.encode("utf-8", "surrogatepass"))
+                    + len(value.encode(
+                        "utf-8", "surrogatepass"))
+                    for key, value
+                    in member.pax_headers.items())
+                if metadata > MAX_EVIDENCE_BYTES:
+                    return None, \
+                        "deb tar metadata is over the bound"
                 name = member.name
                 while name.startswith("./"):
                     name = name[2:]
@@ -5973,6 +5991,12 @@ def _tar_wanted_members(tar_bytes, wanted):
                 if len(content) != member.size:
                     return None, f"deb tar member {name!r} truncated"
                 found[name] = content
+            if bounded.last_block != b"\x00" * 512:
+                raise ValueError(
+                    "archive ends at an invalid header block")
+            bounded.drain()
+    except _SourceTarballExpandedTooLarge:
+        return None, "deb tar expands over the bound"
     except (OSError, ValueError, EOFError, OverflowError,
             RecursionError, tarfile.TarError, lzma.LZMAError,
             zlib.error) as error:
@@ -6818,6 +6842,12 @@ def source_tarball_rows(path, name=None, stamp=None):
             bookkeeping = parse_deb_bookkeeping_name(name)
             debian_mode = bookkeeping is not None \
                 and bookkeeping[0] == "debian"
+            # Stock appends to the generated gzip debian
+            # tarball only; a rebuilt .debian.tar.xz/.bz2
+            # carrying duplicate changelog/format entries
+            # is malformed evidence, never last-wins.
+            appended_waiver = debian_mode \
+                and bookkeeping[4] == ".debian.tar.gz"
             changelog_stamp = None
             changelog_package = None
             changelog_base = None
@@ -6993,14 +7023,15 @@ def source_tarball_rows(path, name=None, stamp=None):
                         # Stock appends the stamped
                         # debian/changelog and
                         # debian/source/format to the
-                        # generated debian tarball after the
+                        # generated .debian.tar.gz after the
                         # FILES-TAR entries, so those two
-                        # exact names may repeat in a debian
-                        # tarball; the appended (last) row
-                        # wins below. Every other duplicate
-                        # stays conflicting evidence.
+                        # exact names may repeat there; the
+                        # appended (last) row wins below.
+                        # Every other duplicate, in any
+                        # other compression included, stays
+                        # conflicting evidence.
                         appended_duplicate = (
-                            debian_mode
+                            appended_waiver
                             and name in ("debian/changelog",
                                          "debian/source/format")
                             and member.isfile()
@@ -7297,7 +7328,7 @@ def source_tarball_rows(path, name=None, stamp=None):
                     return None, (
                         "source tarball carries no payload "
                         "entries below its top directory")
-                if debian_mode:
+                if appended_waiver:
                     # Appended stamped changelog/format
                     # rows win over the FILES-TAR rows
                     # they repeat (see appended_duplicate).

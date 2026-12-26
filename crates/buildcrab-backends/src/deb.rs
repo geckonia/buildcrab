@@ -390,8 +390,6 @@ fn parse_debian_version(version: &str) -> Option<debversion::Version> {
     modelled.then_some(parsed)
 }
 
-/// The version without its epoch, as dpkg-source names the
-/// tarball and dpkg names the binary packages.
 /// Whether `version` is a modelled Debian version, by the
 /// same narrowed `debversion` judging declaration uses.
 /// Shared with the `.changes` converter.
@@ -399,6 +397,8 @@ pub fn valid_debian_version(version: &str) -> bool {
     parse_debian_version(version).is_some()
 }
 
+/// The version without its epoch, as dpkg-source names the
+/// tarball and dpkg names the binary packages.
 fn version_without_epoch(version: &str) -> Option<String> {
     let parsed = parse_debian_version(version)?;
     Some(match &parsed.debian_revision {
@@ -4537,6 +4537,12 @@ mod tests {
         // chroot into the root for theirs.
         assert!(!steps[0].sys_chroot);
         assert!(steps[1].sys_chroot && steps[2].sys_chroot);
+        // Preinstall extraction is Prepare (payload only,
+        // no proc/sys mount in the executor); the install
+        // transaction is Bulk and configure Finalize.
+        assert_eq!(steps[0].phase, Some(InstallPhase::Prepare));
+        assert_eq!(steps[1].phase, Some(InstallPhase::Bulk));
+        assert_eq!(steps[2].phase, Some(InstallPhase::Finalize));
         for step in steps {
             assert_eq!(step.workdir, None);
             assert_eq!(step.effective_workdir().as_str(), "/");
@@ -5781,7 +5787,7 @@ mod tests {
             .unwrap();
         let step = &plan.build_steps()[1];
         assert_eq!(step.id, "deb-obscpio-overlay");
-        let mut args = step.command.resolved_args("/").unwrap();
+        let args = step.command.resolved_args("/").unwrap();
         let archive_at = args
             .iter()
             .position(|arg| arg.ends_with("debian.obscpio"))
@@ -5798,8 +5804,11 @@ mod tests {
         // with no cpio on PATH the step reaches the
         // named-tool refusal, so every guard check passed
         // against a base tree carrying only `debian/`.
-        #[cfg(unix)]
+        // Linux-only: the guard argv is sized against the
+        // Linux ARG_MAX the build root runs under.
+        #[cfg(target_os = "linux")]
         {
+            let mut args = args.clone();
             let archive = dir.join("debian.obscpio");
             for arg in &mut args {
                 if arg.ends_with("debian.obscpio") {
@@ -5848,7 +5857,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    // Linux-only: runs the build-root script on the
+    // test host (GNU date/cpio spellings).
+    #[cfg(target_os = "linux")]
     #[test]
     fn obscpio_overlay_destination_guarded() {
         // The overlay replaces regular base files and creates
@@ -5955,7 +5966,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    // Linux-only: runs the build-root script on the
+    // test host (GNU date/cpio spellings).
+    #[cfg(target_os = "linux")]
     #[test]
     fn obscpio_overlay_dash_component_guarded() {
         // A judged `-` component is an ordinary directory
@@ -7223,6 +7236,9 @@ mod tests {
         }
     }
 
+    // The tab-name case below is unix-only, so `cases`
+    // is only mutated there.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     #[test]
     fn debtransform_refusals_name_the_construct() {
         // Unknown transform field, obscpio overlay, ambiguous
@@ -7231,7 +7247,7 @@ mod tests {
         // release, a non-transform format, and a control
         // source mismatch all refuse naming the construct.
         type Case<'a> = (String, Vec<(&'a str, &'a str)>, &'a str);
-        let cases: Vec<Case<'_>> =
+        let mut cases: Vec<Case<'_>> =
             vec![
             (
                 TRANSFORM_DSC.replace(
@@ -7328,15 +7344,18 @@ mod tests {
                 ],
                 "DEBTRANSFORM-FILES-TAR lists no files",
             ),
-            (
-                TRANSFORM_DSC.replace("DEBTRANSFORM-TAR: hello-1.0.tar.gz\n", ""),
-                vec![
-                    ("go\tbar.tar.gz", "opaque"),
-                    ("debian.control", TRANSFORM_CONTROL),
-                ],
-                "control characters or leading dash",
-            ),
         ];
+        // A tab in a file name cannot be created on
+        // Windows; the refusal itself is platform-free.
+        #[cfg(unix)]
+        cases.push((
+            TRANSFORM_DSC.replace("DEBTRANSFORM-TAR: hello-1.0.tar.gz\n", ""),
+            vec![
+                ("go\tbar.tar.gz", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+            ],
+            "control characters or leading dash",
+        ));
         for (dsc, files, needle) in cases {
             let (dir, request) = transform_fixture(&dsc, &files);
             let error = DebBackend::new().declare(&request).unwrap_err();
@@ -7350,7 +7369,7 @@ mod tests {
     /// `dpkg-parsechangelog` stubbed to the two fields the
     /// script reads back (the build root carries the real
     /// tool; the test host may not).
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn run_transform(
         dsc: &str,
         files: &[(&str, &str)],
@@ -7361,6 +7380,7 @@ mod tests {
         run_transform_inner(dsc, files, tarball, orig_files, orig_links, false, None)
     }
 
+    #[cfg(target_os = "linux")]
     fn run_transform_inner(
         dsc: &str,
         files: &[(&str, &str)],
@@ -7451,7 +7471,7 @@ mod tests {
         (dir, output)
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn gunzip(path: &Path) -> String {
         let output = std::process::Command::new("gzip")
             .arg("-dc")
@@ -7462,7 +7482,9 @@ mod tests {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    #[cfg(unix)]
+    // Linux-only: runs the build-root script on the
+    // test host (GNU date/cpio spellings).
+    #[cfg(target_os = "linux")]
     #[test]
     fn debtransform_diff_creates_truncates_and_keeps_patch_body() {
         // The canonical diff shape: the orig tarball carries
@@ -7552,7 +7574,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    // Linux-only: runs the build-root script on the
+    // test host (GNU date/cpio spellings).
+    #[cfg(target_os = "linux")]
     #[test]
     fn debtransform_quilt_seeds_orig_debian_and_carries_glob_files() {
         // Quilt extraction removes the orig debian/ tree, so
@@ -7633,7 +7657,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    // Linux-only: runs the build-root script on the
+    // test host (GNU date/cpio spellings).
+    #[cfg(target_os = "linux")]
     #[test]
     fn debtransform_script_refusals_name_the_construct() {
         // A newly created empty file is unrepresentable in a
@@ -8337,7 +8363,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    // Linux-only: runs the build-root script on the
+    // test host (GNU date/cpio spellings).
+    #[cfg(target_os = "linux")]
     #[test]
     fn debtransform_non_utf8_debian_sibling_refused() {
         // A `debian.*` sibling whose name is not UTF-8 cannot
@@ -8393,7 +8421,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    // Linux-only: runs the build-root script on the
+    // test host (GNU date/cpio spellings).
+    #[cfg(target_os = "linux")]
     #[test]
     fn debtransform_plain_tar_orig_converts_to_gzip() {
         // A plain .tar upstream archive converts to the
@@ -8436,7 +8466,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    // Linux-only: runs the build-root script on the
+    // test host (GNU date/cpio spellings).
+    #[cfg(target_os = "linux")]
     #[test]
     fn debtransform_script_corrupt_archive_and_leading_blank_changelog() {
         // A compressed source archive whose stream is corrupt
@@ -8488,7 +8520,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    // Linux-only: runs the build-root script on the
+    // test host (GNU date/cpio spellings).
+    #[cfg(target_os = "linux")]
     #[test]
     fn debtransform_obscpio_unpacks_into_staging() {
         // A judged debian.obscpio beside a template is a

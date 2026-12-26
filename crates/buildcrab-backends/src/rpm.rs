@@ -3108,6 +3108,17 @@ stray prose
             .unwrap();
         let steps = plan.install().steps();
         assert_eq!(steps.len(), 2);
+        // The preinstall bootstrap is Prepare (payload
+        // only, no proc/sys mount in the executor); the
+        // cumulated transaction is Bulk.
+        assert_eq!(
+            steps[0].phase,
+            Some(buildcrab_core::install::InstallPhase::Prepare)
+        );
+        assert_eq!(
+            steps[1].phase,
+            Some(buildcrab_core::install::InstallPhase::Bulk)
+        );
         // Only the supported emulation pair installs with
         // --ignorearch; this x86_64 request never does,
         // whatever the host.

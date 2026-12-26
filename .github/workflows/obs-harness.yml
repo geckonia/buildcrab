@@ -67,7 +67,7 @@ jobs:
             variant: tumbleweed
             label: apk
             unit: false
-            evidence: ""
+            evidence: python3
     name: obs-harness (${{ matrix.label }})
     runs-on: ubuntu-latest
     # Quick smoke budget: provision, download-on-demand fetch,
@@ -143,10 +143,14 @@ jobs:
           shellcheck tests/obs-harness/*.sh
           python3 tests/obs-harness/corpus/deb/make-dsc.py --check
           python3 tests/obs-harness/corpus/arch/check-srcinfo.py --check
+          python3 tests/obs-harness/corpus/apk/check-sha512sums.py --check
       # Snapshot evidence tools per backend: rpm queries
       # plus zstd for binary rpm payload verification,
       # zstd for .pkg.tar.zst (and zstd-compressed .deb
-      # members), flatpak+ostree for bundle import.
+      # members), flatpak+ostree for bundle import, and
+      # python3 for apk (concatenated gzip tars, read by
+      # the snapshot extractor with the standard library;
+      # no external apk tool is shelled to).
       - name: Install evidence tools
         timeout-minutes: 5
         run: |

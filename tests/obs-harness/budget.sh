@@ -18,6 +18,16 @@
 # the remaining aggregate budget, and diagnostics draw from
 # the same remaining budget instead of a fixed allowance
 # after it.
+#
+# A wait loop also sets BUDGET_WAIT_DEADLINE to its own
+# deadline (a SECONDS value from budget_deadline; local in a
+# function, unset after a top-level loop). Bounded calls
+# inside the wait then clamp to the earlier of their per-call
+# cap, the aggregate budget, and the time left to that wait
+# deadline, so a probe starting near the deadline never gets
+# a fresh cap past it. Diagnostics after a wait clear it and
+# draw from the aggregate budget only. It is never exported:
+# a child script sets its own wait deadlines.
 # shellcheck shell=bash
 
 # A week: far above every tier budget (full is 5400s), far
@@ -52,6 +62,9 @@ budget_deadline_epoch_valid() {
 
 budget_init() {
     # $1 = default budget seconds when no deadline is inherited.
+    # An inherited wait deadline is not this run's wait; only
+    # wait loops below set it.
+    unset BUDGET_WAIT_DEADLINE
     if [ -n "${HARNESS_DEADLINE_EPOCH:-}" ]; then
         budget_deadline_epoch_valid || return 1
         # An inherited deadline further out than the maximum
@@ -80,18 +93,44 @@ budget_remaining() {
     echo $(( HARNESS_DEADLINE_EPOCH - $(date +%s) ))
 }
 
+budget_wait_remaining() {
+    # Prints the seconds left to BUDGET_WAIT_DEADLINE, empty
+    # when no wait deadline is set; may be negative. Refuses
+    # (no output) on a malformed deadline rather than
+    # computing a wrapped remainder.
+    if [ -z "${BUDGET_WAIT_DEADLINE:-}" ]; then
+        return 0
+    fi
+    case "$BUDGET_WAIT_DEADLINE" in
+        *[!0-9]*|0?*)
+            echo "BUDGET_WAIT_DEADLINE must be a non-negative integer: got '$BUDGET_WAIT_DEADLINE'" >&2
+            return 1
+            ;;
+    esac
+    if [ "${#BUDGET_WAIT_DEADLINE}" -gt 10 ]; then
+        echo "BUDGET_WAIT_DEADLINE is out of range: got '$BUDGET_WAIT_DEADLINE'" >&2
+        return 1
+    fi
+    echo $(( BUDGET_WAIT_DEADLINE - SECONDS ))
+}
+
 budget_deadline() {
     # $1 = per-wait cap seconds; prints the wait deadline as a
-    # SECONDS value: the earlier of now+cap and the aggregate
-    # deadline, so no wait outlives the tier budget. The cap
-    # is validated like every other bound; an invalid cap
+    # SECONDS value: the earliest of now+cap, the aggregate
+    # deadline, and any enclosing wait deadline, so no wait
+    # outlives the tier budget or the wait containing it. The
+    # cap is validated like every other bound; an invalid cap
     # refuses instead of wrapping the deadline.
-    local cap="$1" remaining wait
+    local cap="$1" remaining wait wait_remaining
     budget_positive_int budget_deadline_cap "$cap" || return 1
     remaining="$(budget_remaining)" || return 1
     wait="$cap"
     if [ "$remaining" -lt "$wait" ]; then
         wait="$remaining"
+    fi
+    wait_remaining="$(budget_wait_remaining)" || return 1
+    if [ -n "$wait_remaining" ] && [ "$wait_remaining" -lt "$wait" ]; then
+        wait="$wait_remaining"
     fi
     if [ "$wait" -lt 0 ]; then
         wait=0
@@ -101,22 +140,34 @@ budget_deadline() {
 
 budget_bound_seconds() {
     # $1 = per-call cap seconds; prints the bound a bounded
-    # command actually gets: the earlier of the cap and the
-    # remaining aggregate budget. The cap is validated (cap
-    # 0 would disable `timeout` entirely) and an exhausted
-    # budget refuses instead of granting a fresh allowance.
-    # This is the one calculation budget_run_bounded runs,
-    # so tests of it test the production bound.
-    local cap="$1" remaining bound
-    budget_positive_int budget_run_bounded_cap "$cap" || return 1
+    # call actually gets: the earliest of the cap, the
+    # remaining aggregate budget, and the time left to the
+    # enclosing wait deadline. The cap is validated (cap 0
+    # would disable `timeout` and curl's --max-time
+    # entirely) and an exhausted budget or wait deadline
+    # refuses instead of granting a fresh allowance. This is
+    # the one calculation budget_run_bounded and curl_bounded
+    # run, so tests of it test the production bound.
+    local cap="$1" remaining bound wait_remaining
+    budget_positive_int budget_bounded_cap "$cap" || return 1
     remaining="$(budget_remaining)" || return 1
     if [ "$remaining" -le 0 ]; then
-        echo "budget_run_bounded: harness budget exhausted before command" >&2
+        echo "harness budget exhausted before bounded call" >&2
         return 1
     fi
     bound="$cap"
     if [ "$remaining" -lt "$bound" ]; then
         bound="$remaining"
+    fi
+    wait_remaining="$(budget_wait_remaining)" || return 1
+    if [ -n "$wait_remaining" ]; then
+        if [ "$wait_remaining" -le 0 ]; then
+            echo "wait deadline exhausted before bounded call" >&2
+            return 1
+        fi
+        if [ "$wait_remaining" -lt "$bound" ]; then
+            bound="$wait_remaining"
+        fi
     fi
     echo "$bound"
 }
@@ -362,26 +413,16 @@ budget_run_bounded() {
 curl_bounded() {
     # $1 = per-call cap seconds, rest = curl arguments. Every
     # HTTP call carries --connect-timeout and a --max-time no
-    # larger than the remaining aggregate budget, so one hung
-    # request cannot block past every deadline silently. The
-    # cap is validated: cap 0 would emit --max-time 0, which
-    # disables curl's bound entirely.
-    local cap="${1:-}" remaining max_time connect_time
+    # larger than the remaining aggregate budget and the time
+    # left to the enclosing wait deadline, so one hung
+    # request cannot block past either deadline silently.
+    local cap="${1:-}" max_time connect_time
     if [ "$#" -lt 2 ]; then
         echo "curl_bounded: no request" >&2
         return 1
     fi
     shift
-    budget_positive_int curl_bounded_cap "$cap" || return 1
-    remaining="$(budget_remaining)" || return 1
-    if [ "$remaining" -le 0 ]; then
-        echo "curl_bounded: harness budget exhausted before request" >&2
-        return 1
-    fi
-    max_time="$cap"
-    if [ "$remaining" -lt "$max_time" ]; then
-        max_time="$remaining"
-    fi
+    max_time="$(budget_bound_seconds "$cap")" || return 1
     connect_time=5
     if [ "$max_time" -lt "$connect_time" ]; then
         connect_time="$max_time"

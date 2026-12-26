@@ -1863,7 +1863,13 @@ impl RecipeBackend for RpmBackend {
         // Leap 16.0 x86_64, proven by the full dual-run
         // corpus against stock obs-build. The evidence
         // tuple is the entry tuple; a corpus difference or
-        // contract change unclaims it until re-proven.
+        // a contract_version change unclaims it until
+        // re-proven. Hook order (finalize-system before the
+        // first rpmbuild command, post-mkbaselibs-checks
+        // after baselibs generation) is proven by the
+        // fixture and unit tests; the corpus evidence dates
+        // below are unchanged, and the weekly scheduled
+        // harness re-runs the corpus legs.
         // Comparator normalizations on these runs that are
         // not engine behaviour, named in full: the
         // scheduler release incarnation, counter and bcnt,

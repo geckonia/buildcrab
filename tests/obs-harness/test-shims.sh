@@ -760,6 +760,51 @@ done
     || fail_test "budget_bound_seconds did not clamp to remaining"
 [ "$(budget_bound_seconds 3)" = "3" ] \
     || fail_test "budget_bound_seconds did not keep the smaller cap"
+# The enclosing wait deadline caps a bounded call the same
+# way: a probe starting with 2s left in its wait never gets
+# a fresh per-call cap past the wait, a smaller cap is
+# kept, an exhausted or malformed wait deadline refuses,
+# and a nested wait deadline draws from the enclosing one.
+wait_bound_ok=0
+for _ in 1 2 3; do
+    BUDGET_WAIT_DEADLINE=$((SECONDS + 2))
+    if [ "$(budget_bound_seconds 30)" = "2" ]; then
+        wait_bound_ok=1
+        break
+    fi
+done
+[ "$wait_bound_ok" -eq 1 ] \
+    || fail_test "budget_bound_seconds did not clamp to the wait deadline"
+BUDGET_WAIT_DEADLINE=$((SECONDS + 5))
+[ "$(budget_bound_seconds 1)" = "1" ] \
+    || fail_test "budget_bound_seconds did not keep the smaller cap inside a wait"
+nested_deadline="$(budget_deadline 600)"
+[ $((nested_deadline - SECONDS)) -le 5 ] \
+    || fail_test "budget_deadline outlived the enclosing wait deadline"
+BUDGET_WAIT_DEADLINE=$SECONDS
+if budget_bound_seconds 5 2>/dev/null; then
+    fail_test "budget_bound_seconds granted an exhausted wait deadline"
+fi
+for bad_wait in 010 abc 99999999999; do
+    BUDGET_WAIT_DEADLINE="$bad_wait"
+    if budget_bound_seconds 5 2>/dev/null; then
+        fail_test "budget_bound_seconds accepted wait deadline $bad_wait"
+    fi
+done
+unset BUDGET_WAIT_DEADLINE
+# Every wait loop sets the wait deadline: stand-up
+# (backend restart, daemon absent, daemon wait, plus the
+# two diagnostic clears), the driver (result, settled,
+# terminal, unresolvable, capture grace, plus the
+# diagnostic clear), and provision (auxiliary, dod
+# recheck, buildinfo, payload). Pin the assignment count
+# per file so a wait losing its deadline fails here.
+[ "$(grep -c 'BUDGET_WAIT_DEADLINE=' "$HARNESS_DIR/stand-up.sh")" = "5" ] \
+    || fail_test "stand-up wait loops lost a BUDGET_WAIT_DEADLINE assignment"
+[ "$(grep -c 'BUDGET_WAIT_DEADLINE=' "$HARNESS_DIR/run-harness.sh")" = "6" ] \
+    || fail_test "driver wait loops lost a BUDGET_WAIT_DEADLINE assignment"
+[ "$(grep -c 'BUDGET_WAIT_DEADLINE=' "$HARNESS_DIR/provision-fixture.sh")" = "4" ] \
+    || fail_test "provision wait loops lost a BUDGET_WAIT_DEADLINE assignment"
 if budget_bound_seconds 0 2>/dev/null; then
     fail_test "budget_bound_seconds accepted cap 0"
 fi
@@ -1370,6 +1415,28 @@ case "$stub_out" in
     *"--connect-timeout 3"*"--max-time 3"*) ;;
     *) fail_test "curl_bounded connect timeout above cap: $stub_out" ;;
 esac
+# Inside a wait, curl gets the time left to the wait
+# deadline, never a fresh per-call cap past it, and an
+# exhausted wait deadline refuses the request.
+wait_curl_ok=0
+for _ in 1 2 3; do
+    BUDGET_WAIT_DEADLINE=$((SECONDS + 2))
+    stub_out="$(curl_bounded 10 -fsS http://127.0.0.1/)"
+    case "$stub_out" in
+        *"--connect-timeout 2"*"--max-time 2"*)
+            wait_curl_ok=1
+            break
+            ;;
+    esac
+done
+[ "$wait_curl_ok" -eq 1 ] \
+    || fail_test "curl_bounded did not clamp to the wait deadline: $stub_out"
+# shellcheck disable=SC2034 # read by budget.sh bounded calls
+BUDGET_WAIT_DEADLINE=$SECONDS
+if curl_bounded 10 -fsS http://127.0.0.1/ >/dev/null 2>&1; then
+    fail_test "curl_bounded ran with an exhausted wait deadline"
+fi
+unset BUDGET_WAIT_DEADLINE
 unset -f curl
 if budget_deadline 99999999999999999999 >/dev/null 2>&1; then
     fail_test "budget_deadline accepted a wrapping cap"
@@ -4098,6 +4165,40 @@ set -e
 case "$backend_out" in
     *"waiting for the backend"*"budget remaining"*) ;;
     *) fail_test "backend restart wait lacks progress/budget: $backend_out" ;;
+esac
+# The /about probe inside that wait gets the time left to
+# the wait deadline (2s here), never a fresh 10s cap past
+# it; the daemon probe beside it is deadline-gated the
+# same way. Stub curl to record the bound it is given.
+backend_cap_ok=0
+for _ in 1 2 3; do
+    set +e
+    # shellcheck disable=SC2016 # $1/$2 are the inner script parameters
+    backend_cap_out="$(
+        env ENGINE="$tmp/engine-stub" BACKEND_CONTAINER=backend-1 \
+            BASE_URL="http://127.0.0.1:1" \
+            HARNESS_DEADLINE_EPOCH=$(( $(date +%s) + 60 )) \
+            bash -c '
+                . "$1/budget.sh"; . "$2"
+                curl() { echo "stub-curl:$*"; return 1; }
+                daemon_running() { return 1; }
+                wait_backend_restart 2
+            ' _ "$real_harness_dir" "$tmp/wait-backend.sh" 2>&1
+    )"
+    set -e
+    case "$backend_cap_out" in
+        *"--connect-timeout 2"*"--max-time 2"*)
+            backend_cap_ok=1
+            break
+            ;;
+    esac
+done
+[ "$backend_cap_ok" -eq 1 ] \
+    || fail_test "wait_backend_restart curl cap is not the remaining wait: $backend_cap_out"
+case "$backend_cap_out" in
+    *"--max-time 10"*)
+        fail_test "wait_backend_restart curl got a fresh 10s past its deadline: $backend_cap_out"
+        ;;
 esac
 
 # Driver checks: stub stand-up.sh, curl, rpm, and the engine

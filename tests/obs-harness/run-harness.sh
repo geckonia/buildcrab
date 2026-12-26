@@ -496,6 +496,7 @@ wait_result_present() {
     local pkg="$1" started=$SECONDS last_report=$SECONDS
     local deadline
     deadline="$(budget_deadline "$WAIT_TIMEOUT_SECONDS")"
+    local BUDGET_WAIT_DEADLINE="$deadline"
     while [ -z "$(result_code "$pkg")" ]; do
         if [ "$SECONDS" -ge "$deadline" ]; then
             echo "run-harness: $pkg has no build result after $((SECONDS - started))s (per-wait cap ${WAIT_TIMEOUT_SECONDS}s, budget remaining $(budget_remaining)s)" >&2
@@ -530,6 +531,7 @@ wait_settled() {
     local pkg="$1" code
     local started=$SECONDS last_report=$SECONDS deadline
     deadline="$(budget_deadline "$WAIT_TIMEOUT_SECONDS")"
+    local BUDGET_WAIT_DEADLINE="$deadline"
     while true; do
         code="$(result_code "$pkg")"
         case "$code" in
@@ -562,6 +564,7 @@ wait_terminal() {
     local job job_end job_code code mismatches=0
     local started=$SECONDS last_report=$SECONDS deadline
     deadline="$(budget_deadline "$WAIT_TIMEOUT_SECONDS")"
+    local BUDGET_WAIT_DEADLINE="$deadline"
     while true; do
         # A failed poll proves nothing and accepts nothing; the
         # deadline below is what fails the wait.
@@ -668,6 +671,7 @@ wait_unresolvable() {
     # requested_at likewise records the actual request time.
     REQUESTED_AT="$(date +%s)"
     deadline="$(budget_deadline "$WAIT_TIMEOUT_SECONDS")"
+    local BUDGET_WAIT_DEADLINE="$deadline"
     started=$SECONDS
     last_report=$SECONDS
     request_rebuild "$pkg" || return 1
@@ -711,6 +715,7 @@ wait_unresolvable() {
         if [ "$SECONDS" -ge "$deadline" ]; then
             TERM_RESULT="$code"
             echo "run-harness: $pkg still '${code:-absent}' after $((SECONDS - started))s (per-wait cap ${WAIT_TIMEOUT_SECONDS}s, budget remaining $(budget_remaining)s), expected unresolvable with buildinfo naming $(unresolvable_dep "$BACKEND")" >&2
+            BUDGET_WAIT_DEADLINE=""
             echo "run-harness: last buildinfo body: $(printf '%s' "$body" | budget_run_bounded 10 head -c 500)" >&2
             return 1
         fi
@@ -815,6 +820,8 @@ find_capture() {
     fi
     local deadline
     deadline="$(budget_deadline "$grace")"
+    # shellcheck disable=SC2034 # read by budget.sh bounded calls
+    local BUDGET_WAIT_DEADLINE="$deadline"
     local started=$SECONDS last_report=""
     CAPTURE_DIR=""
     CAPTURE_COUNT=0

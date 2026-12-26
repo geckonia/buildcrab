@@ -24,7 +24,13 @@
 //! keygen step generates it in the root before `abuild`,
 //! `APK` points `apk index` at its public half, the public
 //! key returns with the artifacts, and real signing is after
-//! return.
+//! return. Provider-owns-root delegates to `abuild rootbld`
+//! instead: bubblewrap owns the clean chroot, abuild
+//! resolves dependencies from the host Alpine repositories,
+//! and the same ephemeral key signs the packages and index
+//! in the layout other directory. A distro release refuses
+//! in that mode: rootbld has no release selection, so the
+//! host repositories would decide it silently.
 
 use std::collections::BTreeMap;
 
@@ -39,6 +45,7 @@ use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::runner::{PosixPath, StepText};
 
 use super::{
+    provider_dirs_step, provider_local_packages, provider_mode_requested, provider_plan,
     staged_recipe_dir, validate_distro_settings, validate_recipe_name, validate_request,
     validate_scheduler_release, workdir,
 };
@@ -71,7 +78,10 @@ impl RecipeBackend for ApkBackend {
     }
 
     fn execution_modes(&self) -> &'static [ExecutionMode] {
-        &[ExecutionMode::DeclarationLess]
+        &[
+            ExecutionMode::DeclarationLess,
+            ExecutionMode::ProviderOwnsRoot,
+        ]
     }
 
     fn claimed(&self) -> &'static [Claimed] {
@@ -159,6 +169,10 @@ impl RecipeBackend for ApkBackend {
                     .to_owned(),
             ));
         }
+        if provider_mode_requested(request) {
+            provider_apk_target(request)?;
+            provider_local_packages(request, "apk", None)?;
+        }
         Ok(())
     }
 
@@ -176,11 +190,7 @@ impl RecipeBackend for ApkBackend {
     fn plan(&self, context: &PlanContext<'_>) -> Result<BuildPlan, BackendError> {
         let request = context.request();
         if context.mode() == ExecutionMode::ProviderOwnsRoot {
-            return Err(BackendError::Unsupported(
-                "provider-owns-root is not implemented for apk: no abuild rootbld \
-                 wrapper owns root preparation; declaration-less only"
-                    .to_owned(),
-            ));
+            return provider_rootbld_plan(self, request);
         }
         if context.mode() == ExecutionMode::EngineRoot {
             return Err(BackendError::Unsupported(
@@ -372,22 +382,7 @@ impl RecipeBackend for ApkBackend {
             spec("apk-index", format!("{other_posix}/**/APKINDEX.tar.gz"))?,
             spec("apk-public-key", format!("{keys_posix}/*.rsa.pub"))?,
         ];
-        // APKBUILD is not parsed, so the package name is unknown
-        // before the build, and the key file name carries the
-        // packager identity and generation time: output names
-        // are placeholders and matching is by kind alone.
-        let declaration = Declaration {
-            inputs: Vec::new(),
-            dependencies: Vec::new(),
-            outputs: ["apk", "apk-index", "apk-public-key"]
-                .into_iter()
-                .map(|kind| Output {
-                    name: kind.into(),
-                    kind: kind.into(),
-                    name_is_placeholder: true,
-                })
-                .collect(),
-        };
+        let declaration = placeholder_declaration();
         let plan = BuildPlan::new(declaration, context.mode())
             .with_install(install)
             .with_directories(vec![other, keys_dir])
@@ -396,6 +391,145 @@ impl RecipeBackend for ApkBackend {
         plan.validate()?;
         Ok(plan)
     }
+}
+
+/// The declaration-less outputs: APKBUILD is not parsed, so
+/// the package name is unknown before the build, and the key
+/// file name carries the packager identity and generation
+/// time. Output names are placeholders and matching is by
+/// kind alone, in declaration-less and provider-owns-root
+/// plans alike.
+fn placeholder_declaration() -> Declaration {
+    Declaration {
+        inputs: Vec::new(),
+        dependencies: Vec::new(),
+        outputs: ["apk", "apk-index", "apk-public-key"]
+            .into_iter()
+            .map(|kind| Output {
+                name: kind.into(),
+                kind: kind.into(),
+                name_is_placeholder: true,
+            })
+            .collect(),
+    }
+}
+
+/// The provider target judgement: `abuild rootbld` resolves
+/// from the host Alpine repositories, with no release
+/// selection, so a non-Alpine distro id or a distro release
+/// refuses instead of building against whatever release the
+/// host repositories serve.
+fn provider_apk_target(request: &BuildRequest) -> Result<(), BackendError> {
+    if !matches!(request.distro().id(), "alpine" | "Alpine") || request.distro().release().is_some()
+    {
+        return Err(BackendError::Unsupported(format!(
+            "apk distro {:?} release {:?} cannot be honoured in \
+             provider-owns-root mode: abuild rootbld resolves from the host \
+             Alpine repositories, with no distro or release selection",
+            request.distro().id(),
+            request.distro().release().unwrap_or_default()
+        )));
+    }
+    Ok(())
+}
+
+/// Provider-owns-root plan: `abuild -m rootbld` owns the
+/// clean bubblewrap chroot and resolves dependencies from
+/// the host Alpine repositories; there is no local-package
+/// flag, so a resolved dependency refuses through the shared
+/// provider check. The ephemeral signing key is generated
+/// exactly as in the declaration-less plan, in the layout
+/// home keys directory, and `REPODEST`/`APK` name the layout
+/// other directory and that keys directory, so packages,
+/// index, and public key collect under the layout.
+/// `APORTSDIR` names the recipe directory (rootbld otherwise
+/// assumes an aports tree layout), the rootbld package cache
+/// stands under the layout build directory, and `CBUILD`
+/// pins the target architecture. Checks off refuses through
+/// `validate_init`, as in the declaration-less plan: abuild
+/// has no disable-check flag.
+fn provider_rootbld_plan(
+    backend: &ApkBackend,
+    request: &BuildRequest,
+) -> Result<BuildPlan, BackendError> {
+    validate_request(request)?;
+    validate_recipe_name(request, "APKBUILD")?;
+    recipe_inside_sources(request)?;
+    validate_request_fields(request, backend.supported_request_fields())?;
+    validate_distro_settings(request, &[])?;
+    backend.validate_init(request)?;
+    provider_apk_target(request)?;
+    provider_local_packages(request, "apk", None)?;
+    let layout = request.root_layout();
+    let other = layout.other().to_owned();
+    let other_posix = buildcrab_core::backend::posix_path(&other)?;
+    let keys_dir = layout.home().join(".config/abuild");
+    let keys_posix = buildcrab_core::backend::posix_path(&keys_dir)?;
+    let cache_dir = layout.build().join("apk-cache");
+    let recipe_dir = staged_recipe_dir(request);
+    let repodest_path = workdir(&other)?;
+    let keys_path = workdir(&keys_dir)?;
+    validate_expansion_safe(&other, repodest_path.as_str())?;
+    validate_expansion_safe(&keys_dir, keys_path.as_str())?;
+    let keygen_step = Step::build(
+        "abuild-keygen",
+        BuildCommand::new("abuild-keygen", vec!["-a".into(), "-n".into()])?,
+    )
+    .with_env(BTreeMap::from([(
+        "ABUILD_USERDIR".into(),
+        StepText::root_path(keys_path.clone()),
+    )]));
+    let mut env = BTreeMap::from([
+        ("REPODEST".into(), StepText::root_path(repodest_path)),
+        (
+            "ABUILD_USERDIR".into(),
+            StepText::root_path(keys_path.clone()),
+        ),
+        (
+            "APK".into(),
+            StepText::literal_then_root_path("apk --keys-dir ", keys_path),
+        ),
+        (
+            "APORTSDIR".into(),
+            StepText::root_path(workdir(&recipe_dir)?),
+        ),
+        (
+            "ABUILD_PACKAGE_CACHE".into(),
+            StepText::root_path(workdir(&cache_dir)?),
+        ),
+        ("CBUILD".into(), StepText::literal(request.arch())),
+    ]);
+    if let Some(jobs) = request.jobs() {
+        env.insert("MAKEFLAGS".into(), format!("-j{jobs}").into());
+    }
+    // Bubblewrap creates the nested user namespace the clean
+    // chroot runs in; the step declares it so the container
+    // executor applies the nested-userns policy here alone.
+    let rootbld_step = Step::build(
+        "abuild-rootbld",
+        BuildCommand::new("abuild", vec!["-m".into(), "rootbld".into()])?,
+    )
+    .with_workdir(workdir(&recipe_dir)?)
+    .with_env(env)
+    .with_nested_userns(true);
+    let spec = |kind: &str, pattern: String| {
+        ArtifactSpec::new(kind, pattern)
+            .map_err(|error| BackendError::Unsupported(error.to_string()))
+    };
+    let specs = vec![
+        spec("apk", format!("{other_posix}/**/*.apk"))?,
+        spec("apk-index", format!("{other_posix}/**/APKINDEX.tar.gz"))?,
+        spec("apk-public-key", format!("{keys_posix}/*.rsa.pub"))?,
+    ];
+    provider_plan(
+        placeholder_declaration(),
+        vec![
+            provider_dirs_step(&[other, keys_dir, cache_dir])?,
+            keygen_step,
+            rootbld_step,
+        ],
+        specs,
+    )
 }
 
 /// Refuse a layout directory that cannot be carried in the
@@ -452,18 +586,22 @@ mod tests {
         assert_eq!(built.build_steps()[1].command.program(), "abuild");
         assert_eq!(built.artifact_specs()[0].kind(), "apk");
         assert!(built.declaration().outputs[0].name_is_placeholder);
-        // Provider-owns-root is not advertised: no abuild
-        // rootbld wrapper owns root preparation, so the plan
-        // refuses instead of running in an unprepared root.
         assert_eq!(
             ApkBackend::new().execution_modes(),
-            [ExecutionMode::DeclarationLess]
+            [
+                ExecutionMode::DeclarationLess,
+                ExecutionMode::ProviderOwnsRoot
+            ]
         );
-        let error = ApkBackend::new()
-            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
-            .unwrap_err();
-        assert!(error.to_string().contains("provider-owns-root"), "{error}");
-        assert!(error.to_string().contains("rootbld"), "{error}");
+        // No provider-mode claim: the claimed entry stays
+        // declaration-less until dual-run evidence covers
+        // rootbld.
+        assert!(
+            ApkBackend::new()
+                .claimed()
+                .iter()
+                .all(|claimed| claimed.mode == ExecutionMode::DeclarationLess)
+        );
         // Engine-root cannot honour a declaration-less recipe.
         assert!(
             ApkBackend::new()
@@ -483,6 +621,114 @@ mod tests {
                 .unwrap(),
         );
         assert!(plan(&canonical).is_ok());
+    }
+
+    #[test]
+    fn provider_owns_root_rootbld_plan_shape() {
+        use std::num::NonZeroU32;
+        let request = request().with_jobs(NonZeroU32::new(4).unwrap());
+        let built = ApkBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap();
+        assert_eq!(built.mode(), ExecutionMode::ProviderOwnsRoot);
+        assert!(built.install().steps().is_empty());
+        assert!(built.staging().is_empty());
+        assert!(built.config_files().is_empty());
+        assert!(built.directories().is_empty());
+        let steps = built.build_steps();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].command.program(), "mkdir");
+        assert_eq!(
+            steps[0].command.resolved_args("/buildroot").unwrap(),
+            [
+                "-p",
+                "/buildroot/OTHER",
+                "/buildroot/home/.config/abuild",
+                "/buildroot/BUILD/apk-cache"
+            ]
+        );
+        assert_eq!(steps[1].id, "abuild-keygen");
+        assert_eq!(steps[1].command.args(), ["-a", "-n"]);
+        assert_eq!(steps[2].id, "abuild-rootbld");
+        assert_eq!(steps[2].command.program(), "abuild");
+        assert_eq!(steps[2].command.args(), ["-m", "rootbld"]);
+        assert!(steps[2].nested_userns);
+        assert_eq!(steps[2].effective_workdir().as_str(), "/SOURCES");
+        for (key, expected) in [
+            ("REPODEST", "/OTHER"),
+            ("ABUILD_USERDIR", "/home/.config/abuild"),
+            ("APK", "apk --keys-dir /home/.config/abuild"),
+            ("APORTSDIR", "/SOURCES"),
+            ("ABUILD_PACKAGE_CACHE", "/BUILD/apk-cache"),
+            ("CBUILD", "x86_64"),
+            ("MAKEFLAGS", "-j4"),
+        ] {
+            assert_eq!(
+                steps[2].env.get(key).map(|value| value.resolve("")),
+                Some(expected.to_owned()),
+                "{key}"
+            );
+        }
+        let specs: Vec<(&str, &str, bool)> = built
+            .artifact_specs()
+            .iter()
+            .map(|spec| (spec.kind(), spec.pattern(), spec.required()))
+            .collect();
+        assert_eq!(
+            specs,
+            [
+                ("apk", "OTHER/**/*.apk", true),
+                ("apk-index", "OTHER/**/APKINDEX.tar.gz", true),
+                ("apk-public-key", "home/.config/abuild/*.rsa.pub", true),
+            ]
+        );
+        assert!(built.declaration().outputs[0].name_is_placeholder);
+    }
+
+    #[test]
+    fn provider_owns_root_refuses_unhonourable_shapes() {
+        use buildcrab_core::contract::{DependencyRef, DistroConfig};
+        let provider = |request: &BuildRequest| {
+            ApkBackend::new().plan(&PlanContext::new(request, ExecutionMode::ProviderOwnsRoot))
+        };
+        // A distro release refuses: rootbld resolves from the
+        // host Alpine repositories, with no release selection.
+        let released = request().with_distro(
+            DistroConfig::new("alpine")
+                .unwrap()
+                .with_release("3.20")
+                .unwrap(),
+        );
+        let error = provider(&released).unwrap_err();
+        assert!(error.to_string().contains("rootbld"), "{error}");
+        let released = released.with_execution_mode(ExecutionMode::ProviderOwnsRoot);
+        assert!(ApkBackend::new().validate_init(&released).is_err());
+        // A resolved dependency refuses: rootbld has no
+        // local-package flag. Flags refuse naming the flag.
+        let resolved = request().with_dependencies(
+            [DependencyRef::new("build-base")
+                .unwrap()
+                .with_location("deps/build-base.apk")
+                .unwrap()]
+            .into_iter()
+            .collect(),
+        );
+        let error = provider(&resolved).unwrap_err();
+        assert!(error.to_string().contains("local-package"), "{error}");
+        let flagged = request().with_dependencies(
+            [DependencyRef::new("musl")
+                .unwrap()
+                .with_preinstall(true)
+                .with_location("deps/musl.apk")
+                .unwrap()]
+            .into_iter()
+            .collect(),
+        );
+        let error = provider(&flagged).unwrap_err();
+        assert!(error.to_string().contains("preinstall"), "{error}");
+        // Checks off refuses as in the declaration-less plan.
+        let error = provider(&request().with_checks(false)).unwrap_err();
+        assert!(error.to_string().contains("checks=false"), "{error}");
     }
 
     #[test]

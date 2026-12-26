@@ -6030,7 +6030,7 @@ fn changelog_from_changes(
         )
     })?;
     let email_only = email_only_headings(distro)?;
-    let (converted, epoch) = crate::changes::convert_suse_changes_with_epoch(&text, email_only)
+    let (converted, epoch) = crate::changes::convert_changes_with_epoch(&text, email_only)
         .map_err(|error| {
             format!(
                 "{}: {error}",
@@ -6144,7 +6144,12 @@ fn baselibs_trigger_present(dirs: &[PathBuf]) -> Result<bool, String> {
 /// `--changelog` is modelled (rpm stamps it) or stock
 /// ignores it outright, so the trigger check does not
 /// refuse. Every other backend refuses naming the shape.
-const CHANGELOG_TRIGGER_EXEMPT_BACKENDS: &[&str] = &["rpm", "apk"];
+// deb is exempt: stock generates the changelog for the
+// debtransform form (modelled in the deb backend from the
+// `.changes` beside the recipe) and ignores it in the
+// native/control forms, so the trigger is never dropped
+// silently there either.
+const CHANGELOG_TRIGGER_EXEMPT_BACKENDS: &[&str] = &["rpm", "apk", "deb"];
 
 /// Backends declaring the debuginfo capability the
 /// scheduler-generic `--debug` flag requests.
@@ -9882,11 +9887,14 @@ mod tests {
     }
 
     #[test]
-    fn changelog_for_deb_refuses_naming_the_capability() {
-        // bs_worker passes --changelog unconditionally; stock
-        // stamps only the rpm path. A .changes beside a deb
-        // recipe is the unmodelled trigger: init refuses
-        // naming it, before --clean adoption deletes anything.
+    fn changelog_for_deb_with_changes_trigger_is_modelled() {
+        // bs_worker passes --changelog unconditionally; a
+        // .changes beside a deb recipe is the debtransform
+        // generated-changelog shape the deb backend models
+        // (and inert in the native/control forms, as stock),
+        // so init passes and the root is adopted under
+        // --clean; the build refuses only as unclaimed (no
+        // distro identity in this fixture).
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir_all(&root).unwrap();
@@ -9911,10 +9919,10 @@ mod tests {
             dir.path(),
         );
         assert_eq!(code, 1);
-        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "stock");
-        assert!(!root.join(ENGINE_MARKER).exists());
+        assert!(root.join(ENGINE_MARKER).is_file());
+        assert!(!root.join("keep").exists());
         let log = fs::read_to_string(root.join(".build.log")).unwrap();
-        assert!(log.contains("changelog"), "{log}");
+        assert!(!log.contains("not modelled"), "{log}");
     }
 
     #[test]
@@ -9960,8 +9968,7 @@ Source: demo
     fn changelog_and_baselibs_triggers_are_inert_for_apk() {
         // abuild stamps no changelog and generates no
         // baselibs: on apk the scheduler-generic flags are
-        // stock no-ops even beside triggering files, unlike
-        // deb where the same trigger refuses (above). The
+        // stock no-ops even beside triggering files. The
         // run may still refuse later (no distro identity
         // here); it must not refuse naming either trigger.
         let dir = tempfile::tempdir().unwrap();

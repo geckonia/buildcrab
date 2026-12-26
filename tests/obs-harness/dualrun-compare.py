@@ -4979,21 +4979,49 @@ def _checksum_row_waived(field, line, package, identity):
     return None
 
 
+def _normalized_checksum_row(line):
+    """A waived checksum row with digest and size zeroed.
+
+    The artifact name and any section/priority columns
+    stay as written, separators included: only the two
+    regenerated values normalize, so a changed reference
+    or a missing row still differs. A row whose fields
+    are not separated by spaces/tabs is not the dpkg
+    shape and does not normalize.
+    """
+    match = re.match(
+        r"([ \t]+)([0-9A-Fa-f]+)([ \t]+)[0-9]+(?=[ \t])",
+        line)
+    if match is None:
+        return None
+    return (match.group(1) + "0" * len(match.group(2))
+            + match.group(3) + "0" + line[match.end():])
+
+
 def normalized_deb_bookkeeping(text, package=None, containing=None):
-    """Debian bookkeeping text with per-arm lines dropped.
+    """Debian bookkeeping text with per-arm values normalized.
 
     Build-Date is wall-clock run state in a .buildinfo;
     checksum rows naming a regenerated artifact of the
     containing file (see _checksum_row_waived) carry it
-    transitively. The waiver is scoped to the containing
-    file's kind, version, and arch, to correctly shaped
-    rows in the deb822 checksum fields of the first
-    paragraph only, one row per field and artifact and
-    one source-tarball name: folded text under Changes,
-    any other field, a later paragraph, or a duplicate
-    row compares exact, however it ends. A containing
-    name with no modelled identity waives nothing.
-    Everything else exact.
+    transitively. Only the regenerated values normalize
+    (the Build-Date value, a row's digest and size): the
+    line itself, its artifact name, and any
+    section/priority columns stay, so a missing line or
+    a changed reference compares different. The waiver
+    is scoped to the containing file's kind, version,
+    and arch, to correctly shaped rows in the deb822
+    checksum fields of the first paragraph only, one
+    row per field and artifact and one source-tarball
+    name: folded text under Changes, any other field,
+    a later paragraph, or a duplicate row compares
+    exact, however it ends. A containing name with no
+    modelled identity waives nothing. Lines split only
+    on the deb822 LF delimiter and retained lines keep
+    their original terminators (CRLF included); a bare
+    CR or a Unicode line separator is content, and a
+    missing final newline stays missing. Everything
+    else exact.
     """
     identity = _deb_bookkeeping_identity(containing, package)
     if identity is None:
@@ -5001,20 +5029,28 @@ def normalized_deb_bookkeeping(text, package=None, containing=None):
     lines = []
     field = None
     paragraph = 0
-    build_date_dropped = False
+    build_date_normalized = False
     waived_rows = set()
     tarball_name = None
-    for line in text.splitlines():
+    chunks = text.split("\n")
+    for index, raw in enumerate(chunks):
+        terminator = "\n" if index < len(chunks) - 1 else ""
+        # A CR before the LF is the CRLF terminator, not
+        # content; a trailing CR with no LF is content.
+        cr = "\r" if terminator and raw.endswith("\r") else ""
+        line = raw[:len(raw) - len(cr)] if cr else raw
         if line == "":
             paragraph += 1
             field = None
-            lines.append(line)
+            lines.append(raw + terminator)
             continue
         if line[:1] in (" ", "\t"):
             if paragraph == 0 and field in CHECKSUM_FIELD_HEX:
                 name = _checksum_row_waived(
                     field, line, package, identity)
-                if name is not None \
+                normalized = _normalized_checksum_row(line) \
+                    if name is not None else None
+                if normalized is not None \
                         and (field, name) not in waived_rows \
                         and (tarball_name is None
                              or not name.endswith(
@@ -5023,24 +5059,28 @@ def normalized_deb_bookkeeping(text, package=None, containing=None):
                              or name == tarball_name):
                     waived_rows.add((field, name))
                     if name.endswith(
-                            (".tar.xz", ".tar.gz", ".tar.bz2")):
+                            (".tar.xz", ".tar.gz",
+                             ".tar.bz2")):
                         tarball_name = name
+                    lines.append(normalized + cr + terminator)
                     continue
         elif line.startswith("Build-Date:"):
             field = "Build-Date"
             # Only the first correctly shaped (RFC 2822)
-            # Build-Date in a .buildinfo drops; malformed,
-            # duplicate, or other-file lines compare as
-            # written.
+            # Build-Date in a .buildinfo normalizes;
+            # malformed, duplicate, or other-file lines
+            # compare as written.
             if identity[0] == "buildinfo" and paragraph == 0 \
-                    and not build_date_dropped \
+                    and not build_date_normalized \
                     and re.fullmatch(
                     r"Build-Date: (Mon|Tue|Wed|Thu|Fri|Sat|Sun), "
                     r"[0-9]{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|"
                     r"Sep|Oct|Nov|Dec) [0-9]{4} "
                     r"[0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}",
                     line):
-                build_date_dropped = True
+                build_date_normalized = True
+                lines.append(
+                    "Build-Date: <normalized>" + cr + terminator)
                 continue
         elif ":" in line:
             field = line.split(":", 1)[0]
@@ -5049,8 +5089,8 @@ def normalized_deb_bookkeeping(text, package=None, containing=None):
             # ends the field: a checksum-shaped continuation
             # after either is not a checksum row.
             field = None
-        lines.append(line)
-    return "\n".join(lines)
+        lines.append(raw + terminator)
+    return "".join(lines)
 
 
 class _SourceTarballExpandedTooLarge(Exception):
@@ -5244,15 +5284,29 @@ class _BoundedDecompressedReader:
     def drain(self):
         """Count and judge the rest of the stream.
 
-        tarfile stops at the end-of-archive blocks; the
-        bound and the decoder verdict (truncation, CRC)
-        cover the whole decompressed stream. What
-        follows the end blocks is record padding only:
-        any non-zero byte is trailing garbage or a
+        tarfile stops at the first end-of-archive
+        block; the bound and the decoder verdict
+        (truncation, CRC) cover the whole decompressed
+        stream. The second full zero block must follow
+        before any optional record padding: a stream
+        truncated between the two blocks (or inside the
+        second) is not a complete archive. What follows
+        the end blocks is record padding only: any
+        non-zero byte is trailing garbage or a
         concatenated second archive, unreadable
         evidence like a compressed tail no stream
         claims.
         """
+        second = b""
+        while len(second) < 512:
+            chunk = self.read(512 - len(second))
+            if not chunk:
+                break
+            second += chunk
+        if second != b"\x00" * 512:
+            raise ValueError(
+                "archive ends before the second "
+                "end-of-archive block")
         while True:
             data = self.read(65536)
             if not data:
@@ -5393,13 +5447,23 @@ def _decompressed_source_stream(archive_file):
     if _looks_like_tar_block(archive_file.read(512)):
         archive_file.seek(0)
         return archive_file
+    # The expanded bound caps output, not decoder
+    # working memory: an LZMA stream can declare a
+    # dictionary far past the harness budget and the
+    # decoder allocates it on the first probe bytes.
+    # Cap both LZMA constructors at the evidence bound
+    # (dpkg xz writes an 8MiB dictionary), so an
+    # oversized dictionary is unreadable evidence, not
+    # a runner OOM.
     candidates = (
         (lambda: zlib.decompressobj(31), False),
         (bz2.BZ2Decompressor, False),
         (lambda: lzma.LZMADecompressor(
-            format=lzma.FORMAT_XZ), True),
+            format=lzma.FORMAT_XZ,
+            memlimit=tar_model.MAX_LZMA_DECODER_BYTES), True),
         (lambda: lzma.LZMADecompressor(
-            format=lzma.FORMAT_ALONE), False),
+            format=lzma.FORMAT_ALONE,
+            memlimit=tar_model.MAX_LZMA_DECODER_BYTES), False),
     )
     for make_decompressor, xz_padding in candidates:
         archive_file.seek(0)
@@ -5448,6 +5512,12 @@ def source_tarball_rows(path):
             # conflicting evidence, never clean rows.
             member_paths = {}
             member_ancestors = set()
+            # Cumulative ancestor-prefix bytes charged
+            # before the prefix strings build: one deep
+            # path's prefixes grow quadratically in its
+            # depth, which the per-name retained charge
+            # does not bound.
+            ancestor_bytes = 0
             # Hardlink targets resolve only at the end of
             # the stream: a forward reference or a chain
             # through other hardlinks to a regular-file
@@ -5576,6 +5646,29 @@ def source_tarball_rows(path):
                                 f"{member.name!r} duplicates "
                                 "an earlier member path"
                             )
+                        # Charge every ancestor prefix
+                        # arithmetically, from component
+                        # lengths alone, before building
+                        # any prefix string: a deeply
+                        # nested name's prefixes are
+                        # quadratic storage the retained
+                        # name charge counts once. Past
+                        # the evidence bound the tarball
+                        # is unreadable evidence, never
+                        # retained whole.
+                        prefix_bytes = 0
+                        for index in range(1, len(parts) - 1):
+                            if index > 1:
+                                prefix_bytes += 1
+                            prefix_bytes += len(
+                                parts[index].encode(
+                                    "utf-8", "surrogatepass"))
+                            ancestor_bytes += prefix_bytes
+                        if ancestor_bytes > MAX_EVIDENCE_BYTES:
+                            return None, (
+                                "source tarball member path "
+                                "ancestors expand over "
+                                f"{MAX_EVIDENCE_BYTES} bytes")
                         ancestors = [
                             "/".join(parts[1:index])
                             for index in range(2, len(parts))]

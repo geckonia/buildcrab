@@ -1393,6 +1393,41 @@ grep -v '^Repotype: ' \
 cp "$HARNESS_DIR/corpus/deb.conf" "$tmp/deb-paren.conf"
 printf 'Macros:\n%%debian(x) 13\n:Macros\n' \
     >> "$tmp/deb-paren.conf"
+# The tuple proof is unconditional logical lines, as
+# the arch proof: the whole tuple only in a disabled
+# branch, Type only in a disabled branch, and a
+# conditional differing definition beside the proof
+# all refuse naming the conditional line, never pass
+# as the Debian 13 identity.
+grep -v '^Repotype: ' "$HARNESS_DIR/corpus/deb.conf" \
+    | grep -v '^%define debian' > "$tmp/deb-conditional.conf"
+printf '%%if 0\nRepotype: debian\n%%define debian 13\n%%define debian_version 1300\n%%endif\n' \
+    >> "$tmp/deb-conditional.conf"
+grep -v '^Type: ' "$HARNESS_DIR/corpus/deb.conf" \
+    > "$tmp/deb-conditional-type.conf"
+printf '%%if 0\nType: dsc\n%%endif\n' \
+    >> "$tmp/deb-conditional-type.conf"
+cp "$HARNESS_DIR/corpus/deb.conf" \
+    "$tmp/deb-conditional-second.conf"
+printf '%%if 0\n%%define debian 12\n%%endif\n' \
+    >> "$tmp/deb-conditional-second.conf"
+for deb_case in deb-conditional deb-conditional-type \
+    deb-conditional-second; do
+    if env -u HARNESS_DEADLINE_EPOCH \
+        GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        FIXTURE_BACKEND=deb FIXTURE_CONF="$tmp/$deb_case.conf" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/deb-tuple.out" 2>&1; then
+        fail_test "provision-fixture accepted deb tuple case $deb_case"
+    fi
+    grep -q "not unconditional" "$tmp/deb-tuple.out" \
+        || fail_test "deb conditional refusal unnamed ($deb_case): $(cat "$tmp/deb-tuple.out")"
+    grep -q "Debian 13 dsc tuple" "$tmp/deb-tuple.out" \
+        || fail_test "deb tuple refusal unnamed ($deb_case): $(cat "$tmp/deb-tuple.out")"
+    if grep -q "carries no" "$tmp/deb-tuple.out"; then
+        fail_test "deb conditional refusal also claims missing ($deb_case): $(cat "$tmp/deb-tuple.out")"
+    fi
+done
 for deb_case in deb-second deb-undefine deb-global \
     deb-no-version deb-no-debian deb-repotype-suffix \
     deb-repotype-ubuntu deb-no-repotype deb-paren; do

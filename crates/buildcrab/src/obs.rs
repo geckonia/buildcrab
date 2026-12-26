@@ -1610,9 +1610,11 @@ fn distro_from_buildconfig_identity(
         || distribution == "openSUSE:Leap"
         || distribution.starts_with("openSUSE Leap ")
         || distribution.starts_with("openSUSE:Leap:");
-    let distribution_debian = distribution == "Debian"
-        || distribution.starts_with("Debian ")
-        || distribution.starts_with("Debian:");
+    // Broad prefix detection, exact agreement judged
+    // beside the tuple below: a Debian-prefixed value
+    // outside the agreeing spellings (Debian-12) is
+    // contradictory identity, never a project name.
+    let distribution_debian = distribution.starts_with("Debian");
     let distribution_other = [
         "openSUSE", "SUSE", "SLE", "Fedora", "Red Hat", "CentOS", "Ubuntu", "Arch", "Alpine",
     ]
@@ -6621,7 +6623,7 @@ const ARTIFACT_STAGES: &[ArtifactStage] = &[
     // collects deb results; two sources for one name refuse.
     ArtifactStage::Flat {
         label: "deb",
-        kinds: &["deb", "changes", "dsc", "source-tarball"],
+        kinds: &["deb", "changes", "dsc", "source-tarball", "buildinfo"],
         dest: "DEBS",
         collision: FlatCollision::RefuseDifferentSource,
     },
@@ -9038,6 +9040,10 @@ mod tests {
             ("changes", "usr/src/packages/BUILD/demo_1.0_amd64.changes"),
             ("dsc", "usr/src/packages/BUILD/demo_1.0.dsc"),
             ("source-tarball", "usr/src/packages/BUILD/demo_1.0.tar.xz"),
+            (
+                "buildinfo",
+                "usr/src/packages/BUILD/demo_1.0_amd64.buildinfo",
+            ),
             ("apk", "usr/src/packages/OTHER/x86_64/demo-1.0-r0.apk"),
             ("apk-index", "usr/src/packages/OTHER/x86_64/APKINDEX.tar.gz"),
             ("apk-public-key", "home/abuild/.config/abuild/demo.rsa.pub"),
@@ -9054,6 +9060,7 @@ mod tests {
             "DEBS/demo_1.0_amd64.changes",
             "DEBS/demo_1.0.dsc",
             "DEBS/demo_1.0.tar.xz",
+            "DEBS/demo_1.0_amd64.buildinfo",
             "APKS/demo-1.0-r0.apk",
             "APKS/APKINDEX.tar.gz",
             "APKS/demo.rsa.pub",
@@ -11277,6 +11284,12 @@ Source: demo
             ("%distribution Debian:13\n", true),
             ("%distribution Debian 12\n", false),
             ("%distribution Debian:12\n", false),
+            // A Debian-prefixed spelling outside the exact
+            // agreeing forms is contradictory identity,
+            // never a project name.
+            ("%distribution Debian-12\n", false),
+            ("%distribution Debian-13\n", false),
+            ("%distribution Debian13\n", false),
         ] {
             fs::write(
                 &dist,
@@ -11455,6 +11468,11 @@ Source: demo
             (
                 ".build",
                 "Macros:\n%suse_version 1600\n%is_opensuse 1\n%_vendor suse\n%distribution Debian\n:Macros\n",
+                false,
+            ),
+            (
+                ".build",
+                "Macros:\n%suse_version 1699\n%is_opensuse 1\n%leap_version 0\n%_vendor suse\n%distribution Debian-12\n:Macros\n",
                 false,
             ),
             (

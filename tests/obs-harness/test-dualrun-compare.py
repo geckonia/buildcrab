@@ -6121,14 +6121,20 @@ changes_remove = normalize(
 assert changes_rebuild != changes_remove, (
     changes_rebuild, changes_remove)
 assert "Rebuild foo.dsc" in changes_rebuild
-assert "tar.xz" not in changes_rebuild
+# The waived row stays, digest and size zeroed: the
+# name it references is evidence, not dropped.
+assert f" {'0' * 64} 0 foo_1.0.tar.xz\n" in changes_rebuild
+assert digest64 not in changes_rebuild
 files_text = normalize(
     "Files:\n"
     f" {'c' * 32} 10 devel optional foo_1.0_amd64.buildinfo\n"
     f" {'d' * 32} 10 devel optional foo_1.0_amd64.deb\n"
 )
-assert "buildinfo" not in files_text, files_text
-assert "foo_1.0_amd64.deb" in files_text, files_text
+assert files_text == (
+    "Files:\n"
+    f" {'0' * 32} 0 devel optional foo_1.0_amd64.buildinfo\n"
+    f" {'d' * 32} 10 devel optional foo_1.0_amd64.deb\n"
+), files_text
 for malformed in (
         f"Checksums-Sha256:\n abc 10 foo_1.0.tar.xz\n",
         f"Checksums-Sha256:\n {digest64} 10 foo_1.0.tar.xz extra\n",
@@ -6148,8 +6154,9 @@ for malformed in (
         "tar.evil" in normalize(malformed), malformed
 # The other checksum fields waive their correctly shaped
 # rows, Files "-" section/priority included.
-assert "dsc" not in normalize(
-    f"Checksums-Sha1:\n {'a' * 40} 10 foo_1.0.dsc\n")
+assert normalize(
+    f"Checksums-Sha1:\n {'a' * 40} 10 foo_1.0.dsc\n") == \
+    f"Checksums-Sha1:\n {'0' * 40} 0 foo_1.0.dsc\n"
 # Unmodelled regenerated names are evidence, not
 # waivers: orig/debian infix tarballs, another
 # package's .dsc, and .tar.zst/.tar.lzma suffixes the
@@ -6169,12 +6176,14 @@ for unmodelled in (
 # The .dsc Files shape (digest, size, name) and the
 # .buildinfo Checksums-Md5 field waive the same rows,
 # each in its own containing file.
-assert "tar.xz" not in normalize(
+assert normalize(
     f"Files:\n {'c' * 32} 10 foo_1.0.tar.xz\n",
-    "foo_1.0.dsc")
-assert "dsc" not in normalize(
+    "foo_1.0.dsc") == \
+    f"Files:\n {'0' * 32} 0 foo_1.0.tar.xz\n"
+assert normalize(
     f"Checksums-Md5:\n {'c' * 32} 10 foo_1.0.dsc\n",
-    "foo_1.0_amd64.buildinfo")
+    "foo_1.0_amd64.buildinfo") == \
+    f"Checksums-Md5:\n {'0' * 32} 0 foo_1.0.dsc\n"
 # The waiver is scoped to the containing file kind,
 # version, and arch: a Build-Date outside a .buildinfo,
 # a row naming another version or arch, a row for an
@@ -6186,8 +6195,10 @@ build_date = "Build-Date: Thu, 24 Dec 2026 20:00:00 +0000\n"
 for containing in ("foo_1.0.dsc", "foo_1.0_amd64.changes"):
     assert build_date.strip() in normalize(
         f"Format: 1.0\n{build_date}", containing), containing
-assert build_date.strip() not in normalize(
-    f"Format: 1.0\n{build_date}", "foo_1.0_amd64.buildinfo")
+assert normalize(
+    f"Format: 1.0\n{build_date}",
+    "foo_1.0_amd64.buildinfo") == \
+    "Format: 1.0\nBuild-Date: <normalized>\n"
 for containing, row in (
         ("foo_1.0_amd64.changes", "foo_9.9.tar.xz"),
         ("foo_1.0_amd64.changes", "foo_9.9.dsc"),
@@ -6207,8 +6218,8 @@ for containing, row in (
 for row in ("foo_1.0_amd64.deb", "foo_1.0_all.deb",
             "foo-sub_1.0_amd64.deb"):
     text = f"Checksums-Sha256:\n {digest64} 10 {row}\n"
-    assert row not in normalize(
-        text, "foo_1.0_amd64.buildinfo"), row
+    assert normalize(text, "foo_1.0_amd64.buildinfo") == \
+        f"Checksums-Sha256:\n {'0' * 64} 0 {row}\n", row
 assert "foo_1.0.dsc" in normalize(
     f"Files:\n {'c' * 32} 10 foo_1.0.dsc\n",
     "foo_1.0_amd64.buildinfo")
@@ -6216,19 +6227,79 @@ duplicate = normalize(
     "Checksums-Sha256:\n"
     f" {digest64} 10 foo_1.0.tar.xz\n"
     f" {'b' * 64} 10 foo_1.0.tar.xz\n")
-assert duplicate.count("foo_1.0.tar.xz") == 1, duplicate
+# The first row normalizes; the duplicate compares
+# exact, name and digest both.
+assert duplicate == (
+    "Checksums-Sha256:\n"
+    f" {'0' * 64} 0 foo_1.0.tar.xz\n"
+    f" {'b' * 64} 10 foo_1.0.tar.xz\n"), duplicate
 second_tarball = normalize(
     "Checksums-Sha256:\n"
     f" {digest64} 10 foo_1.0.tar.xz\n"
     f" {digest64} 10 foo_1.0.tar.gz\n")
-assert "tar.xz" not in second_tarball, second_tarball
-assert "tar.gz" in second_tarball, second_tarball
+assert second_tarball == (
+    "Checksums-Sha256:\n"
+    f" {'0' * 64} 0 foo_1.0.tar.xz\n"
+    f" {digest64} 10 foo_1.0.tar.gz\n"), second_tarball
 for containing in (None, "foo_1.0_amd64.deb",
                    "bar_1.0_amd64.changes",
                    "foo_1.0+6.1_amd64.changes"):
     text = (f"Build-Date: Thu, 24 Dec 2026 20:00:00 +0000\n"
             f"Checksums-Sha256:\n {digest64} 10 foo_1.0.dsc\n")
     assert normalize(text, containing) == text, containing
+# Normalizing only digest/size: a changed artifact
+# reference, a missing row, and changed Files
+# section/priority all still differ, while digest/size
+# alone compare clean. A missing Build-Date differs
+# from a present one; its value alone compares clean.
+assert normalize(
+    f"Checksums-Sha256:\n {digest64} 10 foo_1.0.tar.xz\n") != \
+    normalize(
+        f"Checksums-Sha256:\n {digest64} 10 foo_1.0.tar.gz\n")
+assert normalize(
+    f"Checksums-Sha256:\n {digest64} 10 foo_1.0.tar.xz\n") != \
+    normalize("Checksums-Sha256:\n")
+assert normalize(
+    f"Files:\n {'c' * 32} 10 devel optional foo_1.0.dsc\n") != \
+    normalize(
+        f"Files:\n {'c' * 32} 10 libs required foo_1.0.dsc\n")
+assert normalize(
+    f"Checksums-Sha256:\n {digest64} 10 foo_1.0.tar.xz\n") == \
+    normalize(
+        f"Checksums-Sha256:\n {'b' * 64} 99999 foo_1.0.tar.xz\n")
+assert normalize(
+    f"Format: 1.0\n{build_date}",
+    "foo_1.0_amd64.buildinfo") != normalize(
+        "Format: 1.0\n", "foo_1.0_amd64.buildinfo")
+assert normalize(
+    f"Format: 1.0\n{build_date}",
+    "foo_1.0_amd64.buildinfo") == normalize(
+        "Format: 1.0\n"
+        "Build-Date: Fri, 25 Dec 2026 21:00:00 +0000\n",
+        "foo_1.0_amd64.buildinfo")
+# Retained lines keep their terminators: lines split
+# only on LF, so CRLF stays CRLF (waived row and blank
+# paragraph break included), a bare CR or Unicode line
+# separator is content, and a missing final newline
+# stays missing. A row separated by a Unicode line
+# separator is not the dpkg shape and compares exact.
+assert normalize(
+    "Checksums-Sha256:\r\n"
+    f" {digest64} 10 foo_1.0.tar.xz\r\n") == (
+        "Checksums-Sha256:\r\n"
+        f" {'0' * 64} 0 foo_1.0.tar.xz\r\n")
+crlf_second = (
+    "Format: 1.0\r\n\r\nChecksums-Sha256:\r\n"
+    f" {digest64} 10 foo_1.0.dsc\r\n")
+assert normalize(crlf_second) == crlf_second
+for text in ("Format: 1.8\rX: y\n",
+             "Format: 1.8\u2028X: y\n",
+             "Format: 1.8\nX: y"):
+    assert normalize(text) == text, repr(text)
+assert normalize("Format: 1.8\nX: y") != \
+    normalize("Format: 1.8\nX: y\n")
+exotic = f"Checksums-Sha256:\n {digest64}\u202810 foo_1.0.tar.xz\n"
+assert normalize(exotic) == exotic
 
 # Source-tarball payload rows are bounded while streaming:
 # truncated or corrupt streams and each exceeded bound are
@@ -6539,6 +6610,66 @@ try:
         rows, problem = compare_mod.source_tarball_rows(tailed)
         assert (problem is None) == readable, (
             mode, tail, rows, problem)
+    # Both end-of-archive zero blocks are required
+    # before optional record padding: truncation after
+    # the first block, or inside the second, is
+    # unreadable evidence, plain or compressed; the
+    # second block alone, or with partial padding
+    # after it, is a complete archive.
+    for zeros, readable in ((512, False), (712, False),
+                            (1024, True), (1224, True)):
+        raw = plain.getvalue()[:1024] + b"\x00" * zeros
+        for name, data in (("plain", raw),
+                           ("gzip", gzip.compress(raw))):
+            ended = tmp / f"ended-{zeros}-{name}.tar"
+            ended.write_bytes(data)
+            rows, problem = compare_mod.source_tarball_rows(
+                ended)
+            assert (problem is None) == readable, (
+                zeros, name, rows, problem)
+            if not readable:
+                assert "second end-of-archive" in problem, \
+                    problem
+    # An LZMA stream declaring a dictionary past the
+    # evidence bound is unreadable evidence in both
+    # formats, however small its output: the decoder
+    # working memory is capped, not just the expanded
+    # bytes. A stock dictionary still reads.
+    for label, fmt, filters in (
+            ("xz", _lzma.FORMAT_XZ,
+             [{"id": _lzma.FILTER_LZMA2,
+               "dict_size": 1 << 28}]),
+            ("alone", _lzma.FORMAT_ALONE,
+             [{"id": _lzma.FILTER_LZMA1,
+               "dict_size": 1 << 28}])):
+        big_dict = tmp / f"big-dict-{label}.tar"
+        big_dict.write_bytes(_lzma.compress(
+            plain.getvalue(), format=fmt, filters=filters))
+        rows, problem = compare_mod.source_tarball_rows(
+            big_dict)
+        assert rows is None and problem, (label, rows, problem)
+    # Ancestor prefixes charge cumulatively before they
+    # build: one deeply nested name's prefixes are
+    # quadratic storage, refused past the evidence
+    # bound; a moderately deep path still reads and a
+    # non-directory ancestor at depth still conflicts.
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:xz") as archive:
+        info = tarfile.TarInfo("top/" + "a/" * 20000 + "f")
+        info.size = 1
+        archive.addfile(info, io.BytesIO(b"x"))
+    deep = tmp / "deep.tar.xz"
+    deep.write_bytes(buf.getvalue())
+    rows, problem = compare_mod.source_tarball_rows(deep)
+    assert rows is None and "ancestors expand over" in problem, \
+        problem
+    rows, problem = tar_of([
+        ("top/" + "a/" * 100 + "f", tarfile.REGTYPE, {})])
+    assert problem is None and rows, (rows, problem)
+    rows, problem = tar_of([
+        ("top/" + "a/" * 50 + "f", tarfile.REGTYPE, {}),
+        ("top/" + "a/" * 50 + "f/g", tarfile.REGTYPE, {})])
+    assert rows is None and "conflicts" in problem, problem
     # Plain-tar tails are judged like compressed ones:
     # garbage or a concatenated second archive after the
     # end blocks is unreadable evidence, zero record
@@ -7293,7 +7424,8 @@ assert compare_mod.normalized_deb_bookkeeping(
     "Build-Date: Thu, 24 Dec 2026 21:00:00 +0000\n",
     "foo", "foo_1.0_amd64.buildinfo",
 ) == ("Format: 1.0\n"
-      "Build-Date: Thu, 24 Dec 2026 21:00:00 +0000")
+      "Build-Date: <normalized>\n"
+      "Build-Date: Thu, 24 Dec 2026 21:00:00 +0000\n")
 
 print("dualrun compare tests passed")
 sys.exit(0)

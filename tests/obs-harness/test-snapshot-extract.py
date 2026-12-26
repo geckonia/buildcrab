@@ -575,6 +575,29 @@ try:
     refuses("v.pkg.tar.gz",
             gzip.compress(plain1) + b"\0" * 4,
             "not a readable tar")
+    # An xz stream declaring a dictionary past the
+    # evidence bound refuses as unreadable, however
+    # small its output: decoder working memory is
+    # capped, not just decompressed bytes. The
+    # lzma-alone spelling refuses the same way.
+    refuses("v.pkg.tar.xz",
+            lzma.compress(
+                plain1, format=lzma.FORMAT_XZ,
+                filters=[{"id": lzma.FILTER_LZMA2,
+                          "dict_size": 1 << 28}]),
+            "not a readable tar")
+    try:
+        extract_mod.decompress_capped(
+            "v.tar.lzma",
+            lzma.compress(
+                plain1, format=lzma.FORMAT_ALONE,
+                filters=[{"id": lzma.FILTER_LZMA1,
+                          "dict_size": 1 << 28}]))
+    except Exception as error:
+        assert "not a readable tar" in str(error), error
+    else:
+        raise AssertionError(
+            "lzma-alone oversized dictionary decompressed")
     # Deb nested tars: bz2 data streams concatenate, plain
     # data archives concatenate, garbage-only plain data
     # refuses instead of extracting as an empty payload.

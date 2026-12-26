@@ -643,7 +643,7 @@ mod tests {
             [
                 "-p",
                 "/buildroot/OTHER",
-                "/buildroot/home/.config/abuild",
+                "/buildroot/home/abuild/.config/abuild",
                 "/buildroot/BUILD/apk-cache"
             ]
         );
@@ -651,7 +651,7 @@ mod tests {
         assert_eq!(steps[1].command.args(), ["-a", "-n"]);
         assert_eq!(
             steps[1].env.get("ABUILD_USERDIR").map(|v| v.resolve("")),
-            Some("/home/.config/abuild".to_owned())
+            Some("/home/abuild/.config/abuild".to_owned())
         );
         assert_eq!(steps[2].id, "abuild-rootbld");
         assert_eq!(steps[2].command.program(), "abuild");
@@ -660,8 +660,8 @@ mod tests {
         assert_eq!(steps[2].effective_workdir().as_str(), "/SOURCES");
         for (key, expected) in [
             ("REPODEST", "/OTHER"),
-            ("ABUILD_USERDIR", "/home/.config/abuild"),
-            ("APK", "apk --keys-dir /home/.config/abuild"),
+            ("ABUILD_USERDIR", "/home/abuild/.config/abuild"),
+            ("APK", "apk --keys-dir /home/abuild/.config/abuild"),
             ("APORTSDIR", "/SOURCES"),
             ("ABUILD_PACKAGE_CACHE", "/BUILD/apk-cache"),
             ("CBUILD", "x86_64"),
@@ -683,7 +683,11 @@ mod tests {
             [
                 ("apk", "OTHER/**/*.apk", true),
                 ("apk-index", "OTHER/**/APKINDEX.tar.gz", true),
-                ("apk-public-key", "home/.config/abuild/*.rsa.pub", true),
+                (
+                    "apk-public-key",
+                    "home/abuild/.config/abuild/*.rsa.pub",
+                    true
+                ),
             ]
         );
         assert!(built.declaration().outputs[0].name_is_placeholder);

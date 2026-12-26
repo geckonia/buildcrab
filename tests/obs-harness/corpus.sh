@@ -199,11 +199,11 @@ backend_recipe() {
 # to the fixture package directory for rpm (flat .spec
 # corpus) and
 # to tests/obs-harness/corpus/<backend>/<package>/ for the
-# other backends. The deb form is the .dsc plus its single
-# native tarball: the form both stock OBS (dsc build type)
-# and the buildcrab deb backend model. Orig/debian/component
-# tarballs and debian.tar.* overlays are not modelled and
-# are not in the corpus.
+# other backends. The deb corpus form is the .dsc plus its
+# single native tarball. The quilt orig/debian form, a
+# clearsigned .dsc, build.script, and the debian.control
+# overlay are modelled in the backend and fixture-tested;
+# they are not in the dual-run corpus.
 # FILES is the output, read by the sourcing script.
 # shellcheck disable=SC2034
 package_files() {

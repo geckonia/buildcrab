@@ -178,22 +178,25 @@ install_call_flatpak_builder_shim \
 # binaries cannot execute, so refuse by name instead of
 # dispatching jobs that fail inside the root.
 # binfmt_registration_ok <registration-file>: enabled,
-# with an interpreter usable from here -- a regular
-# executable file in this container, or pinned by the
-# F flag (the kernel then holds the host binary open,
-# so the path need not exist in the image).
+# binfmt_misc itself enabled (the sibling status file:
+# a handler can read enabled while the kernel will not
+# invoke it), and pinned by the F flag. Foreign
+# binaries run after entering the build root; without F
+# the kernel resolves the interpreter path inside that
+# root, where a host/container path check establishes
+# nothing. With F the kernel holds the host binary
+# open, so the path need not exist in the image or root.
 binfmt_registration_ok() {
-    local registration="$1" interpreter flags
+    local registration="$1" flags
     grep -qx enabled "$registration" 2>/dev/null || return 1
-    interpreter="$(sed -n 's/^interpreter //p' \
-        "$registration" 2>/dev/null)"
+    grep -qx enabled "$(dirname "$registration")/status" \
+        2>/dev/null || return 1
     flags="$(sed -n 's/^flags: //p' \
         "$registration" 2>/dev/null)"
     case "$flags" in
         *F*) return 0 ;;
+        *) return 1 ;;
     esac
-    [ -n "$interpreter" ] && [ -f "$interpreter" ] \
-        && [ -x "$interpreter" ]
 }
 
 # The variant/arch pair already validated above; only
@@ -204,7 +207,7 @@ if [ "$FIXTURE_ARCH" = aarch64 ]; then
     if [ "$(uname -m)" != aarch64 ] \
         && ! binfmt_registration_ok \
             /host-binfmt-misc/qemu-aarch64; then
-        echo "worker-entry: aarch64 fixture needs an aarch64 host or an enabled qemu-aarch64 binfmt registration with a usable interpreter" >&2
+        echo "worker-entry: aarch64 fixture needs an aarch64 host or an enabled F-pinned qemu-aarch64 binfmt registration with binfmt_misc enabled" >&2
         exit 1
     fi
     worker_arch_args=(--arch aarch64)

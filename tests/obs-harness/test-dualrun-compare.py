@@ -861,7 +861,7 @@ run_case(
     "log-genbuildreqs-probe-leak",
     {"log": probe_leak_log},
     False,
-    "log Wrote line names another rpm",
+    "log Wrote buildreqs intermediate",
     stock_overrides={"log": generate_log},
 )
 run_case(
@@ -1232,9 +1232,12 @@ run_case(
     "Wrote",
 )
 # Wrote-only debug outputs are the empty-debuginfo
-# deletion, for both debug suffixes; a non-debug name
-# merely containing the marker still diffs, and a listed
-# debug rpm with no Wrote line still diffs.
+# deletion only with per-arm evidence the cleanup check
+# ran after the Wrote line, for both debug suffixes; the
+# same Wrote-only debug rpm with no cleanup marker (both
+# arms losing it in collection) still diffs. A non-debug
+# name merely containing the marker still diffs, and a
+# listed debug rpm with no Wrote line still diffs.
 for debug_name in (
     "buildcrab-hello-debuginfo-1.0-1.noarch.rpm",
     "buildcrab-hello-debugsource-1.0-1.noarch.rpm",
@@ -1243,6 +1246,8 @@ for debug_name in (
         "[    6s] ... running 00-check-install-rpms\n",
         "[    5s] Wrote: /usr/src/packages/RPMS/noarch/"
         f"{debug_name}\n"
+        "[    6s] ... running 50-check-debuginfo\n"
+        "[    6s] ... testing for empty debuginfo packages\n"
         "[    6s] ... running 00-check-install-rpms\n",
     )
     run_case(
@@ -1250,6 +1255,19 @@ for debug_name in (
         {"log": debug_log},
         True,
         stock_overrides={"log": debug_log},
+    )
+    unproven_log = LOG.replace(
+        "[    6s] ... running 00-check-install-rpms\n",
+        "[    5s] Wrote: /usr/src/packages/RPMS/noarch/"
+        f"{debug_name}\n"
+        "[    6s] ... running 00-check-install-rpms\n",
+    )
+    run_case(
+        f"wrote-only-{debug_name.split('-')[2]}-no-cleanup",
+        {"log": unproven_log},
+        False,
+        "50-check-debuginfo",
+        stock_overrides={"log": unproven_log},
     )
 tools_log = LOG.replace(
     "[    6s] ... running 00-check-install-rpms\n",
@@ -1381,6 +1399,47 @@ for _passes, _arm in ((3, "stock"), (2, "engine")):
         _gen_log(_passes), "buildcrab-hello", arm=_arm)
     assert any("duplicated" in problem for problem in _problems), \
         (_passes, _arm, _problems)
+# The stock buildreqs intermediate is waived only in the
+# dynamic-buildrequires stage that produces it, with the
+# elapsed prefix, exactly once. After %install, without
+# the prefix, duplicated, or in the engine arm it stays
+# log evidence.
+_nosrc = (
+    "[    4s] Wrote: /usr/src/packages/SRPMS/"
+    "buildcrab-hello-1.0-1.buildreqs.nosrc.rpm\n"
+)
+_gen_wrote_log = _gen_log(2).replace(
+    "[    5s] Executing(%mkbuilddir)",
+    _nosrc + "[    5s] Executing(%mkbuilddir)", 1)
+_markers, _problems = compare_mod.rpm_log_markers(
+    _gen_wrote_log, "buildcrab-hello", arm="stock")
+assert not _problems, _problems
+assert not any("buildreqs" in marker for marker in _markers), _markers
+for _bad_log, _arm in (
+    # No %generate_buildrequires stage at all: the extra
+    # intermediate after %install is not waived.
+    (LOG.replace(
+        "[    6s] ... running 00-check-install-rpms\n",
+        _nosrc + "[    6s] ... running 00-check-install-rpms\n"),
+     "stock"),
+    # In the stage but without the elapsed prefix.
+    (_gen_log(2).replace(
+        "[    5s] Executing(%mkbuilddir)",
+        _nosrc.split("] ", 1)[1]
+        + "[    5s] Executing(%mkbuilddir)", 1),
+     "stock"),
+    # Duplicated in the stage.
+    (_gen_log(2).replace(
+        "[    5s] Executing(%mkbuilddir)",
+        _nosrc + _nosrc + "[    5s] Executing(%mkbuilddir)", 1),
+     "stock"),
+    # The engine arm never waives it.
+    (_gen_wrote_log, "engine"),
+):
+    _markers, _problems = compare_mod.rpm_log_markers(
+        _bad_log, "buildcrab-hello", arm=_arm)
+    assert any("buildreqs" in problem for problem in _problems), \
+        (_arm, _problems)
 _dup_prep_log = _gen_log(1).replace(
     "Executing(%build)",
     "Executing(%prep): /bin/sh -e /tmp/x\n"

@@ -2475,6 +2475,61 @@ aarch64_config="$(provision_body "$tmp/prov-aarch64" /source/buildcrab:stage2-rp
     || fail_test "factory-aarch64 provision sent no _config"
 cmp "$tmp/tumbleweed.conf" "$aarch64_config" \
     || fail_test "factory-aarch64 _config is not the Tumbleweed config"
+# A tier carrying buildcrab-sccache uploads the sccache
+# BuildFlags beside any variant additions: the package
+# refuses a compiler environment not naming sccache, so
+# the flags are part of its provisioning, on the plain
+# config and on the Leap additions alike. The trimmed
+# corpus carries no sccache tier, so the copied harness
+# adds it to the full tier.
+cp -R "$HARNESS_DIR" "$tmp/prov-sccache-harness"
+python3 - "$tmp/prov-sccache-harness/corpus.sh" <<'SCCACHE_PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+old = "                buildcrab-genbuildreqs\n"
+assert text.count(old) == 1
+path.write_text(text.replace(
+    old, old + "                buildcrab-sccache\n"))
+SCCACHE_PY
+sccache_result="$dod_result<status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/></result></resultlist>"
+set +e
+run_provision_stub_raw full "$sccache_result" \
+    "$tmp/prov-sccache" "$tmp/prov-sccache-harness"
+sccache_code=$?
+set -e
+[ "$sccache_code" -eq 0 ] \
+    || fail_test "stubbed sccache provision failed: $(cat "$tmp/prov-sccache.out")"
+sccache_config="$(provision_body "$tmp/prov-sccache" /source/buildcrab:stage2/_config)" \
+    || fail_test "sccache provision sent no _config"
+cat "$tmp/tumbleweed.conf" > "$tmp/sccache-config-want"
+printf '\n' >> "$tmp/sccache-config-want"
+printf '%s\n' \
+    'BuildFlags: ccachetype:sccache' \
+    'BuildFlags: useccache:buildcrab-sccache' \
+    >> "$tmp/sccache-config-want"
+cmp "$tmp/sccache-config-want" "$sccache_config" \
+    || fail_test "sccache _config lacks the BuildFlags: $(cat "$sccache_config")"
+leap_sccache_result="<resultlist><result project='buildcrab:stage2-rpm-leap' repository='standard' arch='x86_64'><status package='buildcrab-hello' code='succeeded'/><status package='buildcrab-flavor' code='disabled'/><status package='buildcrab-flavor:extra' code='succeeded'/><status package='buildcrab-failing' code='failed'/><status package='buildcrab-unresolvable' code='unresolvable'/><status package='buildcrab-genbuildreqs' code='succeeded'/><status package='buildcrab-sccache' code='succeeded'/></result></resultlist>"
+set +e
+run_provision_stub_raw full "$leap_sccache_result" \
+    "$tmp/prov-leap-sccache" "$tmp/prov-sccache-harness" \
+    "$tmp/tumbleweed.conf" x86_64 rpm leap
+sccache_code=$?
+set -e
+[ "$sccache_code" -eq 0 ] \
+    || fail_test "stubbed leap sccache provision failed: $(cat "$tmp/prov-leap-sccache.out")"
+leap_sccache_config="$(provision_body "$tmp/prov-leap-sccache" /source/buildcrab:stage2-rpm-leap/_config)" \
+    || fail_test "leap sccache provision sent no _config"
+cat "$HARNESS_DIR/corpus/leap.conf" \
+    "$HARNESS_DIR/corpus/leap-local.conf" \
+    > "$tmp/leap-sccache-config-want"
+printf '%s\n' \
+    'BuildFlags: ccachetype:sccache' \
+    'BuildFlags: useccache:buildcrab-sccache' \
+    >> "$tmp/leap-sccache-config-want"
+cmp "$tmp/leap-sccache-config-want" "$leap_sccache_config" \
+    || fail_test "leap sccache _config is not additions plus BuildFlags"
 # Flatpak provision stubbed end to end: the auxiliary
 # runtime packages build (compact result XML, both
 # succeeded in the runtime project), their specs and
@@ -5383,24 +5438,24 @@ for _variant, _row in compare.FIXTURE_VARIANTS.items():
     # The allowed-arch set: variant_arch_allowed agrees
     # with the mirror row (None: every modelled binary
     # arch, the arch-orthogonal tumbleweed shape) over
-    # every backend and the whole arch domain. The shell
-    # decision is per variant; the mirror additionally
-    # requires the backend to model the variant.
-    for _backend in _backends:
-        for _arch in _arches:
-            _allowed = subprocess.run(
-                ["bash", "-c",
-                 '. "$1/corpus.sh"; '
-                 'variant_arch_allowed "$2" "$3"',
-                 "drift", str(harness), _variant, _arch],
-                capture_output=True, text=True)
-            _mirror = (
-                _arch in _fm.MODELLED_ARCHES
-                and _arch not in ("noarch", "src")
-                and (_row["arches"] is None
-                     or _arch in _row["arches"]))
-            assert (_allowed.returncode == 0) == _mirror, (
-                _backend, _variant, _arch)
+    # the whole arch domain. The shell decision is per
+    # variant, so architectures only here; the
+    # whole-identity sweep below covers the
+    # backend-specific validation.
+    for _arch in _arches:
+        _allowed = subprocess.run(
+            ["bash", "-c",
+             '. "$1/corpus.sh"; '
+             'variant_arch_allowed "$2" "$3"',
+             "drift", str(harness), _variant, _arch],
+            capture_output=True, text=True)
+        _mirror = (
+            _arch in _fm.MODELLED_ARCHES
+            and _arch not in ("noarch", "src")
+            and (_row["arches"] is None
+                 or _arch in _row["arches"]))
+        assert (_allowed.returncode == 0) == _mirror, (
+            _variant, _arch)
 # The whole identity decision, every modelled
 # backend/variant pair over the arch domain, plus an
 # unmodelled variant and backend: shell and mirror
@@ -7357,6 +7412,47 @@ fi
 scheduler_match aarch64 \
     "perl -I /obs/src/backend bs_sched aarch64" \
     || fail_test "scheduler probe missed a separate-arg perl flag"
+# daemon_running: the captured process table reaches
+# the matcher directly, so an early match followed by
+# more than a pipe buffer of filler is running, never
+# SIGPIPE-as-absence under pipefail. The probe draws
+# the caller's remaining time as its cap, and a probe
+# consuming that time returns probe-failure, not a
+# late sighting.
+sed -n '/^daemon_running() {/,/^}/p' \
+    "$HARNESS_DIR/stand-up.sh" > "$tmp/daemon-running.sh"
+[ -s "$tmp/daemon-running.sh" ] \
+    || fail_test "daemon_running not found in stand-up.sh"
+bash -c '
+    set -o pipefail
+    budget_run_bounded() {
+        printf "bs_sched aarch64\n"
+        i=0
+        while [ "$i" -lt 4000 ]; do
+            printf "filler process line with arguments %s\n" "$i"
+            i=$((i + 1))
+        done
+    }
+    ENGINE=stub; BACKEND_CONTAINER=stub
+    . "$1"; . "$2"
+    daemon_running bs_sched aarch64
+' _ "$tmp/daemon-match.sh" "$tmp/daemon-running.sh" \
+    || fail_test "daemon_running read an early match in a large table as absence"
+DAEMON_CAP_FILE="$tmp/daemon-cap" bash -c '
+    set -o pipefail
+    budget_run_bounded() {
+        echo "$1" > "$DAEMON_CAP_FILE"
+        sleep 2.1
+        printf "bs_sched aarch64\n"
+    }
+    ENGINE=stub; BACKEND_CONTAINER=stub
+    . "$1"; . "$2"
+    daemon_running bs_sched aarch64 $((SECONDS + 1))
+    [ "$?" -eq 2 ]
+' _ "$tmp/daemon-match.sh" "$tmp/daemon-running.sh" \
+    || fail_test "daemon_running accepted a probe past the caller deadline"
+[ "$(cat "$tmp/daemon-cap")" = 1 ] \
+    || fail_test "daemon_running probe cap is not the remaining time: $(cat "$tmp/daemon-cap")"
 # daemon_absent: a failing probe never reads as absence
 # (no duplicate start); absent/running positively
 # probed return their own codes. Stub the probe and
@@ -7476,6 +7572,35 @@ wait_daemon_case "0 2 2" 3 900
     || fail_test "wait_daemon confirmed on one sighting"
 grep -q "not confirmed running: 1 sighting" "$tmp/wait.out" \
     || fail_test "wait_daemon unconfirmed unnamed: $(cat "$tmp/wait.out")"
+# A probe that itself consumes the remaining time: the
+# third sighting lands past the deadline and must not
+# confirm, however the earlier sightings read.
+set +e
+bash -c '
+    calls=0
+    daemon_running() {
+        calls=$((calls + 1))
+        if [ "$calls" -ge 3 ]; then
+            SECONDS=$((SECONDS + 5))
+        fi
+        return 0
+    }
+    budget_deadline() { echo $((SECONDS + 3)); }
+    budget_remaining() { echo 900; }
+    budget_poll_sleep() { SECONDS=$((SECONDS + 1)); }
+    budget_run_bounded() { echo "log-tail-stub"; }
+    ENGINE=stub; BACKEND_CONTAINER=stub
+    . "$1"
+    wait_daemon "bs_sched aarch64" \
+        /srv/obs/log/bs_sched-aarch64.log \
+        bs_sched aarch64
+' _ "$tmp/wait-daemon.sh" >"$tmp/wait.out" 2>&1
+wait_code=$?
+set -e
+[ "$wait_code" -ne 0 ] \
+    || fail_test "wait_daemon confirmed on a sighting past its deadline"
+grep -q "not confirmed running: 2 sighting" "$tmp/wait.out" \
+    || fail_test "wait_daemon late-sighting refusal unnamed: $(cat "$tmp/wait.out")"
 wait_daemon_case "1 1" 2 2
 [ "$wait_code" -ne 0 ] \
     || fail_test "wait_daemon accepted an exhausted budget"
@@ -7606,32 +7731,48 @@ ensure_sched_case ppc64le 0
     || fail_test "ensure_bs_sched accepted a modelled arch with no start mode"
 grep -q "no scheduler start mode for arch ppc64le" "$tmp/sched.out" \
     || fail_test "ensure_bs_sched ppc64le refusal unnamed"
-# Binfmt guard: enabled plus a usable interpreter --
-# regular executable in-container, or F-pinned. A
-# directory or nonexistent interpreter without F
-# refuses.
+# Binfmt guard: enabled handler, binfmt_misc itself
+# enabled (sibling status), and F-pinned -- foreign
+# binaries exec inside the build root, where a
+# host/container interpreter path establishes nothing.
+# A non-F registration refuses however usable its
+# interpreter path looks from here.
 sed -n '/^binfmt_registration_ok() {/,/^}/p' \
     "$HARNESS_DIR/worker-entry.sh" > "$tmp/binfmt-ok.sh"
 [ -s "$tmp/binfmt-ok.sh" ] \
     || fail_test "binfmt_registration_ok not found in worker-entry.sh"
 binfmt_case() {
-    # $1 interpreter, $2 flags
+    # $1 interpreter, $2 flags, $3 global status
+    # (default enabled)
     printf 'enabled\ninterpreter %s\nflags: %s\n' \
         "$1" "$2" > "$tmp/binfmt-registration"
+    printf '%s\n' "${3:-enabled}" > "$tmp/status"
     bash -c '. "$1"; binfmt_registration_ok "$2"' \
         _ "$tmp/binfmt-ok.sh" "$tmp/binfmt-registration"
 }
-binfmt_case /bin/true OC \
-    || fail_test "binfmt guard refused an executable interpreter"
 binfmt_case /nonexistent/qemu-aarch64 OCF \
     || fail_test "binfmt guard refused an F-pinned interpreter"
+if binfmt_case /bin/true OC; then
+    fail_test "binfmt guard accepted a non-F registration"
+fi
 if binfmt_case /nonexistent/qemu-aarch64 OC; then
     fail_test "binfmt guard accepted a nonexistent interpreter"
 fi
 if binfmt_case "$tmp" OC; then
     fail_test "binfmt guard accepted a directory interpreter"
 fi
-printf 'disabled\ninterpreter /bin/true\nflags: OC\n' \
+if binfmt_case /nonexistent/qemu-aarch64 OCF disabled; then
+    fail_test "binfmt guard accepted globally disabled binfmt_misc"
+fi
+rm -f "$tmp/status"
+printf 'enabled\ninterpreter /nonexistent/qemu-aarch64\nflags: OCF\n' \
+    > "$tmp/binfmt-registration"
+if bash -c '. "$1"; binfmt_registration_ok "$2"' \
+    _ "$tmp/binfmt-ok.sh" "$tmp/binfmt-registration"; then
+    fail_test "binfmt guard accepted a missing status file"
+fi
+printf 'enabled\n' > "$tmp/status"
+printf 'disabled\ninterpreter /bin/true\nflags: OCF\n' \
     > "$tmp/binfmt-registration"
 if bash -c '. "$1"; binfmt_registration_ok "$2"' \
     _ "$tmp/binfmt-ok.sh" "$tmp/binfmt-registration"; then
@@ -7738,6 +7879,7 @@ echo "stub sudo: $*" >&2
 exit "${SUDO_RC:-3}"
 EOF
 chmod +x "$tmp/binfmt-bin/sudo"
+printf 'enabled\n' > "$tmp/status"
 printf 'disabled\ninterpreter /bin/true\nflags: OC\n' \
     > "$tmp/binfmt-registration"
 set +e
@@ -7771,7 +7913,7 @@ grep -q "no registration at $tmp/binfmt-registration" \
     || fail_test "workflow binfmt missing registration unnamed"
 cat > "$tmp/binfmt-bin/sudo" <<EOF
 #!/usr/bin/env bash
-printf 'enabled\ninterpreter /bin/true\nflags: OC\n' \
+printf 'enabled\ninterpreter /bin/true\nflags: OCF\n' \
     > "$tmp/binfmt-registration"
 exit 3
 EOF
@@ -7785,7 +7927,7 @@ PATH="$tmp/binfmt-bin:$PATH" \
 grep -q "update-binfmts exited 3 but $tmp/binfmt-registration is enabled" \
     "$tmp/binfmt-workflow.out" \
     || fail_test "workflow binfmt enable failure beside enabled handler unreported"
-printf 'enabled\ninterpreter %s\nflags: OC\n' "$tmp" \
+printf 'enabled\ninterpreter %s\nflags: OCF\n' "$tmp" \
     > "$tmp/binfmt-registration"
 set +e
 PATH="$tmp/binfmt-bin:$PATH" \
@@ -7798,6 +7940,42 @@ set -e
 grep -q "not a regular executable file" \
     "$tmp/binfmt-workflow.out" \
     || fail_test "workflow binfmt interpreter refusal unnamed"
+cat > "$tmp/binfmt-bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$tmp/binfmt-bin/sudo"
+# An enabled non-F handler, and an F handler with
+# binfmt_misc globally disabled, both refuse: the
+# interpreter must resolve inside the build root and
+# the kernel must invoke it at all.
+printf 'enabled\ninterpreter /bin/true\nflags: OC\n' \
+    > "$tmp/binfmt-registration"
+printf 'enabled\n' > "$tmp/status"
+set +e
+PATH="$tmp/binfmt-bin:$PATH" \
+    bash -e "$tmp/binfmt-workflow.sh" \
+    >"$tmp/binfmt-workflow.out" 2>&1
+binfmt_code=$?
+set -e
+[ "$binfmt_code" -ne 0 ] \
+    || fail_test "workflow binfmt accepted a non-F handler"
+grep -q "not F-pinned" "$tmp/binfmt-workflow.out" \
+    || fail_test "workflow binfmt non-F refusal unnamed"
+printf 'enabled\ninterpreter /bin/true\nflags: OCF\n' \
+    > "$tmp/binfmt-registration"
+printf 'disabled\n' > "$tmp/status"
+set +e
+PATH="$tmp/binfmt-bin:$PATH" \
+    bash -e "$tmp/binfmt-workflow.sh" \
+    >"$tmp/binfmt-workflow.out" 2>&1
+binfmt_code=$?
+set -e
+[ "$binfmt_code" -ne 0 ] \
+    || fail_test "workflow binfmt accepted globally disabled binfmt_misc"
+grep -q "not F-pinned" "$tmp/binfmt-workflow.out" \
+    || fail_test "workflow binfmt global-disable refusal unnamed"
+printf 'enabled\n' > "$tmp/status"
 # bs_dodup shares the probe: program position, no arch.
 printf '%s\n' "/usr/bin/perl -w /obs/src/backend/bs_dodup --logfile /x" \
     | bash -c '. "$1"; daemon_args_match bs_dodup' \

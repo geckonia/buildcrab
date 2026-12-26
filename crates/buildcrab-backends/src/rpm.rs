@@ -929,6 +929,72 @@ impl RpmBackend {
                     .map_err(|error| BackendError::Unsupported(error.to_string()))
             }
         };
+        // Stock hook directories, one runner for every
+        // phase: finalize-system root setup before the
+        // first rpmbuild command (the genbuildreqs probe
+        // included), post-mkbaselibs-checks after baselibs
+        // generation, and the post-build checks after
+        // packaging. Scripts run in name order, failing
+        // the build on the first failure; only regular
+        // executable files run (a subdirectory is
+        // searchable but never a hook; -f still allows a
+        // symlink to an executable). Absent directories
+        // are no hooks, as stock's glob over an absent
+        // directory runs none. The scripts read the stock
+        // build environment: TOPDIR (argv,
+        // executor-resolved), BUILD_ROOT=/ and HOME=/root
+        // as stock exports them into the chroot, and
+        // /.build.packages naming the topdir. Only the
+        // post-build checks carry the running marker the
+        // comparator judges; finalize and mkbaselibs
+        // cleanup are setup/mutation, not verdicts.
+        let hook_step =
+            |id: &'static str, dirs: &'static str, announce: bool| -> Result<Step, BackendError> {
+                let announce = if announce {
+                    "echo \"... running ${script##*/}\"; "
+                } else {
+                    ""
+                };
+                let script = format!(
+                    "TOPDIR=$1; PNAME=$2; export TOPDIR PNAME; \
+                 for dir in {dirs}; do \
+                 [ -d \"$dir\" ] || continue; \
+                 rm -f /.build.packages; \
+                 ln -s \"${{TOPDIR#/}}\" /.build.packages || \
+                 ln -s . /.build.packages || exit 1; \
+                 break; done; \
+                 for dir in {dirs}; do \
+                 [ -d \"$dir\" ] || continue; \
+                 for script in \"$dir\"/*; do \
+                 [ -f \"$script\" ] && [ -x \"$script\" ] \
+                 || continue; \
+                 {announce}\
+                 BUILD_ROOT=/ HOME=/root \"$script\" || exit 1; \
+                 done; done"
+                );
+                let (topdir_text, topdir_absolute) = build::executor_path_text(&layout.topdir)?;
+                // Stock runs the hooks as root in the chroot;
+                // several checks chroot and install, which the
+                // build user cannot.
+                Ok(Step::build(
+                    id,
+                    BuildCommand::new_typed(
+                        "/bin/sh",
+                        vec![
+                            StepText::literal("-c"),
+                            StepText::literal(script),
+                            StepText::literal(format!("buildcrab-{id}")),
+                            step_path(&topdir_text, topdir_absolute)?,
+                            StepText::literal(
+                                summary
+                                    .expanded_package_name(&summary.name)
+                                    .unwrap_or_else(|_| summary.name.clone()),
+                            ),
+                        ],
+                    )?,
+                )
+                .with_run_as(buildcrab_core::runner::RunAs::Root))
+            };
         let script = "log=$1; dir=$2; shift 2; \
             rpmlint=/opt/testing/bin/rpmlint; \
             [ -x \"$rpmlint\" ] || rpmlint=/usr/bin/rpmlint; \
@@ -969,6 +1035,15 @@ impl RpmBackend {
         // generated-build-requires and this file carries the
         // set to re-resolve.
         let mut build_steps = Vec::new();
+        // finalize-system sets up the root stock builds
+        // in; it runs before the first rpmbuild command,
+        // not after packaging, so its effects reach the
+        // build and its payload.
+        build_steps.push(hook_step(
+            "finalize-system",
+            "/usr/lib/build/finalize-system",
+            false,
+        )?);
         if summary.dynamic_build_requires {
             let probe = rpmbuild_command_for_stage(&config, &staged_request, Stage::BuildRequires)?;
             let generated = if other.is_absolute() {
@@ -1112,67 +1187,29 @@ impl RpmBackend {
                 baselibs_step = baselibs_step.with_env(env);
             }
             build_steps.push(baselibs_step);
+            // Stock runs post-mkbaselibs-checks after
+            // mkbaselibs: its cleanup hook removes RPMs,
+            // so the published binary list is the list
+            // after it. Only with baselibs generation.
+            build_steps.push(hook_step(
+                "post-mkbaselibs-checks",
+                "/usr/lib/build/post-mkbaselibs-checks",
+                false,
+            )?);
         }
-        // Post-build checks, as stock obs-build runs them:
-        // the finalize-system root setup first (stock runs
-        // it before the build; here it only sets the root
-        // state the checks read, e.g. the secure permission
-        // level), then every executable in
+        // Post-build checks, as stock obs-build runs
+        // them: every regular executable in
         // /usr/lib/build/checks and
-        // /usr/lib/build/post-build-checks in the root, in
-        // name order, failing the build on the first
-        // failure. Leap installs the 50-check-* set whose
-        // filelist check fails builds stock fails; without
-        // this step the engine succeeded where stock
-        // refused. Absent directories are no checks, as
-        // stock's glob over an absent directory runs none.
-        // The check scripts read the stock build
-        // environment: TOPDIR (argv, executor-resolved),
-        // BUILD_ROOT=/ and HOME=/root as stock exports
-        // them into the chroot.
-        let checks_script = "TOPDIR=$1; PNAME=$2; export TOPDIR PNAME; \
-            if [ -d /usr/lib/build/finalize-system ] || \
-            [ -d /usr/lib/build/checks ] || \
-            [ -d /usr/lib/build/post-build-checks ]; then \
-            rm -f /.build.packages; \
-            ln -s \"${TOPDIR#/}\" /.build.packages || \
-            ln -s . /.build.packages || exit 1; \
-            fi; \
-            for dir in /usr/lib/build/finalize-system \
-            /usr/lib/build/checks \
-            /usr/lib/build/post-build-checks; do \
-            [ -d \"$dir\" ] || continue; \
-            for script in \"$dir\"/*; do \
-            [ -x \"$script\" ] || continue; \
-            case \"$dir\" in */finalize-system) ;; \
-            *) echo \"... running ${script##*/}\";; esac; \
-            BUILD_ROOT=/ HOME=/root \"$script\" || exit 1; \
-            done; done";
-        let (checks_topdir_text, checks_topdir_absolute) =
-            build::executor_path_text(&layout.topdir)?;
-        // Stock runs the checks as root in the chroot;
-        // several (00-check-install-rpms) chroot and
-        // install, which the build user cannot.
-        build_steps.push(
-            Step::build(
-                "post-build-checks",
-                BuildCommand::new_typed(
-                    "/bin/sh",
-                    vec![
-                        StepText::literal("-c"),
-                        StepText::literal(checks_script),
-                        StepText::literal("buildcrab-post-build-checks"),
-                        step_path(&checks_topdir_text, checks_topdir_absolute)?,
-                        StepText::literal(
-                            summary
-                                .expanded_package_name(&summary.name)
-                                .unwrap_or_else(|_| summary.name.clone()),
-                        ),
-                    ],
-                )?,
-            )
-            .with_run_as(buildcrab_core::runner::RunAs::Root),
-        );
+        // /usr/lib/build/post-build-checks in the root.
+        // Leap installs the 50-check-* set whose filelist
+        // check fails builds stock fails; without this
+        // step the engine succeeded where stock refused.
+        build_steps.push(hook_step(
+            "post-build-checks",
+            "/usr/lib/build/checks \
+             /usr/lib/build/post-build-checks",
+            true,
+        )?);
         build_steps.push(rpmlint_step);
 
         let directories = TopdirLayout::from_config(&config).directories();
@@ -1249,19 +1286,24 @@ fn apply_request_values(
                         "distro setting \"release\" must carry exactly one value".into(),
                     ));
                 };
-                if setting.contains('<') {
+                // The Leap form carries a spec: qualifier
+                // beside the first value; the scheduler
+                // substitutes that part as the concrete
+                // release (`lp160.<CI_CNT>.<B_CNT>`, or a
+                // concrete `lp160.1` beside a concrete first
+                // value). Select it before judging either
+                // shape, so a concrete pair never reads as
+                // one whitespace-carrying release.
+                let selected = setting
+                    .split_once(" spec:")
+                    .map_or(setting.as_str(), |(_, spec)| spec);
+                if selected.contains('<') {
                     // A buildconfig Release template
                     // (`<CI_CNT>.<B_CNT>`): honoured against
                     // the scheduler-substituted concrete
                     // request release it must match, never
                     // stamped or defined as-is.
-                    // The Leap form carries a spec: qualifier
-                    // beside the template; the scheduler
-                    // substitutes that part as the concrete
-                    // release (`lp160.<CI_CNT>.<B_CNT>`).
-                    let template = setting
-                        .split_once(" spec:")
-                        .map_or(setting.as_str(), |(_, spec)| spec);
+                    let template = selected;
                     match request.release() {
                         Some(release) if release_template_matches(template, release) => {}
                         Some(_) => {
@@ -1281,13 +1323,13 @@ fn apply_request_values(
                     }
                 } else {
                     if let Some(release) = request.release()
-                        && setting != release
+                        && selected != release
                     {
                         return Err(BackendError::Unsupported(
                             "distro release setting conflicts with the request release".into(),
                         ));
                     }
-                    distro_release = Some(setting);
+                    distro_release = Some(selected);
                 }
             }
             "optflags" => {
@@ -1989,7 +2031,8 @@ impl RecipeBackend for RpmBackend {
         // `error: Failed build dependencies:` is a check
         // failure, not an engine dependency failure -- so
         // their failures classify by step, never by
-        // rpmbuild signatures.
+        // rpmbuild signatures. The finalize-system and
+        // post-mkbaselibs-checks hook steps likewise.
         if !matches!(step_id, "rpmbuild" | "genbuildreqs" | "baselibs") {
             return FailureClassification {
                 kind: ErrorKind::Recipe,
@@ -2072,7 +2115,12 @@ mod tests {
         // is a check failure (recipe), never the engine
         // dependency verdict the same line earns from
         // rpmbuild itself; rpmlint likewise.
-        for step in ["post-build-checks", "rpmlint"] {
+        for step in [
+            "finalize-system",
+            "post-mkbaselibs-checks",
+            "post-build-checks",
+            "rpmlint",
+        ] {
             let check = backend.classify_failure(
                 ContractStage::Build,
                 step,
@@ -2124,10 +2172,58 @@ mod tests {
             .collect();
         assert_eq!(
             step_ids,
-            ["rpmbuild", "baselibs", "post-build-checks", "rpmlint"]
+            [
+                "finalize-system",
+                "rpmbuild",
+                "baselibs",
+                "post-mkbaselibs-checks",
+                "post-build-checks",
+                "rpmlint"
+            ]
+        );
+        // Hook steps run only regular executable files:
+        // a subdirectory in a hook directory is searchable
+        // (-x) but must never be executed.
+        for step in plan.build_steps() {
+            let args = format!("{:?}", step.command.args());
+            if args.contains("/usr/lib/build/") {
+                assert!(args.contains("[ -f"), "{}: {args}", step.id);
+                assert!(args.contains("[ -x"), "{}: {args}", step.id);
+            }
+        }
+        // finalize-system is root setup before the build,
+        // not a post-build check: its scripts carry no
+        // running marker, and the checks step no longer
+        // runs them after rpmbuild.
+        let finalize = &plan.build_steps()[0];
+        let finalize_args = format!("{:?}", finalize.command.args());
+        assert!(
+            finalize_args.contains("/usr/lib/build/finalize-system"),
+            "{finalize_args}"
+        );
+        assert!(!finalize_args.contains("running"), "{finalize_args}");
+        let checks = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "post-build-checks")
+            .unwrap();
+        let checks_args = format!("{:?}", checks.command.args());
+        assert!(!checks_args.contains("finalize-system"), "{checks_args}");
+        let mkbaselibs = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "post-mkbaselibs-checks")
+            .unwrap();
+        assert!(
+            format!("{:?}", mkbaselibs.command.args())
+                .contains("/usr/lib/build/post-mkbaselibs-checks")
         );
         // No epoch declared: neither rpmbuild step invents one.
-        for step in &plan.build_steps()[..2] {
+        for step in plan
+            .build_steps()
+            .iter()
+            .filter(|step| matches!(step.id.as_str(), "rpmbuild" | "baselibs"))
+        {
             assert!(!step.env.contains_key("SOURCE_DATE_EPOCH"), "{}", step.id);
             assert!(
                 !step.env.contains_key("SOURCE_DATE_EPOCH_MTIME"),
@@ -2146,7 +2242,11 @@ mod tests {
         let epoch_plan = RpmBackend::new()
             .plan(&PlanContext::new(&epoch_request, ExecutionMode::EngineRoot))
             .unwrap();
-        for step in &epoch_plan.build_steps()[..2] {
+        for step in epoch_plan
+            .build_steps()
+            .iter()
+            .filter(|step| matches!(step.id.as_str(), "rpmbuild" | "baselibs"))
+        {
             assert_eq!(
                 step.env
                     .get("SOURCE_DATE_EPOCH")
@@ -2164,7 +2264,13 @@ mod tests {
                 step.id
             );
         }
-        let baselibs_args = plan.build_steps()[1].command.args();
+        let baselibs_args = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "baselibs")
+            .unwrap()
+            .command
+            .args();
         assert!(
             baselibs_args.iter().any(|arg| arg == "demo-32bit"),
             "{baselibs_args:?}"
@@ -2607,10 +2713,22 @@ mod tests {
         let plan = RpmBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(plan.build_steps()[0].command.program(), "rpmbuild");
-        assert!(plan.build_steps()[0].login_shell);
+        assert_eq!(plan.build_steps()[0].id, "finalize-system");
+        // No baselibs generation, no post-mkbaselibs hooks.
+        assert!(
+            plan.build_steps()
+                .iter()
+                .all(|step| step.id != "post-mkbaselibs-checks")
+        );
+        let rpmbuild = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "rpmbuild")
+            .unwrap();
+        assert_eq!(rpmbuild.command.program(), "rpmbuild");
+        assert!(rpmbuild.login_shell);
         // No epoch declared: no SOURCE_DATE_EPOCH invented.
-        assert!(!plan.build_steps()[0].env.contains_key("SOURCE_DATE_EPOCH"));
+        assert!(!rpmbuild.env.contains_key("SOURCE_DATE_EPOCH"));
         // Declared epoch: stock spelling, mtime clamped to
         // epoch+1.
         let epoch_request = request
@@ -2620,7 +2738,12 @@ mod tests {
         let epoch_plan = RpmBackend::new()
             .plan(&PlanContext::new(&epoch_request, ExecutionMode::EngineRoot))
             .unwrap();
-        let env = &epoch_plan.build_steps()[0].env;
+        let env = &epoch_plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "rpmbuild")
+            .unwrap()
+            .env;
         assert_eq!(
             env.get("SOURCE_DATE_EPOCH").map(|v| v.resolve("/")),
             Some("1765972800".to_owned())
@@ -2629,12 +2752,9 @@ mod tests {
             env.get("SOURCE_DATE_EPOCH_MTIME").map(|v| v.resolve("/")),
             Some("1765972801".to_owned())
         );
-        assert_eq!(
-            plan.build_steps()[0].effective_command().program(),
-            "/bin/bash"
-        );
+        assert_eq!(rpmbuild.effective_command().program(), "/bin/bash");
         assert!(
-            plan.build_steps()[0]
+            rpmbuild
                 .command
                 .args()
                 .iter()
@@ -2646,13 +2766,13 @@ mod tests {
         // _enable_debug_packages undefine, transported as
         // argv --undefine (a macro file cannot undefine).
         assert!(
-            plan.build_steps()[0]
+            rpmbuild
                 .command
                 .args()
                 .iter()
                 .any(|arg| arg == "--undefine=_enable_debug_packages"),
             "{:?}",
-            plan.build_steps()[0].command.args()
+            rpmbuild.command.args()
         );
         // Debuginfo capability: insertion macros, declared
         // debug outputs, and exact optional debug specs.
@@ -2722,7 +2842,8 @@ mod tests {
         let dynamic_plan = RpmBackend::new()
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
-        assert_eq!(dynamic_plan.build_steps()[0].id, "genbuildreqs");
+        assert_eq!(dynamic_plan.build_steps()[0].id, "finalize-system");
+        assert_eq!(dynamic_plan.build_steps()[1].id, "genbuildreqs");
         assert!(
             dynamic_plan
                 .artifact_specs()
@@ -2731,8 +2852,8 @@ mod tests {
             "{:?}",
             dynamic_plan.artifact_specs()
         );
-        assert_eq!(dynamic_plan.build_steps()[1].command.program(), "rpmbuild");
-        let probe_args: Vec<String> = dynamic_plan.build_steps()[0]
+        assert_eq!(dynamic_plan.build_steps()[2].command.program(), "rpmbuild");
+        let probe_args: Vec<String> = dynamic_plan.build_steps()[1]
             .command
             .args()
             .iter()
@@ -2773,7 +2894,11 @@ mod tests {
                 ExecutionMode::EngineRoot,
             ))
             .unwrap();
-        let nocheck_args: Vec<String> = nocheck_plan.build_steps()[0]
+        let nocheck_args: Vec<String> = nocheck_plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "genbuildreqs")
+            .unwrap()
             .command
             .args()
             .iter()
@@ -2933,8 +3058,13 @@ mod tests {
             assert_eq!(step.effective_workdir().as_str(), "/");
         }
         // The build step's staged recipe path is root-relative.
-        assert_eq!(plan.build_steps()[0].workdir, None);
-        assert_eq!(plan.build_steps()[0].effective_workdir().as_str(), "/");
+        let rpmbuild = plan
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "rpmbuild")
+            .unwrap();
+        assert_eq!(rpmbuild.workdir, None);
+        assert_eq!(rpmbuild.effective_workdir().as_str(), "/");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3577,18 +3707,19 @@ mod tests {
             .find(|spec| spec.kind() == "rpmlint")
             .expect("rpmlint spec");
         assert!(lint.required(), "rpmlint.log must be required: {lint:?}");
-        let script = format!("{:?}", built.build_steps()[2].command.args());
+        let rpmlint = built
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "rpmlint")
+            .unwrap();
+        let script = format!("{:?}", rpmlint.command.args());
         assert!(script.contains("rpmlint not installed"), "{script}");
         assert!(script.contains("rpmlint.log"), "{script}");
         // The log path travels as a root-relative argv value
         // the executor resolves, never a literal /OTHER path
         // baked into the script.
         assert!(
-            built.build_steps()[2]
-                .command
-                .args()
-                .iter()
-                .any(|arg| arg.has_root_path()),
+            rpmlint.command.args().iter().any(|arg| arg.has_root_path()),
             "{script}"
         );
         // A buildconfig Release template is honoured against
@@ -3637,6 +3768,62 @@ mod tests {
                 ))
                 .is_ok()
         );
+        // A concrete spec: pair selects the spec: value
+        // before the template test: the matching request
+        // release is honoured, and with no request release
+        // the selected concrete value stamps.
+        let concrete_pair = |release: Option<&str>| {
+            let request = request.clone().with_distro(
+                DistroConfig::new("example")
+                    .unwrap()
+                    .with_setting("release", vec!["1 spec:lp160.1".into()])
+                    .unwrap(),
+            );
+            match release {
+                Some(release) => request.with_release(release).unwrap(),
+                None => request,
+            }
+        };
+        assert!(
+            backend
+                .plan(&PlanContext::new(
+                    &concrete_pair(Some("lp160.1")),
+                    ExecutionMode::EngineRoot
+                ))
+                .is_ok()
+        );
+        assert!(
+            backend
+                .plan(&PlanContext::new(
+                    &concrete_pair(None),
+                    ExecutionMode::EngineRoot
+                ))
+                .is_ok()
+        );
+        // A template only in the spec: value is still a
+        // template, and a concrete spec: value beside a
+        // template first half still stamps concrete.
+        for (setting, release) in [
+            ("1 spec:lp160.<CI_CNT>.<B_CNT>", Some("lp160.4.1")),
+            ("<CI_CNT>.<B_CNT> spec:lp160.1", Some("lp160.1")),
+            ("<CI_CNT>.<B_CNT> spec:lp160.1", None),
+        ] {
+            let mut request = request.clone().with_distro(
+                DistroConfig::new("example")
+                    .unwrap()
+                    .with_setting("release", vec![setting.into()])
+                    .unwrap(),
+            );
+            if let Some(release) = release {
+                request = request.with_release(release).unwrap();
+            }
+            assert!(
+                backend
+                    .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                    .is_ok(),
+                "{setting} {release:?}"
+            );
+        }
         let error = backend
             .plan(&PlanContext::new(
                 &templated(None),
@@ -4002,12 +4189,15 @@ mod tests {
         // the container executor refuses (image profile, not
         // root profile); topdir resolution is exercised on
         // the same step without the declaration.
-        let error = executor
-            .run_step(&built.build_steps()[0], None)
-            .unwrap_err();
+        let rpmbuild = built
+            .build_steps()
+            .iter()
+            .find(|step| step.id == "rpmbuild")
+            .unwrap();
+        let error = executor.run_step(rpmbuild, None).unwrap_err();
         assert!(error.message.contains("login shell"), "{}", error.message);
         assert!(recording.0.lock().unwrap().is_empty());
-        let step = built.build_steps()[0].clone().with_login_shell(false);
+        let step = rpmbuild.clone().with_login_shell(false);
         executor.run_step(&step, None).unwrap();
         let invocations = recording.0.lock().unwrap();
         let args = &invocations[0].args;
@@ -4106,7 +4296,13 @@ mod tests {
                 Box::new(recording.clone()),
             )
             .unwrap();
-            let step = built.build_steps()[0].clone().with_login_shell(false);
+            let step = built
+                .build_steps()
+                .iter()
+                .find(|step| step.id == "rpmbuild")
+                .unwrap()
+                .clone()
+                .with_login_shell(false);
             let error = executor.run_step(&step, None).unwrap_err();
             assert!(
                 error.message.contains("expansion-safe"),

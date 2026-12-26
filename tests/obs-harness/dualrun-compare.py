@@ -4225,6 +4225,8 @@ def rpm_log_markers(text, package, arm="engine"):
     spec = f"{source_package(package)}.spec"
     markers = []
     problems = []
+    current_section = None
+    buildreqs_intermediates = 0
     for raw in text.splitlines():
         prefix = re.match(r"^\[\s*[0-9]+s\]\s?", raw)
         line = raw[prefix.end():] if prefix else raw
@@ -4263,6 +4265,7 @@ def rpm_log_markers(text, package, arm="engine"):
             wrote = re.search(r"^Wrote:\s+(\S+)$", line.strip())
             if section:
                 if section.group(1) in LOG_SECTIONS:
+                    current_section = section.group(1)
                     marker(f"section {section.group(1)}")
                 else:
                     problems.append(
@@ -4270,8 +4273,7 @@ def rpm_log_markers(text, package, arm="engine"):
                     )
             elif wrote:
                 basename = Path(wrote.group(1)).name
-                if arm == "stock" and \
-                        basename.endswith(".buildreqs.nosrc.rpm") and \
+                if basename.endswith(".buildreqs.nosrc.rpm") and \
                         binary_name_ok(
                             basename.replace(
                                 ".buildreqs.nosrc.rpm", ".src.rpm"
@@ -4280,8 +4282,23 @@ def rpm_log_markers(text, package, arm="engine"):
                         ):
                     # The stock dynamic-buildrequires stage
                     # writes this intermediate, then removes
-                    # it; it is not a produced binary.
-                    pass
+                    # it; it is not a produced binary. Waive
+                    # it only there: stock arm, elapsed
+                    # prefix present, inside
+                    # %generate_buildrequires, exactly once.
+                    # Any other occurrence stays log
+                    # evidence, never silently discarded.
+                    buildreqs_intermediates += 1
+                    if arm != "stock" or not prefix or \
+                            current_section != \
+                            "%generate_buildrequires" or \
+                            buildreqs_intermediates != 1:
+                        problems.append(
+                            "log Wrote buildreqs intermediate "
+                            "outside the stock "
+                            "%generate_buildrequires stage: "
+                            f"{raw!r}"
+                        )
                 elif binary_name_ok(basename, package) and basename.endswith(
                     ".rpm"
                 ):
@@ -5694,8 +5711,12 @@ def compare(
             )
         # 50-check-debuginfo deletes empty debuginfo and
         # debugsource packages after rpmbuild wrote them;
-        # a wrote-only debug package is that deletion, in
-        # either arm. Every other wrote/listed mismatch
+        # a wrote-only debug package is that deletion only
+        # with per-arm evidence the cleanup check ran
+        # after the Wrote line (its running marker or
+        # header, elapsed-prefixed). Without it, both arms
+        # losing the package in collection would read as
+        # the deletion. Every other wrote/listed mismatch
         # diffs.
         def wrote_only_debug(name):
             # The 50-check-debuginfo deletion removes binary
@@ -5710,9 +5731,44 @@ def compare(
                 )
             )
 
+        log_lines = [
+            re.sub(r"^\[\s*[0-9]+s\]\s?", "", raw).strip()
+            if re.match(r"^\[\s*[0-9]+s\]", raw) else None
+            for raw in snap["log.txt"].splitlines()
+        ]
+        cleanup_at = [
+            index for index, line in enumerate(log_lines)
+            if line in (
+                "... running 50-check-debuginfo",
+                "... testing for empty debuginfo packages",
+            )
+        ]
+        wrote_at = {}
+        for index, line in enumerate(log_lines):
+            match = re.match(r"^Wrote:\s+(\S+)$", line or "")
+            if match:
+                wrote_at[Path(match.group(1)).name] = index
+
+        def debug_deleted(name):
+            return wrote_only_debug(name) and any(
+                index > wrote_at.get(name, -1)
+                for index in cleanup_at
+            )
+
+        unproven_debug = [
+            name for name in wrote
+            if name not in rpms and wrote_only_debug(name)
+            and not debug_deleted(name)
+        ]
+        if unproven_debug:
+            diffs.append(
+                f"{label} succeeded but wrote-only debug rpms "
+                f"{sorted(unproven_debug)!r} carry no "
+                f"50-check-debuginfo cleanup evidence"
+            )
         wrote_kept = [
             name for name in wrote
-            if name in rpms or not wrote_only_debug(name)
+            if name in rpms or not debug_deleted(name)
         ]
         if sorted(wrote_kept) != sorted(rpms):
             diffs.append(

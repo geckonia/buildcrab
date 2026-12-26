@@ -36,8 +36,14 @@ fn registry_detects_and_declares_a_spec() {
     let plan = backend
         .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
         .unwrap();
-    assert_eq!(plan.build_steps()[0].command.program(), "rpmbuild");
-    assert_eq!(plan.build_steps()[0].command.args()[0], "-ba");
+    assert_eq!(plan.build_steps()[0].id, "finalize-system");
+    let rpmbuild = plan
+        .build_steps()
+        .iter()
+        .find(|step| step.id == "rpmbuild")
+        .unwrap();
+    assert_eq!(rpmbuild.command.program(), "rpmbuild");
+    assert_eq!(rpmbuild.command.args()[0], "-ba");
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

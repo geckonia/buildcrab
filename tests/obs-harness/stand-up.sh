@@ -236,6 +236,7 @@ wait_backend_restart() {
     # calls draw from the same aggregate budget.
     local cap="$1" started=$SECONDS last_report=$SECONDS deadline
     deadline="$(budget_deadline "$cap")" || return 1
+    local BUDGET_WAIT_DEADLINE="$deadline"
     echo "waiting for the backend to come back after restart (cap ${cap}s, budget remaining $(budget_remaining)s) ..."
     while [ "$SECONDS" -lt "$deadline" ]; do
         if curl_bounded 10 -fsS -o /dev/null "$BASE_URL/about" 2>/dev/null \
@@ -250,6 +251,7 @@ wait_backend_restart() {
         budget_poll_sleep "$deadline" 5 || true
     done
     echo "stand-up: backend did not come back after restart (no /about or no bs_srcserver within ${cap}s cap, budget remaining $(budget_remaining)s)" >&2
+    BUDGET_WAIT_DEADLINE=""
     budget_run_bounded 30 "$ENGINE" logs --tail 40 \
         "$BACKEND_CONTAINER" >&2 2>&1 || true
     return 1
@@ -264,6 +266,7 @@ wait_backend_restart() {
 daemon_absent() {
     local program="$1" arch="${2:-}" deadline rc
     deadline="$(budget_deadline 30)" || return 2
+    local BUDGET_WAIT_DEADLINE="$deadline"
     while :; do
         daemon_running "$program" "$arch" "$deadline" && rc=0 || rc=$?
         [ "$rc" -eq 0 ] && return 1
@@ -276,7 +279,10 @@ daemon_absent() {
 daemon_log_tail() {
     # $1 log path inside the backend container, empty
     # when the daemon is backend-managed and its log is
-    # not ours to name.
+    # not ours to name. A diagnostic after a wait draws
+    # from the aggregate budget, not the expired wait.
+    # shellcheck disable=SC2034 # read by budget.sh bounded calls
+    local BUDGET_WAIT_DEADLINE=""
     [ -n "$1" ] || return 0
     echo "stand-up: log tail ($1):" >&2
     budget_run_bounded 30 "$ENGINE" exec \
@@ -310,6 +316,8 @@ wait_daemon() {
         echo "stand-up: $label startup wait has no usable budget deadline; refusing" >&2
         return 1
     fi
+    # shellcheck disable=SC2034 # read by budget.sh bounded calls
+    local BUDGET_WAIT_DEADLINE="$deadline"
     started=$SECONDS
     while [ "$SECONDS" -lt "$deadline" ]; do
         daemon_running "$program" "$arch" "$deadline" && rc=0 || rc=$?

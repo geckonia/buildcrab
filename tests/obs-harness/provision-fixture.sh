@@ -2052,6 +2052,7 @@ XML
         done
         echo "Waiting for the auxiliary packages to build ..."
         aux_deadline="$(budget_deadline "$PAYLOAD_TIMEOUT_SECONDS")"
+        BUDGET_WAIT_DEADLINE="$aux_deadline"
         aux_started=$SECONDS
         while true; do
             # The auxiliary download is this wait's
@@ -2086,6 +2087,7 @@ XML
             fi
             budget_poll_sleep "$aux_deadline" 10 || true
         done
+        unset BUDGET_WAIT_DEADLINE
     fi
 fi
 
@@ -2271,6 +2273,7 @@ fi
 if [ -n "$main_download" ]; then
     echo "Waiting for the download-on-demand daemon to recheck $PROJECT/$REPO ..."
     deadline="$(budget_deadline "$DOD_RECHECK_TIMEOUT_SECONDS")"
+    BUDGET_WAIT_DEADLINE="$deadline"
     dod_started=$SECONDS
     dod_last_report=$SECONDS
     while true; do
@@ -2284,6 +2287,7 @@ if [ -n "$main_download" ]; then
         fi
         if [ "$SECONDS" -ge "$deadline" ]; then
             echo "download-on-demand daemon did not recheck $PROJECT/$REPO within $((SECONDS - dod_started))s (cap ${DOD_RECHECK_TIMEOUT_SECONDS}s, budget remaining $(budget_remaining)s, cookie '${cookie_epoch:-absent}')" >&2
+            unset BUDGET_WAIT_DEADLINE
             budget_run_bounded 30 "$ENGINE" exec "$BACKEND_CONTAINER" sh -c 'ls -la /srv/obs/dods/ 2>&1; tail -40 /srv/obs/log/bs_dodup.log 2>&1' >&2 || true
             exit 1
         fi
@@ -2293,6 +2297,7 @@ if [ -n "$main_download" ]; then
         fi
         budget_poll_sleep "$deadline" 10 || true
     done
+    unset BUDGET_WAIT_DEADLINE
 fi
 
 buildinfo_resolved() {
@@ -2347,6 +2352,7 @@ PYEOF
 echo "Waiting for the $PACKAGE buildinfo to resolve ..."
 buildinfo_url="$BASE_URL/build/$PROJECT/$REPO/$ARCH/$PACKAGE/_buildinfo"
 deadline="$(budget_deadline "$POLL_TIMEOUT_SECONDS")"
+BUDGET_WAIT_DEADLINE="$deadline"
 buildinfo_started=$SECONDS
 buildinfo_last_report=$SECONDS
 body_file="$(mktemp)"
@@ -2359,6 +2365,7 @@ while true; do
         200|404|000|429|5??) ;;
         *)
             echo "buildinfo request failed with HTTP $http_code:" >&2
+            unset BUDGET_WAIT_DEADLINE
             budget_run_bounded 30 cat "$body_file" >&2 || true
             exit 1
             ;;
@@ -2372,6 +2379,7 @@ while true; do
     if [ "$SECONDS" -ge "$deadline" ]; then
         echo "buildinfo did not resolve within cap ${POLL_TIMEOUT_SECONDS}s (budget remaining $(budget_remaining)s, last HTTP $http_code)" >&2
         printf '%s\n' "$last_body" >&2
+        unset BUDGET_WAIT_DEADLINE
         budget_run_bounded 30 "$ENGINE" exec "$BACKEND_CONTAINER" sh -c \
             'ls -la /srv/obs/dods/.failed/ 2>&1; cat /srv/obs/dods/.failed/* 2>/dev/null; tail -40 /srv/obs/log/bs_dodup.log 2>&1' >&2 || true
         exit 1
@@ -2388,6 +2396,7 @@ while true; do
     fi
     budget_poll_sleep "$deadline" 10 || true
 done
+unset BUDGET_WAIT_DEADLINE
 
 # Buildinfo resolving is not payload readiness: the scheduler
 # blocks every package on "downloading N dod packages" until
@@ -2396,6 +2405,8 @@ done
 # aggregate budget, until no corpus package is blocked on it.
 echo "Waiting for the download-on-demand payload ..."
 payload_deadline="$(budget_deadline "$PAYLOAD_TIMEOUT_SECONDS")"
+# shellcheck disable=SC2034 # read by budget.sh bounded calls
+BUDGET_WAIT_DEADLINE="$payload_deadline"
 payload_started=$SECONDS
 payload_last_report=$SECONDS
 while true; do
@@ -2409,6 +2420,7 @@ while true; do
     fi
     if [ "$SECONDS" -ge "$payload_deadline" ]; then
         echo "download-on-demand payload not ready within $((SECONDS - payload_started))s (cap ${PAYLOAD_TIMEOUT_SECONDS}s, budget remaining $(budget_remaining)s): $blocked" >&2
+        unset BUDGET_WAIT_DEADLINE
         budget_run_bounded 30 "$ENGINE" exec "$BACKEND_CONTAINER" sh -c \
             'tail -40 /srv/obs/log/bs_dodup.log 2>&1' >&2 || true
         exit 1
@@ -2424,5 +2436,6 @@ while true; do
     fi
     budget_poll_sleep "$payload_deadline" 10 || true
 done
+unset BUDGET_WAIT_DEADLINE
 
 echo "Fixture project $PROJECT is ready."

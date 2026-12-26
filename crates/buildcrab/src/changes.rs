@@ -21,6 +21,7 @@
 //! Thu Jan  2 1997 as rpm cannot represent earlier changelog
 //! dates), `%` escaped as `%%`, and continuation lines indented.
 
+use buildcrab_backends::deb::{valid_debian_version, valid_package_name};
 use buildcrab_backends::rpm::escape_changelog_percent;
 
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -221,6 +222,7 @@ fn convert_debian_changes_with_epoch(
         return Err(".changes carries control characters; refusing".to_owned());
     }
     struct Entry {
+        package: String,
         version: String,
         who: String,
         epoch: i64,
@@ -260,8 +262,29 @@ fn convert_debian_changes_with_epoch(
                 ".changes Debian heading {line:?} is not package (version) distribution; refusing"
             ));
         }
-        let _ = package;
+        if !valid_package_name(package) {
+            return Err(format!(
+                ".changes Debian package {package:?} is not a Debian package name; refusing"
+            ));
+        }
         let version = version.expect("heading shape checked").to_owned();
+        if !valid_debian_version(&version) {
+            return Err(format!(
+                ".changes Debian version {version:?} is not a Debian version; refusing"
+            ));
+        }
+        // One changelog is one package: an entry naming
+        // another package is a different changelog spliced
+        // in, refused like the SUSE branch's shape breaks.
+        if let Some(first) = entries.first()
+            && first.package != package
+        {
+            return Err(format!(
+                ".changes Debian package changes from {:?} to {package:?}; refusing",
+                first.package
+            ));
+        }
+        let package = package.to_owned();
         let mut body = Vec::new();
         let mut trailer = None;
         for raw in lines.by_ref() {
@@ -312,7 +335,13 @@ fn convert_debian_changes_with_epoch(
             ));
         }
         let (epoch, render_offset) = parse_debian_date(date.trim())?;
+        if body.is_empty() {
+            return Err(format!(
+                ".changes Debian entry {package} ({version}) carries no change lines; refusing"
+            ));
+        }
         entries.push(Entry {
+            package,
             version,
             who,
             epoch,
@@ -369,18 +398,33 @@ fn convert_debian_changes_with_epoch(
     Ok((out, Some(latest_epoch)))
 }
 
-/// A trailing `(closes: #N, ...)` on a Debian change line,
-/// dropped as stock drops it.
+/// Every `(closes: #N, ...)` reference on a Debian change
+/// line, dropped as stock drops it. The join keeps word
+/// spacing between alphanumeric neighbours and strands no
+/// punctuation: `Fix (closes: #1).` renders `Fix.`, and
+/// `Fix (closes: #1) more` renders `Fix more`.
 fn strip_closes(content: &str) -> String {
-    let lower = content.to_ascii_lowercase();
-    if let Some(index) = lower.rfind("(closes:")
-        && let Some(end) = content[index..].find(')')
-    {
-        let mut out = content[..index].trim_end().to_owned();
-        out.push_str(&content[index + end + 1..]);
-        return out;
+    let mut out = content.to_owned();
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(index) = lower.find("(closes:") else {
+            return out;
+        };
+        let Some(end) = out[index..].find(')') else {
+            return out;
+        };
+        let left = out[..index].trim_end().to_owned();
+        let right = out[index + end + 1..].trim_start().to_owned();
+        let joiner = if left.chars().last().is_some_and(|c| {
+            c.is_alphanumeric() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']')
+        }) && right.chars().next().is_some_and(|c| c.is_alphanumeric())
+        {
+            " "
+        } else {
+            ""
+        };
+        out = format!("{left}{joiner}{right}");
     }
-    content.to_owned()
 }
 
 /// `Www, D Mmm YYYY HH:MM:SS +HHMM` as an epoch and render
@@ -803,6 +847,12 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
         let (out, _) = convert_changes_with_epoch(text, true).unwrap();
         assert!(out.contains("* Mon Dec  1 2025 b@example.com\n"), "{out}");
         assert!(!out.contains("B Example"), "{out}");
+        // Every closes reference drops, and the join keeps
+        // word spacing without stranding punctuation.
+        let text = "hello (1.0-1) unstable; urgency=low\n\n  * Fix (closes: #1) and (closes: #2) more, (closes: #3) done.\n\n -- B <b@example.com>  Mon, 01 Dec 2025 10:00:00 +0000\n";
+        let (out, _) = convert_changes_with_epoch(text, false).unwrap();
+        assert!(out.contains("- Fix and more, done.\n"), "{out}");
+        assert!(!out.contains("closes"), "{out}");
         // Malformed Debian entries refuse naming the shape.
         for (text, needle) in [
             (
@@ -820,6 +870,26 @@ Fri Nov  1 10:00:00 UTC 2024 - B Example <b@example.com>
             (
                 " hello (1.0-1) unstable; urgency=low\n\n  * x\n\n -- B <b@example.com>  Mon, 01 Dec 2025 10:00:00 +0000\n",
                 "not package (version) distribution",
+            ),
+            // The package is one package across entries, the
+            // version is a Debian version, and an entry
+            // carries change lines: the SUSE branch refuses
+            // the same shapes.
+            (
+                "hello (1.0-1) unstable; urgency=low\n\n  * x\n\n -- B <b@example.com>  Mon, 01 Dec 2025 10:00:00 +0000\n\nother (0.9-1) unstable; urgency=low\n\n  * y\n\n -- B <b@example.com>  Fri, 01 Nov 2024 10:00:00 +0000\n",
+                "package changes",
+            ),
+            (
+                "hello (bogus!) unstable; urgency=low\n\n  * x\n\n -- B <b@example.com>  Mon, 01 Dec 2025 10:00:00 +0000\n",
+                "not a Debian version",
+            ),
+            (
+                "hello (1.0-1) unstable; urgency=low\n\n -- B <b@example.com>  Mon, 01 Dec 2025 10:00:00 +0000\n",
+                "no change lines",
+            ),
+            (
+                "h (1.0-1) unstable; urgency=low\n\n  * x\n\n -- B <b@example.com>  Mon, 01 Dec 2025 10:00:00 +0000\n",
+                "not a Debian package name",
             ),
         ] {
             let error = convert_changes_with_epoch(text, false).unwrap_err();

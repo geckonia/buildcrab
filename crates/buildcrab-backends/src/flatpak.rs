@@ -194,6 +194,12 @@ ORIGINAL_PPID = None
 # materialisation handler, so exec_real forwards with
 # the inherited dispositions, not main's handler.
 ARMED_TERMINATION = None
+# The private (0700) directory materialised payloads live
+# in, created by main's allocate: a payload's backing
+# file is never world-readable through TMPDIR, whatever
+# mode the bind carries inside the sandbox. Removed by
+# the same cleanup that unlinks the payloads.
+PRIVATE_DIR = None
 # --unshare-all without its user namespace, in bwrap's
 # own equivalence order (user-try dropped).
 UNSHARE_ALL = [b"--unshare-ipc", b"--unshare-pid",
@@ -360,6 +366,26 @@ def termination_dispositions(die_with_parent=False):
     return termination, originals, installed
 
 
+def cleanup_created(created):
+    """Unlink materialised payloads and their private
+    directory, best-effort: every cleanup path (the
+    supervisor after waitpid, main's termination handler
+    and refusal path) removes both, so neither payload
+    nor its 0700 directory leaks into TMPDIR."""
+    global PRIVATE_DIR
+    for path in created:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    if PRIVATE_DIR is not None:
+        try:
+            os.rmdir(PRIVATE_DIR)
+        except OSError:
+            pass
+        PRIVATE_DIR = None
+
+
 def exec_real(argv, created=(), die_with_parent=False):
     if not created:
         try:
@@ -387,11 +413,7 @@ def exec_real(argv, created=(), die_with_parent=False):
     import signal
 
     def cleanup():
-        for path in created:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+        cleanup_created(created)
 
     original_chld = signal.getsignal(signal.SIGCHLD)
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
@@ -506,6 +528,30 @@ def exec_real(argv, created=(), die_with_parent=False):
         # Only a mocked execv returns here; the real one
         # replaced the child.
         os._exit(0)
+    # The supervisor owns copies of every descriptor passed
+    # to bwrap (--info-fd, --block-fd, the args stream,
+    # payload descriptors): holding them until waitpid
+    # returns blocks EOF on a pipe bwrap closed its writer
+    # of, deadlocking a caller that reads the startup
+    # record to EOF before releasing --block-fd. Close
+    # every descriptor above the standard three; the child
+    # keeps its copies, and the supervisor needs none of
+    # them to wait, forward through the pidfd opened
+    # below, or unlink the payloads.
+    try:
+        passed = os.listdir("/proc/self/fd")
+    except OSError:
+        passed = []
+    for name in passed:
+        try:
+            fd = int(name)
+        except ValueError:
+            continue
+        if fd > 2:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if installed:
         try:
             child_fd.append(os.pidfd_open(pid))
@@ -674,11 +720,7 @@ def main():
         terminating.append(signum)
         signal.pthread_sigmask(signal.SIG_BLOCK,
                                installed)
-        for path in created:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+        cleanup_created(created)
         raise SystemExit(128 + signum)
 
     for signum in installed:
@@ -686,15 +728,24 @@ def main():
 
     def allocate(prefix):
         # Track the file from allocation: block
-        # termination across mkstemp and the append, so
-        # a signal landing between them cannot leak a
-        # file the cleanup does not know about. It is
-        # delivered, and cleans up, on mask restore.
+        # termination across mkdtemp/mkstemp and the
+        # append, so a signal landing between them cannot
+        # leak a file (or its directory) the cleanup does
+        # not know about. It is delivered, and cleans up,
+        # on mask restore. Payloads live in a private
+        # 0700 directory: the backing file's mode is the
+        # sandbox bind mode, and a world-readable bind
+        # must not make the payload world-readable through
+        # TMPDIR for the whole build.
+        global PRIVATE_DIR
         previous = signal.pthread_sigmask(
             signal.SIG_BLOCK, installed)
         try:
+            if PRIVATE_DIR is None:
+                PRIVATE_DIR = tempfile.mkdtemp(
+                    prefix="bwrap-private-")
             handle, path = tempfile.mkstemp(
-                prefix=prefix)
+                prefix=prefix, dir=PRIVATE_DIR)
             created.append(path)
             return handle, path
         finally:
@@ -804,10 +855,20 @@ def main():
                         mode & ~0o222
                         if arg == b"--file" else mode)
                     del materialised[-2:]
+                elif arg == b"--ro-bind-fd":
+                    # A descriptor bind carries the source
+                    # file's own permission bits in stock
+                    # bwrap: preserve them on the copy
+                    # (an owner-only source stays
+                    # owner-only) instead of widening it
+                    # to world-readable. The private
+                    # directory bounds who can reach the
+                    # backing file either way.
+                    os.chmod(path, info.st_mode & 0o7777)
                 elif arg != b"--bind-data":
-                    # A --file/--ro-bind payload must not
-                    # become a writable bind of the leaked
-                    # materialised file.
+                    # A --file/--ro-bind-data payload must
+                    # not become a writable bind of the
+                    # leaked materialised file.
                     os.chmod(path, 0o444)
                 materialised.extend(
                     [bind, os.fsencode(path), dest])
@@ -834,6 +895,12 @@ def main():
             raise
         os.unlink(path)
         created.remove(path)
+        if not created:
+            # No materialised payload keeps the private
+            # directory alive past the exec: the args
+            # descriptor is open and unlinked, so the
+            # directory goes now instead of leaking empty.
+            cleanup_created(created)
         # bwrap reads --args from the descriptor number it
         # is given; pass the filtered stream on a fresh one
         # and leave every inherited descriptor untouched.
@@ -855,11 +922,7 @@ def main():
         # the unlink loop and leak the rest.
         signal.pthread_sigmask(signal.SIG_BLOCK,
                                installed)
-        for path in created:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+        cleanup_created(created)
         if isinstance(error, OSError):
             # Allocation, chmod, and descriptor listing
             # failures are the same bounded refusal as a
@@ -921,7 +984,14 @@ impl FlatpakBackend {
         // (TOPDIR sources/build/other) plans the bundle under
         // TOPDIR/OTHER, not a fixed root-level OTHER.
         let manifest_path = request.root_layout().sources().join(&recipe);
-        let paths = LayoutPaths::from_layout(request.root_layout())?;
+        // The bwrap shim is written only in the rpm-closure
+        // shape, so its directory is reserved only there:
+        // a staged-bundle or no-dependency layout may place
+        // a directory at the shim path, which that shape
+        // never writes. The builder state directory is
+        // written in every shape and stays reserved.
+        let reserve_shim = validate_dependency_shape_flags(request)? == DependencyShape::RpmClosure;
+        let paths = LayoutPaths::from_layout(request.root_layout(), reserve_shim)?;
         let builder = builder_command(
             &manifest,
             request.arch(),
@@ -1062,18 +1132,50 @@ impl RecipeBackend for FlatpakBackend {
         // shared init check passes them on any shape; the
         // shape check refuses a flagged staged pair and a
         // mixed shape here, before root adoption, through
-        // the same helper plan uses. A noinstall declared
-        // pair in the closure refuses here too: the manifest
-        // names the pair, and it is read only when the
-        // closure carries a noinstall member.
-        if validate_dependency_shape_flags(request)? == DependencyShape::RpmClosure
-            && request
-                .dependencies()
-                .iter()
-                .any(|dependency| dependency.is_noinstall())
-        {
+        // the same helper plan uses. The closure pair is
+        // judged whole here too (presence, uniqueness, and
+        // noinstall, through the helper planning uses): a
+        // closure missing or duplicating the runtime/SDK
+        // pair must refuse before an adapter adopts
+        // (--clean deletes) the root, not in plan after it.
+        let shape = validate_dependency_shape_flags(request)?;
+        if shape == DependencyShape::RpmClosure {
             let manifest = load_manifest(request)?;
-            validate_closure_pair_noinstall(&manifest, request)?;
+            validate_closure_pair(&manifest, request)?;
+            return Ok(());
+        }
+        // The claimed entry's evidence covers only the
+        // rpm-closure shape. Engine claim matching judges
+        // format/distro/release/arch/mode only, so the
+        // shape is enforced here, at the claim boundary
+        // validate_init runs on before that match: a
+        // request matching a claimed tuple in the
+        // staged-bundle or no-dependency shape refuses
+        // instead of executing unproven. Those shapes stay
+        // plannable for unclaimed tuples, which the engine
+        // claim match refuses as targets.
+        let mode = request
+            .execution_mode()
+            .unwrap_or(ExecutionMode::EngineRoot);
+        let claimed_tuple = self.claimed().iter().any(|claimed| {
+            claimed.format == self.id()
+                && claimed.distro == request.distro().id()
+                && claimed.release == request.distro().release()
+                && (claimed.arches.is_empty() || claimed.arches.contains(&request.arch()))
+                && claimed.mode == mode
+        });
+        if claimed_tuple {
+            return Err(BackendError::Unsupported(format!(
+                "flatpak claimed entry {} {} covers only the rpm-closure \
+                 dependency shape; the {} shape is not claimed",
+                request.distro().id(),
+                request.distro().release().unwrap_or_default(),
+                match shape {
+                    DependencyShape::None => "no-dependency",
+                    DependencyShape::StagedBundle => "staged-bundle",
+                    DependencyShape::RpmClosure => "rpm-closure",
+                }
+            )));
         }
         Ok(())
     }
@@ -1581,7 +1683,10 @@ struct LayoutPaths {
 }
 
 impl LayoutPaths {
-    fn from_layout(layout: &buildcrab_core::contract::RootLayout) -> Result<Self, BackendError> {
+    fn from_layout(
+        layout: &buildcrab_core::contract::RootLayout,
+        reserve_shim: bool,
+    ) -> Result<Self, BackendError> {
         let other_dir = layout.other().to_owned();
         let other_posix = validate_argv_dir("other directory", &other_dir)?;
         let build_dir = layout.build().join(BUILD_DIR);
@@ -1632,20 +1737,24 @@ impl LayoutPaths {
             }
         }
         // The builder state directory under the layout
-        // build directory and the bwrap shim directory are
-        // written by the plan too: a layout directory
-        // inside either (or containing either) would be
+        // build directory is written by every plan shape,
+        // and the bwrap shim directory by the rpm-closure
+        // shape (the only shape carrying the shim config
+        // file, `reserve_shim`): a layout directory inside
+        // a reserved directory (or containing it) would be
         // polluted by builder state or overwritten by the
-        // shim config file.
+        // shim config file. Shapes that never write the
+        // shim do not reserve its directory.
         let state_dir = layout.build().join(".flatpak-builder");
         let shim_dir = Path::new(BWRAP_SHIM_PATH.trim_start_matches('/'))
             .parent()
             .expect("shim path has a parent directory")
             .to_owned();
-        for (what, reserved) in [
-            ("builder state directory", &state_dir),
-            ("bwrap shim directory", &shim_dir),
-        ] {
+        let mut reserved_dirs: Vec<(&str, &Path)> = vec![("builder state directory", &state_dir)];
+        if reserve_shim {
+            reserved_dirs.push(("bwrap shim directory", &shim_dir));
+        }
+        for (what, reserved) in reserved_dirs {
             for (dir_what, dir) in [
                 ("sources directory", layout.sources()),
                 ("build directory", build_dir.as_path()),
@@ -1821,25 +1930,42 @@ fn validate_dependency_shape_flags(
     }
 }
 
-/// A `noinstall` declared runtime/SDK pair in the closure
-/// refuses: its tarball would never reach the root, so the
-/// builder would run without refs. Shared by
-/// `validate_init` and the closure install plan.
-fn validate_closure_pair_noinstall(
-    manifest: &Manifest,
-    request: &BuildRequest,
-) -> Result<(), BackendError> {
+/// The declared runtime/SDK pair in the closure, judged
+/// whole: each resolved exactly once and installed. A
+/// missing pair leaves the builder without refs, a
+/// duplicated pair names two tarballs for one ref, and a
+/// `noinstall` pair's tarball would never reach the root.
+/// Shared by `validate_init` (before root adoption) and
+/// the closure install plan, so both surfaces refuse the
+/// same requests with the same refusal.
+fn validate_closure_pair(manifest: &Manifest, request: &BuildRequest) -> Result<(), BackendError> {
     for (what, id) in [("runtime", &manifest.runtime), ("SDK", &manifest.sdk)] {
         let name = format!("{id}-v{}", manifest.runtime_version);
-        if request
+        let resolved: Vec<_> = request
             .dependencies()
             .iter()
-            .any(|dependency| dependency.name() == name && dependency.is_noinstall())
-        {
-            return Err(BackendError::Unsupported(format!(
-                "flatpak {what} dependency {name:?} is noinstall; its \
-                 tarball would never reach the root"
-            )));
+            .filter(|dependency| dependency.name() == name)
+            .collect();
+        match resolved.as_slice() {
+            [] => {
+                return Err(BackendError::Unsupported(format!(
+                    "flatpak {what} dependency {name:?} is not resolved in the \
+                     rpm closure; the tarball package must be in the closure"
+                )));
+            }
+            [only] => {
+                if only.is_noinstall() {
+                    return Err(BackendError::Unsupported(format!(
+                        "flatpak {what} dependency {name:?} is noinstall; its \
+                         tarball would never reach the root"
+                    )));
+                }
+            }
+            _ => {
+                return Err(BackendError::Unsupported(format!(
+                    "flatpak {what} dependency {name:?} is resolved more than once"
+                )));
+            }
         }
     }
     Ok(())
@@ -2033,29 +2159,7 @@ fn rpm_closure_install_plan(
     manifest: &Manifest,
     request: &BuildRequest,
 ) -> Result<RuntimeInstall, BackendError> {
-    validate_closure_pair_noinstall(manifest, request)?;
-    for (what, id) in [("runtime", &manifest.runtime), ("SDK", &manifest.sdk)] {
-        let name = format!("{id}-v{}", manifest.runtime_version);
-        let resolved: Vec<_> = request
-            .dependencies()
-            .iter()
-            .filter(|dependency| dependency.name() == name)
-            .collect();
-        match resolved.as_slice() {
-            [] => {
-                return Err(BackendError::Unsupported(format!(
-                    "flatpak {what} dependency {name:?} is not resolved in the \
-                     rpm closure; the tarball package must be in the closure"
-                )));
-            }
-            [_] => {}
-            _ => {
-                return Err(BackendError::Unsupported(format!(
-                    "flatpak {what} dependency {name:?} is resolved more than once"
-                )));
-            }
-        }
-    }
+    validate_closure_pair(manifest, request)?;
     let mut steps = super::rpm_closure_install_steps(request)?;
     // Clean pre-held refs and extra-installation config
     // before unpacking: tar merges over a stale runtime
@@ -4447,13 +4551,6 @@ modules:
                 "BUILD",
                 "OTHER",
             ),
-            (
-                "other-in-shim-dir",
-                "SOURCES",
-                "BUILD",
-                "usr/lib/buildcrab/OTHER",
-            ),
-            ("sources-is-shim-dir", "usr/lib/buildcrab", "BUILD", "OTHER"),
         ] {
             let layout = buildcrab_core::contract::RootLayout::new(crate::test_root())
                 .unwrap()
@@ -4490,7 +4587,6 @@ modules:
             ("srpms", "BUILD/repo"),
             ("srpms", "OTHER/SRPMS"),
             ("home", "BUILD/.flatpak-builder/home"),
-            ("rpms", "usr/lib/buildcrab/RPMS"),
         ] {
             let layout = buildcrab_core::contract::RootLayout::new(crate::test_root())
                 .unwrap()
@@ -4517,6 +4613,187 @@ modules:
             );
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn shim_directory_reserved_only_for_the_rpm_closure() {
+        // The shim config file is written only in the
+        // rpm-closure shape: a staged-bundle or
+        // no-dependency layout placing sources at the shim
+        // directory plans, while the closure shape refuses
+        // the same layout instead of overwriting sources
+        // with the shim. The builder state directory stays
+        // reserved in every shape (covered above).
+        let backend = FlatpakBackend::default();
+        let layout = || {
+            buildcrab_core::contract::RootLayout::new(crate::test_root())
+                .unwrap()
+                .with_sources("usr/lib/buildcrab")
+                .unwrap()
+                .with_build("BUILD")
+                .unwrap()
+                .with_other("OTHER")
+                .unwrap()
+        };
+        let request = BuildRequest::new(
+            None,
+            "flatpak.yaml",
+            ".",
+            "x86_64",
+            bound_distro(),
+            layout(),
+        )
+        .unwrap();
+        let (dir, staged) = write_manifest("shim-dir-staged", LOCAL_YAML, request.clone());
+        let staged = staged.with_dependencies(
+            [
+                dependency("org.example.Platform-v1", Some("platform.flatpak")),
+                dependency("org.example.Sdk-v1", Some("sdk.flatpak")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert!(plan(&backend, &staged).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (dir, empty) = write_manifest("shim-dir-empty", LOCAL_YAML, request.clone());
+        assert!(plan(&backend, &empty).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (dir, closure) = write_manifest("shim-dir-closure", LOCAL_YAML, request);
+        let closure = closure.with_dependencies(
+            [
+                dependency("org.example.Platform-v1", Some("platform.rpm")),
+                dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let err = plan(&backend, &closure).unwrap_err();
+        assert!(err.to_string().contains("bwrap shim directory"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validate_init_refuses_missing_or_duplicate_closure_pair() {
+        // Presence and uniqueness refuse at init, before
+        // root adoption, with the planning refusal: a
+        // nonempty all-RPM closure missing either pair
+        // member, or resolving one twice, must not reach
+        // an adapter's --clean root deletion first.
+        let backend = FlatpakBackend::default();
+        let (dir, base) = write_manifest("init-closure-pair", LOCAL_YAML, bound_request());
+        for (label, dependencies, needle) in [
+            (
+                "missing-runtime",
+                vec![
+                    dependency("bash", Some("bash.rpm")),
+                    dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+                ],
+                "org.example.Platform-v1",
+            ),
+            (
+                "missing-sdk",
+                vec![
+                    dependency("bash", Some("bash.rpm")),
+                    dependency("org.example.Platform-v1", Some("platform.rpm")),
+                ],
+                "org.example.Sdk-v1",
+            ),
+            (
+                "duplicate-runtime",
+                vec![
+                    dependency("org.example.Platform-v1", Some("platform.rpm")),
+                    dependency("org.example.Platform-v1", Some("other.rpm")),
+                    dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+                ],
+                "more than once",
+            ),
+            (
+                "duplicate-sdk",
+                vec![
+                    dependency("org.example.Platform-v1", Some("platform.rpm")),
+                    dependency("org.example.Sdk-v1", Some("sdk.rpm")),
+                    dependency("org.example.Sdk-v1", Some("other.rpm")),
+                ],
+                "more than once",
+            ),
+        ] {
+            let request = base
+                .clone()
+                .with_dependencies(dependencies.into_iter().collect());
+            let error = backend.validate_init(&request).unwrap_err();
+            assert!(error.to_string().contains(needle), "{label}: {error}");
+            let plan_error = plan(&backend, &request).unwrap_err();
+            assert_eq!(error.to_string(), plan_error.to_string(), "{label}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn claimed_tuple_refuses_unproven_dependency_shapes_at_engine() {
+        // Engine claim matching judges the tuple only; the
+        // evidence covers the rpm closure, so the
+        // staged-bundle and no-dependency shapes matching
+        // the claimed tuple refuse at init through the
+        // engine, before any step executes. The same shapes
+        // on an unclaimed tuple stay plannable (the engine
+        // claim match refuses them as targets).
+        use buildcrab_core::install::{ExecutorError, Step, StepExecutor, StepOutcome};
+
+        struct NeverRuns;
+        impl StepExecutor for NeverRuns {
+            fn run_step(
+                &mut self,
+                step: &Step,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<StepOutcome, ExecutorError> {
+                panic!("no step may run for an unclaimed shape: {}", step.id);
+            }
+        }
+
+        const CLAIMED_YAML: &str = "app-id: org.example.App\n\
+            runtime: org.freedesktop.Platform\n\
+            sdk: org.freedesktop.Sdk\n\
+            runtime-version: '24.08'\n\
+            command: app\n\
+            modules: []\n";
+        let claimed_distro =
+            buildcrab_core::contract::DistroConfig::new("org.freedesktop.Platform")
+                .unwrap()
+                .with_release("24.08")
+                .unwrap();
+        let base = request().with_distro(claimed_distro);
+        let (dir, base) = write_manifest("claimed-shape", CLAIMED_YAML, base);
+        for (label, dependencies, shape) in [
+            ("empty", Vec::new(), "no-dependency"),
+            (
+                "staged",
+                vec![
+                    dependency("org.freedesktop.Platform-v24.08", Some("platform.flatpak")),
+                    dependency("org.freedesktop.Sdk-v24.08", Some("sdk.flatpak")),
+                ],
+                "staged-bundle",
+            ),
+        ] {
+            let request = base
+                .clone()
+                .with_dependencies(dependencies.into_iter().collect());
+            let mut registry = Registry::new();
+            registry
+                .register(Box::new(FlatpakBackend::default()))
+                .unwrap();
+            let verdict = buildcrab_core::engine::run(&request, &registry, &mut NeverRuns);
+            assert_eq!(
+                verdict.outcome(),
+                buildcrab_core::contract::Outcome::Failure,
+                "{label}"
+            );
+            let diagnostic = verdict.diagnostic().unwrap_or_default();
+            assert!(
+                diagnostic.contains("covers only the rpm-closure") && diagnostic.contains(shape),
+                "{label}: {diagnostic}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -70,6 +70,12 @@ ORIGINAL_PPID = None
 # materialisation handler, so exec_real forwards with
 # the inherited dispositions, not main's handler.
 ARMED_TERMINATION = None
+# The private (0700) directory materialised payloads live
+# in, created by main's allocate: a payload's backing
+# file is never world-readable through TMPDIR, whatever
+# mode the bind carries inside the sandbox. Removed by
+# the same cleanup that unlinks the payloads.
+PRIVATE_DIR = None
 # --unshare-all without its user namespace, in bwrap's
 # own equivalence order (user-try dropped).
 UNSHARE_ALL = [b"--unshare-ipc", b"--unshare-pid",
@@ -236,6 +242,26 @@ def termination_dispositions(die_with_parent=False):
     return termination, originals, installed
 
 
+def cleanup_created(created):
+    """Unlink materialised payloads and their private
+    directory, best-effort: every cleanup path (the
+    supervisor after waitpid, main's termination handler
+    and refusal path) removes both, so neither payload
+    nor its 0700 directory leaks into TMPDIR."""
+    global PRIVATE_DIR
+    for path in created:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    if PRIVATE_DIR is not None:
+        try:
+            os.rmdir(PRIVATE_DIR)
+        except OSError:
+            pass
+        PRIVATE_DIR = None
+
+
 def exec_real(argv, created=(), die_with_parent=False):
     if not created:
         try:
@@ -263,11 +289,7 @@ def exec_real(argv, created=(), die_with_parent=False):
     import signal
 
     def cleanup():
-        for path in created:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+        cleanup_created(created)
 
     original_chld = signal.getsignal(signal.SIGCHLD)
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
@@ -382,6 +404,30 @@ def exec_real(argv, created=(), die_with_parent=False):
         # Only a mocked execv returns here; the real one
         # replaced the child.
         os._exit(0)
+    # The supervisor owns copies of every descriptor passed
+    # to bwrap (--info-fd, --block-fd, the args stream,
+    # payload descriptors): holding them until waitpid
+    # returns blocks EOF on a pipe bwrap closed its writer
+    # of, deadlocking a caller that reads the startup
+    # record to EOF before releasing --block-fd. Close
+    # every descriptor above the standard three; the child
+    # keeps its copies, and the supervisor needs none of
+    # them to wait, forward through the pidfd opened
+    # below, or unlink the payloads.
+    try:
+        passed = os.listdir("/proc/self/fd")
+    except OSError:
+        passed = []
+    for name in passed:
+        try:
+            fd = int(name)
+        except ValueError:
+            continue
+        if fd > 2:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if installed:
         try:
             child_fd.append(os.pidfd_open(pid))
@@ -550,11 +596,7 @@ def main():
         terminating.append(signum)
         signal.pthread_sigmask(signal.SIG_BLOCK,
                                installed)
-        for path in created:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+        cleanup_created(created)
         raise SystemExit(128 + signum)
 
     for signum in installed:
@@ -562,15 +604,24 @@ def main():
 
     def allocate(prefix):
         # Track the file from allocation: block
-        # termination across mkstemp and the append, so
-        # a signal landing between them cannot leak a
-        # file the cleanup does not know about. It is
-        # delivered, and cleans up, on mask restore.
+        # termination across mkdtemp/mkstemp and the
+        # append, so a signal landing between them cannot
+        # leak a file (or its directory) the cleanup does
+        # not know about. It is delivered, and cleans up,
+        # on mask restore. Payloads live in a private
+        # 0700 directory: the backing file's mode is the
+        # sandbox bind mode, and a world-readable bind
+        # must not make the payload world-readable through
+        # TMPDIR for the whole build.
+        global PRIVATE_DIR
         previous = signal.pthread_sigmask(
             signal.SIG_BLOCK, installed)
         try:
+            if PRIVATE_DIR is None:
+                PRIVATE_DIR = tempfile.mkdtemp(
+                    prefix="bwrap-private-")
             handle, path = tempfile.mkstemp(
-                prefix=prefix)
+                prefix=prefix, dir=PRIVATE_DIR)
             created.append(path)
             return handle, path
         finally:
@@ -680,10 +731,20 @@ def main():
                         mode & ~0o222
                         if arg == b"--file" else mode)
                     del materialised[-2:]
+                elif arg == b"--ro-bind-fd":
+                    # A descriptor bind carries the source
+                    # file's own permission bits in stock
+                    # bwrap: preserve them on the copy
+                    # (an owner-only source stays
+                    # owner-only) instead of widening it
+                    # to world-readable. The private
+                    # directory bounds who can reach the
+                    # backing file either way.
+                    os.chmod(path, info.st_mode & 0o7777)
                 elif arg != b"--bind-data":
-                    # A --file/--ro-bind payload must not
-                    # become a writable bind of the leaked
-                    # materialised file.
+                    # A --file/--ro-bind-data payload must
+                    # not become a writable bind of the
+                    # leaked materialised file.
                     os.chmod(path, 0o444)
                 materialised.extend(
                     [bind, os.fsencode(path), dest])
@@ -710,6 +771,12 @@ def main():
             raise
         os.unlink(path)
         created.remove(path)
+        if not created:
+            # No materialised payload keeps the private
+            # directory alive past the exec: the args
+            # descriptor is open and unlinked, so the
+            # directory goes now instead of leaking empty.
+            cleanup_created(created)
         # bwrap reads --args from the descriptor number it
         # is given; pass the filtered stream on a fresh one
         # and leave every inherited descriptor untouched.
@@ -731,11 +798,7 @@ def main():
         # the unlink loop and leak the rest.
         signal.pthread_sigmask(signal.SIG_BLOCK,
                                installed)
-        for path in created:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+        cleanup_created(created)
         if isinstance(error, OSError):
             # Allocation, chmod, and descriptor listing
             # failures are the same bounded refusal as a

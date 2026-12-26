@@ -1129,17 +1129,100 @@ def flatpak_rows(listing):
     return sorted(rows)
 
 
-def normalized_flatpak_manifest(manifest_bytes):
-    """(size, digest) of /files/manifest.json, epoch dropped.
+class _RawFloat:
+    """A JSON fractional number kept as its source lexeme.
+
+    The default decoder rounds to a binary float, so
+    distinct values (9007199254740992.0 beside
+    9007199254740993.0) would produce identical evidence.
+    The lexeme compares losslessly: distinct spellings are
+    distinct evidence, never silently equal.
+    """
+
+    def __init__(self, lexeme):
+        self.lexeme = lexeme
+
+
+def _canonical_json(value):
+    """Canonical JSON bytes for a parsed manifest value.
+
+    Sorted keys, compact separators, strings as
+    json.dumps spells them, integers exact, fractional
+    numbers as their source lexeme (never rounded, and
+    never colliding with the same digits as a string).
+    """
+    if value is None:
+        return b"null"
+    if value is True:
+        return b"true"
+    if value is False:
+        return b"false"
+    if isinstance(value, _RawFloat):
+        return value.lexeme.encode("ascii")
+    if isinstance(value, int):
+        return str(value).encode("ascii")
+    if isinstance(value, str):
+        return json.dumps(
+            value, ensure_ascii=False).encode("utf-8", "strict")
+    if isinstance(value, list):
+        return b"[" + b",".join(
+            _canonical_json(item) for item in value) + b"]"
+    if isinstance(value, dict):
+        return b"{" + b",".join(
+            json.dumps(key, ensure_ascii=False).encode(
+                "utf-8", "strict")
+            + b":" + _canonical_json(value[key])
+            for key in sorted(value)) + b"}"
+    raise ExtractError(
+        f"flatpak manifest.json carries unmodelled value: {value!r}")
+
+
+def _flatpak_app_id(metadata):
+    """The [Application] name from flatpak /metadata text.
+
+    None when absent or spelled two ways: no proven app
+    identity means no builder-manifest waiver below, and
+    the manifest row compares by its OSTree checksum.
+    """
+    section = None
+    names = set()
+    for line in metadata.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+        elif section == "Application" and "=" in stripped:
+            key, _, value = stripped.partition("=")
+            if key.strip() == "name":
+                names.add(value.strip())
+    if len(names) != 1:
+        return None
+    return names.pop() or None
+
+
+def normalized_flatpak_manifest(manifest_bytes, app_id=None,
+                                xattrs_text=""):
+    """(size, digest) of the builder /files/manifest.json,
+    or None for an ordinary payload file of that name.
 
     flatpak-builder stamps source-date-epoch with each
-    arm's build time, so the manifest digest differs by
-    incarnation alone (proven: the manifest diff is that
-    one field). The epoch value normalizes to zero and the
-    digest covers the canonical JSON of everything else;
-    a malformed manifest, or an epoch outside the
-    accepted integer range 0..4102444800, refuses instead
-    of comparing unmodelled bytes.
+    arm's build time, so the builder manifest digest
+    differs by incarnation alone (proven: the manifest
+    diff is that one field). The waiver is gated on that
+    builder context: a JSON object naming this bundle's
+    app (the /metadata [Application] name) and carrying
+    source-date-epoch. Anything else at that path is an
+    ordinary payload file -- a JSON array, an object
+    without the epoch, another app's manifest, non-JSON
+    bytes -- and keeps its original OSTree row, compared
+    byte-for-byte, never reserialized or refused here.
+    A builder-shaped manifest that is malformed (duplicate
+    keys, nonstandard constants, an epoch outside the
+    accepted integer range 0..4102444800) refuses instead
+    of comparing unmodelled bytes. The digest covers the
+    canonical JSON with the epoch zeroed plus the file's
+    extended attributes as ostree ls -X spells them: the
+    OSTree checksum being replaced covered the xattrs, so
+    the normalized evidence must too.
     """
     def no_duplicates(pairs):
         manifest = {}
@@ -1149,37 +1232,90 @@ def normalized_flatpak_manifest(manifest_bytes):
             manifest[key] = value
         return manifest
 
+    def no_constant(name):
+        raise ValueError(f"nonstandard JSON constant {name!r}")
+
     try:
         manifest = json.loads(
             manifest_bytes.decode("utf-8", "strict"),
             object_pairs_hook=no_duplicates,
+            parse_float=_RawFloat,
+            parse_constant=no_constant,
         )
-    except (UnicodeDecodeError, ValueError, RecursionError) as error:
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # Not parseable as strict JSON: an ordinary payload
+        # file unless it still claims the builder shape,
+        # which unparsable bytes cannot prove. The OSTree
+        # row compares it byte-for-byte. Duplicate keys and
+        # nonstandard constants in an otherwise builder-
+        # shaped object are caught by the shape check on
+        # the lenient parse below.
+        try:
+            lenient = json.loads(
+                manifest_bytes.decode("utf-8", "strict"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return None
+        if not _builder_manifest_shape(lenient, app_id):
+            return None
         raise ExtractError(
-            f"flatpak manifest.json malformed: {error}"
-        ) from error
-    if not isinstance(manifest, dict):
-        raise ExtractError("flatpak manifest.json is not an object")
-    if "source-date-epoch" in manifest:
-        epoch = manifest["source-date-epoch"]
-        if not isinstance(epoch, int) or isinstance(epoch, bool) \
-                or not 0 <= epoch <= 4102444800:
-            raise ExtractError(
-                "flatpak manifest source-date-epoch is not an "
-                "integer in the accepted range "
-                f"0..4102444800: {epoch!r}"
-            )
-        manifest["source-date-epoch"] = 0
+            "flatpak manifest.json malformed: duplicate keys, "
+            "nonstandard constants, or unmodelled numbers")
+    if not _builder_manifest_shape(manifest, app_id):
+        return None
+    epoch = manifest["source-date-epoch"]
+    if not isinstance(epoch, int) or isinstance(epoch, bool) \
+            or not 0 <= epoch <= 4102444800:
+        raise ExtractError(
+            "flatpak manifest source-date-epoch is not an "
+            "integer in the accepted range "
+            f"0..4102444800: {epoch!r}"
+        )
+    manifest["source-date-epoch"] = 0
     try:
-        canonical = json.dumps(
-            manifest, sort_keys=True, separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode("utf-8", "strict")
+        canonical = _canonical_json(manifest)
     except (UnicodeEncodeError, RecursionError) as error:
         raise ExtractError(
             f"flatpak manifest.json malformed: {error}"
         ) from error
-    return len(canonical), hashlib.sha256(canonical).hexdigest()
+    digest = hashlib.sha256(
+        canonical + b"\0" + xattrs_text.encode("utf-8", "strict")
+    ).hexdigest()
+    return len(canonical), digest
+
+
+def _builder_manifest_shape(manifest, app_id):
+    """The known builder-generated manifest context: an
+    object naming this bundle's app and carrying the
+    source-date-epoch stamp flatpak-builder adds."""
+    if app_id is None or not isinstance(manifest, dict):
+        return False
+    if "source-date-epoch" not in manifest:
+        return False
+    return app_id in (manifest.get("id"), manifest.get("app-id"))
+
+
+def _manifest_xattrs_text(listing):
+    """The xattrs ostree ls -C -X spells for the manifest.
+
+    Row shape: `-<mode> uid gid size <checksum> { <xattrs
+    variant> } /files/manifest.json`. The variant text is
+    evidence verbatim (both arms read it with the same
+    ostree); an unrecognised row refuses instead of
+    dropping the xattrs the checksum covered.
+    """
+    lines = [line for line in listing.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise ExtractError(
+            f"ostree ls -X manifest listing malformed: {listing!r}")
+    match = re.fullmatch(
+        r"-[0-7]{5} +[0-9]{1,20} +[0-9]{1,20} +[0-9]{1,20} +"
+        r"[0-9a-f]{64} \{ (.*) \} /files/manifest\.json",
+        lines[0],
+    )
+    if match is None:
+        raise ExtractError(
+            f"ostree ls -X manifest row malformed: {lines[0]!r}")
+    return match.group(1)
 
 
 def extract_flatpak(path):
@@ -1239,15 +1375,33 @@ def extract_flatpak(path):
             f"{path.name!r} ostree listing",
         )
         rows = flatpak_rows(listing)
-        manifest_bytes = None
+        normalized = None
         if any(row.startswith("/files/manifest.json f ")
                for row in rows):
             manifest_bytes = run_tool(
                 ["ostree", f"--repo={repo}", "cat", ref,
                  "/files/manifest.json"]
             )
-    if manifest_bytes is not None:
-        size, digest = normalized_flatpak_manifest(manifest_bytes)
+            # Decide the builder context first: only the
+            # builder-generated manifest (this app's id
+            # plus the epoch stamp) is normalized; an
+            # ordinary payload file at that path keeps its
+            # OSTree row and needs no xattr query.
+            app_id = _flatpak_app_id(metadata)
+            if normalized_flatpak_manifest(
+                    manifest_bytes, app_id) is not None:
+                xattrs_listing = decode_meta(
+                    run_tool(
+                        ["ostree", f"--repo={repo}", "ls", "-C",
+                         "-X", ref, "/files/manifest.json"]
+                    ),
+                    f"{path.name!r} ostree manifest xattrs",
+                )
+                normalized = normalized_flatpak_manifest(
+                    manifest_bytes, app_id,
+                    _manifest_xattrs_text(xattrs_listing))
+    if normalized is not None:
+        size, digest = normalized
         rows = [
             payload_row("/files/manifest.json", "f", size,
                         int(row.split(" ")[3], 8), digest)

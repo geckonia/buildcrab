@@ -1522,7 +1522,7 @@ fn simple_identity_distro(
 
 /// Identity macros whose continued definition (defined,
 /// no single-line value) proves nothing either way.
-const CONTINUED_IDENTITY_MACROS: [&str; 9] = [
+const CONTINUED_IDENTITY_MACROS: [&str; 11] = [
     "arch_linux",
     "suse_version",
     "is_opensuse",
@@ -1532,6 +1532,8 @@ const CONTINUED_IDENTITY_MACROS: [&str; 9] = [
     "fedora",
     "rhel",
     "distribution",
+    "debian",
+    "debian_version",
 ];
 
 /// A continued identity definition is present, not absent:
@@ -2037,8 +2039,11 @@ fn flatpak_distro_from_buildconfig(
     // a contradictory `_vendor` refuses (absent or `suse`
     // both model the base: the identity proof here is the
     // version tuple beside Type: flatpak, and the rpm
-    // classifier requires `_vendor` for spec recipes), and
-    // `distribution`
+    // classifier requires `_vendor` for spec recipes), the
+    // Debian identity macros refuse in any form (the
+    // ordinary classifier reads either beside a Tumbleweed
+    // tuple as contradictory identity, continued
+    // definitions included), and `distribution`
     // must be the worker project name or Tumbleweed naming
     // -- Slowroll/Leap/other distro naming beside the tuple
     // is a different base, not a project name. The
@@ -2054,6 +2059,8 @@ fn flatpak_distro_from_buildconfig(
         && unset("fedora")
         && unset("rhel")
         && !macros.is_defined("arch_linux")
+        && !macros.is_defined("debian")
+        && !macros.is_defined("debian_version")
         && matches!(
             distribution_identity(distribution),
             DistributionIdentity::WorkerProject | DistributionIdentity::Tumbleweed
@@ -2068,129 +2075,6 @@ fn flatpak_distro_from_buildconfig(
     DistroConfig::new(runtime)
         .and_then(|distro| distro.with_release(version))
         .map_err(|error| error.to_string())
-}
-
-/// Buildflags a flatpak build honours: scheduler/publisher
-/// flags already reflected in the dispatch pass, package
-/// exclusion naming this package (or unknown identity)
-/// refuses, and every other flag -- unknown, or honoured
-/// only by another backend's semantics -- refuses naming it
-/// instead of dropping it silently.
-fn validate_flatpak_buildflags(
-    file: &Path,
-    flags: &[String],
-    package: Option<&str>,
-) -> Result<(), String> {
-    let mut ccache_type: Option<&str> = None;
-    for flag in flags {
-        let (name, value) = match flag.split_once(':') {
-            Some((name, value)) => (name, Some(value)),
-            None => (flag.as_str(), None),
-        };
-        let numeric = value
-            .is_some_and(|value| !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()));
-        let argument = value.is_some_and(|value| !value.is_empty());
-        let honoured = match name {
-            "genmetaalgo" | "logidlelimit" => numeric,
-            "vmfstype" | "vmfsoptions" | "signflavor" | "dockerarg" => argument,
-            "obsgendiff" => matches!(value, None | Some("0" | "1")),
-            "sbom" => matches!(value, Some("spdx" | "cyclonedx")),
-            "productcompose-onlydirectrepos" | "setvcs" => value.is_none(),
-            // ccachetype names a cache implementation, not
-            // a package: a well-formed type alone is
-            // scheduler data (useccache naming this package
-            // refuses below whatever the type), and a
-            // malformed one -- a colon form, an empty or
-            // non-identifier value -- refuses, the rpm
-            // backend's shape.
-            "ccachetype" => {
-                // Conflicting duplicate types refuse, as on
-                // the rpm backend: one build, one cache type.
-                let well_formed = argument
-                    && value.is_some_and(|value| {
-                        !value.contains(':')
-                            && value
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                    });
-                if well_formed {
-                    match ccache_type {
-                        Some(existing) if Some(existing) != value => {
-                            return Err(format!(
-                                "buildconfig {} buildflag ccachetype is not honoured for a \
-                                 flatpak build; refusing instead of dropping it",
-                                file.display()
-                            ));
-                        }
-                        _ => ccache_type = value,
-                    }
-                }
-                well_formed
-            }
-            // useccache naming another package does not
-            // apply here; bare, or naming this package,
-            // would need a proven ccache path for the
-            // builder, so it refuses. Empty package/flavor
-            // segments are malformed, never another
-            // package. Unknown identity refuses.
-            "useccache" => {
-                let well_formed =
-                    value.is_some_and(|value| value.split(':').all(|segment| !segment.is_empty()));
-                let named = value.and_then(|value| value.split(':').next());
-                well_formed && package.is_some_and(|package| named != Some(package))
-            }
-            "excludebuild" => {
-                // Value is package[:flavor]; naming this
-                // package in any flavor excludes it. Empty
-                // segments are malformed, as above.
-                let well_formed =
-                    value.is_some_and(|value| value.split(':').all(|segment| !segment.is_empty()));
-                let named = value.and_then(|value| value.split(':').next());
-                well_formed && package.is_some_and(|package| named != Some(package))
-            }
-            _ => false,
-        };
-        if !honoured {
-            // The flag name is echoed only in its identifier
-            // form; the untrusted value never is (the rpm
-            // backend's refusal shape).
-            if !name.is_empty()
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
-                return Err(format!(
-                    "buildconfig {} buildflag {name} is not honoured for a \
-                     flatpak build; refusing instead of dropping it",
-                    file.display()
-                ));
-            }
-            return Err(format!(
-                "buildconfig {} a buildflag value is not honoured for a \
-                 flatpak build; refusing instead of dropping it",
-                file.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Package identity for buildflag scoping: `--obs-package`
-/// when dispatched, else the disturl tail
-/// (`<srcmd5>-<package>`), the same identity source the rpm
-/// backend uses. Unknown identity stays `None` and
-/// package-scoped flags refuse.
-fn flatpak_package_identity(args: &ObsArgs) -> Option<String> {
-    if let Some(package) = &args.obs_package {
-        return Some(package.clone());
-    }
-    let tail = args.disturl.as_deref()?.rsplit('/').next()?;
-    let (srcmd5, package) = tail.split_once('-')?;
-    if srcmd5.len() == 32 && srcmd5.chars().all(|c| c.is_ascii_hexdigit()) && !package.is_empty() {
-        Some(package.to_owned())
-    } else {
-        None
-    }
 }
 
 /// Resolve `--dist`: an existing file is a buildconfig parsed
@@ -2319,11 +2203,25 @@ fn resolve_distro(
                     file.display()
                 ));
             }
-            validate_flatpak_buildflags(
-                &file,
+            // The shared scheduler-only policy, exactly as
+            // the other non-spec backends validate below:
+            // scheduler/publisher flags (slsaprovenance
+            // included, generated by bs_worker) pass,
+            // package exclusion naming this package and
+            // unknown flags refuse. No flatpak-local copy to
+            // diverge from it.
+            buildcrab_backends::validate_buildflags(
                 &config.build_flags,
-                flatpak_package_identity(args).as_deref(),
-            )?;
+                buildcrab_backends::BuildflagPolicy::scheduler_only(),
+                buildcrab_backends::BuildflagContext {
+                    package: buildcrab_backends::package_identity(
+                        args.obs_package.as_deref(),
+                        args.disturl.as_deref(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| format!("buildconfig {}: {error}", file.display()))?;
             return flatpak_distro_from_buildconfig(&file, &config, runtime, version)
                 .map(|distro| (distro, warnings));
         }
@@ -11867,6 +11765,7 @@ Source: demo
             &dist,
             "Type: flatpak\nBuildFlags: genmetaalgo:1\nBuildFlags: vmfstype:ext4\n\
              BuildFlags: excludebuild:installation-images:Slowroll\nBuildFlags: sbom:spdx\n\
+             BuildFlags: slsaprovenance\n\
              Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
         )
         .unwrap();
@@ -12027,6 +11926,26 @@ Source: demo
             (
                 "excludebuild-unknown-identity",
                 "Type: flatpak\nBuildFlags: excludebuild:buildcrab-hello\nMacros:\n%suse_version 1699\n%is_opensuse 1\n:Macros\n",
+            ),
+            (
+                "debian-identity",
+                "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%debian 13\n%debian_version 1300\n:Macros\n",
+            ),
+            (
+                "debian-macro-alone",
+                "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%debian 13\n:Macros\n",
+            ),
+            (
+                "debian-version-alone",
+                "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%debian_version 1300\n:Macros\n",
+            ),
+            (
+                "continued-debian-identity",
+                "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%debian 13 \\\ncontinued\n:Macros\n",
+            ),
+            (
+                "continued-debian-version",
+                "Type: flatpak\nMacros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n%debian_version 1300 \\\ncontinued\n:Macros\n",
             ),
         ] {
             fs::write(&dist, config).unwrap();

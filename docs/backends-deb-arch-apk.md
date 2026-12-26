@@ -314,9 +314,12 @@ Debtransform: a template `.dsc` (`1.0`, `3.0 (native)`, or
 `DEBTRANSFORM-TAR`, `DEBTRANSFORM-FILES-TAR`,
 `DEBTRANSFORM-FILES`, `DEBTRANSFORM-SERIES`, or
 `DEBTRANSFORM-RELEASE` fields. Declaration is typed: the
-upstream tarball is the named or single discovered archive
+upstream tarball is the `DEBTRANSFORM-TAR`-named archive
 (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`,
-`.tar.zst`, `.zip`), debian archives are the
+`.tar.zst`, `.zip`) or the single discovered tar-family
+archive beside the recipe (`.tar`, `.tar.gz`, `.tgz`,
+`.tar.bz2`, `.tar.xz`, `.tar.zst`; a `.zip` is named
+only, never discovered), debian archives are the
 `DEBTRANSFORM-FILES-TAR` list, the single `debian.tar*` /
 `debian.tgz` sibling, or a judged `debian.obscpio` overlay
 archive unpacked into the staging `debian/` tree under the
@@ -355,8 +358,13 @@ SUSE-format `.changes` generates nothing, as stock's
 converter refuses the debian target and the build proceeds
 with the overlay or archive changelog. The generated
 package is then extracted and built the native way, with
-exact artifact names and `--include-binaries` on the quilt
-source rebuild. Other source formats, a stock `.dsc` without
+exact artifact names (the diff/debian-tarball spec globs
+the compression suffix, so the generated gzip artifact
+and the `debian/source/options`-compressed rebuild both
+collect) and `--include-binaries` on the quilt source
+rebuild. A non-UTF-8 sibling name in a discovery role
+(tarball, `.changes`, `debian.*`) refuses naming it
+instead of being filtered out of discovery. Other source formats, a stock `.dsc` without
 `Package-List`, unknown `DEBTRANSFORM*` fields, a
 `DEBTRANSFORM*` field other than `DEBTRANSFORM-FILES` on a
 stock quilt listing, an unlisted debian-archive sibling,

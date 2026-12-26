@@ -619,13 +619,13 @@ enum DscFormat {
     Quilt,
 }
 
-/// Whether `name` is `<prefix>.<ext>` (or the bare prefix)
-/// for a tarball compression dpkg-source recognises.
+/// Whether `name` is `<prefix>.<ext>` for a tarball
+/// compression dpkg-source recognises. The bare prefix (an
+/// uncompressed `.tar`) is not a dpkg-source shape in any
+/// role and refuses like any other unlisted name.
 fn tarball_name(name: &str, prefix: &str) -> bool {
-    name == prefix
-        || name
-            .strip_prefix(&format!("{prefix}."))
-            .is_some_and(|ext| matches!(ext, "gz" | "bz2" | "lzma" | "xz" | "zst"))
+    name.strip_prefix(&format!("{prefix}."))
+        .is_some_and(|ext| matches!(ext, "gz" | "bz2" | "lzma" | "xz" | "zst"))
 }
 
 /// The source files a `.dsc` lists, with the exact debian
@@ -1472,8 +1472,6 @@ struct Debtransform {
     version_without_epoch: String,
     quilt: bool,
     orig_name: String,
-    /// The diff or debian tarball file name.
-    source_artifact_name: String,
     dsc_name: String,
     /// Per output, the architecture its `.deb` name carries
     /// when declaration knows it (`debian.control` or
@@ -1790,6 +1788,26 @@ fn declare_transform(
         beside_input(request, parent, name, "DEBTRANSFORM-TAR file")?;
         name.to_owned()
     } else {
+        // A non-UTF-8 discovery candidate refuses like a
+        // non-UTF-8 `debian.*` sibling: filtering it out
+        // would discover a different (or unambiguous)
+        // tarball than the sources carry.
+        if let Some(entry) = siblings.iter().find(|entry| {
+            entry.regular
+                && !entry.utf8
+                && entry.name != recipe_name
+                && !debtars.contains(&entry.name)
+                && !debian_archives.contains(&entry.name)
+                && matches!(
+                    archive_extension(&entry.name),
+                    Some(".tar" | ".tar.gz" | ".tgz" | ".tar.bz2" | ".tar.xz" | ".tar.zst")
+                )
+        }) {
+            return Err(BackendError::Unsupported(format!(
+                ".dsc: sibling {} is not modelled; debtransform sibling names are UTF-8",
+                named_value(&entry.name)
+            )));
+        }
         let candidates: Vec<&str> = siblings
             .iter()
             .filter(|entry| {
@@ -1829,14 +1847,10 @@ fn declare_transform(
             ".dsc: source tarball {tarball:?} is also a DEBTRANSFORM-FILES-TAR debian archive"
         )));
     }
-    // The orig tarball name stock generates: compression
-    // converted to gzip, a plain tar kept plain.
-    let orig_extension = if tarball.ends_with(".tar") {
-        "tar"
-    } else {
-        "tar.gz"
-    };
-    let orig_name = format!("{source}_{upstream}.orig.{orig_extension}");
+    // The orig tarball name stock generates: every
+    // compression, a plain tar included, converted to
+    // gzip; dpkg-source recognises no bare `.orig.tar`.
+    let orig_name = format!("{source}_{upstream}.orig.tar.gz");
     let source_artifact_name = if quilt {
         format!("{source}_{final_without_epoch}.debian.tar.gz")
     } else {
@@ -2049,6 +2063,19 @@ fn declare_transform(
     {
         let stem = recipe_name.strip_suffix(".dsc").unwrap_or(recipe_name);
         let exact = format!("{stem}.changes");
+        // A non-UTF-8 `.changes` candidate refuses like a
+        // non-UTF-8 `debian.*` sibling: filtering it out
+        // would skip a generated changelog the sources
+        // carry.
+        if let Some(entry) = siblings
+            .iter()
+            .find(|entry| entry.regular && !entry.utf8 && entry.name.ends_with(".changes"))
+        {
+            return Err(BackendError::Unsupported(format!(
+                ".dsc: sibling {} is not modelled; debtransform sibling names are UTF-8",
+                named_value(&entry.name)
+            )));
+        }
         let candidates: Vec<&Sibling> = siblings
             .iter()
             .filter(|entry| entry.regular && entry.utf8 && entry.name.ends_with(".changes"))
@@ -2279,7 +2306,6 @@ fn declare_transform(
             version_without_epoch: final_without_epoch,
             quilt,
             orig_name,
-            source_artifact_name,
             dsc_name,
             output_arches,
             manifest,
@@ -2405,7 +2431,8 @@ rm -f "$out/$orig" "$out/$artifact" "$out/debian.tar" "$build/$orig" \
   "$build/$artifact" "$build/$dsc"
 # The orig tarball, converted to gzip as stock converts it.
 case $tarfile in
-  *.tar.gz|*.tgz|*.tar) cp "$src/$tarfile" "$out/$orig" ;;
+  *.tar.gz|*.tgz) cp "$src/$tarfile" "$out/$orig" ;;
+  *.tar) gzip -n -c "$src/$tarfile" > "$out/$orig" ;;
   *.tar.bz2) bzip2 -dc "$src/$tarfile" | gzip -n > "$out/$orig" ;;
   *.tar.xz) xz -dc "$src/$tarfile" | gzip -n > "$out/$orig" ;;
   *.tar.zst) zstd -dc "$src/$tarfile" | gzip -n > "$out/$orig" ;;
@@ -4222,7 +4249,12 @@ impl RecipeBackend for DebBackend {
             // form may generate no diff (an archive already
             // carrying the final debian/ tree), so its spec
             // is optional; the quilt debian tarball always
-            // regenerates.
+            // regenerates. The generated artifact is gzip,
+            // but dpkg-buildpackage rebuilds the source under
+            // the compression `debian/source/options` names
+            // (xz by default), so the spec globs the suffix:
+            // both the generated and the rebuilt artifact
+            // collect, as stock keeps both.
             let version = &transform.version_without_epoch;
             let mut specs = Vec::new();
             let mut glob_deb = false;
@@ -4253,7 +4285,11 @@ impl RecipeBackend for DebBackend {
             let source_artifact = spec(
                 &artifact_dir,
                 "source-tarball",
-                &transform.source_artifact_name,
+                &if transform.quilt {
+                    format!("{}_{version}.debian.tar.*", transform.source)
+                } else {
+                    format!("{}_{version}.diff.*", transform.source)
+                },
             )?;
             specs.push(if transform.quilt {
                 source_artifact
@@ -6942,7 +6978,7 @@ mod tests {
             "BUILD/hello_1.0-1_amd64.changes",
             "BUILD/hello_1.0-1.dsc",
             "BUILD/hello_1.0.orig.tar.gz",
-            "BUILD/hello_1.0-1.diff.gz",
+            "BUILD/hello_1.0-1.diff.*",
         ] {
             assert!(patterns.contains(&expected), "{expected}: {patterns:?}");
         }
@@ -7016,7 +7052,7 @@ mod tests {
             "BUILD/hello_1.0-2+6.1_amd64.changes",
             "BUILD/hello_1.0-2+6.1.dsc",
             "BUILD/hello_1.0.orig.tar.gz",
-            "BUILD/hello_1.0-2+6.1.debian.tar.gz",
+            "BUILD/hello_1.0-2+6.1.debian.tar.*",
         ] {
             assert!(patterns.contains(&expected), "{expected}: {patterns:?}");
         }
@@ -7324,7 +7360,13 @@ mod tests {
             std::os::unix::fs::symlink(target, path).unwrap();
         }
         let status = std::process::Command::new("tar")
-            .args([if corrupt_bz2 { "-cjf" } else { "-czf" }])
+            .args([if corrupt_bz2 {
+                "-cjf"
+            } else if tarball.ends_with(".tar") {
+                "-cf"
+            } else {
+                "-czf"
+            }])
             .arg(dir.join(tarball))
             .arg("-C")
             .arg(&orig_src)
@@ -7985,6 +8027,13 @@ mod tests {
             dsc_err(&native_files, &["hello_1.0.tar.gz"]),
             BackendError::Unsupported(message) if message.contains("DEBTRANSFORM-FILES")
         ));
+        // A bare uncompressed native tarball is not a
+        // dpkg-source shape either.
+        let bare_native = DSC.replace("hello_1.0.tar.gz", "hello_1.0.tar");
+        assert!(matches!(
+            dsc_err(&bare_native, &["hello_1.0.tar"]),
+            BackendError::Unsupported(_)
+        ));
         let series = QUILT.replace(
             "Version: 1.0-1\n",
             "Version: 1.0-1\nDEBTRANSFORM-SERIES: series\n",
@@ -8104,6 +8153,15 @@ mod tests {
             ],
             vec!["hello_1.0.orig.tar.gz"],
             vec!["hello_1.0-1.debian.tar.xz"],
+            // Uncompressed tarballs are not a dpkg-source
+            // shape in any role: orig, debian, or component.
+            vec!["hello_1.0.orig.tar", "hello_1.0-1.debian.tar.xz"],
+            vec!["hello_1.0.orig.tar.gz", "hello_1.0-1.debian.tar"],
+            vec![
+                "hello_1.0.orig.tar.gz",
+                "hello_1.0.orig-docs.tar",
+                "hello_1.0-1.debian.tar.xz",
+            ],
         ] {
             let dsc = quilt_dsc("1.0-1", "", &files);
             let error = dsc_err(&dsc, &files);
@@ -8265,6 +8323,82 @@ mod tests {
         std::fs::write(dir.join(name), "opaque").unwrap();
         let error = DebBackend::new().declare(&request).unwrap_err();
         assert!(error.to_string().contains("UTF-8"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Discovery candidates are judged the same way: a
+        // non-UTF-8 tarball beside a UTF-8 one would make
+        // discovery ambiguous, and a non-UTF-8 .changes
+        // would generate the changelog; filtering either
+        // out silently builds a different source.
+        let dsc = TRANSFORM_DSC.replace("DEBTRANSFORM-TAR: hello-1.0.tar.gz\n", "");
+        let (dir, request) = transform_fixture(
+            &dsc,
+            &[
+                ("go.tar.gz", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
+        );
+        let name = std::ffi::OsStr::from_bytes(b"other\xff.tar.gz");
+        std::fs::write(dir.join(name), "opaque").unwrap();
+        let error = DebBackend::new().declare(&request).unwrap_err();
+        assert!(error.to_string().contains("UTF-8"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (dir, request) = transform_fixture(
+            TRANSFORM_DSC,
+            &[
+                ("hello-1.0.tar.gz", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+            ],
+        );
+        let name = std::ffi::OsStr::from_bytes(b"hello\xff.changes");
+        std::fs::write(dir.join(name), TRANSFORM_CHANGELOG).unwrap();
+        let error = DebBackend::new().declare(&request).unwrap_err();
+        assert!(error.to_string().contains("UTF-8"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn debtransform_plain_tar_orig_converts_to_gzip() {
+        // A plain .tar upstream archive converts to the
+        // gzip orig tarball dpkg-source recognises, like
+        // every other compression; a bare .orig.tar is
+        // refused by dpkg-source as unrecognized.
+        let dsc = TRANSFORM_DSC.replace(
+            "DEBTRANSFORM-TAR: hello-1.0.tar.gz",
+            "DEBTRANSFORM-TAR: hello-1.0.tar",
+        );
+        let (dir, output) = run_transform(
+            &dsc,
+            &[
+                ("hello-1.0.tar", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("debian.changelog", TRANSFORM_CHANGELOG),
+            ],
+            "hello-1.0.tar",
+            &[("src/hello.txt", "hello\n")],
+            &[],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(dir.join("build/hello_1.0.orig.tar.gz").is_file());
+        assert!(!dir.join("build/hello_1.0.orig.tar").exists());
+        let listing = std::process::Command::new("tar")
+            .arg("-tzf")
+            .arg(dir.join("build/hello_1.0.orig.tar.gz"))
+            .output()
+            .unwrap();
+        assert!(listing.status.success());
+        assert!(
+            String::from_utf8(listing.stdout)
+                .unwrap()
+                .contains("hello-1.0/src/hello.txt")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

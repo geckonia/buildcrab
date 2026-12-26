@@ -198,10 +198,11 @@ impl RpmBackend {
     }
 
     /// Declaration for an already-parsed spec summary. Input
-    /// values stay unexpanded; parser warnings, unsafe input
-    /// paths, and arch restrictions the request violates or the
-    /// summary cannot verify fail loudly instead of being
-    /// dropped.
+    /// values stay unexpanded apart from the modelled
+    /// `%{name}`/`%{version}` URL segments; parser warnings,
+    /// unsafe input paths, and arch restrictions the request
+    /// violates or the summary cannot verify fail loudly
+    /// instead of being dropped.
     pub fn declaration(
         &self,
         request: &BuildRequest,
@@ -287,7 +288,7 @@ impl RpmBackend {
         }];
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         for input in &summary.inputs {
-            let source = input_source(request.sources(), &input.value)?;
+            let source = input_source(request.sources(), summary, &input.value)?;
             let count = seen.entry(input.label.clone()).or_default();
             *count += 1;
             let name = if *count == 1 {
@@ -1607,7 +1608,7 @@ pub(crate) fn validate_declaration(
         &summary.excluded_patches,
     )?;
     for input in &summary.inputs {
-        input_source(request.sources(), &input.value)?;
+        input_source(request.sources(), summary, &input.value)?;
     }
     check_arch_restrictions(request, summary)
 }
@@ -1671,14 +1672,73 @@ fn check_build_arch(arch: &str, tag: &str, values: &[String]) -> Result<(), Back
     Ok(())
 }
 
+/// Expand exactly the modelled `%{name}` and `%{version}`
+/// segments in a declared source URL, from the summary's
+/// literal name (modelled flavor included) and version.
+/// Every other macro form -- other names, conditionals,
+/// shell/Lua, bare references, escaped percents, and a
+/// macro-bearing name or version -- fails closed; the value
+/// is never named in an error, as it may carry credentials.
+/// A percent-encoded octet stays literal URL text. The
+/// version check refuses any `%` outright: the scalar grammar
+/// permits macro segments in the tag, and a spliced `%2e`-style
+/// segment would otherwise pass as a literal percent triplet.
+fn expand_modelled_url_macros(summary: &SpecSummary, value: &str) -> Result<String, BackendError> {
+    let unsupported = || {
+        BackendError::Unsupported(
+            "macro URL source input is not supported; only %{name} and %{version} expand"
+                .to_owned(),
+        )
+    };
+    let mut expanded = String::new();
+    let mut rest = value;
+    while let Some(index) = rest.find('%') {
+        expanded.push_str(&rest[..index]);
+        rest = &rest[index..];
+        if let Some(after) = rest.strip_prefix("%{name}") {
+            expanded.push_str(
+                &summary
+                    .expanded_package_name(&summary.name)
+                    .map_err(|_| unsupported())?,
+            );
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("%{version}") {
+            if summary.version.contains('%') {
+                return Err(unsupported());
+            }
+            spec::validate_literal_scalar(
+                "Version",
+                &summary.version,
+                spec::version_release_grammar(),
+            )
+            .map_err(|_| unsupported())?;
+            expanded.push_str(&summary.version);
+            rest = after;
+        } else if rest.len() >= 3
+            && rest.as_bytes()[1].is_ascii_hexdigit()
+            && rest.as_bytes()[2].is_ascii_hexdigit()
+        {
+            expanded.push_str(&rest[..3]);
+            rest = &rest[3..];
+        } else {
+            return Err(unsupported());
+        }
+    }
+    expanded.push_str(rest);
+    Ok(expanded)
+}
+
 /// Classify one declared input value: an `http`/`https`/`ftp`
 /// URL the engine materializes host-side, or a file confined to
 /// the source tree. Anything else fails closed. A macro URL
-/// cannot be materialized as declared (the contract URL form
-/// rejects `%{`), so it is refused naming the construct; the
-/// value is never named in an error, as it may carry
-/// credentials.
-pub(crate) fn input_source(sources: &Path, value: &str) -> Result<InputSource, BackendError> {
+/// expands only the modelled name/version segments (the
+/// contract URL form rejects `%{`); the materialized and
+/// staged form is the literal URL.
+pub(crate) fn input_source(
+    sources: &Path,
+    summary: &SpecSummary,
+    value: &str,
+) -> Result<InputSource, BackendError> {
     let unsupported = |what: &str| BackendError::Unsupported(what.to_owned());
     if value.is_empty()
         || value
@@ -1688,11 +1748,7 @@ pub(crate) fn input_source(sources: &Path, value: &str) -> Result<InputSource, B
         return Err(unsupported("invalid source input"));
     }
     if value.contains("://") {
-        if value.contains("%{") || value.contains("%(") {
-            return Err(unsupported(
-                "macro URL source input is not supported; the declared URL must be literal",
-            ));
-        }
+        let value = &expand_modelled_url_macros(summary, value)?;
         validate_declared_source_url("source", value, &["http", "https", "ftp"])?;
         let parsed =
             url::Url::parse(value).map_err(|_| unsupported("source URL does not parse"))?;
@@ -3254,16 +3310,193 @@ stray prose
     }
 
     #[test]
-    fn macro_url_refused_at_declaration() {
+    fn macro_url_expands_modelled_name_and_version() {
+        // The jq shape: name/version segments materialize and
+        // stage as the literal URL.
         let summary = parse_spec(
-            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{name}-%{version}.tar.gz\n",
+            "Name: jq\nVersion: 1.8.1\nRelease: 1\nSource0: https://example.invalid/%{name}-%{version}/%{name}-%{version}.tar.gz\n",
         )
         .unwrap();
-        let error = RpmBackend::new()
-            .declaration(&request(), &summary)
+        let declaration = RpmBackend::new().declaration(&request(), &summary).unwrap();
+        assert!(
+            declaration.inputs.iter().any(|input| matches!(
+                &input.source,
+                InputSource::Url(url)
+                    if url == "https://example.invalid/jq-1.8.1/jq-1.8.1.tar.gz"
+            )),
+            "{:?}",
+            declaration.inputs
+        );
+        let plan = staging_plan(&RpmConfig::default(), &request(), &summary).unwrap();
+        assert!(
+            plan.entries.iter().any(|entry| matches!(
+                &entry.origin,
+                InputSource::Url(url)
+                    if url == "https://example.invalid/jq-1.8.1/jq-1.8.1.tar.gz"
+            ) && entry
+                .destination
+                .as_ref()
+                .is_some_and(|path| path.ends_with("jq-1.8.1.tar.gz"))),
+            "{:?}",
+            plan.entries
+        );
+        // A modelled-flavour name splices through %{name}.
+        let summary = parse_spec(
+            "%define flavor extra\nName: demo%{?flavor:-%{flavor}}\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{name}-%{version}.tar.gz\n",
+        )
+        .unwrap();
+        let declaration = RpmBackend::new().declaration(&request(), &summary).unwrap();
+        assert!(
+            declaration.inputs.iter().any(|input| matches!(
+                &input.source,
+                InputSource::Url(url)
+                    if url == "https://example.invalid/demo-extra-1.tar.gz"
+            )),
+            "{:?}",
+            declaration.inputs
+        );
+        // Every other macro form reaching classification fails
+        // closed: other names, conditionals, and bare references
+        // reach the summary verbatim and refuse there.
+        for source in [
+            "https://example.invalid/%{release}/demo.tar.gz",
+            "https://example.invalid/%{?name}/demo.tar.gz",
+            "https://example.invalid/%{!?name}/demo.tar.gz",
+            "https://example.invalid/%{?name:demo}/demo.tar.gz",
+            "https://example.invalid/%name/demo.tar.gz",
+            "https://example.invalid/%version/demo.tar.gz",
+            "https://example.invalid/%?name/demo.tar.gz",
+        ] {
+            let summary = parse_spec(&format!(
+                "Name: demo\nVersion: 1\nRelease: 1\nSource0: {source}\n"
+            ))
+            .unwrap();
+            let error = RpmBackend::new()
+                .declaration(&request(), &summary)
+                .unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{source}: {error}"
+            );
+            assert!(error.to_string().contains("macro URL"), "{source}: {error}");
+            assert!(
+                staging_plan(&RpmConfig::default(), &request(), &summary).is_err(),
+                "{source}"
+            );
+        }
+        // A parametric spelling with trailing whitespace is not
+        // the exact segment: rendering must not collapse it to
+        // %{name}/%{version}, in the URL or in the name itself.
+        for spec in [
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{name\t}.tar.gz\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{version\t}.tar.gz\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{name }.tar.gz\n",
+        ] {
+            let summary = parse_spec(spec).unwrap();
+            let error = RpmBackend::new()
+                .declaration(&request(), &summary)
+                .unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{spec:?}: {error}"
+            );
+            assert!(
+                staging_plan(&RpmConfig::default(), &request(), &summary).is_err(),
+                "{spec:?}"
+            );
+        }
+        // The same spelling in the name refuses at parse: the
+        // rendered name is no longer a path-safe token.
+        assert!(parse_spec(
+            "%define flavor extra\nName: demo%{flavor\t}\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{name}.tar.gz\n"
+        )
+        .is_err());
+        // Shell and Lua forms refuse at parse, before the summary.
+        for source in [
+            "https://example.invalid/%(echo demo)/demo.tar.gz",
+            "https://example.invalid/%{lua:print(1)}/demo.tar.gz",
+        ] {
+            let error = parse_spec(&format!(
+                "Name: demo\nVersion: 1\nRelease: 1\nSource0: {source}\n"
+            ))
             .unwrap_err();
-        assert!(matches!(error, BackendError::Unsupported(_)), "{error}");
-        assert!(error.to_string().contains("macro URL"), "{error}");
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{source}: {error}"
+            );
+        }
+        // Escaped %%{name}/%%{version} is literal percent text,
+        // not a macro: it never expands, in any input kind.
+        for spec in [
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%%{name}.tar.gz\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%%{version}.tar.gz\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{name}%%{version}.tar.gz\n",
+            "Name: demo\nVersion: 1\nRelease: 1\nPatch0: https://example.invalid/%%{name}.patch\n",
+            "Name: demo\nVersion: 1\nRelease: 1\n%sourcelist\nhttps://example.invalid/%%{name}.tar.gz\n",
+        ] {
+            let error = parse_spec(spec).unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{spec}: {error}"
+            );
+            assert!(error.to_string().contains("macro URL"), "{spec}: {error}");
+        }
+        // A macro-bearing name or version does not expand.
+        for spec in [
+            "Name: demo-%{flavor}\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{name}.tar.gz\n",
+            "Name: demo\nVersion: %{ver}\nRelease: 1\nSource0: https://example.invalid/%{version}.tar.gz\n",
+        ] {
+            let summary = parse_spec(spec).unwrap();
+            let error = RpmBackend::new()
+                .declaration(&request(), &summary)
+                .unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{spec}: {error}"
+            );
+            assert!(
+                staging_plan(&RpmConfig::default(), &request(), &summary).is_err(),
+                "{spec}"
+            );
+        }
+        // A %-bearing version never splices into the URL
+        // unexpanded: the scalar grammar permits macro segments
+        // in the tag (rpmbuild owns them there), so expansion
+        // itself refuses any % in the version, whatever form
+        // carries it -- including a percent triplet, which the
+        // URL validator would otherwise accept as literal text.
+        for version in [
+            "%{ver}",
+            "%ver",
+            "%?ver",
+            "%!?ver",
+            "%(echo 1)",
+            "%[1]",
+            "1%{?dist}",
+            "%2e%2e",
+            "%ab",
+        ] {
+            let mut summary = parse_spec(
+                "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://example.invalid/%{version}.tar.gz\n",
+            )
+            .unwrap();
+            summary.version = version.into();
+            let error = RpmBackend::new()
+                .declaration(&request(), &summary)
+                .unwrap_err();
+            assert!(
+                matches!(error, BackendError::Unsupported(_)),
+                "{version}: {error}"
+            );
+            assert!(
+                error.to_string().contains("macro URL"),
+                "{version}: {error}"
+            );
+            assert!(
+                staging_plan(&RpmConfig::default(), &request(), &summary).is_err(),
+                "{version}"
+            );
+        }
         // A credential URL is refused without echoing it.
         let summary = parse_spec(
             "Name: demo\nVersion: 1\nRelease: 1\nSource0: https://user:secret@example.invalid/demo.tar.gz\n",

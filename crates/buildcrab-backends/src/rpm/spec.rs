@@ -2203,7 +2203,7 @@ fn walk_items(items: &[SpecItem], partial: &mut Partial, source: &str) -> Result
             SpecItem::Include(include) => {
                 let label = format!("include{}", partial.includes);
                 partial.includes += 1;
-                let value = render_text(&include.path)?.trim().to_owned();
+                let value = input_value(&include.path)?;
                 partial.inputs.push(SpecInput { label, value });
             }
             SpecItem::Statement(statement) => {
@@ -2292,7 +2292,7 @@ fn walk_section(section: &Section, partial: &mut Partial) -> Result<(), BackendE
             for entry in entries {
                 let label = format!("sourcelist{}", partial.source_list);
                 partial.source_list += 1;
-                let value = render_text(entry)?.trim().to_owned();
+                let value = input_value(entry)?;
                 partial.inputs.push(SpecInput { label, value });
             }
             Ok(())
@@ -2301,7 +2301,7 @@ fn walk_section(section: &Section, partial: &mut Partial) -> Result<(), BackendE
             for entry in entries {
                 let label = format!("patchlist{}", partial.patch_list);
                 partial.patch_list += 1;
-                let value = render_text(entry)?.trim().to_owned();
+                let value = input_value(entry)?;
                 partial.inputs.push(SpecInput { label, value });
             }
             Ok(())
@@ -2361,6 +2361,40 @@ fn walk_preamble_content(
 fn text_value(item: &PreambleItem) -> Result<String, BackendError> {
     match &item.value {
         TagValue::Text(text) => Ok(render_text(text)?.trim().to_owned()),
+        TagValue::Number(number) => Ok(number.to_string()),
+        _ => Err(BackendError::InvalidRecipe(
+            "tag value has an unexpected shape".into(),
+        )),
+    }
+}
+
+/// One declared input value. Rendering joins literal segments
+/// verbatim, so an escaped `%%{name}` in a URL renders to the
+/// same summary text as the macro `%{name}`; the segment shape
+/// is the only record of which was declared, and the escaped
+/// form is literal percent text that must not expand, so a URL
+/// input carrying it in a literal segment fails closed here.
+fn input_value(text: &Text) -> Result<String, BackendError> {
+    let value = render_text(text)?.trim().to_owned();
+    let escaped = text.segments.iter().any(|segment| {
+        matches!(
+            segment,
+            TextSegment::Literal(literal)
+                if literal.contains("%{name}") || literal.contains("%{version}")
+        )
+    });
+    if escaped && value.contains("://") {
+        return Err(BackendError::Unsupported(
+            "macro URL source input is not supported; escaped %%{name}/%%{version} does not expand"
+                .into(),
+        ));
+    }
+    Ok(value)
+}
+
+fn input_text_value(item: &PreambleItem) -> Result<String, BackendError> {
+    match &item.value {
+        TagValue::Text(text) => input_value(text),
         TagValue::Number(number) => Ok(number.to_string()),
         _ => Err(BackendError::InvalidRecipe(
             "tag value has an unexpected shape".into(),
@@ -2689,18 +2723,18 @@ fn walk_preamble(
                 Some(number) => format!("Source{number}"),
                 None => "Source".into(),
             },
-            value: text_value(item)?,
+            value: input_text_value(item)?,
         }),
         Tag::Patch(number) => partial.inputs.push(SpecInput {
             label: match number {
                 Some(number) => format!("Patch{number}"),
                 None => "Patch".into(),
             },
-            value: text_value(item)?,
+            value: input_text_value(item)?,
         }),
         Tag::Icon => partial.inputs.push(SpecInput {
             label: "Icon".into(),
-            value: text_value(item)?,
+            value: input_text_value(item)?,
         }),
         Tag::NoSource(number) => partial.excluded_sources.push(*number),
         Tag::NoPatch(number) => partial.excluded_patches.push(*number),
@@ -2960,6 +2994,13 @@ fn render_macro(mac: &MacroRef) -> Result<String, BackendError> {
             if !args.is_empty() {
                 rendered.push(' ');
                 rendered.push_str(&args.join(" "));
+            } else if matches!(mac.kind, MacroKind::Parametric) {
+                // A parametric spelling with only trailing
+                // whitespace (`%{name\t}`) is not the exact
+                // braced form; rendering it as `%{name}` would
+                // let exact-segment consumers expand a form
+                // rpmbuild leaves literal.
+                rendered.push(' ');
             }
             if let Some(with_value) = &with_value {
                 rendered.push(':');
@@ -4642,6 +4683,18 @@ echo gcc
                 None
             ),
             "%{foo bar}"
+        );
+        // Trailing-whitespace parametric never renders as the
+        // exact braced form.
+        assert_eq!(
+            render(
+                MacroKind::Parametric,
+                "foo",
+                Vec::new(),
+                ConditionalMacro::None,
+                None
+            ),
+            "%{foo }"
         );
     }
 }

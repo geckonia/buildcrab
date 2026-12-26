@@ -15,9 +15,13 @@ on:
 permissions:
   contents: read
 
+# Runs serialize in one group and never cancel in progress;
+# queue: max keeps pending runs queued instead of dropping
+# all but the newest pending run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   toolchain-pin:

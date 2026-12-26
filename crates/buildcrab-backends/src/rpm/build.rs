@@ -563,7 +563,7 @@ mod tests {
         let invocation = rpmbuild_command(&config, &request()).unwrap();
         assert_eq!(invocation.config_files.len(), 1);
         let file = &invocation.config_files[0];
-        assert_eq!(file.path, Path::new("home/.rpmmacros"));
+        assert_eq!(file.path, Path::new("home/abuild/.rpmmacros"));
         assert!(
             file.contents.contains("%dist .example"),
             "{}",

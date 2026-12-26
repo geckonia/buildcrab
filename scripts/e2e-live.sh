@@ -29,25 +29,23 @@ fi
 target=x86_64-unknown-linux-gnu
 static_config='target.x86_64-unknown-linux-gnu.rustflags=["-C","target-feature=+crt-static"]'
 
-cargo build --locked --release -p buildcrab --bin buildcrab \
-    --target "$target" --config "$static_config"
-helper_binary="$PWD/target/$target/release/buildcrab"
-if [ ! -x "$helper_binary" ]; then
-    echo "e2e-live: helper binary missing after build: $helper_binary" >&2
-    exit 1
-fi
-
+# Both binaries are taken from cargo's JSON messages, never
+# from a hardcoded $PWD/target path: cargo honours
+# CARGO_TARGET_DIR and config target-dir, and a hardcoded
+# path would miss the fresh helper or silently run a stale
+# one from an earlier build beside the fresh test binary.
 messages=$(mktemp)
 trap 'rm -f "$messages"' EXIT
-cargo test --locked --release -p buildcrab --test live_e2e --no-run \
-    --target "$target" --config "$static_config" \
-    --message-format=json >"$messages"
-test_binary=$(python3 - "$messages" <<'PY'
+
+# extract_executable <target-name> <test-profile:true|false>
+extract_executable() {
+    python3 - "$messages" "$1" "$2" <<'PY'
 import json
 import sys
 
+messages_path, name, test_profile = sys.argv[1], sys.argv[2], sys.argv[3] == "true"
 executable = None
-with open(sys.argv[1], encoding="utf-8") as messages:
+with open(messages_path, encoding="utf-8") as messages:
     for line in messages:
         line = line.strip()
         if not line.startswith("{"):
@@ -55,17 +53,31 @@ with open(sys.argv[1], encoding="utf-8") as messages:
         record = json.loads(line)
         if record.get("reason") != "compiler-artifact":
             continue
-        if record.get("target", {}).get("name") != "live_e2e":
+        if record.get("target", {}).get("name") != name:
             continue
-        if not record.get("profile", {}).get("test"):
+        if bool(record.get("profile", {}).get("test")) != test_profile:
             continue
         if record.get("executable"):
             executable = record["executable"]
 if executable is None:
-    sys.exit("e2e-live: no live_e2e test executable in cargo output")
+    sys.exit(f"e2e-live: no {name} executable in cargo output")
 print(executable)
 PY
-)
+}
+
+cargo build --locked --release -p buildcrab --bin buildcrab \
+    --target "$target" --config "$static_config" \
+    --message-format=json >"$messages"
+helper_binary=$(extract_executable buildcrab false)
+if [ ! -x "$helper_binary" ]; then
+    echo "e2e-live: helper binary missing after build: $helper_binary" >&2
+    exit 1
+fi
+
+cargo test --locked --release -p buildcrab --test live_e2e --no-run \
+    --target "$target" --config "$static_config" \
+    --message-format=json >"$messages"
+test_binary=$(extract_executable live_e2e true)
 if [ ! -x "$test_binary" ]; then
     echo "e2e-live: test binary missing after build: $test_binary" >&2
     exit 1

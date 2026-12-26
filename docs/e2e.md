@@ -1,10 +1,14 @@
 # Live end-to-end harness
 
 Suite that builds real recipes with each format's official
-builder under the deployment executor: the binary running
-as root inside a per-backend podman container, driving
+builder under the deployment executor: the static test
+binary embedding the engine, running as root inside a
+per-backend podman container, driving
 `buildcrab_core::engine::run` with `RootExecutor` over a
-prepared root. Fixture e2e
+prepared root, with the buildcrab binary beside it as the
+identity-drop helper. The corpus proves the deployment
+executor shape; the binary surface itself (argv, layout
+construction) is not what it drives. Fixture e2e
 (`crates/buildcrab/tests/fixture_e2e.rs`) runs in the unit
 gate: generated payloads per backend, detect/declare/plan,
 no containers or network.
@@ -125,15 +129,18 @@ downloads both.
 
 ## Executor shapes
 
-`RootExecutor` is the deployment executor: the binary runs
-as root inside the per-build container or Pod, install
-steps run as root against the prepared root, and build
-steps chroot into it at the step identity, dropping
-through the helper sequence `setgroups([])`, `setgid`,
-`setuid` with empty supplementary groups and the target
-uid/gid verified before exec; a denied sequence refuses
-Unsupported naming the construct, never inheriting groups.
-`engine_setgroups_drop_and_denial` proves both paths
+`RootExecutor` is the deployment executor: in deployment
+the binary runs as root inside the per-build container or
+Pod, install steps run as root against the prepared root,
+and build steps chroot into it at the step identity,
+dropping through the helper sequence `setgroups([])`,
+`setgid`, `setuid` with empty supplementary groups and the
+target uid/gid verified before exec; a denied sequence
+refuses Unsupported naming the construct, never inheriting
+groups. The corpus drives that executor from the static
+test binary embedding the engine, with the buildcrab
+binary as the identity-drop helper;
+`engine_setgroups_drop_and_denial` proves both drop paths
 against the real binary. Identity switching is Linux-only:
 other Unix platforms run exact-identity steps only and
 refuse a differing identity Unsupported, and non-Unix
@@ -164,6 +171,12 @@ SELinux-enforcing host.
 - Deb artifacts land beside the source root, so the deb
   layout carries the OBS topdir (`usr/src/packages/...`)
   and the plan declares the artifact directory for creation
-  and ownership hand-over. Other backends use root-level
-  layout directories; flatpak's sandbox reserves `/usr`, so
-  its build directory must not sit under it.
+  and ownership hand-over. A layout whose artifact
+  directory is the root itself (the default top-level
+  `SOURCES`) or a system-tree ancestor refuses at plan
+  time, as layout and plan directories naming a system
+  tree refuse at construction: the recursive ownership
+  hand-over must never chown a system tree. Other backends
+  use root-level layout directories; flatpak's sandbox
+  reserves `/usr`, so its build directory must not sit
+  under it.

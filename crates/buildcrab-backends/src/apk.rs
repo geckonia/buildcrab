@@ -748,7 +748,7 @@ mod tests {
                 .env
                 .get("ABUILD_USERDIR")
                 .map(|value| value.resolve("")),
-            Some("/home/.config/abuild".to_owned())
+            Some("/home/abuild/.config/abuild".to_owned())
         );
         assert_eq!(steps[1].id, "abuild");
         assert_eq!(steps[1].command.program(), "abuild");
@@ -770,16 +770,16 @@ mod tests {
                 .env
                 .get("ABUILD_USERDIR")
                 .map(|value| value.resolve("")),
-            Some("/home/.config/abuild".to_owned())
+            Some("/home/abuild/.config/abuild".to_owned())
         );
         assert_eq!(
             steps[1].env.get("APK").map(|value| value.resolve("")),
-            Some("apk --keys-dir /home/.config/abuild".to_owned())
+            Some("apk --keys-dir /home/abuild/.config/abuild".to_owned())
         );
         assert!(
             built
                 .directories()
-                .contains(&PathBuf::from("home/.config/abuild")),
+                .contains(&PathBuf::from("home/abuild/.config/abuild")),
             "{:?}",
             built.directories()
         );
@@ -961,7 +961,11 @@ mod tests {
             [
                 ("apk", "OTHER/**/*.apk", true),
                 ("apk-index", "OTHER/**/APKINDEX.tar.gz", true),
-                ("apk-public-key", "home/.config/abuild/*.rsa.pub", true),
+                (
+                    "apk-public-key",
+                    "home/abuild/.config/abuild/*.rsa.pub",
+                    true
+                ),
             ]
         );
         let outputs: Vec<(&str, &str, bool)> = built
@@ -1225,7 +1229,7 @@ mod tests {
             .filter(|arg| arg.starts_with("--env="))
             .collect();
         assert!(
-            env_args.contains(&"--env=ABUILD_USERDIR=/buildroot/home/.config/abuild"),
+            env_args.contains(&"--env=ABUILD_USERDIR=/buildroot/home/abuild/.config/abuild"),
             "{env_args:?}"
         );
         assert!(
@@ -1233,7 +1237,7 @@ mod tests {
             "{env_args:?}"
         );
         assert!(
-            env_args.contains(&"--env=APK=apk --keys-dir /buildroot/home/.config/abuild"),
+            env_args.contains(&"--env=APK=apk --keys-dir /buildroot/home/abuild/.config/abuild"),
             "{env_args:?}"
         );
         assert!(
@@ -1266,7 +1270,7 @@ mod tests {
             [
                 "OTHER/**/*.apk",
                 "OTHER/**/APKINDEX.tar.gz",
-                "home/.config/abuild/*.rsa.pub",
+                "home/abuild/.config/abuild/*.rsa.pub",
             ]
         );
     }

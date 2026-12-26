@@ -201,15 +201,30 @@ fn fixture_cases_detect_declare_and_plan() {
                 None => DistroConfig::new(case.distro).expect("distro"),
             };
             let recipe = case.recipe.replace("{version}", version);
-            let request = BuildRequest::new(
-                None,
-                &recipe,
-                sources.clone(),
-                case.arch,
-                distro,
-                RootLayout::new(dir.clone()).expect("layout"),
-            )
-            .expect("request");
+            // Deb artifacts land beside the source root, so
+            // its layout carries the OBS topdir like the live
+            // corpus; the default top-level SOURCES layout
+            // refuses at plan time (the artifact directory
+            // would be the root itself).
+            let layout = RootLayout::new(dir.clone()).expect("layout");
+            let layout = if case.backend == "deb" {
+                layout
+                    .with_sources("usr/src/packages/SOURCES")
+                    .expect("layout sources")
+                    .with_build("usr/src/packages/BUILD")
+                    .expect("layout build")
+                    .with_other("usr/src/packages/OTHER")
+                    .expect("layout other")
+                    .with_rpms("usr/src/packages/RPMS")
+                    .expect("layout rpms")
+                    .with_srpms("usr/src/packages/SRPMS")
+                    .expect("layout srpms")
+            } else {
+                layout
+            };
+            let request =
+                BuildRequest::new(None, &recipe, sources.clone(), case.arch, distro, layout)
+                    .expect("request");
             let registry = registry();
             let detected = registry.detect(&recipe).expect("detect").expect("claimed");
             assert_eq!(detected.id(), case.backend);

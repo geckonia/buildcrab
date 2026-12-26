@@ -2310,14 +2310,100 @@ impl ArtifactRef {
     }
 }
 
+/// Whether a root-relative directory names the root itself or a
+/// system-tree ancestor of the prepared root: a directory the
+/// build user must never own recursively, because handing it over
+/// would chown the system tree under it (clearing setuid bits and
+/// making system binaries build-user-owned), and the root itself
+/// must never be build-user-writable. Layout directories, plan
+/// directories, and executor hand-over trees all refuse these
+/// shapes by name instead of failing later as an opaque
+/// permission error or silently chowning a system tree.
+///
+/// The mount trees (`dev`, `proc`, `sys`) refuse at any depth:
+/// they are prepared root-owned for the step mounts and no
+/// build tree lives inside them. The system roots (`usr`,
+/// `etc`, `var`, `home`, `opt`, `tmp`, and friends) and their
+/// modelled system children (`usr/src`, `usr/lib`, `var/lib`,
+/// `var/tmp`, ...) refuse exactly, while a dedicated directory
+/// below them is ordinary: the OBS topdir `usr/src/packages`,
+/// flatpak's `var/lib/flatpak`, and the build home
+/// `home/abuild` are the proven shapes, and a caller naming a
+/// dedicated leaf such as `etc/src` or `run/myshm/abuild` gets
+/// exactly that leaf handed over, never its system parent.
+/// A component that is not a plain name (root, parent, current-directory) is not a
+/// system ancestor by this judgement; the component-clean
+/// validation every caller already runs refuses those.
+pub fn is_system_tree_ancestor(path: &Path) -> bool {
+    let mut components = Vec::new();
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        components.push(name);
+    }
+    match components.as_slice() {
+        [] => true,
+        [first, ..] if matches!(*first, "dev" | "proc" | "sys") => true,
+        [only] => matches!(
+            *only,
+            "bin"
+                | "boot"
+                | "etc"
+                | "home"
+                | "lib"
+                | "lib32"
+                | "lib64"
+                | "libx32"
+                | "media"
+                | "mnt"
+                | "opt"
+                | "root"
+                | "run"
+                | "sbin"
+                | "srv"
+                | "tmp"
+                | "usr"
+                | "var"
+        ),
+        ["usr", second] => matches!(
+            *second,
+            "bin"
+                | "include"
+                | "lib"
+                | "lib32"
+                | "lib64"
+                | "libexec"
+                | "libx32"
+                | "local"
+                | "sbin"
+                | "share"
+                | "src"
+        ),
+        ["var", second] => matches!(
+            *second,
+            "cache" | "lib" | "local" | "log" | "opt" | "run" | "spool" | "tmp"
+        ),
+        _ => false,
+    }
+}
+
 /// Directory layout of one build root.
 ///
 /// The root is absolute; every named directory is a component-clean
 /// relative path under it, and no two named directories coincide.
-/// Named directories may nest inside one another.
+/// Named directories may nest inside one another. No named
+/// directory is a system-tree ancestor
+/// ([`is_system_tree_ancestor`]): layout directories are created
+/// by the engine and handed to the build user recursively, so a
+/// layout naming `usr`, `etc`, or `home` refuses at
+/// construction instead of chowning a system tree at build time.
 /// Defaults are `SOURCES`, `BUILD`, `OTHER`, `RPMS`, `SRPMS`, and
-/// `home`; each directory is data and can be set to another relative
-/// path.
+/// `home/abuild`; each directory is data and can be set to another
+/// relative path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "RawRootLayout")]
 pub struct RootLayout {
@@ -2369,7 +2455,10 @@ fn default_srpms_dir() -> PathBuf {
 }
 
 fn default_home_dir() -> PathBuf {
-    PathBuf::from("home")
+    // The build user's home, never `home` itself: the layout
+    // home is handed to the build user recursively, and `home`
+    // is the system ancestor of every user's home in the root.
+    PathBuf::from("home/abuild")
 }
 
 impl TryFrom<RawRootLayout> for RootLayout {
@@ -2460,6 +2549,14 @@ impl RootLayout {
         ];
         for (field, directory) in directories {
             validate_relative_path(field, directory)?;
+            if is_system_tree_ancestor(directory) {
+                return Err(ContractError::InvalidPath {
+                    field,
+                    path: directory.clone(),
+                    reason: "must not be a system-tree ancestor handed \
+                             recursively to the build user",
+                });
+            }
         }
         for (index, (_, directory)) in directories.iter().enumerate() {
             if directories[..index]
@@ -5586,7 +5683,7 @@ mod tests {
         assert_eq!(layout.other_dir(), test_root().join("OTHER"));
         assert_eq!(layout.rpms_dir(), test_root().join("RPMS"));
         assert_eq!(layout.srpms_dir(), test_root().join("SRPMS"));
-        assert_eq!(layout.home_dir(), test_root().join("home"));
+        assert_eq!(layout.home_dir(), test_root().join("home/abuild"));
 
         let custom = layout
             .clone()
@@ -5618,6 +5715,72 @@ mod tests {
             "build": "same",
         });
         assert!(serde_json::from_value::<RootLayout>(wire).is_err());
+    }
+
+    #[test]
+    fn root_layout_refuses_system_tree_ancestors() {
+        // Layout directories are handed to the build user
+        // recursively: a system-tree ancestor would chown the
+        // whole system tree under it, so every field refuses
+        // those shapes at construction, on the wire too.
+        let layout = layout();
+        for ancestor in [
+            "usr", "etc", "usr/src", "var", "var/lib", "var/tmp", "home", "opt", "tmp", "dev",
+            "proc", "sys", "bin", "lib64", "run", "root",
+        ] {
+            assert!(is_system_tree_ancestor(Path::new(ancestor)), "{ancestor}");
+            assert!(
+                layout.clone().with_sources(ancestor).is_err(),
+                "sources {ancestor}"
+            );
+            assert!(
+                layout.clone().with_build(ancestor).is_err(),
+                "build {ancestor}"
+            );
+            assert!(
+                layout.clone().with_other(ancestor).is_err(),
+                "other {ancestor}"
+            );
+            assert!(
+                layout.clone().with_home(ancestor).is_err(),
+                "home {ancestor}"
+            );
+            let wire = serde_json::json!({
+                "root": test_root(),
+                "sources": ancestor,
+            });
+            assert!(
+                serde_json::from_value::<RootLayout>(wire).is_err(),
+                "wire {ancestor}"
+            );
+        }
+        assert!(is_system_tree_ancestor(Path::new("")));
+        // The default home is the dedicated build home, not
+        // the `home` ancestor.
+        assert_eq!(layout.home(), Path::new("home/abuild"));
+        assert!(!is_system_tree_ancestor(layout.home()));
+        assert!(!is_system_tree_ancestor(Path::new("etc/src")));
+        // Dedicated directories below a system root are the
+        // proven shapes and stay ordinary.
+        for dedicated in [
+            "SOURCES",
+            "usr/src/packages",
+            "usr/src/packages/SOURCES",
+            "usr/lib/buildcrab",
+            "var/lib/flatpak",
+            "home/build",
+            "opt/buildcrab",
+            "tmp/build",
+        ] {
+            assert!(
+                !is_system_tree_ancestor(Path::new(dedicated)),
+                "{dedicated}"
+            );
+            assert!(
+                layout.clone().with_sources(dedicated).is_ok(),
+                "sources {dedicated}"
+            );
+        }
     }
 
     #[test]

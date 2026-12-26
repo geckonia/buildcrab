@@ -47,7 +47,7 @@ use buildcrab_core::backend::{
     Dependency, Input, InputSource, Output, PlanContext, RecipeBackend, inside_sources,
     recipe_inside_sources, staged_dependencies, validate_dependency_flags, validate_request_fields,
 };
-use buildcrab_core::contract::{BuildRequest, ExecutionMode};
+use buildcrab_core::contract::{BuildRequest, ExecutionMode, is_system_tree_ancestor};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::runner::StepText;
 use deb822_lossless::{Deb822, Paragraph};
@@ -1587,10 +1587,31 @@ impl RecipeBackend for DebBackend {
         // dpkg-buildpackage writes artifacts beside the
         // source root as the build user; declare that
         // directory so the engine creates it and the
-        // executor hands it to the build user. The root
-        // itself (a top-level layout sources directory) is
-        // never declared.
-        if !artifact_dir.as_os_str().is_empty() && !directories.contains(&artifact_dir) {
+        // executor hands it to the build user. The artifact
+        // directory must be a dedicated build directory: the
+        // root itself (a top-level layout sources directory,
+        // the default layout) is not build-user-writable, and
+        // a system-tree ancestor (`usr` from sources
+        // `usr/src/packages`, `var/lib` from `var/lib/foo`)
+        // would be chowned recursively to the build user.
+        // Both refuse by name; the proven shape carries the
+        // OBS topdir (`usr/src/packages/SOURCES`, artifacts
+        // in `usr/src/packages`).
+        if is_system_tree_ancestor(&artifact_dir) {
+            return Err(BackendError::Unsupported(format!(
+                "deb artifact directory {} is the root or a system-tree \
+                 ancestor; dpkg-buildpackage writes artifacts beside the \
+                 source root as the build user, so the layout sources \
+                 directory must sit under a dedicated topdir (the OBS \
+                 shape is usr/src/packages/SOURCES)",
+                if artifact_dir.as_os_str().is_empty() {
+                    "<root>".to_owned()
+                } else {
+                    artifact_dir.display().to_string()
+                }
+            )));
+        }
+        if !directories.contains(&artifact_dir) {
             directories.push(artifact_dir.clone());
         }
         // Lintian after the build, unless post-build checks
@@ -1741,7 +1762,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("debian")).unwrap();
         std::fs::write(dir.join("debian/control"), control).unwrap();
-        let request = super::super::test_request("debian/control", dir.clone(), "amd64", "trixie");
+        // The proven layout shape: artifacts land beside the
+        // source root in the OBS topdir. The default layout
+        // (top-level SOURCES) refuses at plan time; see
+        // plan_refuses_root_and_system_artifact_directories.
+        let layout = buildcrab_core::contract::RootLayout::new(super::super::test_root())
+            .unwrap()
+            .with_sources("usr/src/packages/SOURCES")
+            .unwrap();
+        let request = BuildRequest::new(
+            None,
+            "debian/control",
+            dir.clone(),
+            "amd64",
+            buildcrab_core::contract::DistroConfig::new("trixie").unwrap(),
+            layout,
+        )
+        .unwrap();
         (dir, request)
     }
 
@@ -1820,7 +1857,7 @@ mod tests {
         // The build step names its directory explicitly.
         assert_eq!(
             plan.build_steps()[0].effective_workdir().as_str(),
-            "/SOURCES"
+            "/usr/src/packages/SOURCES"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1845,7 +1882,7 @@ mod tests {
             assert_eq!(invocations.len(), 2, "{mount}");
             let args = &invocations[0].args;
             assert!(
-                args.contains(&format!("--workdir={mount}/SOURCES")),
+                args.contains(&format!("--workdir={mount}/usr/src/packages/SOURCES")),
                 "{mount}: {args:?}"
             );
             assert!(
@@ -2747,6 +2784,53 @@ mod tests {
     }
 
     #[test]
+    fn plan_refuses_root_and_system_artifact_directories() {
+        // dpkg-buildpackage writes beside the source root as
+        // the build user. A layout whose artifact directory
+        // is the root itself (the default top-level SOURCES)
+        // is not build-user-writable, and one naming a
+        // system-tree ancestor (`usr/src` from sources
+        // `usr/src/packages`, `var/lib` from `var/lib/foo`)
+        // would hand the whole system tree to the build user
+        // recursively. Both refuse by name at plan time
+        // instead of failing in the build or chowning the
+        // system tree; layouts naming the ancestor itself
+        // (`usr`, `etc`) already refuse at layout
+        // construction.
+        let (dir, _) =
+            fixture("Source: hello\n\nPackage: hello\nArchitecture: all\nDescription: hi\n");
+        for sources in [None, Some("usr/src/packages"), Some("var/lib/foo")] {
+            let layout =
+                buildcrab_core::contract::RootLayout::new(super::super::test_root()).unwrap();
+            let layout = match sources {
+                Some(sources) => layout.with_sources(sources).unwrap(),
+                None => layout,
+            };
+            let request = BuildRequest::new(
+                None,
+                "debian/control",
+                dir.clone(),
+                "x86_64",
+                buildcrab_core::contract::DistroConfig::new("debian").unwrap(),
+                layout,
+            )
+            .unwrap();
+            let error = DebBackend::new()
+                .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("deb artifact directory"),
+                "{sources:?}: {error}"
+            );
+            assert!(
+                error.to_string().contains("system-tree ancestor"),
+                "{sources:?}: {error}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn scheduler_arch_spelling_judges_dpkg_arch() {
         // The claimed entry carries the scheduler arch
         // spelling; declaration and stamped file names judge
@@ -3151,8 +3235,9 @@ mod tests {
         }
         assert!(steps.iter().all(|step| !step.login_shell));
         // Control-form artifacts land beside the source root,
-        // so lintian runs at the root.
-        assert_eq!(steps[1].effective_workdir().as_str(), "/");
+        // so lintian runs in the artifact directory (the OBS
+        // topdir in this fixture).
+        assert_eq!(steps[1].effective_workdir().as_str(), "/usr/src/packages");
         let off = request.clone().with_checks(false);
         let plan = DebBackend::new()
             .plan(&PlanContext::new(&off, ExecutionMode::EngineRoot))

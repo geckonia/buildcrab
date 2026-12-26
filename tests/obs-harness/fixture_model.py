@@ -844,6 +844,116 @@ def arch_identity_problems(text):
     return problems
 
 
+def debian_identity_problems(text):
+    """Problems with a config's Debian 13 identity proof.
+
+    The claimed deb entry is Debian 13: Type dsc,
+    Binarytype deb, Repotype debian exactly once each,
+    and every debian/debian_version definition naming
+    13/1300. The proof is unconditional logical lines,
+    as the arch proof: a directive inside a Macros
+    section or a conditional, or a macro definition
+    inside a conditional, is not the config identity,
+    and a conditional or parametric definition or an
+    undefine beside the proof is another identity, not
+    noise. Macro definitions inside a Macros section
+    are the stock prjconf shape and count when
+    unconditional. A piece present but invalid is
+    never also reported missing.
+    """
+    if not isinstance(text, str) or not _printable(text):
+        return ["config is not printable text"]
+    problems = []
+    counts = {}
+    present = set()
+    in_macros = False
+    conditional = 0
+    continued = False
+    wanted_directives = {
+        "type": "dsc", "binarytype": "deb",
+        "repotype": "debian",
+    }
+    wanted_macros = {"debian": "13", "debian_version": "1300"}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if continued:
+            continued = stripped.endswith("\\")
+            continue
+        if not stripped or stripped.startswith("#"):
+            continue
+        continued = stripped.endswith("\\")
+        if stripped == "Macros:":
+            in_macros = True
+            continue
+        if stripped == ":Macros":
+            in_macros = False
+            continue
+        if _CONFIG_CONDITIONAL_RE.match(stripped):
+            conditional += 1
+            continue
+        if stripped == "%endif":
+            conditional = max(0, conditional - 1)
+            continue
+        directive = _CONFIG_DIRECTIVE_RE.match(stripped)
+        if directive and directive.group(1).lower() \
+                in wanted_directives:
+            name = directive.group(1).lower()
+            present.add(name)
+            if in_macros or conditional:
+                problems.append(
+                    f"config {name}: directive is not "
+                    f"unconditional: {stripped!r}")
+                continue
+            counts[name] = counts.get(name, 0) + 1
+            if counts[name] > 1:
+                problems.append(
+                    f"duplicate {directive.group(1)}: "
+                    "directive in deb config")
+            if directive.group(2).split() != [
+                    wanted_directives[name]]:
+                problems.append(
+                    f"config {name}: does not name "
+                    f"{wanted_directives[name]}: "
+                    f"{stripped!r}")
+            continue
+        # Macro definitions in either spelling, parametric
+        # forms and undefines included: each must name
+        # the wanted release, unconditionally.
+        tokens = stripped.split()
+        macro_name = None
+        macro_value = None
+        if tokens[0] in ("%define", "%global") \
+                and len(tokens) >= 2:
+            macro_name = tokens[1].split("(", 1)[0]
+            if len(tokens) == 3 and "(" not in tokens[1]:
+                macro_value = tokens[2]
+        elif tokens[0] == "%undefine" and len(tokens) >= 2:
+            macro_name = tokens[1].split("(", 1)[0]
+        elif tokens[0].startswith("%"):
+            macro_name = tokens[0][1:].split("(", 1)[0]
+            if len(tokens) == 2 and "(" not in tokens[0]:
+                macro_value = tokens[1]
+        if macro_name not in wanted_macros:
+            continue
+        present.add(macro_name)
+        if conditional:
+            problems.append(
+                f"config %{macro_name} definition is not "
+                f"unconditional: {stripped!r}")
+        elif macro_value != wanted_macros[macro_name]:
+            problems.append(
+                f"config %{macro_name} does not name "
+                f"{wanted_macros[macro_name]}: "
+                f"{stripped!r}")
+    for name in ("type", "binarytype", "repotype",
+                 "debian", "debian_version"):
+        if name not in present:
+            problems.append(
+                f"config carries no {name} proof for the "
+                "Debian 13 dsc tuple")
+    return problems
+
+
 def multibuild_problems(data, flavors, parse_xml_document):
     """Problems with a _multibuild document, whole.
 

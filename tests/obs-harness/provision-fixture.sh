@@ -1395,114 +1395,118 @@ fi
 # provisions one identity under another.
 validate_fixture_config_identity
 # The claimed deb entry is Debian 13: the effective
-# config must carry the Debian tuple whole. Arch is
-# the central arch-orthogonal decision (corpus.sh
-# variant_arch_allowed) and Type/Binarytype/DOD_URL
-# are validate_fixture_config_identity above; what
-# remains here is Repotype and the release macros,
-# enumerated like the rpm suse_version sibling: every
-# debian/debian_version definition must name 13/1300,
-# a second differing definition, an undefine, or a
-# parametric form refuses, and Repotype is exactly
-# debian, once. A FIXTURE_CONF override missing or
-# disagreeing any piece cannot provision a Debian 13
-# project backed by another release's config.
+# config must carry the Debian tuple whole, on
+# unconditional logical lines. The identity rules live
+# in the config validator
+# (fixture_model.debian_identity_problems), as the
+# arch proof does: Type/Binarytype/Repotype and the
+# release macros inside a conditional (or a directive
+# inside a Macros section) are not the config
+# identity, and a conditional, parametric, differing,
+# or undefine definition beside the proof refuses.
+# The model helper is probed both ways before first
+# use, so a missing or stub model refuses naming the
+# model, never as a FIXTURE_CONF failure; an
+# unreadable config is its own refusal, distinct from
+# a config the validator judges and refuses.
 if [ "$FIXTURE_BACKEND" = deb ]; then
-    deb_tuple_values=""
-    deb_tuple_status=0
-    # shellcheck disable=SC2016 # awk program, not shell
-    deb_tuple_values="$(budget_run_bounded 30 awk '
-        $1 == "%debian" {
-            print "debian", (NF == 2 && $2 ~ /^[0-9]+$/) \
-                ? $2 : "invalid"
-        }
-        ($1 == "%define" || $1 == "%global") \
-            && $2 == "debian" {
-            print "debian", (NF == 3 && $3 ~ /^[0-9]+$/) \
-                ? $3 : "invalid"
-        }
-        ($1 == "%define" || $1 == "%global" \
-            || $1 == "%undefine") \
-            && $2 ~ /^debian\(/ {
-            print "debian", "invalid"
-        }
-        $1 == "%undefine" && $2 == "debian" {
-            print "debian", "invalid"
-        }
-        $1 ~ /^%debian\(/ { print "debian", "invalid" }
-        $1 == "%debian_version" {
-            print "debian_version", \
-                (NF == 2 && $2 ~ /^[0-9]+$/) ? $2 : "invalid"
-        }
-        ($1 == "%define" || $1 == "%global") \
-            && $2 == "debian_version" {
-            print "debian_version", \
-                (NF == 3 && $3 ~ /^[0-9]+$/) ? $3 : "invalid"
-        }
-        ($1 == "%define" || $1 == "%global" \
-            || $1 == "%undefine") \
-            && $2 ~ /^debian_version\(/ {
-            print "debian_version", "invalid"
-        }
-        $1 == "%undefine" && $2 == "debian_version" {
-            print "debian_version", "invalid"
-        }
-        $1 ~ /^%debian_version\(/ {
-            print "debian_version", "invalid"
-        }
-        {
-            trimmed = $0
-            sub(/^[[:space:]]+/, "", trimmed)
-            if (tolower(substr(trimmed, 1, 9)) \
-                    == "repotype:") {
-                value = substr(trimmed, 10)
-                sub(/^[[:space:]]+/, "", value)
-                sub(/[[:space:]]+$/, "", value)
-                print "repotype", value
-            }
-        }
-    ' "$FIXTURE_CONF")" || deb_tuple_status=$?
-    if [ "$deb_tuple_status" -ne 0 ]; then
-        echo "fixture config identity read failed for the Debian tuple in $FIXTURE_CONF (status $deb_tuple_status); refusing" >&2
+    if ! budget_run_bounded 30 python3 /dev/fd/3 \
+        "$SCRIPT_DIR" 3<<'PYEOF'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+try:
+    import fixture_model
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/fixture_model.py: could not "
+          f"import fixture model: {error!r}",
+          file=sys.stderr)
+    sys.exit(4)
+
+
+def problems_list(result):
+    return type(result) is list and all(
+        type(problem) is str for problem in result)
+
+
+valid_text = (
+    "Type: dsc\nBinarytype: deb\nRepotype: debian\n"
+    "%define debian 13\n%define debian_version 1300\n")
+try:
+    valid = fixture_model.debian_identity_problems(
+        valid_text)
+    conditional = fixture_model.debian_identity_problems(
+        "%if 0\n" + valid_text + "%endif\n")
+    missing = fixture_model.debian_identity_problems(
+        "Prefer: pkg\n")
+    modelled = (
+        problems_list(valid) and not valid
+        and problems_list(conditional) and conditional
+        and any("not unconditional" in problem
+                for problem in conditional)
+        and not any("carries no" in problem
+                    for problem in conditional)
+        and problems_list(missing) and missing
+        and any("carries no" in problem
+                for problem in missing))
+except Exception:  # noqa: BLE001 - a raising model refuses
+    modelled = False
+if not modelled:
+    sys.exit(4)
+PYEOF
+    then
+        echo "fixture model does not model debian identity whole: $SCRIPT_DIR/fixture_model.py; refusing" >&2
         exit 1
     fi
-    deb_seen=""
-    debian_version_seen=""
-    repotype_seen=""
-    while read -r deb_piece deb_value; do
-        case "$deb_piece" in
-            debian)
-                deb_seen=1
-                if [ "$deb_value" != 13 ]; then
-                    echo "FIXTURE_CONF $FIXTURE_CONF carries debian $deb_value beside 13 for the Debian 13 dsc tuple; refusing" >&2
-                    exit 1
-                fi
-                ;;
-            debian_version)
-                debian_version_seen=1
-                if [ "$deb_value" != 1300 ]; then
-                    echo "FIXTURE_CONF $FIXTURE_CONF carries debian_version $deb_value beside 1300 for the Debian 13 dsc tuple; refusing" >&2
-                    exit 1
-                fi
-                ;;
-            repotype)
-                if [ -n "$repotype_seen" ]; then
-                    echo "FIXTURE_CONF $FIXTURE_CONF carries a second Repotype beside debian for the Debian 13 dsc tuple; refusing" >&2
-                    exit 1
-                fi
-                repotype_seen=1
-                if [ "$deb_value" != debian ]; then
-                    echo "FIXTURE_CONF $FIXTURE_CONF carries Repotype $deb_value beside debian for the Debian 13 dsc tuple; refusing" >&2
-                    exit 1
-                fi
-                ;;
-        esac
-    done <<< "$deb_tuple_values"
-    if [ -z "$deb_seen" ] || [ -z "$debian_version_seen" ] \
-        || [ -z "$repotype_seen" ]; then
-        echo "FIXTURE_CONF $FIXTURE_CONF carries no Debian 13 dsc tuple (Repotype: debian, %debian 13, %debian_version 1300); refusing" >&2
-        exit 1
-    fi
+    deb_code=0
+    budget_run_bounded 30 python3 /dev/fd/3 \
+        "$SCRIPT_DIR" "$FIXTURE_CONF" 3<<'PYEOF' || deb_code=$?
+import sys
+
+try:
+    with open(sys.argv[2], encoding="utf-8") as handle:
+        text = handle.read()
+except (OSError, UnicodeDecodeError) as error:
+    print(f"{sys.argv[2]}: could not read config: "
+          f"{error!r}", file=sys.stderr)
+    sys.exit(2)
+sys.path.insert(0, sys.argv[1])
+try:
+    import fixture_model
+    problems = fixture_model.debian_identity_problems(text)
+except Exception as error:  # noqa: BLE001 - named refusal
+    print(f"{sys.argv[1]}/fixture_model.py: debian identity "
+          f"judgement failed: {error!r}", file=sys.stderr)
+    sys.exit(4)
+if type(problems) is not list or not all(
+        type(problem) is str for problem in problems):
+    print(f"{sys.argv[1]}/fixture_model.py: debian identity "
+          f"problems are not a list of strings: "
+          f"{problems!r}", file=sys.stderr)
+    sys.exit(4)
+for problem in problems:
+    print(f"{sys.argv[2]}: {problem}", file=sys.stderr)
+sys.exit(3 if problems else 0)
+PYEOF
+    case "$deb_code" in
+        0) ;;
+        2)
+            echo "FIXTURE_CONF could not be read: $FIXTURE_CONF; refusing" >&2
+            exit 1
+            ;;
+        3)
+            echo "FIXTURE_CONF $FIXTURE_CONF carries no clean Debian 13 dsc tuple proof; refusing" >&2
+            exit 1
+            ;;
+        4)
+            echo "fixture model does not model debian identity whole: $SCRIPT_DIR/fixture_model.py; refusing" >&2
+            exit 1
+            ;;
+        *)
+            echo "debian identity validation failed (exit $deb_code) for $FIXTURE_CONF with fixture model $SCRIPT_DIR/fixture_model.py; refusing" >&2
+            exit 1
+            ;;
+    esac
 fi
 if [ "$FIXTURE_BACKEND" = flatpak ]; then
     # The auxiliary runtime specs and the Tumbleweed

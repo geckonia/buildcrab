@@ -466,12 +466,20 @@ def decompress_capped(name, data):
         def make_decompressor():
             return zlib.decompressobj(31)
     elif name.endswith(".xz"):
-        make_decompressor = lzma.LZMADecompressor
+        # The output cap does not bound decoder working
+        # memory: cap the LZMA dictionary allocation at
+        # the evidence bound, so an oversized declared
+        # dictionary is unreadable evidence, not an OOM.
+        def make_decompressor():
+            return lzma.LZMADecompressor(
+                memlimit=tar_model.MAX_LZMA_DECODER_BYTES)
     elif name.endswith(".bz2"):
         make_decompressor = bz2.BZ2Decompressor
     elif name.endswith(".lzma"):
         def make_decompressor():
-            return lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
+            return lzma.LZMADecompressor(
+                format=lzma.FORMAT_ALONE,
+                memlimit=tar_model.MAX_LZMA_DECODER_BYTES)
     elif name.endswith(".tar"):
         if len(data) > MAX_EVIDENCE_BYTES:
             raise ExtractError(

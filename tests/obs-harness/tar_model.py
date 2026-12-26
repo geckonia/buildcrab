@@ -30,6 +30,12 @@ MAX_SIZE = 2**63 - 1
 # refuses by name past the cap instead of being read or
 # decompressed whole into memory inside the driver budget.
 MAX_EVIDENCE_BYTES = 64 * 1024 * 1024
+# Decoder working-memory bound for LZMA streams, fixed
+# at the evidence cap: the output caps do not bound a
+# declared dictionary allocation, and this bound does
+# not follow a patched-down evidence cap (a stock xz
+# dictionary is 8MiB, past any tiny test cap).
+MAX_LZMA_DECODER_BYTES = MAX_EVIDENCE_BYTES
 
 
 class TarError(Exception):

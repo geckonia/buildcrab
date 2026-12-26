@@ -8257,6 +8257,42 @@ try:
         plain_rows.append(rows)
     assert plain_rows[0] == plain_rows[1]
 
+    # Stock appends stamped changelog/format after the
+    # FILES-TAR entries: those exact duplicates model
+    # last-wins; any other duplicate refuses.
+    appended = tmp / "foo_1.0-2+6.2.debian.tar.gz"
+    appended.write_bytes(transform_tar_bytes([
+        ("debian/", None),
+        ("debian/changelog", b"old\n"),
+        ("debian/source/format", b"3.0 (quilt)\n"),
+        ("debian/control", b"Source: foo\n"),
+        ("debian/changelog", stock_changelog.encode()),
+        ("debian/source/format", b"3.0 (quilt)\n"),
+    ]))
+    rows, problem = compare_mod.source_tarball_rows(
+        appended, appended.name, "6.2")
+    assert problem is None, problem
+    assert [row[0] for row in rows] == [
+        "debian/changelog", "debian/control",
+        "debian/source/format"], rows
+    dup = tmp / "foo_1.0-2+6.2.debian.tar.gz"
+    dup.write_bytes(transform_tar_bytes([
+        ("debian/changelog", b"x\n"),
+        ("debian/control", b"Source: foo\n"),
+        ("debian/control", b"Source: bar\n"),
+    ]))
+    rows, problem = compare_mod.source_tarball_rows(
+        dup, dup.name, "6.2")
+    assert rows is None and problem, (rows, problem)
+    # An empty .diff.gz (archive already carrying the
+    # final debian/ tree) models as the empty diff.
+    import gzip as _gzip
+    empty_diff = tmp / "foo_1.0-1.diff.gz"
+    empty_diff.write_bytes(_gzip.compress(b"", mtime=0))
+    text, problem = compare_mod.normalized_diff_gz(
+        empty_diff, empty_diff.name)
+    assert problem is None and text == "", (text, problem)
+
     def diff_text(stamp, date, timestamp, body="hello"):
         changelog_lines = fake_changelog(
             "foo", "1.0-2", stamp, date).splitlines()

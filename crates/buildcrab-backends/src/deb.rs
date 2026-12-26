@@ -2774,6 +2774,11 @@ for field in Checksums-Sha1 Checksums-Sha256 Files; do
   done
 done
 cp "$out/$orig" "$build/$orig"
+# The generated source artifact beside it: stock keeps
+# the generated .debian.tar.gz/.diff.gz as a collected
+# artifact, while dpkg-buildpackage rebuilds the source
+# under its own compression (.debian.tar.xz).
+if [ -f "$out/$artifact" ]; then cp "$out/$artifact" "$build/$artifact"; fi
 "#;
     let mut step = Step::build(
         "debtransform",

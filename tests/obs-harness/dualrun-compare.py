@@ -6245,7 +6245,12 @@ def normalized_diff_gz(path, name=None, stamp=None):
         text = content.decode("utf-8")
     except UnicodeDecodeError:
         return None, "diff.gz content is not UTF-8 text"
-    if not text or not text.endswith("\n") \
+    if not text:
+        # An archive already carrying the final debian/
+        # tree generates an empty diff: modelled as the
+        # empty diff, identical on both arms.
+        return "", None
+    if not text.endswith("\n") \
             or "\x00" in text or "\r" in text:
         return None, "diff.gz content is not modelled unified diff"
 
@@ -6984,8 +6989,23 @@ def source_tarball_rows(path, name=None, stamp=None):
                                 f"{member.name!r} is not the "
                                 "top directory"
                             )
+                        # Stock appends the stamped
+                        # debian/changelog and
+                        # debian/source/format to the
+                        # generated debian tarball after the
+                        # FILES-TAR entries, so those two
+                        # exact names may repeat in a debian
+                        # tarball; the appended (last) row
+                        # wins below. Every other duplicate
+                        # stays conflicting evidence.
+                        appended_duplicate = (
+                            debian_mode
+                            and name in ("debian/changelog",
+                                         "debian/source/format")
+                            and member.isfile())
                         if conflict_problem is None \
                                 and name in member_paths \
+                                and not appended_duplicate \
                                 and not (member_paths[name]
                                          and member.isdir()):
                             conflict_problem = (
@@ -7272,6 +7292,20 @@ def source_tarball_rows(path, name=None, stamp=None):
                     return None, (
                         "source tarball carries no payload "
                         "entries below its top directory")
+                if debian_mode:
+                    # Appended stamped changelog/format
+                    # rows win over the FILES-TAR rows
+                    # they repeat (see appended_duplicate).
+                    seen = set()
+                    kept = []
+                    for row in reversed(rows):
+                        if row[0] in ("debian/changelog",
+                                      "debian/source/format"):
+                            if row[0] in seen:
+                                continue
+                            seen.add(row[0])
+                        kept.append(row)
+                    rows = kept
                 return sorted(rows), None
             except _SourceTarballExpandedTooLarge:
                 return None, (

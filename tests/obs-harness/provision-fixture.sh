@@ -7,7 +7,9 @@
 # the tier (FIXTURE_TIER=smoke, the default, is
 # hello/failing/unresolvable; full adds the richer corpus
 # packages -- rpm C, Python, multibuild-flavor, sccache,
-# baselibs, and genbuildreqs).
+# baselibs, and genbuildreqs; real, rpm only, is the
+# pinned real Factory source packages fetch-real-corpus.sh
+# downloads and digest-verifies into REAL_CORPUS_CACHE).
 # The deb/arch/flatpak/apk repository and config shapes
 # follow the OBS user guide. Claimed entries (the README
 # status line) compare clean on their smoke legs; the
@@ -54,7 +56,6 @@ fi
 export FIXTURE_VARIANT FIXTURE_ARCH="$ARCH"
 PROJECT="$(fixture_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT")"
 REPO="standard"
-PACKAGE="buildcrab-hello"
 ENGINE="${ENGINE:-podman}"
 case "$ENGINE" in
     podman|docker) ;;
@@ -500,9 +501,13 @@ PACKAGES=()
 # shellcheck disable=SC1091 # budget.sh beside this script
 . "$SCRIPT_DIR/budget.sh"
 if ! tier_packages "$FIXTURE_BACKEND" "$FIXTURE_TIER"; then
-    echo "FIXTURE_TIER must be smoke or full: got '$FIXTURE_TIER'" >&2
+    echo "FIXTURE_TIER must be smoke, full, or real: got '$FIXTURE_TIER'" >&2
     exit 1
 fi
+# The payload proof waits on the first selected package's
+# buildinfo: buildcrab-hello for the synthetic tiers, the
+# first pinned package for the real tier.
+PACKAGE="${PACKAGES[0]%%:*}"
 require_fixture_file() {
     # $1 = path, $2 = owner label. Content is required,
     # not just presence: an empty or whitespace-only
@@ -707,17 +712,23 @@ budget_positive_int FIXTURE_DOD_RECHECK_TIMEOUT_SECONDS "$DOD_RECHECK_TIMEOUT_SE
 PAYLOAD_TIMEOUT_SECONDS="${FIXTURE_PAYLOAD_TIMEOUT_SECONDS:-$default_payload}"
 budget_positive_int FIXTURE_PAYLOAD_TIMEOUT_SECONDS "$PAYLOAD_TIMEOUT_SECONDS" 86400 || exit 1
 budget_init "$(tier_budget_seconds "$FIXTURE_TIER")" || exit 1
-# A retained project from a full-tier run still carries the
-# full corpus when smoke provisions over it: those packages
-# are known corpus, not non-corpus noise in the payload
-# result. Name them as allowed so the payload proof scopes
-# to the selected tier while completeness for the selected
-# packages (and refusal of unknown packages) is retained.
+# A retained project from another tier's run still carries
+# that tier's corpus when this tier provisions over it:
+# those packages are known corpus, not non-corpus noise in
+# the payload result. Name them as allowed so the payload
+# proof scopes to the selected tier while completeness for
+# the selected packages (and refusal of unknown packages)
+# is retained.
 selected_packages=("${PACKAGES[@]}")
-tier_packages "$FIXTURE_BACKEND" full
+retained_packages=()
+for retained_tier in smoke full real; do
+    if tier_packages "$FIXTURE_BACKEND" "$retained_tier"; then
+        retained_packages+=("${PACKAGES[@]}")
+    fi
+done
 DOD_ALLOWED_PACKAGES=""
-for pkg in "${PACKAGES[@]}"; do
-    case " ${selected_packages[*]} " in
+for pkg in "${retained_packages[@]}"; do
+    case " ${selected_packages[*]} $DOD_ALLOWED_PACKAGES " in
         *" $pkg "*) ;;
         *)
             DOD_ALLOWED_PACKAGES="${DOD_ALLOWED_PACKAGES:+$DOD_ALLOWED_PACKAGES }$pkg"
@@ -748,13 +759,17 @@ for pkg in "${AUX_PACKAGES[@]}"; do
     fi
 done
 export DOD_ALLOWED_PACKAGES
+REAL_CORPUS_CACHE="${REAL_CORPUS_CACHE:-${HARNESS_STATE:-$HOME/scratch/buildcrab-obs-harness}/real-corpus}"
 fixture_package_dir() {
     # $1 = base package; prints its corpus directory: a
     # package with sources beyond spec+changes keeps them
     # together under corpus/<short name>/, the rest sit
-    # beside this script. Preflight and upload share the
+    # beside this script, and a pinned real package sits in
+    # the fetch cache. Preflight and upload share the
     # lookup, so they judge and send the same files.
-    if [ -d "$SCRIPT_DIR/corpus/${1#buildcrab-}" ]; then
+    if real_package "$1"; then
+        printf '%s\n' "$REAL_CORPUS_CACHE/$1"
+    elif [ -d "$SCRIPT_DIR/corpus/${1#buildcrab-}" ]; then
         printf '%s\n' "$SCRIPT_DIR/corpus/${1#buildcrab-}"
     else
         printf '%s\n' "$SCRIPT_DIR"
@@ -785,6 +800,13 @@ fixture_package_dir() {
 # leaves a partial fixture behind. The non-rpm corpus
 # files carry no spec identity check below, so this
 # readable-with-content check is their preflight.
+# The real tier's sources are fetched and digest-verified
+# before any fixture file is judged or uploaded: a moved
+# pin refuses here, never as a partial provision.
+if [ "$FIXTURE_TIER" = real ]; then
+    bash "$SCRIPT_DIR/fetch-real-corpus.sh" \
+        "$REAL_CORPUS_CACHE" "${PACKAGES[@]}" || exit 1
+fi
 for pkg in "${PACKAGES[@]}"; do
     FILES=()
     package_files "$FIXTURE_BACKEND" "$pkg"
@@ -1741,13 +1763,30 @@ if [ "$FIXTURE_BACKEND" = rpm ]; then
         require_fixture_file "$pkg_dir/$base.spec" "$base"
         require_fixture_file "$pkg_dir/$base.changes" "$base"
         check_baselibs_conf "$base" "$pkg_dir" || exit 1
+        # A real package's identity is its pinned source RPM
+        # digest, verified at fetch; the cache marker must
+        # still name that digest here, and the synthetic
+        # spec model (no conditional constructs) does not
+        # judge a real spec. The fixed .changes entry is
+        # judged like every corpus package's.
+        real_flag=0
+        if real_package "$base"; then
+            real_flag=1
+            read -r _srpm pinned_sha <<<"$(real_package_srpm "$base")"
+            if [ ! -f "$pkg_dir/.pinned" ] \
+                || [ "$(head -n 1 "$pkg_dir/.pinned")" != "$pinned_sha" ]; then
+                echo "real package $base cache does not name the pinned digest: $pkg_dir/.pinned; refusing" >&2
+                exit 1
+            fi
+        fi
         identity_code=0
         budget_run_bounded 30 python3 /dev/fd/3 \
             "$SCRIPT_DIR" "$base" "$pkg_dir/$base.spec" \
-            "$pkg_dir/$base.changes" 3<<'PYEOF' || identity_code=$?
+            "$pkg_dir/$base.changes" "$real_flag" 3<<'PYEOF' || identity_code=$?
 import sys
 
 base, spec_path, changes_path = sys.argv[2:5]
+real_package = len(sys.argv) > 5 and sys.argv[5] == "1"
 try:
     with open(spec_path, encoding="utf-8") as handle:
         spec = handle.read()
@@ -1758,7 +1797,8 @@ except (OSError, UnicodeDecodeError) as error:
 sys.path.insert(0, sys.argv[1])
 try:
     import fixture_model
-    problems = fixture_model.spec_problems(spec, base)
+    problems = [] if real_package else \
+        fixture_model.spec_problems(spec, base)
 except Exception as error:  # noqa: BLE001 - named refusal
     print(f"{sys.argv[1]}/fixture_model.py: spec "
           f"judgement failed: {error!r}", file=sys.stderr)

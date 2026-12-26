@@ -4066,7 +4066,7 @@ sed -n '/^classify_argv() {/,/^}/p' "$HARNESS_DIR/run-harness.sh" \
 # shellcheck disable=SC1091
 . "$tmp/classify-argv.sh"
 printf '%s\n' --root /root buildcrab-hello.spec > "$tmp/argv-build"
-has_inline=caller-value
+has_inline="caller-value"
 classify_argv "$tmp/argv-build" \
     || fail_test "classify_argv refused a build argv"
 [ "$CLASS" = "build" ] && [ "$RECIPE" = "buildcrab-hello.spec" ] \
@@ -5760,6 +5760,30 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
     tier_packages rpm full || exit 1
     [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-flavor:extra buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs" ] || exit 1
+    # The real tier is rpm-only pinned Factory packages;
+    # every other backend refuses it instead of silently
+    # running a synthetic list under a real name.
+    tier_packages rpm real || exit 1
+    [ "${PACKAGES[*]}" = "cowsay haveged jq" ] || exit 1
+    [ "$(tier_budget_seconds real)" = "5400" ] || exit 1
+    for backend in deb arch flatpak apk; do
+        ! tier_packages "$backend" real || exit 1
+    done
+    for pkg in cowsay haveged jq; do
+        real_package "$pkg" || exit 1
+        [ "$(corpus_expected_result "$pkg")" = succeeded ] || exit 1
+        [ "$(backend_recipe rpm "$pkg")" = "$pkg.spec" ] || exit 1
+        read -r srpm sha256 <<<"$(real_package_srpm "$pkg")"
+        case "$srpm" in "$pkg"-*.src.rpm) ;; *) exit 1 ;; esac
+        [ "${#sha256}" = 64 ] || exit 1
+        case "$sha256" in *[!0-9a-f]*) exit 1 ;; esac
+        FILES=()
+        package_files rpm "$pkg" || exit 1
+        [ "${FILES[0]}" = "$pkg.spec" ] || exit 1
+        [ -s "$HARNESS_DIR/corpus/real/$pkg.changes" ] || exit 1
+    done
+    ! real_package buildcrab-hello || exit 1
+    ! real_package_srpm buildcrab-hello || exit 1
     for backend in deb arch flatpak apk; do
         tier_packages "$backend" smoke || exit 1
         [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
@@ -5912,6 +5936,52 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
     [ "$(corpus_expected_result buildcrab-extra)" = succeeded ] || exit 1
     [ "$(corpus_expected_result buildcrab-unresolvable)" = unresolvable ] || exit 1
 ) || fail_test "corpus backend dimension checks failed"
+# The real-corpus fetch refuses an unknown package and a
+# download that does not match the pinned digest, before
+# anything is extracted or cached as pinned.
+fetch_tmp="$(mktemp -d)"
+mkdir -p "$fetch_tmp/base" "$fetch_tmp/cache"
+printf 'not a source rpm\n' \
+    > "$fetch_tmp/base/cowsay-3.8.4-1.6.src.rpm"
+if REAL_CORPUS_BASE_URL="file://$fetch_tmp/base" \
+    bash "$HARNESS_DIR/fetch-real-corpus.sh" \
+    "$fetch_tmp/cache" cowsay >"$fetch_tmp/out" 2>&1; then
+    fail_test "fetch-real-corpus accepted a digest mismatch"
+fi
+grep -q "does not match the pinned sha256" "$fetch_tmp/out" \
+    || fail_test "fetch-real-corpus digest refusal unnamed: $(cat "$fetch_tmp/out")"
+[ ! -e "$fetch_tmp/cache/cowsay" ] \
+    || fail_test "fetch-real-corpus cached a digest mismatch"
+if bash "$HARNESS_DIR/fetch-real-corpus.sh" \
+    "$fetch_tmp/cache" buildcrab-hello >"$fetch_tmp/out" 2>&1; then
+    fail_test "fetch-real-corpus accepted a synthetic package"
+fi
+grep -q "not a real-tier package" "$fetch_tmp/out" \
+    || fail_test "fetch-real-corpus unknown-package refusal unnamed"
+# A cache whose marker names the pin but whose contents
+# do not verify (dummy files, an extra _multibuild the
+# provisioner would upload) is not reused: the fetch
+# refetches and the digest refusal above fires instead.
+mkdir -p "$fetch_tmp/cache/cowsay"
+printf '%s\n' \
+    fe9ee23bf0110aea06feb14ad168657bdafc93d7f390c63db9c74ed39a3ce57a \
+    > "$fetch_tmp/cache/cowsay/.pinned"
+for file in cowsay.spec cowsay-3.8.4.tar.gz chami.patch \
+    cowsay.changes; do
+    echo dummy > "$fetch_tmp/cache/cowsay/$file"
+done
+ln -s /etc/hostname "$fetch_tmp/cache/cowsay/_multibuild"
+if REAL_CORPUS_BASE_URL="file://$fetch_tmp/base" \
+    bash "$HARNESS_DIR/fetch-real-corpus.sh" \
+    "$fetch_tmp/cache" cowsay >"$fetch_tmp/out" 2>&1; then
+    fail_test "fetch-real-corpus reused an unverified cache"
+fi
+grep -q "does not verify against the pin; refetching" \
+    "$fetch_tmp/out" \
+    || fail_test "fetch-real-corpus cache refetch unnamed: $(cat "$fetch_tmp/out")"
+grep -q "does not match the pinned sha256" "$fetch_tmp/out" \
+    || fail_test "fetch-real-corpus cache refetch did not reach the digest check"
+rm -rf "$fetch_tmp"
 # Project names are single-sourced in corpus.sh: the
 # comparator's BACKEND_PROJECTS/BACKEND_AUX_PROJECTS copies
 # drift-check against backend_project/backend_aux_project,

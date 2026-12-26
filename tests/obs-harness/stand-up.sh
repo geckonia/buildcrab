@@ -65,7 +65,7 @@ require_backend stand-up "$FIXTURE_BACKEND" \
 # shellcheck disable=SC2034 # tier_packages output; validation only here
 PACKAGES=()
 if ! tier_packages "$FIXTURE_BACKEND" "$FIXTURE_TIER"; then
-    echo "stand-up: FIXTURE_TIER must be smoke or full: got '$FIXTURE_TIER'" >&2
+    echo "stand-up: FIXTURE_TIER must be smoke, full, or real: got '$FIXTURE_TIER'" >&2
     exit 1
 fi
 # The fixture identity validates through corpus.sh like
@@ -83,6 +83,8 @@ export FIXTURE_VARIANT FIXTURE_ARCH="$ARCH"
 PROJECT="$(fixture_project "$FIXTURE_BACKEND" "$FIXTURE_VARIANT")"
 : "${GEECTL_DIR:?GEECTL_DIR must point at a geectl checkout}"
 HARNESS_STATE="${HARNESS_STATE:-$HOME/scratch/buildcrab-obs-harness}"
+export HARNESS_STATE
+export REAL_CORPUS_CACHE="${REAL_CORPUS_CACHE:-$HARNESS_STATE/real-corpus}"
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-buildcrab-stage2}"
 export FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 export OBS_SOURCE_DIR="${OBS_SOURCE_DIR:-$HARNESS_STATE/obs}"
@@ -109,7 +111,7 @@ esac
 # provision waits it hands to can run); an inherited
 # deadline from the driver is respected untouched.
 if ! tier_budget="$(tier_budget_seconds "${FIXTURE_TIER:-smoke}")"; then
-    echo "FIXTURE_TIER must be smoke or full: got '${FIXTURE_TIER:-}'" >&2
+    echo "FIXTURE_TIER must be smoke, full, or real: got '${FIXTURE_TIER:-}'" >&2
     exit 1
 fi
 budget_init "$tier_budget" || exit 1

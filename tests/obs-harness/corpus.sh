@@ -10,6 +10,18 @@
 # Smoke: success, failure, no-dispatch per backend.
 # Full adds one richer package per backend (rpm:
 # multibuild flavor and genbuildreqs).
+# Real (rpm only) dual-runs pinned real Factory source
+# packages: the synthetic corpus cannot cover real spec
+# shapes (large dependency closures, scriptlets, %check,
+# debuginfo, subpackages), so a drop-in claim for the rpm
+# entry needs this tier clean beside the synthetic one.
+# The slice stays trimmed: one noarch package with a patch and %check
+# (cowsay), one daemon with service scriptlets and
+# library/devel subpackages (haveged), and one library
+# package with %check (jq). Sources are not checked in;
+# fetch-real-corpus.sh downloads the pinned source RPM
+# from the Tumbleweed source repository, verifies its
+# sha256, and extracts exactly the manifest file list.
 # A flavor entry names the OBS build identity
 # (package:flavor); its source package is the part before
 # the colon. Package names repeat
@@ -56,12 +68,12 @@ require_backend() {
 tier_budget_seconds() {
     case "$1" in
         smoke) echo 900 ;;
-        full) echo 5400 ;;
+        full|real) echo 5400 ;;
         *) return 1 ;;
     esac
 }
 
-# tier_packages <backend> <smoke|full>: sets PACKAGES, or
+# tier_packages <backend> <smoke|full|real>: sets PACKAGES, or
 # returns nonzero for an unknown backend
 # or an unknown tier.
 # PACKAGES is the output, read by the sourcing script.
@@ -82,6 +94,13 @@ tier_packages() {
                 buildcrab-failing
                 buildcrab-unresolvable
                 buildcrab-genbuildreqs
+            )
+            ;;
+        rpm:real)
+            PACKAGES=(
+                cowsay
+                haveged
+                jq
             )
             ;;
         deb:full|arch:full|flatpak:full|apk:full)
@@ -162,7 +181,25 @@ package_files() {
     local base="${2%%:*}"
     case "$1" in
         rpm)
-            FILES=("$base.spec")
+            case "$base" in
+                cowsay)
+                    FILES=(cowsay.spec cowsay-3.8.4.tar.gz \
+                        chami.patch)
+                    ;;
+                haveged)
+                    FILES=(haveged.spec haveged-1.9.21.tar.gz \
+                        haveged.service 90-haveged.rules \
+                        haveged-dracut.module ppc64le.patch \
+                        haveged-no-syslog.patch \
+                        harden_haveged.service.patch)
+                    ;;
+                jq)
+                    FILES=(jq.spec jq-1.8.2.tar.gz)
+                    ;;
+                *)
+                    FILES=("$base.spec")
+                    ;;
+            esac
             ;;
         deb)
             FILES=("${base}_1.0.dsc" "${base}_1.0.tar.xz")
@@ -211,12 +248,43 @@ package_files() {
 # every backend's corpus must reproduce.
 corpus_expected_result() {
     case "$1" in
-        buildcrab-hello|buildcrab-extra|buildcrab-flavor:extra|buildcrab-genbuildreqs)
+        buildcrab-hello|buildcrab-extra|buildcrab-flavor:extra|buildcrab-genbuildreqs|cowsay|haveged|jq)
             echo succeeded
             ;;
         buildcrab-failing) echo failed ;;
         buildcrab-unresolvable) echo unresolvable ;;
         *) echo unknown ;;
+    esac
+}
+
+# real_package <package>: whether the package is a pinned
+# real Factory source package (the rpm real tier), whose
+# identity is the pinned source RPM digest instead of the
+# synthetic fixture spec model.
+real_package() {
+    case "$1" in
+        cowsay|haveged|jq) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# real_package_srpm <package>: prints "<file> <sha256>" for
+# the pinned source RPM in the Tumbleweed source
+# repository, or returns nonzero for a non-real package.
+# The pin is the identity: a moved or rebuilt source RPM
+# refuses at fetch instead of silently changing the corpus.
+real_package_srpm() {
+    case "$1" in
+        cowsay)
+            echo "cowsay-3.8.4-1.6.src.rpm fe9ee23bf0110aea06feb14ad168657bdafc93d7f390c63db9c74ed39a3ce57a"
+            ;;
+        haveged)
+            echo "haveged-1.9.21-1.4.src.rpm d107db35aa618daa7588a133283f5541b3156fce3fc118a0f847bfc5da149796"
+            ;;
+        jq)
+            echo "jq-1.8.2-3.2.src.rpm dff1fde1a1b44caa046cf98be523fe05320db63f15ec017df8f0c48178c3e5fc"
+            ;;
+        *) return 1 ;;
     esac
 }
 

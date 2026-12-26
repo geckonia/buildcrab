@@ -7,8 +7,8 @@
 # the tier (FIXTURE_TIER=smoke, the default, is
 # hello/failing/unresolvable; full adds the richer corpus
 # packages -- rpm C, Python, multibuild-flavor, sccache,
-# baselibs, and genbuildreqs; real, rpm only, is the
-# pinned real Factory source packages fetch-real-corpus.sh
+# baselibs, and genbuildreqs; real is the pinned real
+# source packages of the backend fetch-real-corpus.sh
 # downloads and digest-verifies into REAL_CORPUS_CACHE).
 # The deb/arch/flatpak/apk repository and config shapes
 # follow the OBS user guide. Claimed entries (the README
@@ -764,11 +764,15 @@ fixture_package_dir() {
     # $1 = base package; prints its corpus directory: a
     # package with sources beyond spec+changes keeps them
     # together under corpus/<short name>/, the rest sit
-    # beside this script, and a pinned real package sits in
-    # the fetch cache. Preflight and upload share the
-    # lookup, so they judge and send the same files.
-    if real_package "$1"; then
-        printf '%s\n' "$REAL_CORPUS_CACHE/$1"
+    # beside this script, a non-rpm synthetic package sits
+    # under corpus/<backend>/<package>/, and a pinned real
+    # package sits in the fetch cache under its backend
+    # and variant. Preflight and upload share the lookup,
+    # so they judge and send the same files.
+    if real_package "$FIXTURE_BACKEND" "$1"; then
+        printf '%s\n' "$REAL_CORPUS_CACHE/$FIXTURE_BACKEND-$FIXTURE_VARIANT/$1"
+    elif [ "$FIXTURE_BACKEND" != rpm ]; then
+        printf '%s\n' "$SCRIPT_DIR/corpus/$FIXTURE_BACKEND/$1"
     elif [ -d "$SCRIPT_DIR/corpus/${1#buildcrab-}" ]; then
         printf '%s\n' "$SCRIPT_DIR/corpus/${1#buildcrab-}"
     else
@@ -805,17 +809,15 @@ fixture_package_dir() {
 # pin refuses here, never as a partial provision.
 if [ "$FIXTURE_TIER" = real ]; then
     bash "$SCRIPT_DIR/fetch-real-corpus.sh" \
-        "$REAL_CORPUS_CACHE" "${PACKAGES[@]}" || exit 1
+        "$REAL_CORPUS_CACHE/$FIXTURE_BACKEND-$FIXTURE_VARIANT" \
+        "$FIXTURE_BACKEND" "$FIXTURE_VARIANT" \
+        "${PACKAGES[@]}" || exit 1
 fi
 for pkg in "${PACKAGES[@]}"; do
     FILES=()
     package_files "$FIXTURE_BACKEND" "$pkg"
     for file in "${FILES[@]}"; do
-        if [ "$FIXTURE_BACKEND" = rpm ]; then
-            path="$(fixture_package_dir "${pkg%%:*}")/$file"
-        else
-            path="$SCRIPT_DIR/corpus/$FIXTURE_BACKEND/$pkg/$file"
-        fi
+        path="$(fixture_package_dir "${pkg%%:*}")/$file"
         require_fixture_file "$path" "$FIXTURE_BACKEND/$pkg"
     done
     if [ "$FIXTURE_BACKEND" = rpm ]; then
@@ -1770,12 +1772,12 @@ if [ "$FIXTURE_BACKEND" = rpm ]; then
         # judge a real spec. The fixed .changes entry is
         # judged like every corpus package's.
         real_flag=0
-        if real_package "$base"; then
+        if real_package "$FIXTURE_BACKEND" "$base"; then
             real_flag=1
-            read -r _srpm pinned_sha <<<"$(real_package_srpm "$base")"
+            pins="$(real_pins "$FIXTURE_BACKEND" "$FIXTURE_VARIANT" "$base")"
             if [ ! -f "$pkg_dir/.pinned" ] \
-                || [ "$(head -n 1 "$pkg_dir/.pinned")" != "$pinned_sha" ]; then
-                echo "real package $base cache does not name the pinned digest: $pkg_dir/.pinned; refusing" >&2
+                || [ "$(head -n "$(printf '%s\n' "$pins" | wc -l)" "$pkg_dir/.pinned")" != "$pins" ]; then
+                echo "real package $base cache does not name the pins: $pkg_dir/.pinned; refusing" >&2
                 exit 1
             fi
         fi
@@ -2568,11 +2570,7 @@ XML
     FILES=()
     package_files "$FIXTURE_BACKEND" "$base"
     for file in "${FILES[@]}"; do
-        if [ "$FIXTURE_BACKEND" = rpm ]; then
-            path="$pkg_dir/$file"
-        else
-            path="$SCRIPT_DIR/corpus/$FIXTURE_BACKEND/$base/$file"
-        fi
+        path="$pkg_dir/$file"
         if [ ! -f "$path" ]; then
             echo "corpus file missing for $FIXTURE_BACKEND/$base: $path" >&2
             exit 1

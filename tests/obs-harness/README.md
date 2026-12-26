@@ -31,27 +31,31 @@ the engine at init; its dual-run is local prep evidence
 under the same assertions, never proof, and it has no CI
 leg until claimed.
 
-The rpm real tier (`run-harness.sh real rpm`) dual-runs
-pinned real Factory source packages under the same
-assertions: `cowsay` (noarch, patch, `%check`), `haveged`
-(service scriptlets, library and devel subpackages,
-`%check`), and `jq` (library subpackages, `%check`). The
-synthetic corpus cannot cover real spec shapes -- large
-dependency closures, scriptlets, `%check`, debuginfo,
-subpackages -- so a drop-in claim for the rpm entry needs
-this tier clean beside the synthetic one. Sources
-are not checked in:
-`fetch-real-corpus.sh` downloads each pinned source RPM
-from the Tumbleweed source repository into
-`REAL_CORPUS_CACHE` (under `HARNESS_STATE` by default),
-verifies its sha256, and extracts exactly the manifest
-file list single-sourced in `corpus.sh`; a moved pin or a
-payload that differs from the manifest refuses before
-provisioning. Each package carries the checked-in fixed
-`.changes` entry under `corpus/real/`, so both arms build
-with the same `SOURCE_DATE_EPOCH`. The real tier is local
+The real tier (`run-harness.sh real <backend>`) dual-runs
+pinned real source packages per claimed entry under the
+same assertions: rpm `cowsay`/`haveged`/`jq` (Factory
+pins; Leap 16.0 pins under the leap variant, Factory
+pins on factory-aarch64), deb `netbase`/`hostname`
+(Debian 13 native), arch `cowsay`, apk `tree` (Alpine
+3.20), and flatpak `converternow` (Freedesktop 24.08).
+The synthetic corpus cannot cover real recipe shapes --
+large dependency closures, scriptlets, `%check`,
+debuginfo, subpackages -- so a drop-in claim needs this
+tier clean beside the synthetic one. Sources are not
+checked in: `fetch-real-corpus.sh` downloads every
+pinned file into `REAL_CORPUS_CACHE` (under
+`HARNESS_STATE` by default, per backend and variant),
+verifies its sha256, and materialises exactly the
+manifest file list single-sourced in `corpus.sh`; a
+moved pin or a payload that differs from the manifest
+refuses before provisioning. Arch and flatpak recipes
+carry a network source upstream; the fetch rewrites
+exactly that source to the uploaded pinned file and
+refuses any other shape, so the build fetches nothing.
+Each rpm package carries the checked-in fixed `.changes`
+entry under `corpus/real/`, so both arms build with the
+same `SOURCE_DATE_EPOCH`. The real tier is local
 dual-run evidence like the full tier; CI never runs it.
-Other backends have no real tier and refuse it.
 
 The rpm corpus dual-runs on the `FIXTURE_VARIANT`
 dimension: `tumbleweed`, `leap`, and `factory-aarch64`
@@ -364,8 +368,8 @@ rpm (`<package>.spec`) and under
 6. `buildcrab-genbuildreqs` — rpm full;
    `%generate_buildrequires` additional set in
    `OTHER/_generated_buildreqs`, build succeeds.
-7. Real tier, rpm only: `cowsay`, `haveged`, and `jq` as
-   pinned Factory source packages (above).
+7. Real tier: the pinned real source packages per
+   claimed entry (above).
 
 Upload forms: rpm `.spec` plus every manifest source file
 for a real-tier package; deb `.dsc` plus its single native

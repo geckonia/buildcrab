@@ -5974,6 +5974,72 @@ assert 'pkgs="${{ matrix.evidence }}"' in workflow
 assert 'if [ -z "$pkgs" ]; then' in workflow
 assert "matrix.evidence is empty" in workflow
 assert "run-harness.sh smoke ${{ matrix.backend }} engine" in workflow
+# Engine-only CI, dual-run local only: the trigger
+# block is modelled whole, like the matrix rows below.
+# Exactly the weekly schedule and manual dispatch, in
+# the plain block spelling; any other trigger key
+# (push, pull_request, pull_request_target,
+# workflow_run, merge_group, repository_dispatch) or
+# any flow/quoted/spaced spelling fails here, and the
+# weekly cron is pinned so the cadence cannot silently
+# tighten. The single run-harness.sh invocation in the
+# workflow is the engine line asserted above: a second
+# invocation in any spelling (mode-less defaults to
+# dual, literal-backend dual, full tier) fails the
+# count. That proof is local: run-harness.sh full
+# <backend> with the dual mode default.
+import re
+_wlines = workflow.splitlines()
+# Exactly one top-level on-key, in the plain spelling:
+# a duplicate or quoted/flow on-key is a second trigger
+# block this model does not read.
+assert [line for line in _wlines
+        if re.match(r"^[\"']?on[\"']?\s*:", line)] == ["on:"]
+_on = _wlines.index("on:")
+_trigger_keys = []
+_cron = []
+for _line in _wlines[_on + 1:]:
+    # Blank and comment lines continue the block at any
+    # indent: YAML ignores comment indentation, so a
+    # column-0 comment does not end the mapping and
+    # lines after it are still modelled. The first
+    # non-comment column-0 line ends the block.
+    if not _line.strip() or _line.lstrip().startswith("#"):
+        continue
+    if not _line.startswith(" "):
+        break
+    # Every line in the block is allowlisted: blank,
+    # comment, the two exact trigger keys, or the one
+    # exact pinned cron line. Any other spelling (quoted
+    # or spaced keys, flow values, a second cron in any
+    # quoting) fails here instead of being ignored.
+    _key = re.match(r"^  ([A-Za-z_]+):$", _line)
+    if _key:
+        _trigger_keys.append(_key.group(1))
+        continue
+    _cron_match = re.match(
+        r'^    - cron: "([^"]+)"$', _line)
+    if _cron_match:
+        _cron.append(_cron_match.group(1))
+        continue
+    raise AssertionError(f"unmodelled on: line {_line!r}")
+assert _trigger_keys == ["schedule", "workflow_dispatch"], \
+    _trigger_keys
+assert _cron == ["47 3 * * 1"], _cron
+assert workflow.count("run-harness.sh") == 1
+# The corpus pair drift checks run as exact unit-step
+# lines, not mentions: deleting a line while naming it
+# in a comment fails here. All three backends with a
+# checked-in pair are pinned the same way.
+for _pair_check in (
+        "python3 tests/obs-harness/corpus/deb/"
+        "make-dsc.py --check",
+        "python3 tests/obs-harness/corpus/arch/"
+        "check-srcinfo.py --check",
+        "python3 tests/obs-harness/corpus/apk/"
+        "check-sha512sums.py --check"):
+    assert f"          {_pair_check}\n" in workflow, \
+        _pair_check
 assert "FIXTURE_VARIANT: ${{ matrix.variant }}" in workflow
 # The matrix rows are modelled whole, values included:
 # exactly the claimed legs, each field exactly once in
@@ -6020,6 +6086,9 @@ assert _rows == [
     {"backend": "flatpak", "variant": "tumbleweed",
      "label": "flatpak", "unit": "false",
      "evidence": "flatpak ostree rpm"},
+    {"backend": "apk", "variant": "tumbleweed",
+     "label": "apk", "unit": "false",
+     "evidence": "python3"},
 ], _rows
 for _row in _rows:
     assert _row["evidence"].split(), _row

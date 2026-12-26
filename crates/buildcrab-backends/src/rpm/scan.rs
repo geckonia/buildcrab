@@ -71,6 +71,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
+use opensuse_spec_model::document::{MacroKind, first_macro_span, macro_spans};
+use opensuse_spec_model::spec::{ConditionalKind, ParserDirectiveKind, SectionKind};
+
 /// Which unrepresentable declaration a hazard threatens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Target {
@@ -263,11 +266,13 @@ impl Taint {
     }
 }
 
-/// Section names rpm treats as boundaries, matched
-/// case-insensitively as rpm matches them. `%verify` is a
-/// `%files` directive, not a section; `%verifyscript` and
-/// the legacy trigger forms are sections.
-const SECTION_HEADERS: &[&str] = &[
+/// Section names a composed spelling can form, enumerated
+/// for composition matching, which needs the name list
+/// itself; pointwise classification is `section_header`
+/// and a differential test pins this list against it.
+/// `%end` is absent: it closes a `%lua` block, no section
+/// boundary here.
+const SECTION_TARGETS: &[&str] = &[
     "description",
     "package",
     "prep",
@@ -306,14 +311,97 @@ const SECTION_HEADERS: &[&str] = &[
     "transfiletriggerpostun",
 ];
 
-/// Directive names whose spliced spelling is unmodelled:
-/// rpm recognises some of them after expansion (`%if`,
-/// `%include`) and errors on others (`%define`), so every
-/// spliced directive refuses instead of guessing.
-const DIRECTIVES: &[&str] = &[
+/// Directive names whose spliced spelling is unmodelled,
+/// enumerated for composition matching like
+/// `SECTION_TARGETS`; pointwise classification is
+/// `is_directive_target`, reconciling `%load` (a target
+/// the model does not classify) and the `%bcond` family
+/// (a model parser directive, no target here).
+const DIRECTIVE_TARGETS: &[&str] = &[
     "define", "global", "undefine", "include", "load", "dnl", "if", "ifarch", "ifnarch", "ifos",
     "ifnos", "elif", "elifarch", "elifos", "else", "endif",
 ];
+
+/// The `%name` token in a stack buffer: classification
+/// never allocates in the scan walks.
+fn directive_token<'a>(name: &str, buf: &'a mut [u8; 24], lower: bool) -> Option<&'a str> {
+    if name.len() + 1 > buf.len() || !name.is_ascii() {
+        return None;
+    }
+    buf[0] = b'%';
+    for (dst, src) in buf[1..=name.len()].iter_mut().zip(name.bytes()) {
+        *dst = if lower { src.to_ascii_lowercase() } else { src };
+    }
+    std::str::from_utf8(&buf[..=name.len()]).ok()
+}
+
+/// The canonical section name `name` opens, by the shared
+/// model exact, case-insensitive classification
+/// (`preparation` opens nothing). `%end` opens nothing
+/// here: it closes a `%lua` block, so the model `End`
+/// kind is excluded.
+pub(crate) fn section_header(name: &str) -> Option<&'static str> {
+    let mut buf = [0u8; 24];
+    let token = directive_token(name, &mut buf, false)?;
+    match SectionKind::classify(token) {
+        Some(SectionKind::End) | None => None,
+        Some(kind) => kind.as_str().strip_prefix('%'),
+    }
+}
+
+fn is_section_header(name: &str) -> bool {
+    section_header(name).is_some()
+}
+
+/// Whether `name` is a directive target: the model
+/// conditional/parser directives reconciled to this
+/// scan refusal set. The model classifies exact-case
+/// like rpm; spliced/literal refusal is case-insensitive,
+/// so that reading lowercases first. The exact reading
+/// serves the one site that judged the name as written.
+fn is_directive_target(name: &str) -> bool {
+    directive_target(name, true)
+}
+
+fn is_directive_target_exact(name: &str) -> bool {
+    directive_target(name, false)
+}
+
+fn directive_target(name: &str, case_insensitive: bool) -> bool {
+    if name.eq_ignore_ascii_case("load") && (case_insensitive || name == "load") {
+        return true;
+    }
+    let mut buf = [0u8; 24];
+    let Some(token) = directive_token(name, &mut buf, case_insensitive) else {
+        return false;
+    };
+    ConditionalKind::classify(token).is_some()
+        || ParserDirectiveKind::classify(token).is_some_and(|kind| {
+            !matches!(
+                kind,
+                ParserDirectiveKind::Bcond
+                    | ParserDirectiveKind::BcondWith
+                    | ParserDirectiveKind::BcondWithout
+            )
+        })
+}
+
+/// The conditional kind `name` is, exact-case like rpm:
+/// literal conditional formation judges the name as
+/// written, unlike the case-insensitive refusal reading
+/// above. Openers, branches, and the closer are the
+/// model's `is_opener`/`is_branch`/`is_closer` partition.
+pub(crate) fn conditional_kind(name: &str) -> Option<ConditionalKind> {
+    let mut buf = [0u8; 24];
+    ConditionalKind::classify(directive_token(name, &mut buf, false)?)
+}
+
+/// The parser directive kind `name` is, exact-case like
+/// rpm, for the sites that judge the name as written.
+fn parser_directive_kind(name: &str) -> Option<ParserDirectiveKind> {
+    let mut buf = [0u8; 24];
+    ParserDirectiveKind::classify(directive_token(name, &mut buf, false)?)
+}
 
 /// Builtins that produce no text: their argument, where rpm
 /// expands it at all, is scanned for side effects. `nil`,
@@ -1359,11 +1447,7 @@ fn dnl_continuation_hazards(
             hazards.add_both(HazardKind::Generation, format!("%{lowered}"));
         } else if lowered == "load" {
             hazards.add_include("%load".to_owned());
-        } else if indented_dnl
-            && DIRECTIVES
-                .iter()
-                .any(|directive| directive.eq_ignore_ascii_case(name))
-        {
+        } else if indented_dnl && is_directive_target(name) {
             if lowered == "include" {
                 hazards.add_include("%include".to_owned());
             } else {
@@ -1423,10 +1507,7 @@ fn dnl_continuation_hazards(
     // drops or ignores exactly it.
     let literal_section = next_line.starts_with('%')
         && directive_name(next_line).is_some_and(|(name, rest)| {
-            (rest.is_empty() || starts_ascii_whitespace(rest))
-                && SECTION_HEADERS
-                    .iter()
-                    .any(|header| header.eq_ignore_ascii_case(name))
+            (rest.is_empty() || starts_ascii_whitespace(rest)) && is_section_header(name)
         });
     // Composed directives/sections on the next line.
     if !literal_section {
@@ -1701,23 +1782,16 @@ fn conditional_option(tail: &str, present: bool) -> Option<(char, String, usize,
     let rest = rest.strip_prefix('-')?;
     let option = rest.chars().next().filter(|c| c.is_ascii_alphabetic())?;
     let after = &rest[option.len_utf8()..];
-    // The value runs to the matching close brace.
-    let mut depth = 1usize;
-    let mut end = None;
-    for (offset, byte) in after.bytes().enumerate() {
-        match byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(offset);
-                    break;
-                }
-            }
-            _ => {}
-        }
+    // The value runs to the matching close brace, by the
+    // same model span `parse_construct` judges: a quoted
+    // or escaped closer in the value closes nothing, and
+    // an unclosed or exotic-fallback span is no option
+    // form, refused as an unknown form.
+    let span = first_macro_span(tail)?;
+    if !span.closed || !span.exact {
+        return None;
     }
-    let end = end?;
+    let end = span.span.end - (tail.len() - after.len()) - 1;
     let suffix = &after[..end];
     if !(suffix.is_empty() || suffix.starts_with(':') || suffix.starts_with(' ')) {
         return None;
@@ -1806,25 +1880,31 @@ fn is_plain_macro_name(text: &str) -> bool {
 }
 
 /// A tag line whose name carries a macro construct: the
-/// tag colon is the first colon at macro-nesting depth
-/// zero, so a colon inside braces is argument text.
+/// tag colon is the first colon outside a brace span, so
+/// a colon inside braces is argument text.
 fn spliced_tag_line(trimmed: &str) -> bool {
-    let bytes = trimmed.as_bytes();
-    let mut depth = 0usize;
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && bytes.get(index + 1) == Some(&b'{') {
-            depth += 1;
-            index += 2;
+    // First colon outside a brace span, by the model span
+    // contract; a colon inside `%(...)` still counts, and
+    // an exotic-fallback span (`exact` false) covering the
+    // colon fails closed as spliced.
+    let spans = macro_spans(trimmed);
+    for (index, byte) in trimmed.bytes().enumerate() {
+        if byte != b':' {
             continue;
         }
-        if bytes[index] == b'}' && depth > 0 {
-            depth -= 1;
+        let covering = spans
+            .iter()
+            .filter(|span| span.kind == MacroKind::Brace && span.span.contains(&index));
+        let mut covered = false;
+        for span in covering {
+            if !span.exact {
+                return trimmed[..index].contains('%');
+            }
+            covered = true;
         }
-        if bytes[index] == b':' && depth == 0 {
+        if !covered {
             return trimmed[..index].contains('%');
         }
-        index += 1;
     }
     false
 }
@@ -1875,12 +1955,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         let section = if text.starts_with('%') {
             directive.and_then(|(name, rest)| {
                 (rest.is_empty() || starts_ascii_whitespace(rest))
-                    .then(|| {
-                        SECTION_HEADERS
-                            .iter()
-                            .find(|header| header.eq_ignore_ascii_case(name))
-                            .copied()
-                    })
+                    .then(|| section_header(name))
                     .flatten()
             })
         } else {
@@ -1888,11 +1963,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
         };
         let directive = match directive {
             Some((name, _))
-                if section.is_none()
-                    && !text.starts_with('%')
-                    && SECTION_HEADERS
-                        .iter()
-                        .any(|header| header.eq_ignore_ascii_case(name)) =>
+                if section.is_none() && !text.starts_with('%') && is_section_header(name) =>
             {
                 None
             }
@@ -1921,21 +1992,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             && !trimmed.is_empty()
             && !trimmed.starts_with('#')
             && !scanner.branch_dead()
-            && !matches!(
-                directive,
-                Some((
-                    "if" | "ifarch"
-                        | "ifnarch"
-                        | "ifos"
-                        | "ifnos"
-                        | "else"
-                        | "elif"
-                        | "elifarch"
-                        | "elifos"
-                        | "endif",
-                    _
-                ))
-            )
+            && !directive.is_some_and(|(name, _)| conditional_kind(name).is_some())
             && macro_definition(trimmed).is_none()
             && macro_undefinition(trimmed).is_none()
         {
@@ -2020,13 +2077,19 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
             // A branch directive's expression is not a
             // generation position: a conditional test on
             // an unknown name there replaces nothing.
-            let branch_expression = matches!(
-                directive,
-                Some((
-                    "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos" | "elif" | "elifarch" | "elifos",
-                    _
-                ))
-            );
+            // Openers and the `%elif` forms carry the
+            // expression; `%else`/`%endif` carry none.
+            let branch_expression = directive.is_some_and(|(name, _)| {
+                conditional_kind(name).is_some_and(|kind| {
+                    kind.is_opener()
+                        || matches!(
+                            kind,
+                            ConditionalKind::Elif
+                                | ConditionalKind::ElifArch
+                                | ConditionalKind::ElifOs
+                        )
+                })
+            });
             let generation = if branch_expression {
                 0
             } else {
@@ -2371,27 +2434,18 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                     && section.is_none()
                     && macro_definition(trimmed).is_none()
                     && macro_undefinition(trimmed).is_none()
-                    && !matches!(
-                        directive,
-                        Some((
-                            "if" | "ifarch"
-                                | "ifnarch"
-                                | "ifos"
-                                | "ifnos"
-                                | "else"
-                                | "elif"
-                                | "elifarch"
-                                | "elifos"
-                                | "endif"
-                                | "dnl"
-                                | "include"
-                                | "load"
-                                | "bcond"
-                                | "bcond_with"
-                                | "bcond_without",
-                            _
-                        ))
-                    )
+                    && !directive.is_some_and(|(name, _)| {
+                        conditional_kind(name).is_some()
+                            || name == "load"
+                            || parser_directive_kind(name).is_some_and(|kind| {
+                                !matches!(
+                                    kind,
+                                    ParserDirectiveKind::Define
+                                        | ParserDirectiveKind::Global
+                                        | ParserDirectiveKind::Undefine
+                                )
+                            })
+                    })
                     && !trimmed.strip_prefix("%{").is_some_and(|rest| {
                         let name: String = rest
                             .chars()
@@ -2575,10 +2629,11 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 }
             }
         }
-        match directive {
-            Some((name, rest))
-                if matches!(name, "if" | "ifarch" | "ifnarch" | "ifos" | "ifnos")
-                    && (rest.is_empty() || starts_ascii_whitespace(rest)) =>
+        let conditional =
+            directive.and_then(|(name, rest)| conditional_kind(name).map(|kind| (kind, rest)));
+        match conditional {
+            Some((kind, rest))
+                if kind.is_opener() && (rest.is_empty() || starts_ascii_whitespace(rest)) =>
             {
                 scanner.depth += 1;
                 // Branch certainty follows the literal
@@ -2590,7 +2645,7 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                 // glued, or case-variant token leaves
                 // both branches unknown, fail-closed.
                 let arch_taken = scanner.build_arch.as_ref().and_then(|arch| {
-                    if !matches!(name, "ifarch" | "ifnarch")
+                    if !matches!(kind, ConditionalKind::IfArch | ConditionalKind::IfNArch)
                         || !is_literal_arch_token(arch)
                         || rest.split_whitespace().next().is_none()
                         || !rest.split_whitespace().all(is_literal_arch_token)
@@ -2598,35 +2653,36 @@ pub(crate) fn scan_spec(source: &str) -> SpecScan<'_> {
                         return None;
                     }
                     let listed = rest.split_whitespace().any(|listed| listed == arch);
-                    Some(listed == (name == "ifarch"))
+                    Some(listed == (kind == ConditionalKind::IfArch))
                 });
                 scanner.branch_stack.push(match rest.trim() {
-                    "0" if name == "if" => Some(false),
-                    "1" if name == "if" => Some(true),
+                    "0" if kind == ConditionalKind::If => Some(false),
+                    "1" if kind == ConditionalKind::If => Some(true),
                     _ => arch_taken,
                 });
             }
-            Some((name, rest))
-                if matches!(name, "else" | "elif" | "elifarch" | "elifos")
-                    && (rest.is_empty() || starts_ascii_whitespace(rest)) =>
+            Some((kind, rest))
+                if kind.is_branch() && (rest.is_empty() || starts_ascii_whitespace(rest)) =>
             {
                 let arch_listed = scanner.build_arch.as_ref().is_some_and(|arch| {
-                    name == "elifarch"
+                    kind == ConditionalKind::ElifArch
                         && is_literal_arch_token(arch)
                         && rest.split_whitespace().next().is_some()
                         && rest.split_whitespace().all(is_literal_arch_token)
                         && rest.split_whitespace().any(|listed| listed == arch)
                 });
                 if let Some(top) = scanner.branch_stack.last_mut() {
-                    *top = match (name, *top) {
-                        ("else", Some(taken)) => Some(!taken),
-                        ("elifarch", Some(true)) => Some(false),
-                        ("elifarch", Some(false)) if arch_listed => Some(true),
+                    *top = match (kind, *top) {
+                        (ConditionalKind::Else, Some(taken)) => Some(!taken),
+                        (ConditionalKind::ElifArch, Some(true)) => Some(false),
+                        (ConditionalKind::ElifArch, Some(false)) if arch_listed => Some(true),
                         _ => None,
                     };
                 }
             }
-            Some(("endif", rest)) if rest.is_empty() || starts_ascii_whitespace(rest) => {
+            Some((kind, rest))
+                if kind.is_closer() && (rest.is_empty() || starts_ascii_whitespace(rest)) =>
+            {
                 if scanner.depth == 0 {
                     unmatched_endif = true;
                 } else {
@@ -3038,18 +3094,30 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
             closed: true,
             kind: ConstructKind::Escaped,
         },
-        b'(' | b'[' => {
-            let (open, close, construct) = if next == b'(' {
-                (b'(', b')', "%(...)")
-            } else {
-                (b'[', b']', "%[...]")
-            };
+        b'(' => {
+            // The model span contract: quoted/escaped
+            // closers close nothing, unterminated runs to
+            // the end unclosed. Shell refuses as generation
+            // everywhere, exotic boundary included.
+            let span = first_macro_span(&text[start..]).expect("a %( opener is a span");
+            Construct {
+                end: start + span.span.end,
+                closed: span.closed,
+                kind: ConstructKind::ShellOrExpr {
+                    construct: "%(...)",
+                },
+            }
+        }
+        b'[' => {
+            // The model spans only the brace and paren
+            // forms; the expression form keeps plain
+            // bracket counting.
             let mut depth = 0usize;
             let mut index = start + 1;
             while index < bytes.len() {
                 match bytes[index] {
-                    b if b == open => depth += 1,
-                    b if b == close => {
+                    b'[' => depth += 1,
+                    b']' => {
                         depth -= 1;
                         if depth == 0 {
                             index += 1;
@@ -3063,32 +3131,30 @@ fn parse_construct(text: &str, start: usize) -> Construct<'_> {
             Construct {
                 end: index,
                 closed: depth == 0,
-                kind: ConstructKind::ShellOrExpr { construct },
+                kind: ConstructKind::ShellOrExpr {
+                    construct: "%[...]",
+                },
             }
         }
         b'{' => {
-            let mut depth = 0usize;
-            let mut index = start + 1;
-            while index < bytes.len() {
-                match bytes[index] {
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                index += 1;
+            // The model span contract: a balanced quote is
+            // inert, a backslash escapes, plain delimiters
+            // count against the nearest macro frame, and
+            // unterminated runs to the end unclosed. An
+            // exotic-fallback boundary (`exact` false) is
+            // the unknown form, unclosed: it refuses as
+            // such instead of reading the fallback end.
+            let span = first_macro_span(&text[start..]).expect("a %{ opener is a span");
+            let end = start + span.span.end;
+            let closed = span.closed;
+            if !span.exact {
+                return Construct {
+                    end,
+                    closed: false,
+                    kind: ConstructKind::Constructed,
+                };
             }
-            let inner_end = index.min(text.len());
-            let end = if index < bytes.len() {
-                index + 1
-            } else {
-                text.len()
-            };
-            let closed = index < bytes.len();
+            let inner_end = if closed { end - 1 } else { end };
             let inner = &text[start + 2..inner_end];
             // Brace parameter references are not constructed
             // names: they expand by the invocation state.
@@ -3207,10 +3273,7 @@ fn name_target(name: &str) -> Option<Option<Target>> {
         Some(Some(Target::Package))
     } else if name.eq_ignore_ascii_case("include") {
         Some(None)
-    } else if DIRECTIVES
-        .iter()
-        .any(|directive| directive.eq_ignore_ascii_case(name))
-    {
+    } else if is_directive_target(name) {
         // A spliced directive threatens both consumers: its
         // expansion is a directive neither models.
         Some(None)
@@ -3383,12 +3446,8 @@ impl Scanner {
             return Definedness::Defined;
         }
         if name.eq_ignore_ascii_case("include")
-            || SECTION_HEADERS
-                .iter()
-                .any(|header| header.eq_ignore_ascii_case(name))
-            || DIRECTIVES
-                .iter()
-                .any(|directive| directive.eq_ignore_ascii_case(name))
+            || is_section_header(name)
+            || is_directive_target(name)
         {
             return Definedness::Undefined;
         }
@@ -3702,10 +3761,8 @@ impl Scanner {
                         && (in_body || text[..index].trim().is_empty())
                     {
                         2
-                    } else if SECTION_HEADERS
-                        .iter()
-                        .any(|header| header.eq_ignore_ascii_case(name))
-                        || DIRECTIVES.contains(&name)
+                    } else if is_section_header(name)
+                        || is_directive_target_exact(name)
                         || matches!(
                             name,
                             "bcond" | "bcond_with" | "bcond_without" | "trace" | "dump"
@@ -3718,20 +3775,7 @@ impl Scanner {
                         // on. Inside a tracked body the
                         // directive can land at a line
                         // start the invocation composes.
-                        if in_body
-                            && !matches!(
-                                name,
-                                "if" | "ifarch"
-                                    | "ifnarch"
-                                    | "ifos"
-                                    | "ifnos"
-                                    | "elif"
-                                    | "elifarch"
-                                    | "elifos"
-                                    | "else"
-                                    | "endif"
-                            )
-                        {
+                        if in_body && conditional_kind(name).is_none() {
                             1
                         } else {
                             0
@@ -4421,8 +4465,8 @@ impl Scanner {
                         construct.kind
                         && !(self.non_text_builtin(name) && name != "discard")
                         && !TRANSFORMING_BUILTINS.contains(&name)
-                        && !DIRECTIVES.iter().any(|d| d.eq_ignore_ascii_case(name))
-                        && !SECTION_HEADERS.iter().any(|h| h.eq_ignore_ascii_case(name))
+                        && !is_directive_target(name)
+                        && !is_section_header(name)
                         && {
                             if !self.bodies.contains_key(name) {
                                 undefined.insert(name.to_owned());
@@ -6307,12 +6351,7 @@ impl Scanner {
                     empty_prefix = false;
                     continue;
                 }
-                if empty_prefix
-                    && !at_header
-                    && DIRECTIVES
-                        .iter()
-                        .any(|directive| directive.eq_ignore_ascii_case(name))
-                {
+                if empty_prefix && !at_header && is_directive_target(name) {
                     let rest = &text[construct.end..];
                     if rest.is_empty() || starts_ascii_whitespace(rest) {
                         if name.eq_ignore_ascii_case("include") {
@@ -6410,13 +6449,7 @@ impl Scanner {
             }
             if newline_prefix
                 && let ConstructKind::Plain { name } = construct.kind
-                && (DIRECTIVES
-                    .iter()
-                    .any(|directive| directive.eq_ignore_ascii_case(name))
-                    || (!newline_indented
-                        && SECTION_HEADERS
-                            .iter()
-                            .any(|header| header.eq_ignore_ascii_case(name))))
+                && (is_directive_target(name) || (!newline_indented && is_section_header(name)))
             {
                 if name.eq_ignore_ascii_case("include") {
                     hazards.add_include("%include".to_owned());
@@ -7587,7 +7620,7 @@ impl Scanner {
         if composed.len() < 2 {
             return;
         }
-        for target in SECTION_HEADERS.iter().chain(DIRECTIVES.iter()) {
+        for target in SECTION_TARGETS.iter().chain(DIRECTIVE_TARGETS.iter()) {
             // The composed name sits at the sequence start:
             // fragments before it that cannot be empty put
             // it midline, and the suffix evaluation already
@@ -7628,7 +7661,7 @@ impl Scanner {
     ) -> (String, bool) {
         if depth >= 64 || self.tick() {
             let mut fragments = String::new();
-            for target in SECTION_HEADERS.iter().chain(DIRECTIVES.iter()) {
+            for target in SECTION_TARGETS.iter().chain(DIRECTIVE_TARGETS.iter()) {
                 fragments.push_str(target);
                 fragments.push(' ');
             }
@@ -7721,7 +7754,7 @@ impl Scanner {
     ) -> Option<(String, bool)> {
         if depth >= 64 {
             let mut fragments = String::new();
-            for target in SECTION_HEADERS.iter().chain(DIRECTIVES.iter()) {
+            for target in SECTION_TARGETS.iter().chain(DIRECTIVE_TARGETS.iter()) {
                 fragments.push_str(target);
                 fragments.push(' ');
             }
@@ -7740,7 +7773,7 @@ impl Scanner {
             // name it could compose instead of truncating
             // silently to the macro name.
             let mut fragments = String::new();
-            for target in SECTION_HEADERS.iter().chain(DIRECTIVES.iter()) {
+            for target in SECTION_TARGETS.iter().chain(DIRECTIVE_TARGETS.iter()) {
                 fragments.push_str(target);
                 fragments.push(' ');
             }
@@ -7764,7 +7797,7 @@ impl Scanner {
             // past the cap composition is unmodelled and
             // refuses as every name it could compose.
             fragments.clear();
-            for target in SECTION_HEADERS.iter().chain(DIRECTIVES.iter()) {
+            for target in SECTION_TARGETS.iter().chain(DIRECTIVE_TARGETS.iter()) {
                 fragments.push_str(target);
                 fragments.push(' ');
             }
@@ -7875,10 +7908,7 @@ impl Scanner {
         // represented; the same name in an argument, a
         // conditional value, or a body is a section only
         // expansion can put there.
-        if SECTION_HEADERS
-            .iter()
-            .any(|header| header.eq_ignore_ascii_case(name))
-        {
+        if is_section_header(name) {
             let represented = matches!(position, Position::Header { represented: true })
                 && at_header
                 && (rest.is_empty() || starts_ascii_whitespace(rest));
@@ -7913,10 +7943,7 @@ impl Scanner {
             // whose section content the body analysis sees.
             return;
         }
-        if DIRECTIVES
-            .iter()
-            .any(|directive| directive.eq_ignore_ascii_case(name))
-        {
+        if is_directive_target(name) {
             // A literal conditional directive on its own line
             // is represented by the literal depth; the same
             // name in a body, an argument, or a conditional
@@ -8391,9 +8418,7 @@ impl Scanner {
         let indented = starts_ascii_whitespace(rest);
         let rest = trim_ascii_start(rest);
         if let Some((directive, _)) = directive_name(rest) {
-            let is_section = SECTION_HEADERS
-                .iter()
-                .any(|header| header.eq_ignore_ascii_case(directive));
+            let is_section = is_section_header(directive);
             if indented && is_section {
                 return;
             }
@@ -13392,6 +13417,231 @@ mod tests {
         let construct = parse_construct("%1", 0);
         assert_eq!(construct.end, 1);
         assert!(matches!(construct.kind, ConstructKind::Other));
+    }
+
+    #[test]
+    fn spec_model_classification_differential() {
+        // Every composed target classifies pointwise by
+        // the shared model, under its canonical name: the
+        // enumeration the composition matching needs and
+        // the classification the scan judges by cannot
+        // drift apart inside this file.
+        for target in SECTION_TARGETS {
+            assert_eq!(section_header(target), Some(*target), "{target}");
+            assert_eq!(
+                section_header(&target.to_ascii_uppercase()),
+                Some(*target),
+                "{target} case-insensitive"
+            );
+        }
+        for target in DIRECTIVE_TARGETS {
+            assert!(is_directive_target(target), "{target}");
+            assert!(
+                is_directive_target(&target.to_ascii_uppercase()),
+                "{target} case-insensitive refusal"
+            );
+            assert!(is_directive_target_exact(target), "{target} exact");
+        }
+        // Exact matching: a token that merely starts with
+        // a section name opens nothing, and `%verify` is
+        // a `%files` directive, not a section.
+        for name in ["preparation", "filetriggerfoo", "filetrigger-foo", "verify"] {
+            assert_eq!(section_header(name), None, "{name}");
+        }
+        assert_eq!(section_header("Package"), Some("package"));
+        assert_eq!(section_header("ChangeLog"), Some("changelog"));
+        // `%end` closes a `%lua` block: the model
+        // classifies it a section kind, this scan's
+        // section formation excludes it.
+        assert_eq!(section_header("end"), None);
+        assert_eq!(section_header("END"), None);
+        // The directive reconciliation: `%load` is a
+        // target the model does not classify, the
+        // `%bcond` family is a model parser directive
+        // that is no target here, and a case-variant
+        // directive refuses case-insensitively while the
+        // exact reading keeps it an unknown invocation.
+        assert!(is_directive_target("load"));
+        assert!(is_directive_target_exact("load"));
+        for name in ["bcond", "bcond_with", "bcond_without"] {
+            assert!(!is_directive_target(name), "{name}");
+            assert!(!is_directive_target_exact(name), "{name} exact");
+        }
+        assert!(is_directive_target("IF"));
+        assert!(is_directive_target("DEFINE"));
+        assert!(!is_directive_target_exact("IF"));
+        assert!(!is_directive_target_exact("DEFINE"));
+        // Converse: neighbouring names the model does not
+        // classify as conditional/parser targets here are
+        // no directive target under either reading, so a
+        // model repin adding a kind cannot slip a name
+        // past the composition enumeration unnoticed.
+        for name in ["elifnarch", "elifnos", "trace", "dump", "end"] {
+            assert!(!is_directive_target(name), "{name}");
+            assert!(!is_directive_target_exact(name), "{name} exact");
+        }
+        // Literal conditional classification is the model
+        // kind, exact-case: openers, branches, and the
+        // closer partition the conditional names the
+        // depth formation and the in-body exclusion judge
+        // by, and no neighbouring name is a conditional.
+        for name in ["if", "ifarch", "ifnarch", "ifos", "ifnos"] {
+            assert!(
+                conditional_kind(name).is_some_and(|kind| kind.is_opener()),
+                "{name} opener"
+            );
+        }
+        for name in ["elif", "elifarch", "elifos", "else"] {
+            assert!(
+                conditional_kind(name).is_some_and(|kind| kind.is_branch()),
+                "{name} branch"
+            );
+        }
+        assert!(
+            conditional_kind("endif").is_some_and(|kind| kind.is_closer()),
+            "endif closer"
+        );
+        for name in [
+            "elifnarch",
+            "elifnos",
+            "IF",
+            "If",
+            "iffoo",
+            "define",
+            "load",
+            "bcond",
+            "changelog",
+            "end",
+            "trace",
+            "dump",
+        ] {
+            assert_eq!(conditional_kind(name), None, "{name} not conditional");
+        }
+        // The parser-directive reading likewise: the
+        // definition family, the `%bcond` family,
+        // `%include`, and `%dnl` classify; `%load` and a
+        // case variant do not.
+        for name in [
+            "define",
+            "global",
+            "undefine",
+            "bcond",
+            "bcond_with",
+            "bcond_without",
+            "include",
+            "dnl",
+        ] {
+            assert!(parser_directive_kind(name).is_some(), "{name} parser");
+        }
+        for name in ["load", "DEFINE", "if", "changelog"] {
+            assert_eq!(parser_directive_kind(name), None, "{name} not parser");
+        }
+    }
+
+    #[test]
+    fn spec_model_span_differential() {
+        // The shared model's span contract against the
+        // plain brace counting it replaces: a balanced
+        // quote is inert, a backslash escapes the next
+        // character, and plain delimiters count against
+        // the nearest enclosing macro frame. The refusal
+        // outcome is preserved: each form still refuses
+        // as generation where it stands.
+        let construct = parse_construct("%{lua:print(\"} \")}", 0);
+        assert_eq!(construct.end, 18);
+        assert!(construct.closed);
+        assert!(matches!(
+            construct.kind,
+            ConstructKind::Brace {
+                name: "lua",
+                argument: Some("print(\"} \")"),
+                ..
+            }
+        ));
+        let construct = parse_construct("%{lua:print('} ')}", 0);
+        assert_eq!(construct.end, 18);
+        assert!(matches!(
+            construct.kind,
+            ConstructKind::Brace { name: "lua", .. }
+        ));
+        let construct = parse_construct(r"%{a:\}b}", 0);
+        assert_eq!(construct.end, 8);
+        assert!(matches!(
+            construct.kind,
+            ConstructKind::Brace {
+                name: "a",
+                argument: Some(r"\}b"),
+                ..
+            }
+        ));
+        // Shell nesting inside a brace argument: the
+        // document span ends at the brace after the shell
+        // form, the trailing brace is literal text.
+        let construct = parse_construct("%{expand:${x:-%(echo })}}", 0);
+        assert_eq!(construct.end, 24);
+        assert!(matches!(
+            construct.kind,
+            ConstructKind::Brace { name: "expand", .. }
+        ));
+        // A quoted closer inside a shell form closes
+        // nothing; an unterminated span runs to the end
+        // of the text, unclosed.
+        assert_eq!(parse_construct("%(echo ')')tail", 0).end, 11);
+        let construct = parse_construct("%{foo", 0);
+        assert_eq!(construct.end, 5);
+        assert!(!construct.closed);
+        let construct = parse_construct("%(unclosed", 0);
+        assert_eq!(construct.end, 10);
+        assert!(!construct.closed);
+        // Refusal preserved at scan level: quoted-brace
+        // Lua refuses at header and midline positions,
+        // and the escaped-brace unknown form refuses.
+        for form in [
+            "%{lua:print(\"} \")}\n",
+            "Summary: %{lua:print('} ')}\n",
+            "%{a:\\}b}\n",
+        ] {
+            let (changelog, package, _) = hazards(&spec(form));
+            assert!(changelog && package, "refusal preserved for {form:?}");
+        }
+        // A conditional option value carrying a quoted
+        // closer keeps the whole value, by the same span.
+        let construct = parse_construct("%{?-a:\"}\"}", 0);
+        assert!(matches!(
+            construct.kind,
+            ConstructKind::Parameter {
+                value: Some("\"}\"")
+            }
+        ));
+        // An exotic-fallback boundary is no exact
+        // boundary: the construct is the unknown form,
+        // unclosed, and refuses as such.
+        let repeated = "'{'".repeat(100);
+        let text = format!("%{{expand:{repeated}'}} ; echo '}}");
+        let construct = parse_construct(&text, 0);
+        assert!(!construct.closed);
+        assert!(matches!(construct.kind, ConstructKind::Constructed));
+    }
+
+    #[test]
+    fn spliced_tag_line_span_differential() {
+        assert!(spliced_tag_line("%{?foo:bar}: value"));
+        assert!(spliced_tag_line("Patch%{n}: file.patch"));
+        assert!(!spliced_tag_line("Name: value"));
+        // A colon inside a quoted brace argument is
+        // argument text; the tag colon after the span is
+        // the spliced one.
+        assert!(!spliced_tag_line("Summary: %{lua:print(\"a:b\")}"));
+        assert!(spliced_tag_line("%{lua:print(\"}\")}: value"));
+        // A colon inside a shell form still counts, as
+        // under plain brace counting.
+        assert!(spliced_tag_line("Foo%(a:b): value"));
+        assert!(spliced_tag_line("Foo%(a:b) value"));
+        // An exotic-fallback span covering the colon
+        // fails closed as spliced.
+        let repeated = "'{'".repeat(100);
+        let line = format!("Patch%{{expand:{repeated}'}} ; echo '}}: x");
+        assert!(spliced_tag_line(&line));
     }
 
     #[test]

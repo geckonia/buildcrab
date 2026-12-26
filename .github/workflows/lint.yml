@@ -34,6 +34,10 @@ jobs:
           dependency-review-comment-summary-in-pr: never
           # Mirrors deny.toml.
           dependency-review-allow-licenses: 'Apache-2.0, MIT, Unicode-3.0'
-          # rust-cache is CI-only; the colored MPL-2.0 exception
-          # mirrors deny.toml.
-          dependency-review-allow-dependencies-licenses: 'pkg:githubactions/swatinem/rust-cache, pkg:cargo/colored'
+          # rust-cache is CI-only; the colored MPL-2.0 and
+          # encoding_rs BSD-3-Clause exceptions mirror
+          # deny.toml. Dependency review detects no license
+          # for opensuse-spec-model (Apache-2.0, allowed
+          # above and in deny.toml), so it is allowed by
+          # package.
+          dependency-review-allow-dependencies-licenses: 'pkg:githubactions/swatinem/rust-cache, pkg:cargo/colored, pkg:cargo/encoding_rs, pkg:cargo/opensuse-spec-model'

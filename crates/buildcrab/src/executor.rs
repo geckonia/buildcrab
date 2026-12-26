@@ -54,7 +54,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use buildcrab_core::install::{ExecutorError, Step, StepExecutor, StepOutcome};
+use buildcrab_core::install::{ExecutorError, InstallPhase, Step, StepExecutor, StepOutcome};
 use buildcrab_core::runner::RunAs;
 
 /// Default build user identity inside the root. Binary-internal:
@@ -68,6 +68,20 @@ pub(crate) const DEFAULT_BUILD_GID: u32 = 399;
 const READER_GRACE: Duration = Duration::from_millis(500);
 /// Bound on joining output readers after a kill.
 const READER_JOIN_BOUND: Duration = Duration::from_secs(2);
+
+/// Whether an install phase mounts proc/sys/dev into the
+/// root for its step: the scriptlet-capable phases
+/// (bulk/scriptlet/finalize) run package scriptlets
+/// chrooted into the root and need them; Prepare only
+/// extracts payload, and mounting first makes tar-based
+/// extraction fail on the payload's own `./proc`/`./sys`
+/// entries. A phaseless step never mounts.
+fn mounts_root_for_phase(phase: Option<InstallPhase>) -> bool {
+    matches!(
+        phase,
+        Some(InstallPhase::Bulk | InstallPhase::Scriptlet | InstallPhase::Finalize)
+    )
+}
 
 /// Hidden first argv token selecting the identity-drop helper
 /// in this binary. Not a caller surface: the OBS-compat parser
@@ -1038,15 +1052,7 @@ impl StepExecutor for RootExecutor {
         // payload only (no scriptlets): mounting proc/sys
         // first makes tar-based extraction fail on the
         // payload's own ./proc and ./sys entries.
-        let mount_root = self.chroot_build_steps.is_some()
-            && matches!(
-                step.phase,
-                Some(
-                    buildcrab_core::install::InstallPhase::Bulk
-                        | buildcrab_core::install::InstallPhase::Scriptlet
-                        | buildcrab_core::install::InstallPhase::Finalize
-                )
-            );
+        let mount_root = self.chroot_build_steps.is_some() && mounts_root_for_phase(step.phase);
         let mut command;
         if same_identity && !chroot && !mount_root {
             command = Command::new(effective.program());
@@ -1639,6 +1645,19 @@ mod tests {
             "probe",
             BuildCommand::new(program, args.iter().map(|arg| (*arg).to_owned()).collect()).unwrap(),
         )
+    }
+
+    #[test]
+    fn proc_sys_mounts_only_for_scriptlet_install_phases() {
+        // Prepare extracts preinstall payload only: no
+        // mount, or tar extraction fails on the payload
+        // ./proc and ./sys entries. The scriptlet-capable
+        // phases mount; a phaseless step never does.
+        assert!(!mounts_root_for_phase(Some(InstallPhase::Prepare)));
+        assert!(mounts_root_for_phase(Some(InstallPhase::Bulk)));
+        assert!(mounts_root_for_phase(Some(InstallPhase::Scriptlet)));
+        assert!(mounts_root_for_phase(Some(InstallPhase::Finalize)));
+        assert!(!mounts_root_for_phase(None));
     }
 
     #[test]

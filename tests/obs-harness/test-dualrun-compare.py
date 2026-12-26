@@ -5499,26 +5499,58 @@ try:
         assert any(
             "_buildenv release" in d for d in diffs
         ), (fmt, diffs)
-    # Stamped deb bookkeeping is unmodelled, never a
-    # normalized identity over a raw digest: the same
-    # wrong-stamp .dsc in both arms diffs by name.
+    # Deb transform bookkeeping is modelled stamped or
+    # not, and pairs across differing verified stamps:
+    # .dsc, plain/debian tarballs, .diff.gz, and
+    # .buildinfo/.changes normalize the stamp token,
+    # the orig tarball (upstream version) is exact.
     for bookkeeping in (
-        "buildcrab-hello_1.0+9.9.dsc",
-        "buildcrab-hello_1.0+9.9_amd64.changes",
-        "buildcrab-hello_1.0+9.9_amd64.buildinfo",
-        "buildcrab-hello_1.0+9.9.tar.xz",
-        # Orig/debian/component tarballs are unmodelled
-        # stamped or not: the infix would parse into
-        # the version and hide a stamp before it.
-        "buildcrab-hello_1.0+9.9.orig.tar.xz",
-        "buildcrab-hello_1.0+9.9.debian.tar.xz",
-        "buildcrab-hello_1.0+9.9.orig-foo.tar.xz",
+        "buildcrab-hello_1.0-1+9.9.dsc",
+        "buildcrab-hello_1.0-1+9.9_amd64.changes",
+        "buildcrab-hello_1.0-1+9.9_amd64.buildinfo",
+        "buildcrab-hello_1.0-1+9.9.tar.xz",
+        "buildcrab-hello_1.0-1+9.9.debian.tar.xz",
+        "buildcrab-hello_1.0-1+9.9.debian.tar.gz",
+        "buildcrab-hello_1.0-1+9.9.diff.gz",
+        "buildcrab-hello_1.0-1.diff.gz",
+        "buildcrab-hello_1.0.orig.tar.gz",
         "buildcrab-hello_1.0.orig.tar.xz",
+    ):
+        assert compare_mod.binary_name_ok(
+            bookkeeping, "buildcrab-hello", "deb"), bookkeeping
+    assert compare_mod.normalized_binary_name(
+        "buildcrab-hello_1.0-1+9.9.debian.tar.xz", "9.9") == \
+        compare_mod.normalized_binary_name(
+            "buildcrab-hello_1.0-1+8.8.debian.tar.xz", "8.8") == \
+        "buildcrab-hello_1.0-1+incarnation.debian.tar.xz"
+    assert compare_mod.normalized_binary_name(
+        "buildcrab-hello_1.0.orig.tar.gz", "9.9") == \
+        "buildcrab-hello_1.0.orig.tar.gz"
+    # Foreign and stamp-hiding names stay unmodelled and
+    # never normalize: another package, a stamped orig,
+    # component tarballs, a second stamp, a stamp before
+    # an infix token, unmodelled compressions, and a
+    # wrong stamp.
+    for bookkeeping in (
+        "other_1.0-1+9.9.dsc",
+        "buildcrab-hello_1.0+9.9.orig.tar.xz",
+        "buildcrab-hello_1.0.orig-foo.tar.xz",
+        "buildcrab-hello_1.0-1.debian-foo.tar.xz",
+        "buildcrab-hello_1.0-1+8.8+9.9.dsc",
+        "buildcrab-hello_1.0.orig+9.9.debian.tar.xz",
+        "buildcrab-hello_1.0.debian+9.9.diff.gz",
+        "buildcrab-hello_1.0.orig.tar.zst",
+        "buildcrab-hello_1.0-1.diff.xz",
+        "buildcrab-hello_1.0-1+9.9_evilarch.changes",
     ):
         assert not compare_mod.binary_name_ok(
             bookkeeping, "buildcrab-hello", "deb"), bookkeeping
         assert compare_mod.normalized_binary_name(
-            bookkeeping, "9.9") == bookkeeping
+            bookkeeping, "9.9", "buildcrab-hello") == \
+            bookkeeping, bookkeeping
+    assert compare_mod.normalized_binary_name(
+        "buildcrab-hello_1.0-1+9.9.dsc", "8.8") == \
+        "buildcrab-hello_1.0-1+9.9.dsc"
     # A lib<package> sibling dependency at the stamped
     # version is not the own-name dependency: only the
     # boundary-anchored own name normalizes.
@@ -6558,8 +6590,8 @@ finally:
 
 # The checksum waiver is scoped to correctly shaped rows in
 # the deb822 checksum fields: folded Changes text naming a
-# .dsc is evidence, a .deb checksum row is evidence, and a
-# malformed row in a checksum field is evidence.
+# .dsc is evidence and a malformed row in a checksum
+# field is evidence; regenerated artifact rows waive.
 def normalize(text, containing="foo_1.0_amd64.changes"):
     return compare_mod.normalized_deb_bookkeeping(
         text, "foo", containing)
@@ -6587,7 +6619,7 @@ files_text = normalize(
 assert files_text == (
     "Files:\n"
     f" {'0' * 32} 0 devel optional foo_1.0_amd64.buildinfo\n"
-    f" {'d' * 32} 10 devel optional foo_1.0_amd64.deb\n"
+    f" {'0' * 32} 0 devel optional foo_1.0_amd64.deb\n"
 ), files_text
 for malformed in (
         f"Checksums-Sha256:\n abc 10 foo_1.0.tar.xz\n",
@@ -6612,13 +6644,16 @@ assert normalize(
     f"Checksums-Sha1:\n {'a' * 40} 10 foo_1.0.dsc\n") == \
     f"Checksums-Sha1:\n {'0' * 40} 0 foo_1.0.dsc\n"
 # Unmodelled regenerated names are evidence, not
-# waivers: orig/debian infix tarballs, another
-# package's .dsc, and .tar.zst/.tar.lzma suffixes the
-# corpus model refuses all compare as written, as
-# does a checksum row in a second paragraph.
+# waivers: orig/debian/diff rows at another version,
+# another package's .dsc, and .tar.zst/.tar.lzma
+# suffixes the corpus model refuses all compare as
+# written, as does a checksum row in a second
+# paragraph. At the containing version the orig,
+# debian, and diff rows waive (below).
 for unmodelled in (
-        f"Checksums-Sha512:\n {'a' * 128} 10 foo_1.0.orig.tar.gz\n",
-        f"Files:\n {'c' * 32} 10 - - foo_1.0.debian.tar.xz\n",
+        f"Checksums-Sha512:\n {'a' * 128} 10 foo_9.9.orig.tar.gz\n",
+        f"Files:\n {'c' * 32} 10 - - foo_9.9.debian.tar.xz\n",
+        f"Files:\n {'c' * 32} 10 - - foo_9.9.diff.gz\n",
         f"Files:\n {'c' * 32} 10 devel optional evil_9.9.dsc\n",
         f"Files:\n {'c' * 32} 10 devel optional foo_1.0.tar.zst\n",
         f"Files:\n {'c' * 32} 10 devel optional foo_1.0.tar.lzma\n",
@@ -7970,6 +8005,524 @@ assert compare_mod.normalized_deb_bookkeeping(
 ) == ("Format: 1.0\n"
       "Build-Date: <normalized>\n"
       "Build-Date: Thu, 24 Dec 2026 21:00:00 +0000\n")
+
+
+# Deb transform evidence: the stamped changelog fake
+# entry, stamped bookkeeping content, debian tarball
+# shape, .diff.gz content, and .deb changelog payload
+# and md5sums evidence normalize only under the
+# verified stamp and exact modelled shapes.
+def fake_changelog(package, base, stamp, date):
+    return (
+        f"{package} ({base}+{stamp}) unstable; urgency=medium\n"
+        "\n"
+        "  * version number update by debtransform\n"
+        "\n"
+        f" -- debtransform <build@opensuse.org>  {date}\n"
+        "\n"
+        f"{package} ({base}) unstable; urgency=medium\n"
+        "\n"
+        "  * Corpus package.\n"
+        "\n"
+        " -- Buildcrab Harness <harness@example.invalid>  "
+        "Mon, 01 Jan 2024 00:00:00 +0000\n"
+    )
+
+
+stock_changelog = fake_changelog(
+    "foo", "1.0-2", "6.2", "Sat, 26 Dec 2026 14:20:19 +0000")
+engine_changelog = fake_changelog(
+    "foo", "1.0-2", "7.3", "Sun, 27 Dec 2026 09:00:00 +0000")
+normalized_changelog = compare_mod.normalized_changelog_bytes(
+    stock_changelog.encode(), "foo", "1.0-2", "6.2")
+assert normalized_changelog == \
+    compare_mod.normalized_changelog_bytes(
+        engine_changelog.encode(), "foo", "1.0-2", "7.3")
+assert b"foo (1.0-2+incarnation)" in normalized_changelog
+assert b"foo (1.0-2) unstable" in normalized_changelog
+assert b"26 Dec 2026" not in normalized_changelog
+for bad_changelog, bad_stamp in (
+        (stock_changelog, "8.8"),
+        (stock_changelog.replace(
+            "Sat, 26 Dec 2026", "Sun, 26 Dec 2026"), "6.2"),
+        (stock_changelog.replace(
+            "version number update", "something else"), "6.2"),
+        (stock_changelog.replace(
+            "debtransform <build@opensuse.org>",
+            "someone <someone@example.invalid>"), "6.2"),
+        (stock_changelog.replace(
+            "\nfoo (1.0-2)", "\nbar (1.0-2)"), "6.2"),
+        (stock_changelog.rstrip("\n"), "6.2"),
+):
+    assert compare_mod.normalized_changelog_bytes(
+        bad_changelog.encode(), "foo", "1.0-2",
+        bad_stamp) is None, bad_changelog
+
+
+def stamped_bookkeeping(stamp, date, digest):
+    dsc = (
+        "Format: 3.0 (quilt)\nSource: foo\n"
+        f"Version: 1.0-2+{stamp}\n"
+        "Checksums-Sha256:\n"
+        f" {digest} 10 foo_1.0.orig.tar.gz\n"
+        f" {digest} 20 foo_1.0-2+{stamp}.debian.tar.xz\n"
+        f" {digest} 30 foo_1.0-2+{stamp}.debian.tar.gz\n"
+    )
+    changes = (
+        "Format: 1.8\nSource: foo\nBinary: foo\n"
+        f"Version: 1.0-2+{stamp}\n"
+        f"Date: {date}\n"
+        "Changes:\n"
+        f" foo (1.0-2+{stamp}) unstable; urgency=medium\n"
+        " .\n"
+        "   * version number update by debtransform\n"
+        " .\n"
+        f"  -- debtransform <build@opensuse.org>  {date}\n"
+        " .\n"
+        " foo (1.0-2) unstable; urgency=medium\n"
+        " .\n"
+        "   * Corpus package.\n"
+        "Checksums-Sha256:\n"
+        f" {digest} 10 foo_1.0-2+{stamp}.dsc\n"
+        f" {digest} 10 foo_1.0.orig.tar.gz\n"
+        f" {digest} 10 foo_1.0-2+{stamp}.debian.tar.gz\n"
+        f" {digest} 10 foo_1.0-2+{stamp}.debian.tar.xz\n"
+        f" {digest} 10 foo_1.0-2+{stamp}_amd64.buildinfo\n"
+        f" {digest} 10 foo_1.0-2+{stamp}_all.deb\n"
+        "Files:\n"
+        f" {digest[:32]} 10 devel optional "
+        f"foo_1.0-2+{stamp}_all.deb\n"
+    )
+    buildinfo = (
+        "Format: 1.0\nSource: foo\nBinary: foo\n"
+        "Architecture: amd64\n"
+        f"Version: 1.0-2+{stamp}\n"
+        f"Build-Date: {date}\n"
+        "Checksums-Sha256:\n"
+        f" {digest} 10 foo_1.0-2+{stamp}.dsc\n"
+        f" {digest} 10 foo_1.0-2+{stamp}_all.deb\n"
+    )
+    return dsc, changes, buildinfo
+
+
+for stock_text, engine_text, containing_stock, containing_engine in zip(
+        stamped_bookkeeping(
+            "6.2", "Sat, 26 Dec 2026 14:20:19 +0000", "a" * 64),
+        stamped_bookkeeping(
+            "7.3", "Sun, 27 Dec 2026 09:00:00 +0000", "b" * 64),
+        ("foo_1.0-2+6.2.dsc", "foo_1.0-2+6.2_amd64.changes",
+         "foo_1.0-2+6.2_amd64.buildinfo"),
+        ("foo_1.0-2+7.3.dsc", "foo_1.0-2+7.3_amd64.changes",
+         "foo_1.0-2+7.3_amd64.buildinfo"),
+):
+    assert compare_mod.normalized_deb_bookkeeping(
+        stock_text, "foo", containing_stock, "6.2") == \
+        compare_mod.normalized_deb_bookkeeping(
+            engine_text, "foo", containing_engine, "7.3"), stock_text
+    # Without its verified stamp the stamped text is exact.
+    assert compare_mod.normalized_deb_bookkeeping(
+        stock_text, "foo", containing_stock) == stock_text
+    assert compare_mod.normalized_deb_bookkeeping(
+        stock_text, "foo", containing_stock, "8.8") == stock_text
+# Epoch Version keeps the epoch; another Version is exact.
+assert compare_mod.normalized_deb_bookkeeping(
+    "Version: 2:1.0-2+6.2\n", "foo", "foo_1.0-2+6.2.dsc",
+    "6.2") == "Version: 2:1.0-2+incarnation\n"
+assert "9.9" in compare_mod.normalized_deb_bookkeeping(
+    "Version: 9.9+6.2\n", "foo", "foo_1.0-2+6.2.dsc", "6.2")
+# Checksum waiver scope: foreign, wrong-version, and
+# wrong-arch rows stay exact; a second orig compression
+# and a second source form stay exact.
+for row in (
+        "foo_9.9.orig.tar.gz", "foo_9.9.debian.tar.xz",
+        "foo_9.9.diff.gz", "bar_1.0-2+6.2.dsc",
+        "foo_1.0-2+6.2_arm64.deb", "foo_1.0-2+8.8.dsc",
+):
+    text = f"Checksums-Sha256:\n {digest64} 10 {row}\n"
+    assert row in compare_mod.normalized_deb_bookkeeping(
+        text, "foo", "foo_1.0-2+6.2_amd64.changes", "6.2"), row
+second_orig = compare_mod.normalized_deb_bookkeeping(
+    "Checksums-Sha256:\n"
+    f" {digest64} 10 foo_1.0.orig.tar.gz\n"
+    f" {'b' * 64} 10 foo_1.0.orig.tar.xz\n",
+    "foo", "foo_1.0-2+6.2.dsc", "6.2")
+assert f" {'0' * 64} 0 foo_1.0.orig.tar.gz\n" in second_orig
+assert f" {'b' * 64} 10 foo_1.0.orig.tar.xz\n" in second_orig
+for first, second in (
+        ("foo_1.0-2+6.2.tar.xz", "foo_1.0.orig.tar.gz"),
+        ("foo_1.0-2+6.2.debian.tar.xz", "foo_1.0-2+6.2.diff.gz"),
+):
+    mixed = compare_mod.normalized_deb_bookkeeping(
+        "Checksums-Sha256:\n"
+        f" {digest64} 10 {first}\n"
+        f" {'b' * 64} 10 {second}\n",
+        "foo", "foo_1.0-2+6.2.dsc", "6.2")
+    assert f" {'b' * 64} 10 {second}\n" in mixed, mixed
+
+
+def transform_tar_bytes(members, mode="w:gz"):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode=mode) as archive:
+        for member_name, data in members:
+            info = tarfile.TarInfo(member_name)
+            if data is None:
+                info.type = tarfile.DIRTYPE
+                archive.addfile(info)
+            elif isinstance(data, tuple):
+                info.type = tarfile.SYMTYPE
+                info.linkname = data[1]
+                archive.addfile(info)
+            else:
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+tmp = Path(tempfile.mkdtemp())
+try:
+    def debian_tar(changelog):
+        return transform_tar_bytes([
+            ("debian/", None),
+            ("debian/changelog", changelog.encode()),
+            ("debian/control", b"Source: foo\n"),
+            ("data.bin", b"\x00\x01binary"),
+        ])
+
+    stock_debian = tmp / "foo_1.0-2+6.2.debian.tar.gz"
+    stock_debian.write_bytes(debian_tar(stock_changelog))
+    engine_debian = tmp / "foo_1.0-2+7.3.debian.tar.gz"
+    engine_debian.write_bytes(debian_tar(engine_changelog))
+    stock_rows, problem = compare_mod.source_tarball_rows(
+        stock_debian, stock_debian.name, "6.2")
+    assert problem is None, problem
+    engine_rows, problem = compare_mod.source_tarball_rows(
+        engine_debian, engine_debian.name, "7.3")
+    assert problem is None, problem
+    assert stock_rows == engine_rows, (stock_rows, engine_rows)
+    assert [row[0] for row in stock_rows] == [
+        "data.bin", "debian/changelog", "debian/control"]
+    # A wrong stamp leaves the changelog digest exact.
+    wrong_rows, problem = compare_mod.source_tarball_rows(
+        stock_debian, stock_debian.name, "8.8")
+    assert problem is None and wrong_rows != stock_rows
+    # Multi-top is the debian shape only: another tree, a
+    # root directory, and a root symlink refuse there,
+    # and multi-top refuses in a plain tarball.
+    for members, tarball_name in (
+            ([("debian/changelog", b"x\n"),
+              ("other/file", b"x\n")],
+             "foo_1.0-2+6.2.debian.tar.gz"),
+            ([("debian/changelog", b"x\n"), ("other/", None)],
+             "foo_1.0-2+6.2.debian.tar.gz"),
+            ([("debian/changelog", b"x\n"),
+              ("link", ("symlink", "/etc/hosts"))],
+             "foo_1.0-2+6.2.debian.tar.gz"),
+            ([("a/file", b"x\n"), ("b/file", b"x\n")],
+             "foo_1.0-2.tar.gz"),
+            ([("debian", b"x\n")],
+             "foo_1.0-2+6.2.debian.tar.gz"),
+    ):
+        path = tmp / "shape.tar.gz"
+        path.write_bytes(transform_tar_bytes(members))
+        rows, problem = compare_mod.source_tarball_rows(
+            path, tarball_name, "6.2")
+        assert rows is None and problem, (members, rows, problem)
+    # The orig tarball changelog is upstream content and
+    # never stamp-normalizes; a plain native tarball
+    # changelog does.
+    orig_rows = []
+    for changelog, stamp in (
+            (stock_changelog, "6.2"), (engine_changelog, "7.3")):
+        path = tmp / "foo_1.0.orig.tar.gz"
+        path.write_bytes(transform_tar_bytes([
+            ("foo-1.0/", None),
+            ("foo-1.0/debian/changelog", changelog.encode()),
+        ]))
+        rows, problem = compare_mod.source_tarball_rows(
+            path, path.name, stamp)
+        assert problem is None, problem
+        orig_rows.append(rows)
+    assert orig_rows[0] != orig_rows[1]
+    plain_rows = []
+    for changelog, stamp in (
+            (stock_changelog, "6.2"), (engine_changelog, "7.3")):
+        path = tmp / f"foo_1.0-2+{stamp}.tar.gz"
+        path.write_bytes(transform_tar_bytes([
+            ("foo-1.0/", None),
+            ("foo-1.0/debian/changelog", changelog.encode()),
+        ]))
+        rows, problem = compare_mod.source_tarball_rows(
+            path, path.name, stamp)
+        assert problem is None, problem
+        plain_rows.append(rows)
+    assert plain_rows[0] == plain_rows[1]
+
+    def diff_text(stamp, date, timestamp, body="hello"):
+        changelog_lines = fake_changelog(
+            "foo", "1.0-2", stamp, date).splitlines()
+        added = "".join(f"+{line}\n" for line in changelog_lines)
+        return (
+            "diff -urN foo-1.0.orig/debian/changelog "
+            "foo-1.0/debian/changelog\n"
+            f"--- foo-1.0.orig/debian/changelog\t{timestamp}\n"
+            f"+++ foo-1.0/debian/changelog\t{timestamp}\n"
+            f"@@ -0,0 +1,{len(changelog_lines)} @@\n"
+            f"{added}"
+            "diff -urN foo-1.0.orig/hello.txt foo-1.0/hello.txt\n"
+            f"--- foo-1.0.orig/hello.txt\t{timestamp}\n"
+            f"+++ foo-1.0/hello.txt\t{timestamp}\n"
+            "@@ -1 +1 @@\n"
+            "-old\n"
+            f"+{body}\n"
+        )
+
+    stock_diff = tmp / "foo_1.0-2+6.2.diff.gz"
+    stock_diff.write_bytes(gzip.compress(diff_text(
+        "6.2", "Sat, 26 Dec 2026 14:20:19 +0000",
+        "2026-12-26 14:20:19.000000000 +0000").encode(),
+        mtime=111))
+    engine_diff = tmp / "foo_1.0-2+7.3.diff.gz"
+    engine_diff.write_bytes(gzip.compress(diff_text(
+        "7.3", "Sun, 27 Dec 2026 09:00:00 +0000",
+        "2026-12-27 09:00:00.000000000 +0000").encode(),
+        mtime=222))
+    stock_text, problem = compare_mod.normalized_diff_gz(
+        stock_diff, stock_diff.name, "6.2")
+    assert problem is None, problem
+    engine_text, problem = compare_mod.normalized_diff_gz(
+        engine_diff, engine_diff.name, "7.3")
+    assert problem is None, problem
+    assert stock_text == engine_text, (stock_text, engine_text)
+    assert "+foo (1.0-2+incarnation)" in stock_text
+    assert "2026-12-26" not in stock_text
+    changed_diff = tmp / "changed.diff.gz"
+    changed_diff.write_bytes(gzip.compress(diff_text(
+        "7.3", "Sun, 27 Dec 2026 09:00:00 +0000",
+        "2026-12-27 09:00:00 +0000", body="changed").encode(),
+        mtime=222))
+    changed_text, problem = compare_mod.normalized_diff_gz(
+        changed_diff, engine_diff.name, "7.3")
+    assert problem is None and changed_text != stock_text
+    for junk in (
+            b"not a diff\n",
+            b"--- a/file\n+++ b/file\n@@ -1 +1 @@\n+only\n",
+            b"--- a/file\tgarbage\n+++ b/file\n"
+            b"@@ -1 +1 @@\n-old\n+new\n",
+            b"--- a/file\n+++ b/file\n@@ -1 +1 @@\n"
+            b"-old\n+new\nextra\n",
+            b"Binary files a and b differ\n",
+    ):
+        junk_path = tmp / "foo_1.0-2.diff.gz"
+        junk_path.write_bytes(gzip.compress(junk, mtime=1))
+        text, problem = compare_mod.normalized_diff_gz(
+            junk_path, junk_path.name, None)
+        assert text is None and problem, (junk, text, problem)
+    trailing = tmp / "foo_1.0-2.diff.gz"
+    trailing.write_bytes(
+        gzip.compress(b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n",
+                      mtime=1) + b"garbage")
+    text, problem = compare_mod.normalized_diff_gz(
+        trailing, trailing.name, None)
+    assert text is None and problem, (text, problem)
+
+    def ar_member(name, data):
+        header = (
+            f"{name:<16}{'0':<12}{'0':<6}{'0':<6}"
+            f"{'100644':<8}{len(data):<10}`\n"
+        ).encode("ascii")
+        return header + data + (b"\n" if len(data) % 2 else b"")
+
+    def deb_bytes(changelog_gz, md5sums):
+        control_tar = transform_tar_bytes([
+            ("./control", b"Package: foo\nVersion: 1.0-2\n"),
+            ("./md5sums", md5sums),
+        ], mode="w:xz")
+        data_tar = transform_tar_bytes([
+            ("./usr/share/doc/foo/changelog.Debian.gz",
+             changelog_gz),
+            ("./usr/share/doc/foo/hello.txt", b"hello\n"),
+        ], mode="w:xz")
+        return (
+            b"!<arch>\n"
+            + ar_member("debian-binary", b"2.0\n")
+            + ar_member("control.tar.xz", control_tar)
+            + ar_member("data.tar.xz", data_tar)
+        )
+
+    deb_cases = []
+    for stamp, changelog, date_mtime in (
+            ("6.2", stock_changelog, 111),
+            ("7.3", engine_changelog, 222)):
+        changelog_gz = gzip.compress(
+            changelog.encode(), mtime=date_mtime)
+        md5sums = (
+            f"{hashlib.md5(changelog_gz).hexdigest()}  "
+            "usr/share/doc/foo/changelog.Debian.gz\n"
+            f"{hashlib.md5(b'hello' + bytes([10])).hexdigest()}  "
+            "usr/share/doc/foo/hello.txt\n"
+        ).encode()
+        deb_path = tmp / f"foo_1.0-2+{stamp}_all.deb"
+        deb_path.write_bytes(deb_bytes(changelog_gz, md5sums))
+        payload_rows = [
+            "/usr/share/doc/foo/changelog.Debian.gz f "
+            f"{len(changelog_gz)} 0644 "
+            f"{hashlib.sha256(changelog_gz).hexdigest()}",
+            "/usr/share/doc/foo/hello.txt f 6 0644 "
+            f"{hashlib.sha256(b'hello' + bytes([10])).hexdigest()}",
+        ]
+        meta_text = frame_deb(
+            "Package: foo\n"
+            f"Version: 1.0-2+{stamp}\n"
+            "Architecture: all\n",
+            [
+                "Ar-Member: control.tar.xz 0644",
+                "Ar-Member: data.tar.xz 0644",
+                "Ar-Member: debian-binary 0644",
+                "Control-File: md5sums 0644 "
+                f"{hashlib.sha256(md5sums).hexdigest()}",
+            ],
+        )
+        deb_cases.append(
+            (stamp, deb_path, payload_rows, meta_text))
+    normalized_payload = []
+    normalized_meta = []
+    for stamp, deb_path, payload_rows, meta_text in deb_cases:
+        rows, problems = compare_mod.normalized_deb_payload_rows(
+            payload_rows, deb_path, deb_path.name, stamp, "foo")
+        assert not problems, problems
+        normalized_payload.append(rows)
+        text, problems = compare_mod.normalized_deb_meta_changelog(
+            meta_text, deb_path, deb_path.name, stamp, "foo")
+        assert not problems, problems
+        normalized_meta.append(compare_mod.normalized_format_meta(
+            "deb", text, stamp))
+    assert normalized_payload[0] == normalized_payload[1]
+    assert normalized_meta[0] == normalized_meta[1]
+    # Forged payload/md5sums evidence and a stamped
+    # changelog without the fake entry are problems; a
+    # wrong stamp leaves the rows exact.
+    stamp, deb_path, payload_rows, meta_text = deb_cases[0]
+    forged = [
+        payload_rows[0].rsplit(" ", 1)[0] + " " + "0" * 64,
+        payload_rows[1],
+    ]
+    _rows, problems = compare_mod.normalized_deb_payload_rows(
+        forged, deb_path, deb_path.name, stamp, "foo")
+    assert problems, problems
+    rows, problems = compare_mod.normalized_deb_payload_rows(
+        payload_rows, deb_path, deb_path.name, "8.8", "foo")
+    assert rows == payload_rows and not problems
+    bad_gz = gzip.compress(b"foo (1.0-2) unstable\n", mtime=1)
+    bad_md5sums = (
+        f"{hashlib.md5(bad_gz).hexdigest()}  "
+        "usr/share/doc/foo/changelog.Debian.gz\n").encode()
+    bad_deb = tmp / "foo_1.0-2+6.2_all.deb"
+    bad_deb.write_bytes(deb_bytes(bad_gz, bad_md5sums))
+    bad_rows = [
+        "/usr/share/doc/foo/changelog.Debian.gz f "
+        f"{len(bad_gz)} 0644 {hashlib.sha256(bad_gz).hexdigest()}",
+    ]
+    _rows, problems = compare_mod.normalized_deb_payload_rows(
+        bad_rows, bad_deb, bad_deb.name, "6.2", "foo")
+    assert problems, problems
+
+    def transform_snapshot(root, stamp, date, digest):
+        snap = write_format_snapshot(root, "deb")
+        old_deb = "buildcrab-hello_1.0_all.deb"
+        new_deb = f"buildcrab-hello_1.0-2+{stamp}_all.deb"
+        (snap / "files" / old_deb).rename(snap / "files" / new_deb)
+        for kind in ("meta", "payload"):
+            (snap / "deb" / f"{old_deb}.{kind}").rename(
+                snap / "deb" / f"{new_deb}.{kind}")
+        segment = FORMAT_CASES["deb"][1].format(size=9).replace(
+            "Version: 1.0\n", f"Version: 1.0-2+{stamp}\n")
+        (snap / "deb" / f"{new_deb}.meta").write_text(
+            frame_deb(segment))
+        counter, bcnt = stamp.split(".")
+        buildenv = snap / "files" / "_buildenv"
+        buildenv.write_text(buildenv.read_text().replace(
+            "<release>1</release>",
+            f"<versrel>1.0-{counter}</versrel><bcnt>{bcnt}</bcnt>"
+            f"<release>{stamp}</release>"))
+        changelog = fake_changelog(
+            "buildcrab-hello", "1.0-2", stamp, date)
+        debian_members = [
+            ("debian/", None),
+            ("debian/changelog", changelog.encode()),
+            ("debian/control", b"Source: buildcrab-hello\n"),
+            ("data.bin", b"\x00\x01binary"),
+        ]
+        dsc, changes, buildinfo = stamped_bookkeeping(
+            stamp, date, digest)
+        # stamped_bookkeeping names foo; respell the source.
+        dsc = dsc.replace("foo", "buildcrab-hello")
+        changes = changes.replace("foo", "buildcrab-hello")
+        buildinfo = buildinfo.replace("foo", "buildcrab-hello")
+        artifacts = {
+            f"buildcrab-hello_1.0-2+{stamp}.dsc": dsc.encode(),
+            "buildcrab-hello_1.0.orig.tar.gz":
+                transform_tar_bytes([
+                    ("buildcrab-hello-1.0/", None),
+                    ("buildcrab-hello-1.0/hello.txt", b"hello\n"),
+                ]),
+            f"buildcrab-hello_1.0-2+{stamp}.debian.tar.gz":
+                transform_tar_bytes(debian_members),
+            f"buildcrab-hello_1.0-2+{stamp}.debian.tar.xz":
+                transform_tar_bytes(debian_members, mode="w:xz"),
+            f"buildcrab-hello_1.0-2+{stamp}.diff.gz":
+                gzip.compress(diff_text(
+                    stamp, date,
+                    "2026-12-26 14:20:19 +0000").replace(
+                        "foo", "buildcrab-hello").encode(),
+                    mtime=111),
+            f"buildcrab-hello_1.0-2+{stamp}_amd64.changes":
+                changes.encode(),
+            f"buildcrab-hello_1.0-2+{stamp}_amd64.buildinfo":
+                buildinfo.encode(),
+        }
+        names = [
+            name for name in
+            (snap / "binaries.txt").read_text().splitlines()
+            if name != old_deb
+        ]
+        names.append(new_deb)
+        for artifact_name, data in artifacts.items():
+            (snap / "files" / artifact_name).write_bytes(data)
+            names.append(artifact_name)
+        names.sort()
+        (snap / "binaries.txt").write_text(
+            "".join(f"{entry}\n" for entry in names))
+        (snap / "binaries.tsv").write_text("".join(
+            f"{entry}\t{(snap / 'files' / entry).stat().st_size}"
+            "\t1766000050\n" for entry in names))
+        return snap
+
+    stock = transform_snapshot(
+        tmp / "transform-stock", "6.2",
+        "Sat, 26 Dec 2026 14:20:19 +0000", "a" * 64)
+    engine = transform_snapshot(
+        tmp / "transform-engine", "7.3",
+        "Sun, 27 Dec 2026 09:00:00 +0000", "b" * 64)
+    _package, diffs = compare_mod.compare(
+        stock, engine, backend="deb")
+    assert not diffs, diffs
+    # A bookkeeping stamp the _buildenv does not assign
+    # diffs, however the rest pairs.
+    wrong_dsc = "buildcrab-hello_1.0-2+9.9.dsc"
+    (engine / "files" / "buildcrab-hello_1.0-2+7.3.dsc").rename(
+        engine / "files" / wrong_dsc)
+    for listing in ("binaries.txt", "binaries.tsv"):
+        listing_path = engine / listing
+        listing_path.write_text(listing_path.read_text().replace(
+            "buildcrab-hello_1.0-2+7.3.dsc", wrong_dsc))
+    _package, diffs = compare_mod.compare(
+        stock, engine, backend="deb")
+    assert diffs and any(
+        "9.9" in diff or "_buildenv release" in diff
+        for diff in diffs), diffs
+finally:
+    shutil.rmtree(tmp)
+
 
 print("dualrun compare tests passed")
 sys.exit(0)

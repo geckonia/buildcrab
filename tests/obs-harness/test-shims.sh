@@ -5804,7 +5804,11 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         tier_packages "$backend" smoke || exit 1
         [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
         tier_packages "$backend" full || exit 1
-        [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-extra buildcrab-failing buildcrab-unresolvable" ] || exit 1
+        if [ "$backend" = deb ]; then
+            [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-extra buildcrab-transform-diff buildcrab-transform-quilt buildcrab-transform-archive buildcrab-failing buildcrab-unresolvable" ] || exit 1
+        else
+            [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-extra buildcrab-failing buildcrab-unresolvable" ] || exit 1
+        fi
         [ "$(backend_project "$backend")" = "buildcrab:stage2-$backend" ] || exit 1
         # Every upload file the provisioner would send exists.
         for pkg in "${PACKAGES[@]}"; do
@@ -6323,6 +6327,9 @@ DRIFTEOF
 # The checked-in deb .dsc/tarball pairs match their source trees.
 python3 "$HARNESS_DIR/corpus/deb/make-dsc.py" --check \
     || fail_test "deb corpus .dsc pairs are stale"
+# The debtransform tarballs match their source trees.
+python3 "$HARNESS_DIR/corpus/deb/make-transform.py" --check \
+    || fail_test "debtransform corpus tarballs are stale"
 # The arch PKGBUILD/.SRCINFO pairs agree: the scheduler reads
 # deps/arch from .SRCINFO, the build reads PKGBUILD, and a
 # drifted pair provisions a different corpus than reviewed.

@@ -383,6 +383,13 @@ def main(argv):
     for arg in argv[1:]:
         if arg == "--check":
             check = True
+        elif arg.startswith("buildcrab-transform-"):
+            # Owned by make-transform.py; refuse by name
+            # instead of judging a template as a native pair.
+            print(f"make-dsc: {arg!r} is a debtransform "
+                  "package; use make-transform.py",
+                  file=sys.stderr)
+            return 1
         elif arg.startswith("-") or not PACKAGE_RE.fullmatch(arg):
             # Package names are path components under corpus/deb;
             # anything but a corpus name could write the pair
@@ -393,10 +400,14 @@ def main(argv):
         else:
             packages.append(arg)
     if not packages:
+        # The debtransform packages carry a template .dsc
+        # and sibling overlays, not a native pair;
+        # make-transform.py owns their tarballs.
         packages = sorted(
             path.name
             for path in HERE.glob("buildcrab-*")
             if path.is_dir() and not path.is_symlink()
+            and not path.name.startswith("buildcrab-transform-")
         )
     if not packages:
         print("make-dsc: no deb corpus packages found", file=sys.stderr)

@@ -12,8 +12,14 @@
 //! PGP-clearsigned spelling; other source formats and
 //! `DEBTRANSFORM*` fields other than a quilt
 //! `DEBTRANSFORM-FILES` fail closed naming the construct.
-//! Sibling `debian.*` debtransform/overlay files beside a
-//! `.dsc` fail closed the same way; beside `debian/control`
+//! A sibling `debian.obscpio` beside a `.dsc` is the stock
+//! overlay archive: its listing is judged at declaration
+//! (newc/crc entries under `debian/` only, regular files and
+//! directories, no traversal, link, device, duplicate, or
+//! conflicting entries) and the plan unpacks it over the
+//! extracted `debian/` tree before the build. Every other
+//! sibling `debian.*` debtransform/overlay file beside a
+//! `.dsc` fails closed the same way; beside `debian/control`
 //! a sibling `debian.control` / `debian.changelog` is the
 //! stock overlay moved over `debian/` before the build, and
 //! every other `debian.*` sibling refuses.
@@ -43,9 +49,10 @@
 //! distribution archive, and writes the binary artifacts to
 //! the layout other directory; the release stamp (which
 //! rewrites an extracted changelog engine-side), a
-//! `build.script`, and a `debian.control` /
-//! `debian.changelog` overlay refuse in that mode, as
-//! sbuild honours none of them.
+//! `build.script`, a `debian.control` /
+//! `debian.changelog` overlay, and a `debian.obscpio`
+//! overlay refuse in that mode, as sbuild honours none of
+//! them.
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -62,6 +69,7 @@ use buildcrab_core::backend::{
 use buildcrab_core::contract::{BuildRequest, ExecutionMode, is_system_tree_ancestor};
 use buildcrab_core::install::{InstallPhase, InstallPlan, Step};
 use buildcrab_core::runner::StepText;
+use buildcrab_core::{ArchiveNameConflict, ArchiveNameIndex, MAX_ARCHIVE_NAME_COMPONENTS};
 use deb822_lossless::{Deb822, Paragraph};
 
 use super::{
@@ -867,22 +875,286 @@ fn unsigned_dsc_text(text: &str) -> Result<String, BackendError> {
 }
 
 /// Stock source siblings beside a recipe that the plan
-/// models: a `build.script` beside a `.dsc` and the
-/// `debian.control` / `debian.changelog` overlay beside
-/// `debian/control`.
+/// models: a `build.script` and a `debian.obscpio` overlay
+/// beside a `.dsc`, and the `debian.control` /
+/// `debian.changelog` overlay beside `debian/control`.
 #[derive(Debug, Default)]
 struct SourceSiblings {
     build_script: bool,
     overlays: Vec<String>,
+    obscpio: Option<Vec<ObscpioEntry>>,
+}
+
+/// One judged `debian.obscpio` entry: the normalised
+/// `debian/...` name the overlay unpacks and whether it is
+/// a directory.
+#[derive(Debug, Clone)]
+struct ObscpioEntry {
+    name: String,
+    directory: bool,
+}
+
+/// Judge a `debian.obscpio` overlay archive beside a `.dsc`:
+/// a newc/crc cpio (the stock obscpio spelling) whose every
+/// entry is a regular file or directory under `debian/`,
+/// with usable modes, no duplicate or conflicting names, and
+/// bounded size, entry count, and total judged name bytes.
+/// Traversal, absolute, outside-`debian/`, link (symlink or
+/// hardlink), device, fifo, and socket entries, a missing
+/// trailer, trailing
+/// content after the trailer, and a crc checksum mismatch
+/// refuse naming the entry or construct, so the plan step
+/// can unpack with the root's `cpio` only after this shape
+/// is proven and extraction can never write outside the
+/// extracted `debian/` tree. Parsing is the dedicated
+/// `cpio` crate, never a hand-rolled listing scrape. An
+/// archive carrying no regular file overlays nothing and
+/// refuses instead of passing silently.
+fn judge_obscpio(path: &Path) -> Result<Vec<ObscpioEntry>, BackendError> {
+    use std::io::{BufRead as _, Read as _};
+    const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+    const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 100_000;
+    const MAX_NAME_BYTES: usize = 4096;
+    // Total judged name bytes bound the plan step as well
+    // as declaration: the step carries one short token per
+    // distinct component (see `obscpio_step`), a small
+    // multiple of these bytes, so the bound keeps its argv
+    // far under ARG_MAX and its guard walk bounded, while
+    // admitting thousands of ordinary `debian/` entries. It
+    // also keeps distinct components far under the shared
+    // archive-name bound the index enforces.
+    const MAX_TOTAL_NAME_BYTES: usize = 128 * 1024;
+    let malformed =
+        |detail: String| BackendError::InvalidRecipe(format!("debian.obscpio: {detail}"));
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| malformed(format!("cannot be stat-ed: {error}")))?;
+    if metadata.len() > MAX_ARCHIVE_BYTES {
+        return Err(malformed(format!(
+            "{} bytes is over the {MAX_ARCHIVE_BYTES} byte overlay bound",
+            metadata.len()
+        )));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|error| malformed(format!("cannot be opened: {error}")))?;
+    let mut input = std::io::BufReader::new(file);
+    // Duplicate/conflict index over entry names: one trie
+    // node per distinct component path, so judging deep
+    // names stays linear in the archive's name bytes, and
+    // the shared distinct-component bound keeps the index
+    // state bounded however deep or numerous the names run.
+    let mut seen = ArchiveNameIndex::new();
+    let mut entries = Vec::new();
+    let mut total_size: u64 = 0;
+    let mut total_name_bytes: usize = 0;
+    let mut files = 0usize;
+    loop {
+        let mut reader = cpio::NewcReader::new(input)
+            .map_err(|error| malformed(format!("is not a newc/crc cpio archive: {error}")))?;
+        let entry = reader.entry().clone();
+        if entry.is_trailer() {
+            if entry.file_size() != 0 {
+                return Err(malformed("trailer entry carries data".into()));
+            }
+            input = reader
+                .finish_with_archive_padding()
+                .map_err(|error| malformed(format!("trailer cannot be read: {error}")))?;
+            if !input
+                .fill_buf()
+                .map_err(|error| malformed(format!("cannot be read: {error}")))?
+                .is_empty()
+            {
+                return Err(malformed(
+                    "content follows the trailer; concatenated archives are not modelled".into(),
+                ));
+            }
+            break;
+        }
+        if entries.len() >= MAX_ENTRIES {
+            return Err(malformed(format!("carries over {MAX_ENTRIES} entries")));
+        }
+        let raw_name = entry.name().to_owned();
+        let named = named_value(&raw_name);
+        let mode = entry.mode();
+        let directory = match mode & 0o170000 {
+            0o100000 => false,
+            0o040000 => true,
+            0o120000 => {
+                return Err(BackendError::Unsupported(format!(
+                    "debian.obscpio: entry {named} is a symlink; link entries are not modelled"
+                )));
+            }
+            kind => {
+                return Err(BackendError::Unsupported(format!(
+                    "debian.obscpio: entry {named} has type {kind:o}; only regular files and directories are modelled"
+                )));
+            }
+        };
+        if directory && entry.file_size() != 0 {
+            return Err(malformed(format!(
+                "entry {} is a directory carrying data",
+                named_value(&raw_name)
+            )));
+        }
+        if !directory && entry.nlink() != 1 {
+            return Err(BackendError::Unsupported(format!(
+                "debian.obscpio: entry {named} has {} links; hardlink entries are not modelled",
+                entry.nlink()
+            )));
+        }
+        // Modes the build user cannot traverse or read would
+        // leave the overlay silently unusable; setuid,
+        // setgid, and sticky bits are never overlay content.
+        let usable = if directory {
+            mode & 0o700 == 0o700
+        } else {
+            mode & 0o400 == 0o400
+        };
+        if !usable || mode & 0o7000 != 0 {
+            return Err(BackendError::Unsupported(format!(
+                "debian.obscpio: entry {named} mode {mode:o} is not usable overlay content"
+            )));
+        }
+        if raw_name.len() > MAX_NAME_BYTES || raw_name.chars().any(|c| c.is_control()) {
+            return Err(malformed(format!(
+                "entry {named} name is over the {MAX_NAME_BYTES} byte bound or carries control characters"
+            )));
+        }
+        // Normalised name: current-dir components drop, a
+        // directory may carry one trailing slash; absolute,
+        // parent, and empty components escape or confuse the
+        // overlay root and refuse.
+        let trimmed = if directory {
+            raw_name.strip_suffix('/').unwrap_or(&raw_name)
+        } else {
+            &raw_name
+        };
+        let mut components: Vec<&str> = Vec::new();
+        for component in trimmed.split('/') {
+            match component {
+                "." => {}
+                "" | ".." => {
+                    return Err(BackendError::Unsupported(format!(
+                        "debian.obscpio: entry {named} is not a component-clean relative name under debian/"
+                    )));
+                }
+                part if part.len() > 255 => {
+                    return Err(malformed(format!(
+                        "entry {named} has a component over 255 bytes"
+                    )));
+                }
+                part => components.push(part),
+            }
+        }
+        if components.first() != Some(&"debian") {
+            return Err(BackendError::Unsupported(format!(
+                "debian.obscpio: entry {named} is outside debian/; only the debian/ overlay is modelled"
+            )));
+        }
+        if !directory && components.len() == 1 {
+            return Err(BackendError::Unsupported(format!(
+                "debian.obscpio: entry {named} is a regular file naming debian itself"
+            )));
+        }
+        let name = components.join("/");
+        total_name_bytes = total_name_bytes.saturating_add(name.len());
+        if total_name_bytes > MAX_TOTAL_NAME_BYTES {
+            return Err(malformed(format!(
+                "entry names total over the {MAX_TOTAL_NAME_BYTES} byte overlay name bound"
+            )));
+        }
+        // Duplicate and conflicting names extract partially
+        // and must refuse up front: the same name twice, a
+        // file where a later entry needs a directory, or a
+        // directory over an explicit file. An explicit
+        // directory over an implied ancestor is the stock
+        // archive shape and stands.
+        let component_bytes: Vec<&[u8]> = components
+            .iter()
+            .map(|component| component.as_bytes())
+            .collect();
+        match seen.record(&component_bytes, directory) {
+            Ok(()) => {}
+            Err(ArchiveNameConflict::UnderFile { depth }) => {
+                let ancestor = components[..depth].join("/");
+                return Err(BackendError::Unsupported(format!(
+                    "debian.obscpio: entry {named} needs {ancestor:?} as a directory, but the archive carries it as a regular file"
+                )));
+            }
+            Err(ArchiveNameConflict::Duplicate) => {
+                return Err(BackendError::Unsupported(format!(
+                    "debian.obscpio: entry {named} duplicates an earlier entry"
+                )));
+            }
+            Err(ArchiveNameConflict::FileWhereDirectoryNeeded) => {
+                return Err(BackendError::Unsupported(format!(
+                    "debian.obscpio: entry {named} is a regular file where earlier entries need a directory"
+                )));
+            }
+            Err(ArchiveNameConflict::ComponentBoundExceeded) => {
+                return Err(malformed(format!(
+                    "entry names carry over {MAX_ARCHIVE_NAME_COMPONENTS} distinct name components"
+                )));
+            }
+        }
+        total_size = total_size.saturating_add(u64::from(entry.file_size()));
+        if total_size > MAX_ENTRY_BYTES {
+            return Err(malformed(format!(
+                "entries total over the {MAX_ENTRY_BYTES} byte overlay bound"
+            )));
+        }
+        // Read the entry data exactly, judging a crc
+        // checksum when the archive carries one; a short
+        // read is a truncated archive, never a short file.
+        let mut remaining = u64::from(entry.file_size());
+        let mut checksum: u32 = 0;
+        let mut buffer = [0u8; 8192];
+        while remaining > 0 {
+            let want = buffer.len().min(remaining as usize);
+            let read = reader
+                .read(&mut buffer[..want])
+                .map_err(|error| malformed(format!("entry {named} cannot be read: {error}")))?;
+            if read == 0 {
+                return Err(malformed(format!("entry {named} is truncated")));
+            }
+            checksum = buffer[..read]
+                .iter()
+                .fold(checksum, |sum, byte| sum.wrapping_add(u32::from(*byte)));
+            remaining -= read as u64;
+        }
+        if let Some(expected) = entry.checksum()
+            && checksum != expected
+        {
+            return Err(malformed(format!(
+                "entry {named} checksum does not match its data"
+            )));
+        }
+        input = reader
+            .finish()
+            .map_err(|error| malformed(format!("entry {named} cannot be read: {error}")))?;
+        if !directory {
+            files += 1;
+        }
+        entries.push(ObscpioEntry { name, directory });
+    }
+    if files == 0 {
+        return Err(malformed(
+            "carries no regular file; an overlay that changes nothing is not modelled".into(),
+        ));
+    }
+    Ok(entries)
 }
 
 /// A sibling `debian.*` file beside a `.dsc` is the
 /// debtransform form: stock runs the transformer over it,
-/// and a `debian.tar.*` / `debian.obscpio` overlay changes
-/// the `debian/` tree. Ignoring any of them would build a
-/// different source than the caller staged, so every
-/// `debian.*` sibling beside a `.dsc` refuses naming the
-/// file; debtransform is not modelled. The staged inputs
+/// and a `debian.tar.*` overlay changes the `debian/` tree.
+/// A `debian.obscpio` sibling is the modelled overlay
+/// archive, judged by `judge_obscpio` and unpacked over
+/// the extracted `debian/` tree by the plan. Ignoring any
+/// other such file would build a different source than the
+/// caller staged, so every other `debian.*` sibling beside
+/// a `.dsc` refuses naming the file; debtransform itself
+/// is not modelled. The staged inputs
 /// themselves are exempt by exact name: a source named
 /// `debian.foo` stages its `.dsc` recipe and tarballs as
 /// `debian.*` files, and those are the declared inputs, not
@@ -955,6 +1227,11 @@ fn check_source_siblings(
                     .push(String::from_utf8_lossy(&bytes).into_owned());
                 continue;
             }
+            if !control_form && bytes.as_slice() == b"debian.obscpio" {
+                regular(&entry)?;
+                siblings.obscpio = Some(judge_obscpio(&entry.path())?);
+                continue;
+            }
             return Err(BackendError::Unsupported(format!(
                 "{what}: sibling {} is not modelled; debtransform and debian/ overlays are not applied",
                 named_value(&String::from_utf8_lossy(&bytes))
@@ -994,12 +1271,13 @@ fn check_source_siblings(
 /// when tagged, and the stock shapes the plan carries (a
 /// `build.script` replacing the build command, a quilt
 /// `DEBTRANSFORM-FILES` adding `--include-binaries` to the
-/// source rebuild).
+/// source rebuild, a judged `debian.obscpio` overlay).
 struct DscDeclared {
     declaration: Declaration,
     stamp: Option<ReleaseStamp>,
     build_script: bool,
     include_binaries: bool,
+    obscpio: Option<Vec<ObscpioEntry>>,
 }
 
 fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
@@ -1146,6 +1424,12 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
             source: InputSource::File(parent.join("build.script")),
         });
     }
+    if siblings.obscpio.is_some() {
+        inputs.push(Input {
+            name: "overlay:debian.obscpio".into(),
+            source: InputSource::File(parent.join("debian.obscpio")),
+        });
+    }
     // The release stamp is recipe opt-in, as stock: only
     // `OBS-DCH-RELEASE: 1` stamps, and a tag that cannot be
     // honoured refuses instead of building unstamped. An
@@ -1212,6 +1496,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
         stamp,
         build_script: siblings.build_script,
         include_binaries,
+        obscpio: siblings.obscpio,
     })
 }
 
@@ -1399,6 +1684,178 @@ fn overlay_step(overlays: &[String], source_dir: &Path) -> Result<Step, BackendE
         Step::build("deb-overlay", BuildCommand::new("/bin/sh", args)?)
             .with_workdir(workdir(source_dir)?),
     )
+}
+
+/// The `debian.obscpio` overlay step for the `.dsc` form:
+/// unpack the staged archive over the extracted tree, as
+/// stock unpacks it before recipe preparation, so its
+/// `debian/` contents replace the debian-in-archive copies
+/// file by file and create the ones the base lacks. The
+/// listing was judged at declaration; the step still guards
+/// every destination in the root at build time, because the
+/// base tree is archive content too: an ancestor or
+/// destination that is a symlink, a file where a directory
+/// is needed, or a non-regular destination for a file
+/// refuses instead of letting `cpio` write through it, and
+/// every judged entry is verified present afterwards. A
+/// root without `cpio` refuses naming the tool. Values
+/// travel as positional parameters, never interpolated:
+/// the archive path first, then the guard tokens from
+/// `obscpio_guard_tokens` — one short token per distinct
+/// component, walked with `cd` so each distinct ancestor
+/// is guarded once by its short name (`./`-prefixed, so a
+/// `-` component is a name, never the shell's OLDPWD
+/// shorthand, and CDPATH never resolves a component),
+/// never by rebuilding and re-testing every entry's
+/// full prefix. Below a
+/// missing ancestor nothing can exist, so the walk counts
+/// past that subtree without testing it. The judged total
+/// name-byte bound keeps the token argv far under ARG_MAX
+/// however deep or numerous the entries run.
+fn obscpio_step(
+    request: &BuildRequest,
+    entries: &[ObscpioEntry],
+    extracted: &Path,
+) -> Result<Step, BackendError> {
+    const SCRIPT: &str = "set -eu; \
+        fail() { echo \"debian.obscpio overlay: $1\" >&2; exit 1; }; \
+        archive=$1; shift; \
+        test -f \"$archive\" || fail 'staged archive is not a regular file'; \
+        test ! -L \"$archive\" || fail 'staged archive is a symlink'; \
+        walk() { \
+        mode=$1; shift; missing=0; \
+        for tok in \"$@\"; do \
+        if [ \"$tok\" = u ]; then \
+        if [ \"$missing\" -gt 0 ]; then missing=$((missing - 1)); \
+        else cd .. || fail 'cannot leave a guarded directory'; fi; \
+        continue; fi; \
+        kind=${tok%%:*}; part=${tok#*:}; \
+        if [ \"$missing\" -gt 0 ]; then \
+        if [ \"$kind\" != f ]; then missing=$((missing + 1)); fi; \
+        continue; fi; \
+        test ! -L \"$part\" || { \
+        if [ \"$mode\" = verify ]; then fail \"$PWD/$part is a symlink after extraction\"; \
+        else fail \"$PWD/$part is a symlink\"; fi; }; \
+        if [ \"$kind\" = f ]; then \
+        if [ \"$mode\" = verify ]; then \
+        test -f \"$part\" || fail \"$PWD/$part is not a regular file after extraction\"; \
+        else \
+        test ! -e \"$part\" || test -f \"$part\" \
+        || fail \"$PWD/$part is not a regular file\"; \
+        fi; \
+        else \
+        if [ \"$mode\" = verify ]; then \
+        test -d \"$part\" || fail \"$PWD/$part is not a directory after extraction\"; \
+        else \
+        test ! -e \"$part\" || test -d \"$part\" \
+        || fail \"$PWD/$part is not a directory\"; \
+        fi; \
+        if [ -e \"$part\" ]; then \
+        cd -- \"./$part\" || fail \"$PWD/$part is not a traversable directory\"; \
+        else missing=1; fi; \
+        fi; \
+        done; \
+        }; \
+        walk guard \"$@\"; \
+        command -v cpio >/dev/null 2>&1 || fail 'cpio is not installed in the build root'; \
+        cpio --extract --make-directories --unconditional \
+        --preserve-modification-time --no-absolute-filenames --quiet \
+        < \"$archive\" || fail 'cpio extraction failed'; \
+        walk verify \"$@\"";
+    let archive_path = staged_recipe_dir(request).join("debian.obscpio");
+    let mut args = vec![
+        StepText::literal("-c"),
+        StepText::literal(SCRIPT),
+        StepText::literal("deb-obscpio-overlay"),
+        StepText::root_path(workdir(&archive_path)?),
+    ];
+    args.extend(
+        obscpio_guard_tokens(entries)
+            .into_iter()
+            .map(StepText::literal),
+    );
+    Ok(Step::build(
+        "deb-obscpio-overlay",
+        BuildCommand::new_typed("/bin/sh", args)?,
+    )
+    .with_workdir(workdir(extracted)?))
+}
+
+/// Guard tokens for judged `debian.obscpio` entries: a
+/// depth-first walk of the entries' component trie, one
+/// token per distinct component path — `f:` a judged file,
+/// `d:` a judged directory, `a:` an implied ancestor
+/// directory — with a bare `u` ascend token closing every
+/// directory subtree. The step shell interprets the walk
+/// with `cd`, so guarding costs one short-name test per
+/// distinct component however many entries share it or how
+/// deep the names run, and the token bytes stay a small
+/// multiple of the judged name bytes the declaration bound
+/// caps. Judged entries never carry a component under a
+/// file (the judge refuses that shape), so a file token
+/// has no subtree to emit.
+fn obscpio_guard_tokens(entries: &[ObscpioEntry]) -> Vec<String> {
+    #[derive(Default)]
+    struct Node<'a> {
+        /// `None` is an implied ancestor directory,
+        /// `Some(true)` a judged directory, `Some(false)`
+        /// a judged regular file.
+        explicit: Option<bool>,
+        children: BTreeMap<&'a str, usize>,
+    }
+    let mut nodes = vec![Node::default()];
+    for entry in entries {
+        let mut current = 0;
+        for component in entry.name.split('/') {
+            current = match nodes[current].children.get(component) {
+                Some(&child) => child,
+                None => {
+                    let child = nodes.len();
+                    nodes.push(Node::default());
+                    nodes[current].children.insert(component, child);
+                    child
+                }
+            };
+        }
+        nodes[current].explicit = Some(entry.directory);
+    }
+    enum Action<'a> {
+        Visit(usize, &'a str),
+        Ascend,
+    }
+    let mut tokens = Vec::new();
+    let mut stack: Vec<Action<'_>> = nodes[0]
+        .children
+        .iter()
+        .rev()
+        .map(|(component, &child)| Action::Visit(child, component))
+        .collect();
+    while let Some(action) = stack.pop() {
+        match action {
+            Action::Ascend => tokens.push("u".to_owned()),
+            Action::Visit(node, component) => {
+                let kind = match nodes[node].explicit {
+                    Some(true) => 'd',
+                    Some(false) => 'f',
+                    None => 'a',
+                };
+                tokens.push(format!("{kind}:{component}"));
+                if kind == 'f' {
+                    debug_assert!(nodes[node].children.is_empty());
+                } else {
+                    stack.push(Action::Ascend);
+                    stack.extend(
+                        nodes[node]
+                            .children
+                            .iter()
+                            .rev()
+                            .map(|(component, &child)| Action::Visit(child, component)),
+                    );
+                }
+            }
+        }
+    }
+    tokens
 }
 
 /// The build-script step for the `.dsc` form: source the
@@ -1595,8 +2052,9 @@ fn sbuild_dist(request: &BuildRequest) -> Result<&'static str, BackendError> {
 /// `--no-run-lintian` with the `nocheck` profile when off.
 /// The release stamp refuses: it rewrites an extracted
 /// changelog engine-side, which no sbuild option honours.
-/// A `build.script` and a `debian.control` /
-/// `debian.changelog` overlay refuse the same way.
+/// A `build.script`, a `debian.control` /
+/// `debian.changelog` overlay, and a `debian.obscpio`
+/// overlay refuse the same way.
 fn provider_sbuild_plan(
     backend: &DebBackend,
     request: &BuildRequest,
@@ -1608,10 +2066,10 @@ fn provider_sbuild_plan(
     let dist = sbuild_dist(request)?;
     let packages = provider_local_packages(request, "deb", Some("--extra-package"))?;
     let form = recipe_form(request)?;
-    let (declaration, stamp, build_script, overlays) = match form {
+    let (declaration, stamp, build_script, overlays, obscpio) = match form {
         RecipeForm::Control => {
             let (declaration, overlays) = declare_control(request)?;
-            (declaration, None, false, overlays)
+            (declaration, None, false, overlays, false)
         }
         RecipeForm::Dsc => {
             let declared = declare_dsc(request)?;
@@ -1623,6 +2081,7 @@ fn provider_sbuild_plan(
                 declared.stamp,
                 declared.build_script,
                 Vec::new(),
+                declared.obscpio.is_some(),
             )
         }
     };
@@ -1648,6 +2107,14 @@ fn provider_sbuild_plan(
              provider-owns-root mode: stock moves it over debian/ \
              before the build and sbuild has no equivalent option"
         )));
+    }
+    if obscpio {
+        return Err(BackendError::Unsupported(
+            "deb debian.obscpio overlay cannot be honoured in \
+             provider-owns-root mode: stock unpacks it over debian/ \
+             before the build and sbuild has no equivalent option"
+                .into(),
+        ));
     }
     provider_declaration_check(&declaration, "deb")?;
     let other = request.root_layout().other().to_owned();
@@ -1840,10 +2307,11 @@ impl RecipeBackend for DebBackend {
         validate_dependency_flags(request, self.supported_dependency_flags())?;
         validate_distro_settings(request, &[])?;
         let form = recipe_form(request)?;
-        let (mut declaration, stamp, build_script, include_binaries, overlays) = match form {
+        let (mut declaration, stamp, build_script, include_binaries, overlays, obscpio) = match form
+        {
             RecipeForm::Control => {
                 let (declaration, overlays) = declare_control(request)?;
-                (declaration, None, false, false, overlays)
+                (declaration, None, false, false, overlays, None)
             }
             RecipeForm::Dsc => {
                 let declared = declare_dsc(request)?;
@@ -1853,6 +2321,7 @@ impl RecipeBackend for DebBackend {
                     declared.build_script,
                     declared.include_binaries,
                     Vec::new(),
+                    declared.obscpio,
                 )
             }
         };
@@ -2076,6 +2545,14 @@ impl RecipeBackend for DebBackend {
                     )?,
                 );
                 let mut steps = vec![extract];
+                if let Some(entries) = &obscpio {
+                    // The overlay lands on the extracted
+                    // debian/ base before the stamp judges
+                    // the changelog and before the build, as
+                    // stock unpacks it before recipe
+                    // preparation.
+                    steps.push(obscpio_step(request, entries, &extracted)?);
+                }
                 if let Some(stamp) = &stamp {
                     steps.push(stamp_step(stamp, &extracted)?);
                 }
@@ -3190,14 +3667,610 @@ mod tests {
 
     #[test]
     fn dsc_overlay_siblings_refused() {
-        for overlay in ["debian.obscpio", "debian.tar.bz2"] {
-            let error = dsc_err(DSC, &["hello_1.0.tar.gz", overlay]);
+        // A debian.tar.* overlay beside a .dsc still refuses
+        // naming it; a debian.obscpio that is not a cpio
+        // archive refuses as malformed, never ignored.
+        let error = dsc_err(DSC, &["hello_1.0.tar.gz", "debian.tar.bz2"]);
+        assert!(
+            matches!(&error, BackendError::Unsupported(message)
+                if message.contains("debian.tar.bz2")),
+            "{error}"
+        );
+        let error = dsc_err(DSC, &["hello_1.0.tar.gz", "debian.obscpio"]);
+        assert!(
+            matches!(&error, BackendError::InvalidRecipe(message)
+                if message.contains("debian.obscpio")),
+            "{error}"
+        );
+    }
+
+    /// A newc obscpio fixture: (name, mode, nlink, data)
+    /// entries plus the trailer, built with the same `cpio`
+    /// crate declaration judges with.
+    fn obscpio_bytes(entries: &[(&str, u32, u32, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut bytes = Vec::new();
+        for (index, (name, mode, nlink, data)) in entries.iter().enumerate() {
+            let mut writer = cpio::NewcBuilder::new(name)
+                .ino(index as u32 + 1)
+                .mode(*mode)
+                .nlink(*nlink)
+                .write(&mut bytes, data.len() as u32);
+            writer.write_all(data).unwrap();
+            writer.finish().unwrap();
+        }
+        cpio::newc::trailer(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn obscpio_fixture(bytes: &[u8]) -> (PathBuf, BuildRequest) {
+        let (dir, request) = dsc_fixture(DSC, &["hello_1.0.tar.gz"]);
+        std::fs::write(dir.join("debian.obscpio"), bytes).unwrap();
+        (dir, request)
+    }
+
+    #[test]
+    fn dsc_obscpio_overlay_modelled() {
+        // Stock unpacks a sibling debian.obscpio over the
+        // extracted debian/ tree: the archive is a declared
+        // input, its listing is judged at declaration, and
+        // the plan unpacks it after dpkg-source extraction
+        // and before the build.
+        let bytes = obscpio_bytes(&[
+            ("debian", 0o040755, 2, b""),
+            ("debian/control", 0o100644, 1, b"Source: hello\n"),
+            ("debian/rules", 0o100755, 1, b"#!/usr/bin/make -f\n"),
+            ("./debian/changelog", 0o100644, 1, b"hello (1.0) trixie\n"),
+            ("debian/patches/series", 0o100644, 1, b"fix.patch\n"),
+        ]);
+        let (dir, request) = obscpio_fixture(&bytes);
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        let input_names: Vec<_> = declaration
+            .inputs
+            .iter()
+            .map(|input| input.name.as_str())
+            .collect();
+        assert_eq!(
+            input_names,
+            [
+                "recipe",
+                "source:hello_1.0.tar.gz",
+                "overlay:debian.obscpio"
+            ]
+        );
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let steps = plan.build_steps();
+        let ids: Vec<_> = steps.iter().map(|step| step.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "dpkg-source",
+                "deb-obscpio-overlay",
+                "dpkg-buildpackage",
+                "lintian"
+            ]
+        );
+        assert_eq!(steps[1].effective_workdir().as_str(), "/BUILD/deb-source");
+        let args = steps[1].command.resolved_args("/buildroot").unwrap();
+        assert!(
+            args.contains(&"/buildroot/SOURCES/debian.obscpio".to_owned()),
+            "{args:?}"
+        );
+        // Guard tokens walk the component trie depth-first
+        // in component order: one short token per distinct
+        // component, an ascend closing each directory.
+        for entry in [
+            "d:debian",
+            "f:changelog",
+            "f:control",
+            "a:patches",
+            "f:series",
+            "f:rules",
+            "u",
+        ] {
+            assert!(args.contains(&entry.to_owned()), "{entry}: {args:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        // The crc spelling with a matching checksum declares
+        // the same way.
+        use std::io::Write as _;
+        let data = b"Source: hello\n";
+        let checksum = data.iter().fold(0u32, |sum, byte| sum + u32::from(*byte));
+        let mut bytes = Vec::new();
+        let mut writer = cpio::NewcBuilder::new("debian/control")
+            .ino(1)
+            .mode(0o100644)
+            .nlink(1)
+            .write_crc(&mut bytes, data.len() as u32, checksum);
+        writer.write_all(data).unwrap();
+        writer.finish().unwrap();
+        cpio::newc::trailer(&mut bytes).unwrap();
+        let (dir, request) = obscpio_fixture(&bytes);
+        assert!(DebBackend::new().declare(&request).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+
+        // The overlay lands before the release stamp judges
+        // the changelog and before a build.script replaces
+        // the build command.
+        let stamped = DSC.replace(
+            "Build-Depends: debhelper-compat (= 13)\n",
+            "Build-Depends: debhelper-compat (= 13)\nOBS-DCH-RELEASE: 1\n",
+        );
+        let (dir, request) = dsc_fixture(&stamped, &["hello_1.0.tar.gz", "build.script"]);
+        std::fs::write(
+            dir.join("debian.obscpio"),
+            obscpio_bytes(&[("debian/changelog", 0o100644, 1, b"hello (1.0) trixie\n")]),
+        )
+        .unwrap();
+        let request = request.with_release("6.1").unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let ids: Vec<_> = plan
+            .build_steps()
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "dpkg-source",
+                "deb-obscpio-overlay",
+                "deb-release-stamp",
+                "build-script",
+                "lintian"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Provider-owns-root refuses the overlay: sbuild
+        // would build the debian-in-archive base without it.
+        let (dir, request) = obscpio_fixture(&obscpio_bytes(&[(
+            "debian/control",
+            0o100644,
+            1,
+            b"Source: hello\n",
+        )]));
+        let error = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::ProviderOwnsRoot))
+            .unwrap_err();
+        assert!(error.to_string().contains("debian.obscpio"), "{error}");
+        assert!(error.to_string().contains("provider-owns-root"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dsc_obscpio_listing_refusals() {
+        // Traversal, absolute, outside-debian/, link, device,
+        // fifo, duplicate, conflicting, and unusable-mode
+        // entries refuse naming the entry or construct; an
+        // archive with no regular file, no trailer, trailing
+        // content, or a crc mismatch refuses as malformed.
+        let file = 0o100644;
+        let dir_mode = 0o040755;
+        let cases: Vec<(Vec<u8>, &str)> = vec![
+            (
+                obscpio_bytes(&[("../evil", file, 1, b"x")]),
+                "component-clean",
+            ),
+            (
+                obscpio_bytes(&[("debian/../evil", file, 1, b"x")]),
+                "component-clean",
+            ),
+            (
+                obscpio_bytes(&[("/debian/control", file, 1, b"x")]),
+                "component-clean",
+            ),
+            (
+                obscpio_bytes(&[("control", file, 1, b"x")]),
+                "outside debian/",
+            ),
+            (
+                obscpio_bytes(&[("foo/control", file, 1, b"x")]),
+                "outside debian/",
+            ),
+            (
+                obscpio_bytes(&[("debian/control", 0o120777, 1, b"/etc/passwd")]),
+                "symlink",
+            ),
+            (
+                obscpio_bytes(&[("debian/control", file, 2, b"x")]),
+                "hardlink",
+            ),
+            (
+                obscpio_bytes(&[("debian/control", 0o010644, 1, b"")]),
+                "only regular files",
+            ),
+            (
+                obscpio_bytes(&[("debian/control", 0o020644, 1, b"")]),
+                "only regular files",
+            ),
+            (
+                obscpio_bytes(&[("debian/control", 0o060644, 1, b"")]),
+                "only regular files",
+            ),
+            (
+                obscpio_bytes(&[("debian/control", 0o140755, 1, b"")]),
+                "only regular files",
+            ),
+            (
+                obscpio_bytes(&[
+                    ("debian/control", file, 1, b"x"),
+                    ("./debian/control", file, 1, b"y"),
+                ]),
+                "duplicates",
+            ),
+            (
+                obscpio_bytes(&[
+                    ("debian/patches", file, 1, b"x"),
+                    ("debian/patches/series", file, 1, b"y"),
+                ]),
+                "needs",
+            ),
+            (
+                obscpio_bytes(&[
+                    ("debian/patches/series", file, 1, b"y"),
+                    ("debian/patches", file, 1, b"x"),
+                ]),
+                "where earlier entries need a directory",
+            ),
+            (
+                obscpio_bytes(&[("debian", file, 1, b"x")]),
+                "naming debian itself",
+            ),
+            (
+                obscpio_bytes(&[("debian/rules", 0o104755, 1, b"x")]),
+                "not usable",
+            ),
+            (
+                obscpio_bytes(&[("debian/control", 0o100000, 1, b"x")]),
+                "not usable",
+            ),
+            (
+                obscpio_bytes(&[("debian", dir_mode, 2, b"")]),
+                "no regular file",
+            ),
+            (Vec::new(), "not a newc/crc cpio"),
+        ];
+        for (bytes, needle) in cases {
+            let (dir, request) = obscpio_fixture(&bytes);
+            let error = DebBackend::new().declare(&request).unwrap_err();
             assert!(
-                matches!(&error, BackendError::Unsupported(message)
-                    if message.contains(overlay)),
-                "{overlay}: {error}"
+                error.to_string().contains("debian.obscpio") && error.to_string().contains(needle),
+                "{needle}: {error}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        // No trailer: the archive ends after the entry.
+        let mut bytes = obscpio_bytes(&[("debian/control", file, 1, b"x")]);
+        bytes.truncate(bytes.len() - 124);
+        let (dir, request) = obscpio_fixture(&bytes);
+        let error = DebBackend::new().declare(&request).unwrap_err();
+        assert!(error.to_string().contains("debian.obscpio"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+        // Content after the trailer refuses; zero padding
+        // after it is the stock block padding and stands.
+        let mut bytes = obscpio_bytes(&[("debian/control", file, 1, b"x")]);
+        bytes.extend_from_slice(b"junk");
+        let (dir, request) = obscpio_fixture(&bytes);
+        let error = DebBackend::new().declare(&request).unwrap_err();
+        assert!(error.to_string().contains("trailer"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+        let mut bytes = obscpio_bytes(&[("debian/control", file, 1, b"x")]);
+        bytes.extend_from_slice(&[0u8; 512]);
+        let (dir, request) = obscpio_fixture(&bytes);
+        assert!(DebBackend::new().declare(&request).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+        // A crc checksum mismatch refuses.
+        use std::io::Write as _;
+        let mut bytes = Vec::new();
+        let mut writer = cpio::NewcBuilder::new("debian/control")
+            .ino(1)
+            .mode(file)
+            .nlink(1)
+            .write_crc(&mut bytes, 1, 999);
+        writer.write_all(b"x").unwrap();
+        writer.finish().unwrap();
+        cpio::newc::trailer(&mut bytes).unwrap();
+        let (dir, request) = obscpio_fixture(&bytes);
+        let error = DebBackend::new().declare(&request).unwrap_err();
+        assert!(error.to_string().contains("checksum"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dsc_obscpio_deep_names_judged() {
+        // Deep names near the 4096-byte cap, each under its
+        // own subtree so no ancestor is shared: judging cost
+        // and stored state stay linear in the archive's name
+        // bytes, never quadratic in name depth. An explicit
+        // directory over a deep implied ancestor still
+        // stands after its contents.
+        let deep = "a/".repeat(1900);
+        let mut owned: Vec<(String, u32, u32, &[u8])> = (0..32)
+            .map(|index| {
+                (
+                    format!("debian/d{index}/{deep}control"),
+                    0o100644,
+                    1,
+                    &b"x"[..],
+                )
+            })
+            .collect();
+        owned.push((
+            format!("debian/d0/{}a", "a/".repeat(1899)),
+            0o040755,
+            2,
+            b"",
+        ));
+        let entries: Vec<(&str, u32, u32, &[u8])> = owned
+            .iter()
+            .map(|(name, mode, nlink, data)| (name.as_str(), *mode, *nlink, *data))
+            .collect();
+        let (dir, request) = obscpio_fixture(&obscpio_bytes(&entries));
+        assert!(DebBackend::new().declare(&request).is_ok());
+        // The plan guard walks each distinct ancestor once
+        // with short component tokens, never the judged
+        // names themselves: 60865 distinct components plus
+        // one ascend per directory/ancestor node, every
+        // token component-sized, total argv a small multiple
+        // of the judged name bytes and far under ARG_MAX.
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let step = &plan.build_steps()[1];
+        assert_eq!(step.id, "deb-obscpio-overlay");
+        let mut args = step.command.resolved_args("/").unwrap();
+        let archive_at = args
+            .iter()
+            .position(|arg| arg.ends_with("debian.obscpio"))
+            .unwrap();
+        let tokens = &args[archive_at + 1..];
+        assert_eq!(tokens.len(), 121_698, "guard token count");
+        assert!(
+            tokens.iter().all(|token| token.len() <= 257),
+            "guard tokens are single components"
+        );
+        let argv_bytes: usize = args.iter().map(|arg| arg.len() + 1).sum();
+        assert!(argv_bytes < 512 * 1024, "guard argv is {argv_bytes} bytes");
+        // The guard itself completes over the deep shape:
+        // with no cpio on PATH the step reaches the
+        // named-tool refusal, so every guard check passed
+        // against a base tree carrying only `debian/`.
+        #[cfg(unix)]
+        {
+            let archive = dir.join("debian.obscpio");
+            for arg in &mut args {
+                if arg.ends_with("debian.obscpio") {
+                    *arg = archive.to_string_lossy().into_owned();
+                }
+            }
+            let tree = dir.join("deep-tree");
+            std::fs::create_dir_all(tree.join("debian")).unwrap();
+            let output = std::process::Command::new("/bin/sh")
+                .args(&args)
+                .env("PATH", "/nonexistent")
+                .current_dir(&tree)
+                .output()
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("cpio is not installed"),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+
+        // The same deep shape past the total judged
+        // name-byte bound refuses naming the bound instead
+        // of reaching the plan step with argv past ARG_MAX.
+        let owned: Vec<(String, u32, u32, &[u8])> = (0..40)
+            .map(|index| {
+                (
+                    format!("debian/d{index}/{deep}control"),
+                    0o100644,
+                    1,
+                    &b"x"[..],
+                )
+            })
+            .collect();
+        let entries: Vec<(&str, u32, u32, &[u8])> = owned
+            .iter()
+            .map(|(name, mode, nlink, data)| (name.as_str(), *mode, *nlink, *data))
+            .collect();
+        let (dir, request) = obscpio_fixture(&obscpio_bytes(&entries));
+        let error = DebBackend::new().declare(&request).unwrap_err();
+        assert!(
+            error.to_string().contains("131072") && error.to_string().contains("name"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn obscpio_overlay_destination_guarded() {
+        // The overlay replaces regular base files and creates
+        // missing ones, but never writes through a destination
+        // or ancestor symlink, a file where a directory is
+        // needed, or a directory where a file lands: the step
+        // refuses and the outside tree is untouched. The step
+        // argv is captured from a plan, then run against each
+        // extracted-tree shape with the staged archive path
+        // rewritten to the fixture archive.
+        let bytes = obscpio_bytes(&[
+            ("debian", 0o040755, 2, b""),
+            ("debian/control", 0o100644, 1, b"overlay control\n"),
+            ("debian/rules", 0o100755, 1, b"#!/usr/bin/make -f\n"),
+            ("debian/patches/series", 0o100644, 1, b"fix.patch\n"),
+        ]);
+        let (dir, request) = obscpio_fixture(&bytes);
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let step = &plan.build_steps()[1];
+        assert_eq!(step.id, "deb-obscpio-overlay");
+        let mut args = step.command.resolved_args("/").unwrap();
+        let archive = dir.join("debian.obscpio");
+        for arg in &mut args {
+            if arg.ends_with("debian.obscpio") {
+                *arg = archive.to_string_lossy().into_owned();
+            }
+        }
+        let run = |tree: &Path| {
+            std::process::Command::new("/bin/sh")
+                .args(&args)
+                .current_dir(tree)
+                .output()
+                .unwrap()
+        };
+        let tree = |name: &str| {
+            let tree = dir.join(name);
+            std::fs::create_dir_all(tree.join("debian")).unwrap();
+            tree
+        };
+        // Regular base file replaced, missing subtree created.
+        // Extraction needs the root's cpio; without it the
+        // guard cases below still judge, and this case is
+        // the named-tool refusal instead.
+        let base = tree("base");
+        std::fs::write(base.join("debian/control"), "base control\n").unwrap();
+        let output = run(&base);
+        if std::process::Command::new("cpio")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(base.join("debian/control")).unwrap(),
+                "overlay control\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(base.join("debian/patches/series")).unwrap(),
+                "fix.patch\n"
+            );
+            use std::os::unix::fs::PermissionsExt as _;
+            let rules_mode = std::fs::metadata(base.join("debian/rules"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert!(rules_mode & 0o100 != 0, "{rules_mode:o}");
+        } else {
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("cpio is not installed"),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        // Destination symlink to an outside file.
+        let linked = tree("linked");
+        std::fs::write(dir.join("outside"), "outside\n").unwrap();
+        std::os::unix::fs::symlink("../../outside", linked.join("debian/control")).unwrap();
+        assert!(!run(&linked).status.success());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("outside")).unwrap(),
+            "outside\n"
+        );
+        // Ancestor symlink to an outside directory.
+        let ancestor = tree("ancestor");
+        std::fs::create_dir(dir.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink("../../elsewhere", ancestor.join("debian/patches")).unwrap();
+        assert!(!run(&ancestor).status.success());
+        assert!(!dir.join("elsewhere/series").exists());
+        // Directory where a file lands, file where a
+        // directory is needed.
+        let conflict = tree("conflict");
+        std::fs::create_dir(conflict.join("debian/control")).unwrap();
+        assert!(!run(&conflict).status.success());
+        let conflict = tree("conflict-file");
+        std::fs::write(conflict.join("debian/patches"), "file\n").unwrap();
+        assert!(!run(&conflict).status.success());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn obscpio_overlay_dash_component_guarded() {
+        // A judged `-` component is an ordinary directory
+        // name, never the shell's OLDPWD shorthand, and the
+        // guard walk never resolves a component through
+        // CDPATH: with a hostile CDPATH naming a lookalike
+        // tree, extraction lands in the extracted tree
+        // whether `debian/-/` already exists there or not,
+        // and nothing is written outside it.
+        let bytes = obscpio_bytes(&[
+            ("debian", 0o040755, 2, b""),
+            ("debian/-", 0o040755, 2, b""),
+            ("debian/-/control", 0o100644, 1, b"overlay control\n"),
+        ]);
+        let (dir, request) = obscpio_fixture(&bytes);
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let step = &plan.build_steps()[1];
+        assert_eq!(step.id, "deb-obscpio-overlay");
+        let mut args = step.command.resolved_args("/").unwrap();
+        let archive = dir.join("debian.obscpio");
+        for arg in &mut args {
+            if arg.ends_with("debian.obscpio") {
+                *arg = archive.to_string_lossy().into_owned();
+            }
+        }
+        let evil = dir.join("evil");
+        std::fs::create_dir_all(evil.join("debian/-")).unwrap();
+        let run = |tree: &Path| {
+            std::process::Command::new("/bin/sh")
+                .args(&args)
+                .env("CDPATH", &evil)
+                .env_remove("OLDPWD")
+                .current_dir(tree)
+                .output()
+                .unwrap()
+        };
+        let cpio_present = std::process::Command::new("cpio")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        for (name, present) in [("dash-present", true), ("dash-absent", false)] {
+            let parent = dir.join(name);
+            let tree = parent.join("tree");
+            std::fs::create_dir_all(tree.join("debian")).unwrap();
+            if present {
+                std::fs::create_dir(tree.join("debian/-")).unwrap();
+            }
+            let output = run(&tree);
+            if cpio_present {
+                assert!(
+                    output.status.success(),
+                    "{name}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(
+                    std::fs::read_to_string(tree.join("debian/-/control")).unwrap(),
+                    "overlay control\n",
+                    "{name}"
+                );
+                assert!(!parent.join("debian").exists(), "{name}");
+                assert!(!evil.join("debian/-/control").exists(), "{name}");
+            } else {
+                assert!(!output.status.success(), "{name}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("cpio is not installed"),
+                    "{name}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

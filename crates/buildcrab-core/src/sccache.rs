@@ -22,6 +22,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::archive_names::{ArchiveNameConflict, ArchiveNameIndex, MAX_ARCHIVE_NAME_COMPONENTS};
 use crate::backend::{
     BackendError, BuildCommand, BuildPlan, ConfigFile, Declaration, Dependency, posix_path,
 };
@@ -462,8 +463,9 @@ fn validate_no_collision(
 /// is a regular file or directory under a component-clean
 /// relative name, with usable modes, no duplicate or
 /// conflicting names, no sparse encoding, bounded total
-/// size and entry count, and a type marker (when present)
-/// naming sccache. Link, device, fifo, and other entry
+/// size, entry count, and distinct name components, and a
+/// type marker (when present) naming sccache. Link, device,
+/// fifo, and other entry
 /// types, absolute or `..` names, the reserved sentinel and
 /// names-scratch names inside the cache directory, and
 /// non-tar/compressed content refuse naming the entry — the
@@ -526,9 +528,12 @@ pub fn validate_archive(path: &Path) -> Result<(), BackendError> {
             .and_then(|rest| rest.strip_prefix('/'))
             .unwrap_or(path)
     });
-    // true = explicit entry, false = implied ancestor dir.
-    let mut seen: std::collections::BTreeMap<PathBuf, Option<bool>> =
-        std::collections::BTreeMap::new();
+    // Duplicate/conflict index over entry names: one trie
+    // node per distinct component path, so judging deep
+    // names stays linear in the archive's name bytes, and
+    // the shared distinct-component bound keeps the index
+    // state bounded however deep or numerous the names run.
+    let mut seen = ArchiveNameIndex::new();
     let mut total_size: u64 = 0;
     let mut count: usize = 0;
     for entry in entries {
@@ -661,34 +666,36 @@ pub fn validate_archive(path: &Path) -> Result<(), BackendError> {
             // Order-symmetric conflicts: a name already seen,
             // a file where an earlier entry needed a directory
             // (implied ancestors are recorded), or an entry
-            // under an earlier file all refuse.
-            match seen.get(&normalised) {
-                // Explicit directory after its contents is
-                // ordinary tar shape; anything else repeating
-                // a name refuses.
-                Some(None) if kind.is_dir() => {}
-                Some(_) => {
-                    return Err(BackendError::Unsupported(format!(
-                        "sccache store archive {path:?} entry {entry_path:?} repeats a name"
-                    )));
-                }
-                None => {}
-            }
-            let mut ancestor = normalised.parent();
-            while let Some(parent) = ancestor {
-                if parent.as_os_str().is_empty() {
-                    break;
-                }
-                if seen.get(parent) == Some(&Some(false)) {
+            // under an earlier file all refuse. Explicit
+            // directory after its contents is ordinary tar
+            // shape and stands.
+            let components: Vec<&[u8]> = normalised
+                .components()
+                .map(|component| component.as_os_str().as_encoded_bytes())
+                .collect();
+            match seen.record(&components, kind.is_dir()) {
+                Ok(()) => {}
+                Err(ArchiveNameConflict::UnderFile { depth }) => {
+                    let parent: PathBuf = normalised.components().take(depth).collect();
                     return Err(BackendError::Unsupported(format!(
                         "sccache store archive {path:?} entry {entry_path:?} \
                          sits under file entry {parent:?}"
                     )));
                 }
-                seen.entry(parent.to_owned()).or_insert(None);
-                ancestor = parent.parent();
+                Err(
+                    ArchiveNameConflict::Duplicate | ArchiveNameConflict::FileWhereDirectoryNeeded,
+                ) => {
+                    return Err(BackendError::Unsupported(format!(
+                        "sccache store archive {path:?} entry {entry_path:?} repeats a name"
+                    )));
+                }
+                Err(ArchiveNameConflict::ComponentBoundExceeded) => {
+                    return Err(BackendError::Unsupported(format!(
+                        "sccache store archive {path:?} entry names carry over \
+                         {MAX_ARCHIVE_NAME_COMPONENTS} distinct name components"
+                    )));
+                }
             }
-            seen.insert(normalised.clone(), Some(kind.is_dir()));
         }
         if reserved_names
             .iter()
@@ -1366,6 +1373,67 @@ mod tests {
         builder.append_data(&mut header, "sub", &b""[..]).unwrap();
         builder.finish().unwrap();
         assert!(validate_archive(&path).is_err());
+    }
+
+    #[test]
+    fn archive_validation_deep_names() {
+        // Deep names near the 1024-byte cap sharing one
+        // ancestor chain: judging cost stays linear in the
+        // archive's name bytes, never quadratic in name
+        // depth. An explicit directory over a deep implied
+        // ancestor still stands after its contents.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deep.tar");
+        let deep = "a/".repeat(499) + "a";
+        let file = std::fs::File::create(&path).unwrap();
+        let mut builder = tar::Builder::new(file);
+        for index in 0..256 {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(1);
+            header.set_mode(0o644);
+            builder
+                .append_data(&mut header, format!("{deep}/f{index}"), &b"x"[..])
+                .unwrap();
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o755);
+        builder.append_data(&mut header, &deep, &b""[..]).unwrap();
+        builder.finish().unwrap();
+        validate_archive(&path).unwrap();
+    }
+
+    #[test]
+    fn archive_validation_component_bound() {
+        // Distinct component paths past the shared
+        // archive-name bound refuse naming the bound: each
+        // entry carries 502 components under its own subtree,
+        // so 600 entries need 301200 distinct component
+        // paths, past the 262144 bound that keeps the
+        // judging index state bounded however deep or
+        // numerous the names run.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bound.tar");
+        let deep = "a/".repeat(499) + "a";
+        let file = std::fs::File::create(&path).unwrap();
+        let mut builder = tar::Builder::new(file);
+        for index in 0..600 {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(1);
+            header.set_mode(0o644);
+            builder
+                .append_data(&mut header, format!("d{index}/{deep}/f"), &b"x"[..])
+                .unwrap();
+        }
+        builder.finish().unwrap();
+        let error = validate_archive(&path).unwrap_err();
+        assert!(
+            error.to_string().contains("262144") && error.to_string().contains("component"),
+            "{error}"
+        );
     }
 
     #[test]

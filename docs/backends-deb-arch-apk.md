@@ -295,10 +295,22 @@ the checksum lists agreeing as sets, in the unsigned or
 PGP-clearsigned spelling (signature markers judged as
 whole lines), and a quilt `DEBTRANSFORM-FILES` adds
 `--source-option=--include-binaries` to the source rebuild
-as stock does. Other source formats, a `.dsc` without
-`Package-List`, other `DEBTRANSFORM*` fields, and sibling
-`debian.*` debtransform/overlay files beside a `.dsc` are
-`Unsupported` naming the construct, never approximated.
+as stock does. A sibling `debian.obscpio` beside a `.dsc`
+is the stock overlay archive: declaration judges its
+listing (newc/crc entries under `debian/` only, regular
+files and directories with usable modes, no traversal,
+link, device, duplicate, or conflicting entries, bounded
+size, count, and total judged name bytes, crc checksums
+verified, no content after the trailer) and the plan
+unpacks it over the extracted `debian/` tree with the
+root's `cpio` before the stamp and the build, guarding
+each distinct ancestor and destination once against a
+symlink or type conflict in the base tree and verifying
+each judged entry afterwards. Other source formats, a `.dsc`
+without `Package-List`, other `DEBTRANSFORM*` fields, and
+every other sibling `debian.*` debtransform/overlay file
+beside a `.dsc` are `Unsupported` naming the construct,
+never approximated.
 Beside `debian/control`, a sibling `debian.control` /
 `debian.changelog` is the stock overlay: declaration reads
 the overlay control and the plan moves both over `debian/`
@@ -415,10 +427,11 @@ the wrapper plans.
   (checks on runs lintian, as in the prepared-root plan).
   The `OBS-DCH-RELEASE: 1` release stamp refuses: the
   changelog rewrite is engine-side staging with no sbuild
-  equivalent. A `build.script` beside a `.dsc` and a
-  `debian.control` / `debian.changelog` overlay refuse the
-  same way: sbuild neither sources the script nor moves the
-  overlay over `debian/`.
+  equivalent. A `build.script` beside a `.dsc`, a
+  `debian.control` / `debian.changelog` overlay, and a
+  `debian.obscpio` overlay refuse the same way: sbuild
+  neither sources the script nor applies the overlay over
+  `debian/`.
 - Arch: `mkarchroot` creates the pristine chroot at
   `arch-chroot/root` under the layout build directory with
   `base-devel`, then `makechrootpkg -c -r arch-chroot`

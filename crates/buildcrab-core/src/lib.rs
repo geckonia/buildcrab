@@ -5,6 +5,7 @@
 //! root, and return artifacts. No VM or chroot options exist; see
 //! `docs/design.md` for what is to be implemented and what is left behind.
 
+pub(crate) mod archive_names;
 pub mod artifacts;
 pub mod backend;
 pub mod contract;
@@ -15,6 +16,7 @@ pub(crate) mod paths;
 pub mod runner;
 pub mod sccache;
 
+pub use archive_names::{ArchiveNameConflict, ArchiveNameIndex, MAX_ARCHIVE_NAME_COMPONENTS};
 pub use contract::Stage;
 pub use paths::{
     copy_file_masked, create_dir_all_caller, create_dir_all_leaf_pinned,

@@ -1,11 +1,13 @@
 # Live end-to-end harness
 
 Suite that builds real recipes with each format's official
-builder inside a podman container, over a root prepared by
-`buildcrab-core`, and returns artifacts through artifact collection.
-Fixture e2e (`crates/buildcrab/tests/fixture_e2e.rs`) runs in
-the unit gate: generated payloads per backend, detect/declare/
-plan, no containers or network.
+builder under the deployment executor: the binary running
+as root inside a per-backend podman container, driving
+`buildcrab_core::engine::run` with `RootExecutor` over a
+prepared root. Fixture e2e
+(`crates/buildcrab/tests/fixture_e2e.rs`) runs in the unit
+gate: generated payloads per backend, detect/declare/plan,
+no containers or network.
 
 Corpus runs weekly in CI and on demand (`e2e-full`), locally
 with `scripts/e2e-live.sh`. It is integration evidence only.
@@ -25,79 +27,122 @@ before anything runs: an unknown, partial or duplicated name
 fails closed, so a renamed test cannot silently drop a
 backend from the corpus.
 
-Requirements: podman, `sudo`, and `unshare` on `PATH`; network access the first time each
-backend image is prepared. Builds themselves run with
-`--network=none`, as the `abuild` user (uid/gid 1000) in the prepared
-root, which is bind-mounted at `/buildroot`. Sources are staged at
-`/buildroot/home/abuild/src`; builders write to
-`/buildroot/home/abuild/out` unless the format's tool owns its output
-location. `BUILDCRAB_E2E_KEEP=1` keeps the per-case root (sources,
-`out/build.log`, artifacts) after the run instead of deleting it.
+Requirements: an x86_64 Linux host with podman, `sudo`, and
+`unshare` on `PATH`; network access the first time each
+backend image is prepared. The script builds the test binary
+and the buildcrab helper binary as static-pie release
+binaries, because both execute inside backend containers
+whose libc differs from the host's, and hands them to the
+harness through `BUILDCRAB_E2E_TEST_BINARY` and
+`BUILDCRAB_E2E_HELPER_BINARY`. `BUILDCRAB_E2E_KEEP=1` keeps
+the per-case directory (prepared root, sources, staged deps,
+`out/build.log`, `out/verdict.json`) after the run instead
+of deleting it.
 
 ## What a case proves
 
 Per case, in order:
 
-1. `prepare_root` prepares the root (directories, engine files,
-   `abuild` account).
-2. The recipe is detected through the core registry with every
-   backend registered, and `declare` must name the expected output
-   (apk declaration is unsupported by design and asserted as such).
-3. The backend plan's build steps run inside the container
-   through `run_container` (typed argv, no shell, no network),
-   with the step environment and workdir; output is captured to
-   `out/build.log`. The rpm case also stages the topdir from the
-   backend's staging plan. The harness runs corpus build
-   commands as the build user and, outside the isolated apk
-   install case, runs no install step (see gaps).
-4. `artifacts::collect` collects the declared globs from the root.
-   Collected file names must match the declaration: exact name
-   and version where the declaration is exact, wildcard name
-   for placeholder outputs (the apk public key). Artifacts
-   must be non-empty.
-5. Where the format has a metadata query tool, the artifact's own
-   metadata (name, version, arch) is read back inside the container
-   and must match the declaration.
-6. A deliberately broken recipe per backend must fail closed:
-   non-zero builder exit, the failure marker in the log, and
-   artifact collection failing with no match. No artifact is
-   reported for a failed build.
+1. The backend image is built from its `Containerfile`
+   (layer-cached; `BUILDCRAB_E2E_IMAGE_<BACKEND>` overrides
+   it as-is). Inside a privileged, network-less container
+   running as root, a prep script copies the image rootfs
+   into the prepared root at `/buildroot`, seeds the
+   `abuild` build user (uid/gid 399), asserts the staged
+   dependency payload is absent from the root, and builds
+   the dependency package(s) into `/deps-src` with the
+   image's own packaging tools.
+2. The container root's supplementary groups are dropped
+   through the buildcrab identity helper
+   (`setgroups([])`, `setgid`, `setuid`, verified), then
+   the engine runs the claimed tuple for the backend:
+   detection by recipe, root install steps against the
+   prepared root, build steps chrooted into it at the step
+   identity.
+3. Assertions target the verdict: backend, outcome, stage
+   results (`init`/`install` succeeded; `build`/`artifacts`
+   by case shape), manifest completeness, and the exact
+   artifact name set with nonzero sizes. The build log must
+   carry the install scriptlet's root identity line and the
+   build step's identity line, each ending the log line
+   exactly so a supplementary group list cannot pass.
+4. Where the format has a metadata query tool, the primary
+   artifact's own metadata (name, version, arch) is read
+   back inside the container. The primary artifact's owner
+   is the build user in every claimed plan shape.
+5. A deliberately broken recipe per backend fails closed:
+   install succeeds, the build stage fails with the failure
+   marker in the log, artifacts are skipped, and the
+   manifest is the incomplete partial set.
+
+The prepared root comes from the backend image, the
+preinstall-root shape; the staged dependency payload is
+not image-preinstalled and reaches the root only through
+the plan's install steps, and the recipe build requires
+it. Full closure installation is dual-run evidence for the
+claimed entries (see `design.md`); the corpus proves the
+deployment executor's install-then-build plan per claimed
+backend.
 
 ## Images
 
 One derived image per backend, built from
-`crates/buildcrab/tests/e2e-corpus/<backend>/Containerfile` when
-absent and cached as `localhost/buildcrab-e2e-<backend>:latest`.
-The base is the format's home distribution; the image adds only the
-official builder and the build dependencies the corpus declares.
-Install plans exist for deb, Arch, and rpm and the engine executes
-them, but the harness does not drive install steps, so the image
-preinstalls the dependencies. `BUILDCRAB_E2E_IMAGE_<BACKEND>`
-overrides the image for a run (the override is used as-is, never
-rebuilt).
+`crates/buildcrab/tests/e2e-corpus/<backend>/Containerfile`
+and cached as `localhost/buildcrab-e2e-<backend>:latest`.
+The base is the claimed distro; the image adds the official
+builder and the tools the prep script packages the staged
+dependency with.
 
 ## Corpus
 
-Small real packages: one payload file, real recipe format, official
-builder, real artifact metadata. The corpus proves the engine path
-per format; it is not the dual-run corpus that claims a format as
-supported (see `design.md`).
+Small real packages: one payload file, real recipe format,
+official builder, real artifact metadata, one staged
+dependency payload per case. Every case builds for a
+claimed entry; a unit test pins the case tuples to the
+claimed entries and requires a case per claimed backend.
 
-| Backend | Builder argv (backend) | Image base | Good case | Broken case |
+| Backend | Claimed tuple | Image base | Good case | Broken case |
 |---|---|---|---|---|
-| rpm | `rpmbuild -ba --target x86_64` | openSUSE Tumbleweed + `rpm-build` | `buildcrab-e2e-hello-1.2.3-1.noarch.rpm` + `.src.rpm`, metadata via `rpm -qp` | `%install` exits 3 |
-| deb | `dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes` (`.dsc` form: `dpkg-source --extract` first) | Ubuntu 24.04 + `build-essential`, `dpkg-dev`, `debhelper` | `buildcrab-e2e-hello_1.2.3_all.deb` from both `debian/control` and `.dsc`+tarball fixtures, metadata via `dpkg-deb --field` | `dh` build override exits 3 |
-| arch | `makepkg --config ../makepkg.conf --skippgpcheck -so`/`-ef`/`-ef --allsource` (`-p PKGBUILD.buildcrab-stamped` when stamped), artifacts under `ARCHPKGS/` | Arch Linux + `base-devel` | `buildcrab-e2e-hello-1.2.3-1-any.pkg.tar.zst`, plus the release-stamped `buildcrab-e2e-hello-1.2.3-6.1-any.pkg.tar.zst`, metadata via `.PKGINFO` | `build()` exits 3 |
-| apk | `abuild-keygen -a -n`, then `abuild -m`; isolated install case runs `apk --root <root> add` batches | Alpine + `alpine-sdk` | `buildcrab-e2e-hello-1.2.3-r0.apk`, metadata via `.PKGINFO`; staged makedepends verified inside the build root and absent outside it | `build()` exits 3 |
-| flatpak | `flatpak-builder` + `flatpak build-bundle` | Ubuntu 24.04 + `flatpak-builder`, Freedesktop 24.08 runtime/SDK | `org.buildcrab.E2eHello-1.2.3.flatpak` under `OTHER/` | module build exits 3 |
+| rpm | `openSUSE:Factory` x86_64 | openSUSE Tumbleweed + `rpm-build`, `rpmlint` | binary rpm + srpm + `rpmlint.log`, metadata via `rpm -qp` | `%install` exits 3 |
+| deb | `debian` 13 x86_64 | Debian 13 + `build-essential`, `dpkg-dev`, `debhelper`, `fakeroot` | `.deb` + `.changes` + `.buildinfo` from `debian/control`, `.dsc`+tarball, and stamped `.dsc` fixtures, metadata via `dpkg-deb --field` | `dh` build override exits 3 |
+| arch | `archlinux` x86_64 | Arch Linux + `base-devel` | `.pkg.tar.zst`, plus the release-stamped pkgrel, metadata via `.PKGINFO` | `build()` exits 3 |
+| apk | `alpine` 3.20 x86_64, declaration-less | Alpine 3.20 + `alpine-sdk` | `.apk` + `APKINDEX.tar.gz` + ephemeral public key, metadata via `.PKGINFO` | `build()` exits 3 |
+| flatpak | `org.freedesktop.Platform` 24.08 x86_64, rpm closure | Ubuntu 24.04 + `flatpak-builder`, `rpm`, `python3`, Freedesktop 24.08 runtime/SDK | `.flatpak` bundle under `OTHER/` | module build exits 3 |
 
-The flatpak image carries the Freedesktop runtime/SDK, so its
-first preparation downloads both.
+Identity by backend: install steps run as root; rpm, deb,
+arch, and apk builds run as the build user (uid/gid 399,
+empty supplementary groups). The flatpak closure shape
+runs `flatpak-builder` as root with the no-userns bwrap
+shim — the kernel refuses user namespaces to a chrooted
+process — so the module identity is root with empty
+supplementary groups, and `flatpak build-bundle` runs as
+the build user and owns the bundle. The flatpak image
+carries the Freedesktop runtime/SDK; prep harvests them
+into the staged tarball packages, the root copy excludes
+`var/lib/flatpak`, and the install steps unpack the
+runtime/SDK into the root, so its first preparation
+downloads both.
 
-## Isolation proof
+## Executor shapes
 
+`RootExecutor` is the deployment executor: the binary runs
+as root inside the per-build container or Pod, install
+steps run as root against the prepared root, and build
+steps chroot into it at the step identity, dropping
+through the helper sequence `setgroups([])`, `setgid`,
+`setuid` with empty supplementary groups and the target
+uid/gid verified before exec; a denied sequence refuses
+Unsupported naming the construct, never inheriting groups.
+`engine_setgroups_drop_and_denial` proves both paths
+against the real binary. Identity switching is Linux-only:
+other Unix platforms run exact-identity steps only and
+refuse a differing identity Unsupported, and non-Unix
+platforms refuse every step Unsupported.
+
+The per-step container executor is a library and test
+shape only and carries no deployment claim.
 `container_isolation_proof` runs adversarial recipe code in
-the runner shape and asserts outcomes: loopback-only network,
+that shape and asserts outcomes: loopback-only network,
 host filesystem/processes/shared memory unreachable (the
 root's `proc`/`sys` are empty directories, shared memory a
 private bounded tmpfs, `dev/pts` a fresh devpts), zero
@@ -105,92 +150,20 @@ capabilities, `no-new-privileges`, setuid/setgroups/mount
 refused, read-only image rootfs, pids and memory limits
 enforced, and the prepared root writable on an
 SELinux-enforcing host through the runner's shared relabel
-with no harness `chcon`. Both proof cases run in the corpus.
+with no harness `chcon`. `container_nested_userns_proof`
+proves flatpak bubblewrap's declared nested-userns step
+shape in that executor, and the undeclared refusal on an
+SELinux-enforcing host.
 
-## Gaps the corpus pins
+## Notes
 
-Each gap has a case or an explicit harness step pinning it.
-
-- **flatpak bubblewrap.** `flatpak-builder` sandboxes modules with
-  bwrap. The builder step declares nested user namespaces and
-  the runner disables the SELinux label and unmasks /proc for
-  that invocation alone, which an enforcing host requires
-  for bwrap's devpts/proc mounts; no privileged container
-  is involved.
-  `container_nested_userns_proof` proves the declared shape
-  everywhere and the undeclared refusal on an enforcing host
-  (a permissive host needs no label change, so CI proves the
-  declared shape only). The
-  plan carries both steps (`flatpak-builder`, then
-  `flatpak build-bundle`) and the harness runs the plan build
-  steps at its forced workdir. `flatpak build-bundle` does not
-  create the bundle directory, so the plan declares the layout
-  other directory (`OTHER/` in the corpus layout) in its
-  directories and the harness creates the plan directories
-  before running the steps.
-- **flatpak JSON BuildVersion.** A `#!BuildVersion:` line in a
-  JSON manifest is `Unsupported`: `flatpak-builder` rejects it
-  as a parse error. The corpus manifest is YAML, where the line
-  is a comment the backend reads.
-- **Dependency installation.** Deb, Arch, and rpm plans carry
-  install steps over staged `deps/...` files and the engine
-  executes them at the root; a flatpak plan installs exactly
-  the declared runtime/SDK pair staged as `.flatpak` bundles
-  into the root's `var/lib/flatpak` (every flatpak
-  installation directory pinned inside the root on the
-  install and builder steps, after uninstalling whatever
-  the system directory already held) and refuses any other
-  resolved dependency, RPM/tarball runtime unpack included;
-  apk unpacks the bootstrap set (preinstall and
-  vminstall) with host tar, initialises the apk
-  database, and installs the caller-resolved closure
-  in one chroot `apk add --allow-untrusted
-  --no-network --no-progress /deps/...` transaction
-  as root, and `abuild -m` builds as the build user.
-  Corpus images preinstall the declared dependencies
-  for the build cases; the isolated
-  `apk_install_plan_targets_prepared_root` case
-  stages local makedepends absent from the initial root,
-  executes the apk install steps as root, and verifies
-  each package inside the build root and absent outside it.
-  Deb, Arch, rpm, and flatpak install argv remains
-  unit-tested, not corpus-proven.
-  Arch `PKGDEST` is harness-set environment; the apk plan sets
-  `REPODEST` and the signing environment itself.
-- **Step workdir and identity.** A step with no workdir runs at
-  the root in every executor; install argv and the rpm/flatpak/apk
-  build argv and environment are root-relative, and root-relative step argv
-  and environment paths resolve against the root as the step
-  sees it. The harness honours step workdir and environment,
-  resolving root-relative paths against its staged source
-  tree stand-in, but forces the build user for corpus build
-  commands; only the isolated apk install case runs root
-  install steps, so a full root-install-then-build-user-build
-  plan is not corpus-proven.
-- **Executor deployment.** The binary runs steps in-root
-  (`RootExecutor`); the per-step container executor is
-  library-only. The engine owns the identity drop: a step at a
-  different identity re-executes the binary as a helper running
-  `setgroups([])`, `setgid`, `setuid`, verifying empty
-  supplementary groups and the target uid/gid before exec; a
-  denied sequence (rootless user namespace gid_map deny
-  included) refuses Unsupported naming the construct, never
-  inheriting groups. Identity switching is Linux-only: other
-  Unix platforms run exact-identity steps only and refuse a
-  differing identity Unsupported, and non-Unix platforms
-  refuse every step Unsupported.
-  `engine_setgroups_drop_and_denial` proves
-  both paths. The container shape instead
-  carries the runtime's numeric-user supplementary default
-  (primary gid alone, no `--group-add` ever emitted). No
-  corpus case proves a full install-then-build plan under
-  either executor shape.
-
-## Seams
-
-The engine pipeline and verdict exist
-(`buildcrab-core::engine`); the harness wires
-detect/declare/stage/build/collect itself and does not drive
-install steps or step identity. Assertions target outcomes
-only (exit, log marker, collected artifact names, artifact
-metadata), never argv or trait shape.
+- A JSON flatpak manifest carrying a `#!BuildVersion:` line
+  is `Unsupported`: `flatpak-builder` rejects it as a parse
+  error. The corpus manifest is YAML, where the line is a
+  comment the backend reads.
+- Deb artifacts land beside the source root, so the deb
+  layout carries the OBS topdir (`usr/src/packages/...`)
+  and the plan declares the artifact directory for creation
+  and ownership hand-over. Other backends use root-level
+  layout directories; flatpak's sandbox reserves `/usr`, so
+  its build directory must not sit under it.

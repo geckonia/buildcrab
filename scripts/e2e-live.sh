@@ -3,6 +3,15 @@
 # CI runs this weekly and on demand. See docs/e2e.md.
 # Usage: scripts/e2e-live.sh [exact-test-name...]
 #
+# Each corpus case runs the engine with RootExecutor as
+# root inside a per-backend container, so the test binary
+# and the buildcrab helper binary execute inside backend
+# images (Alpine, Debian, Arch, openSUSE, Ubuntu) whose
+# libc differs from the host's. Both are built as static-pie
+# release binaries for x86_64-unknown-linux-gnu and handed
+# to the harness through BUILDCRAB_E2E_TEST_BINARY and
+# BUILDCRAB_E2E_HELPER_BINARY.
+#
 # Named cases are validated against the ignored test list
 # before anything runs: an unknown, partial or duplicated
 # name fails closed instead of silently dropping a backend
@@ -12,8 +21,60 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-listed=$(cargo test --locked -p buildcrab --test live_e2e -- \
-    --ignored --list)
+if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
+    echo "e2e-live: requires an x86_64 Linux host (static test/helper binaries run in x86_64 backend containers)" >&2
+    exit 1
+fi
+
+target=x86_64-unknown-linux-gnu
+static_config='target.x86_64-unknown-linux-gnu.rustflags=["-C","target-feature=+crt-static"]'
+
+cargo build --locked --release -p buildcrab --bin buildcrab \
+    --target "$target" --config "$static_config"
+helper_binary="$PWD/target/$target/release/buildcrab"
+if [ ! -x "$helper_binary" ]; then
+    echo "e2e-live: helper binary missing after build: $helper_binary" >&2
+    exit 1
+fi
+
+messages=$(mktemp)
+trap 'rm -f "$messages"' EXIT
+cargo test --locked --release -p buildcrab --test live_e2e --no-run \
+    --target "$target" --config "$static_config" \
+    --message-format=json >"$messages"
+test_binary=$(python3 - "$messages" <<'PY'
+import json
+import sys
+
+executable = None
+with open(sys.argv[1], encoding="utf-8") as messages:
+    for line in messages:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        record = json.loads(line)
+        if record.get("reason") != "compiler-artifact":
+            continue
+        if record.get("target", {}).get("name") != "live_e2e":
+            continue
+        if not record.get("profile", {}).get("test"):
+            continue
+        if record.get("executable"):
+            executable = record["executable"]
+if executable is None:
+    sys.exit("e2e-live: no live_e2e test executable in cargo output")
+print(executable)
+PY
+)
+if [ ! -x "$test_binary" ]; then
+    echo "e2e-live: test binary missing after build: $test_binary" >&2
+    exit 1
+fi
+BUILDCRAB_E2E_TEST_BINARY="$test_binary"
+BUILDCRAB_E2E_HELPER_BINARY="$helper_binary"
+export BUILDCRAB_E2E_TEST_BINARY BUILDCRAB_E2E_HELPER_BINARY
+
+listed=$("$test_binary" --ignored --list)
 tests=$(printf '%s\n' "$listed" | sed -n 's/: test$//p')
 if [ -z "$tests" ]; then
     echo "e2e-live: no ignored live e2e tests listed" >&2
@@ -44,5 +105,4 @@ for name in "$@"; do
 "
 done
 
-cargo test --locked -p buildcrab --test live_e2e -- \
-    --ignored --nocapture --test-threads=1 --exact "$@"
+"$test_binary" --ignored --nocapture --test-threads=1 --exact "$@"

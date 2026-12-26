@@ -13,6 +13,7 @@ built by rpmbuild inside the prepared root.
 %prep
 
 %build
+/usr/bin/buildcrab-e2e-dep
 
 %install
 install -D -m 0644 %{SOURCE0} %{buildroot}%{_datadir}/buildcrab-e2e-hello/hello.txt

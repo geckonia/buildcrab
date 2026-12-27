@@ -6,10 +6,13 @@
 //! restrictions, and build profiles stay in the constraint
 //! string); apt/dpkg resolve them. Nothing here evaluates
 //! substvars or dependency relations. The `.dsc` form covers
-//! the `3.0 (native)` single tarball and the `3.0 (quilt)`
-//! orig/debian (component orig included) tarball set beside
-//! the `.dsc`, opaque to declaration, in the unsigned or the
-//! PGP-clearsigned spelling, and the debtransform form: a
+//! the `3.0 (native)` single tarball, the `3.0 (quilt)`
+//! orig/debian (component orig included) tarball set, the
+//! `1.0` orig-plus-diff and single-tarball sets, and the
+//! `3.0 (git)` bundle (with its optional `.gitshallow`)
+//! beside the `.dsc`, opaque to declaration, in the unsigned
+//! or the PGP-clearsigned spelling, and the debtransform
+//! form: a
 //! `.dsc` template (`1.0`, `3.0 (native)`, or `3.0 (quilt)`)
 //! beside sibling `debian.*` files and/or
 //! `DEBTRANSFORM-TAR` / `DEBTRANSFORM-FILES-TAR` /
@@ -30,10 +33,12 @@
 //! extracted `debian/` tree before the build; beside a
 //! template it is a judged debian archive the transform
 //! step unpacks into the staging `debian/` tree under the
-//! same conflict rules as a debian tarball. Other source
-//! formats, unknown `DEBTRANSFORM*` fields, and a
-//! PGP-signed debtransform template fail closed naming the
-//! construct. Beside `debian/control` a sibling
+//! same conflict rules as a debian tarball. `3.0 (custom)`
+//! is not a source format a generated `.dsc` carries (the
+//! generated file names the target format), so it and every
+//! other unlisted format, unknown `DEBTRANSFORM*` fields,
+//! and a PGP-signed debtransform template fail closed naming
+//! the construct. Beside `debian/control` a sibling
 //! `debian.control` / `debian.changelog` is the stock overlay
 //! moved over `debian/` before the build, and every other
 //! `debian.*` sibling refuses.
@@ -619,14 +624,18 @@ fn dsc_outputs(paragraph: &Paragraph, arch: &str) -> Result<DscPackages, Backend
     })
 }
 
-/// The source format a `.dsc` declares: the two forms
-/// dpkg-source extracts from tarballs beside the `.dsc`
-/// without a transformer. Other formats (`1.0`, `3.0 (git)`,
-/// `3.0 (custom)`) refuse naming the format.
+/// The source format a `.dsc` declares: the forms
+/// dpkg-source extracts from the files beside the `.dsc`
+/// without a transformer. `3.0 (custom)` never appears in a
+/// generated `.dsc` (it names the target format instead), so
+/// it refuses naming the format, as every unlisted format
+/// does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DscFormat {
     Native,
     Quilt,
+    V1,
+    Git,
 }
 
 /// Whether `name` is `<prefix>.<ext>` for a tarball
@@ -638,8 +647,10 @@ fn tarball_name(name: &str, prefix: &str) -> bool {
         .is_some_and(|ext| matches!(ext, "gz" | "bz2" | "lzma" | "xz" | "zst"))
 }
 
-/// The source files a `.dsc` lists, with the exact debian
-/// tarball name for the quilt form.
+/// The source files a `.dsc` lists, with the exact name of
+/// the file a stamped rebuild regenerates under the stamped
+/// version (the quilt debian tarball, the `1.0` diff), when
+/// the format keeps the rest of the set by exact name.
 struct DscSourceFiles {
     names: Vec<String>,
     debian_tarball: Option<String>,
@@ -647,11 +658,15 @@ struct DscSourceFiles {
 
 /// The source files a `.dsc` lists, validated against the
 /// names dpkg-source recognises for its format: one native
-/// tarball, or for quilt exactly one tarball per role (the
-/// debian tarball, the main orig, each component orig) and
-/// at least one orig tarball. Every checksum list present
-/// must agree as a set; a differently named or extra file
-/// fails closed naming it. Contents stay opaque: dpkg-source
+/// tarball; for quilt exactly one tarball per role (the
+/// debian tarball, the main orig, each component orig), at
+/// least one orig tarball, and a detached upstream signature
+/// only beside the orig tarball it signs; for `1.0` a single
+/// tarball, or an orig tarball with its diff (and the orig
+/// signature beside it); for `3.0 (git)` the bundle and its
+/// optional shallow file. Every checksum list present must
+/// agree as a set; a differently named or extra file fails
+/// closed naming it. Contents stay opaque: dpkg-source
 /// verifies checksums at extraction in the root.
 fn dsc_source_files(
     paragraph: &Paragraph,
@@ -760,8 +775,15 @@ fn dsc_source_files(
             let mut debian_tarball = None;
             let mut orig = 0;
             let mut roles = HashSet::new();
+            let mut signatures = Vec::new();
             for name in &names {
-                let role = if tarball_name(name, &debian_prefix) {
+                let role = if let Some(signed) = name.strip_suffix(".asc") {
+                    // A detached upstream signature signs one
+                    // listed orig tarball; judged after the
+                    // loop, when every orig role is known.
+                    signatures.push(signed.to_owned());
+                    format!("signature:{signed}")
+                } else if tarball_name(name, &debian_prefix) {
                     debian_tarball = Some(name.clone());
                     "debian".to_owned()
                 } else if tarball_name(name, &format!("{orig_prefix}.tar")) {
@@ -811,9 +833,115 @@ fn dsc_source_files(
                     usize::from(debian_tarball.is_some())
                 )));
             }
+            for signed in &signatures {
+                // Every other listed file was judged a
+                // debian or orig tarball above, so a listed
+                // non-debian name is an orig tarball.
+                let orig_role = !signed.ends_with(".asc")
+                    && names.iter().any(|name| name == signed)
+                    && Some(signed.as_str()) != debian_tarball.as_deref();
+                if !orig_role {
+                    return Err(BackendError::Unsupported(format!(
+                        ".dsc: source file {signed}.asc is not the detached signature of a listed quilt orig tarball for {source} {version}"
+                    )));
+                }
+            }
             Ok(DscSourceFiles {
                 names,
                 debian_tarball,
+            })
+        }
+        DscFormat::V1 => {
+            // `1.0`: a single tarball (native), or the orig
+            // tarball plus the diff carrying the debian
+            // directory, with the orig signature beside the
+            // orig tarball when present. The diff name
+            // carries the full version; the orig name the
+            // upstream version (full minus Debian revision).
+            let tar_prefix = format!("{source}_{version}.tar");
+            let diff_prefix = format!("{source}_{version}.diff");
+            let upstream = version
+                .rsplit_once('-')
+                .map(|(upstream, _)| upstream)
+                .filter(|upstream| !upstream.is_empty());
+            let orig_prefix = upstream.map(|upstream| format!("{source}_{upstream}.orig.tar"));
+            let mut tarball = None;
+            let mut orig = None;
+            let mut diff = None;
+            let mut signature = None;
+            for name in &names {
+                let slot = if tarball_name(name, &tar_prefix) {
+                    &mut tarball
+                } else if orig_prefix
+                    .as_deref()
+                    .is_some_and(|prefix| tarball_name(name, prefix))
+                {
+                    &mut orig
+                } else if name
+                    .strip_prefix(&format!("{diff_prefix}."))
+                    .is_some_and(|ext| matches!(ext, "gz" | "bz2" | "lzma" | "xz" | "zst"))
+                {
+                    &mut diff
+                } else if name.strip_suffix(".asc").is_some_and(|signed| {
+                    orig_prefix
+                        .as_deref()
+                        .is_some_and(|prefix| tarball_name(signed, prefix))
+                }) {
+                    &mut signature
+                } else {
+                    return Err(BackendError::Unsupported(format!(
+                        ".dsc: source file {name:?} is not a 1.0 tarball, orig tarball, diff, or orig signature for {source} {version}"
+                    )));
+                };
+                if slot.is_some() {
+                    return Err(BackendError::Unsupported(format!(
+                        ".dsc: source file {name:?} duplicates a 1.0 source role; exactly one file per role is modelled"
+                    )));
+                }
+                *slot = Some(name.clone());
+            }
+            match (tarball, orig, diff, signature) {
+                (Some(_), None, None, None) if names.len() == 1 => Ok(DscSourceFiles {
+                    names,
+                    debian_tarball: None,
+                }),
+                (None, Some(orig_name), Some(diff_name), signature)
+                    if signature
+                        .as_deref()
+                        .is_none_or(|name| name == format!("{orig_name}.asc")) =>
+                {
+                    Ok(DscSourceFiles {
+                        names,
+                        debian_tarball: Some(diff_name),
+                    })
+                }
+                _ => Err(BackendError::Unsupported(format!(
+                    ".dsc: 1.0 lists {}; a single tarball or an orig tarball with its diff (and orig signature) is modelled",
+                    names.join(", ")
+                ))),
+            }
+        }
+        DscFormat::Git => {
+            // `3.0 (git)`: the git bundle, plus the shallow
+            // file when the bundle is a shallow clone.
+            let bundle = format!("{source}_{version}.git");
+            let shallow = format!("{source}_{version}.gitshallow");
+            for name in &names {
+                if name != &bundle && name != &shallow {
+                    return Err(BackendError::Unsupported(format!(
+                        ".dsc: source file {name:?} is not the 3.0 (git) bundle {bundle} or its shallow file {shallow}"
+                    )));
+                }
+            }
+            if !names.iter().any(|name| name == &bundle) {
+                return Err(BackendError::Unsupported(format!(
+                    ".dsc: 3.0 (git) lists {}; the bundle {bundle} is modelled, with its shallow file {shallow} beside it",
+                    names.join(", ")
+                )));
+            }
+            Ok(DscSourceFiles {
+                names,
+                debian_tarball: None,
             })
         }
     }
@@ -2931,6 +3059,8 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
     let dsc_format = match format.as_str() {
         "3.0 (native)" => Some(DscFormat::Native),
         "3.0 (quilt)" => Some(DscFormat::Quilt),
+        "1.0" => Some(DscFormat::V1),
+        "3.0 (git)" => Some(DscFormat::Git),
         _ => None,
     };
     let stock_files: Vec<String> = dsc_format
@@ -2995,7 +3125,7 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
     }
     let Some(format) = dsc_format else {
         return Err(BackendError::Unsupported(format!(
-            ".dsc: Format {} is not modelled; only 3.0 (native) and 3.0 (quilt) stock sources and 1.0, 3.0 (native), and 3.0 (quilt) debtransform templates are declared",
+            ".dsc: Format {} is not modelled; only 1.0, 3.0 (native), 3.0 (quilt), and 3.0 (git) stock sources and 1.0, 3.0 (native), and 3.0 (quilt) debtransform templates are declared (3.0 (custom) names no format a generated .dsc carries)",
             named_value(&format)
         )));
     };
@@ -3108,17 +3238,27 @@ fn declare_dsc(request: &BuildRequest) -> Result<DscDeclared, BackendError> {
                 DscFormat::Native => {
                     vec![format!("{source}_{stamped_without_epoch}.tar.*")]
                 }
-                DscFormat::Quilt => {
-                    // Exact-name exclusion of the debian
-                    // tarball: an upstream version carrying
-                    // the substring `.debian.tar` keeps its
-                    // orig artifacts.
+                DscFormat::Git => {
+                    vec![format!("{source}_{stamped_without_epoch}.git")]
+                }
+                DscFormat::V1 if debian_tarball.is_none() => {
+                    vec![format!("{source}_{stamped_without_epoch}.tar.*")]
+                }
+                DscFormat::Quilt | DscFormat::V1 => {
+                    // Exact-name exclusion of the rebuilt
+                    // file (debian tarball or diff): an
+                    // upstream version carrying the substring
+                    // `.debian.tar` keeps its orig artifacts.
                     let mut artifacts: Vec<String> = source_files
                         .iter()
                         .filter(|file| Some(file.as_str()) != debian_tarball.as_deref())
                         .cloned()
                         .collect();
-                    artifacts.push(format!("{source}_{stamped_without_epoch}.debian.tar.*"));
+                    artifacts.push(if format == DscFormat::Quilt {
+                        format!("{source}_{stamped_without_epoch}.debian.tar.*")
+                    } else {
+                        format!("{source}_{stamped_without_epoch}.diff.*")
+                    });
                     artifacts
                 }
             };
@@ -4350,6 +4490,8 @@ impl RecipeBackend for DebBackend {
                     for pattern in &stamp.source_artifacts {
                         specs.push(spec(&artifact_dir, "source-tarball", pattern)?);
                     }
+                    specs.push(spec(&artifact_dir, "source-tarball", "*.gitshallow")?.optional());
+                    specs.push(spec(&artifact_dir, "source-tarball", "*.tar.*.asc")?.optional());
                     specs.push(spec(&artifact_dir, "buildinfo", "*.buildinfo")?.optional());
                     specs
                 }
@@ -4365,7 +4507,13 @@ impl RecipeBackend for DebBackend {
                         spec(&artifact_dir, "dsc", "*.dsc")?.optional(),
                     ];
                     if form == RecipeForm::Dsc {
-                        specs.push(spec(&artifact_dir, "source-tarball", "*.tar.*")?.optional());
+                        // The rebuilt source set by format:
+                        // tarballs (native/quilt/1.0), the
+                        // 1.0 diff, the git bundle and its
+                        // shallow file, and orig signatures.
+                        for glob in ["*.tar.*", "*.diff.*", "*.git", "*.gitshallow"] {
+                            specs.push(spec(&artifact_dir, "source-tarball", glob)?.optional());
+                        }
                     }
                     specs
                 }
@@ -5314,7 +5462,9 @@ mod tests {
 
     #[test]
     fn dsc_non_modelled_formats_refused_naming_format() {
-        for format in ["3.0 (git)", "3.0 (custom)", "1.0"] {
+        // `3.0 (custom)` names no format a generated `.dsc`
+        // carries; unlisted formats refuse the same way.
+        for format in ["3.0 (custom)", "3.0 (bzr)", "2.0"] {
             let dsc = DSC.replace("3.0 (native)", format);
             let error = dsc_err(&dsc, &["hello_1.0.tar.gz"]);
             assert!(
@@ -5323,6 +5473,151 @@ mod tests {
                 "{format}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn dsc_v1_and_git_formats_declare_plan_and_stamp() {
+        // `1.0` non-native: orig tarball plus diff, the orig
+        // signature beside the orig tarball.
+        let v1 = "Format: 1.0\nSource: hello\nBinary: hello\nArchitecture: amd64\nVersion: 1.0-1\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nPackage-List:\n hello deb misc optional arch=amd64\nChecksums-Sha256:\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0-1.diff.gz\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz.asc\nFiles:\n 0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz\n 0123456789abcdef0123456789abcdef 1234 hello_1.0-1.diff.gz\n 0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz.asc\n";
+        let v1_files = &[
+            "hello_1.0.orig.tar.gz",
+            "hello_1.0-1.diff.gz",
+            "hello_1.0.orig.tar.gz.asc",
+        ];
+        let (dir, request) = dsc_fixture(&v1, v1_files);
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        assert_eq!(declaration.inputs.len(), 4);
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let patterns: Vec<_> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.pattern())
+            .collect();
+        assert!(patterns.contains(&"BUILD/*.diff.*"), "{patterns:?}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Stamped `1.0`: the orig set keeps its exact names,
+        // the diff carries the stamp.
+        let tagged = v1.replace("Version: 1.0-1\n", "Version: 1.0-1\nOBS-DCH-RELEASE: 1\n");
+        let (dir, request) = dsc_fixture(&tagged, v1_files);
+        let request = request.with_release("6.1").unwrap();
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let patterns: Vec<_> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.pattern())
+            .collect();
+        for pattern in [
+            "BUILD/hello_1.0.orig.tar.gz",
+            "BUILD/hello_1.0.orig.tar.gz.asc",
+            "BUILD/hello_1.0-1+6.1.diff.*",
+        ] {
+            assert!(patterns.contains(&pattern), "{pattern}: {patterns:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        // `1.0` native single tarball.
+        let v1_native = DSC.replace("3.0 (native)", "1.0");
+        let (dir, request) = dsc_fixture(&v1_native, &["hello_1.0.tar.gz"]);
+        assert_eq!(DebBackend::new().declare(&request).unwrap().inputs.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // `1.0` shapes outside the modelled set refuse: diff
+        // without orig, orig without diff, a signature
+        // signing nothing listed, a second diff.
+        for files in [
+            vec!["hello_1.0-1.diff.gz"],
+            vec!["hello_1.0.orig.tar.gz"],
+            vec![
+                "hello_1.0.orig.tar.gz",
+                "hello_1.0-1.diff.gz",
+                "hello_1.0-1.diff.gz.asc",
+            ],
+            vec![
+                "hello_1.0.orig.tar.gz",
+                "hello_1.0-1.diff.gz",
+                "hello_1.0-1.diff.xz",
+            ],
+        ] {
+            let mut dsc = String::from(
+                "Format: 1.0\nSource: hello\nBinary: hello\nArchitecture: amd64\nVersion: 1.0-1\nMaintainer: A <a@example.org>\nBuild-Depends: debhelper-compat (= 13)\nPackage-List:\n hello deb misc optional arch=amd64\nFiles:\n",
+            );
+            for file in &files {
+                dsc.push_str(&format!(" 0123456789abcdef0123456789abcdef 1234 {file}\n"));
+            }
+            assert!(
+                matches!(dsc_err(&dsc, &files), BackendError::Unsupported(_)),
+                "{files:?}"
+            );
+        }
+
+        // `3.0 (git)`: bundle plus shallow file; a missing
+        // bundle or an extra file refuses.
+        let git = DSC
+            .replace("3.0 (native)", "3.0 (git)")
+            .replace("hello_1.0.tar.gz", "hello_1.0.git");
+        let git = git.replace(
+            "hello_1.0.git\nFiles:",
+            "hello_1.0.git\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0.gitshallow\nFiles:",
+        );
+        let git = format!("{git} 0123456789abcdef0123456789abcdef 1234 hello_1.0.gitshallow\n");
+        let (dir, request) = dsc_fixture(&git, &["hello_1.0.git", "hello_1.0.gitshallow"]);
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        assert_eq!(declaration.inputs.len(), 3);
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let patterns: Vec<_> = plan
+            .artifact_specs()
+            .iter()
+            .map(|spec| spec.pattern())
+            .collect();
+        assert!(patterns.contains(&"BUILD/*.git"), "{patterns:?}");
+        assert!(patterns.contains(&"BUILD/*.gitshallow"), "{patterns:?}");
+        let _ = std::fs::remove_dir_all(dir);
+        let no_bundle = git.replace("hello_1.0.git\n", "hello_1.0.tar.gz\n");
+        assert!(matches!(
+            dsc_err(&no_bundle, &["hello_1.0.tar.gz", "hello_1.0.gitshallow"]),
+            BackendError::Unsupported(_)
+        ));
+
+        // A quilt orig signature beside its orig tarball
+        // declares; signing the debian tarball refuses.
+        let quilt_asc = format!(
+            "{} 0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz.asc\n",
+            QUILT.replace(
+                "hello_1.0-1.debian.tar.xz\nFiles:",
+                "hello_1.0-1.debian.tar.xz\n 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1234 hello_1.0.orig.tar.gz.asc\nFiles:",
+            )
+        );
+        let (dir, request) = dsc_fixture(
+            &quilt_asc,
+            &[
+                "hello_1.0.orig.tar.gz",
+                "hello_1.0-1.debian.tar.xz",
+                "hello_1.0.orig.tar.gz.asc",
+            ],
+        );
+        assert_eq!(DebBackend::new().declare(&request).unwrap().inputs.len(), 4);
+        let _ = std::fs::remove_dir_all(dir);
+        let debian_asc =
+            quilt_asc.replace("hello_1.0.orig.tar.gz.asc", "hello_1.0-1.debian.tar.xz.asc");
+        assert!(matches!(
+            dsc_err(
+                &debian_asc,
+                &[
+                    "hello_1.0.orig.tar.gz",
+                    "hello_1.0-1.debian.tar.xz",
+                    "hello_1.0-1.debian.tar.xz.asc",
+                ],
+            ),
+            BackendError::Unsupported(_)
+        ));
     }
 
     #[test]
@@ -6232,6 +6527,8 @@ mod tests {
                 ("changes", "BUILD/hello_1.0+6.1_amd64.changes", true),
                 ("dsc", "BUILD/hello_1.0+6.1.dsc", true),
                 ("source-tarball", "BUILD/hello_1.0+6.1.tar.*", true),
+                ("source-tarball", "BUILD/*.gitshallow", false),
+                ("source-tarball", "BUILD/*.tar.*.asc", false),
                 ("buildinfo", "BUILD/*.buildinfo", false),
             ]
         );
@@ -8316,7 +8613,7 @@ mod tests {
             .iter()
             .filter(|spec| spec.kind() == "source-tarball")
             .count();
-        assert_eq!(source_tarballs, 2, "{patterns:?}");
+        assert_eq!(source_tarballs, 4, "{patterns:?}"); // orig, stamped debian, optional shallow/signature companions
         let _ = std::fs::remove_dir_all(dir);
     }
 

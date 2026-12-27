@@ -133,6 +133,11 @@ tier_packages() {
             PACKAGES=(
                 buildcrab-hello
                 buildcrab-extra
+                buildcrab-quilt
+                buildcrab-diff
+                buildcrab-clearsigned
+                buildcrab-buildscript
+                buildcrab-baselibs
                 buildcrab-transform-diff
                 buildcrab-transform-quilt
                 buildcrab-transform-archive
@@ -212,12 +217,15 @@ backend_recipe() {
 # corpus) and
 # to tests/obs-harness/corpus/<backend>/<package>/ for the
 # other backends. The deb corpus forms are the .dsc plus
-# its single native tarball and the debtransform template
-# .dsc plus its upstream tarball and sibling overlays. The
-# quilt orig/debian form, a clearsigned .dsc, build.script,
-# and the control-form debian.control overlay are modelled
-# in the backend and fixture-tested; they are not in the
-# dual-run corpus.
+# its single native tarball, the stock quilt orig/debian
+# and 1.0 orig/diff sets, a clearsigned .dsc, the
+# build.script and baselibs-deb.conf siblings beside a
+# native pair, and the debtransform template .dsc plus its
+# upstream tarball and sibling overlays. The control-form
+# debian.control overlay and build.origtar export are
+# modelled in the backend and fixture-tested; the corpus
+# upload shape is flat files, so no control-form package
+# dual-runs.
 # FILES is the output, read by the sourcing script.
 # shellcheck disable=SC2034
 package_files() {
@@ -296,6 +304,26 @@ package_files() {
                         buildcrab-transform-archive-1.0.tar.gz \
                         debian.control)
                     ;;
+                buildcrab-quilt)
+                    FILES=(buildcrab-quilt_1.0.dsc \
+                        buildcrab-quilt_1.0.orig.tar.gz \
+                        buildcrab-quilt_1.0-1.debian.tar.gz)
+                    ;;
+                buildcrab-diff)
+                    FILES=(buildcrab-diff_1.0.dsc \
+                        buildcrab-diff_1.0.orig.tar.gz \
+                        buildcrab-diff_1.0-1.diff.gz)
+                    ;;
+                buildcrab-buildscript)
+                    FILES=(buildcrab-buildscript_1.0.dsc \
+                        buildcrab-buildscript_1.0.tar.xz \
+                        build.script)
+                    ;;
+                buildcrab-baselibs)
+                    FILES=(buildcrab-baselibs_1.0.dsc \
+                        buildcrab-baselibs_1.0.tar.xz \
+                        baselibs-deb.conf)
+                    ;;
                 *)
                     FILES=("${base}_1.0.dsc" "${base}_1.0.tar.xz")
                     ;;
@@ -358,7 +386,7 @@ package_files() {
 # every backend's corpus must reproduce.
 corpus_expected_result() {
     case "$1" in
-        buildcrab-hello|buildcrab-extra|buildcrab-transform-diff|buildcrab-transform-quilt|buildcrab-transform-archive|buildcrab-flavor:extra|buildcrab-genbuildreqs|cowsay|haveged|jq|netbase|hostname|tree|converternow)
+        buildcrab-hello|buildcrab-extra|buildcrab-quilt|buildcrab-diff|buildcrab-clearsigned|buildcrab-buildscript|buildcrab-baselibs|buildcrab-transform-diff|buildcrab-transform-quilt|buildcrab-transform-archive|buildcrab-flavor:extra|buildcrab-genbuildreqs|cowsay|haveged|jq|netbase|hostname|tree|converternow)
             echo succeeded
             ;;
         buildcrab-failing) echo failed ;;

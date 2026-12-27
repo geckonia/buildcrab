@@ -26,6 +26,14 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 VERSION = "1.0"
+# Stock-shape packages owned by make-stock.py.
+STOCK_SHAPES = {
+    "buildcrab-quilt",
+    "buildcrab-diff",
+    "buildcrab-clearsigned",
+    "buildcrab-buildscript",
+    "buildcrab-baselibs",
+}
 PACKAGE_RE = re.compile(r"buildcrab-[a-z0-9-]+")
 # Tokens interpolated into the .dsc Package-List/Binary/
 # Architecture lines: one validated token each, so a
@@ -390,6 +398,13 @@ def main(argv):
                   "package; use make-transform.py",
                   file=sys.stderr)
             return 1
+        elif arg in STOCK_SHAPES:
+            # Owned by make-stock.py; refuse by name instead
+            # of judging a stock shape as a native pair.
+            print(f"make-dsc: {arg!r} is a stock-shape "
+                  "package; use make-stock.py",
+                  file=sys.stderr)
+            return 1
         elif arg.startswith("-") or not PACKAGE_RE.fullmatch(arg):
             # Package names are path components under corpus/deb;
             # anything but a corpus name could write the pair
@@ -402,12 +417,14 @@ def main(argv):
     if not packages:
         # The debtransform packages carry a template .dsc
         # and sibling overlays, not a native pair;
-        # make-transform.py owns their tarballs.
+        # make-transform.py owns their tarballs. The
+        # stock-shape packages are make-stock.py's.
         packages = sorted(
             path.name
             for path in HERE.glob("buildcrab-*")
             if path.is_dir() and not path.is_symlink()
             and not path.name.startswith("buildcrab-transform-")
+            and path.name not in STOCK_SHAPES
         )
     if not packages:
         print("make-dsc: no deb corpus packages found", file=sys.stderr)

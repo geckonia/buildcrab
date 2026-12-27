@@ -28,7 +28,7 @@ top level and package bodies, naming the variable.
 
 | | Declaration | Build in prepared root | Artifacts |
 |---|---|---|---|
-| deb | `debian/control` or `.dsc` via `deb822-lossless` crate (Apache-2.0), Debian versions via `debversion` crate (Apache-2.0) | `debian/control` builds binary-only (`dpkg-buildpackage --build=any,all --unsigned-source --unsigned-changes`); `.dsc` first extracts with `dpkg-source --extract` and builds source-inclusive with `-sa`, stamped or not | `*.deb` required, `*.changes`/`*.buildinfo`/`*.dsc` optional beside the source root (`.dsc` form also optional source tarball); a stamped build declares the exact stamped `.deb`/`.changes`/`.dsc`/source-tarball names, all required, `*.buildinfo` optional |
+| deb | `debian/control` or `.dsc` via `deb822-lossless` crate (Apache-2.0), Debian versions via `debversion` crate (Apache-2.0) | both forms build source-inclusive with `-sa`, stamped or not; `.dsc` first extracts with `dpkg-source --extract` | `*.deb` required, `*.changes`/`*.buildinfo`/`*.dsc` and the rebuilt source set optional beside the source root; a stamped build declares the exact stamped `.deb`/`.changes`/`.dsc`/source names, all required, `*.buildinfo` optional |
 | arch | literal PKGBUILD assignments via `tree-sitter-bash`, or `.SRCINFO` via official `alpm-srcinfo`/`alpm-types` (Apache-2.0 OR MIT) when present | stock shape: tar-extract preinstall, one chroot `pacman -U` transaction, then `makepkg --config ../makepkg.conf --skippgpcheck` prepare/build/allsource, plus `-p PKGBUILD.buildcrab-stamped` when a release stamp applies | `ARCHPKGS/*.pkg.tar.zst`; exact stamped names plus an exact optional debug-package name when a release stamp applies |
 | apk | none exists: `APKBUILD` is shell, no static form, no maintained parser crate — declaration is `Unsupported` | engine unpacks the bootstrap set (preinstall and vminstall) into the root with host tar (the host has no apk), initialises the apk database, and installs the caller-resolved closure in one chroot `apk add --allow-untrusted --no-network --no-progress /deps/...` transaction, then `abuild-keygen -a -n` and `abuild -m` (sources recipe, builds, indexes) | `OTHER/**/*.apk`, `OTHER/**/APKINDEX.tar.gz`, and the ephemeral public key, all required and declared |
 
@@ -295,7 +295,14 @@ the checksum lists agreeing as sets, in the unsigned or
 PGP-clearsigned spelling (signature markers judged as
 whole lines), and a quilt `DEBTRANSFORM-FILES` on the
 stock listing adds `--source-option=--include-binaries` to
-the source rebuild as stock does. A sibling
+the source rebuild as stock does. The `1.0` form declares
+its single tarball, or its orig tarball plus diff, and the
+`3.0 (git)` form its bundle plus optional shallow file; a
+detached orig signature declares beside the orig tarball
+it signs in the quilt and `1.0` forms. `3.0 (custom)` is
+not a format a generated `.dsc` carries (the generated
+file names the target format), so it refuses naming the
+bound, as every unlisted format does. A sibling
 `debian.obscpio` beside a stock `.dsc` is the overlay
 archive: declaration judges its listing (newc/crc entries
 under `debian/` only, regular files and directories with
@@ -390,8 +397,9 @@ package with `dpkg-buildpackage --unsigned-source
 `.dsc` and source tarball even when the previous changelog
 entry shares the upstream version. Declared artifact names
 carry the stamped version exactly (epoch dropped, as dpkg
-names files); a stamped quilt source keeps its orig
-tarballs by exact name and stamps the debian tarball. A
+names files); a stamped quilt or `1.0` source keeps its
+orig set by exact name and stamps the debian tarball or
+diff, and a stamped git source stamps the bundle. A
 tag without a release, a tag value other than `1`, and
 the tag in `debian/control` refuse naming the
 field; an untagged `.dsc` and the control form accept the
@@ -407,12 +415,24 @@ one `.changes` beside the source. A `build.script` beside
 a `.dsc` replaces the build command: the plan sources it
 in the extracted tree under bash with no script argument,
 as stock sources it in the login shell, with lintian
-still after it. Stock source siblings that change the build
-without a modelled form — a `baselibs-deb.conf` forcing
-baselibs beside either form, a control-form
-`build.origtar` exported as the upstream tarball, and a
-control-form `build.script` stock misses after moving the
-source tree — refuse naming the file instead of being
+still after it. The control form builds source-inclusive,
+and a control-form `build.origtar` directory exports
+beside the source root before the build, each tarball
+gzipped or recreated through its single pristine-tar
+delta, the directory then leaving the tree. A
+`baselibs-deb.conf` beside either form forces baselibs in
+stock: where no named output has a target (the stock
+global deb config plus local target declarations) it is
+the no-op stock makes of it, and a named `32bit`/`64bit`
+target generates the renamed package after the build and
+lintian, repackaged as stock `mkbaselibs` does for debs
+(payload unchanged, relations reset with the global
+`-devel` dependency kept, maintainer scripts dropped, the
+global postinst written for non-`-devel` packages); an
+`x86` target and a local generation-shaping directive
+refuse naming the construct. A control-form
+`build.script`, which stock misses after moving the
+source tree, refuses naming the file instead of being
 silently ignored.
 
 Apk uses declaration-less mode, the obs-build shape: the
@@ -488,10 +508,14 @@ the wrapper plans.
   changelog rewrite is engine-side staging with no sbuild
   equivalent. A `build.script` beside a `.dsc`, a
   `debian.control` / `debian.changelog` overlay, a
-  `debian.obscpio` overlay, and a debtransform template
-  refuse the same way: sbuild neither sources the script,
-  applies the overlay over `debian/`, nor generates the
-  source package. A `source_date_epoch` refuses too:
+  `debian.obscpio` overlay, a debtransform template, a
+  control-form `build.origtar` export, and a
+  `baselibs-deb.conf` that would generate refuse the same
+  way: sbuild neither sources the script, applies the
+  overlay over `debian/`, generates the source package,
+  exports the origtar, nor generates baselibs. A
+  `baselibs-deb.conf` with no target for any named output
+  is the stock no-op in either root owner. A `source_date_epoch` refuses too:
   sbuild derives its own epoch from the changelog inside
   the chroot, so the requested epoch would be silently
   dropped.

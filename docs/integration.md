@@ -31,8 +31,9 @@ One engine, two caller surfaces:
   flag; inert VM plumbing is accepted, ignored, and logged by
   name. `--changelog` stamps the recipe's SUSE `.changes` onto
   the spec through the rpm backend (no `.changes`, or an empty
-  one, builds without a stamp, logged; a malformed or
-  ambiguous one refuses at init; entries order and render by
+  one, builds without a stamp, logged; a malformed one
+  refuses at init, and several beside the recipe select by
+  stock `changelog2spec` selection; entries order and render by
   epoch, rendered in the first named zone, as stock converts them;
   the latest entry epoch also stamps `SOURCE_DATE_EPOCH` on
   every rpmbuild step (the generated baselibs packages'

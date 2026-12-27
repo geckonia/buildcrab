@@ -2162,6 +2162,70 @@ fn beside_input(
     Ok(path)
 }
 
+/// Stock `changelog2spec` `.changes` selection
+/// (`map_changes`): the file the converter reads for a
+/// recipe stem among the `.changes` names beside it.
+/// Several files are the flavour shape (one recipe per
+/// flavour sharing a directory), not an ambiguity: the
+/// stem is tried as `<stem>.changes`, then with its last
+/// `-`/`.` component stripped, repeatedly, keeping the
+/// names containing that spelling; the shortest remaining
+/// name (then alphabetical) wins, and with no match at
+/// any strip the shortest name overall wins. A
+/// `_service:<service>:` prefix is stripped for matching
+/// on both sides and the original name returned. `None`
+/// only when no candidate exists.
+pub fn select_changes_file(stem: &str, candidates: &[String]) -> Option<String> {
+    fn stripped(name: &str) -> &str {
+        match name.strip_prefix("_service:") {
+            Some(rest) => match rest.rfind(':') {
+                Some(index) => &rest[index + 1..],
+                None => name,
+            },
+            None => name,
+        }
+    }
+    fn by_length_then_name(a: &&str, b: &&str) -> std::cmp::Ordering {
+        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+    }
+    // Stock builds a hash keyed by the stripped name over
+    // the length-sorted candidates, so a later original
+    // with the same stripped name replaces an earlier one.
+    let mut sorted: Vec<&String> = candidates.iter().collect();
+    sorted.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    let mut by_key: BTreeMap<&str, &String> = BTreeMap::new();
+    for name in sorted {
+        by_key.insert(stripped(name), name);
+    }
+    let mut keys: Vec<&str> = by_key.keys().copied().collect();
+    keys.sort_by(by_length_then_name);
+    if keys.is_empty() {
+        return None;
+    }
+    let mut remaining = keys.clone();
+    if keys.len() > 1 {
+        let mut file = stripped(stem).to_owned();
+        while !file.is_empty() {
+            let needle = format!("{file}.changes");
+            let matched: Vec<&str> = keys
+                .iter()
+                .copied()
+                .filter(|key| key.contains(&needle))
+                .collect();
+            if !matched.is_empty() {
+                remaining = matched;
+                break;
+            }
+            match file.rfind(['-', '.']) {
+                Some(index) => file.truncate(index),
+                None => break,
+            }
+        }
+    }
+    remaining.sort_by(by_length_then_name);
+    by_key.get(remaining[0]).map(|name| (*name).clone())
+}
+
 /// The debtransform declaration. Stock runs the transformer
 /// when any `debian.*` file sits beside the `.dsc`; the
 /// `DEBTRANSFORM-*` fields alone trigger it here too, so a
@@ -2652,7 +2716,8 @@ fn declare_transform(
     // Generated changelog: a Debian-format `.changes`
     // beside the recipe becomes `debian/changelog` when no
     // `debian.changelog` overlay or extra file carries one,
-    // as stock's `--changelog` generation does. A SUSE-format
+    // as stock's `--changelog` generation does, the file
+    // chosen among several by stock selection. A SUSE-format
     // `.changes` generates nothing in stock (the converter
     // refuses the debian target and the build proceeds with
     // whatever changelog the overlay or archive carries),
@@ -2663,17 +2728,25 @@ fn declare_transform(
         && !files.iter().any(|name| name == "debian/changelog")
     {
         let stem = recipe_name.strip_suffix(".dsc").unwrap_or(recipe_name);
-        let exact = format!("{stem}.changes");
-        // A non-UTF-8 `.changes` candidate refuses like a
-        // non-UTF-8 `debian.*` sibling: filtering it out
-        // would skip a generated changelog the sources
-        // carry.
+        // A non-UTF-8 or non-regular `.changes` candidate
+        // refuses like a non-UTF-8 `debian.*` sibling:
+        // filtering it out would select a different file
+        // than the sources carry.
         if let Some(entry) = siblings
             .iter()
-            .find(|entry| entry.regular && !entry.utf8 && entry.name.ends_with(".changes"))
+            .find(|entry| !entry.utf8 && entry.name.ends_with(".changes"))
         {
             return Err(BackendError::Unsupported(format!(
                 ".dsc: sibling {} is not modelled; debtransform sibling names are UTF-8",
+                named_value(&entry.name)
+            )));
+        }
+        if let Some(entry) = siblings
+            .iter()
+            .find(|entry| !entry.regular && entry.name.ends_with(".changes"))
+        {
+            return Err(BackendError::Unsupported(format!(
+                ".dsc: sibling {} is not a regular file; debtransform .changes files are regular files",
                 named_value(&entry.name)
             )));
         }
@@ -2681,22 +2754,10 @@ fn declare_transform(
             .iter()
             .filter(|entry| entry.regular && entry.utf8 && entry.name.ends_with(".changes"))
             .collect();
-        let chosen = if let Some(entry) = candidates.iter().find(|entry| entry.name == exact) {
-            Some(*entry)
-        } else if candidates.len() == 1 {
-            Some(candidates[0])
-        } else if candidates.len() > 1 {
-            return Err(BackendError::Unsupported(format!(
-                ".dsc: more than one .changes file beside the .dsc ({}); the generated changelog is ambiguous",
-                candidates
-                    .iter()
-                    .map(|entry| entry.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        } else {
-            None
-        };
+        let candidate_names: Vec<String> =
+            candidates.iter().map(|entry| entry.name.clone()).collect();
+        let chosen = select_changes_file(stem, &candidate_names)
+            .and_then(|name| candidates.iter().find(|entry| entry.name == name).copied());
         if let Some(entry) = chosen {
             let physical = inside_sources(request, &parent.join(&entry.name), ".changes file")?;
             let text = std::fs::read_to_string(&physical).map_err(|error| {
@@ -8392,6 +8453,100 @@ mod tests {
                 .any(|file| file.path.ends_with("generated-changelog"))
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn debtransform_generated_changelog_selects_among_changes_files() {
+        // Several `.changes` files beside the template (the
+        // flavour shape stock `changelog2spec` selection
+        // exists for): the recipe stem `hello_1.0` strips
+        // its last component to `hello_1`, so
+        // `hello_1.changes` generates the changelog even
+        // though `hello.changes` is shorter, and the other
+        // file is not read. Refusing the shape as ambiguous
+        // builds nothing stock builds.
+        let other = TRANSFORM_CHANGELOG.replace("hello (1.0-1)", "hello (9.9-1)");
+        let (dir, request) = transform_fixture(
+            TRANSFORM_DSC,
+            &[
+                ("hello-1.0.tar.gz", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("hello_1.changes", TRANSFORM_CHANGELOG),
+                ("hello.changes", other.as_str()),
+            ],
+        );
+        let plan = DebBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let generated = plan
+            .config_files()
+            .iter()
+            .find(|file| file.path.ends_with("generated-changelog"))
+            .expect("generated changelog");
+        assert_eq!(generated.contents, TRANSFORM_CHANGELOG);
+        let declaration = DebBackend::new().declare(&request).unwrap();
+        assert!(
+            declaration
+                .inputs
+                .iter()
+                .any(|input| input.name == "changes:hello_1.changes"),
+            "{:?}",
+            declaration
+                .inputs
+                .iter()
+                .map(|input| input.name.as_str())
+                .collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A non-regular `.changes` candidate refuses naming
+        // it instead of being filtered out of selection.
+        let (dir, request) = transform_fixture(
+            TRANSFORM_DSC,
+            &[
+                ("hello-1.0.tar.gz", "opaque"),
+                ("debian.control", TRANSFORM_CONTROL),
+                ("hello.changes", TRANSFORM_CHANGELOG),
+            ],
+        );
+        std::fs::create_dir(dir.join("other.changes")).unwrap();
+        let error = DebBackend::new().declare(&request).unwrap_err();
+        assert!(error.to_string().contains("other.changes"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn select_changes_file_follows_stock_selection() {
+        // Stock `changelog2spec --selftest` cases: flavour
+        // stem strips to the base file, a versioned stem
+        // with no match falls back to the shortest name,
+        // and `_service:` prefixes strip for matching with
+        // the original name returned.
+        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            select_changes_file("hello-foo", &names(&["hello.changes", "hello-bar.changes"])),
+            Some("hello.changes".to_owned())
+        );
+        assert_eq!(
+            select_changes_file("hello_1.0", &names(&["hello.changes", "other.changes"])),
+            Some("hello.changes".to_owned())
+        );
+        assert_eq!(
+            select_changes_file("hello_1.0", &names(&["zz.changes", "a.changes"])),
+            Some("a.changes".to_owned())
+        );
+        assert_eq!(
+            select_changes_file(
+                "_service:tar_scm:hello",
+                &names(&["_service:tar_scm:hello.changes", "other.changes"])
+            ),
+            Some("_service:tar_scm:hello.changes".to_owned())
+        );
+        assert_eq!(select_changes_file("hello", &[]), None);
+        assert_eq!(
+            select_changes_file("hello", &names(&["only.changes"])),
+            Some("only.changes".to_owned())
+        );
     }
 
     #[test]

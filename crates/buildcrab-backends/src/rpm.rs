@@ -1461,33 +1461,11 @@ fn spec_directive(trimmed: &str) -> Option<&str> {
 }
 
 /// Spec section directives: the preamble ends at the first
-/// one. Scriptlet/trigger families match by prefix.
+/// one. Classification is the shared model's, exact and
+/// case-insensitive (`scan::section_header`); a glued
+/// trigger-family name opens nothing.
 fn is_spec_section(name: &str) -> bool {
-    matches!(
-        name,
-        "description"
-            | "package"
-            | "prep"
-            | "build"
-            | "install"
-            | "check"
-            | "clean"
-            | "files"
-            | "changelog"
-            | "generate_buildrequires"
-            | "patchlist"
-            | "sourcelist"
-            | "conf"
-            | "verifyscript"
-            | "pre"
-            | "post"
-            | "preun"
-            | "postun"
-            | "pretrans"
-            | "posttrans"
-    ) || name.starts_with("trigger")
-        || name.starts_with("filetrigger")
-        || name.starts_with("transfiletrigger")
+    scan::section_header(name).is_some()
 }
 
 /// Rewrite the main `Release:` line in the spec preamble to
@@ -4142,6 +4120,30 @@ stray prose
                 .is_err()
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stamp_release_preamble_ends_at_every_model_section() {
+        // Section classification is the shared model's,
+        // exact and case-insensitive: every section kind
+        // ends the preamble, including the scriptlet and
+        // sepolicy forms a local list can miss, and a
+        // glued trigger-family name is no section.
+        for section in [
+            "%preuntrans",
+            "%postuntrans",
+            "%sepolicy",
+            "%Package",
+            "%PREP",
+            "%triggerin",
+        ] {
+            let source = format!("Name: demo\nRelease: 1\n{section}\nbody\n");
+            let stamped =
+                stamp_release(&source, "6.1").unwrap_or_else(|error| panic!("{section}: {error}"));
+            assert!(stamped.contains("Release: 6.1\n"), "{section}: {stamped}");
+        }
+        let source = "Name: demo\nRelease: 1\n%triggerfoo\nbody\n";
+        assert!(stamp_release(source, "6.1").is_err());
     }
 
     #[test]

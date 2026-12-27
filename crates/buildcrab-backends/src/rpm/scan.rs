@@ -271,75 +271,39 @@ impl Taint {
 }
 
 /// Section names a composed spelling can form, enumerated
-/// for composition matching, which needs the name list
-/// itself; pointwise classification is `section_header`
-/// and a differential test pins this list against it.
-/// `%end` is absent: it closes a `%lua` block, no section
-/// boundary here.
-const SECTION_TARGETS: &[&str] = &[
-    "description",
-    "package",
-    "prep",
-    "conf",
-    "build",
-    "install",
-    "check",
-    "clean",
-    "generate_buildrequires",
-    "files",
-    "changelog",
-    "sourcelist",
-    "patchlist",
-    "verifyscript",
-    "sepolicy",
-    "pre",
-    "post",
-    "preun",
-    "postun",
-    "pretrans",
-    "posttrans",
-    "preuntrans",
-    "postuntrans",
-    "trigger",
-    "triggerprein",
-    "triggerin",
-    "triggerun",
-    "triggerpostun",
-    "filetrigger",
-    "filetriggerin",
-    "filetriggerun",
-    "filetriggerpostun",
-    "transfiletrigger",
-    "transfiletriggerin",
-    "transfiletriggerun",
-    "transfiletriggerpostun",
-];
+/// from the shared model for composition matching, which
+/// needs the name list itself; pointwise classification is
+/// `section_header`. `%end` is excluded: it closes a
+/// `%lua` block, no section boundary here.
+fn section_targets() -> impl Iterator<Item = &'static str> {
+    SectionKind::iter()
+        .filter(|kind| *kind != SectionKind::End)
+        .map(|kind| kind.name())
+}
 
 /// Directive names whose spliced spelling is unmodelled,
-/// enumerated for composition matching like
-/// `SECTION_TARGETS`; pointwise classification is
+/// enumerated from the shared model like
+/// `section_targets`; pointwise classification is
 /// `is_directive_target`, reconciling the `%bcond` family
 /// (a model parser directive, no target here).
-const DIRECTIVE_TARGETS: &[&str] = &[
-    "define",
-    "global",
-    "undefine",
-    "include",
-    "load",
-    "dnl",
-    "if",
-    "ifarch",
-    "ifnarch",
-    "ifos",
-    "ifnos",
-    "elif",
-    "elifarch",
-    "elifnarch",
-    "elifos",
-    "elifnos",
-    "else",
-    "endif",
-];
+fn directive_targets() -> impl Iterator<Item = &'static str> {
+    ParserDirectiveKind::iter()
+        .filter(|kind| {
+            !matches!(
+                kind,
+                ParserDirectiveKind::Bcond
+                    | ParserDirectiveKind::BcondWith
+                    | ParserDirectiveKind::BcondWithout
+            )
+        })
+        .map(|kind| kind.name())
+        .chain(ConditionalKind::iter().map(|kind| kind.name()))
+}
+
+/// Every composed-name target, sections then directives.
+fn target_names() -> impl Iterator<Item = &'static str> {
+    section_targets().chain(directive_targets())
+}
 
 /// The `%name` token in a stack buffer: classification
 /// never allocates in the scan walks.
@@ -7595,13 +7559,13 @@ impl Scanner {
         if composed.len() < 2 {
             return;
         }
-        for target in SECTION_TARGETS.iter().chain(DIRECTIVE_TARGETS.iter()) {
+        for target in target_names() {
             // The composed name sits at the sequence start:
             // fragments before it that cannot be empty put
             // it midline, and the suffix evaluation already
             // skips empty prefixes.
             let matched = if target.len() < 4 {
-                composed == *target || (composed.len() >= 2 && target.starts_with(composed))
+                composed == target || (composed.len() >= 2 && target.starts_with(composed))
             } else {
                 composed.starts_with(target)
                     || (composed.len() >= 3 && target.contains(composed))
@@ -7610,7 +7574,7 @@ impl Scanner {
             };
             if matched {
                 let construct = format!("%{target}");
-                match *target {
+                match target {
                     "changelog" => {
                         hazards.add(Target::Changelog, HazardKind::SplicedName, construct)
                     }
@@ -7636,7 +7600,7 @@ impl Scanner {
     ) -> (String, bool) {
         if depth >= 64 || self.tick() {
             let mut fragments = String::new();
-            for target in SECTION_TARGETS.iter().chain(DIRECTIVE_TARGETS.iter()) {
+            for target in target_names() {
                 fragments.push_str(target);
                 fragments.push(' ');
             }
@@ -7729,7 +7693,7 @@ impl Scanner {
     ) -> Option<(String, bool)> {
         if depth >= 64 {
             let mut fragments = String::new();
-            for target in SECTION_TARGETS.iter().chain(DIRECTIVE_TARGETS.iter()) {
+            for target in target_names() {
                 fragments.push_str(target);
                 fragments.push(' ');
             }
@@ -7748,7 +7712,7 @@ impl Scanner {
             // name it could compose instead of truncating
             // silently to the macro name.
             let mut fragments = String::new();
-            for target in SECTION_TARGETS.iter().chain(DIRECTIVE_TARGETS.iter()) {
+            for target in target_names() {
                 fragments.push_str(target);
                 fragments.push(' ');
             }
@@ -7772,7 +7736,7 @@ impl Scanner {
             // past the cap composition is unmodelled and
             // refuses as every name it could compose.
             fragments.clear();
-            for target in SECTION_TARGETS.iter().chain(DIRECTIVE_TARGETS.iter()) {
+            for target in target_names() {
                 fragments.push_str(target);
                 fragments.push(' ');
             }
@@ -13365,20 +13329,83 @@ mod tests {
 
     #[test]
     fn spec_model_classification_differential() {
+        // The composed-target enumeration is the shared
+        // model's, reconciled only for `%end` and the
+        // `%bcond` family: pin the exact set so a model
+        // repin adding a kind is judged here, never
+        // silently widening or narrowing the refusal set.
+        let mut targets: Vec<&str> = target_names().collect();
+        targets.sort_unstable();
+        assert_eq!(
+            targets,
+            [
+                "build",
+                "changelog",
+                "check",
+                "clean",
+                "conf",
+                "define",
+                "description",
+                "dnl",
+                "elif",
+                "elifarch",
+                "elifnarch",
+                "elifnos",
+                "elifos",
+                "else",
+                "endif",
+                "files",
+                "filetrigger",
+                "filetriggerin",
+                "filetriggerpostun",
+                "filetriggerun",
+                "generate_buildrequires",
+                "global",
+                "if",
+                "ifarch",
+                "ifnarch",
+                "ifnos",
+                "ifos",
+                "include",
+                "install",
+                "load",
+                "package",
+                "patchlist",
+                "post",
+                "posttrans",
+                "postun",
+                "postuntrans",
+                "pre",
+                "prep",
+                "pretrans",
+                "preun",
+                "preuntrans",
+                "sepolicy",
+                "sourcelist",
+                "transfiletrigger",
+                "transfiletriggerin",
+                "transfiletriggerpostun",
+                "transfiletriggerun",
+                "trigger",
+                "triggerin",
+                "triggerpostun",
+                "triggerprein",
+                "triggerun",
+                "undefine",
+                "verifyscript",
+            ]
+        );
         // Every composed target classifies pointwise by
-        // the shared model, under its canonical name: the
-        // enumeration the composition matching needs and
-        // the classification the scan judges by cannot
-        // drift apart inside this file.
-        for target in SECTION_TARGETS {
-            assert_eq!(section_header(target), Some(*target), "{target}");
+        // the shared model, under its canonical name.
+        for target in section_targets() {
+            assert_eq!(section_header(target), Some(target), "{target}");
             assert_eq!(
                 section_header(&target.to_ascii_uppercase()),
-                Some(*target),
+                Some(target),
                 "{target} case-insensitive"
             );
         }
-        for target in DIRECTIVE_TARGETS {
+        for target in directive_targets() {
             assert!(is_directive_target(target), "{target}");
             assert!(
                 is_directive_target(&target.to_ascii_uppercase()),

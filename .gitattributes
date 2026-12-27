@@ -1,0 +1,5 @@
+# Stock probe goldens and corpus fixtures are compared
+# byte-identical; a CRLF checkout breaks those compares
+# and shell fixtures. Text stays LF on every platform;
+# binary fixtures are auto-detected and untouched.
+* text=auto eol=lf

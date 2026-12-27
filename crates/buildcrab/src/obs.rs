@@ -2257,22 +2257,33 @@ fn resolve_distro(
             .map_err(|message| format!("buildconfig {}: {message}", file.display()))?;
         // BuildFlags validate through the shared validator
         // for every non-spec backend (deb, arch, apk,
-        // flatpak): scheduler/publisher flags pass and are
-        // consumed here, excludebuild naming this package
-        // and unknown flags refuse naming the flag, never
-        // silently dropped and never travelling to a
-        // backend that would refuse the setting by key.
+        // flatpak, docker, kiwi, preinstallimage,
+        // productcompose): scheduler/publisher flags pass
+        // and are consumed here, excludebuild naming this
+        // package and unknown flags refuse naming the
+        // flag, never silently dropped and never travelling
+        // to a backend that would refuse the setting by
+        // key. Docker and kiwi refuse `sbom:<format>`: the
+        // stock recipes generate the SBOM beside the build
+        // artifacts and no plan models that generation;
+        // the other backends' SBOM is publisher-generated.
         // Spec buildflags travel to the rpm backend, which
         // validates them under its richer policy. A type
         // with no backend slot keeps refusing the setting
         // below like every other unapplied setting.
         if build_type != BuildType::Spec && build_type.backend().is_some() {
+            let policy = match build_type {
+                BuildType::Docker | BuildType::Kiwi => {
+                    buildcrab_backends::BuildflagPolicy::scheduler_only_sbom_refused()
+                }
+                _ => buildcrab_backends::BuildflagPolicy::scheduler_only(),
+            };
             let mut retained = Vec::new();
             for (key, values) in settings {
                 if key == "buildflags" {
                     buildcrab_backends::validate_buildflags(
                         &values,
-                        buildcrab_backends::BuildflagPolicy::scheduler_only(),
+                        policy,
                         buildcrab_backends::BuildflagContext {
                             package: buildcrab_backends::package_identity(
                                 args.obs_package.as_deref(),
@@ -12420,6 +12431,51 @@ Source: demo
             )
             .unwrap_err();
             assert!(error.contains("excludebuild"), "{build_type:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn buildconfig_sbom_buildflag_refuses_for_docker_and_kiwi() {
+        // Stock build-recipe-docker and build-recipe-kiwi
+        // generate the SBOM beside the build artifacts when
+        // the project config carries sbom:<format>; neither
+        // plan models that generation, so the flag refuses
+        // naming it instead of being consumed and dropped.
+        // The publisher-generated shapes (rpm, deb, arch,
+        // apk, flatpak) pass in the sibling test above.
+        let dir = tempfile::tempdir().unwrap();
+        let dist = dir.path().join(".build.config");
+        let args = parse_ok(&["--dist", dist.to_str().unwrap(), "--obs-package", "demo"]);
+        for build_type in [BuildType::Docker, BuildType::Kiwi] {
+            for format in ["spdx", "cyclonedx"] {
+                fs::write(
+                    &dist,
+                    format!(
+                        "Type: {}\nBuildFlags: sbom:{format}\n\
+                         Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+                        build_type.name()
+                    ),
+                )
+                .unwrap();
+                let error =
+                    resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64", None)
+                        .unwrap_err();
+                assert!(error.contains("sbom"), "{build_type:?} {format}: {error}");
+            }
+            // Scheduler flags beside no SBOM request still
+            // pass and are consumed.
+            fs::write(
+                &dist,
+                format!(
+                    "Type: {}\nBuildFlags: genmetaalgo:1\n\
+                     Macros:\n%suse_version 1699\n%is_opensuse 1\n%_vendor suse\n:Macros\n",
+                    build_type.name()
+                ),
+            )
+            .unwrap();
+            let (distro, _) =
+                resolve_distro(&args, &env(dir.path()), build_type, None, "x86_64", None).unwrap();
+            assert!(distro.settings().is_empty(), "{build_type:?} {distro:?}");
         }
     }
 

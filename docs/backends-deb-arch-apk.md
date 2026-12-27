@@ -317,10 +317,17 @@ and verifying each judged entry afterwards.
 
 
 Debtransform: a template `.dsc` (`1.0`, `3.0 (native)`, or
-`3.0 (quilt)`) beside sibling `debian.*` files and/or
-`DEBTRANSFORM-TAR`, `DEBTRANSFORM-FILES-TAR`,
-`DEBTRANSFORM-FILES`, `DEBTRANSFORM-SERIES`, or
-`DEBTRANSFORM-RELEASE` fields. Declaration is typed: the
+`3.0 (quilt)`), unsigned or PGP-clearsigned (stock strips
+the armor and generates an unsigned `.dsc`), beside sibling
+`debian.*` files and/or `DEBTRANSFORM-TAR`,
+`DEBTRANSFORM-FILES-TAR`, `DEBTRANSFORM-FILES`,
+`DEBTRANSFORM-SERIES`, or `DEBTRANSFORM-RELEASE` fields.
+The named tarball, debian archives, extra files, and series
+may carry a relative path under the sources, and series
+patches resolve beside the series file, keeping their
+series-relative path under `debian/patches` in the quilt
+form; absolute, traversal, or dot-component paths refuse
+naming the field. Declaration is typed: the
 upstream tarball is the `DEBTRANSFORM-TAR`-named archive
 (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`,
 `.tar.zst`, `.zip`) or the single discovered tar-family
@@ -374,10 +381,9 @@ rebuild. A non-UTF-8 sibling name in a discovery role
 instead of being filtered out of discovery. Other source formats, a stock `.dsc` without
 `Package-List`, unknown `DEBTRANSFORM*` fields, a
 `DEBTRANSFORM*` field other than `DEBTRANSFORM-FILES` on a
-stock quilt listing, an unlisted debian-archive sibling,
-and a PGP-signed
-debtransform template are `Unsupported` naming the
-construct, never approximated. Beside `debian/control`, a
+stock quilt listing, and an unlisted debian-archive
+sibling are `Unsupported` naming the construct, never
+approximated. Beside `debian/control`, a
 sibling `debian.control` / `debian.changelog` is the stock
 overlay: declaration reads the overlay control and the plan
 moves both over `debian/` before building, refusing a
@@ -436,10 +442,7 @@ source tree, refuses naming the file instead of being
 silently ignored.
 
 Refused deb shapes are explicit bounds, not gaps to
-approximate: a PGP-signed debtransform template (the
-transform rewrites the `.dsc`, so the signed template
-shape is unproven and refuses naming it; a clearsigned
-stock `.dsc` builds as signed), `3.0 (custom)` and every
+approximate: `3.0 (custom)` and every
 unlisted source format, unknown `DEBTRANSFORM*` fields
 and a `DEBTRANSFORM*` field other than
 `DEBTRANSFORM-FILES` on a stock quilt listing, a

@@ -23,7 +23,10 @@ pub(crate) mod obs;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use buildcrab_backends::{ApkBackend, ArchBackend, DebBackend, FlatpakBackend, RpmBackend};
+use buildcrab_backends::{
+    ApkBackend, ArchBackend, DebBackend, DockerBackend, FlatpakBackend, KiwiBackend,
+    PreinstallImageBackend, ProductComposeBackend, RpmBackend,
+};
 use buildcrab_core::backend::{BackendError, Registry};
 use clap::{CommandFactory, Parser, Subcommand};
 
@@ -89,6 +92,10 @@ pub fn registry() -> Result<Registry, BackendError> {
     registry.register(Box::new(ArchBackend::new()))?;
     registry.register(Box::new(ApkBackend::new()))?;
     registry.register(Box::new(FlatpakBackend::default()))?;
+    registry.register(Box::new(KiwiBackend::new()))?;
+    registry.register(Box::new(DockerBackend::new()))?;
+    registry.register(Box::new(PreinstallImageBackend::new()))?;
+    registry.register(Box::new(ProductComposeBackend::new()))?;
     Ok(registry)
 }
 
@@ -282,7 +289,20 @@ mod tests {
         let registry = registry().unwrap();
         let info = engine::info(&registry).unwrap();
         let ids: Vec<&str> = info.backends().iter().map(|backend| backend.id()).collect();
-        assert_eq!(ids, ["apk", "arch", "deb", "flatpak", "rpm"]);
+        assert_eq!(
+            ids,
+            [
+                "apk",
+                "arch",
+                "deb",
+                "docker",
+                "flatpak",
+                "kiwi",
+                "preinstallimage",
+                "productcompose",
+                "rpm"
+            ]
+        );
         for backend in info.backends() {
             let expected: &[ClaimedRow] = CLAIMED_ENTRIES
                 .iter()

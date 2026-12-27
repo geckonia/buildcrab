@@ -153,7 +153,20 @@ mod tests {
             .iter()
             .map(|backend| backend["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["apk", "arch", "deb", "flatpak", "rpm"]);
+        assert_eq!(
+            ids,
+            [
+                "apk",
+                "arch",
+                "deb",
+                "docker",
+                "flatpak",
+                "kiwi",
+                "preinstallimage",
+                "productcompose",
+                "rpm"
+            ]
+        );
         for backend in value["backends"].as_array().unwrap() {
             let empty = Vec::new();
             let claimed = match backend.get("claimed") {

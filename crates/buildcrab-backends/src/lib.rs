@@ -1,8 +1,9 @@
-//! Recipe backends: rpm, deb, Arch, apk, and flatpak in one
+//! Recipe backends: rpm, deb, Arch, apk, flatpak, kiwi,
+//! docker, preinstallimage, and productcompose in one
 //! crate, one module per format. The binary crate carries only
 //! the CLI; backend parser dependencies live here.
 //!
-//! One shape for all five: narrow
+//! One shape for all of them: narrow
 //! declaration through a dedicated parser where a static
 //! declaration format exists, and the distro's own build tool
 //! inside the engine-prepared root. The engine owns isolation
@@ -28,13 +29,21 @@
 pub mod apk;
 pub mod arch;
 pub mod deb;
+pub mod docker;
 pub mod flatpak;
+pub mod kiwi;
+pub mod preinstallimage;
+pub mod productcompose;
 pub mod rpm;
 
 pub use apk::ApkBackend;
 pub use arch::ArchBackend;
 pub use deb::DebBackend;
+pub use docker::DockerBackend;
 pub use flatpak::FlatpakBackend;
+pub use kiwi::KiwiBackend;
+pub use preinstallimage::PreinstallImageBackend;
+pub use productcompose::ProductComposeBackend;
 pub use rpm::RpmBackend;
 
 use std::collections::HashSet;
@@ -50,14 +59,37 @@ use buildcrab_core::install::{InstallPhase, Step};
 use buildcrab_core::runner::{PosixPath, StepText};
 
 /// Whether installing a `target` root on a `host` engine
-/// needs rpm's `--ignorearch`: only the supported
-/// emulation pair, an aarch64 root under qemu binfmt on
-/// x86_64, as stock init_buildsystem passes it. Rust
-/// target names and RPM arches differ even natively
-/// (i586/i686 vs x86, ppc64le vs powerpc64); those native
-/// installs keep RPM's architecture check.
+/// needs rpm's `--ignorearch`: the modelled qemu-user
+/// emulation pairs from x86_64 (aarch64, ppc64le, s390x,
+/// riscv64), as stock init_buildsystem passes it for a
+/// foreign-arch root under binfmt. i586/i686 targets are
+/// native compat on x86_64 and keep RPM's architecture
+/// check, as do native installs generally: Rust target
+/// names and RPM arches differ even natively (i586/i686
+/// vs x86, ppc64le vs powerpc64). Modelling a pair is not
+/// claiming it: only the claimed entries in the README
+/// status line build, and each cross target claims only
+/// on its own clean dual-run leg.
 pub(crate) fn ignorearch_needed(host: &str, target: &str) -> bool {
-    matches!((host, target), ("x86_64", "aarch64"))
+    matches!(
+        (host, target),
+        ("x86_64", "aarch64" | "ppc64le" | "s390x" | "riscv64")
+    )
+}
+
+/// The modelled qemu-user cross pairs from an x86_64 host,
+/// plus the i586/i686 native-compat targets. A pair
+/// outside this set is not modelled and a cross request
+/// naming it refuses instead of building native silently.
+pub(crate) fn modelled_cross_target(host: &str, target: &str) -> bool {
+    host == target
+        || matches!(
+            (host, target),
+            (
+                "x86_64",
+                "aarch64" | "ppc64le" | "s390x" | "riscv64" | "i586" | "i686"
+            )
+        )
 }
 
 /// Install steps for a resolved rpm closure staged under
@@ -131,6 +163,93 @@ pub(crate) fn rpm_closure_install_steps(request: &BuildRequest) -> Result<Vec<St
         );
     }
     Ok(install_steps)
+}
+
+/// Request fields the image backends (kiwi, docker,
+/// preinstallimage, productcompose) honour: scheduler
+/// metadata and the release counter, accepted unstamped
+/// (the image tools stamp no scheduler counter into the
+/// artifact name the declaration carries), plus the
+/// variant where the format names one. A field outside
+/// this list refuses at init through the shared field
+/// validation, never dropped.
+pub(crate) const IMAGE_REQUEST_FIELDS: &[&str] = &["metadata", "release", "variant"];
+
+/// Dependency flags the rpm-closure image backends
+/// honour, shared with the rpm backend's closure shape.
+pub(crate) const IMAGE_DEPENDENCY_FLAGS: &[&str] =
+    &["preinstall", "noinstall", "runscripts", "vminstall"];
+
+/// Init judgement shared by the image backends: metadata
+/// host_arch, the scheduler release counter shape, and a
+/// target arch the modelled cross pairs do not cover. A
+/// host_arch differing from the target is a cross build;
+/// it plans only for a modelled pair and refuses by name
+/// otherwise, instead of silently building native. The
+/// claimed-entry check still refuses every image target
+/// until a dual-run corpus leg claims it.
+pub(crate) fn validate_image_init(request: &BuildRequest, label: &str) -> Result<(), BackendError> {
+    if let Some(host_arch) = request.metadata().host_arch()
+        && host_arch != request.arch()
+        && !modelled_cross_target(host_arch, request.arch())
+    {
+        return Err(BackendError::Unsupported(format!(
+            "metadata host_arch {host_arch} to target {} is not a modelled \
+             cross pair for {label}; refusing instead of building native",
+            request.arch()
+        )));
+    }
+    validate_scheduler_release(request.release(), label)
+}
+
+/// Plan-time judgement shared by the image backends:
+/// request shape, honoured fields and dependency flags,
+/// distro settings (none applied), and the init judgement
+/// re-checked so plan and init cannot drift.
+pub(crate) fn validate_image_plan(request: &BuildRequest, label: &str) -> Result<(), BackendError> {
+    validate_request(request)?;
+    buildcrab_core::backend::validate_request_fields(request, IMAGE_REQUEST_FIELDS)?;
+    buildcrab_core::backend::validate_dependency_flags(request, IMAGE_DEPENDENCY_FLAGS)?;
+    validate_distro_settings(request, &[])?;
+    validate_image_init(request, label)
+}
+
+/// Install plan for an image backend over the resolved
+/// rpm closure.
+pub(crate) fn rpm_install_plan(
+    request: &BuildRequest,
+) -> Result<buildcrab_core::install::InstallPlan, BackendError> {
+    buildcrab_core::install::InstallPlan::new(rpm_closure_install_steps(request)?)
+        .map_err(|error| BackendError::Unsupported(error.to_string()))
+}
+
+/// Artifact spec under the layout other directory.
+pub(crate) fn other_artifact_spec(
+    request: &BuildRequest,
+    kind: &str,
+    glob: &str,
+) -> Result<ArtifactSpec, BackendError> {
+    let other = buildcrab_core::backend::posix_path(request.root_layout().other())?;
+    ArtifactSpec::new(kind, format!("{other}/{glob}"))
+        .map_err(|error| BackendError::Unsupported(error.to_string()))
+}
+
+/// A bare package or image name: one token, no path, no
+/// glob, no leading dash, no whitespace or control. The
+/// refused value is never echoed.
+pub(crate) fn validate_bare_name(what: &str, name: &str) -> Result<(), BackendError> {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '*' | '?' | '[' | ']')
+        })
+    {
+        Err(BackendError::InvalidRecipe(format!(
+            "{what} is not a bare name"
+        )))
+    } else {
+        Ok(())
+    }
 }
 
 /// Recipe path resolved against the source tree.

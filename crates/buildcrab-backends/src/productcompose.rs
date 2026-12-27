@@ -3,13 +3,21 @@
 //! caller-resolved rpm closure.
 //!
 //! Narrow core: `name`, `version`, `architectures`,
-//! `packagesets`, `content`, and `unpack`, with stock set
-//! resolution (`add`/`sub` over named sets). Flavors,
-//! milestone, iso/baseiso, source, debug, build_options,
-//! and every other top-level key refuse by name; the
-//! refused shapes model only with corpus evidence. The
-//! `__all__` set refuses: it names the whole repository,
-//! which only the scheduler enumerates. No entry is
+//! `packagesets`, `content`, `unpack`, `flavors` selected
+//! by the request variant, `milestone`, and `iso`
+//! including `iso.base` (baseiso), with stock set
+//! resolution: a set name defaults to `main`, sets filter
+//! by flavor and architecture, and `add`/`sub`/`intersect`
+//! resolve recursively over the declared sets. A flavor
+//! overrides architectures, name, content, unpack, and
+//! iso fields; a declared-but-inapplicable set resolves
+//! empty, as stock does. Source, debug, build_options,
+//! scc, repodata, installcheck, and every other
+//! top-level or flavor key refuse by name. The `__all__`
+//! set refuses when applicable: it names the whole
+//! repository, which only the scheduler enumerates.
+//! Qualified set references (`set flavor=x`) and set
+//! cycles refuse instead of truncating. No entry is
 //! claimed and every productcompose target refuses at
 //! the claimed-entry check until a clean dual-run corpus
 //! leg claims it.
@@ -22,7 +30,7 @@ use buildcrab_core::backend::{
 };
 use buildcrab_core::contract::{BuildRequest, ExecutionMode};
 use buildcrab_core::install::Step;
-use buildcrab_core::runner::StepText;
+use buildcrab_core::runner::{RunAs, StepText};
 use serde::Deserialize;
 
 use super::{
@@ -45,6 +53,16 @@ fn unsupported(message: String) -> BackendError {
     BackendError::Unsupported(message)
 }
 
+/// Stock recipes write empty lists as a bare key with a
+/// null value (`packages:`); that reads as empty.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProductCompose {
@@ -59,14 +77,64 @@ struct ProductCompose {
     product_type: Option<String>,
     #[serde(default)]
     summary: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     architectures: Vec<String>,
     #[serde(default)]
-    unpack: Vec<String>,
+    content: Option<Vec<String>>,
     #[serde(default)]
-    content: Vec<String>,
+    unpack: Option<Vec<String>>,
     #[serde(default)]
+    milestone: Option<String>,
+    #[serde(default)]
+    iso: Option<Iso>,
+    // Flavors stay unparsed until selection: an
+    // unselected flavor builds in its own job, so its
+    // keys and shapes do not refuse this one.
+    #[serde(default, deserialize_with = "null_as_default")]
+    flavors: BTreeMap<String, yaml_serde::Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
     packagesets: Vec<PackageSet>,
+}
+
+/// One flavor's overrides over the global fields. Unknown
+/// keys are judged by the pre-scan for the selected
+/// flavor only: an unselected flavor builds in its own
+/// job, so its unmodelled keys do not refuse this one.
+#[derive(Debug, Default, Deserialize)]
+struct Flavor {
+    #[serde(default)]
+    architectures: Option<Vec<String>>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    version: Option<yaml_serde::Value>,
+    #[serde(default, rename = "product-type")]
+    product_type: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    content: Option<Vec<String>>,
+    #[serde(default)]
+    unpack: Option<Vec<String>>,
+    #[serde(default)]
+    iso: Option<Iso>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Iso {
+    #[serde(default)]
+    publisher: Option<String>,
+    #[serde(default)]
+    volume_id: Option<String>,
+    #[serde(default)]
+    tree: Option<String>,
+    #[serde(default)]
+    base: Option<String>,
+    #[serde(default)]
+    joliet: Option<bool>,
+    #[serde(default)]
+    checksums: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,23 +142,345 @@ struct ProductCompose {
 struct PackageSet {
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
+    flavors: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    architectures: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     packages: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     add: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     sub: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    intersect: Vec<String>,
+}
+
+impl PackageSet {
+    fn name(&self) -> &str {
+        self.name.as_deref().unwrap_or("main")
+    }
+
+    fn applies(&self, arch: &str, flavor: Option<&str>) -> bool {
+        (self.flavors.is_empty()
+            || flavor.is_some_and(|flavor| self.flavors.iter().any(|seen| seen == flavor)))
+            && (self.architectures.is_empty() || self.architectures.iter().any(|seen| seen == arch))
+    }
 }
 
 struct ProductRecipe {
     name: String,
     packages: Vec<String>,
+    flavor: Option<String>,
+    milestone: Option<String>,
+    baseiso: Option<String>,
 }
 
-fn parse_productcompose(text: &str, arch: &str) -> Result<ProductRecipe, BackendError> {
-    // Name the refused shape before the strict parse, so
-    // flavors/milestone/iso and friends refuse by their
-    // own name instead of as an unknown field.
+/// Refuse an unmodelled key by its own name instead of
+/// as an unknown-field parse error.
+fn check_keys(
+    mapping: &yaml_serde::Mapping,
+    allowed: &[&str],
+    what: &str,
+) -> Result<(), BackendError> {
+    for (key, _) in mapping {
+        let Some(key) = key.as_str() else {
+            return Err(BackendError::InvalidRecipe(format!(
+                "productcompose {what} key is not a string"
+            )));
+        };
+        if !allowed.contains(&key) {
+            return Err(unsupported(format!(
+                "productcompose {what}{key} is not modelled; refusing"
+            )));
+        }
+    }
+    Ok(())
+}
+
+const ISO_KEYS: &[&str] = &[
+    "publisher",
+    "volume_id",
+    "tree",
+    "base",
+    "joliet",
+    "checksums",
+];
+
+fn check_nested_keys(
+    mapping: &yaml_serde::Mapping,
+    variant: Option<&str>,
+) -> Result<(), BackendError> {
+    check_keys(
+        mapping,
+        &[
+            "product_compose_schema",
+            "vendor",
+            "name",
+            "version",
+            "product-type",
+            "summary",
+            "architectures",
+            "content",
+            "unpack",
+            "milestone",
+            "iso",
+            "flavors",
+            "packagesets",
+        ],
+        "",
+    )?;
+    // A bare key reads as an empty list in stock
+    // recipes; judged overrides refuse it instead of
+    // falling back to the global value or the default
+    // set, which is where the scheduler parser and
+    // product-composer diverge.
+    if mapping.get("content").is_some_and(|value| value.is_null()) {
+        return Err(unsupported(
+            "productcompose content is empty; refusing".into(),
+        ));
+    }
+    if let Some(iso) = mapping.get("iso").and_then(|iso| iso.as_mapping()) {
+        check_keys(iso, ISO_KEYS, "iso ")?;
+        if iso.get("checksums").is_some_and(|value| value.is_null()) {
+            return Err(unsupported(
+                "productcompose iso checksums is empty; refusing".into(),
+            ));
+        }
+    }
+    if let Some(variant) = variant
+        && let Some(flavor) = mapping
+            .get("flavors")
+            .and_then(|flavors| flavors.as_mapping())
+            .and_then(|flavors| flavors.get(variant))
+            .and_then(|flavor| flavor.as_mapping())
+    {
+        check_keys(
+            flavor,
+            &[
+                "architectures",
+                "name",
+                "version",
+                "product-type",
+                "summary",
+                "content",
+                "unpack",
+                "iso",
+            ],
+            "flavor ",
+        )?;
+        for (key, value) in flavor {
+            if value.is_null() {
+                let key = key.as_str().unwrap_or_default();
+                return Err(unsupported(format!(
+                    "productcompose flavor {key} is empty; refusing"
+                )));
+            }
+        }
+        if let Some(iso) = flavor.get("iso").and_then(|iso| iso.as_mapping()) {
+            check_keys(iso, ISO_KEYS, "iso ")?;
+            for (key, value) in iso {
+                if value.is_null() {
+                    let key = key.as_str().unwrap_or_default();
+                    return Err(unsupported(format!(
+                        "productcompose iso {key} is empty; refusing"
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(sets) = mapping
+        .get("packagesets")
+        .and_then(|sets| sets.as_sequence())
+    {
+        for set in sets {
+            if let Some(set) = set.as_mapping() {
+                check_keys(
+                    set,
+                    &[
+                        "name",
+                        "flavors",
+                        "architectures",
+                        "packages",
+                        "add",
+                        "sub",
+                        "intersect",
+                    ],
+                    "packageset ",
+                )?;
+                if set.get("name").is_some_and(|value| value.is_null()) {
+                    return Err(unsupported(
+                        "productcompose packageset name is empty; refusing".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_reference(name: &str) -> Result<(), BackendError> {
+    if name == "__all__" {
+        return Err(unsupported(
+            "productcompose __all__ set is not modelled: only the scheduler \
+             enumerates the repository; refusing"
+                .into(),
+        ));
+    }
+    if name.chars().any(|c| c.is_whitespace() || c == '=') {
+        return Err(unsupported(format!(
+            "productcompose qualified packageset reference {name:?} is not \
+             modelled; refusing"
+        )));
+    }
+    validate_bare_name("productcompose packageset name", name)
+}
+
+struct Resolver<'a> {
+    sets: &'a [PackageSet],
+}
+
+impl Resolver<'_> {
+    fn resolve(
+        &self,
+        name: &str,
+        arch: &str,
+        flavor: Option<&str>,
+        stack: &mut Vec<String>,
+    ) -> Result<Vec<String>, BackendError> {
+        check_reference(name)?;
+        if stack.iter().any(|seen| seen == name) {
+            return Err(unsupported(format!(
+                "productcompose packageset cycle through {name:?}; refusing"
+            )));
+        }
+        let mut applicable = self
+            .sets
+            .iter()
+            .filter(|set| set.name() == name && set.applies(arch, flavor));
+        let Some(set) = applicable.next() else {
+            // Declared but filtered out for this flavor or
+            // architecture resolves empty, as stock does;
+            // a name declared nowhere refuses.
+            if self.sets.iter().any(|set| set.name() == name) {
+                return Ok(Vec::new());
+            }
+            return Err(unsupported(format!(
+                "productcompose packageset {name:?} is not declared; refusing"
+            )));
+        };
+        if applicable.next().is_some() {
+            return Err(BackendError::InvalidRecipe(format!(
+                "productcompose packageset {name:?} repeats for arch {arch}"
+            )));
+        }
+        stack.push(name.to_owned());
+        let resolved = self.resolve_set(set, arch, flavor, stack);
+        stack.pop();
+        resolved
+    }
+
+    fn resolve_set(
+        &self,
+        set: &PackageSet,
+        arch: &str,
+        flavor: Option<&str>,
+        stack: &mut Vec<String>,
+    ) -> Result<Vec<String>, BackendError> {
+        let mut packages: Vec<String> = Vec::new();
+        let push = |packages: &mut Vec<String>, package: &str| {
+            if !packages.iter().any(|seen| seen == package) {
+                packages.push(package.to_owned());
+            }
+        };
+        for package in &set.packages {
+            if package == "__all__" {
+                return Err(unsupported(
+                    "productcompose __all__ set is not modelled: only the \
+                     scheduler enumerates the repository; refusing"
+                        .into(),
+                ));
+            }
+            validate_bare_name("productcompose package", package)?;
+            push(&mut packages, package);
+        }
+        for added in &set.add {
+            for package in self.resolve(added, arch, flavor, stack)? {
+                push(&mut packages, &package);
+            }
+        }
+        for subtracted in &set.sub {
+            let removed = self.resolve(subtracted, arch, flavor, stack)?;
+            packages.retain(|package| !removed.contains(package));
+        }
+        for intersected in &set.intersect {
+            let kept = self.resolve(intersected, arch, flavor, stack)?;
+            packages.retain(|package| kept.contains(package));
+        }
+        Ok(packages)
+    }
+}
+
+fn merged_iso(global: Option<&Iso>, flavor: Option<&Iso>) -> Iso {
+    let pick = |global: &Option<String>, flavor: &Option<String>| {
+        flavor.clone().or_else(|| global.clone())
+    };
+    let (global, flavor) = (
+        global.cloned().unwrap_or_default(),
+        flavor.cloned().unwrap_or_default(),
+    );
+    Iso {
+        publisher: pick(&global.publisher, &flavor.publisher),
+        volume_id: pick(&global.volume_id, &flavor.volume_id),
+        tree: pick(&global.tree, &flavor.tree),
+        base: pick(&global.base, &flavor.base),
+        joliet: flavor.joliet.or(global.joliet),
+        checksums: flavor.checksums.or(global.checksums),
+    }
+}
+
+fn validate_iso(iso: &Iso) -> Result<(), BackendError> {
+    for (what, value) in [("publisher", &iso.publisher), ("volume_id", &iso.volume_id)] {
+        if let Some(value) = value
+            && (value.is_empty() || value.chars().any(|c| c.is_control()))
+        {
+            return Err(BackendError::InvalidRecipe(format!(
+                "productcompose iso {what} is not a plain string"
+            )));
+        }
+    }
+    if let Some(tree) = &iso.tree
+        && tree != "drop"
+    {
+        return Err(unsupported(
+            "productcompose iso tree is modelled only as drop; refusing".into(),
+        ));
+    }
+    if let Some(checksums) = &iso.checksums {
+        let mut seen: Vec<&str> = Vec::new();
+        for checksum in checksums {
+            if !matches!(checksum.as_str(), "sha256" | "sha512")
+                || seen.contains(&checksum.as_str())
+            {
+                return Err(unsupported(format!(
+                    "productcompose iso checksums entry {checksum:?} is not \
+                     modelled; refusing"
+                )));
+            }
+            seen.push(checksum);
+        }
+    }
+    if let Some(base) = &iso.base {
+        validate_bare_name("productcompose iso base", base)?;
+    }
+    Ok(())
+}
+
+fn parse_productcompose(
+    text: &str,
+    arch: &str,
+    variant: Option<&str>,
+) -> Result<ProductRecipe, BackendError> {
     let value: yaml_serde::Value = yaml_serde::from_str(text)
         .map_err(|error| BackendError::InvalidRecipe(format!("productcompose YAML: {error}")))?;
     let Some(mapping) = value.as_mapping() else {
@@ -98,30 +488,7 @@ fn parse_productcompose(text: &str, arch: &str) -> Result<ProductRecipe, Backend
             "productcompose recipe is not a mapping".into(),
         ));
     };
-    for (key, _) in mapping {
-        let Some(key) = key.as_str() else {
-            return Err(BackendError::InvalidRecipe(
-                "productcompose key is not a string".into(),
-            ));
-        };
-        match key {
-            "product_compose_schema"
-            | "vendor"
-            | "name"
-            | "version"
-            | "product-type"
-            | "summary"
-            | "architectures"
-            | "unpack"
-            | "content"
-            | "packagesets" => {}
-            refused => {
-                return Err(unsupported(format!(
-                    "productcompose {refused} is not modelled; refusing"
-                )));
-            }
-        }
-    }
+    check_nested_keys(mapping, variant)?;
     let parsed: ProductCompose = yaml_serde::from_value(value)
         .map_err(|error| BackendError::InvalidRecipe(format!("productcompose YAML: {error}")))?;
     let _ = (
@@ -132,101 +499,159 @@ fn parse_productcompose(text: &str, arch: &str) -> Result<ProductRecipe, Backend
         &parsed.summary,
     );
     validate_bare_name("productcompose name", &parsed.name)?;
-    if !parsed.architectures.is_empty() && !parsed.architectures.iter().any(|seen| seen == arch) {
+
+    let flavor: Option<Flavor> = match variant {
+        Some(variant) => {
+            let value = parsed.flavors.get(variant).ok_or_else(|| {
+                unsupported(format!(
+                    "productcompose flavor {variant:?} is not declared; refusing"
+                ))
+            })?;
+            Some(yaml_serde::from_value(value.clone()).map_err(|error| {
+                BackendError::InvalidRecipe(format!("productcompose YAML: {error}"))
+            })?)
+        }
+        None => None,
+    };
+    if parsed
+        .content
+        .as_ref()
+        .is_some_and(|content| content.is_empty())
+    {
+        return Err(unsupported(
+            "productcompose content is empty; refusing".into(),
+        ));
+    }
+    for iso in [
+        parsed.iso.as_ref(),
+        flavor.as_ref().and_then(|flavor| flavor.iso.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if iso
+            .checksums
+            .as_ref()
+            .is_some_and(|checksums| checksums.is_empty())
+        {
+            return Err(unsupported(
+                "productcompose iso checksums is empty; refusing".into(),
+            ));
+        }
+    }
+    if let Some(flavor) = &flavor {
+        let _ = (&flavor.version, &flavor.product_type, &flavor.summary);
+        // An empty flavor list overrides in the scheduler
+        // parser and does not override in product-composer;
+        // refuse the ambiguous shape by name.
+        for (what, list) in [
+            ("architectures", &flavor.architectures),
+            ("content", &flavor.content),
+            ("unpack", &flavor.unpack),
+        ] {
+            if list.as_ref().is_some_and(|list| list.is_empty()) {
+                return Err(unsupported(format!(
+                    "productcompose flavor {what} is empty; refusing"
+                )));
+            }
+        }
+    }
+
+    let architectures = flavor
+        .as_ref()
+        .and_then(|flavor| flavor.architectures.clone())
+        .unwrap_or_else(|| parsed.architectures.clone());
+    for seen in &architectures {
+        validate_bare_name("productcompose architecture", seen)?;
+    }
+    if !architectures.iter().any(|seen| seen == arch) {
         return Err(unsupported(format!(
-            "productcompose architectures {:?} do not name target arch {arch}; refusing",
-            parsed.architectures
+            "productcompose architectures {architectures:?} do not name \
+             target arch {arch}; refusing"
         )));
     }
-    // Stock set resolution: named sets carry packages;
-    // an unnamed set adds and subtracts named sets. The
-    // declared set is the union of the content and
-    // unpack sets after resolution.
-    let mut named: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut resolved: Vec<String> = Vec::new();
-    let push = |packages: &mut Vec<String>, package: &str| {
-        if !packages.iter().any(|seen| seen == package) {
-            packages.push(package.to_owned());
-        }
-    };
+    let name = flavor
+        .as_ref()
+        .and_then(|flavor| flavor.name.clone())
+        .unwrap_or_else(|| parsed.name.clone());
+    validate_bare_name("productcompose name", &name)?;
+    if let Some(milestone) = &parsed.milestone {
+        validate_bare_name("productcompose milestone", milestone)?;
+    }
+    let iso = merged_iso(
+        parsed.iso.as_ref(),
+        flavor.as_ref().and_then(|flavor| flavor.iso.as_ref()),
+    );
+    validate_iso(&iso)?;
+    let _ = (&iso.publisher, &iso.volume_id, &iso.tree, &iso.joliet);
+
     for set in &parsed.packagesets {
-        for package in &set.packages {
-            if package == "__all__" {
-                return Err(unsupported(
-                    "productcompose __all__ set is not modelled: only the scheduler \
-                     enumerates the repository; refusing"
-                        .into(),
-                ));
-            }
-            validate_bare_name("productcompose package", package)?;
+        validate_bare_name("productcompose packageset name", set.name())?;
+        for seen in &set.architectures {
+            validate_bare_name("productcompose architecture", seen)?;
         }
-        match &set.name {
-            Some(name) => {
-                if !set.add.is_empty() || !set.sub.is_empty() {
-                    return Err(unsupported(format!(
-                        "productcompose named packageset {name:?} carries add/sub, \
-                         which is not modelled; refusing instead of dropping it"
-                    )));
-                }
-                validate_bare_name("productcompose packageset name", name)?;
-                if named.insert(name.clone(), set.packages.clone()).is_some() {
-                    return Err(BackendError::InvalidRecipe(format!(
-                        "productcompose packageset {name:?} repeats"
-                    )));
-                }
+        if set.flavors.iter().any(|seen| seen.is_empty()) {
+            return Err(BackendError::InvalidRecipe(
+                "productcompose packageset flavor filter is empty".into(),
+            ));
+        }
+    }
+
+    // Entry points: flavor content/unpack override the
+    // global lists; content defaults to the main set.
+    let (content, content_defaulted) = match flavor
+        .as_ref()
+        .and_then(|flavor| flavor.content.clone())
+        .or_else(|| parsed.content.clone())
+    {
+        Some(content) => (content, false),
+        None => (vec!["main".to_owned()], true),
+    };
+    let unpack = flavor
+        .as_ref()
+        .and_then(|flavor| flavor.unpack.clone())
+        .or_else(|| parsed.unpack.clone())
+        .unwrap_or_default();
+    let resolver = Resolver {
+        sets: &parsed.packagesets,
+    };
+    let mut packages: Vec<String> = Vec::new();
+    // Stock collects the declared set over every listed
+    // architecture; the medium carries all of them.
+    for seen_arch in &architectures {
+        for entry in content.iter().chain(unpack.iter()) {
+            if content_defaulted
+                && entry == "main"
+                && !parsed.packagesets.iter().any(|set| set.name() == "main")
+            {
+                continue;
             }
-            None => {
-                for added in &set.add {
-                    if added == "__all__" {
-                        return Err(unsupported(
-                            "productcompose __all__ set is not modelled: only the \
-                             scheduler enumerates the repository; refusing"
-                                .into(),
-                        ));
-                    }
-                    let Some(packages) = named.get(added) else {
-                        return Err(unsupported(format!(
-                            "productcompose add names unknown set {added:?}; refusing"
-                        )));
-                    };
-                    for package in packages.clone() {
-                        push(&mut resolved, &package);
-                    }
-                }
-                for subtracted in &set.sub {
-                    let Some(packages) = named.get(subtracted) else {
-                        return Err(unsupported(format!(
-                            "productcompose sub names unknown set {subtracted:?}; refusing"
-                        )));
-                    };
-                    let packages = packages.clone();
-                    resolved.retain(|package| !packages.contains(package));
-                }
-                for package in &set.packages {
-                    push(&mut resolved, package);
+            for package in resolver.resolve(entry, seen_arch, variant, &mut Vec::new())? {
+                if !packages.contains(&package) {
+                    packages.push(package);
                 }
             }
         }
     }
-    let mut packages = resolved;
-    for set_name in parsed.content.iter().chain(parsed.unpack.iter()) {
-        let Some(set_packages) = named.get(set_name) else {
-            return Err(unsupported(format!(
-                "productcompose content/unpack names unknown set {set_name:?}; refusing"
-            )));
-        };
-        for package in set_packages.clone() {
-            push(&mut packages, &package);
-        }
-    }
-    if packages.is_empty() {
+    if packages.is_empty() && iso.base.is_none() {
         return Err(BackendError::InvalidRecipe(
             "productcompose recipe declares no packages".into(),
         ));
     }
+    // The base image arrives as the baseiso-<name>
+    // package in the closure, as stock declares it.
+    if let Some(base) = &iso.base {
+        let dependency = format!("baseiso-{base}");
+        if !packages.contains(&dependency) {
+            packages.push(dependency);
+        }
+    }
     Ok(ProductRecipe {
-        name: parsed.name,
+        name,
         packages,
+        flavor: variant.map(str::to_owned),
+        milestone: parsed.milestone.clone(),
+        baseiso: iso.base.clone(),
     })
 }
 
@@ -278,18 +703,15 @@ impl RecipeBackend for ProductComposeBackend {
     }
 
     fn validate_init(&self, request: &BuildRequest) -> Result<(), BackendError> {
-        validate_image_init(request, "productcompose")?;
-        if request.variant().is_some() {
-            return Err(unsupported(
-                "productcompose flavor variant is not modelled; refusing".into(),
-            ));
-        }
-        Ok(())
+        // The flavor variant is judged against the recipe
+        // at declare/plan time, where the flavors are read.
+        validate_image_init(request, "productcompose")
     }
 
     fn declare(&self, request: &BuildRequest) -> Result<Declaration, BackendError> {
         recipe_inside_sources(request)?;
-        let recipe = parse_productcompose(&read_recipe(request)?, request.arch())?;
+        let recipe =
+            parse_productcompose(&read_recipe(request)?, request.arch(), request.variant())?;
         Ok(declaration(request, &recipe))
     }
 
@@ -304,7 +726,8 @@ impl RecipeBackend for ProductComposeBackend {
         validate_image_plan(request, "productcompose")?;
         self.validate_init(request)?;
         recipe_inside_sources(request)?;
-        let recipe = parse_productcompose(&read_recipe(request)?, request.arch())?;
+        let recipe =
+            parse_productcompose(&read_recipe(request)?, request.arch(), request.variant())?;
         let other = request.root_layout().other().to_owned();
         let recipe_name = request
             .recipe()
@@ -312,24 +735,66 @@ impl RecipeBackend for ProductComposeBackend {
             .and_then(|name| name.to_str())
             .unwrap_or_default()
             .to_owned();
-        let step = Step::build(
-            "product-composer",
-            BuildCommand::new_typed(
+        // Stock invocation: build subcommand, flavor when
+        // selected, recipe, output directory. A baseiso
+        // build runs as root, as stock does.
+        let mut args = vec![StepText::literal("build")];
+        if let Some(flavor) = &recipe.flavor {
+            args.push(StepText::literal("--flavor"));
+            args.push(StepText::literal(flavor.clone()));
+        }
+        args.extend([
+            StepText::literal("-v"),
+            StepText::literal("--clean"),
+            StepText::root_path(workdir(&staged_recipe_dir(request).join(recipe_name))?),
+            StepText::root_path(workdir(&other)?),
+        ]);
+        let run_as = if recipe.baseiso.is_some() {
+            RunAs::Root
+        } else {
+            RunAs::BuildUser
+        };
+        let mut steps = vec![
+            Step::build(
                 "product-composer",
-                vec![
-                    StepText::literal("--arch"),
-                    StepText::literal(request.arch()),
-                    StepText::literal("--output-dir"),
-                    StepText::root_path(workdir(&other)?),
-                    StepText::root_path(workdir(&staged_recipe_dir(request).join(recipe_name))?),
-                ],
-            )?,
-        )
-        .with_workdir(workdir(&staged_recipe_dir(request))?);
+                BuildCommand::new_typed("product-composer", args)?,
+            )
+            .with_workdir(workdir(&staged_recipe_dir(request))?)
+            .with_run_as(run_as),
+        ];
+        if let Some(milestone) = &recipe.milestone {
+            // Stock stamps the milestone beside every iso,
+            // report, and product directory in the output.
+            // Paths and the milestone ride as $1/$2 so no
+            // shell quoting is approximated.
+            steps.push(
+                Step::build(
+                    "productcompose-milestone",
+                    BuildCommand::new_typed(
+                        "sh",
+                        vec![
+                            StepText::literal("-c"),
+                            StepText::literal(
+                                "cd \"$1\" || exit 1; for i in *; do case \"$i\" in \
+                                 *.iso) printf '%s\\n' \"$2\" > \"${i%.iso}.milestone\" ;; \
+                                 *.report) printf '%s\\n' \"$2\" > \"${i%.report}.milestone\" ;; \
+                                 *) test -d \"$i\" || continue; \
+                                 printf '%s\\n' \"$2\" > \"$i.milestone\" ;; esac; done",
+                            ),
+                            StepText::literal("sh"),
+                            StepText::root_path(workdir(&other)?),
+                            StepText::literal(milestone.clone()),
+                        ],
+                    )?,
+                )
+                .with_workdir(workdir(&staged_recipe_dir(request))?)
+                .with_run_as(run_as),
+            );
+        }
         let plan = BuildPlan::new(declaration(request, &recipe), context.mode())
             .with_install(rpm_install_plan(request)?)
             .with_directories(vec![other])
-            .with_build_steps(vec![step])
+            .with_build_steps(steps)
             .with_artifact_specs(vec![other_artifact_spec(request, "productcompose", "**")?]);
         plan.validate()?;
         Ok(plan)
@@ -356,7 +821,34 @@ packagesets:
   sub: [blacklist]
 ";
 
+    const FLAVORED: &str = "\
+product_compose_schema: 0.2
+name: example
+version: 1.0
+architectures: [x86_64]
+content: [mainset]
+flavors:
+  extra:
+    architectures: [x86_64]
+    name: example-extra
+    content: [extraset]
+    iso:
+      base: agama-installer
+  arm:
+    architectures: [aarch64]
+    content: [extraset]
+packagesets:
+- name: mainset
+  packages: [main-package]
+- name: extraset
+  packages: [extra-package]
+";
+
     fn request_with(text: &str) -> (PathBuf, BuildRequest) {
+        request_with_variant(text, None)
+    }
+
+    fn request_with_variant(text: &str, variant: Option<&str>) -> (PathBuf, BuildRequest) {
         let dir = std::env::temp_dir().join(format!(
             "buildcrab-productcompose-{}-{:?}",
             std::process::id(),
@@ -365,13 +857,46 @@ packagesets:
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("example.productcompose"), text).unwrap();
-        let request = super::super::test_request(
+        let mut request = super::super::test_request(
             "example.productcompose",
             dir.clone(),
             "x86_64",
             "openSUSE:Factory",
         );
+        if let Some(variant) = variant {
+            request = request.with_variant(variant).unwrap();
+        }
         (dir, request)
+    }
+
+    fn deps(request: &BuildRequest) -> Vec<String> {
+        ProductComposeBackend::new()
+            .declare(request)
+            .unwrap()
+            .dependencies
+            .iter()
+            .map(|dep| dep.name.clone())
+            .collect()
+    }
+
+    fn plan_args(request: &BuildRequest, step: usize) -> Vec<String> {
+        let plan = ProductComposeBackend::new()
+            .plan(&PlanContext::new(request, ExecutionMode::EngineRoot))
+            .unwrap();
+        plan.build_steps()[step]
+            .command
+            .args()
+            .iter()
+            .map(|arg| arg.resolve(""))
+            .collect()
+    }
+
+    fn declare_error(text: &str, variant: Option<&str>) -> String {
+        let (_dir, request) = request_with_variant(text, variant);
+        ProductComposeBackend::new()
+            .declare(&request)
+            .unwrap_err()
+            .to_string()
     }
 
     #[test]
@@ -379,52 +904,411 @@ packagesets:
         let (_dir, request) = request_with(RECIPE);
         let backend = ProductComposeBackend::new();
         assert!(backend.claimed().is_empty());
+        assert_eq!(deps(&request), ["skelcd-example"]);
         let declared = backend.declare(&request).unwrap();
-        let deps: Vec<&str> = declared
-            .dependencies
-            .iter()
-            .map(|dep| dep.name.as_str())
-            .collect();
-        assert_eq!(deps, ["skelcd-example"]);
+        assert_eq!(declared.outputs[0].name, "example");
         let plan = backend
             .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
             .unwrap();
         assert_eq!(plan.build_steps()[0].command.program(), "product-composer");
+        // Stock invocation shape: build subcommand, recipe,
+        // output directory; no --arch/--output-dir options.
+        let args = plan_args(&request, 0);
+        assert_eq!(args[0], "build");
+        assert!(args.iter().any(|arg| arg == "--clean"), "{args:?}");
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--arch" || arg == "--output-dir"),
+            "{args:?}"
+        );
+        assert!(
+            args.iter()
+                .any(|arg| arg.ends_with("example.productcompose")),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn flavor_variant_selects_flavor_content_name_and_baseiso() {
+        let (_dir, request) = request_with_variant(FLAVORED, Some("extra"));
+        let backend = ProductComposeBackend::new();
+        assert!(backend.validate_init(&request).is_ok());
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+        let declared = backend.declare(&request).unwrap();
+        assert_eq!(declared.outputs[0].name, "example-extra");
+        let plan = backend
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        let args = plan_args(&request, 0);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--flavor" && pair[1] == "extra"),
+            "{args:?}"
+        );
+        // A baseiso build runs as root, as stock does.
+        assert_eq!(
+            plan.build_steps()[0].run_as,
+            buildcrab_core::runner::RunAs::Root
+        );
+
+        // No variant builds the unflavored product.
+        let (_dir, request) = request_with(FLAVORED);
+        assert_eq!(deps(&request), ["main-package"]);
+        assert!(
+            !plan_args(&request, 0).iter().any(|arg| arg == "--flavor"),
+            "unflavored plan must not pass --flavor"
+        );
+    }
+
+    #[test]
+    fn flavor_variant_must_name_a_declared_flavor_for_the_target_arch() {
+        // Variant naming no declared flavor refuses.
+        let error = declare_error(FLAVORED, Some("missing"));
+        assert!(error.contains("flavor"), "{error}");
+        // Variant with no flavors declared at all refuses.
+        let error = declare_error(RECIPE, Some("extra"));
+        assert!(error.contains("flavor"), "{error}");
+        // Flavor whose architectures exclude the target refuses.
+        let error = declare_error(FLAVORED, Some("arm"));
+        assert!(error.contains("architectures"), "{error}");
+        // Empty flavor content is ambiguous between the
+        // scheduler parser and product-composer; refuse.
+        let text = FLAVORED.replace("content: [extraset]\n    iso:", "content: []\n    iso:");
+        let error = declare_error(&text, Some("extra"));
+        assert!(error.contains("content"), "{error}");
+        // Unmodelled flavor keys refuse by name.
+        let text = FLAVORED.replace(
+            "    content: [extraset]\n    iso:",
+            "    content: [extraset]\n    source: split\n    iso:",
+        );
+        let error = declare_error(&text, Some("extra"));
+        assert!(error.contains("source"), "{error}");
+        // Milestone is top-level only; a flavor milestone
+        // and a flavor product_directory_name refuse.
+        for key in ["milestone: Beta1", "product_directory_name: example-1"] {
+            let text = FLAVORED.replace(
+                "    content: [extraset]\n    iso:",
+                &format!("    content: [extraset]\n    {key}\n    iso:"),
+            );
+            let needle = key.split(':').next().unwrap();
+            let error = declare_error(&text, Some("extra"));
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+    }
+
+    #[test]
+    fn milestone_and_iso_model_with_milestone_stamp_step() {
+        let text = format!(
+            "{RECIPE}milestone: Beta1\niso:\n  publisher: Example Publisher\n  \
+             volume_id: EXAMPLE\n  tree: drop\n  joliet: false\n  \
+             checksums: [sha256, sha512]\n"
+        );
+        let (_dir, request) = request_with(&text);
+        assert_eq!(deps(&request), ["skelcd-example"]);
+        let plan = ProductComposeBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(plan.build_steps().len(), 2);
+        assert_eq!(plan.build_steps()[1].id, "productcompose-milestone");
+        let args = plan_args(&request, 1);
+        assert!(args.iter().any(|arg| arg == "Beta1"), "{args:?}");
+        assert!(
+            args.iter().any(|arg| arg.contains(".milestone")),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn iso_baseiso_declares_baseiso_dependency_and_root_step() {
+        let text = format!("{RECIPE}iso:\n  base: agama-installer\n");
+        let (_dir, request) = request_with(&text);
+        assert_eq!(
+            deps(&request),
+            ["skelcd-example", "baseiso-agama-installer"]
+        );
+        let plan = ProductComposeBackend::new()
+            .plan(&PlanContext::new(&request, ExecutionMode::EngineRoot))
+            .unwrap();
+        assert_eq!(
+            plan.build_steps()[0].run_as,
+            buildcrab_core::runner::RunAs::Root
+        );
+        // A flavor iso base overrides the global base.
+        let text = FLAVORED.replace(
+            "content: [mainset]\n",
+            "content: [mainset]\niso:\n  base: global-base\n",
+        );
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+        let (_dir, request) = request_with(&text);
+        assert_eq!(deps(&request), ["main-package", "baseiso-global-base"]);
+        // A flavor iso without a base keeps the global base.
+        let text = text.replace("      base: agama-installer", "      publisher: Example");
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-global-base"]);
+    }
+
+    #[test]
+    fn packageset_flavor_and_arch_filters_resolve_per_selection() {
+        // Main adds both flavor sets; only the applicable
+        // entry contributes, and the inapplicable set's
+        // __all__ is never evaluated.
+        let text = "\
+name: example
+architectures: [x86_64]
+flavors:
+  extra:
+    architectures: [x86_64]
+packagesets:
+- name: main
+  add: [extra-set, other-set]
+- name: extra-set
+  flavors: [extra]
+  architectures: [x86_64]
+  packages: [extra-package]
+- name: other-set
+  flavors: [other]
+  add: [__all__]
+";
+        let (_dir, request) = request_with_variant(text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package"]);
+        // Unflavored, neither filtered set applies and the
+        // product declares no packages.
+        let error = declare_error(text, None);
+        assert!(error.contains("no packages"), "{error}");
+        // Applicable __all__ refuses.
+        let text = text.replace("flavors: [other]", "flavors: [extra]");
+        let error = declare_error(&text, Some("extra"));
+        assert!(error.contains("__all__"), "{error}");
+    }
+
+    #[test]
+    fn packageset_intersect_cycles_and_qualified_references() {
+        let text = "\
+name: example
+architectures: [x86_64]
+content: [main]
+packagesets:
+- name: main
+  packages: [keep-package, drop-package]
+  intersect: [keep-set]
+- name: keep-set
+  packages: [keep-package]
+";
+        let (_dir, request) = request_with(text);
+        assert_eq!(deps(&request), ["keep-package"]);
+
+        let cyclic = text.replace("intersect: [keep-set]", "add: [main]");
+        let error = declare_error(&cyclic, None);
+        assert!(error.contains("cycle"), "{error}");
+
+        let qualified = text.replace("intersect: [keep-set]", "add: ['keep-set flavor=extra']");
+        let error = declare_error(&qualified, None);
+        assert!(error.contains("qualified"), "{error}");
+
+        let unknown = text.replace("intersect: [keep-set]", "add: [missing-set]");
+        let error = declare_error(&unknown, None);
+        assert!(error.contains("missing-set"), "{error}");
+    }
+
+    #[test]
+    fn multi_architectures_union_filtered_sets() {
+        let text = "\
+name: example
+architectures: [x86_64, aarch64]
+content: [main]
+packagesets:
+- name: main
+  add: [x86-set, arm-set]
+- name: x86-set
+  architectures: [x86_64]
+  packages: [x86-package]
+- name: arm-set
+  architectures: [aarch64]
+  packages: [arm-package]
+";
+        let (_dir, request) = request_with(text);
+        assert_eq!(deps(&request), ["x86-package", "arm-package"]);
     }
 
     #[test]
     fn unmodelled_shapes_refuse_by_name() {
         for (text, needle) in [
             (
-                format!("{RECIPE}flavors:\n  extra:\n    architectures: [x86_64]\n"),
-                "flavors",
-            ),
-            (format!("{RECIPE}milestone: 1\n"), "milestone"),
-            (format!("{RECIPE}iso:\n  publisher: example\n"), "iso"),
-            (
                 format!("{RECIPE}build_options: [add_slsa_provenance]\n"),
                 "build_options",
             ),
+            (format!("{RECIPE}source: split\n"), "source"),
+            (format!("{RECIPE}debug: split\n"), "debug"),
+            (format!("{RECIPE}scc:\n  description: example\n"), "scc"),
+            (format!("{RECIPE}bcntsynctag: example\n"), "bcntsynctag"),
+            (
+                RECIPE.replace(
+                    "- name: blacklist\n  packages: [bad-package]",
+                    "- name: blacklist\n  supportstatus: l3\n  packages: [bad-package]",
+                ),
+                "supportstatus",
+            ),
+            (format!("{RECIPE}iso:\n  vendor_id: EXAMPLE\n"), "vendor_id"),
+            (format!("{RECIPE}iso:\n  checksums: [md5]\n"), "checksums"),
+            (format!("{RECIPE}iso:\n  tree: keep\n"), "tree"),
             (
                 RECIPE.replace("add: [unpackset]", "add: [__all__]"),
                 "__all__",
             ),
             (RECIPE.replace("[x86_64]", "[aarch64]"), "architectures"),
+            (
+                RECIPE.replace("architectures: [x86_64]\n", ""),
+                "architectures",
+            ),
         ] {
-            let (_dir, request) = request_with(&text);
-            let error = ProductComposeBackend::new().declare(&request).unwrap_err();
-            assert!(error.to_string().contains(needle), "{needle}: {error}");
+            let error = declare_error(&text, None);
+            assert!(error.contains(needle), "{needle}: {error}");
         }
     }
 
     #[test]
-    fn named_set_add_sub_refuses_instead_of_dropping() {
+    fn null_lists_and_duplicate_set_names() {
+        // Stock recipes write empty lists as a bare key.
+        let text = "\
+name: example
+architectures: [x86_64]
+content: [main]
+packagesets:
+- name: empty
+  packages:
+- name: main
+  packages: [main-package]
+  add: [empty]
+";
+        let (_dir, request) = request_with(text);
+        assert_eq!(deps(&request), ["main-package"]);
+
+        // Two applicable sets with one name are ambiguous.
+        let text = text.replace("- name: empty", "- name: main");
+        let error = declare_error(&text, None);
+        assert!(error.contains("repeats"), "{error}");
+
+        // The same name under disjoint arch filters
+        // resolves per architecture.
+        let text = "\
+name: example
+architectures: [x86_64, aarch64]
+content: [main]
+packagesets:
+- name: main
+  add: [arch-set]
+- name: arch-set
+  architectures: [x86_64]
+  packages: [x86-package]
+- name: arch-set
+  architectures: [aarch64]
+  packages: [arm-package]
+";
+        let (_dir, request) = request_with(text);
+        assert_eq!(deps(&request), ["x86-package", "arm-package"]);
+    }
+
+    #[test]
+    fn bare_key_and_empty_list_overrides_refuse() {
+        // A bare key reads as an empty list in stock
+        // recipes; in a selected flavor it must not fall
+        // back to the global list.
+        for (text, needle) in [
+            (
+                FLAVORED.replace(
+                    "architectures: [x86_64]\n    name:",
+                    "architectures:\n    name:",
+                ),
+                "architectures",
+            ),
+            (
+                FLAVORED.replace("content: [extraset]\n    iso:", "content:\n    iso:"),
+                "content",
+            ),
+            (
+                FLAVORED.replace(
+                    "content: [extraset]\n    iso:",
+                    "content: [extraset]\n    unpack:\n    iso:",
+                ),
+                "unpack",
+            ),
+            (FLAVORED.replace("name: example-extra", "name:"), "name"),
+            (
+                FLAVORED.replace("    iso:\n      base: agama-installer", "    iso:"),
+                "iso",
+            ),
+            (FLAVORED.replace("base: agama-installer", "base:"), "base"),
+            (
+                FLAVORED.replace(
+                    "base: agama-installer",
+                    "base: agama-installer\n      checksums: []",
+                ),
+                "checksums",
+            ),
+            (
+                FLAVORED.replace(
+                    "base: agama-installer",
+                    "base: agama-installer\n      checksums:",
+                ),
+                "checksums",
+            ),
+        ] {
+            let error = declare_error(&text, Some("extra"));
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+        // Top-level bare or empty content must not default
+        // to the main set or declare nothing.
+        let text = FLAVORED
+            .replace("content: [mainset]", "content:")
+            .replace("- name: mainset", "- name: main");
+        let error = declare_error(&text, None);
+        assert!(error.contains("content"), "{error}");
+        let text = text.replace("content:\n", "content: []\n");
+        let error = declare_error(&text, None);
+        assert!(error.contains("content"), "{error}");
+        // A bare packageset name must not default to main.
+        let text = RECIPE.replace("- name: unpackset", "- name:");
+        let error = declare_error(&text, None);
+        assert!(error.contains("packageset name"), "{error}");
+        // Global empty checksums refuse like the flavor
+        // override.
+        let text = format!("{RECIPE}iso:\n  checksums: []\n");
+        let error = declare_error(&text, None);
+        assert!(error.contains("checksums"), "{error}");
+    }
+
+    #[test]
+    fn unselected_flavor_keys_do_not_refuse_the_selected_job() {
+        // Unmodelled iso keys and malformed shapes in an
+        // unselected flavor build in their own job; only
+        // the selected flavor is judged here.
+        let text = FLAVORED.replace(
+            "  arm:\n    architectures: [aarch64]\n    content: [extraset]",
+            "  arm:\n    architectures: notalist\n    content: [extraset]\n    \
+             iso:\n      vendor_id: EXAMPLE",
+        );
+        let (_dir, request) = request_with_variant(&text, Some("extra"));
+        assert_eq!(deps(&request), ["extra-package", "baseiso-agama-installer"]);
+        // The same key in the selected flavor refuses.
+        let text = FLAVORED.replace(
+            "      base: agama-installer",
+            "      base: agama-installer\n      vendor_id: EXAMPLE",
+        );
+        let error = declare_error(&text, Some("extra"));
+        assert!(error.contains("vendor_id"), "{error}");
+    }
+
+    #[test]
+    fn named_set_add_sub_resolve_recursively() {
+        // A named set carrying add/sub is the stock main-set
+        // shape; it resolves instead of refusing.
         let text = RECIPE.replace(
-            "- name: blacklist\n  packages: [bad-package]",
-            "- name: blacklist\n  packages: [bad-package]\n  add: [unpackset]",
+            "- add: [unpackset]\n  sub: [blacklist]",
+            "- name: main\n  packages: [main-package]\n  add: [unpackset]\n  sub: [blacklist]",
         );
         let (_dir, request) = request_with(&text);
-        let error = ProductComposeBackend::new().declare(&request).unwrap_err();
-        assert!(error.to_string().contains("add"), "{error}");
+        assert_eq!(deps(&request), ["main-package", "skelcd-example"]);
     }
 }

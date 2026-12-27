@@ -824,8 +824,12 @@ done
 # The one baselibs fixture selector: validation and upload
 # share it, and the expected baselibs.conf line derives
 # from the checked base, so the three cannot drift apart.
+# The rpm fixture only: the deb corpus carries a package of
+# the same name whose sibling is baselibs-deb.conf, already
+# in its corpus.sh upload list, so a name-only selector
+# refuses the whole deb full tier for a missing rpm config.
 is_baselibs_package() {
-    [ "$1" = buildcrab-baselibs ]
+    [ "$FIXTURE_BACKEND" = rpm ] && [ "$1" = buildcrab-baselibs ]
 }
 check_baselibs_conf() {
     # $1 = base package, $2 = its corpus directory. A

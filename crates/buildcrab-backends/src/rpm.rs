@@ -1979,11 +1979,25 @@ impl RecipeBackend for RpmBackend {
             "buildcrab-unresolvable",
             "buildcrab-genbuildreqs",
         ];
+        // Factory x86_64 additionally dual-ran the real tier
+        // clean (cowsay, haveged, jq) beside the full tier on
+        // 2026-12-27; Leap and aarch64 keep their 2026-12-24
+        // full-tier evidence until their own refresh.
+        static FACTORY_X86_64_PACKAGES: &[&str] = &[
+            "buildcrab-hello",
+            "buildcrab-flavor:extra",
+            "buildcrab-failing",
+            "buildcrab-unresolvable",
+            "buildcrab-genbuildreqs",
+            "cowsay",
+            "haveged",
+            "jq",
+        ];
         static FACTORY_X86_64: ClaimEvidence = ClaimEvidence {
-            corpus_run: "obs-harness-full-rpm-tumbleweed-2026-12-25",
+            corpus_run: "obs-harness-full-real-rpm-tumbleweed-2026-12-27",
             verdict: ClaimVerdict::Clean,
-            packages: PACKAGES,
-            date: "2026-12-25",
+            packages: FACTORY_X86_64_PACKAGES,
+            date: "2026-12-27",
             contract_version: 1,
             format: "rpm",
             distro: "openSUSE:Factory",

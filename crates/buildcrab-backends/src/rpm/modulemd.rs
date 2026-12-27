@@ -1129,15 +1129,21 @@ topdir=$1; template=$2; out=$3
 work=$(mktemp -d) || exit 1
 trap 'rm -rf "$work"' EXIT
 # Fail closed on an artifact tree that cannot be read in
-# full: a missing directory, an unreadable subtree, a
-# symlinked rpm, or no built rpms at all refuses naming
-# the shape instead of stamping a document with artifacts
+# full: a missing directory, an unreadable subtree, any
+# symlink in the tree (a symlinked rpm, or a symlinked
+# subdirectory find would not descend, dropping the rpms
+# under it), a non-regular *.rpm entry (directory, fifo,
+# device), or no built rpms at all refuses naming the
+# shape instead of stamping a document with artifacts
 # silently dropped. A tree whose only rpm is the empty
 # module hack still stamps with no artifacts.
 for dir in "$topdir/RPMS" "$topdir/SRPMS"; do
+  [ -L "$dir" ] && { echo "modulemd: artifact directory is a symlink: $dir" >&2; exit 1; }
   [ -d "$dir" ] || { echo "modulemd: artifact directory missing: $dir" >&2; exit 1; }
 done
-find "$topdir/RPMS" "$topdir/SRPMS" \( -type f -o -type l \) -name '*.rpm' > "$work/rpms.unsorted" || { echo "modulemd: cannot read artifact tree under $topdir; refusing" >&2; exit 1; }
+find "$topdir/RPMS" "$topdir/SRPMS" -type l > "$work/links" || { echo "modulemd: cannot read artifact tree under $topdir; refusing" >&2; exit 1; }
+[ -s "$work/links" ] && { echo "modulemd: artifact tree contains a symlink: $(head -n 1 "$work/links")" >&2; exit 1; }
+find "$topdir/RPMS" "$topdir/SRPMS" -name '*.rpm' > "$work/rpms.unsorted" || { echo "modulemd: cannot read artifact tree under $topdir; refusing" >&2; exit 1; }
 sort "$work/rpms.unsorted" > "$work/rpms" || exit 1
 [ -s "$work/rpms" ] || { echo "modulemd: no built rpms under $topdir; refusing" >&2; exit 1; }
 : > "$work/artifacts"; : > "$work/licenses"
@@ -1668,7 +1674,7 @@ data:
     fn stamp_script_refuses_unreadable_artifact_tree() {
         use std::os::unix::fs::PermissionsExt;
 
-        fn run(case: &str, setup: impl Fn(&std::path::Path)) -> (bool, String) {
+        fn run(case: &str, setup: impl Fn(&std::path::Path)) -> (bool, String, String) {
             let dir = std::env::temp_dir().join(format!(
                 "buildcrab-modulemd-stamp-{case}-{}",
                 std::process::id()
@@ -1684,7 +1690,7 @@ data:
             let stub = dir.join("bin/rpm");
             std::fs::write(
                 &stub,
-                "#!/bin/sh\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) echo 'MIT' ;;\n  *.src.rpm) echo 'demo|(none)|1|1|src' ;;\n  *) echo 'demo|(none)|1|1|x86_64' ;;\nesac\n",
+                "#!/bin/sh\nfor last; do :; done\ncase \"$3\" in\n  *LICENSE*) echo 'MIT'; exit 0 ;;\nesac\ncase \"$last\" in\n  *empty-modulemd-hack*) echo 'empty-modulemd-hack|(none)|1|1|x86_64' ;;\n  *.src.rpm) echo 'demo|(none)|1|1|src' ;;\n  *) echo 'demo|(none)|1|1|x86_64' ;;\nesac\n",
             )
             .unwrap();
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1710,17 +1716,26 @@ data:
                 .output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            let stamped = std::fs::read_to_string(&out).unwrap_or_default();
+            let _ = std::process::Command::new("chmod")
+                .args(["-R", "u+rwX"])
+                .arg(&dir)
+                .output();
             let _ = std::fs::remove_dir_all(&dir);
-            (output.status.success(), stderr)
+            (output.status.success(), stderr, stamped)
         }
 
-        let (ok, stderr) = run("intact", |_| {});
+        let (ok, stderr, stamped) = run("intact", |_| {});
         assert!(ok, "intact tree stamps: {stderr}");
-        let (ok, stderr) = run("missing-srpms", |topdir| {
+        assert!(
+            stamped.contains("demo-0:1-1.x86_64") && stamped.contains("demo-0:1-1.src"),
+            "binary and source records stamp: {stamped}"
+        );
+        let (ok, stderr, _) = run("missing-srpms", |topdir| {
             std::fs::remove_dir_all(topdir.join("SRPMS")).unwrap();
         });
         assert!(!ok && stderr.contains("SRPMS"), "missing SRPMS: {stderr}");
-        let (ok, stderr) = run("symlinked-rpm", |topdir| {
+        let (ok, stderr, _) = run("symlinked-rpm", |topdir| {
             std::os::unix::fs::symlink(
                 topdir.join("RPMS/x86_64/demo-1-1.x86_64.rpm"),
                 topdir.join("RPMS/x86_64/demo-link-1-1.x86_64.rpm"),
@@ -1728,11 +1743,79 @@ data:
             .unwrap();
         });
         assert!(!ok && stderr.contains("symlink"), "symlinked rpm: {stderr}");
-        let (ok, stderr) = run("empty-tree", |topdir| {
+        let (ok, stderr, _) = run("empty-tree", |topdir| {
             std::fs::remove_file(topdir.join("RPMS/x86_64/demo-1-1.x86_64.rpm")).unwrap();
             std::fs::remove_file(topdir.join("SRPMS/demo-1-1.src.rpm")).unwrap();
         });
         assert!(!ok && stderr.contains("no built rpms"), "empty: {stderr}");
+        // Non-regular *.rpm entries refuse by name; no
+        // artifact is silently dropped.
+        let (ok, stderr, _) = run("directory-rpm", |topdir| {
+            std::fs::create_dir(topdir.join("RPMS/x86_64/evil-1-1.x86_64.rpm")).unwrap();
+        });
+        assert!(
+            !ok && stderr.contains("not a regular file"),
+            "directory rpm: {stderr}"
+        );
+        let (ok, stderr, _) = run("fifo-rpm", |topdir| {
+            let status = std::process::Command::new("mkfifo")
+                .arg(topdir.join("RPMS/x86_64/fifo-1-1.x86_64.rpm"))
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo fixture");
+        });
+        assert!(
+            !ok && stderr.contains("not a regular file"),
+            "fifo rpm: {stderr}"
+        );
+        // A symlinked subdirectory is not descended, so rpms
+        // under it would drop silently; refuse the symlink.
+        let (ok, stderr, _) = run("symlinked-subdir", |topdir| {
+            let outside = topdir.parent().unwrap().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("hidden-1-1.x86_64.rpm"), b"rpm").unwrap();
+            std::os::unix::fs::symlink(&outside, topdir.join("RPMS/x86_64/linked")).unwrap();
+        });
+        assert!(
+            !ok && stderr.contains("symlink"),
+            "symlinked subdir: {stderr}"
+        );
+        // An unreadable subtree refuses instead of stamping
+        // the readable remainder (root reads regardless).
+        let euid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default();
+        if euid != "0" {
+            let (ok, stderr, _) = run("unreadable-subtree", |topdir| {
+                std::fs::set_permissions(
+                    topdir.join("RPMS/x86_64"),
+                    std::fs::Permissions::from_mode(0o000),
+                )
+                .unwrap();
+            });
+            assert!(
+                !ok && stderr.contains("cannot read artifact tree"),
+                "unreadable subtree: {stderr}"
+            );
+        }
+        // The empty module hack alone stamps with no
+        // artifacts block.
+        let (ok, stderr, stamped) = run("hack-only", |topdir| {
+            std::fs::remove_file(topdir.join("RPMS/x86_64/demo-1-1.x86_64.rpm")).unwrap();
+            std::fs::remove_file(topdir.join("SRPMS/demo-1-1.src.rpm")).unwrap();
+            std::fs::write(
+                topdir.join("RPMS/x86_64/empty-modulemd-hack-1-1.x86_64.rpm"),
+                b"rpm",
+            )
+            .unwrap();
+        });
+        assert!(ok, "hack-only tree stamps: {stderr}");
+        assert!(
+            !stamped.contains("artifacts:") && !stamped.contains("demo-0:"),
+            "hack-only stamps no artifacts: {stamped}"
+        );
     }
 
     #[test]

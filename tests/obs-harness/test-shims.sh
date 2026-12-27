@@ -855,6 +855,32 @@ arch_identity_case "FIXTURE_ARCH=aarch64" \
 arch_identity_case \
     "DOD_URL=https://geo.mirror.pkgbuild.com/core/os/aarch64/" \
     "DOD_URL does not name the arch fixture repository (/core/os/x86_64/)"
+# Kiwi leg identity: a foreign arch on either leg and a
+# DOD_URL naming the other variant repository refuse
+# before provisioning, each naming its diagnostic.
+kiwi_identity_case() {
+    if env GEECTL_LIVE_URL=http://127.0.0.1:9 BACKEND_CONTAINER=none \
+        TUMBLEWEED_CONF="$tmp/tumbleweed.conf" \
+        FIXTURE_BACKEND=kiwi "$1" "$2" "$3" \
+        bash "$HARNESS_DIR/provision-fixture.sh" \
+        > "$tmp/kiwi-identity.out" 2>&1; then
+        fail_test "provision-fixture accepted kiwi identity case $1 $2 $3"
+    fi
+    grep -qF "$4" "$tmp/kiwi-identity.out" \
+        || fail_test "kiwi identity refusal for $1 $2 $3 lacks '$4': $(cat "$tmp/kiwi-identity.out")"
+}
+kiwi_identity_case FIXTURE_VARIANT=tumbleweed FIXTURE_ARCH=aarch64 \
+    DOD_URL= \
+    "FIXTURE_ARCH aarch64 is not the modelled kiwi tumbleweed leg arch"
+kiwi_identity_case FIXTURE_VARIANT=factory-aarch64 FIXTURE_ARCH=x86_64 \
+    DOD_URL= \
+    "FIXTURE_ARCH x86_64 is not an arch of FIXTURE_VARIANT factory-aarch64"
+kiwi_identity_case FIXTURE_VARIANT=factory-aarch64 FIXTURE_ARCH=aarch64 \
+    DOD_URL=https://downloadcontentcdn.opensuse.org/tumbleweed/repo/oss/ \
+    "diverges from FIXTURE_VARIANT factory-aarch64 repository"
+kiwi_identity_case FIXTURE_VARIANT=tumbleweed FIXTURE_ARCH=x86_64 \
+    DOD_URL=https://downloadcontentcdn.opensuse.org/ports/aarch64/tumbleweed/repo/oss/ \
+    "diverges from FIXTURE_VARIANT tumbleweed repository"
 arch_identity_case "FIXTURE_CONF=$HARNESS_DIR/corpus/deb.conf" \
     "config type: does not name arch"
 arch_identity_case "FIXTURE_CONF=$tmp/arch-hybrid-type.conf" \
@@ -6306,9 +6332,10 @@ grep -q "does not match the pinned sha256" "$fetch_tmp/out" \
 rm -rf "$fetch_tmp"
 # Project names are single-sourced in corpus.sh: the
 # comparator's BACKEND_PROJECTS/BACKEND_AUX_PROJECTS copies
-# drift-check against backend_project/backend_aux_project,
-# its recipe_name (including the pinned real-tier deb
-# .dsc names) drift-checks against backend_recipe, and
+# drift-check against backend_project/backend_aux_project
+# and fixture_project/fixture_aux_project, its recipe_name
+# (including the pinned real-tier deb .dsc names)
+# drift-checks against backend_recipe, and
 # provision-fixture.sh carries no aux literal of its own.
 python3 - "$HARNESS_DIR" <<'DRIFTEOF' || fail_test "comparator project/recipe tables drifted from corpus.sh"
 import importlib.util
@@ -6665,7 +6692,7 @@ assert _standup.count('FIXTURE_ARCH="$ARCH"') == 3
 assert "report-only" not in workflow
 assert "continue-on-error" not in workflow
 assert "fixture_project" in workflow
-assert "backend_aux_project" in workflow
+assert "fixture_aux_project" in workflow
 assert "for proj in buildcrab:stage2" not in workflow
 DRIFTEOF
 # The checked-in deb .dsc/tarball pairs match their source trees.

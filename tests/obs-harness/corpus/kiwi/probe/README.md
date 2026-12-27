@@ -7,8 +7,8 @@ among iso, build-type and delete/uninstall package sets),
 `buildcrab-failing` (oem image with no kernel or bootloader
 package), and `buildcrab-unresolvable` (image package no
 repository provides). The backend unit tests declare every
-fixture, so the shapes stay modelled; no harness leg consumes
-them yet and no entry is claimed.
+fixture, so the shapes stay modelled; the harness legs
+consume them and no entry is claimed.
 
 Stock shape, probed with the installed obs-build parser
 (`Build::Kiwi::show`, deps and imagetype fields) on each

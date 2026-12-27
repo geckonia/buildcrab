@@ -52,7 +52,9 @@
 //! global config rule does, refusing a relocated-name
 //! collision instead of stock's silent overwrite. Parent
 //! directories are stock-shaped (`%dir` 0755 root, except
-//! directories the root filesystem package owns). Payload
+//! directories the root filesystem package owns; without a
+//! filesystem package to judge by, parents stay owned where
+//! stock refuses to generate at all). Payload
 //! fidelity is the point: a `%ghost` symlink (the
 //! update-alternatives shape) stays a ghost symlink with
 //! its recorded target, never the 0-byte regular file
@@ -750,7 +752,7 @@ while [ $# -gt 0 ]; do
     fi
     if [ "$carry" -eq 0 ]; then continue; fi
     case "$path" in *-config)
-      printf '%s\n' "baselibs: *-config relocation is not modelled: $path; refusing" >&2; exit 1 ;;
+      printf '%s\n' "baselibs: *-config outside the bin relocation rule is not modelled: $path; refusing" >&2; exit 1 ;;
     esac
     case "$path" in *.so|*.so.*|*.o|*.a|*.la|*.pc) ;; *) continue ;; esac
     printf '%s|%s|%s|%s|%s|%s|%s\n' "$path" "$mode" "$link" "$flags" "$user" "$group" "$path" >> "$work/kept"
@@ -2743,7 +2745,7 @@ mod tests {
             );
             assert!(!ok, "{target_type}: selected *-config accepted");
             assert!(
-                stderr.contains("*-config relocation is not modelled"),
+                stderr.contains("*-config outside the bin relocation rule is not modelled"),
                 "{target_type}: {stderr}"
             );
         }

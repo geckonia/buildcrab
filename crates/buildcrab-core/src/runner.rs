@@ -3200,11 +3200,22 @@ impl ContainerRun {
     /// Remove the container (`rm -f`), bounded: a hung engine
     /// client is killed after the drain grace.
     fn remove(&self) {
-        let id = std::fs::read_to_string(&self.cidfile)
-            .ok()
-            .map(|contents| contents.trim().to_owned())
-            .filter(|contents| !contents.is_empty())
-            .or_else(|| self.fallback_name.clone());
+        // The runtime may not have written the cidfile yet when
+        // a short timeout fires under load; wait bounded for it
+        // before falling back to a guessed name, or cleanup
+        // targets the wrong container (or none) while the real
+        // one is created behind it.
+        let deadline = std::time::Instant::now() + PIPE_DRAIN_GRACE * 4;
+        let id = loop {
+            let id = std::fs::read_to_string(&self.cidfile)
+                .ok()
+                .map(|contents| contents.trim().to_owned())
+                .filter(|contents| !contents.is_empty());
+            if id.is_some() || std::time::Instant::now() >= deadline {
+                break id.or_else(|| self.fallback_name.clone());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         let Some(name) = id else {
             return;
         };
@@ -6668,7 +6679,7 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\necho \"$@\" >> {log}\nif [ \"$1\" = run ]; then for arg in \"$@\"; do case \"$arg\" in --cidfile=*) printf real-id > \"${{arg#--cidfile=}}\" ;; esac; done; sleep 30; fi\n",
+                "#!/bin/sh\necho \"$@\" >> {log}\nif [ \"$1\" = run ]; then sleep 0.3; for arg in \"$@\"; do case \"$arg\" in --cidfile=*) printf real-id > \"${{arg#--cidfile=}}\" ;; esac; done; sleep 30; fi\n",
                 log = log.display()
             ),
         )

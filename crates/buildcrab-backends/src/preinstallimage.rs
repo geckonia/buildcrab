@@ -9,14 +9,17 @@
 //! the `BuildPrereq:`/`#!BuildRequires:` aliases add
 //! dependencies while `BuildConflicts:` and
 //! `#!BuildConflicts:` drop them like `#!BuildIgnore:`.
-//! A version constraint, an arch/project qualifier, or a
+//! Stock anchors the keyword at the line start, so an
+//! indented tag or directive line carries nothing. A
+//! version constraint, an arch/project qualifier, or a
 //! rich dependency refuses instead of being approximated,
-//! as does any other tag, a conditional (`%if`), or a
-//! macro construct. The caller-resolved rpm closure
-//! installs into the prepared root; the build steps then
-//! record the installed package set from the root rpmdb
-//! and tar the root as `preinstallimage.tar.gz` under the
-//! layout other directory, beside `preinstallimage.info`.
+//! as does any other tag or `#!` directive, a conditional
+//! (`%if`), or a macro construct. The caller-resolved rpm
+//! closure installs into the prepared root; the build
+//! steps then record the installed package set from the
+//! root rpmdb and tar the root as
+//! `preinstallimage.tar.gz` under the layout other
+//! directory, beside `preinstallimage.info`.
 //! That archive and info shape is not yet stock parity:
 //! stock tars the root uncompressed, writes
 //! `<hdrmd5>  <package>` info lines from the installed
@@ -97,20 +100,52 @@ fn dep_tokens(what: &str, value: &str, sink: &mut Vec<String>) -> Result<(), Bac
     Ok(())
 }
 
+/// An unmodelled `#!` directive refuses by name, as an
+/// unknown plain tag does: stock acts on directives the
+/// narrow core does not model (`#!AlsoNative:` and
+/// `#!OnlyNative:` dependency lists, `#!BuildConstraint:`,
+/// `#!BuildTarget:`, bare `#!ForceMultiVersion`), so
+/// ignoring one would declare a different recipe. Only a
+/// plain directive name is echoed.
+fn unknown_directive(tag: &str) -> BackendError {
+    let name = tag.strip_prefix("#!").unwrap_or(tag);
+    if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        unsupported(format!(
+            "preinstallimage #!{name} directive is not modelled; refusing"
+        ))
+    } else {
+        unsupported("preinstallimage #! directive is not modelled; refusing".into())
+    }
+}
+
 fn parse_preinstallimage(text: &str) -> Result<PreinstallRecipe, BackendError> {
     let mut name = None;
     let mut requires: Vec<String> = Vec::new();
     let mut ignores: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
+    for raw_line in text.lines() {
+        // Stock anchors the keyword at the line start: a
+        // leading-whitespace tag is not a keyword and a
+        // leading-whitespace `#!` line is a comment. Only
+        // a `%` construct is recognised indented.
+        if raw_line.starts_with(char::is_whitespace) {
+            if raw_line.trim_start().starts_with('%') {
+                return Err(unsupported(
+                    "preinstallimage conditional or macro construct is not modelled; refusing"
+                        .into(),
+                ));
+            }
+            continue;
+        }
+        let line = raw_line.trim_end();
         if line.is_empty() {
             continue;
         }
         // The `#!` directives are comments to every other
         // reader; the dependency ones are judged below
         // with the tags, case-insensitively as stock
-        // lowercases the keyword. Any other comment
-        // carries nothing.
+        // lowercases the keyword, and any other directive
+        // refuses by name. Any other comment carries
+        // nothing.
         let directive = line.starts_with("#!");
         if line.starts_with('#') && !directive {
             continue;
@@ -122,7 +157,12 @@ fn parse_preinstallimage(text: &str) -> Result<PreinstallRecipe, BackendError> {
         }
         let Some((tag, value)) = line.split_once(':') else {
             if directive {
-                continue;
+                // A bare directive (stock acts on
+                // `#!ForceMultiVersion` and kin) or a
+                // modelled directive missing its colon
+                // value: neither shape is modelled.
+                let token = line.split_whitespace().next().unwrap_or(line);
+                return Err(unknown_directive(token));
             }
             return Err(BackendError::InvalidRecipe(
                 "preinstallimage line carries no tag".into(),
@@ -149,7 +189,7 @@ fn parse_preinstallimage(text: &str) -> Result<PreinstallRecipe, BackendError> {
             "#!buildignore" | "buildconflicts" | "#!buildconflicts" => {
                 dep_tokens("BuildIgnore", value, &mut ignores)?;
             }
-            _ if directive => continue,
+            _ if directive => return Err(unknown_directive(tag)),
             _ => {
                 return Err(unsupported(format!(
                     "preinstallimage tag {tag:?} is not modelled; refusing"
@@ -435,6 +475,16 @@ mod tests {
             ),
             ["pkgconfig(foo)"]
         );
+        // Stock anchors the keyword: an indented tag line
+        // is not a keyword and an indented directive is a
+        // comment, so neither declares nor drops.
+        assert_eq!(
+            declared_deps(
+                "Name: base\n  BuildRequires: bash\n #!BuildIgnore: coreutils\n\
+                 BuildRequires: coreutils\n  Version: 1\n"
+            ),
+            ["coreutils"]
+        );
     }
 
     #[test]
@@ -460,6 +510,39 @@ mod tests {
                 "constraint",
             ),
             (RECIPE.replace("Name: base\n", ""), "Name"),
+            // Unknown #! directives refuse by name: stock
+            // acts on AlsoNative/OnlyNative dependency
+            // lists, BuildConstraint/BuildTarget, and bare
+            // ForceMultiVersion, so silently ignoring one
+            // would declare a different recipe. A modelled
+            // directive without its colon value is likewise
+            // not a modelled shape.
+            (format!("{RECIPE}#!AlsoNative: gcc\n"), "AlsoNative"),
+            (format!("{RECIPE}#!OnlyNative: make\n"), "OnlyNative"),
+            (
+                format!("{RECIPE}#!BuildConstraint: kernel\n"),
+                "BuildConstraint",
+            ),
+            (format!("{RECIPE}#!BuildTarget: x86_64\n"), "BuildTarget"),
+            (
+                format!("{RECIPE}#!ForceMultiVersion\n"),
+                "ForceMultiVersion",
+            ),
+            (format!("{RECIPE}#!BuildIgnore\n"), "BuildIgnore"),
+            // Leading ! is the stock conflict packdep form,
+            // not a bare name, in either list.
+            (
+                RECIPE.replace("bash coreutils", "!bash coreutils"),
+                "bare name",
+            ),
+            (
+                "Name: base\nBuildRequires: bash\n#!BuildIgnore: !bash\n".into(),
+                "bare name",
+            ),
+            // An indented Name is not a keyword to stock,
+            // while an indented conditional still is one.
+            ("  Name: base\nBuildRequires: bash\n".into(), "Name"),
+            (format!("  %if 1\n{RECIPE}%endif\n"), "conditional"),
         ] {
             let (_dir, request) = request_with(&text);
             let error = PreinstallImageBackend::new().declare(&request).unwrap_err();

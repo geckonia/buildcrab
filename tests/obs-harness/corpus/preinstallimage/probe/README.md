@@ -28,6 +28,18 @@ parser (`Build::Rpm::parse`), probed directly:
   packdeps form). The name is the first token of the
   `Name:` value, and a repeated `Name:` keeps the last
   value; the modelled core refuses a repeat instead.
+- Stock acts on further `#!` directives the modelled
+  core does not: `#!AlsoNative:`/`#!OnlyNative:`
+  dependency lists, `#!BuildConstraint:`,
+  `#!BuildTarget:`, `#!RemoteAsset:`, and bare
+  `#!ForceMultiVersion`/`#!NativeBuild`/
+  `#!NoUseForBuild`. The modelled core refuses an
+  unknown `#!` directive by name rather than ignoring
+  it. The keyword is anchored at the line start, so an
+  indented tag line is not a keyword and an indented
+  `#!` line is a comment; a leading `!` dependency is
+  the conflict packdep form, not a bare name, and
+  refuses like a leading `-`.
 - A version constraint (`bash >= 5`), an arch/project
   qualifier (`bash [x86_64]`, filtered against the
   target), and a rich dependency (`(aaa or bbb)`) are

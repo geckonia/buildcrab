@@ -292,7 +292,7 @@ fn corpus_variants_share_packages() {
     let text = String::from_utf8(output.stdout).expect("utf8");
     for expected in [
         "rpm buildcrab-hello buildcrab-flavor:extra buildcrab-baselibs buildcrab-failing buildcrab-unresolvable buildcrab-genbuildreqs buildcrab-modulemd",
-        "deb buildcrab-hello buildcrab-extra buildcrab-quilt buildcrab-component buildcrab-diff buildcrab-clearsigned buildcrab-buildscript buildcrab-baselibs buildcrab-transform-diff buildcrab-transform-quilt buildcrab-transform-archive buildcrab-failing buildcrab-unresolvable",
+        "deb buildcrab-hello buildcrab-extra buildcrab-quilt buildcrab-component buildcrab-diff buildcrab-clearsigned buildcrab-buildscript buildcrab-baselibs buildcrab-transform-diff buildcrab-transform-quilt buildcrab-transform-archive buildcrab-transform-zst buildcrab-failing buildcrab-unresolvable",
         "arch buildcrab-hello buildcrab-extra buildcrab-failing buildcrab-unresolvable",
         "flatpak buildcrab-hello buildcrab-extra buildcrab-failing buildcrab-unresolvable",
     ] {

@@ -409,10 +409,12 @@ rpm (`<package>.spec`) and under
    stamped into
    `OTHER/_modulemd.yaml` with the built NEVRAs.
 7. `buildcrab-transform-diff`, `buildcrab-transform-quilt`,
-   `buildcrab-transform-archive` — deb full; debtransform
-   template shapes (1.0 diff with generated changelog,
-   3.0 (quilt) with FILES-TAR/series/binary file/release
-   stamp, debian-in-archive with overlay control).
+   `buildcrab-transform-archive`, `buildcrab-transform-zst`
+   — deb full; debtransform template shapes (1.0 diff with
+   generated changelog, 3.0 (quilt) with
+   FILES-TAR/series/binary file/release stamp,
+   debian-in-archive with overlay control, 1.0 diff with a
+   zstd debian archive).
 8. `buildcrab-quilt`, `buildcrab-component`,
    `buildcrab-diff`, `buildcrab-clearsigned`,
    `buildcrab-buildscript`, `buildcrab-baselibs` — deb

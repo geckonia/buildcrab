@@ -6019,7 +6019,7 @@ run_driver_case unresolvable-wrong-prefix fail "expected unresolvable with build
         [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-failing buildcrab-unresolvable" ] || exit 1
         tier_packages "$backend" full || exit 1
         if [ "$backend" = deb ]; then
-            [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-extra buildcrab-quilt buildcrab-component buildcrab-diff buildcrab-clearsigned buildcrab-buildscript buildcrab-baselibs buildcrab-transform-diff buildcrab-transform-quilt buildcrab-transform-archive buildcrab-failing buildcrab-unresolvable" ] || exit 1
+            [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-extra buildcrab-quilt buildcrab-component buildcrab-diff buildcrab-clearsigned buildcrab-buildscript buildcrab-baselibs buildcrab-transform-diff buildcrab-transform-quilt buildcrab-transform-archive buildcrab-transform-zst buildcrab-failing buildcrab-unresolvable" ] || exit 1
         else
             [ "${PACKAGES[*]}" = "buildcrab-hello buildcrab-extra buildcrab-failing buildcrab-unresolvable" ] || exit 1
         fi

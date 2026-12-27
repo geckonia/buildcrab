@@ -1,9 +1,9 @@
 //! Pure `container.containerinfo` model in stock
 //! obs-build shape, plus the stock artifact file naming
-//! beside it. Not wired into the docker backend yet: the
-//! backend still renders its modelled subset inline, and
-//! wiring this module in (with the request fields it
-//! needs) is the follow-up that replaces that rendering.
+//! beside it. The docker backend renders its sidecar
+//! and derives its artifact stem through this module;
+//! the request fields it needs (scheduler release,
+//! metadata buildtime/disturl) ride the build request.
 //!
 //! Stock shape, probed from `Build::Docker::
 //! showcontainerinfo` and `build-recipe-docker` (goldens

@@ -30,6 +30,7 @@ pub mod apk;
 pub mod arch;
 pub mod deb;
 pub mod docker;
+pub mod docker_containerinfo;
 pub mod flatpak;
 pub mod kiwi;
 pub mod preinstallimage;
